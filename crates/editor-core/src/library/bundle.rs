@@ -25,10 +25,10 @@ use crate::ids::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sparksmith_parts_contract::hash::{self, base64_decode, base64_encode};
-pub use sparksmith_parts_contract::hash::{bytes_hash as asset_hash, encoded_len};
-pub use sparksmith_parts_contract::ids::SourceRevision;
-use sparksmith_parts_contract::limits::MAX_LIBRARY_NAME;
+use sparksmith_hub_contract::hash::{self, base64_decode, base64_encode};
+pub use sparksmith_hub_contract::hash::{bytes_hash as asset_hash, encoded_len};
+pub use sparksmith_hub_contract::ids::SourceRevision;
+use sparksmith_hub_contract::limits::MAX_LIBRARY_NAME;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 /// container target because the document's asset bytes are still copied by
 /// every command and kept by every undo step. Raising [`MAX_PACKED_BYTES`]
 /// toward that target waits for shared asset bytes.
-pub use sparksmith_parts_contract::limits::{
+pub use sparksmith_hub_contract::limits::{
     MAX_ASSET_BYTES, MAX_ASSETS, MAX_BUNDLE_RECORDS, MAX_LINKS, MAX_MEDIA_TYPE, MAX_PACKED_BYTES,
 };
 const _: () = assert!(MAX_ASSET_BYTES as u64 == crate::format::CONTAINER_MAX_ASSET_BYTES);

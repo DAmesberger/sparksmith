@@ -27,18 +27,18 @@ use sparksmith_core::ids::LibraryId;
 use sparksmith_core::library::bundle::SourceRevision;
 use sparksmith_core::library::registry::Signed;
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, Shard};
-use sparksmith_parts_contract::account::Account;
-use sparksmith_parts_contract::documents::{Index, ShardInfo};
-use sparksmith_parts_contract::hash::bytes_hash;
-use sparksmith_parts_contract::ids::{hex, unhex};
-use sparksmith_parts_contract::limits::{MAX_CATALOG_BYTES, MAX_LIST_ROWS};
-use sparksmith_parts_contract::publish::{
+use sparksmith_hub_contract::account::Account;
+use sparksmith_hub_contract::documents::{Index, ShardInfo};
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::ids::{hex, unhex};
+use sparksmith_hub_contract::limits::{MAX_CATALOG_BYTES, MAX_LIST_ROWS};
+use sparksmith_hub_contract::publish::{
     EntryId, Page, PartList, PartRow, Publisher, PublisherRequest, PublisherSlug, Submission,
     Visibility, VisibilityRequest,
 };
-use sparksmith_parts_contract::route::Route;
-use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature};
-use sparksmith_parts_contract::version::FORMAT;
+use sparksmith_hub_contract::route::Route;
+use sparksmith_hub_contract::sign::{Ed25519Key, Ed25519Signature};
+use sparksmith_hub_contract::version::FORMAT;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -121,7 +121,7 @@ impl RegistryClient {
             .clone()
             .unwrap_or_else(|| format!("{} refused it (status {})", self.host, reply.status));
         let after = reply.retry_after.or_else(|| {
-            sparksmith_parts_contract::status::ErrorBody::read(&reply.bytes).retry_after
+            sparksmith_hub_contract::status::ErrorBody::read(&reply.bytes).retry_after
         });
         match (reply.status, after) {
             (429, Some(seconds)) => format!("{message} Try again {}.", retry_in(seconds)),
@@ -146,7 +146,7 @@ impl RegistryClient {
             return Ok(Err(SIGN_IN_NEEDED.into()));
         };
         let request = match route.method() {
-            sparksmith_parts_contract::route::Method::Get => Request::Read(Some(&token)),
+            sparksmith_hub_contract::route::Method::Get => Request::Read(Some(&token)),
             _ => Request::Write(&token, body),
         };
         let silence = self.silence(|n| n.download);
@@ -204,7 +204,7 @@ impl RegistryClient {
         .map_err(|e| e.to_string())?;
         let reply = self.signed(&Route::Publisher, Some(&body))?;
         let publisher: Publisher =
-            sparksmith_parts_contract::decode_reply(&Route::Publisher, &reply.bytes)
+            sparksmith_hub_contract::decode_reply(&Route::Publisher, &reply.bytes)
                 .map_err(|_| "the registry's publisher reply is unreadable")?;
         if !publisher.keys.contains(&key) {
             return Err("the registry did not register this computer's publisher key".into());
@@ -257,7 +257,7 @@ impl RegistryClient {
             ));
         }
         let reply = self.signed(&Route::Submit, Some(&body))?;
-        let row: PartRow = sparksmith_parts_contract::decode_reply(&Route::Submit, &reply.bytes)
+        let row: PartRow = sparksmith_hub_contract::decode_reply(&Route::Submit, &reply.bytes)
             .map_err(|_| "the registry's reply to the upload is unreadable")?;
         if visibility == Visibility::Private {
             // Best effort: the part is uploaded either way, and the next
@@ -280,7 +280,7 @@ impl RegistryClient {
             Ok(answered) => answered?,
             Err(unreached) => return self.kept_parts(unreached),
         };
-        let list: PartList = sparksmith_parts_contract::decode_reply(&route, &reply.bytes)
+        let list: PartList = sparksmith_hub_contract::decode_reply(&route, &reply.bytes)
             .map_err(|_| "the registry's list of your parts is unreadable")?;
         list.check().map_err(|e| e.to_string())?;
         let parts = MyParts {
@@ -312,7 +312,7 @@ impl RegistryClient {
         };
         let path = m.root().join(MY_PARTS_FILE);
         let small = std::fs::metadata(&path)
-            .is_ok_and(|meta| meta.len() <= sparksmith_parts_contract::limits::MAX_LIST_BYTES);
+            .is_ok_and(|meta| meta.len() <= sparksmith_hub_contract::limits::MAX_LIST_BYTES);
         let kept = small
             .then(|| std::fs::read(&path).ok())
             .flatten()

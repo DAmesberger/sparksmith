@@ -9,7 +9,7 @@ use crate::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sparksmith_parts_contract::publish::{EntryId, Visibility};
+use sparksmith_hub_contract::publish::{EntryId, Visibility};
 
 /// `library.set_part_visibility`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

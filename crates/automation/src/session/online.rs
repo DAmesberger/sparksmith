@@ -13,12 +13,12 @@ use sparksmith_core::catalog::{Hit, term_spans};
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
 use sparksmith_core::library::bundle::Bundle;
 use sparksmith_core::library::registry::Manifest;
-use sparksmith_parts_contract::documents::Review;
+use sparksmith_hub_contract::documents::Review;
 /// The contract's words a host needs about publishing.
-pub use sparksmith_parts_contract::publish::{
+pub use sparksmith_hub_contract::publish::{
     EntryId, Moderation, PublisherSlug, Trust, Visibility,
 };
-use sparksmith_parts_contract::publish::{GateState, PartRow};
+use sparksmith_hub_contract::publish::{GateState, PartRow};
 use std::sync::Arc;
 
 /// Said when no registry is installed.

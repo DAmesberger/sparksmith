@@ -7,14 +7,14 @@ use crate::model::keys::memory::Memory;
 use account::{Account, Known, Poll};
 use sparksmith_core::catalog::source_catalog;
 use sparksmith_core::ids::{DefinitionKind, DefinitionRef};
-use sparksmith_parts_contract::account::{DeviceCodeReply, DeviceTokenReply, Token, read_bearer};
-use sparksmith_parts_contract::ai::{SearchAiReply, SearchAiRequest};
-use sparksmith_parts_contract::documents::{ShardEntry, ShardInfo};
-use sparksmith_parts_contract::hash::bytes_hash;
-use sparksmith_parts_contract::limits::MAX_SEARCH_ROWS;
-use sparksmith_parts_contract::route::{MEDIA_TYPE, Refused};
-use sparksmith_parts_contract::status::codes;
-use sparksmith_parts_contract::version::FORMAT;
+use sparksmith_hub_contract::account::{DeviceCodeReply, DeviceTokenReply, Token, read_bearer};
+use sparksmith_hub_contract::ai::{SearchAiReply, SearchAiRequest};
+use sparksmith_hub_contract::documents::{ShardEntry, ShardInfo};
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::limits::MAX_SEARCH_ROWS;
+use sparksmith_hub_contract::route::{MEDIA_TYPE, Refused};
+use sparksmith_hub_contract::status::codes;
+use sparksmith_hub_contract::version::FORMAT;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -186,8 +186,8 @@ fn approved() -> DeviceTokenReply {
 
 /// `GET /v1/publisher/keys` of the fixture registry: the account's
 /// publisher keys, none revoked.
-fn publisher_keys(account: &Account) -> sparksmith_parts_contract::publish::PublisherKeys {
-    use sparksmith_parts_contract::publish::{PublisherKey, PublisherKeys, Text};
+fn publisher_keys(account: &Account) -> sparksmith_hub_contract::publish::PublisherKeys {
+    use sparksmith_hub_contract::publish::{PublisherKey, PublisherKeys, Text};
     PublisherKeys {
         keys: account
             .publisher
@@ -206,8 +206,8 @@ fn publisher_keys(account: &Account) -> sparksmith_parts_contract::publish::Publ
 
 /// `GET /v1/account/ai` of an account with test credit, after one search
 /// with AI and one assistant request.
-fn account_ai() -> sparksmith_parts_contract::ai::AccountAi {
-    use sparksmith_parts_contract::ai::{AccountAi, AiCredit, AiPrice, AiRequest, AiSearchInfo};
+fn account_ai() -> sparksmith_hub_contract::ai::AccountAi {
+    use sparksmith_hub_contract::ai::{AccountAi, AiCredit, AiPrice, AiRequest, AiSearchInfo};
     let request = |at, model: &str, tokens: [u64; 3], cost_neur, purpose: &str| AiRequest {
         at,
         model: Some(model.into()),
@@ -265,9 +265,9 @@ fn account_ai() -> sparksmith_parts_contract::ai::AccountAi {
 
 /// `GET /v1/account` of the fixture registry.
 fn account_reply() -> Account {
-    use sparksmith_parts_contract::account::{Plan, PlanLimits, Role, Usage};
-    use sparksmith_parts_contract::publish::{PlanId, Publisher, PublisherSlug, Text};
-    let (key, _) = sparksmith_parts_contract::sign::sign_for_test(PUBLISHER_SEED, b"");
+    use sparksmith_hub_contract::account::{Plan, PlanLimits, Role, Usage};
+    use sparksmith_hub_contract::publish::{PlanId, Publisher, PublisherSlug, Text};
+    let (key, _) = sparksmith_hub_contract::sign::sign_for_test(PUBLISHER_SEED, b"");
     let plan = PlanId::parse("free")
         .zip(Text::new("Free"))
         .map(|(id, name)| {
@@ -363,7 +363,7 @@ impl Registry {
                 b.push(serde_json::from_slice(body).unwrap_or_default());
             }
         };
-        if route.auth() == sparksmith_parts_contract::route::Auth::Required && !bearer {
+        if route.auth() == sparksmith_hub_contract::route::Auth::Required && !bearer {
             return (401, vec![], error_body(codes::AUTH_REQUIRED, "Sign in"));
         }
         if route.role().is_some() {
@@ -377,23 +377,23 @@ impl Registry {
             Route::PublisherKeys => return (200, vec![], json(&publisher_keys(&self.account()))),
             Route::PublicProjects(_) => {
                 let publisher = PublisherSlug::parse("maker");
-                let name = sparksmith_parts_contract::publish::EntryName::parse("blinky");
-                let title = sparksmith_parts_contract::publish::Text::new("Blinky");
+                let name = sparksmith_hub_contract::publish::EntryName::parse("blinky");
+                let title = sparksmith_hub_contract::publish::Text::new("Blinky");
                 let rows = match (publisher, name, title) {
                     (Some(publisher), Some(project), Some(title)) => {
-                        vec![sparksmith_parts_contract::project::PublicProjectRow {
-                            project: sparksmith_parts_contract::project::ProjectRef {
+                        vec![sparksmith_hub_contract::project::PublicProjectRow {
+                            project: sparksmith_hub_contract::project::ProjectRef {
                                 publisher,
                                 project,
                             },
                             title,
-                            revision: sparksmith_parts_contract::project::RevisionInfo {
+                            revision: sparksmith_hub_contract::project::RevisionInfo {
                                 sha256: bytes_hash(b"fixture-project"),
                                 parent: None,
                                 bytes: 15,
                                 uploaded_at: 1_765_200_000,
                             },
-                            licence: sparksmith_parts_contract::publish::Spdx::parse("CC0-1.0"),
+                            licence: sparksmith_hub_contract::publish::Spdx::parse("CC0-1.0"),
                             download: true,
                             remix_count: 2,
                             updated_at: 1_765_200_000,
@@ -402,7 +402,7 @@ impl Registry {
                     }
                     _ => Vec::new(),
                 };
-                let reply = sparksmith_parts_contract::project::PublicProjectsReply {
+                let reply = sparksmith_hub_contract::project::PublicProjectsReply {
                     total: rows.len(),
                     rows,
                 };
@@ -410,7 +410,7 @@ impl Registry {
             }
             Route::SearchNl => {
                 let Ok(req) =
-                    serde_json::from_slice::<sparksmith_parts_contract::ai::SearchNlRequest>(body)
+                    serde_json::from_slice::<sparksmith_hub_contract::ai::SearchNlRequest>(body)
                 else {
                     return (
                         400,
@@ -425,7 +425,7 @@ impl Registry {
                     .min(MAX_SEARCH_ROWS);
                 let shards = std::slice::from_ref(&self.shard);
                 let report = search_shards(shards, "EX-R0603", limit, 0).unwrap_or_default();
-                let reply = sparksmith_parts_contract::ai::SearchNlReply {
+                let reply = sparksmith_hub_contract::ai::SearchNlReply {
                     format: FORMAT,
                     snapshot: "fixture-1".into(),
                     query: "EX-R0603".into(),
@@ -435,7 +435,7 @@ impl Registry {
                     results: report
                         .results
                         .into_iter()
-                        .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
+                        .map(|r| sparksmith_hub_contract::ai::SearchNlRow {
                             hit: r.hit,
                             id: r.id,
                             review: r.review,
@@ -454,7 +454,7 @@ impl Registry {
                 return (200, vec![], json(&reply));
             }
             Route::MyProjects(_) => {
-                let list = sparksmith_parts_contract::project::ProjectList {
+                let list = sparksmith_hub_contract::project::ProjectList {
                     total: 0,
                     rows: Vec::new(),
                 };
@@ -597,8 +597,8 @@ struct Publishing {
     routes: Vec<Route>,
     refused: Vec<(String, String)>,
     digest: sparksmith_core::ids::ContentHash,
-    publisher_key: sparksmith_parts_contract::sign::Ed25519Key,
-    registry_key: sparksmith_parts_contract::sign::Ed25519Key,
+    publisher_key: sparksmith_hub_contract::sign::Ed25519Key,
+    registry_key: sparksmith_hub_contract::sign::Ed25519Key,
 }
 
 /// The fixture's Part as the test publisher submits it and as the test
@@ -611,22 +611,22 @@ fn publishing_vectors(
         Content, ContentAsset, Derived, MANIFEST_FORMAT, Manifest, ManifestReview, Signatures,
         Signed,
     };
-    use sparksmith_parts_contract::legal::{
+    use sparksmith_hub_contract::legal::{
         AccountExport, ConnectedApp, DataReport, EXPORT_FORMAT, ExportedProject, Notice, PartFiles,
         ReportReceipt, Reported,
     };
-    use sparksmith_parts_contract::project::{
+    use sparksmith_hub_contract::project::{
         BOM_FORMAT, Bom, BomLine, BomValue, OwnerRevision, Previews, ProjectList, ProjectRef,
         ProjectRow, ProjectUpload, RemixOf, Remixes, RevisionInfo, RevisionList, ShareFile,
         SharePage,
     };
-    use sparksmith_parts_contract::publish::{
+    use sparksmith_hub_contract::publish::{
         EntryId, EntryKind, EntryName, EntryRef, EntryVersion, GateState, ModerationAction,
         ModerationRequest, Page, PartList, PartRow, PublisherRequest, PublisherSlug,
         ReviewDecision, ReviewRequest, Spdx, Submission, Text, Trust, Visibility,
         VisibilityRequest,
     };
-    use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature, sign_for_test};
+    use sparksmith_hub_contract::sign::{Ed25519Key, Ed25519Signature, sign_for_test};
     fn text<const N: usize>(s: &str) -> std::result::Result<Text<N>, String> {
         Text::new(s).ok_or_else(|| format!("{s} is too long"))
     }
@@ -763,11 +763,11 @@ fn publishing_vectors(
         visibility: Visibility::Public,
         licence: licence.clone(),
         download: true,
-        file: sparksmith_parts_contract::hash::base64_encode(&file),
+        file: sparksmith_hub_contract::hash::base64_encode(&file),
         previews: Previews {
-            model: sparksmith_parts_contract::hash::base64_encode(b"glTF"),
-            top: sparksmith_parts_contract::hash::base64_encode(b"\x89PNG top"),
-            bottom: sparksmith_parts_contract::hash::base64_encode(b"\x89PNG bottom"),
+            model: sparksmith_hub_contract::hash::base64_encode(b"glTF"),
+            top: sparksmith_hub_contract::hash::base64_encode(b"\x89PNG top"),
+            bottom: sparksmith_hub_contract::hash::base64_encode(b"\x89PNG bottom"),
             bom: bom.clone(),
         },
         remix_of: Some(remix_of.clone()),
@@ -958,9 +958,9 @@ fn publishing_vectors(
         ("no-credit.json", no_credit.bytes()),
         (
             "public-projects.json",
-            json(&sparksmith_parts_contract::project::PublicProjectsReply {
+            json(&sparksmith_hub_contract::project::PublicProjectsReply {
                 total: 1,
-                rows: vec![sparksmith_parts_contract::project::PublicProjectRow {
+                rows: vec![sparksmith_hub_contract::project::PublicProjectRow {
                     project: project.clone(),
                     title: text("Blinky")?,
                     revision: latest.clone(),
@@ -974,7 +974,7 @@ fn publishing_vectors(
         ),
         (
             "search-nl-request.json",
-            json(&sparksmith_parts_contract::ai::SearchNlRequest {
+            json(&sparksmith_hub_contract::ai::SearchNlRequest {
                 text: "a 10k 0603 resistor".into(),
                 limit: Some(10),
                 category: Some("resistors".into()),
@@ -984,7 +984,7 @@ fn publishing_vectors(
         ("search-nl.json", {
             let shards = std::slice::from_ref(&registry.shard);
             let report = search_shards(shards, "EX-R0603", 2, 0).unwrap_or_default();
-            json(&sparksmith_parts_contract::ai::SearchNlReply {
+            json(&sparksmith_hub_contract::ai::SearchNlReply {
                 format: FORMAT,
                 snapshot: "fixture-1".into(),
                 query: "resistor pkg:0603 res:10k".into(),
@@ -994,7 +994,7 @@ fn publishing_vectors(
                 results: report
                     .results
                     .into_iter()
-                    .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
+                    .map(|r| sparksmith_hub_contract::ai::SearchNlRow {
                         hit: r.hit,
                         id: r.id,
                         review: r.review,
@@ -1011,7 +1011,7 @@ fn publishing_vectors(
         }),
         (
             "collab-join-request.json",
-            json(&sparksmith_parts_contract::collab::CollabJoinRequest {
+            json(&sparksmith_hub_contract::collab::CollabJoinRequest {
                 base_revision: Some(latest.sha256),
                 invite_token: None,
                 client_name: "Sparksmith on bench".into(),
@@ -1019,22 +1019,22 @@ fn publishing_vectors(
         ),
         (
             "collab-join.json",
-            json(&sparksmith_parts_contract::collab::CollabJoinReply {
+            json(&sparksmith_hub_contract::collab::CollabJoinReply {
                 room_id: "room-blinky-1".into(),
                 project: project.clone(),
-                role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                role: sparksmith_hub_contract::collab::CollabRole::Owner,
                 base_revision: latest.sha256,
                 seq: 4,
-                id_lease: Some(sparksmith_parts_contract::collab::IdLease {
+                id_lease: Some(sparksmith_hub_contract::collab::IdLease {
                     start: 1000,
                     end: 2000,
                 }),
                 session_id: "sess-1".into(),
                 ws_token: Some(Token("ws-secret-token".into())),
-                participants: vec![sparksmith_parts_contract::collab::CollabPresence {
+                participants: vec![sparksmith_hub_contract::collab::CollabPresence {
                     session_id: "sess-1".into(),
                     display_name: "Maker".into(),
-                    role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                    role: sparksmith_hub_contract::collab::CollabRole::Owner,
                     workspace: Some("layout".into()),
                     cursor_nm: Some([12_500_000, -4_000_000]),
                     selection: vec!["R1".into()],
@@ -1045,7 +1045,7 @@ fn publishing_vectors(
         ),
         (
             "collab-op.json",
-            json(&sparksmith_parts_contract::collab::CollabOpEnvelope {
+            json(&sparksmith_hub_contract::collab::CollabOpEnvelope {
                 room_id: "room-blinky-1".into(),
                 seq: 5,
                 client_op_id: "op-1".into(),
@@ -1057,14 +1057,208 @@ fn publishing_vectors(
         ),
         (
             "collab-presence.json",
-            json(&sparksmith_parts_contract::collab::CollabPresence {
+            json(&sparksmith_hub_contract::collab::CollabPresence {
                 session_id: "sess-1".into(),
                 display_name: "Maker".into(),
-                role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                role: sparksmith_hub_contract::collab::CollabRole::Owner,
                 workspace: Some("layout".into()),
                 cursor_nm: Some([12_500_000, -4_000_000]),
                 selection: vec!["R1".into()],
                 updated_at: 1_765_200_100,
+            }),
+        ),
+        (
+            "workspace-summary.json",
+            json(&sparksmith_hub_contract::review::WorkspaceSummary {
+                project: project.clone(),
+                visibility: Visibility::Private,
+                licence: Some(Spdx::parse("MIT").ok_or("licence")?),
+                role: sparksmith_hub_contract::review::WorkspaceRole::Owner,
+                latest: Some(owned(&latest)?),
+                revisions: 4,
+                open_notes: 2,
+                total_notes: 5,
+                docs: 1,
+                latest_reviews: sparksmith_hub_contract::review::WorkspaceReviewCounts {
+                    approved: 1,
+                    changes_requested: 0,
+                },
+            }),
+        ),
+        (
+            "project-note.json",
+            json(&sparksmith_hub_contract::review::ProjectNote {
+                id: 1,
+                revision_sha: Some(latest.sha256),
+                view: sparksmith_hub_contract::review::NoteView::Layout,
+                x_nm: Some(12_500_000),
+                y_nm: Some(-4_200_000),
+                layer: Some("F.Cu".into()),
+                refdes: Some("U1".into()),
+                status: sparksmith_hub_contract::review::NoteStatus::Open,
+                author_email: "alice@company-b.com".into(),
+                body: "Move U1 decoupling cap C4 closer to pin 3.".into(),
+                created_at: 1_765_200_100,
+                updated_at: 1_765_200_100,
+                resolved_at: None,
+                replies: vec![sparksmith_hub_contract::review::NoteReply {
+                    id: 1,
+                    author_email: "bob@acme.com".into(),
+                    body: "Moved C4 within 1.2 mm of pin 3.".into(),
+                    created_at: 1_765_200_200,
+                }],
+            }),
+        ),
+        (
+            "revision-review.json",
+            json(&sparksmith_hub_contract::review::RevisionReview {
+                id: 1,
+                revision_sha: latest.sha256,
+                reviewer_email: "alice@company-b.com".into(),
+                discipline: sparksmith_hub_contract::review::ReviewDiscipline::Ee,
+                decision: sparksmith_hub_contract::review::ReviewDecision::Approved,
+                summary: "Power tree and 90-ohm USB pair verified.".into(),
+                created_at: 1_765_200_300,
+            }),
+        ),
+        (
+            "research-doc.json",
+            json(&sparksmith_hub_contract::review::ResearchDoc {
+                id: 1,
+                slug: "power-tree".into(),
+                title: "Power Tree Bring-Up".into(),
+                body_md: "# Power Tree\n\nAll rails nominal.\n".into(),
+                author_email: "bob@acme.com".into(),
+                created_at: 1_765_200_100,
+                updated_at: 1_765_200_400,
+                assets: vec![sparksmith_hub_contract::review::DocAsset {
+                    id: 7,
+                    hash: latest.sha256,
+                    filename: "report.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    bytes: 4096,
+                    created_at: 1_765_200_400,
+                }],
+            }),
+        ),
+        (
+            "org-detail.json",
+            json(&sparksmith_hub_contract::org::OrgDetailReply {
+                org: sparksmith_hub_contract::org::OrgSummary {
+                    id: 1,
+                    slug: "acme-hw".into(),
+                    name: "Acme Hardware".into(),
+                    role: sparksmith_hub_contract::review::WorkspaceRole::Owner,
+                    seats: 3,
+                    editor_seats_limit: 9,
+                    editor_seats_used: 2,
+                    program_count: 1,
+                    member_count: 2,
+                    created_at: 1_765_100_000,
+                },
+                members: vec![sparksmith_hub_contract::org::MemberRow {
+                    id: 1,
+                    email: "alice@company-b.com".into(),
+                    account_id: Some("acct_1".into()),
+                    display_name: Some("Alice".into()),
+                    role: sparksmith_hub_contract::review::WorkspaceRole::Reviewer,
+                    created_at: 1_765_100_100,
+                    accepted_at: Some(1_765_100_200),
+                }],
+                programs: vec![sparksmith_hub_contract::org::ProgramSummary {
+                    id: 1,
+                    slug: "drone-v2".into(),
+                    name: "Drone v2".into(),
+                    description: "Flight controller and ESC assembly.".into(),
+                    board_count: 2,
+                    doc_count: 1,
+                    member_count: 2,
+                    updated_at: 1_765_200_500,
+                }],
+            }),
+        ),
+        (
+            "program-detail.json",
+            json(&sparksmith_hub_contract::org::ProgramDetail {
+                org: sparksmith_hub_contract::org::ProgramOrgRef {
+                    id: 1,
+                    slug: "acme-hw".into(),
+                    name: "Acme Hardware".into(),
+                },
+                program: sparksmith_hub_contract::org::ProgramHeader {
+                    id: 1,
+                    slug: "drone-v2".into(),
+                    name: "Drone v2".into(),
+                    description: "Flight controller and ESC assembly.".into(),
+                    role: sparksmith_hub_contract::review::WorkspaceRole::Owner,
+                },
+                boards: vec![sparksmith_hub_contract::org::ProgramBoard {
+                    project: project.clone(),
+                    board_role: "Main Controller".into(),
+                    quantity_per_unit: 1,
+                    visibility: Visibility::Private,
+                    latest_sha256: Some(latest.sha256),
+                    latest_uploaded_at: Some(1_765_200_000),
+                    revisions: 3,
+                    open_notes: 1,
+                    approved_reviews: 1,
+                }],
+                members: vec![sparksmith_hub_contract::org::MemberRow {
+                    id: 1,
+                    email: "alice@company-b.com".into(),
+                    account_id: Some("acct_1".into()),
+                    display_name: Some("Alice".into()),
+                    role: sparksmith_hub_contract::review::WorkspaceRole::Reviewer,
+                    created_at: 1_765_100_100,
+                    accepted_at: Some(1_765_100_200),
+                }],
+                docs: vec![sparksmith_hub_contract::review::ResearchDocSummary {
+                    id: 1,
+                    slug: "power-tree".into(),
+                    title: "Power Tree Bring-Up".into(),
+                    author_email: "bob@acme.com".into(),
+                    created_at: 1_765_200_100,
+                    updated_at: 1_765_200_400,
+                    asset_count: 1,
+                }],
+            }),
+        ),
+        (
+            "rolled-up-bom.json",
+            json(&sparksmith_hub_contract::org::RolledUpBom {
+                program: "drone-v2".into(),
+                boards_included: 2,
+                unique_lines: 1,
+                total_fitted_parts: 6,
+                lines: vec![sparksmith_hub_contract::org::RolledUpBomLine {
+                    key: "passives/r-10k-0402".into(),
+                    part: Some("passives/r-10k-0402".into()),
+                    summary: "10k 1% 0402".into(),
+                    fitted: true,
+                    total_quantity: 6,
+                    boards: vec![sparksmith_hub_contract::org::RolledUpBomBoard {
+                        project: "maker/blinky".into(),
+                        board_role: "Main Controller".into(),
+                        quantity_per_unit: 1,
+                        board_quantity: 2,
+                        designators: vec!["R1".into(), "R2".into()],
+                    }],
+                }],
+            }),
+        ),
+        (
+            "account-ai-prefs.json",
+            json(&sparksmith_hub_contract::ai::AccountAiPreferences {
+                ai_mode: sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
+            }),
+        ),
+        (
+            "project-ai-prefs.json",
+            json(&sparksmith_hub_contract::ai::ProjectAiPreferences {
+                project_ai_mode: Some(sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign),
+                effective_ai_mode: sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign,
+                locked_sovereign: true,
+                can_edit: true,
             }),
         ),
     ];
@@ -1072,8 +1266,15 @@ fn publishing_vectors(
         id: id.clone(),
         version,
     };
+    let doc_slug = sparksmith_hub_contract::review::DocSlug::parse("power-tree")
+        .ok_or("doc slug")?;
+    let org_slug = sparksmith_hub_contract::org::OrgSlug::parse("acme-hw").ok_or("org slug")?;
+    let prog_slug =
+        sparksmith_hub_contract::org::ProgramSlug::parse("drone-v2").ok_or("program slug")?;
     let routes = vec![
         Route::AccountAi,
+        Route::AccountAiPreferences,
+        Route::UpdateAccountAiPreferences,
         Route::SearchAi,
         Route::SearchNl,
         Route::Publisher,
@@ -1089,9 +1290,9 @@ fn publishing_vectors(
         Route::Review(entry.clone()),
         Route::ModeratePart(id),
         Route::ModerateProject(project.clone()),
-        Route::PublicProjects(sparksmith_parts_contract::project::PublicProjectsQuery {
+        Route::PublicProjects(sparksmith_hub_contract::project::PublicProjectsQuery {
             page,
-            sort: sparksmith_parts_contract::project::ProjectSort::Updated,
+            sort: sparksmith_hub_contract::project::ProjectSort::Updated,
         }),
         Route::MyProjects(page),
         Route::CollabJoin(project.clone()),
@@ -1103,6 +1304,50 @@ fn publishing_vectors(
         Route::ProjectVisibility(project.clone()),
         Route::ProjectFile(project.clone(), latest.sha256),
         Route::DeleteProject(project.clone()),
+        Route::ProjectWorkspace(project.clone()),
+        Route::ProjectNotes(project.clone(), None),
+        Route::ProjectNotes(
+            project.clone(),
+            Some(sparksmith_hub_contract::review::NoteStatusFilter::Open),
+        ),
+        Route::CreateProjectNote(project.clone()),
+        Route::CreateNoteReply(project.clone(), 1),
+        Route::UpdateNoteStatus(project.clone(), 1),
+        Route::DeleteProjectNote(project.clone(), 1),
+        Route::RevisionReviews(project.clone(), latest.sha256),
+        Route::CreateRevisionReview(project.clone(), latest.sha256),
+        Route::ProjectDocs(project.clone()),
+        Route::ProjectDoc(project.clone(), doc_slug.clone()),
+        Route::UpsertProjectDoc(project.clone(), doc_slug.clone()),
+        Route::DeleteProjectDoc(project.clone(), doc_slug.clone()),
+        Route::UploadProjectDocAsset(project.clone(), doc_slug.clone()),
+        Route::DownloadProjectDocAsset(project.clone(), doc_slug.clone(), 7),
+        Route::ProjectAiPreferences(project.clone()),
+        Route::UpdateProjectAiPreferences(project.clone()),
+        Route::Orgs,
+        Route::CreateOrg,
+        Route::OrgDetail(org_slug.clone()),
+        Route::InviteOrgMember(org_slug.clone()),
+        Route::RemoveOrgMember(org_slug.clone(), 1),
+        Route::CreateProgram(org_slug.clone()),
+        Route::ProgramDetail(org_slug.clone(), prog_slug.clone()),
+        Route::AddProgramProject(org_slug.clone(), prog_slug.clone()),
+        Route::RemoveProgramProject(org_slug.clone(), prog_slug.clone(), project.clone()),
+        Route::InviteProgramMember(org_slug.clone(), prog_slug.clone()),
+        Route::RemoveProgramMember(org_slug.clone(), prog_slug.clone(), 1),
+        Route::ProgramBom(
+            org_slug.clone(),
+            prog_slug.clone(),
+            sparksmith_hub_contract::org::BomFormat::Json,
+        ),
+        Route::ProgramBom(
+            org_slug.clone(),
+            prog_slug.clone(),
+            sparksmith_hub_contract::org::BomFormat::Csv,
+        ),
+        Route::ProgramDoc(org_slug.clone(), prog_slug.clone(), doc_slug.clone()),
+        Route::UpsertProgramDoc(org_slug.clone(), prog_slug.clone(), doc_slug.clone()),
+        Route::DeleteProgramDoc(org_slug, prog_slug, doc_slug),
         Route::Share(project.clone()),
         Route::ShareFile(project.clone(), ShareFile::Model),
         Route::ShareFile(project, ShareFile::Project),
@@ -1116,8 +1361,12 @@ fn publishing_vectors(
         line("GET", "/v1/search/ai"),
         line("GET", "/v1/search/nl"),
         line("POST", "/v1/account/ai"),
+        line("POST", "/v1/account/ai/preferences"),
         line("POST", "/v1/projects"),
         line("GET", "/v1/projects?sort=popular"),
+        line("GET", "/v1/projects/maker/blinky/notes?status=archived"),
+        line("GET", "/v1/orgs/acme-hw/programs/drone-v2/bom?format=xml"),
+        line("DELETE", "/v1/orgs"),
         line("GET", "/v1/projects/maker/blinky/collab"),
         line("POST", "/v1/projects/maker/blinky/collab/ws"),
         line(
@@ -1161,8 +1410,8 @@ fn publishing_vectors(
 /// `SPARKSMITH_BLESS=1` to rewrite them after a deliberate change.
 #[test]
 fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
-    use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest};
-    use sparksmith_parts_contract::vectors;
+    use sparksmith_hub_contract::account::{DeviceCodeRequest, DeviceTokenRequest};
+    use sparksmith_hub_contract::vectors;
     let registry = registry()?;
     let root = registry.bundle.root;
     let search = Route::Search(SearchQuery {
@@ -1249,7 +1498,7 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
         ("cases.json", serde_json::to_vec_pretty(&cases)?),
     ];
     files.extend(publishing.files);
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../parts-contract/vectors");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hub-contract/vectors");
     let bless = std::env::var_os("SPARKSMITH_BLESS").is_some();
     for (name, written) in files {
         if bless {
@@ -1269,8 +1518,8 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
 /// asked over its socket as a server's own test-suite would.
 #[test]
 fn the_fixture_registry_passes_the_contracts_conformance_test() -> TestResult {
-    use sparksmith_parts_contract::conformance::{self, Expected, Outcome, Setup};
-    use sparksmith_parts_contract::route::Method;
+    use sparksmith_hub_contract::conformance::{self, Expected, Outcome, Setup};
+    use sparksmith_hub_contract::route::Method;
     let registry = registry()?;
     registry.needs_account.store(true, Ordering::SeqCst);
     if let Ok(mut tokens) = registry.tokens.lock() {
@@ -2239,9 +2488,9 @@ fn registry_diagnostics_redact_device_codes_and_bearers_in_memory() -> TestResul
 
 #[test]
 fn client_lists_public_projects_and_runs_nl_search() -> TestResult {
-    use sparksmith_parts_contract::ai::SearchNlRequest;
-    use sparksmith_parts_contract::project::{ProjectSort, PublicProjectsQuery, ShareFile};
-    use sparksmith_parts_contract::publish::Page;
+    use sparksmith_hub_contract::ai::SearchNlRequest;
+    use sparksmith_hub_contract::project::{ProjectSort, PublicProjectsQuery, ShareFile};
+    use sparksmith_hub_contract::publish::Page;
 
     let registry = self::registry()?;
     let base = serve(registry)?;

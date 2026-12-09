@@ -33,15 +33,15 @@ use sparksmith_core::library::Drafts;
 use sparksmith_core::library::bundle::{Bundle, SourceRevision};
 use sparksmith_core::model::{NewBoard, Project};
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
-use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
-use sparksmith_parts_contract::ai::decode_search_nl;
-pub use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
-use sparksmith_parts_contract::documents::{self as wire, Index as RegistryIndex};
-use sparksmith_parts_contract::limits::MAX_CATALOG_BYTES;
-use sparksmith_parts_contract::project::{PublicProjectsQuery, PublicProjectsReply};
-use sparksmith_parts_contract::publish::PublisherSlug;
-use sparksmith_parts_contract::route::{Route, SearchQuery};
-use sparksmith_parts_contract::status::{self, ErrorBody};
+use sparksmith_hub_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
+use sparksmith_hub_contract::ai::decode_search_nl;
+pub use sparksmith_hub_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
+use sparksmith_hub_contract::documents::{self as wire, Index as RegistryIndex};
+use sparksmith_hub_contract::limits::MAX_CATALOG_BYTES;
+use sparksmith_hub_contract::project::{PublicProjectsQuery, PublicProjectsReply};
+use sparksmith_hub_contract::publish::PublisherSlug;
+use sparksmith_hub_contract::route::{Route, SearchQuery};
+use sparksmith_hub_contract::status::{self, ErrorBody};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -614,7 +614,7 @@ impl RegistryClient {
                 let mine = self.private_search(text, limit, offset)?;
                 let wire: wire::SearchReply<Hit> =
                     wire::decode_search(&bytes).map_err(|e| match e {
-                        sparksmith_parts_contract::Error::Unreadable(e) => {
+                        sparksmith_hub_contract::Error::Unreadable(e) => {
                             format!("the registry's search reply is unreadable: {e}")
                         }
                         other => other.to_string(),
@@ -668,7 +668,7 @@ impl RegistryClient {
         }
         let mut decoded: SearchNlReply<Hit> =
             decode_search_nl(&reply.bytes).map_err(|e| match e {
-                sparksmith_parts_contract::Error::Unreadable(e) => {
+                sparksmith_hub_contract::Error::Unreadable(e) => {
                     format!("the registry's natural-language search reply is unreadable: {e}")
                 }
                 other => other.to_string(),
@@ -725,7 +725,7 @@ impl RegistryClient {
             return Err(self.refusal(&reply));
         }
         let decoded: SearchNlReply<Hit> = decode_search_nl(&reply.bytes).map_err(|e| match e {
-            sparksmith_parts_contract::Error::Unreadable(e) => {
+            sparksmith_hub_contract::Error::Unreadable(e) => {
                 format!("the registry's natural-language search reply is unreadable: {e}")
             }
             other => other.to_string(),
@@ -769,9 +769,9 @@ impl RegistryClient {
         let bytes = self
             .get(&route, self.silence(|n| n.search))
             .map_err(String::from)?;
-        let reply: PublicProjectsReply = sparksmith_parts_contract::decode_reply(&route, &bytes)
+        let reply: PublicProjectsReply = sparksmith_hub_contract::decode_reply(&route, &bytes)
             .map_err(|e| match e {
-                sparksmith_parts_contract::Error::Unreadable(e) => {
+                sparksmith_hub_contract::Error::Unreadable(e) => {
                     format!("the registry's public projects reply is unreadable: {e}")
                 }
                 other => other.to_string(),
@@ -851,7 +851,7 @@ impl RegistryClient {
         }
         let bytes = self.download(&Route::Bundle(root), self.silence(|n| n.download))?;
         let bundle: Bundle = wire::decode_bundle(&bytes).map_err(|e| match e {
-            sparksmith_parts_contract::Error::Unreadable(_) => {
+            sparksmith_hub_contract::Error::Unreadable(_) => {
                 "the registry's bundle is unreadable".to_owned()
             }
             other => other.to_string(),
@@ -1034,12 +1034,12 @@ impl OnlineSource for RegistryClient {
     }
     fn set_visibility(
         &self,
-        id: &sparksmith_parts_contract::publish::EntryId,
-        visibility: sparksmith_parts_contract::publish::Visibility,
+        id: &sparksmith_hub_contract::publish::EntryId,
+        visibility: sparksmith_hub_contract::publish::Visibility,
     ) -> Result<(), String> {
         RegistryClient::set_visibility(self, id, visibility)
     }
-    fn withdraw(&self, id: &sparksmith_parts_contract::publish::EntryId) -> Result<(), String> {
+    fn withdraw(&self, id: &sparksmith_hub_contract::publish::EntryId) -> Result<(), String> {
         RegistryClient::withdraw(self, id)
     }
 }
@@ -1488,10 +1488,10 @@ mod hub_nl_cache_tests {
     use crate::model::keys::memory::Memory;
     use sparksmith_core::catalog::{MatchTier, source_catalog};
     use sparksmith_core::ids::{DefinitionKind, DefinitionRef};
-    use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRow};
-    use sparksmith_parts_contract::documents::{ShardEntry, ShardInfo};
-    use sparksmith_parts_contract::hash::bytes_hash;
-    use sparksmith_parts_contract::version::FORMAT;
+    use sparksmith_hub_contract::ai::{SearchNlReply, SearchNlRow};
+    use sparksmith_hub_contract::documents::{ShardEntry, ShardInfo};
+    use sparksmith_hub_contract::hash::bytes_hash;
+    use sparksmith_hub_contract::version::FORMAT;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

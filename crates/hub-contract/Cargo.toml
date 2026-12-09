@@ -1,6 +1,6 @@
 [package]
-name = "sparksmith-parts-contract"
-description = "The wire contract between Sparksmith and an online parts library: routes, documents, limits, hashes and account sign-in"
+name = "sparksmith-hub-contract"
+description = "The wire contract between Sparksmith and Sparksmith Hub: routes, documents, board review, organizations, programs, AI privacy, limits, hashes and account sign-in"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

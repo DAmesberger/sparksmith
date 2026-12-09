@@ -648,15 +648,15 @@ impl LocalIdLease {
         Self { next: start, end }
     }
 
-    pub const fn from_contract(lease: sparksmith_parts_contract::collab::IdLease) -> Self {
+    pub const fn from_contract(lease: sparksmith_hub_contract::collab::IdLease) -> Self {
         Self {
             next: lease.start,
             end: lease.end,
         }
     }
 
-    pub const fn to_contract(self) -> sparksmith_parts_contract::collab::IdLease {
-        sparksmith_parts_contract::collab::IdLease {
+    pub const fn to_contract(self) -> sparksmith_hub_contract::collab::IdLease {
+        sparksmith_hub_contract::collab::IdLease {
             start: self.next,
             end: self.end,
         }

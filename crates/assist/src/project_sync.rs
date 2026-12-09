@@ -11,37 +11,37 @@ use crate::model::Endpoint;
 use crate::model::keys::Secret;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::Project;
-use sparksmith_parts_contract::account::Account;
-use sparksmith_parts_contract::hash::{base64_encode, bytes_hash};
-use sparksmith_parts_contract::ids::ContentHash;
-use sparksmith_parts_contract::limits::{
+use sparksmith_hub_contract::account::Account;
+use sparksmith_hub_contract::hash::{base64_encode, bytes_hash};
+use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::limits::{
     MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_MACHINE,
     MAX_PROJECT_BYTES,
 };
-use sparksmith_parts_contract::project::{
+use sparksmith_hub_contract::project::{
     BOM_FORMAT, Bom, BomLine, BomValue, OwnerRevision, Previews, ProjectList, ProjectRef,
     ProjectUpload, PublicProjectRow, PublicProjectsQuery, PublicProjectsReply, RemixOf,
     RevisionList, ShareFile, SharePage,
 };
-use sparksmith_parts_contract::publish::{
+use sparksmith_hub_contract::publish::{
     EntryName, Page, PublisherSlug, Spdx, Text, Visibility, VisibilityRequest,
 };
-use sparksmith_parts_contract::route::Route;
-use sparksmith_parts_contract::status::{ErrorBody, codes};
+use sparksmith_hub_contract::route::Route;
+use sparksmith_hub_contract::status::{ErrorBody, codes};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use sparksmith_parts_contract::account::{Account as SyncAccount, PlanLimits};
-pub use sparksmith_parts_contract::ids::ContentHash as SyncHash;
-pub use sparksmith_parts_contract::project::{
+pub use sparksmith_hub_contract::account::{Account as SyncAccount, PlanLimits};
+pub use sparksmith_hub_contract::ids::ContentHash as SyncHash;
+pub use sparksmith_hub_contract::project::{
     OwnerRevision as SyncOwnerRevision, ProjectList as SyncProjectList,
     ProjectRef as SyncProjectRef, ProjectRow as SyncProjectRow, ProjectSort as SyncProjectSort,
     PublicProjectRow as SyncPublicProjectRow, PublicProjectsQuery as SyncPublicProjectsQuery,
     PublicProjectsReply as SyncPublicProjectsReply, RemixOf as SyncRemixOf,
     RevisionList as SyncRevisionList, ShareFile as SyncShareFile, SharePage as SyncSharePage,
 };
-pub use sparksmith_parts_contract::publish::{
+pub use sparksmith_hub_contract::publish::{
     EntryName as SyncEntryName, Page as SyncPage, PublisherSlug as SyncPublisherSlug,
     Spdx as SyncSpdx, Visibility as SyncVisibility,
 };
@@ -744,7 +744,7 @@ pub fn fetch_public_projects(
         route.max_reply(),
         DEFAULT_SYNC_TIMEOUT,
     )?;
-    let reply: PublicProjectsReply = sparksmith_parts_contract::decode_reply(&route, &raw)
+    let reply: PublicProjectsReply = sparksmith_hub_contract::decode_reply(&route, &raw)
         .map_err(|e| SyncError::Http(format!("invalid public projects reply: {e}")))?;
     reply
         .check()
@@ -761,7 +761,7 @@ pub fn fetch_share_page(registry_url: &str, project: &ProjectRef) -> Result<Shar
         route.max_reply(),
         DEFAULT_SYNC_TIMEOUT,
     )?;
-    sparksmith_parts_contract::decode_reply(&route, &raw)
+    sparksmith_hub_contract::decode_reply(&route, &raw)
         .map_err(|e| SyncError::Http(format!("invalid share page reply: {e}")))
 }
 

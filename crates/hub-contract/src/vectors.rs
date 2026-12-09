@@ -58,6 +58,18 @@ pub const COLLAB_JOIN_REQUEST: &[u8] = include_bytes!("../vectors/collab-join-re
 pub const COLLAB_JOIN: &[u8] = include_bytes!("../vectors/collab-join.json");
 pub const COLLAB_OP: &[u8] = include_bytes!("../vectors/collab-op.json");
 pub const COLLAB_PRESENCE: &[u8] = include_bytes!("../vectors/collab-presence.json");
+/// Phase B board review workspace, spatial note, revision review and research doc (1.8).
+pub const WORKSPACE_SUMMARY: &[u8] = include_bytes!("../vectors/workspace-summary.json");
+pub const PROJECT_NOTE: &[u8] = include_bytes!("../vectors/project-note.json");
+pub const REVISION_REVIEW: &[u8] = include_bytes!("../vectors/revision-review.json");
+pub const RESEARCH_DOC: &[u8] = include_bytes!("../vectors/research-doc.json");
+/// Phase C org detail, multi-PCB program detail and rolled-up BOM (1.8).
+pub const ORG_DETAIL: &[u8] = include_bytes!("../vectors/org-detail.json");
+pub const PROGRAM_DETAIL: &[u8] = include_bytes!("../vectors/program-detail.json");
+pub const ROLLED_UP_BOM: &[u8] = include_bytes!("../vectors/rolled-up-bom.json");
+/// Per-account and per-project AI privacy preferences (1.8).
+pub const ACCOUNT_AI_PREFS: &[u8] = include_bytes!("../vectors/account-ai-prefs.json");
+pub const PROJECT_AI_PREFS: &[u8] = include_bytes!("../vectors/project-ai-prefs.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

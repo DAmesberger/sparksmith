@@ -39,6 +39,8 @@ pub mod engine;
 pub mod fixtures;
 pub mod harness;
 pub mod http;
+pub mod hub_org;
+pub mod hub_review;
 pub mod legacy;
 pub mod model;
 pub mod pins;

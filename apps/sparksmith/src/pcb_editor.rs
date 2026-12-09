@@ -2793,6 +2793,9 @@ impl PcbEditor {
             blocks::name_move(ui.ctx(), project, id, &turn);
             operation = Some(Operation::Block(turn.command(id)));
         }
+        crate::review_pins_ui::paint_layout_review_pins(ui, &painter, surface, |x_nm, y_nm| {
+            view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
+        });
         if let Some(pill) = self.pills(ui, rect, project) {
             operation = Some(pill);
         }

@@ -1,6 +1,6 @@
-# Parts contract
+# Hub contract
 
-`crates/parts-contract` (package `sparksmith-parts-contract`) is the wire contract between Sparksmith and an online parts library: what the client (`sparksmith_assist::registry`, the mirror in `sparksmith_io::registry_mirror`) and a server both build against, so each route, document, limit and hash is written once. The client and the test registry in `crates/assist/src/registry_tests.rs` use it; neither defines a wire shape of its own.
+`crates/hub-contract` (package `sparksmith-hub-contract`) is the wire contract between Sparksmith and Sparksmith Hub: what the client (`sparksmith_assist::registry`, `sparksmith_assist::hub_review`, `sparksmith_assist::hub_org`, the mirror in `sparksmith_io::registry_mirror`) and a server both build against, so each route, document, limit and hash is written once. The client and the test registry in `crates/assist/src/registry_tests.rs` use it; neither defines a wire shape of its own.
 
 It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no clock, no async, and it builds for wasm (`cargo xtask wasm`). It depends on `serde`, `serde_json`, `sha2` and `ed25519-dalek` (verification only; `schemars` behind the `schema` feature, which the core turns on). The core takes its plain shared types from it (library, lineage and revision ids, `SourceRevision`, `ContentHash`, `Hidden`, the hashes and base64 of assets, the bundle and search bounds, entry ids, versions, licences and keys), so a server links the editor only if it searches or checks parts itself (`catalog::Index`, `validate_bundle`, the entry manifest).
 
@@ -8,12 +8,14 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 7 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI, 5 project visibility changes, 6 project remixes, 7 public project showcase, connected hybrid natural-language search, additive plan/AI/shard fields and cooperative editing rooms), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 8 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI, 5 project visibility changes, 6 project remixes, 7 public project showcase, connected hybrid natural-language search, additive plan/AI/shard fields and cooperative editing rooms, 8 Phase B board review workspaces, spatial notes, revision sign-offs, research docs + CAS assets, Phase C organizations, multi-PCB programs, rolled-up BOM and per-account/per-project AI privacy modes), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards (with optional `category` and `aliases` on `ShardEntry` since 1.7), search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
 | `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data; since 1.7 `collab_rooms`, `collab_editors`, `collab_guest_links`, `nl_search_per_month`), publisher and usage, bearer headers |
-| `ai` | the account's AI credit, search with AI (since 1.7 `semantic`, `included_per_month`, `included_remaining` on `AiSearchInfo`) and connected natural-language search (`POST /v1/search/nl`), money in nano-euros |
+| `ai` | the account's AI credit, search with AI (since 1.7 `semantic`, `included_per_month`, `included_remaining` on `AiSearchInfo`), connected natural-language search (`POST /v1/search/nl`), and per-account / per-project AI privacy mode preferences (`eu-sovereign`, `eu-hybrid`, `frontier`, since 1.8), money in nano-euros |
 | `collab` | cooperative editing rooms, distinct participant roles (`CollabRole`), disjoint `IdLease`, op envelopes, live presence and CAS binary assets (since 1.7) |
+| `review` | Phase B board review workspaces (`WorkspaceRole`, `WorkspaceSummary`), spatial review notes and replies, formal discipline revision sign-offs, and Markdown research docs with CAS attachments (since 1.8) |
+| `org` | Phase C organizations, per-seat billing counts, multi-PCB programs, cross-company program members, and rolled-up multi-board BOM JSON/CSV (since 1.8) |
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
 | `project` | project revision uploads with their previews, the owner's revision history and project list, the typed BOM, the share page and its files |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
@@ -132,7 +134,7 @@ A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of 
 
 ## Example documents and the conformance test
 
-`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal, an empty account shard, a publisher key list, the AI credit and search-with-AI documents, a no-credit refusal and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
+`crates/hub-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project, review, org, AI privacy and report document, the removal tombstone, a private-allowance refusal, an empty account shard, a publisher key list, the AI credit and search-with-AI documents, a no-credit refusal and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
 
 `conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, the publishing routes' refusal without a sign-in, the account's parts, private shard, publisher keys and projects, the admin routes' refusal without a role, an unknown share page, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
 
@@ -141,7 +143,7 @@ A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of 
 A server outside this repository adds it as a git dependency at a reviewed revision:
 
 ```toml
-sparksmith-parts-contract = { git = "https://github.com/DAmesberger/sparksmith", rev = "<commit>" }
+sparksmith-hub-contract = { git = "https://github.com/DAmesberger/sparksmith", rev = "<commit>" }
 ```
 
 with `features = ["test-fixtures"]` under `[dev-dependencies]` for the vectors and the conformance test. Publishing it to crates.io is a later choice.

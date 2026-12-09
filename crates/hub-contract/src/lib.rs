@@ -1,6 +1,6 @@
-//! The wire contract between Sparksmith and an online parts library: what
+//! The wire contract between Sparksmith and Sparksmith Hub: what
 //! the client and the server both build against, so that each shape, limit
-//! and hash is written once (`docs/parts-contract.md`).
+//! and hash is written once (`docs/hub-contract.md`).
 //!
 //! Nothing here does I/O, opens a connection, reads a clock or waits. The
 //! documents a library's parts are made of (a catalog, a search hit, a
@@ -14,8 +14,10 @@
 //! | [`route`] | every route: method, path, query, sign-in, limits, caching |
 //! | [`documents`] | index, shard, search reply, bundle reply |
 //! | [`account`] | device sign-in, account, token, role, plan (data) and its limits |
-//! | [`ai`] | AI credit, search with AI and natural-language search |
+//! | [`ai`] | AI credit, search with AI, natural-language search, and AI privacy preferences |
 //! | [`collab`] | cooperative editing rooms, operations, presence and CAS assets |
+//! | [`review`] | Phase B board review workspaces, spatial notes, sign-offs, research docs & CAS assets |
+//! | [`org`] | Phase C organizations, multi-PCB programs, members and rolled-up BOM |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | project revisions, previews, BOM, share page |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
@@ -34,8 +36,10 @@ pub mod ids;
 pub mod legal;
 pub mod library;
 pub mod limits;
+pub mod org;
 pub mod project;
 pub mod publish;
+pub mod review;
 pub mod route;
 pub mod sign;
 pub mod status;

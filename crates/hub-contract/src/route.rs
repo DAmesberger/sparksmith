@@ -3,18 +3,23 @@
 use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
-    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_COLLAB_ASSET_BYTES,
-    MAX_EXPORT_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES,
-    MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES,
-    MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
+    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_BUNDLE_BYTES,
+    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES,
+    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
+    MAX_REPORT_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
+    MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
+use crate::org::{BomFormat, OrgSlug, ProgramSlug};
 use crate::project::{ProjectRef, ProjectSort, PublicProjectsQuery, ShareFile};
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
+use crate::review::{DocSlug, NoteStatusFilter};
 use crate::sign::Ed25519Key;
 
 /// The media type of every request and reply body but the files a
 /// [`Route::reply_media_type`] names.
 pub const MEDIA_TYPE: &str = "application/json";
+/// The media type of a rolled-up program BOM CSV reply.
+pub const CSV_MEDIA_TYPE: &str = "text/csv; charset=utf-8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -205,6 +210,113 @@ pub enum Route {
     /// and 404 to anyone else, with `Cache-Control: private, no-store`. Its
     /// trust and previews may change after review, so it is revalidated.
     Manifest(EntryRef),
+
+    // Phase B — Board Review Workspace (1.8).
+
+    /// `GET /v1/projects/{publisher}/{project}/workspace`:
+    /// [`crate::review::WorkspaceSummary`] (1.8).
+    ProjectWorkspace(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/notes[?status=open|resolved|all]`:
+    /// [`crate::review::ProjectNotesReply`] (1.8).
+    ProjectNotes(ProjectRef, Option<NoteStatusFilter>),
+    /// `POST /v1/projects/{publisher}/{project}/notes`:
+    /// [`crate::review::CreateNoteRequest`], replies
+    /// [`crate::review::ProjectNoteReply`] (1.8).
+    CreateProjectNote(ProjectRef),
+    /// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies`:
+    /// [`crate::review::CreateNoteReplyRequest`], replies
+    /// [`crate::review::NoteReplyEnvelope`] (1.8).
+    CreateNoteReply(ProjectRef, u64),
+    /// `POST /v1/projects/{publisher}/{project}/notes/{id}/status`:
+    /// [`crate::review::UpdateNoteStatusRequest`], replies
+    /// [`crate::review::NoteStatusReply`] (1.8).
+    UpdateNoteStatus(ProjectRef, u64),
+    /// `DELETE /v1/projects/{publisher}/{project}/notes/{id}`: 204 No Content (1.8).
+    DeleteProjectNote(ProjectRef, u64),
+    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`:
+    /// [`crate::review::RevisionReviewsReply`] (1.8).
+    RevisionReviews(ProjectRef, ContentHash),
+    /// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`:
+    /// [`crate::review::CreateReviewRequest`], replies
+    /// [`crate::review::RevisionReviewReply`] (1.8).
+    CreateRevisionReview(ProjectRef, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}/docs`:
+    /// [`crate::review::ResearchDocsReply`] (1.8).
+    ProjectDocs(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/docs/{slug}`:
+    /// [`crate::review::ResearchDocReply`] (1.8).
+    ProjectDoc(ProjectRef, DocSlug),
+    /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}`:
+    /// [`crate::review::UpsertDocRequest`], replies
+    /// [`crate::review::ResearchDocReply`] (1.8).
+    UpsertProjectDoc(ProjectRef, DocSlug),
+    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`: 204 No Content (1.8).
+    DeleteProjectDoc(ProjectRef, DocSlug),
+    /// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets`: raw body
+    /// up to 16 MiB with `Content-Type` and `X-Filename`, replies
+    /// [`crate::review::DocAssetReply`] (1.8).
+    UploadProjectDocAsset(ProjectRef, DocSlug),
+    /// `GET /v1/projects/{publisher}/{project}/docs/{slug}/assets/{id}`: raw
+    /// bytes with `Content-Disposition: attachment` (1.8).
+    DownloadProjectDocAsset(ProjectRef, DocSlug, u64),
+
+    // Phase C — Organizations, Multi-PCB Programs & Rolled-Up BOM (1.8).
+
+    /// `GET /v1/orgs`: [`crate::org::OrgsReply`] (1.8).
+    Orgs,
+    /// `POST /v1/orgs`: [`crate::org::CreateOrgRequest`], replies
+    /// [`crate::org::OrgReply`] (1.8).
+    CreateOrg,
+    /// `GET /v1/orgs/{org}`: [`crate::org::OrgDetailReply`] (1.8).
+    OrgDetail(OrgSlug),
+    /// `POST /v1/orgs/{org}/members`: [`crate::org::InviteMemberRequest`],
+    /// replies [`crate::org::MemberReply`] (1.8).
+    InviteOrgMember(OrgSlug),
+    /// `DELETE /v1/orgs/{org}/members/{id}`: 204 No Content (1.8).
+    RemoveOrgMember(OrgSlug, u64),
+    /// `POST /v1/orgs/{org}/programs`: [`crate::org::CreateProgramRequest`],
+    /// replies [`crate::org::ProgramReply`] (1.8).
+    CreateProgram(OrgSlug),
+    /// `GET /v1/orgs/{org}/programs/{program}`: [`crate::org::ProgramDetail`] (1.8).
+    ProgramDetail(OrgSlug, ProgramSlug),
+    /// `POST /v1/orgs/{org}/programs/{program}/projects`:
+    /// [`crate::org::AddProgramProjectRequest`], replies
+    /// [`crate::org::ProgramBoardReply`] (1.8).
+    AddProgramProject(OrgSlug, ProgramSlug),
+    /// `DELETE /v1/orgs/{org}/programs/{program}/projects/{publisher}/{project}`:
+    /// 204 No Content (1.8).
+    RemoveProgramProject(OrgSlug, ProgramSlug, ProjectRef),
+    /// `POST /v1/orgs/{org}/programs/{program}/members`:
+    /// [`crate::org::InviteMemberRequest`], replies [`crate::org::MemberReply`] (1.8).
+    InviteProgramMember(OrgSlug, ProgramSlug),
+    /// `DELETE /v1/orgs/{org}/programs/{program}/members/{id}`: 204 No Content (1.8).
+    RemoveProgramMember(OrgSlug, ProgramSlug, u64),
+    /// `GET /v1/orgs/{org}/programs/{program}/bom[?format=csv]`:
+    /// [`crate::org::RolledUpBom`] JSON or CSV attachment (1.8).
+    ProgramBom(OrgSlug, ProgramSlug, BomFormat),
+    /// `GET /v1/orgs/{org}/programs/{program}/docs/{slug}`:
+    /// [`crate::review::ResearchDocReply`] (1.8).
+    ProgramDoc(OrgSlug, ProgramSlug, DocSlug),
+    /// `PUT /v1/orgs/{org}/programs/{program}/docs/{slug}`:
+    /// [`crate::review::UpsertDocRequest`], replies
+    /// [`crate::review::ResearchDocReply`] (1.8).
+    UpsertProgramDoc(OrgSlug, ProgramSlug, DocSlug),
+    /// `DELETE /v1/orgs/{org}/programs/{program}/docs/{slug}`: 204 No Content (1.8).
+    DeleteProgramDoc(OrgSlug, ProgramSlug, DocSlug),
+
+    // Account & Per-Project AI Privacy Mode Preferences (1.8).
+
+    /// `GET /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
+    AccountAiPreferences,
+    /// `PUT /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
+    UpdateAccountAiPreferences,
+    /// `GET /v1/projects/{publisher}/{project}/ai/preferences`:
+    /// [`crate::ai::ProjectAiPreferences`] (1.8).
+    ProjectAiPreferences(ProjectRef),
+    /// `PUT /v1/projects/{publisher}/{project}/ai/preferences`:
+    /// [`crate::ai::UpdateProjectAiPreferences`], replies
+    /// [`crate::ai::ProjectAiPreferences`] (1.8).
+    UpdateProjectAiPreferences(ProjectRef),
 }
 
 /// Why a request is no route of the contract.
@@ -238,9 +350,31 @@ impl Route {
             | Self::CollabJoin(_)
             | Self::UploadRevision(_)
             | Self::Notice
-            | Self::DataReport => Method::Post,
-            Self::CollabAssetPut(..) => Method::Put,
-            Self::Revoke | Self::DeleteVersion(_) | Self::DeleteProject(_) => Method::Delete,
+            | Self::DataReport
+            | Self::CreateProjectNote(_)
+            | Self::CreateNoteReply(..)
+            | Self::UpdateNoteStatus(..)
+            | Self::CreateRevisionReview(..)
+            | Self::UploadProjectDocAsset(..)
+            | Self::CreateOrg
+            | Self::InviteOrgMember(_)
+            | Self::CreateProgram(_)
+            | Self::AddProgramProject(..)
+            | Self::InviteProgramMember(..) => Method::Post,
+            Self::CollabAssetPut(..)
+            | Self::UpsertProjectDoc(..)
+            | Self::UpsertProgramDoc(..)
+            | Self::UpdateAccountAiPreferences
+            | Self::UpdateProjectAiPreferences(_) => Method::Put,
+            Self::Revoke
+            | Self::DeleteVersion(_)
+            | Self::DeleteProject(_)
+            | Self::DeleteProjectNote(..)
+            | Self::DeleteProjectDoc(..)
+            | Self::RemoveOrgMember(..)
+            | Self::RemoveProgramProject(..)
+            | Self::RemoveProgramMember(..)
+            | Self::DeleteProgramDoc(..) => Method::Delete,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -260,7 +394,20 @@ impl Route {
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Export
-            | Self::Manifest(_) => Method::Get,
+            | Self::Manifest(_)
+            | Self::ProjectWorkspace(_)
+            | Self::ProjectNotes(..)
+            | Self::RevisionReviews(..)
+            | Self::ProjectDocs(_)
+            | Self::ProjectDoc(..)
+            | Self::DownloadProjectDocAsset(..)
+            | Self::Orgs
+            | Self::OrgDetail(_)
+            | Self::ProgramDetail(..)
+            | Self::ProgramBom(..)
+            | Self::ProgramDoc(..)
+            | Self::AccountAiPreferences
+            | Self::ProjectAiPreferences(_) => Method::Get,
         }
     }
 
@@ -327,6 +474,57 @@ impl Route {
                 "/v1/entries/{}/{}/{}/manifest",
                 e.id.publisher, e.id.name, e.version
             ),
+            Self::ProjectWorkspace(p) => format!("{}/workspace", project(p)),
+            Self::ProjectNotes(p, _) | Self::CreateProjectNote(p) => {
+                format!("{}/notes", project(p))
+            }
+            Self::CreateNoteReply(p, id) => format!("{}/notes/{id}/replies", project(p)),
+            Self::UpdateNoteStatus(p, id) => format!("{}/notes/{id}/status", project(p)),
+            Self::DeleteProjectNote(p, id) => format!("{}/notes/{id}", project(p)),
+            Self::RevisionReviews(p, hash) | Self::CreateRevisionReview(p, hash) => {
+                format!("{}/revisions/{hash}/reviews", project(p))
+            }
+            Self::ProjectDocs(p) => format!("{}/docs", project(p)),
+            Self::ProjectDoc(p, slug)
+            | Self::UpsertProjectDoc(p, slug)
+            | Self::DeleteProjectDoc(p, slug) => format!("{}/docs/{slug}", project(p)),
+            Self::UploadProjectDocAsset(p, slug) => format!("{}/docs/{slug}/assets", project(p)),
+            Self::DownloadProjectDocAsset(p, slug, id) => {
+                format!("{}/docs/{slug}/assets/{id}", project(p))
+            }
+            Self::Orgs | Self::CreateOrg => "/v1/orgs".into(),
+            Self::OrgDetail(org) => format!("/v1/orgs/{org}"),
+            Self::InviteOrgMember(org) => format!("/v1/orgs/{org}/members"),
+            Self::RemoveOrgMember(org, id) => format!("/v1/orgs/{org}/members/{id}"),
+            Self::CreateProgram(org) => format!("/v1/orgs/{org}/programs"),
+            Self::ProgramDetail(org, prog) => format!("/v1/orgs/{org}/programs/{prog}"),
+            Self::AddProgramProject(org, prog) => {
+                format!("/v1/orgs/{org}/programs/{prog}/projects")
+            }
+            Self::RemoveProgramProject(org, prog, p) => {
+                format!(
+                    "/v1/orgs/{org}/programs/{prog}/projects/{}/{}",
+                    p.publisher, p.project
+                )
+            }
+            Self::InviteProgramMember(org, prog) => {
+                format!("/v1/orgs/{org}/programs/{prog}/members")
+            }
+            Self::RemoveProgramMember(org, prog, id) => {
+                format!("/v1/orgs/{org}/programs/{prog}/members/{id}")
+            }
+            Self::ProgramBom(org, prog, _) => format!("/v1/orgs/{org}/programs/{prog}/bom"),
+            Self::ProgramDoc(org, prog, slug)
+            | Self::UpsertProgramDoc(org, prog, slug)
+            | Self::DeleteProgramDoc(org, prog, slug) => {
+                format!("/v1/orgs/{org}/programs/{prog}/docs/{slug}")
+            }
+            Self::AccountAiPreferences | Self::UpdateAccountAiPreferences => {
+                "/v1/account/ai/preferences".into()
+            }
+            Self::ProjectAiPreferences(p) | Self::UpdateProjectAiPreferences(p) => {
+                format!("{}/ai/preferences", project(p))
+            }
         }
     }
 
@@ -352,6 +550,10 @@ impl Route {
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
             | Self::Revisions(_, p) => page(self.path(), p),
+            Self::ProjectNotes(_, Some(status)) => {
+                format!("{}?status={}", self.path(), status.as_str())
+            }
+            Self::ProgramBom(_, _, BomFormat::Csv) => format!("{}?format=csv", self.path()),
             _ => self.path(),
         }
     }
@@ -397,7 +599,40 @@ impl Route {
             | Self::ProjectFile(..)
             | Self::DeleteProject(_)
             | Self::DataReport
-            | Self::Export => Auth::Required,
+            | Self::Export
+            | Self::ProjectWorkspace(_)
+            | Self::ProjectNotes(..)
+            | Self::CreateProjectNote(_)
+            | Self::CreateNoteReply(..)
+            | Self::UpdateNoteStatus(..)
+            | Self::DeleteProjectNote(..)
+            | Self::RevisionReviews(..)
+            | Self::CreateRevisionReview(..)
+            | Self::ProjectDocs(_)
+            | Self::ProjectDoc(..)
+            | Self::UpsertProjectDoc(..)
+            | Self::DeleteProjectDoc(..)
+            | Self::UploadProjectDocAsset(..)
+            | Self::DownloadProjectDocAsset(..)
+            | Self::Orgs
+            | Self::CreateOrg
+            | Self::OrgDetail(_)
+            | Self::InviteOrgMember(_)
+            | Self::RemoveOrgMember(..)
+            | Self::CreateProgram(_)
+            | Self::ProgramDetail(..)
+            | Self::AddProgramProject(..)
+            | Self::RemoveProgramProject(..)
+            | Self::InviteProgramMember(..)
+            | Self::RemoveProgramMember(..)
+            | Self::ProgramBom(..)
+            | Self::ProgramDoc(..)
+            | Self::UpsertProgramDoc(..)
+            | Self::DeleteProgramDoc(..)
+            | Self::AccountAiPreferences
+            | Self::UpdateAccountAiPreferences
+            | Self::ProjectAiPreferences(_)
+            | Self::UpdateProjectAiPreferences(_) => Auth::Required,
         }
     }
 
@@ -423,9 +658,21 @@ impl Route {
             | Self::ReviewQueue(_)
             | Self::PublicProjects(_)
             | Self::MyProjects(_)
-            | Self::Revisions(..) => MAX_LIST_BYTES,
+            | Self::Revisions(..)
+            | Self::ProjectNotes(..)
+            | Self::RevisionReviews(..)
+            | Self::ProjectDocs(_)
+            | Self::ProjectDoc(..)
+            | Self::UpsertProjectDoc(..)
+            | Self::Orgs
+            | Self::OrgDetail(_)
+            | Self::ProgramDetail(..)
+            | Self::ProgramDoc(..)
+            | Self::UpsertProgramDoc(..) => MAX_LIST_BYTES,
             Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
             Self::CollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
+            Self::ProgramBom(..) => MAX_BOM_BYTES,
             Self::Share(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
@@ -453,7 +700,28 @@ impl Route {
             | Self::UploadRevision(_)
             | Self::DeleteProject(_)
             | Self::Notice
-            | Self::DataReport => MAX_ACCOUNT_BYTES,
+            | Self::DataReport
+            | Self::ProjectWorkspace(_)
+            | Self::CreateProjectNote(_)
+            | Self::CreateNoteReply(..)
+            | Self::UpdateNoteStatus(..)
+            | Self::DeleteProjectNote(..)
+            | Self::CreateRevisionReview(..)
+            | Self::DeleteProjectDoc(..)
+            | Self::UploadProjectDocAsset(..)
+            | Self::CreateOrg
+            | Self::InviteOrgMember(_)
+            | Self::RemoveOrgMember(..)
+            | Self::CreateProgram(_)
+            | Self::AddProgramProject(..)
+            | Self::RemoveProgramProject(..)
+            | Self::InviteProgramMember(..)
+            | Self::RemoveProgramMember(..)
+            | Self::DeleteProgramDoc(..)
+            | Self::AccountAiPreferences
+            | Self::UpdateAccountAiPreferences
+            | Self::ProjectAiPreferences(_)
+            | Self::UpdateProjectAiPreferences(_) => MAX_ACCOUNT_BYTES,
         }
     }
 
@@ -463,6 +731,8 @@ impl Route {
             Self::Submit => MAX_SUBMISSION_BYTES,
             Self::UploadRevision(_) => MAX_PROJECT_UPLOAD_BYTES,
             Self::CollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::UpsertProjectDoc(..) | Self::UpsertProgramDoc(..) => MAX_RESEARCH_DOC_BYTES,
+            Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
             Self::Notice | Self::DataReport => MAX_REPORT_BYTES,
             _ => match self.method() {
                 Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
@@ -491,8 +761,11 @@ impl Route {
     /// [`MEDIA_TYPE`].
     pub fn reply_media_type(&self) -> &'static str {
         match self {
-            Self::ProjectFile(..) | Self::CollabAssetGet(..) => ShareFile::Project.media_type(),
+            Self::ProjectFile(..)
+            | Self::CollabAssetGet(..)
+            | Self::DownloadProjectDocAsset(..) => ShareFile::Project.media_type(),
             Self::ShareFile(_, file) => file.media_type(),
+            Self::ProgramBom(_, _, BomFormat::Csv) => CSV_MEDIA_TYPE,
             _ => MEDIA_TYPE,
         }
     }
@@ -512,6 +785,20 @@ impl Route {
             "account" => Self::Account,
             "auth/token" => Self::Revoke,
             "account/ai" => Self::AccountAi,
+            "account/ai/preferences" => {
+                if method == Method::Put.as_str() {
+                    Self::UpdateAccountAiPreferences
+                } else {
+                    Self::AccountAiPreferences
+                }
+            }
+            "orgs" => {
+                if method == Method::Post.as_str() {
+                    Self::CreateOrg
+                } else {
+                    Self::Orgs
+                }
+            }
             "search/ai" => Self::SearchAi,
             "search/nl" => Self::SearchNl,
             "projects" => Self::PublicProjects(public_projects_query(query)?),
@@ -594,6 +881,93 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["projects", p, n, "revisions", hash] => project(p, n)
             .zip(ContentHash::parse(hash))
             .map(|(r, h)| Route::ProjectFile(r, h)),
+        ["projects", p, n, "revisions", hash, "reviews"] => {
+            project(p, n).zip(ContentHash::parse(hash)).map(|(r, h)| {
+                if method == Method::Post.as_str() {
+                    Route::CreateRevisionReview(r, h)
+                } else {
+                    Route::RevisionReviews(r, h)
+                }
+            })
+        }
+        ["projects", p, n, "workspace"] => project(p, n).map(Route::ProjectWorkspace),
+        ["projects", p, n, "notes"] => match project(p, n) {
+            Some(r) if method == Method::Post.as_str() => Some(Route::CreateProjectNote(r)),
+            Some(r) => Some(Route::ProjectNotes(r, note_status_query(query)?)),
+            None => None,
+        },
+        ["projects", p, n, "notes", id] => project(p, n)
+            .zip(id.parse::<u64>().ok())
+            .map(|(r, id)| Route::DeleteProjectNote(r, id)),
+        ["projects", p, n, "notes", id, "replies"] => project(p, n)
+            .zip(id.parse::<u64>().ok())
+            .map(|(r, id)| Route::CreateNoteReply(r, id)),
+        ["projects", p, n, "notes", id, "status"] => project(p, n)
+            .zip(id.parse::<u64>().ok())
+            .map(|(r, id)| Route::UpdateNoteStatus(r, id)),
+        ["projects", p, n, "docs"] => project(p, n).map(Route::ProjectDocs),
+        ["projects", p, n, "docs", slug] => project(p, n).zip(DocSlug::parse(slug)).map(|(r, s)| {
+            if method == Method::Put.as_str() {
+                Route::UpsertProjectDoc(r, s)
+            } else if method == Method::Delete.as_str() {
+                Route::DeleteProjectDoc(r, s)
+            } else {
+                Route::ProjectDoc(r, s)
+            }
+        }),
+        ["projects", p, n, "docs", slug, "assets"] => project(p, n)
+            .zip(DocSlug::parse(slug))
+            .map(|(r, s)| Route::UploadProjectDocAsset(r, s)),
+        ["projects", p, n, "docs", slug, "assets", id] => project(p, n)
+            .zip(DocSlug::parse(slug))
+            .zip(id.parse::<u64>().ok())
+            .map(|((r, s), id)| Route::DownloadProjectDocAsset(r, s, id)),
+        ["projects", p, n, "ai", "preferences"] => project(p, n).map(|r| {
+            if method == Method::Put.as_str() {
+                Route::UpdateProjectAiPreferences(r)
+            } else {
+                Route::ProjectAiPreferences(r)
+            }
+        }),
+        ["orgs", org] => OrgSlug::parse(org).map(Route::OrgDetail),
+        ["orgs", org, "members"] => OrgSlug::parse(org).map(Route::InviteOrgMember),
+        ["orgs", org, "members", id] => OrgSlug::parse(org)
+            .zip(id.parse::<u64>().ok())
+            .map(|(o, id)| Route::RemoveOrgMember(o, id)),
+        ["orgs", org, "programs"] => OrgSlug::parse(org).map(Route::CreateProgram),
+        ["orgs", org, "programs", prog] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .map(|(o, pr)| Route::ProgramDetail(o, pr)),
+        ["orgs", org, "programs", prog, "projects"] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .map(|(o, pr)| Route::AddProgramProject(o, pr)),
+        ["orgs", org, "programs", prog, "projects", p, n] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .zip(project(p, n))
+            .map(|((o, pr), r)| Route::RemoveProgramProject(o, pr, r)),
+        ["orgs", org, "programs", prog, "members"] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .map(|(o, pr)| Route::InviteProgramMember(o, pr)),
+        ["orgs", org, "programs", prog, "members", id] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .zip(id.parse::<u64>().ok())
+            .map(|((o, pr), id)| Route::RemoveProgramMember(o, pr, id)),
+        ["orgs", org, "programs", prog, "bom"] => match OrgSlug::parse(org).zip(ProgramSlug::parse(prog)) {
+            Some((o, pr)) => Some(Route::ProgramBom(o, pr, bom_format_query(query)?)),
+            None => None,
+        },
+        ["orgs", org, "programs", prog, "docs", slug] => OrgSlug::parse(org)
+            .zip(ProgramSlug::parse(prog))
+            .zip(DocSlug::parse(slug))
+            .map(|((o, pr), s)| {
+                if method == Method::Put.as_str() {
+                    Route::UpsertProgramDoc(o, pr, s)
+                } else if method == Method::Delete.as_str() {
+                    Route::DeleteProgramDoc(o, pr, s)
+                } else {
+                    Route::ProgramDoc(o, pr, s)
+                }
+            }),
         ["share", p, n] => project(p, n).map(Route::Share),
         ["share", p, n, file] => project(p, n)
             .zip(ShareFile::parse(file))
@@ -615,6 +989,32 @@ fn page(query: &str) -> std::result::Result<Page, Refused> {
             "limit" => out.limit = number()?,
             "offset" => out.offset = number()?,
             _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Optional `?status=open|resolved|all` filter on project notes.
+fn note_status_query(query: &str) -> std::result::Result<Option<NoteStatusFilter>, Refused> {
+    let mut out = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        if name == "status" {
+            let parsed = NoteStatusFilter::parse(value).ok_or_else(|| {
+                Refused::Invalid("status must be open, resolved, or all".into())
+            })?;
+            out = Some(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Optional `?format=json|csv` selector on rolled-up program BOM.
+fn bom_format_query(query: &str) -> std::result::Result<BomFormat, Refused> {
+    let mut out = BomFormat::Json;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        if name == "format" {
+            out = BomFormat::parse(value)
+                .ok_or_else(|| Refused::Invalid("format must be json or csv".into()))?;
         }
     }
     Ok(out)

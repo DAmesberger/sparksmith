@@ -2,7 +2,7 @@ use super::*;
 use crate::catalog::synthetic;
 use crate::ids::{DefinitionKind, DefinitionRef};
 use crate::library::import::project_bundle;
-use sparksmith_parts_contract::sign::sign_for_test;
+use sparksmith_hub_contract::sign::sign_for_test;
 
 type Fallible = std::result::Result<(), Box<dyn std::error::Error>>;
 
