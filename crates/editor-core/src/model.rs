@@ -34,8 +34,9 @@ pub use dimension::PartDimension;
 pub use fill::{Fill, Keepout};
 pub use floorplan::Floorplan;
 pub use sheet::{
-    Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle, ProjectProperties, Sheet,
-    SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
+    Bus, BusEntry, BusEntryId, BusId, BusKind, HarnessDefinition, HarnessMember,
+    HarnessMemberKind, Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle,
+    ProjectProperties, Sheet, SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
 };
 pub use stackup::{
     BarrelPlating, COPPER_UM_RANGE, CopperFoil, CopperLayer, DIELECTRIC_MM_RANGE, DK_RANGE,
@@ -705,6 +706,15 @@ pub struct Project {
     /// Sheet furniture: notes, lines and rectangles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drawings: Shared<Vec<SheetDrawing>>,
+    /// Schematic bus spines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Shared<Vec<Bus>>,
+    /// 45-degree bus entries connecting wires and labels onto bus spines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bus_entries: Shared<Vec<BusEntry>>,
+    /// Project-level named harness definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Shared<Vec<HarnessDefinition>>,
     /// Waived pre-flight findings for fabrication output.
     #[serde(default, skip_serializing_if = "production::Production::is_default")]
     pub production: production::Production,
@@ -846,6 +856,9 @@ impl Project {
             labels: Shared::default(),
             sheet_symbols: Shared::default(),
             drawings: Shared::default(),
+            buses: Shared::default(),
+            bus_entries: Shared::default(),
+            harnesses: Shared::default(),
             production: production::Production::default(),
             interface: Shared::default(),
             assembly_link: None,
@@ -925,6 +938,18 @@ impl Project {
     pub fn drawing(&self, id: Id) -> Option<&SheetDrawing> {
         by_id(&self.drawings, id, |d| d.id)
     }
+    pub fn bus(&self, id: BusId) -> Option<&Bus> {
+        by_id(&self.buses, id.0, |b| b.id.0)
+    }
+    pub fn bus_entry(&self, id: BusEntryId) -> Option<&BusEntry> {
+        by_id(&self.bus_entries, id.0, |e| e.id.0)
+    }
+    pub fn harness(&self, name: &str) -> Option<&HarnessDefinition> {
+        let target = name.to_lowercase();
+        self.harnesses
+            .iter()
+            .find(|h| h.name.to_lowercase() == target)
+    }
     pub fn placement_of(&self, instance: Id) -> Option<&Placement> {
         by_id(&self.placements, instance, |p| p.instance)
     }
@@ -990,6 +1015,9 @@ impl Project {
             && Shared::ptr_eq(&self.labels, &other.labels)
             && Shared::ptr_eq(&self.sheet_symbols, &other.sheet_symbols)
             && Shared::ptr_eq(&self.drawings, &other.drawings)
+            && Shared::ptr_eq(&self.buses, &other.buses)
+            && Shared::ptr_eq(&self.bus_entries, &other.bus_entries)
+            && Shared::ptr_eq(&self.harnesses, &other.harnesses)
             && Shared::ptr_eq(&self.nets, &other.nets)
             && self.sheets == other.sheets
             && self.library == other.library

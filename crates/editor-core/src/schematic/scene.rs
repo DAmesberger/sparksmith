@@ -13,7 +13,8 @@ use crate::library::Rotation;
 use crate::library::graphics::{PIN_TEXT_HEIGHT_MM, SYMBOL_MODULE_MM, TEXT_LINE_SPACING};
 use crate::library::{HAlign, Justify, TextMetric, VAlign};
 use crate::model::{
-    Label, LabelKind, PortShape, PowerStyle, Project, SheetItem, SheetSide, SheetSymbol,
+    Bus, BusEntry, Label, LabelKind, PortShape, PowerStyle, Project, SheetItem, SheetSide,
+    SheetSymbol,
 };
 pub use crate::schematic::PlacedText;
 use schemars::JsonSchema;
@@ -46,6 +47,10 @@ const LABEL_CLEARANCE_MM: f64 = 0.2;
 /// Stroke widths, mm.
 pub const LINE_MM: f64 = 0.2;
 pub const WIRE_MM: f64 = 0.25;
+/// Distinct thicker bus spine stroke width, mm.
+pub const BUS_MM: f64 = 0.75;
+/// 45-degree bus-entry stroke width, mm.
+pub const BUS_ENTRY_MM: f64 = 0.35;
 pub const FRAME_MM: f64 = 0.35;
 /// Page frame margins: the zone band lies between them, mm.
 pub const FRAME_OUTER_MM: f64 = 5.0;
@@ -917,6 +922,63 @@ pub fn wire_shape(path: &[super::wire_edit::Bend]) -> Shape {
     }
 }
 
+/// Resolve a bus spine (thick polyline + bus label badge) in sheet mm.
+pub fn bus(bus: &Bus) -> Drawing {
+    let mut out = Drawing::default();
+    for seg in bus.points.windows(2) {
+        out.line(seg[0].to_mm_f64(), seg[1].to_mm_f64(), BUS_MM);
+    }
+    if let (Some(a), Some(b)) = (bus.points.first(), bus.points.get(1)) {
+        let a = a.to_mm_f64();
+        let b = b.to_mm_f64();
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let badge = bus
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| bus.kind.display_name(), str::to_owned);
+        let width = (badge.chars().count().max(2) as f64) * LABEL_TEXT_MM * LABEL_METRIC.advance
+            + 2.0 * TAG_PAD_MM;
+        let half_w = width * 0.5;
+        let half_h = FLAG_HALF_MM;
+        let center = [mid[0], mid[1] + half_h + BUS_MM];
+        out.rect(
+            [center[0] - half_w, center[1] - half_h],
+            [center[0] + half_w, center[1] + half_h],
+            LINE_MM,
+        );
+        out.text(
+            badge,
+            center,
+            LABEL_TEXT_MM,
+            justify(HAlign::Center, VAlign::Middle),
+        );
+    }
+    out
+}
+
+/// Resolve a 45-degree bus entry (diagonal stub + member label) in sheet mm.
+pub fn bus_entry(entry: &BusEntry) -> Drawing {
+    let mut out = Drawing::default();
+    let a = entry.at.to_mm_f64();
+    let d = entry.delta.to_mm_f64();
+    let b = [a[0] + d[0], a[1] + d[1]];
+    out.line(a, b, BUS_ENTRY_MM);
+    let label_pos = [a[0], a[1] + LABEL_TEXT_MM * 0.6];
+    let h = if d[0] >= 0.0 {
+        HAlign::Right
+    } else {
+        HAlign::Left
+    };
+    out.text(
+        entry.member.clone(),
+        label_pos,
+        LABEL_TEXT_MM,
+        justify(h, VAlign::Bottom),
+    );
+    out
+}
+
 /// Resolve one sheet's drawing.
 pub fn sheet_scene(project: &Project, sheet: SheetId) -> SheetScene {
     sheet_scene_in(project, sheet, None)
@@ -930,6 +992,12 @@ pub fn sheet_scene_in(
     let mut items = Drawing::default();
     for drawing in project.drawings.iter().filter(|d| d.sheet == sheet) {
         items.extend(item(&drawing.item));
+    }
+    for b in project.buses.iter().filter(|b| b.sheet == sheet) {
+        items.extend(bus(b));
+    }
+    for e in project.bus_entries.iter().filter(|e| e.sheet == sheet) {
+        items.extend(bus_entry(e));
     }
     for symbol in project.sheet_symbols.iter().filter(|s| s.sheet == sheet) {
         items.extend(sheet_symbol_in(project, symbol, path));

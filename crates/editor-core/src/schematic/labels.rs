@@ -260,6 +260,9 @@ pub fn place(project: &mut Project, new: NewLabel) -> Result<Id> {
     check_name(&new.name)?;
     check_sheet(project, new.sheet)?;
     let position = new.position;
+    let bus = (!matches!(new.kind, LabelKind::Power { .. }))
+        .then(|| nets::bus::infer_bus_kind(&new.name, &project.harnesses))
+        .flatten();
     let id = project.allocate()?;
     let mut label = Label {
         id,
@@ -271,6 +274,7 @@ pub fn place(project: &mut Project, new: NewLabel) -> Result<Id> {
         // Attached to a pin, it places itself; anywhere else it stays
         // where it was put.
         manual: !matches!(new.attach, Some(WireTarget::Terminal(_))),
+        bus,
     };
     match new.attach {
         Some(WireTarget::OnWire(point)) => {
@@ -345,12 +349,27 @@ pub fn edit(
         Some(_) => project.label(id).map(|l| anchor(project, l)),
         None => None,
     };
+    let inferred_bus = if let Some(new_name) = &name {
+        let effective_kind = kind.or_else(|| project.label(id).map(|l| l.kind));
+        Some(
+            effective_kind
+                .filter(|k| !matches!(k, LabelKind::Power { .. }))
+                .and_then(|_| nets::bus::infer_bus_kind(new_name, &project.harnesses)),
+        )
+    } else if matches!(kind, Some(LabelKind::Power { .. })) {
+        Some(None)
+    } else {
+        None
+    };
     let label = label_mut(project, id)?;
     if let Some(name) = name {
         label.name = name;
     }
     if let Some(kind) = kind {
         label.kind = kind;
+    }
+    if let Some(bus) = inferred_bus {
+        label.bus = bus;
     }
     if let Some(rotation) = rotation {
         label.rotation = rotation;

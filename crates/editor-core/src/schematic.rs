@@ -24,8 +24,9 @@ use crate::library::{
     VAlign,
 };
 use crate::model::{
-    Corner, EditPolicy, LabelKind, Net, Paper, PaperOrientation, PortShape, Project,
-    ProjectProperties, SheetItem, SheetSide, SymbolOccurrence, Wire, WireEnd,
+    BusEntryId, BusId, BusKind, Corner, EditPolicy, HarnessMember, LabelKind, Net, Paper,
+    PaperOrientation, PortShape, Project, ProjectProperties, SheetItem, SheetSide,
+    SymbolOccurrence, Wire, WireEnd,
 };
 use crate::nets;
 use crate::units::{Nm, PointNm};
@@ -38,6 +39,7 @@ pub const MAX_CORNERS: usize = 256;
 
 pub mod annotate;
 pub mod arrange;
+pub mod bus;
 pub mod clipboard;
 pub mod hierarchy;
 pub mod intent;
@@ -490,6 +492,61 @@ pub enum SchematicCommand {
         #[schemars(with = "[crate::units::Length; 2]")]
         offset: PointNm,
     },
+    /// Draw a schematic bus spine carrying a vector of signals or a named harness.
+    #[serde(rename = "bus.add")]
+    AddBus {
+        /// The first sheet when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<SheetId>,
+        #[serde(with = "params::points")]
+        #[schemars(with = "Vec<[crate::units::Length; 2]>")]
+        points: Vec<PointNm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        kind: BusKind,
+    },
+    /// Remove a bus spine and any bus entries attached to it.
+    #[serde(rename = "bus.remove")]
+    RemoveBus { bus: BusId },
+    /// Place a 45-degree bus entry tapping a member signal from a bus spine.
+    #[serde(rename = "bus_entry.add")]
+    AddBusEntry {
+        bus: BusId,
+        #[serde(with = "crate::units::point_mm")]
+        #[schemars(with = "[crate::units::Length; 2]")]
+        at: PointNm,
+        #[serde(with = "crate::units::point_mm")]
+        #[schemars(with = "[crate::units::Length; 2]")]
+        delta: PointNm,
+        member: String,
+    },
+    /// Remove a bus entry.
+    #[serde(rename = "bus_entry.remove")]
+    RemoveBusEntry { entry: BusEntryId },
+    /// Define or update a project-level named harness (e.g. `SPI1{SCK,MOSI,MISO,CS}`).
+    #[serde(rename = "harness.define")]
+    DefineHarness {
+        name: String,
+        members: Vec<HarnessMember>,
+    },
+    /// Remove a project-level named harness definition.
+    #[serde(rename = "harness.remove")]
+    RemoveHarness { name: String },
+    /// Attach one or more pins directly to a bus member without coordinates.
+    #[serde(rename = "schematic.connect_bus_member")]
+    ConnectBusMember {
+        bus: BusId,
+        member: String,
+        pins: Vec<Endpoint>,
+        /// Outward stub length from each pin end (default 2.54 mm).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::units::option_length_mm"
+        )]
+        #[schemars(with = "Option<crate::units::Length>")]
+        stub: Option<Nm>,
+    },
 }
 
 impl SchematicCommand {
@@ -525,6 +582,20 @@ impl SchematicCommand {
                     sheet: *sheet,
                     name: name.as_str(),
                     kind: *kind,
+                    pins,
+                    stub: *stub,
+                },
+            ),
+            Self::ConnectBusMember {
+                bus,
+                member,
+                pins,
+                stub,
+            } => bus::connect_bus_member_restates(
+                project,
+                &bus::ConnectBusMember {
+                    bus: *bus,
+                    member: member.as_str(),
                     pins,
                     stub: *stub,
                 },
@@ -584,6 +655,13 @@ declare_entries!(SchematicCommand in schematic {
     SetNetDisagreements "schematic.set_net_disagreements" Edit "Record net disagreements" [since(0, 2)],
     Annotate "schematic.annotate" Edit "Annotate designators" [returns(annotated)],
     Paste "schematic.paste" Edit "Paste schematic objects" [returns(pasted)],
+    AddBus "bus.add" Edit "Draw a schematic bus",
+    RemoveBus "bus.remove" Edit "Remove a schematic bus",
+    AddBusEntry "bus_entry.add" Edit "Place a bus entry",
+    RemoveBusEntry "bus_entry.remove" Edit "Remove a bus entry",
+    DefineHarness "harness.define" Edit "Define a schematic harness",
+    RemoveHarness "harness.remove" Edit "Remove a schematic harness",
+    ConnectBusMember "schematic.connect_bus_member" Edit "Connect pins to a bus member",
 });
 
 /// What a schematic command created or changed, for the engine's outcome.
@@ -892,6 +970,37 @@ fn apply_command(
             clip,
             offset,
         } => clipboard::paste(project, sheet.unwrap_or(first), *clip, offset).map(Applied::Pasted),
+        C::AddBus {
+            sheet,
+            points,
+            label,
+            kind,
+        } => bus::add_bus(project, sheet.unwrap_or(first), points, label, kind)
+            .map(|_| Applied::None),
+        C::RemoveBus { bus } => none(bus::remove_bus(project, bus)),
+        C::AddBusEntry {
+            bus,
+            at,
+            delta,
+            member,
+        } => bus::add_bus_entry(project, bus, at, delta, member).map(|_| Applied::None),
+        C::RemoveBusEntry { entry } => none(bus::remove_bus_entry(project, entry)),
+        C::DefineHarness { name, members } => none(bus::define_harness(project, name, members)),
+        C::RemoveHarness { name } => none(bus::remove_harness(project, &name)),
+        C::ConnectBusMember {
+            bus,
+            member,
+            pins,
+            stub,
+        } => none(bus::connect_bus_member(
+            project,
+            bus::ConnectBusMember {
+                bus,
+                member: &member,
+                pins: &pins,
+                stub,
+            },
+        )),
     }
 }
 
@@ -1320,6 +1429,7 @@ pub fn placement_joins(before: &Project, after: &Project, instance: Id) -> Vec<S
 /// belong to `instances::check_instance`.
 pub fn validate(project: &Project) -> Result<()> {
     sheets::validate(project)?;
+    bus::validate(project)?;
     for occurrence in &project.occurrences {
         if project.drawing_instance(occurrence.instance).is_none() {
             return Err(invalid(

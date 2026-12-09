@@ -6,9 +6,10 @@ use super::{Result, conflict, invalid, not_found};
 use crate::diagnostics::Error;
 use crate::ids::{Id, SheetId, printable};
 use crate::model::{
-    LabelKind, Paper, PaperOrientation, PortShape, Project, ProjectProperties, Sheet, SheetDrawing,
-    SheetItem, SheetPin, SheetSide, SheetSymbol, WireEnd,
+    BusKind, LabelKind, Paper, PaperOrientation, PortShape, Project, ProjectProperties, Sheet,
+    SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, WireEnd,
 };
+use crate::nets;
 use crate::units::{NM_PER_MM, Nm, PointNm};
 use std::collections::BTreeSet;
 
@@ -152,6 +153,8 @@ pub fn delete(project: &mut Project, id: SheetId) -> Result<()> {
     project.junctions.retain(|j| j.sheet != id);
     project.labels.retain(|l| l.sheet != id);
     project.drawings.retain(|d| d.sheet != id);
+    project.buses.retain(|b| b.sheet != id);
+    project.bus_entries.retain(|e| e.sheet != id);
     project
         .sheet_symbols
         .retain(|s| s.sheet != id && s.child != id);
@@ -347,6 +350,15 @@ pub struct NewSheetPin {
 }
 
 pub fn add_pin(project: &mut Project, new: NewSheetPin) -> Result<Id> {
+    let bus = nets::bus::infer_bus_kind(&new.name, &project.harnesses);
+    add_pin_with_bus(project, new, bus)
+}
+
+fn add_pin_with_bus(
+    project: &mut Project,
+    new: NewSheetPin,
+    bus: Option<BusKind>,
+) -> Result<Id> {
     let symbol = project
         .sheet_symbol(new.symbol)
         .ok_or_else(|| not_found("Unknown sheet symbol."))?;
@@ -359,6 +371,7 @@ pub fn add_pin(project: &mut Project, new: NewSheetPin) -> Result<Id> {
         shape: new.shape,
         side: new.side,
         offset_nm: new.offset,
+        bus,
     });
     check_pins_fit(symbol)?;
     Ok(id)
@@ -388,6 +401,9 @@ pub fn edit_pin(
     {
         check_pin_name(symbol, name, Some(pin))?;
     }
+    let inferred_bus = name
+        .as_deref()
+        .map(|n| nets::bus::infer_bus_kind(n, &project.harnesses));
     let symbol = symbol_mut(project, symbol_id)?;
     let item = symbol
         .pins
@@ -396,6 +412,9 @@ pub fn edit_pin(
         .ok_or_else(|| not_found("Unknown sheet pin."))?;
     if let Some(name) = name {
         item.name = name;
+    }
+    if let Some(bus) = inferred_bus {
+        item.bus = bus;
     }
     if let Some(shape) = shape {
         item.shape = shape;
@@ -423,27 +442,67 @@ pub fn remove_pin(project: &mut Project, pin: Id) -> Result<()> {
 
 /// Add a pin for every hierarchical label name on the child sheet that the
 /// symbol has no pin for, down its left side 5 mm apart (growing the symbol
-/// to fit), with the label's shape. Returns the pins added, in name order.
+/// to fit), with the label's shape and bus kind. Existing pins matching a
+/// child bus port update their bus kind to stay synchronized across sheets.
+/// Returns the pins added, in name order.
 pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
     let item = project
         .sheet_symbol(symbol)
         .cloned()
         .ok_or_else(|| not_found("Unknown sheet symbol."))?;
-    let mut wanted: Vec<(String, PortShape)> = Vec::new();
+    let mut wanted: Vec<(String, PortShape, Option<BusKind>)> = Vec::new();
     let mut seen: BTreeSet<String> = item.pins.iter().map(|p| p.name.to_lowercase()).collect();
-    let mut labels: Vec<_> = project
+    let mut seen_bus_keys: BTreeSet<String> = item
+        .pins
+        .iter()
+        .filter_map(|p| p.bus.as_ref().map(BusKind::match_key))
+        .collect();
+    let mut labels: Vec<(String, PortShape, Option<BusKind>)> = project
         .labels
         .iter()
         .filter(|l| l.sheet == item.child)
         .filter_map(|l| match l.kind {
-            LabelKind::Hierarchical { shape } => Some((l.name.clone(), shape)),
+            LabelKind::Hierarchical { shape } => {
+                let bus = l
+                    .bus
+                    .clone()
+                    .or_else(|| nets::bus::infer_bus_kind(&l.name, &project.harnesses));
+                Some((l.name.clone(), shape, bus))
+            }
             _ => None,
         })
         .collect();
     labels.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, shape) in labels {
-        if seen.insert(name.to_lowercase()) {
-            wanted.push((name, shape));
+
+    // Propagate bus types onto existing pins that match by name or bus base key.
+    {
+        let sym_mut = symbol_mut(project, symbol)?;
+        for (name, shape, bus) in &labels {
+            if let Some(bus_kind) = bus {
+                let key = bus_kind.match_key();
+                if let Some(pin) = sym_mut.pins.iter_mut().find(|p| {
+                    p.name.eq_ignore_ascii_case(name)
+                        || p.bus
+                            .as_ref()
+                            .is_some_and(|existing| existing.match_key() == key)
+                }) {
+                    pin.name = name.clone();
+                    pin.shape = *shape;
+                    pin.bus = Some(bus_kind.clone());
+                }
+            }
+        }
+    }
+
+    for (name, shape, bus) in labels {
+        let bus_already_synced = bus
+            .as_ref()
+            .is_some_and(|b| seen_bus_keys.contains(&b.match_key()));
+        if !bus_already_synced && seen.insert(name.to_lowercase()) {
+            if let Some(b) = &bus {
+                seen_bus_keys.insert(b.match_key());
+            }
+            wanted.push((name, shape, bus));
         }
     }
     let mut offset = item
@@ -454,7 +513,7 @@ pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
         .fold(0, i64::max);
     let mut added = Vec::with_capacity(wanted.len());
     let too_many = || Error::Limit("The sheet symbol cannot grow to fit every pin.".into());
-    for (name, shape) in wanted {
+    for (name, shape, bus) in wanted {
         // Offsets stay within the symbol's 2 m side: no overflow.
         offset += PIN_PITCH_NM;
         let needed = offset + PIN_PITCH_NM;
@@ -468,7 +527,7 @@ pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
             symbol_mut(project, symbol)?.size.y_nm = Nm::new(needed)?;
         }
         let offset = Nm::new(offset)?;
-        added.push(add_pin(
+        added.push(add_pin_with_bus(
             project,
             NewSheetPin {
                 symbol,
@@ -477,6 +536,7 @@ pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
                 side: SheetSide::Left,
                 offset,
             },
+            bus,
         )?);
     }
     Ok(added)
