@@ -1090,13 +1090,12 @@ mod tests {
         let mut state = ReviewWorkspaceState::default();
         assert!(state.is_offline());
         let mut actions = Vec::new();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             actions = review_workspace_panel_ui(ui, &mut state);
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
             let painter = ui.painter().clone();
             paint_layout_review_pins(ui, &painter, rect, |x, y| pos2(x as f32, y as f32));
         });
-        out.textures_delta.clear();
         assert!(actions.is_empty());
     }
 
@@ -1166,7 +1165,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let _ = review_workspace_panel_ui(ui, &mut state);
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
             let painter = ui.painter().clone();
@@ -1177,7 +1176,6 @@ mod tests {
                 )
             });
         });
-        out.textures_delta.clear();
         clear_canvas_pins();
         Ok(())
     }

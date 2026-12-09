@@ -561,10 +561,9 @@ mod tests {
         assert!(state.is_offline());
         let ctx = egui::Context::default();
         let mut actions = Vec::new();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             actions = program_hub_panel_ui(ui, &mut state);
         });
-        out.textures_delta.clear();
         assert!(actions.is_empty());
     }
 
@@ -595,10 +594,9 @@ mod tests {
         assert_eq!(state.effective_ai_mode(), AiPrivacyMode::EuSovereign);
 
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let _ = ai_privacy_mode_ui(ui, &mut state);
         });
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -672,10 +670,9 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let _ = program_hub_panel_ui(ui, &mut state);
         });
-        out.textures_delta.clear();
         Ok(())
     }
 }

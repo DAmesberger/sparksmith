@@ -373,7 +373,7 @@ mod tests {
         let mut offline_width = -1.0f32;
         let mut live_width = 0.0f32;
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let before = ui.cursor().left();
             offline_clicked = show_session_pill(ui, &LiveSessionStatus::Offline);
             offline_width = ui.cursor().left() - before;
