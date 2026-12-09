@@ -64,6 +64,8 @@ pub enum Shelf {
     Defaults,
     /// Routing cost profiles and solver budgets (`routing/*.json`).
     Routing,
+    /// Optional SHA-256-verified learned routing/floorplan models (`models/manifest.json`).
+    Models,
     /// Marking artwork artwork templates name by id (`artwork/<id>.svg`):
     /// optional, installed with the library data that holds it (makers'
     /// marks are not part of Sparksmith's own repository).
@@ -88,6 +90,7 @@ impl Shelf {
             Self::Generators => "generators",
             Self::Defaults => "defaults",
             Self::Routing => "routing",
+            Self::Models => "models",
             Self::Artwork => "artwork",
         }
     }
@@ -263,6 +266,46 @@ pub fn load_routing_profile(
         .map_err(|e| Error::Invalid(format!("invalid routing profile {id:?}: {e}")))
 }
 
+/// Process-wide cache of the shipped [`RoutingStrategy`] keyed by resolved
+/// `models/` directory path so repeated `layout.autoroute`, `plan.notes`, and
+/// `plan.sample_placements` calls do zero repeated disk I/O while test suites
+/// overriding `SPARKSMITH_LIBRARY_DIR` always resolve the active library.
+static ROUTING_STRATEGY_CACHE: std::sync::Mutex<
+    Option<(
+        PathBuf,
+        Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+/// Load the optional SHA-256-verified learned routing strategy from
+/// `<shipped>/models/manifest.json` (`L3a`/`L3b`/`L4`/`L5`/`L6`), returning
+/// `None` cleanly when absent or unverifiable so classical routing stays active.
+pub fn load_routing_strategy_from(
+    shipped: &ShippedLibrary,
+) -> Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy> {
+    let dir = shipped.shelf(Shelf::Models);
+    if let Ok(guard) = ROUTING_STRATEGY_CACHE.lock()
+        && let Some((cached_dir, cached)) = guard.as_ref()
+        && cached_dir == &dir
+    {
+        return cached.clone();
+    }
+    let loaded = sparksmith_core::layout::autoroute::strategy::RoutingStrategy::load_from_dir(&dir)
+        .ok()
+        .flatten();
+    if let Ok(mut guard) = ROUTING_STRATEGY_CACHE.lock() {
+        *guard = Some((dir, loaded.clone()));
+    }
+    loaded
+}
+
+/// Locate the shipped library and load its optional verified
+/// [`RoutingStrategy`] (`library/models/manifest.json`), cached per library path.
+pub fn load_routing_strategy() -> Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy> {
+    let shipped = ShippedLibrary::locate().ok()?;
+    load_routing_strategy_from(&shipped)
+}
+
 /// Where an executable at `exe` may find the library, in search order.
 fn candidates(exe: &Path) -> Vec<PathBuf> {
     let Some(bin) = exe.parent() else {
@@ -362,6 +405,20 @@ mod tests {
         );
         assert!(shipped.list(Shelf::Materials, ".json")?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn load_routing_strategy_loads_shipped_models_when_present() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+        if root.join("models/manifest.json").is_file()
+            && let Ok(shipped) = ShippedLibrary::at(&root)
+        {
+            let strategy = load_routing_strategy_from(&shipped);
+            assert!(
+                strategy.as_ref().is_some_and(|s| s.has_routing_models()),
+                "expected shipped library/models/manifest.json to load verified routing models"
+            );
+        }
     }
 
     #[test]

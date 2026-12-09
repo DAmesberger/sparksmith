@@ -179,7 +179,6 @@ pub struct MissionStep {
 }
 
 /// Kind of mechanical anchor shown on an [`AnchorLockCard`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
     Connector,
@@ -264,7 +263,6 @@ pub struct AutorouteRepairCard {
 }
 
 /// Status of one visual self-critique item.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CritiqueState {
     Pass,
@@ -295,7 +293,6 @@ pub struct VisualCritiqueFabCard {
 }
 
 /// One item of the transcript.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     /// The person's message, the window's context when it was sent, and its
@@ -688,6 +685,55 @@ impl Conversation {
             Item::VisualCritiqueFab(card) if card.id == id => Some(card),
             _ => None,
         })
+    }
+
+    /// True when an unresolved Anchor Lock card is already present in the transcript.
+    pub fn has_active_anchor_lock(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, Item::AnchorLock(c) if c.status_note.is_none()))
+    }
+
+    /// Update the latest unresolved autoroute repair card in place, or append a new one.
+    pub fn upsert_autoroute_repair(&mut self, card: AutorouteRepairCard) {
+        if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
+            Item::AutorouteRepair(c) if c.status_note.is_none() => Some(c),
+            _ => None,
+        }) {
+            existing.title = card.title;
+            existing.open_nets = card.open_nets;
+            existing.portal_overflows = card.portal_overflows;
+            existing.return_path_breaks = card.return_path_breaks;
+            existing.drc_errors = card.drc_errors;
+            existing.conflict_cores = card.conflict_cores;
+            if card.proposal_id.is_some() {
+                existing.proposal_id = card.proposal_id;
+            }
+            if card.repair_summary.is_some() {
+                existing.repair_summary = card.repair_summary;
+            }
+        } else {
+            self.items.push(Item::AutorouteRepair(card));
+        }
+    }
+
+    /// Update the latest unresolved visual critique card in place, or append a new one.
+    pub fn upsert_visual_critique(&mut self, card: VisualCritiqueFabCard) {
+        if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
+            Item::VisualCritiqueFab(c) if c.status_note.is_none() => Some(c),
+            _ => None,
+        }) {
+            existing.title = card.title;
+            if card.snapshot.is_some() {
+                existing.snapshot = card.snapshot;
+            }
+            existing.snapshot_caption = card.snapshot_caption;
+            existing.items = card.items;
+            existing.fab_summary = card.fab_summary;
+            existing.blocking_count = card.blocking_count;
+        } else {
+            self.items.push(Item::VisualCritiqueFab(card));
+        }
     }
 
     /// Populates the Mission-Control checklist when a workflow run starts.

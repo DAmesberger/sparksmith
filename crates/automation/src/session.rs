@@ -1598,6 +1598,9 @@ pub struct Session {
     online: Option<std::sync::Arc<dyn online::OnlineSource>>,
     /// The supply-chain quote source the host installed (`SupplySource`).
     supply: Option<std::sync::Arc<dyn sparksmith_core::bom::supply::SupplySource>>,
+    /// Optional compute backend for `plan.sample_placements` (desktop `wgpu`
+    /// GPU compute with automatic pure-Rust CPU fallback).
+    flow_backend: Option<std::sync::Arc<dyn sparksmith_core::plan::sample::FlowStepBackend + Send + Sync>>,
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
@@ -1666,6 +1669,7 @@ impl Session {
             descriptions: std::sync::OnceLock::new(),
             online: None,
             supply: None,
+            flow_backend: None,
             seen: rebase::Seen::default(),
             plan_history,
             prepared: None,
@@ -1688,6 +1692,16 @@ impl Session {
     /// Replace the library sources: a host's mirror of the person's.
     pub fn set_sources(&mut self, sources: sources::Sources) {
         self.sources = sources;
+    }
+    /// Install an optional flow-placement compute backend (e.g. desktop `wgpu`
+    /// GPU adapter with CPU fallback) for `plan.sample_placements`.
+    pub fn set_flow_backend(
+        &mut self,
+        backend: Option<
+            std::sync::Arc<dyn sparksmith_core::plan::sample::FlowStepBackend + Send + Sync>,
+        >,
+    ) {
+        self.flow_backend = backend;
     }
     pub fn engine(&self) -> &Engine {
         &self.engine
@@ -2760,11 +2774,21 @@ impl Session {
         params: sparksmith_core::plan::sample::SamplePlacementsRequest,
     ) -> Result<Value> {
         let _context = self.engine.enter_context();
-        let res = sparksmith_core::plan::sample::sample_placements(
-            self.engine.project(),
-            &params,
-            None,
-        )?;
+        let strategy = self.routing_strategy();
+        let res = if let Some(ref backend) = self.flow_backend {
+            sparksmith_core::plan::sample::sample_placements_with_backend(
+                self.engine.project(),
+                &params,
+                strategy.as_ref(),
+                backend.as_ref(),
+            )?
+        } else {
+            sparksmith_core::plan::sample::sample_placements(
+                self.engine.project(),
+                &params,
+                strategy.as_ref(),
+            )?
+        };
         Ok(serde_json::to_value(PlanSamplePlacementsReply {
             revision: self.engine.revision(),
             batch_evaluated: res.batch_evaluated,

@@ -479,6 +479,9 @@ impl App {
                     self.settings_window.toggle();
                 }
             }
+            Action::SignInSparksmith => {
+                self.open_sign_in_flow();
+            }
             Action::ProposalAccept(proposal) => {
                 self.pcb.set_preview_proposal(None);
                 let op =
@@ -523,7 +526,7 @@ impl App {
                 card_id,
                 proposal_id,
             } => self.mission_autoroute_apply_repair(card_id, proposal_id),
-            Action::MissionVisualRefresh { card_id } => self.mission_visual_refresh(card_id),
+            Action::MissionVisualRefresh { card_id } => self.mission_visual_refresh(ctx, card_id),
             Action::MissionGenerateFab { card_id } => self.mission_generate_fab(card_id),
         }
     }
@@ -671,19 +674,49 @@ impl App {
         else {
             return;
         };
-        let mut place_params = match params {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
+        let calls: Vec<(String, Value)> = if let Some(raw_placements) = params.get("placements")
+            && let Ok(placements) = serde_json::from_value::<
+                Vec<sparksmith_core::plan::place::PlacedPartResult>,
+            >(raw_placements.clone())
+            && !placements.is_empty()
+        {
+            let existing: std::collections::BTreeSet<sparksmith_core::Id> = self
+                .engine
+                .project()
+                .placements
+                .iter()
+                .map(|p| p.instance)
+                .collect();
+            placements
+                .into_iter()
+                .map(|part| {
+                    let [x_mm, y_mm] = part.position.to_mm_f64();
+                    let verb = if part.relocated || existing.contains(&part.instance) {
+                        "layout.move"
+                    } else {
+                        "layout.place"
+                    };
+                    (
+                        verb.to_owned(),
+                        json!({
+                            "instance": part.instance,
+                            "position": {"x": x_mm, "y": y_mm},
+                            "rotation_deg": part.rotation.to_degrees_f64(),
+                            "layer": part.side,
+                        }),
+                    )
+                })
+                .collect()
+        } else {
+            let mut place_params = match params {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            place_params.insert("expected_revision".into(), json!(self.engine.revision()));
+            place_params.insert("dry_run".into(), json!(false));
+            vec![("plan.place".to_owned(), Value::Object(place_params))]
         };
-        place_params.insert(
-            "expected_revision".into(),
-            json!(self.engine.revision()),
-        );
-        place_params.insert("dry_run".into(), json!(false));
-        match self.run_mission_front_door(
-            &format!("Apply {label}"),
-            vec![("plan.place".to_owned(), Value::Object(place_params))],
-        ) {
+        match self.run_mission_front_door(&format!("Apply {label}"), calls) {
             Ok(_) => {
                 let status = format!("Applied {label} in 1 undo step.");
                 if let Some(card) = self.assistant.conversation.placement_picker_mut(card_id) {
@@ -791,16 +824,25 @@ impl App {
         }
     }
 
-    fn mission_visual_refresh(&mut self, card_id: u64) {
+    fn mission_visual_refresh(&mut self, ctx: &egui::Context, card_id: u64) {
         if sparksmith_automation::session::metadata::find("view.render_snapshot").is_some() {
             match self.run_mission_front_door(
                 "Render visual critique snapshot",
-                vec![("view.render_snapshot".to_owned(), json!({"view": "3d"}))],
+                vec![(
+                    "view.render_snapshot".to_owned(),
+                    json!({"workspace": "pcb", "mode": "3d"}),
+                )],
             ) {
-                Ok(_) => {
+                Ok(replies) => {
+                    let snapshot = replies
+                        .first()
+                        .and_then(|res| decode_snapshot_texture(ctx, card_id, res));
                     if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id)
                     {
-                        card.snapshot_caption = "Snapshot refreshed.".into();
+                        if snapshot.is_some() {
+                            card.snapshot = snapshot;
+                        }
+                        card.snapshot_caption = "Snapshot refreshed (3D PCB view).".into();
                     }
                     self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
                     self.assistant
@@ -847,6 +889,384 @@ impl App {
                     .notes
                     .push(format!("Fabrication generation refused: {why}"));
             }
+        }
+    }
+
+    /// Auto-emit an interactive Mechanical Anchor & Lock checkpoint card when
+    /// entering the floorplan anchor stage (or when `plan.get` surfaces unlocked
+    /// connectors / mounting holes / board outline edges during `build-board`).
+    pub(super) fn surface_anchor_lock_card(&mut self) {
+        if self.assistant.conversation.has_active_anchor_lock() {
+            return;
+        }
+        let project = self.engine.project();
+        let mut anchors = Vec::new();
+        let mut selected = Vec::new();
+        let locked_by_inst: std::collections::BTreeMap<sparksmith_core::Id, bool> = project
+            .placements
+            .iter()
+            .map(|p| (p.instance, p.locked))
+            .collect();
+
+        for inst in &project.instances {
+            let des = inst.designator.as_str();
+            let upper = des.to_ascii_uppercase();
+            let kind = if upper.starts_with('J')
+                || upper.starts_with("CN")
+                || upper.starts_with("CON")
+                || upper.starts_with("USB")
+                || upper.starts_with('P')
+            {
+                Some(crate::assistant::AnchorKind::Connector)
+            } else if upper.starts_with("MH")
+                || upper.starts_with("MTG")
+                || (upper.starts_with('H') && upper[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                Some(crate::assistant::AnchorKind::MountingHole)
+            } else {
+                None
+            };
+            let Some(kind) = kind else { continue };
+            let already_locked = locked_by_inst.get(&inst.id).copied().unwrap_or(false);
+            let id = format!("inst:{des}");
+            if !already_locked {
+                selected.push(id.clone());
+            }
+            let detail = match kind {
+                crate::assistant::AnchorKind::Connector => "Board connector".to_owned(),
+                crate::assistant::AnchorKind::MountingHole => "Mounting hole".to_owned(),
+                _ => "Mechanical anchor".to_owned(),
+            };
+            anchors.push(crate::assistant::AnchorItem {
+                id,
+                label: des.to_owned(),
+                kind,
+                detail,
+                already_locked,
+                refdes: Some(des.to_owned()),
+                edge_id: None,
+            });
+        }
+
+        if let Some(top_map) = project.floorplan.layers.first() {
+            for (idx, edge) in top_map
+                .edges
+                .iter()
+                .filter(|e| e.kind == sparksmith_core::model::floorplan::PlanEdgeKind::BoardOutline)
+                .enumerate()
+            {
+                let id = format!("edge:{}", edge.id);
+                if !edge.locked {
+                    selected.push(id.clone());
+                }
+                anchors.push(crate::assistant::AnchorItem {
+                    id,
+                    label: format!("Board edge {}", idx + 1),
+                    kind: crate::assistant::AnchorKind::BoardEdge,
+                    detail: "Floorplan outline edge".to_owned(),
+                    already_locked: edge.locked,
+                    refdes: None,
+                    edge_id: Some(edge.id),
+                });
+            }
+            for area in top_map.areas.iter().filter(|a| {
+                a.uses
+                    .contains(&sparksmith_core::model::floorplan::AreaUse::KeepClear)
+            }) {
+                let first_edge = area.boundary.first().map(|oe| oe.edge);
+                let already_locked = first_edge.is_some_and(|eid| {
+                    top_map
+                        .edges
+                        .iter()
+                        .any(|e| e.id == eid && e.locked)
+                });
+                let id = format!("keepout:{}", area.id);
+                if !already_locked {
+                    selected.push(id.clone());
+                }
+                anchors.push(crate::assistant::AnchorItem {
+                    id,
+                    label: area.name.clone(),
+                    kind: crate::assistant::AnchorKind::Keepout,
+                    detail: "Keep-clear area".to_owned(),
+                    already_locked,
+                    refdes: None,
+                    edge_id: first_edge,
+                });
+            }
+        }
+
+        if anchors.is_empty() {
+            return;
+        }
+        let unlocked = selected.len();
+        let card = crate::assistant::AnchorLockCard {
+            id: self.assistant.conversation.next_id(),
+            title: "Mechanical Anchor & Lock Checkpoint".to_owned(),
+            summary: if unlocked > 0 {
+                format!(
+                    "Select connectors, mounting holes, and board edges to lock before L5 placement ({unlocked} unlocked)."
+                )
+            } else {
+                "All detected mechanical anchors are already locked.".to_owned()
+            },
+            anchors,
+            selected,
+            status_note: None,
+        };
+        self.assistant.conversation.active_phase = Some(DesignPhase::Floorplan);
+        self.assistant
+            .conversation
+            .push(Item::AnchorLock(card));
+        self.assistant.follow = true;
+    }
+
+    /// Auto-emit interactive Mission-Control cards from front-door tool replies.
+    fn surface_mission_card(&mut self, ctx: &egui::Context, verb: &str, result: &Value) {
+        match verb {
+            "plan.get" => {
+                if self.assistant.conversation.active_workflow_id.as_deref() == Some("build-board")
+                    || self.assistant.conversation.active_workflow_id.as_deref()
+                        == Some("plan-and-route")
+                {
+                    self.surface_anchor_lock_card();
+                }
+            }
+            "plan.sample_placements" => {
+                let Some(raw_options) = result["options"].as_array() else {
+                    return;
+                };
+                if raw_options.is_empty() {
+                    return;
+                }
+                let letters = ["Option A", "Option B", "Option C"];
+                let options: Vec<crate::assistant::PlacementOption> = raw_options
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(idx, opt)| {
+                        let metrics = &opt["metrics"];
+                        let hpwl_mm = metrics["hpwl_mm"].as_f64().unwrap_or(0.0);
+                        let crossings = metrics["crossing_count"].as_u64().unwrap_or(0) as u32;
+                        let short_notes = metrics["short_notes"].as_u64().unwrap_or(0) as u32;
+                        let routability_pct = metrics["l4_clean_pass_prob"]
+                            .as_f64()
+                            .map(|p| (p.clamp(0.0, 1.0) * 100.0).round() as u8)
+                            .unwrap_or_else(|| {
+                                metrics["score"].as_f64().unwrap_or(75.0).clamp(0.0, 100.0).round()
+                                    as u8
+                            });
+                        let label = letters
+                            .get(idx)
+                            .copied()
+                            .unwrap_or("Option")
+                            .to_owned();
+                        let title = opt["label"]
+                            .as_str()
+                            .unwrap_or("Balanced")
+                            .to_owned();
+                        let rationale = opt["rationale"]
+                            .as_str()
+                            .unwrap_or("Legalized floorplan-aware candidate")
+                            .to_owned();
+                        let plan_notes_label = if short_notes == 0 {
+                            "All plan notes fit".to_owned()
+                        } else {
+                            format!("{short_notes} short note(s)")
+                        };
+                        let placements = opt["plan"]["placements"].clone();
+                        crate::assistant::PlacementOption {
+                            label,
+                            title,
+                            hpwl_mm,
+                            airwire_crossings: crossings,
+                            routability_pct,
+                            plan_notes_short: short_notes,
+                            plan_notes_label,
+                            rationale,
+                            recommended: idx == 0,
+                            params: json!({
+                                "placements": placements,
+                                "relocate_unlocked": true,
+                            }),
+                        }
+                    })
+                    .collect();
+                let batch = result["batch_evaluated"].as_u64().unwrap_or(0);
+                let locked = result["locked_preserved"].as_u64().unwrap_or(0);
+                let card = crate::assistant::PlacementPickerCard {
+                    id: self.assistant.conversation.next_id(),
+                    title: "3-Option Placement Picker".to_owned(),
+                    summary: format!(
+                        "Evaluated {batch} trajectories preserving {locked} locked anchor(s). Choose a layout to commit in 1 undo step."
+                    ),
+                    options,
+                    status_note: None,
+                };
+                self.assistant.conversation.active_phase = Some(DesignPhase::Placement);
+                self.assistant
+                    .conversation
+                    .push(Item::PlacementPicker(card));
+                self.assistant.follow = true;
+            }
+            "layout.autoroute" | "layout.route_report" => {
+                let report = if verb == "layout.autoroute" {
+                    &result["report"]
+                } else {
+                    result
+                };
+                if !report.is_object() {
+                    return;
+                }
+                let open_nets = report["nets_open"]
+                    .as_u64()
+                    .or_else(|| report["open_nets"].as_u64())
+                    .unwrap_or(0) as u32;
+                let diag = &report["diagnostics"];
+                let portal_overflows = diag["portal_overflows"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u32;
+                let return_path_breaks = diag["return_path_breaks"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u32;
+                let drc_errors = report["findings_new"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u32;
+                let conflict_cores: Vec<crate::assistant::ConflictCoreItem> = diag["unsat_cores"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(idx, core)| {
+                                let nets = core["conflicting_net_names"]
+                                    .as_array()
+                                    .map(|names| {
+                                        names
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "Conflicting nets".to_owned());
+                                let missing = core["total_missing_mm"].as_f64().unwrap_or(0.0);
+                                let region = if missing > 0.0 {
+                                    format!("Missing {missing:.2} mm clearance")
+                                } else {
+                                    "Window conflict core".to_owned()
+                                };
+                                let detail = core["summary"]
+                                    .as_str()
+                                    .unwrap_or("Minimal conflict window detected")
+                                    .to_owned();
+                                crate::assistant::ConflictCoreItem {
+                                    id: format!("core-{}", idx + 1),
+                                    nets,
+                                    region,
+                                    detail,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let open_proposal = self
+                    .engine
+                    .project()
+                    .floorplan
+                    .proposals
+                    .iter()
+                    .rev()
+                    .find(|p| p.status == sparksmith_core::model::floorplan::ProposalStatus::Open)
+                    .map(|p| (p.id, p.summary.clone()));
+                let nets_routed = report["nets_routed"].as_u64().unwrap_or(0);
+                let nets_total = report["nets_total"].as_u64().unwrap_or(nets_routed);
+                let title = if open_nets == 0 && drc_errors == 0 {
+                    format!("SparkRoute — {nets_routed}/{nets_total} nets clean")
+                } else {
+                    format!("SparkRoute — {nets_routed}/{nets_total} routed")
+                };
+                let card = crate::assistant::AutorouteRepairCard {
+                    id: self.assistant.conversation.next_id(),
+                    title,
+                    open_nets,
+                    portal_overflows,
+                    return_path_breaks,
+                    drc_errors,
+                    conflict_cores,
+                    repair_summary: open_proposal.as_ref().map(|(_, s)| s.clone()),
+                    proposal_id: open_proposal.map(|(id, _)| id),
+                    status_note: None,
+                };
+                self.assistant.conversation.active_phase = Some(if open_nets == 0 && drc_errors == 0
+                {
+                    DesignPhase::Routing
+                } else {
+                    DesignPhase::Repair
+                });
+                self.assistant.conversation.upsert_autoroute_repair(card);
+                self.assistant.follow = true;
+            }
+            "view.render_snapshot" => {
+                let card_id = self.assistant.conversation.next_id();
+                let snapshot = decode_snapshot_texture(ctx, card_id, result);
+                let view_label = result["view"].as_str().unwrap_or("PCB view");
+                let findings = self
+                    .issues
+                    .summary(&self.engine, self.workspace)
+                    .counts()
+                    .unwrap_or_default();
+                let project = self.engine.project();
+                let blocking_count = findings.error as u32;
+                let mut items = Vec::new();
+                items.push(crate::assistant::CritiqueItem {
+                    state: if blocking_count == 0 {
+                        crate::assistant::CritiqueState::Pass
+                    } else {
+                        crate::assistant::CritiqueState::Fixable
+                    },
+                    title: "DRC / ERC check".to_owned(),
+                    detail: if blocking_count == 0 {
+                        "0 blocking errors".to_owned()
+                    } else {
+                        format!("{blocking_count} blocking error(s) remaining")
+                    },
+                });
+                if findings.warning > 0 {
+                    items.push(crate::assistant::CritiqueItem {
+                        state: crate::assistant::CritiqueState::Warn,
+                        title: "Design warnings".to_owned(),
+                        detail: format!("{} warning(s) to review", findings.warning),
+                    });
+                }
+                items.push(crate::assistant::CritiqueItem {
+                    state: crate::assistant::CritiqueState::Pass,
+                    title: "Placement & copper".to_owned(),
+                    detail: format!(
+                        "{} components · {} copper layers",
+                        project.placements.len(),
+                        project.stackup.layers().len()
+                    ),
+                });
+                let fab_summary = if blocking_count == 0 {
+                    "Ready for ODB++ v8.1 & Gerber X2 fabrication export.".to_owned()
+                } else {
+                    format!("Resolve {blocking_count} blocking error(s) before exporting fab files.")
+                };
+                let card = crate::assistant::VisualCritiqueFabCard {
+                    id: card_id,
+                    title: "Visual Self-Critique & Fabrication".to_owned(),
+                    snapshot,
+                    snapshot_caption: format!("Captured {view_label}"),
+                    items,
+                    fab_summary,
+                    blocking_count,
+                    status_note: None,
+                };
+                self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
+                self.assistant.conversation.upsert_visual_critique(card);
+                self.assistant.follow = true;
+            }
+            _ => {}
         }
     }
 
@@ -1273,6 +1693,11 @@ impl App {
                 self.assistant.conversation.push(Item::Proposal(id));
                 self.assistant.follow = true;
             }
+        }
+        // Surface interactive Mission-Control cards automatically from key
+        // build-board / plan-and-route tool replies.
+        if reply.envelope["ok"] == true {
+            self.surface_mission_card(ctx, &request.verb, &reply.envelope["result"]);
         }
         // Auto-follow the workspace the assistant is actively editing when
         // moving the person's view is allowed without asking (default), so
@@ -1954,6 +2379,33 @@ fn instances_differ_outside_pcb_fields(
             .any(|(b, a)| !eq_non_pcb(a, b))
 }
 
+/// Decode a `view.render_snapshot` base64 PNG reply into an egui texture
+/// retained in `ctx`'s temp data, returning `(managed_texture_id, width, height)`.
+fn decode_snapshot_texture(
+    ctx: &egui::Context,
+    card_id: u64,
+    result: &Value,
+) -> Option<(u64, u32, u32)> {
+    use base64::Engine as _;
+    let b64 = result["png_base64"].as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        rgba.as_raw(),
+    );
+    let name = format!("mission-snapshot-{card_id}");
+    let handle = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+    let managed_id = match handle.id() {
+        egui::TextureId::Managed(id) => id,
+        egui::TextureId::User(id) => id,
+    };
+    let key = egui::Id::unique(("mission-snapshot-tex", card_id));
+    ctx.data_mut(|d| d.insert_temp(key, handle));
+    Some((managed_id, width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2147,6 +2599,104 @@ mod tests {
             pcb_mode_for_edit(&before, &after),
             Some(crate::pcb_editor::PcbMode::Floorplan)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mission_cards_auto_emit_from_tool_replies() -> crate::app::ax_harness::Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = crate::app::ax_harness::Ax::with_engine(
+            crate::file_ui::new_project()?.0,
+            super::super::Workspace::Pcb,
+        )?;
+        let ctx = egui::Context::default();
+
+        // 1. plan.sample_placements -> PlacementPickerCard
+        ax.app.surface_mission_card(
+            &ctx,
+            "plan.sample_placements",
+            &json!({
+                "batch_evaluated": 48,
+                "locked_preserved": 2,
+                "options": [
+                    {
+                        "id": "option_a",
+                        "label": "Compact Routing",
+                        "rationale": "Shortest wirelength",
+                        "metrics": {
+                            "hpwl_mm": 124.5,
+                            "crossing_count": 3,
+                            "short_notes": 0,
+                            "l4_clean_pass_prob": 0.94,
+                            "score": 91.0
+                        },
+                        "plan": {"placements": []}
+                    },
+                    {
+                        "id": "option_b",
+                        "label": "Thermal Spread",
+                        "rationale": "Wider spacing",
+                        "metrics": {
+                            "hpwl_mm": 141.0,
+                            "crossing_count": 4,
+                            "short_notes": 1,
+                            "l4_clean_pass_prob": 0.87,
+                            "score": 84.0
+                        },
+                        "plan": {"placements": []}
+                    }
+                ]
+            }),
+        );
+        assert!(ax.app.assistant.conversation.items.iter().any(|it| matches!(
+            it,
+            Item::PlacementPicker(c) if c.options.len() == 2 && c.options[0].routability_pct == 94
+        )));
+
+        // 2. layout.autoroute -> AutorouteRepairCard
+        ax.app.surface_mission_card(
+            &ctx,
+            "layout.autoroute",
+            &json!({
+                "report": {
+                    "nets_total": 12,
+                    "nets_routed": 11,
+                    "nets_open": 1,
+                    "findings_new": [],
+                    "diagnostics": {
+                        "portal_overflows": [{"portal": 1}],
+                        "return_path_breaks": [],
+                        "unsat_cores": [{
+                            "conflicting_net_names": ["USB_DP", "USB_DN"],
+                            "total_missing_mm": 0.35,
+                            "summary": "Corridor bottleneck near U1"
+                        }]
+                    }
+                }
+            }),
+        );
+        assert!(ax.app.assistant.conversation.items.iter().any(|it| matches!(
+            it,
+            Item::AutorouteRepair(c) if c.open_nets == 1 && c.portal_overflows == 1 && c.conflict_cores.len() == 1
+        )));
+
+        // 3. view.render_snapshot -> VisualCritiqueFabCard
+        ax.app.surface_mission_card(
+            &ctx,
+            "view.render_snapshot",
+            &json!({
+                "view": "pcb:3d",
+                "png_base64": ""
+            }),
+        );
+        assert!(ax
+            .app
+            .assistant
+            .conversation
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::VisualCritiqueFab(c) if c.blocking_count == 0)));
+
         Ok(())
     }
 }

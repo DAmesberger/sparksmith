@@ -428,6 +428,34 @@ impl App {
                     {
                         self.welcome = None;
                         match choice {
+                            super::welcome::Choice::BuildBoardWithAi => {
+                                self.assistant.open = true;
+                                self.assistant.folded = false;
+                                if let Err(why) = self.workflow_cards.offer(
+                                    "build-board",
+                                    serde_json::Map::new(),
+                                    "",
+                                ) {
+                                    self.messages.push(
+                                        crate::kit::severity::Level::Error,
+                                        &why,
+                                        self.now,
+                                    );
+                                }
+                                if self.signed_in_handle().is_none()
+                                    && self.assistant.model.is_none()
+                                    && !matches!(
+                                        self.assistant.conversation.state,
+                                        crate::assistant::State::NotSetUp(_)
+                                    )
+                                {
+                                    self.assistant.conversation.state =
+                                        crate::assistant::State::NotSetUp(
+                                            "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
+                                                .to_owned(),
+                                        );
+                                }
+                            }
                             super::welcome::Choice::OpenExample => self.open_example_board(),
                             super::welcome::Choice::FirstBoardGuide => {
                                 self.window().show_workspace(Workspace::Schematic);

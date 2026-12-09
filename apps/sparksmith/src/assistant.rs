@@ -26,8 +26,9 @@ pub mod questions;
 pub mod worker;
 
 pub use conversation::{
-    Allow, AnchorKind, AskCard, Conversation, CritiqueState, Item, MissionStepState, RowState,
-    State, TurnSummary, context_line,
+    Allow, AnchorItem, AnchorKind, AnchorLockCard, AskCard, AutorouteRepairCard, ConflictCoreItem,
+    Conversation, CritiqueItem, CritiqueState, Item, MissionStepState, PlacementOption,
+    PlacementPickerCard, RowState, State, TurnSummary, VisualCritiqueFabCard, context_line,
 };
 
 use crate::kit;
@@ -95,6 +96,8 @@ pub enum Action {
     Offered(String),
     /// Connect a model…: Settings › AI › Connection.
     ConnectModel,
+    /// Open Sparksmith account sign-in (enables Sparksmith AI & Hub libraries).
+    SignInSparksmith,
     /// What the person did on the question card `card`.
     Question {
         card: String,
@@ -365,7 +368,13 @@ impl Default for Assistant {
             save_held: None,
             mirrored: None,
             asking: None,
-            session: Session::lending(),
+            session: {
+                let mut session = Session::lending();
+                session.set_flow_backend(Some(std::sync::Arc::new(
+                    crate::gpu_compute::adapters::GpuFlowStepAdapter::lazy(),
+                )));
+                session
+            },
             model: None,
             model_limits: None,
             library: None,
@@ -513,10 +522,7 @@ impl Assistant {
                     p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
                 });
                 if self.conversation.items.is_empty() && !has_open_proposals {
-                    kit::note(
-                        ui,
-                        "Ask about the open design or ask for a change. Each message is one undo step.",
-                    );
+                    render_guided_starters(ui, cards, &mut actions);
                 }
                 self.transcript(ui, now, cards, engine, &mut actions);
             });
@@ -684,11 +690,19 @@ impl Assistant {
         });
         match &self.conversation.state {
             State::NotSetUp(why) => {
-                // One way on: the button that opens where the key goes.
+                // Direct paths: Sparksmith account sign-in or BYO API key.
                 kit::note(ui, why);
                 kit::actions(ui, |ui| {
-                    if kit::primary(ui, CONNECT, true)
-                        .on_hover_text("Choose a model and paste its API key in Settings › AI")
+                    if kit::primary(ui, "Sign in with Sparksmith", true)
+                        .on_hover_text(
+                            "Sign in to your Sparksmith account for AI credits and Hub part libraries",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::SignInSparksmith);
+                    }
+                    if ui_kit::button(ui, CONNECT, Button::Normal)
+                        .on_hover_text("Choose a model and paste your own API key in Settings › AI")
                         .clicked()
                     {
                         actions.push(Action::ConnectModel);
@@ -2052,6 +2066,108 @@ fn scroll_target(
         None => 0.0,
     };
     (drawn_at + delta).clamp(0.0, end)
+}
+
+/// Guided second-one workflow starters shown in an empty Assistant transcript.
+fn render_guided_starters(
+    ui: &mut Ui,
+    cards: &mut crate::workflow_cards::WorkflowCards,
+    actions: &mut Vec<Action>,
+) {
+    let t = Tokens::get();
+    ui_kit::section_heading(ui, "Start a guided flow");
+    kit::note(
+        ui,
+        "Pick a guided workflow below — each stage tracks progress and every edit is one undo step.",
+    );
+    ui.add_space(t.space_8);
+
+    // 1. Primary 6-stage PCB build workflow + 3 quick example briefs.
+    if kit::primary(ui, "Build a complete PCB", true)
+        .on_hover_text(
+            "6-stage guided flow: requirements & parts -> schematic & ERC -> floorplan & anchor lock -> 3-option placement -> SparkRoute autorouting -> visual critique & fab",
+        )
+        .clicked()
+    {
+        if cards
+            .offer("build-board", serde_json::Map::new(), "")
+            .is_ok()
+        {
+            actions.push(Action::Offered("build-board".to_owned()));
+        }
+    }
+    ui.add_space(t.space_4);
+    kit::note(ui, "Quick example briefs:");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        const EXAMPLES: &[(&str, &str)] = &[
+            (
+                "ESP32-S3 USB-C sensor",
+                "4-layer 50x35mm ESP32-S3 USB-C environmental sensor board with 3.3V LDO, I2C temperature/humidity sensor, Qwiic connector, and 4x M3 mounting holes.",
+            ),
+            (
+                "STM32 24V motor driver",
+                "4-layer 65x50mm STM32G4 24V brushed/BLDC motor controller with 24V-to-5V buck, 3.3V LDO, CAN transceiver, screw terminals, and status LEDs.",
+            ),
+            (
+                "RP2040 CAN logger",
+                "2-layer 55x30mm RP2040 USB-C CAN-bus data logger with isolated CAN transceiver, microSD slot, 3.3V regulator, and ESD protection.",
+            ),
+        ];
+        for (label, brief) in EXAMPLES {
+            if ui_kit::button(ui, *label, Button::Ghost)
+                .on_hover_text(*brief)
+                .clicked()
+            {
+                let mut inputs = serde_json::Map::new();
+                inputs.insert(
+                    "brief".to_owned(),
+                    serde_json::Value::String((*brief).to_owned()),
+                );
+                if cards.offer("build-board", inputs, "").is_ok() {
+                    actions.push(Action::Offered("build-board".to_owned()));
+                }
+            }
+        }
+    });
+
+    ui.add_space(t.space_8);
+    kit::rule(ui);
+    ui.add_space(t.space_6);
+
+    const OTHER_FLOWS: &[(&str, &str, &str)] = &[
+        (
+            "plan-and-route",
+            "Floorplan & autoroute this board",
+            "Plan areas, corridors, and power rails on the open board, then place and autoroute cleanly.",
+        ),
+        (
+            "part-design",
+            "Create a part from a datasheet",
+            "Drop a PDF datasheet to generate a verified symbol, footprint, 3D package, and pin table.",
+        ),
+        (
+            "kicad-import",
+            "Import a KiCad project",
+            "Convert a KiCad project (.kicad_pro / schematic / PCB) into Sparksmith with diff review.",
+        ),
+    ];
+    for (id, label, tip) in OTHER_FLOWS {
+        if ui_kit::button(ui, *label, Button::Normal)
+            .on_hover_text(*tip)
+            .clicked()
+            && cards.offer(id, serde_json::Map::new(), "").is_ok()
+        {
+            actions.push(Action::Offered((*id).to_owned()));
+        }
+        ui.add_space(t.space_4);
+    }
+
+    ui.add_space(t.space_6);
+    kit::note(
+        ui,
+        "Or type any request below — ask about the open design or ask for a change.",
+    );
 }
 
 #[cfg(test)]

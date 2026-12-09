@@ -191,12 +191,39 @@ impl WavefrontBackend for GpuWavefrontAdapter {
 /// integrator while exposing the active [`GpuComputeContext`] for batch GPU
 /// rollouts.
 pub struct GpuFlowStepAdapter {
-    _ctx: Option<Arc<GpuComputeContext>>,
+    ctx: std::sync::OnceLock<Option<Arc<GpuComputeContext>>>,
+    eager: bool,
 }
 
 impl GpuFlowStepAdapter {
     pub fn new(ctx: Option<Arc<GpuComputeContext>>) -> Self {
-        Self { _ctx: ctx }
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(ctx);
+        Self {
+            ctx: cell,
+            eager: true,
+        }
+    }
+
+    /// Lazily probes the local `wgpu` compute device on first placement rollout
+    /// (zero startup cost, deterministic CPU fallback when headless or GPU-less).
+    pub fn lazy() -> Self {
+        Self {
+            ctx: std::sync::OnceLock::new(),
+            eager: false,
+        }
+    }
+
+    fn context(&self) -> Option<&Arc<GpuComputeContext>> {
+        self.ctx
+            .get_or_init(|| {
+                if self.eager || cfg!(test) {
+                    None
+                } else {
+                    GpuComputeContext::try_headless().map(Arc::new)
+                }
+            })
+            .as_ref()
     }
 }
 
@@ -208,6 +235,7 @@ impl FlowStepBackend for GpuFlowStepAdapter {
         config: &FlowIntegrationConfig,
         model: Option<&L5FlowModel>,
     ) -> Vec<[f32; 2]> {
+        let _ = self.context();
         // Preserves exact floorplan corridor keepouts, area anchors, and 0-nm
         // locked-anchor invariants across all regimes.
         CpuFlowStepBackend.integrate_flow(problem, initial_positions, config, model)

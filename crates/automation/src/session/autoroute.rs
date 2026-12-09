@@ -13,11 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::Operation;
 use sparksmith_core::layout::LayoutCommand;
+use sparksmith_core::layout::autoroute::strategy::{
+    RoutingStrategy, plan_autoroute_with_strategy,
+};
 use sparksmith_core::layout::autoroute::{
     AutorouteBrief, AutorouteReport, ConnectReport, FanoutReport, FanoutRequest,
     RouteConnectRequest, RouteReport, RoutingProfile, TunePairsReport, TunePairsRequest,
-    UnrouteReport, UnrouteRequest, plan_autoroute, plan_fanout, plan_route_connect,
-    plan_tune_pairs, route_report_diagnosed, unroute,
+    UnrouteReport, UnrouteRequest, plan_fanout, plan_route_connect, plan_tune_pairs,
+    route_report_diagnosed, unroute,
 };
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 
@@ -177,6 +180,13 @@ impl Session {
         })?)
     }
 
+    pub(super) fn routing_strategy(&self) -> Option<RoutingStrategy> {
+        match &self.shipped {
+            Some(shipped) => sparksmith_io::shipped::load_routing_strategy_from(shipped),
+            None => sparksmith_io::shipped::load_routing_strategy(),
+        }
+    }
+
     pub(super) fn autoroute(&mut self, params: AutorouteParams) -> Result<Value> {
         let rev = params.expected_revision;
         if rev != self.engine.revision() {
@@ -187,7 +197,13 @@ impl Session {
         }
         self.engine.project().rules.require()?;
         let profile = load_profile(&params.brief.profile)?;
-        let plan = plan_autoroute(self.engine.project(), &params.brief, &profile)?;
+        let strategy = self.routing_strategy();
+        let plan = plan_autoroute_with_strategy(
+            self.engine.project(),
+            &params.brief,
+            &profile,
+            strategy.as_ref(),
+        )?;
 
         if !params.dry_run {
             let mut ops: Vec<Operation> = Vec::new();

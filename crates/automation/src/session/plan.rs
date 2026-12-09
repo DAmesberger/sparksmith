@@ -15,7 +15,7 @@ use sparksmith_core::model::floorplan::{
 };
 use sparksmith_core::model::{CopperLayer, Project};
 use sparksmith_core::plan::notes::{
-    NoteKind, NoteStatus, PlanNote, PlanNotesSummary, evaluate_notes,
+    NoteKind, NoteStatus, PlanNote, PlanNotesSummary, evaluate_notes_with_strategy,
 };
 use sparksmith_core::plan::place::{
     PlaceRequest, PlacedPartResult, UnmetIntent, UnplaceablePart, plan_legal_placement,
@@ -397,6 +397,7 @@ impl Session {
         let project = self.engine.project();
         let revision = self.engine.revision();
 
+        let strategy = self.routing_strategy();
         let mut report = if let Some(proposal_id) = params.proposal {
             let proposal = project
                 .floorplan
@@ -409,9 +410,9 @@ impl Session {
                     ))
                 })?;
             let preview = evaluate_proposal(project, &proposal.operations, |_| Vec::new())?;
-            evaluate_notes(&preview.candidate)
+            evaluate_notes_with_strategy(&preview.candidate, strategy.as_ref())
         } else {
-            evaluate_notes(project)
+            evaluate_notes_with_strategy(project, strategy.as_ref())
         };
 
         let summary = report.summary;

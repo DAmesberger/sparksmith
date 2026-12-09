@@ -572,8 +572,14 @@ pub(crate) fn reroute_nets(
         rip_up_existing: true,
         ..Default::default()
     };
-    let plan = layout::autoroute::plan_autoroute(engine.project(), &brief, &profile)
-        .map_err(|e| e.to_string())?;
+    let strategy = sparksmith_io::shipped::load_routing_strategy();
+    let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
+        engine.project(),
+        &brief,
+        &profile,
+        strategy.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut ops: Vec<Operation> = Vec::new();
     if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {

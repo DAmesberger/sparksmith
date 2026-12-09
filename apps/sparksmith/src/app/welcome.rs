@@ -64,6 +64,7 @@ pub(super) struct AccountState {
 /// What the user chose on the welcome card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
+    BuildBoardWithAi,
     OpenExample,
     FirstBoardGuide,
     OpenProject,
@@ -137,8 +138,8 @@ pub(super) fn show(
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Open the bundled 4-layer ESP32-S31 example to explore layout and 3D right \
-                         away, or follow the 5-step guide to build your first board.",
+                        "Start a guided 6-stage AI PCB build from scratch, open the bundled \
+                         4-layer ESP32-S31 example, or follow the offline 5-step guide.",
                     )
                     .color(t.text_dim),
                 )
@@ -147,22 +148,21 @@ pub(super) fn show(
             ui.add_space(t.space_12);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(t.space_8, t.space_8);
+                if ui_kit::button(ui, "Build a PCB with AI", Button::Primary)
+                    .on_hover_text(
+                        "Open the guided 6-stage AI workflow: requirements, schematic, floorplan, \
+                         3-option placement, SparkRoute autorouting, and fab export",
+                    )
+                    .clicked()
+                {
+                    choice = Some(Choice::BuildBoardWithAi);
+                }
                 if has_example
-                    && ui_kit::button(ui, "Open ESP32-S31 example", Button::Primary).clicked()
+                    && ui_kit::button(ui, "Open ESP32-S31 example", Button::Normal).clicked()
                 {
                     choice = Some(Choice::OpenExample);
                 }
-                if ui_kit::button(
-                    ui,
-                    "Make your first board",
-                    if has_example {
-                        Button::Normal
-                    } else {
-                        Button::Primary
-                    },
-                )
-                .clicked()
-                {
+                if ui_kit::button(ui, "Make your first board", Button::Normal).clicked() {
                     choice = Some(Choice::FirstBoardGuide);
                 }
                 if ui_kit::button(ui, "Open project…", Button::Normal).clicked() {
@@ -237,6 +237,21 @@ mod tests {
             ax.app.files.path().is_none(),
             "example opens as an untitled copy so saving prompts Save As"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_card_build_board_opens_assistant_with_workflow_card() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.settle();
+        assert!(ax.find(Role::Button, "Build a PCB with AI").is_ok());
+        ax.click(Role::Button, "Build a PCB with AI")?;
+        ax.settle();
+        assert!(ax.app.welcome.is_none());
+        assert!(ax.app.assistant.open);
+        assert!(!ax.app.assistant.folded);
         Ok(())
     }
 

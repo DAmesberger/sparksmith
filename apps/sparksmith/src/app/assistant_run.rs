@@ -665,6 +665,9 @@ impl App {
             WorkflowEvent::Step { step, .. } => {
                 self.assistant.conversation.state = State::Running;
                 self.assistant.conversation.set_mission_step_active(step);
+                if matches!(step.as_str(), "floorplan_anchor_lock" | "anchor_lock") {
+                    self.surface_anchor_lock_card();
+                }
             }
             WorkflowEvent::StepDone { step, .. } => {
                 self.assistant.conversation.set_mission_step_done(step);

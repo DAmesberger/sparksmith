@@ -1274,7 +1274,13 @@ impl PcbEditor {
                         prefer_floorplan: true,
                         ..AutorouteBrief::default()
                     };
-                    match autoroute::plan_autoroute(project, &brief, &profile) {
+                    let strategy = sparksmith_io::shipped::load_routing_strategy();
+                    match autoroute::strategy::plan_autoroute_with_strategy(
+                        project,
+                        &brief,
+                        &profile,
+                        strategy.as_ref(),
+                    ) {
                         Ok(plan)
                             if !plan.edits.add.is_empty()
                                 || !plan.edits.replace.is_empty()
