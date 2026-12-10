@@ -24,12 +24,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How floorplan areas are coloured on the 2D canvas and in 3D peeling view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FloorplanColorMode {
-    /// Pastels of the layer's own copper colour with lightness steps chosen so
-    /// adjacent areas sharing an edge never share a step (Decision 32 default).
+    /// Distinct semantic hue and lightness per functional domain (power, digital,
+    /// high-speed/USB, analog/RF, controls/IO, ground/return, keep-clear).
     #[default]
-    LayerPastel,
-    /// Distinct hue and lightness per functional domain (power, digital, ...).
     Function,
+    /// Pastels of the layer's own copper colour with lightness steps chosen so
+    /// adjacent areas never share a step.
+    LayerPastel,
 }
 
 /// Colour-vision models used for perceptual separation checks
@@ -66,11 +67,15 @@ pub struct AreaPalette {
     pub hatch: Color32,
 }
 
-/// Metadata for a functional domain label (letter + OKLCH coordinates).
+/// Metadata for a functional domain (optional semantic badge + OKLCH coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FunctionSpec {
-    pub letter: char,
+    /// Clean semantic category badge ONLY when the function tag matches a known
+    /// domain; `None` for unrecognized tags and keep-clear zones (never a raw
+    /// first-character or digit fallback).
+    pub badge: Option<&'static str>,
     pub hue_deg: f64,
+    pub chroma: f64,
     pub light_l: f64,
     pub dark_l: f64,
 }
@@ -80,13 +85,21 @@ pub struct FunctionSpec {
 const LIGHT_STEPS: [f64; 5] = [0.92, 0.84, 0.76, 0.68, 0.60];
 
 /// Dark-theme OKLab lightness steps for [`FloorplanColorMode::LayerPastel`].
-const DARK_STEPS: [f64; 5] = [0.31, 0.39, 0.47, 0.55, 0.63];
+const DARK_STEPS: [f64; 5] = [0.34, 0.43, 0.52, 0.61, 0.70];
 
-/// Default translucent alpha for area fills so greyed copper shows through gently.
-pub const AREA_FILL_ALPHA: u8 = 210;
+/// Default translucent alpha for 2D area fills painted UNDER placed parts so
+/// zones read cleanly while pads, bodies, silkscreen, and refdes stay crisp.
+pub const AREA_FILL_ALPHA: u8 = 62;
+
+/// Translucent alpha for 3D peeling-view area fills floating in Z.
+pub const PEEL_FILL_ALPHA: u8 = 115;
 
 /// Default translucent alpha for 3D peeling-view hatch strokes.
 pub const HATCH_ALPHA: u8 = 145;
+
+/// Spatial proximity threshold (mm) for treating two non-edge-sharing areas as
+/// visual neighbours during lightness-step colouring.
+const SPATIAL_PROXIMITY_MM: f64 = 5.0;
 
 /// Hatch angle (degrees) per copper layer for the 3D peeling view so layers
 /// remain distinguishable without relying on colour alone (Decision 32).
@@ -108,81 +121,199 @@ pub fn hatch_angle_deg(layer: CopperLayer) -> f64 {
     }
 }
 
-/// Resolve the badge letter and OKLCH hue/lightness for an area's function tag.
+/// Semantic specification helpers for known floorplan domains.
+const SPEC_POWER: FunctionSpec = FunctionSpec {
+    badge: Some("PWR"),
+    hue_deg: 62.0, // Warm amber
+    chroma: 0.145,
+    light_l: 0.78,
+    dark_l: 0.70,
+};
+const SPEC_DIGITAL: FunctionSpec = FunctionSpec {
+    badge: Some("MCU"),
+    hue_deg: 245.0, // Cool slate-blue
+    chroma: 0.125,
+    light_l: 0.72,
+    dark_l: 0.66,
+};
+const SPEC_USB: FunctionSpec = FunctionSpec {
+    badge: Some("USB"),
+    hue_deg: 192.0, // Teal / cyan
+    chroma: 0.125,
+    light_l: 0.75,
+    dark_l: 0.69,
+};
+const SPEC_HIGH_SPEED: FunctionSpec = FunctionSpec {
+    badge: Some("HS"),
+    hue_deg: 192.0, // Teal / cyan
+    chroma: 0.125,
+    light_l: 0.75,
+    dark_l: 0.69,
+};
+const SPEC_ANALOG: FunctionSpec = FunctionSpec {
+    badge: Some("ANA"),
+    hue_deg: 292.0, // Soft violet
+    chroma: 0.125,
+    light_l: 0.74,
+    dark_l: 0.66,
+};
+const SPEC_RF: FunctionSpec = FunctionSpec {
+    badge: Some("RF"),
+    hue_deg: 316.0, // Soft violet-magenta
+    chroma: 0.130,
+    light_l: 0.73,
+    dark_l: 0.66,
+};
+const SPEC_CONTROLS_IO: FunctionSpec = FunctionSpec {
+    badge: Some("IO"),
+    hue_deg: 148.0, // Sage green
+    chroma: 0.110,
+    light_l: 0.76,
+    dark_l: 0.68,
+};
+const SPEC_MEMORY: FunctionSpec = FunctionSpec {
+    badge: Some("MEM"),
+    hue_deg: 268.0, // Indigo-blue
+    chroma: 0.115,
+    light_l: 0.73,
+    dark_l: 0.65,
+};
+const SPEC_CLOCK: FunctionSpec = FunctionSpec {
+    badge: Some("CLK"),
+    hue_deg: 108.0, // Warm ochre-olive
+    chroma: 0.105,
+    light_l: 0.78,
+    dark_l: 0.68,
+};
+const SPEC_DEBUG: FunctionSpec = FunctionSpec {
+    badge: Some("DBG"),
+    hue_deg: 108.0, // Warm ochre-olive
+    chroma: 0.105,
+    light_l: 0.78,
+    dark_l: 0.68,
+};
+const SPEC_GROUND: FunctionSpec = FunctionSpec {
+    badge: Some("GND"),
+    hue_deg: 235.0, // Subtle neutral cool grey
+    chroma: 0.018,
+    light_l: 0.76,
+    dark_l: 0.56,
+};
+const SPEC_QUIET: FunctionSpec = FunctionSpec {
+    badge: Some("ISO"),
+    hue_deg: 225.0, // Subtle neutral cool slate
+    chroma: 0.032,
+    light_l: 0.78,
+    dark_l: 0.58,
+};
+const SPEC_KEEP_CLEAR: FunctionSpec = FunctionSpec {
+    badge: None,
+    hue_deg: 26.0, // Crisp danger red
+    chroma: 0.185,
+    light_l: 0.64,
+    dark_l: 0.62,
+};
+
+/// Whether a function tag explicitly names a keep-clear / no-copper exclusion zone.
+pub fn is_keep_clear_function(function: Option<&str>) -> bool {
+    let Some(raw) = function.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let normalized = raw.to_ascii_lowercase().replace(['-', '/', ' '], "_");
+    matches!(
+        normalized.as_str(),
+        "keep_clear"
+            | "keepclear"
+            | "no_copper"
+            | "nocopper"
+            | "keepout"
+            | "keep_out"
+            | "exclusion"
+            | "antenna_keepout"
+            | "antenna_keep_clear"
+    ) || normalized.contains("keep_clear")
+        || normalized.contains("keepclear")
+        || normalized.contains("no_copper")
+        || normalized.contains("nocopper")
+        || normalized.contains("keepout")
+        || normalized.contains("keep_out")
+}
+
+/// Resolve the semantic badge and OKLCH coordinates for an area's function tag.
 ///
-/// Recognized canonical names map to fixed domain letters and hues; unknown
-/// non-empty tags take their first uppercase alphanumeric character and a
-/// deterministic FNV-1a hue in `[0, 360)`.
+/// Recognized canonical names and compound domain tags map to fixed semantic
+/// hues and optional badges; unknown tags receive a deterministic FNV-1a hue
+/// with `badge: None` (NEVER a raw first-character or digit prefix!).
 pub fn function_spec(function: Option<&str>) -> FunctionSpec {
     let Some(raw) = function.map(str::trim).filter(|s| !s.is_empty()) else {
         return FunctionSpec {
-            letter: 'O',
-            hue_deg: 120.0,
-            light_l: 0.77,
-            dark_l: 0.34,
+            badge: None,
+            hue_deg: 220.0,
+            chroma: 0.055,
+            light_l: 0.76,
+            dark_l: 0.60,
         };
     };
-    let lower = raw.to_ascii_lowercase();
-    match lower.as_str() {
-        "power" | "pwr" | "supply" => FunctionSpec {
-            letter: 'P',
-            hue_deg: 40.0,
-            light_l: 0.80,
-            dark_l: 0.50,
-        },
-        "digital" | "mcu" | "logic" | "processor" => FunctionSpec {
-            letter: 'D',
-            hue_deg: 255.0,
-            light_l: 0.72,
-            dark_l: 0.42,
-        },
-        "analog" | "afe" | "sense" => FunctionSpec {
-            letter: 'A',
-            hue_deg: 150.0,
-            light_l: 0.88,
-            dark_l: 0.35,
-        },
-        "radio" | "rf" | "antenna" => FunctionSpec {
-            letter: 'R',
-            hue_deg: 345.0,
-            light_l: 0.75,
-            dark_l: 0.46,
-        },
-        "connectors" | "connector" | "io" | "i/o" => FunctionSpec {
-            letter: 'C',
-            hue_deg: 95.0,
-            light_l: 0.93,
-            dark_l: 0.62,
-        },
-        "high_speed" | "high-speed" | "highspeed" | "hs" => FunctionSpec {
-            letter: 'H',
-            hue_deg: 295.0,
-            light_l: 0.84,
-            dark_l: 0.56,
-        },
-        "quiet" | "isolation" | "isolated" => FunctionSpec {
-            letter: 'Q',
-            hue_deg: 200.0,
-            light_l: 0.83,
-            dark_l: 0.40,
-        },
-        _ => {
-            let letter = raw
-                .chars()
-                .find(|c| c.is_ascii_alphanumeric())
-                .map_or('O', |c| c.to_ascii_uppercase());
-            let hash = fnv1a_64(lower.as_bytes());
-            let hue_deg = ((hash % 3600) as f64) * 0.1;
-            let light_l = 0.74 + (((hash >> 16) % 16) as f64) * 0.01;
-            let dark_l = 0.36 + (((hash >> 24) % 18) as f64) * 0.01;
-            FunctionSpec {
-                letter,
-                hue_deg,
-                light_l,
-                dark_l,
-            }
+
+    if is_keep_clear_function(Some(raw)) {
+        return SPEC_KEEP_CLEAR;
+    }
+
+    let normalized = raw.to_ascii_lowercase().replace(['-', '/', ' '], "_");
+    if let Some(spec) = match_domain_token(&normalized) {
+        return spec;
+    }
+
+    // Check compound tokens (e.g. "usb_c", "left_header", "esp32_module", "ground_return").
+    for token in normalized.split('_').filter(|t| !t.is_empty()) {
+        if let Some(spec) = match_domain_token(token) {
+            return spec;
         }
     }
+
+    // Unrecognized domain: deterministic readable hue, ZERO fallback prefix char!
+    let hash = fnv1a_64(normalized.as_bytes());
+    let hue_deg = ((hash % 3600) as f64) * 0.1;
+    let light_l = 0.73 + (((hash >> 16) % 10) as f64) * 0.01;
+    let dark_l = 0.62 + (((hash >> 24) % 10) as f64) * 0.01;
+    FunctionSpec {
+        badge: None,
+        hue_deg,
+        chroma: 0.105,
+        light_l,
+        dark_l,
+    }
+}
+
+fn match_domain_token(token: &str) -> Option<FunctionSpec> {
+    match token {
+        "power" | "pwr" | "supply" | "regulator" | "buck" | "boost" | "ldo" | "pmic"
+        | "battery" | "charger" | "vbus" | "rail" | "pdn" => Some(SPEC_POWER),
+        "digital" | "mcu" | "logic" | "processor" | "cpu" | "soc" | "fpga" | "module" | "core"
+        | "compute" => Some(SPEC_DIGITAL),
+        "usb" | "usbc" => Some(SPEC_USB),
+        "high_speed" | "highspeed" | "hs" | "diff" | "differential" | "ethernet" | "pcie"
+        | "hdmi" | "mipi" | "serdes" | "fast_lane" => Some(SPEC_HIGH_SPEED),
+        "analog" | "afe" | "sense" | "sensor" | "adc" | "dac" | "audio" => Some(SPEC_ANALOG),
+        "radio" | "rf" | "antenna" | "wireless" | "ble" | "wifi" | "lora" => Some(SPEC_RF),
+        "controls" | "control" | "buttons" | "button" | "switch" | "switches" | "led" | "leds"
+        | "ui" | "user_io" | "io" | "gpio" | "connectors" | "connector" | "header" | "headers"
+        | "interface" => Some(SPEC_CONTROLS_IO),
+        "memory" | "mem" | "flash" | "ram" | "sdram" | "ddr" | "sram" | "storage" => {
+            Some(SPEC_MEMORY)
+        }
+        "clock" | "clk" | "osc" | "crystal" | "xtal" => Some(SPEC_CLOCK),
+        "debug" | "jtag" | "swd" | "uart" | "prog" | "programming" => Some(SPEC_DEBUG),
+        "ground" | "gnd" | "return" | "reference" | "ref" | "plane" | "shield" => Some(SPEC_GROUND),
+        "quiet" | "isolation" | "isolated" => Some(SPEC_QUIET),
+        _ => None,
+    }
+}
+
+/// Format a clean area title for canvas labels: returns `area_name` directly
+/// without any raw fallback character or digit prefix (`"1 ·"`, `"U ·"`, `"B ·"`, `"N ·"`).
+pub fn format_area_title(area_name: &str, _function: Option<&str>) -> String {
+    area_name.trim().to_owned()
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -195,15 +326,33 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 /// Build the undirected adjacency graph of areas on `layer`: two areas are
-/// neighbours whenever they share at least one `PlanEdge` ID in their
-/// boundary or hole loops.
+/// neighbours whenever they share at least one `PlanEdge` ID in their boundary
+/// or hole loops, OR when their non-degenerate 2D bounding boxes lie within
+/// [`SPATIAL_PROXIMITY_MM`] of each other (so non-edge-sharing areas never all
+/// collapse to the same lightness step).
 pub fn area_adjacency(layer: &LayerMap) -> BTreeMap<Id, BTreeSet<Id>> {
+    use sparksmith_core::model::floorplan::CornerPosition;
+
     let mut adj: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
     let mut edge_users: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let mut area_bboxes: Vec<(Id, [f64; 4])> = Vec::new();
 
     for area in &layer.areas {
         adj.entry(area.id).or_default();
         let mut seen_edges = BTreeSet::new();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        let mut push_pt = |pt: [f64; 2]| {
+            min_x = min_x.min(pt[0]);
+            min_y = min_y.min(pt[1]);
+            max_x = max_x.max(pt[0]);
+            max_y = max_y.max(pt[1]);
+        };
+
         for oe in area
             .boundary
             .iter()
@@ -211,7 +360,25 @@ pub fn area_adjacency(layer: &LayerMap) -> BTreeMap<Id, BTreeSet<Id>> {
         {
             if seen_edges.insert(oe.edge) {
                 edge_users.entry(oe.edge).or_default().push(area.id);
+                if let Some(edge) = layer.edge(oe.edge) {
+                    for cid in [edge.start, edge.end] {
+                        if let Some(corner) = layer.corner(cid)
+                            && let CornerPosition::Free { at } = corner.position
+                        {
+                            push_pt(at.to_mm_f64());
+                        }
+                    }
+                    for bend in &edge.bends {
+                        push_pt(bend.to_mm_f64());
+                    }
+                }
             }
+        }
+
+        // Only record spatial bbox when the area has real 2D extent (skips
+        // degenerate collinear test fixtures that already define edge topology).
+        if min_x.is_finite() && (max_x - min_x) > 1e-3 && (max_y - min_y) > 1e-3 {
+            area_bboxes.push((area.id, [min_x, min_y, max_x, max_y]));
         }
     }
 
@@ -226,14 +393,32 @@ pub fn area_adjacency(layer: &LayerMap) -> BTreeMap<Id, BTreeSet<Id>> {
         }
     }
 
+    // Spatial / bbox proximity: connect non-edge-sharing areas whose bounding
+    // boxes overlap or sit within SPATIAL_PROXIMITY_MM.
+    for (i, &(a, ba)) in area_bboxes.iter().enumerate() {
+        for &(b, bb) in &area_bboxes[i + 1..] {
+            if a == b {
+                continue;
+            }
+            let gap_x = (ba[0] - bb[2]).max(bb[0] - ba[2]).max(0.0);
+            let gap_y = (ba[1] - bb[3]).max(bb[1] - ba[3]).max(0.0);
+            if gap_x <= SPATIAL_PROXIMITY_MM && gap_y <= SPATIAL_PROXIMITY_MM {
+                adj.entry(a).or_default().insert(b);
+                adj.entry(b).or_default().insert(a);
+            }
+        }
+    }
+
     adj
 }
 
 /// Assign deterministic lightness-step indices to every area on `layer` using
-/// smallest-last greedy graph colouring (ties broken by area `Id`).
+/// smallest-last greedy graph colouring (ties broken by area `Id`), plus
+/// deterministic index cycling for isolated areas so non-edge-sharing regions
+/// never all collapse to `step = 0`.
 ///
 /// Guarantees:
-/// - No two areas sharing a `PlanEdge` ever receive the same lightness step.
+/// - No two adjacent or spatially proximal areas ever receive the same lightness step.
 /// - Every planar floorplan uses at most 5 steps (typically 2–4).
 /// - Completely independent of input slice ordering.
 pub fn area_lightness_steps(layer: &LayerMap) -> BTreeMap<Id, usize> {
@@ -241,6 +426,15 @@ pub fn area_lightness_steps(layer: &LayerMap) -> BTreeMap<Id, usize> {
     if adj.is_empty() {
         return BTreeMap::new();
     }
+
+    // Deterministic rank for isolated (zero-neighbour) nodes, sorted by Id so
+    // non-adjacent areas cycle through 0..5 instead of all collapsing to 0.
+    let isolated_ranks: BTreeMap<Id, usize> = adj
+        .iter()
+        .filter(|(_, nbrs)| nbrs.is_empty())
+        .enumerate()
+        .map(|(rank, (&id, _))| (id, rank))
+        .collect();
 
     // Smallest-last elimination ordering: repeatedly pick the remaining node
     // with minimum degree in the induced subgraph (tie-break by smallest Id).
@@ -270,6 +464,10 @@ pub fn area_lightness_steps(layer: &LayerMap) -> BTreeMap<Id, usize> {
     // degeneracy degree of already-coloured neighbours (≤ 5 for planar graphs).
     let mut steps: BTreeMap<Id, usize> = BTreeMap::new();
     for id in order.into_iter().rev() {
+        if let Some(&rank) = isolated_ranks.get(&id) {
+            steps.insert(id, rank % DARK_STEPS.len());
+            continue;
+        }
         let mut used = BTreeSet::new();
         if let Some(nbrs) = adj.get(&id) {
             for &n in nbrs {
@@ -288,6 +486,59 @@ pub fn area_lightness_steps(layer: &LayerMap) -> BTreeMap<Id, usize> {
     steps
 }
 
+/// Resolve the crisp red hatch / dashed-outline palette for an `AreaUse::KeepClear`
+/// or `no_copper` exclusion area (ZERO muddy fill).
+pub fn keep_clear_palette(dark: bool) -> AreaPalette {
+    let (fill_opaque, border, ink, hatch) = if dark {
+        (
+            Color32::from_rgb(228, 76, 76),
+            Color32::from_rgb(242, 96, 96),
+            Color32::from_rgb(252, 198, 198),
+            Color32::from_rgba_unmultiplied(238, 84, 84, 155),
+        )
+    } else {
+        (
+            Color32::from_rgb(198, 44, 44),
+            Color32::from_rgb(188, 36, 36),
+            Color32::from_rgb(142, 22, 22),
+            Color32::from_rgba_unmultiplied(204, 44, 44, 145),
+        )
+    };
+    AreaPalette {
+        fill: Color32::TRANSPARENT,
+        fill_opaque,
+        border,
+        ink,
+        hatch,
+    }
+}
+
+/// Resolve the [`AreaPalette`] for a concrete floorplan area, taking `AreaUse`
+/// semantics (such as `KeepClear` and `Return`) into account.
+pub fn area_palette_for_area(
+    layer: CopperLayer,
+    area: &sparksmith_core::model::floorplan::PlanArea,
+    step: usize,
+    mode: FloorplanColorMode,
+) -> AreaPalette {
+    use sparksmith_core::model::floorplan::AreaUse;
+    let dark = theme::is_dark();
+    if area.uses.contains(&AreaUse::KeepClear) || is_keep_clear_function(area.function.as_deref()) {
+        return keep_clear_palette(dark);
+    }
+    let inferred_fn = area.function.as_deref().or_else(|| {
+        if area.uses.contains(&AreaUse::Return) {
+            Some("return")
+        } else if area.uses.contains(&AreaUse::Isolation) || area.uses.contains(&AreaUse::Quiet) {
+            Some("quiet")
+        } else {
+            None
+        }
+    });
+    let copper = crate::palette::board().copper_layer(layer);
+    area_palette_from_copper(copper, inferred_fn, step, mode, dark)
+}
+
 /// Resolve the [`AreaPalette`] for one area using the current thread theme's
 /// `crate::palette::board().copper_layer(layer)`.
 pub fn area_palette(
@@ -297,6 +548,9 @@ pub fn area_palette(
     mode: FloorplanColorMode,
 ) -> AreaPalette {
     let dark = theme::is_dark();
+    if is_keep_clear_function(function) {
+        return keep_clear_palette(dark);
+    }
     let copper = crate::palette::board().copper_layer(layer);
     area_palette_from_copper(copper, function, step, mode, dark)
 }
@@ -311,19 +565,29 @@ pub fn area_palette_from_copper(
     mode: FloorplanColorMode,
     dark: bool,
 ) -> AreaPalette {
+    if is_keep_clear_function(function) {
+        return keep_clear_palette(dark);
+    }
     let layer_hue = oklab_hue(copper);
     let fill_opaque = match mode {
         FloorplanColorMode::LayerPastel => {
             let steps = if dark { &DARK_STEPS } else { &LIGHT_STEPS };
             let lightness = steps[step % steps.len()];
-            let chroma = if dark { 0.058 } else { 0.062 };
+            let chroma = if dark { 0.082 } else { 0.074 };
             oklch_to_color32(lightness, chroma, layer_hue)
         }
         FloorplanColorMode::Function => {
             let spec = function_spec(function);
-            let lightness = if dark { spec.dark_l } else { spec.light_l };
-            let chroma = if dark { 0.070 } else { 0.075 };
-            oklch_to_color32(lightness, chroma, spec.hue_deg.to_radians())
+            // Subtle deterministic lightness modulation by `step` keeps
+            // adjacent same-domain regions visually distinct too.
+            let delta_l = match step % 3 {
+                0 => 0.0,
+                1 => 0.045,
+                _ => -0.045,
+            };
+            let base_l = if dark { spec.dark_l } else { spec.light_l };
+            let lightness = (base_l + delta_l).clamp(0.32, 0.90);
+            oklch_to_color32(lightness, spec.chroma, spec.hue_deg.to_radians())
         }
     };
 
@@ -334,20 +598,26 @@ pub fn area_palette_from_copper(
         AREA_FILL_ALPHA,
     );
 
-    let border_hue = match mode {
-        FloorplanColorMode::LayerPastel => layer_hue,
-        FloorplanColorMode::Function => function_spec(function).hue_deg.to_radians(),
+    let (border_hue, border_chroma) = match mode {
+        FloorplanColorMode::LayerPastel => (layer_hue, 0.11),
+        FloorplanColorMode::Function => {
+            let spec = function_spec(function);
+            (
+                spec.hue_deg.to_radians(),
+                (spec.chroma + 0.025).clamp(0.03, 0.19),
+            )
+        }
     };
     let border = if dark {
-        oklch_to_color32(0.72, 0.09, border_hue)
+        oklch_to_color32(0.76, border_chroma, border_hue)
     } else {
-        oklch_to_color32(0.45, 0.09, border_hue)
+        oklch_to_color32(0.46, border_chroma, border_hue)
     };
 
     let ink = if dark {
-        Color32::from_rgb(232, 236, 242)
+        Color32::from_rgb(236, 240, 246)
     } else {
-        Color32::from_rgb(32, 37, 46)
+        Color32::from_rgb(28, 33, 42)
     };
 
     let hatch = Color32::from_rgba_unmultiplied(copper.r(), copper.g(), copper.b(), HATCH_ALPHA);
@@ -577,27 +847,148 @@ mod tests {
     }
 
     #[test]
-    fn function_specs_match_canonical_letters_and_fallback_deterministically() {
-        assert_eq!(function_spec(Some("power")).letter, 'P');
-        assert_eq!(function_spec(Some("digital")).letter, 'D');
-        assert_eq!(function_spec(Some("analog")).letter, 'A');
-        assert_eq!(function_spec(Some("radio")).letter, 'R');
-        assert_eq!(function_spec(Some("rf")).letter, 'R');
-        assert_eq!(function_spec(Some("connectors")).letter, 'C');
-        assert_eq!(function_spec(Some("io")).letter, 'C');
-        assert_eq!(function_spec(Some("high_speed")).letter, 'H');
-        assert_eq!(function_spec(Some("quiet")).letter, 'Q');
-        assert_eq!(function_spec(Some("isolation")).letter, 'Q');
+    fn function_specs_match_canonical_domains_and_never_emit_raw_char_prefixes() {
+        assert_eq!(function_spec(Some("power")).badge, Some("PWR"));
+        assert_eq!(function_spec(Some("digital")).badge, Some("MCU"));
+        assert_eq!(function_spec(Some("module")).badge, Some("MCU"));
+        assert_eq!(function_spec(Some("analog")).badge, Some("ANA"));
+        assert_eq!(function_spec(Some("radio")).badge, Some("RF"));
+        assert_eq!(function_spec(Some("rf")).badge, Some("RF"));
+        assert_eq!(function_spec(Some("usb")).badge, Some("USB"));
+        assert_eq!(function_spec(Some("diff")).badge, Some("HS"));
+        assert_eq!(function_spec(Some("high_speed")).badge, Some("HS"));
+        assert_eq!(function_spec(Some("controls")).badge, Some("IO"));
+        assert_eq!(function_spec(Some("buttons")).badge, Some("IO"));
+        assert_eq!(function_spec(Some("connectors")).badge, Some("IO"));
+        assert_eq!(function_spec(Some("header")).badge, Some("IO"));
+        assert_eq!(function_spec(Some("memory")).badge, Some("MEM"));
+        assert_eq!(function_spec(Some("clock")).badge, Some("CLK"));
+        assert_eq!(function_spec(Some("debug")).badge, Some("DBG"));
+        assert_eq!(function_spec(Some("ground")).badge, Some("GND"));
+        assert_eq!(function_spec(Some("return")).badge, Some("GND"));
+        assert_eq!(function_spec(Some("quiet")).badge, Some("ISO"));
+        assert_eq!(function_spec(Some("isolation")).badge, Some("ISO"));
+        assert_eq!(function_spec(Some("keep_clear")).badge, None);
+        assert_eq!(function_spec(Some("no_copper")).badge, None);
 
-        // Fallback: first uppercase letter + deterministic hue from hash.
+        assert_eq!(function_spec(Some("sensor_bus")).badge, Some("ANA"));
+
+        // Unrecognized or numeric-prefixed tags NEVER produce raw fallback char/digit badges.
+        for unknown in [
+            "1_left",
+            "unknown_zone",
+            "board_misc",
+            "no_idea",
+            "telemetry",
+            "custom_bus",
+        ] {
+            let spec = function_spec(Some(unknown));
+            assert_eq!(
+                spec.badge, None,
+                "unrecognized tag {unknown:?} must not produce a fallback badge"
+            );
+            assert!((0.0..360.0).contains(&spec.hue_deg));
+        }
+
+        // Deterministic hue regardless of casing.
         let s1 = function_spec(Some("telemetry"));
         let s2 = function_spec(Some("Telemetry"));
-        let s3 = function_spec(Some("sensor_bus"));
-        assert_eq!(s1.letter, 'T');
+        let s3 = function_spec(Some("custom_stage"));
         assert_eq!(s1.hue_deg, s2.hue_deg);
-        assert_eq!(s3.letter, 'S');
         assert_ne!(s1.hue_deg, s3.hue_deg);
-        assert!((0.0..360.0).contains(&s1.hue_deg));
+
+        // Area title formatter never emits cryptic "1 ·", "U ·", "B ·", "N ·" prefixes.
+        for (name, func) in [
+            ("Left header J2", Some("1_left")),
+            ("Module ESP32-S3", Some("u1")),
+            ("Bottom buttons", Some("b_ctrl")),
+            ("Antenna keep-clear", Some("no_copper")),
+            ("Power stage", Some("power")),
+        ] {
+            let title = format_area_title(name, func);
+            assert_eq!(title, name);
+            for forbidden in ["1 ·", "U ·", "B ·", "N ·"] {
+                assert!(
+                    !title.starts_with(forbidden),
+                    "title {title:?} must not start with cryptic prefix {forbidden:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_edge_sharing_areas_get_distinct_lightness_steps_via_proximity_and_cycling() {
+        // Two separate rectangles with distinct corner/edge IDs separated by a 2 mm gap,
+        // plus two isolated far-apart rectangles.
+        let corners = vec![
+            // Rect A: (0,0)-(10,10)
+            make_corner(1, 0.0, 0.0),
+            make_corner(2, 10.0, 0.0),
+            make_corner(3, 10.0, 10.0),
+            make_corner(4, 0.0, 10.0),
+            // Rect B: (12,0)-(22,10) — 2 mm from A (proximal!)
+            make_corner(5, 12.0, 0.0),
+            make_corner(6, 22.0, 0.0),
+            make_corner(7, 22.0, 10.0),
+            make_corner(8, 12.0, 10.0),
+            // Rect C: (60,0)-(70,10) — isolated
+            make_corner(9, 60.0, 0.0),
+            make_corner(10, 70.0, 0.0),
+            make_corner(11, 70.0, 10.0),
+            make_corner(12, 60.0, 10.0),
+            // Rect D: (60,50)-(70,60) — isolated
+            make_corner(13, 60.0, 50.0),
+            make_corner(14, 70.0, 50.0),
+            make_corner(15, 70.0, 60.0),
+            make_corner(16, 60.0, 60.0),
+        ];
+        let mut edges = Vec::new();
+        for (block, base_c) in [(0, 1u64), (1, 5), (2, 9), (3, 13)] {
+            for k in 0..4u64 {
+                let eid = 100 + block * 4 + k;
+                edges.push(make_edge(eid, base_c + k, base_c + (k + 1) % 4));
+            }
+        }
+        let map = LayerMap {
+            layer: CopperLayer::Top,
+            corners,
+            edges,
+            areas: vec![
+                make_area(201, "A", None, &[100, 101, 102, 103]),
+                make_area(202, "B", None, &[104, 105, 106, 107]),
+                make_area(203, "C", None, &[108, 109, 110, 111]),
+                make_area(204, "D", None, &[112, 113, 114, 115]),
+            ],
+            corridors: Vec::new(),
+        };
+        let adj = area_adjacency(&map);
+        assert!(
+            adj[&201].contains(&202),
+            "proximal non-edge-sharing areas A and B must be spatially adjacent"
+        );
+        let steps = area_lightness_steps(&map);
+        assert_ne!(
+            steps[&201], steps[&202],
+            "proximal areas must get distinct steps"
+        );
+        assert_ne!(
+            steps[&203], steps[&204],
+            "isolated areas must cycle deterministically instead of collapsing to step 0"
+        );
+    }
+
+    #[test]
+    fn keep_clear_area_has_transparent_fill_and_crisp_red_border() {
+        let mut area = make_area(1, "Antenna keep-clear", Some("no_copper"), &[1]);
+        area.uses = vec![AreaUse::KeepClear];
+        for dark in [false, true] {
+            theme::set_dark(dark);
+            let pal =
+                area_palette_for_area(CopperLayer::Top, &area, 0, FloorplanColorMode::Function);
+            assert_eq!(pal.fill, Color32::TRANSPARENT);
+            assert!(pal.border.r() > pal.border.g() + 80);
+            assert!(pal.border.r() > pal.border.b() + 80);
+        }
     }
 
     #[test]

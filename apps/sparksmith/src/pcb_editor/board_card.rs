@@ -301,7 +301,8 @@ impl PcbEditor {
                 // scrolled list past ten), with an independent Plan overlay
                 // switch beside each layer, then the vias through them.
                 let stack = self.stack.clone();
-                let default_plan = self.mode == super::PcbMode::Floorplan;
+                let is_floorplan = self.mode == super::PcbMode::Floorplan;
+                let active_layer = self.layer;
                 let layers = &mut self.layers;
                 let plan_overlays = &mut self.floorplan.overlays;
                 crate::layer_view::copper_rows(ui, stack.len(), |ui, index| {
@@ -310,6 +311,7 @@ impl PcbEditor {
                             if let Some(shown) = layers.copper_layer_mut(layer) {
                                 kit::check(ui, "Copper", shown);
                             }
+                            let default_plan = is_floorplan && layer == active_layer;
                             let mut plan_shown =
                                 plan_overlays.get(&layer).copied().unwrap_or(default_plan);
                             if kit::check(ui, "Plan", &mut plan_shown) {
@@ -342,6 +344,12 @@ impl PcbEditor {
                 .response
                 .on_disabled_hover_text("Select a pad or track to choose its net");
                 kit::check_row(ui, "Show airwires", &mut self.show_airwires);
+                kit::choice_row(
+                    ui,
+                    "Plan overlay",
+                    &mut self.floorplan.layout_reference,
+                    &super::plan_card::LayoutPlanOverlay::options(),
+                );
                 self.fill_view_row(ui);
                 self.block_detail_row(ui);
             });

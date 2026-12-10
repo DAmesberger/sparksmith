@@ -10,14 +10,15 @@
 
 use super::dimensions::Surface;
 use super::floorplan_colors::{
-    AREA_FILL_ALPHA, AreaPalette, FloorplanColorMode, area_lightness_steps, area_palette,
-    function_spec, hatch_angle_deg, layer_accent,
+    AREA_FILL_ALPHA, AreaPalette, FloorplanColorMode, PEEL_FILL_ALPHA, area_lightness_steps,
+    area_palette_for_area, format_area_title, function_spec, hatch_angle_deg,
+    is_keep_clear_function, layer_accent,
 };
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, epaint::Vertex, pos2, vec2};
 use sparksmith_core::model::assembly_link::ClearanceEnvelope;
 use sparksmith_core::model::board::SolvedBoard;
 use sparksmith_core::model::floorplan::{
-    CorridorNetGroup, Floorplan, LayerMap, PlanArea, PlanCorridor, PlanEdge, PlanProposal,
+    AreaUse, CorridorNetGroup, Floorplan, LayerMap, PlanArea, PlanCorridor, PlanEdge, PlanProposal,
     PowerBranch, PowerCarrier, PowerRailPlan, ProposalOp, RoughPosition,
 };
 use sparksmith_core::plan::diff::{self, PlanChangeKind, PlanElementKind};
@@ -32,10 +33,36 @@ use std::collections::BTreeSet;
 
 /// Screen spacing between diagonal hatch lines in 3D peeling view (points).
 const PEEL_HATCH_PX: f32 = 8.0;
+/// Screen spacing between red diagonal hatch lines inside `AreaUse::KeepClear` zones (points).
+const KEEP_CLEAR_HATCH_PX: f32 = 7.0;
+/// Screen spacing between subtle ghost hatch lines on secondary 2D layers (points).
+const SECONDARY_GHOST_HATCH_PX: f32 = 12.0;
+/// Minimum screen margin (points) kept between any clamped label pill and `canvas_clear`.
+pub const LABEL_VIEWPORT_MARGIN_PX: f32 = 6.0;
+/// Padding (points) enforced between placed label pills during collision avoidance.
+const LABEL_COLLISION_PAD_PX: f32 = 2.0;
 /// Maximum hatch lines per area to keep pathological zoom cheap.
 const MAX_HATCH_LINES: usize = 512;
 /// Default rough-part half-extents (mm) when an instance has no footprint bounds yet.
 const DEFAULT_ROUGH_HALF_MM: [f64; 2] = [2.0, 1.5];
+
+/// Visual weight used when rendering a floorplan layer in 2D or 3D.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FloorplanRenderStyle {
+    /// Full translucent area fills + crisp borders + corridors + interactive handles
+    /// (active layer in 2D Floorplan mode, and 3D peeling view).
+    #[default]
+    Full,
+    /// Non-active layer explicitly toggled on in 2D Floorplan mode: crisp dashed
+    /// outline + subtle ghost hatch ONLY (NEVER solid stacked fills!).
+    SecondaryGhost,
+    /// Layout-view reference mode (Outlines): lightweight dashed area outlines &
+    /// zone labels with zero opaque fill so copper remains 100% unobstructed.
+    ReferenceOutlines,
+    /// Layout-view reference mode (Corridors): lightweight dashed area outlines +
+    /// subtle corridor / fast-lane guide ribbons & labels with zero area fill.
+    ReferenceCorridors,
+}
 
 /// Which floorplan element a pointer hit resolved to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -353,16 +380,23 @@ pub struct FloorplanPaintCtx<'a> {
     /// Height (mm) of the layer plane being drawn (0.0 in 2D, peeled layer Z in 3D).
     pub z_mm: f64,
     pub color_mode: FloorplanColorMode,
+    /// Visual weight (active layer full fill vs secondary ghost vs Layout reference).
+    pub render_style: FloorplanRenderStyle,
     /// Draw per-layer directional hatch lines over areas (3D peeling view).
     pub peel_hatch: bool,
     /// Draw corner and selected-edge bend drag handles (active in Floorplan mode).
     pub show_handles: bool,
-    /// Draw power-tree branches belonging to this layer.
+    /// Draw power-tree branches and pills belonging to this layer.
     pub show_power_tree: bool,
     /// Draw unplaced rough part outlines belonging to this outer layer.
     pub show_rough_parts: bool,
     pub hovered: Option<Id>,
     pub selected: Option<Id>,
+    /// Selected power-rail net ID (shows that rail's branches/pills even when
+    /// `show_power_tree` is off).
+    pub selected_power_rail: Option<Id>,
+    /// Screen-space viewport rect (`canvas_clear`) used to clamp label pills.
+    pub label_bounds: Option<Rect>,
     pub drag_preview: Option<&'a DragPreview>,
     pub proposal_preview: Option<&'a ProposalPreview>,
 }
@@ -373,13 +407,16 @@ impl<'a> FloorplanPaintCtx<'a> {
             surface,
             painter,
             z_mm,
-            color_mode: FloorplanColorMode::LayerPastel,
+            color_mode: FloorplanColorMode::Function,
+            render_style: FloorplanRenderStyle::Full,
             peel_hatch: false,
             show_handles: true,
-            show_power_tree: true,
+            show_power_tree: false,
             show_rough_parts: true,
             hovered: None,
             selected: None,
+            selected_power_rail: None,
+            label_bounds: None,
             drag_preview: None,
             proposal_preview: None,
         }
@@ -392,40 +429,163 @@ impl<'a> FloorplanPaintCtx<'a> {
     fn px_per_mm_at(&self, p: [f64; 2]) -> f32 {
         px_per_mm_on(self.surface, p, self.z_mm)
     }
+
+    fn effective_label_bounds(&self) -> Rect {
+        let clip = self.painter.clip_rect();
+        match self.label_bounds {
+            Some(bounds) if bounds.width() > 24.0 && bounds.height() > 24.0 => {
+                let inter = bounds.intersect(clip);
+                if inter.width() > 24.0 && inter.height() > 24.0 {
+                    inter
+                } else {
+                    bounds
+                }
+            }
+            _ => clip,
+        }
+    }
+
+    fn base_fill_alpha(&self) -> u8 {
+        if self.peel_hatch {
+            PEEL_FILL_ALPHA
+        } else {
+            AREA_FILL_ALPHA
+        }
+    }
 }
 
-/// Paint one copper layer's complete floorplan overlay onto `ctx.painter`:
-/// areas (pastel fills, optional peel hatch, borders, labels), corridors and
-/// fast lanes, power tree branches, unplaced rough positions, shared edges
-/// (with geometric lock glyph), corner drag handles, and any live drag or
-/// proposal diff previews.
+/// Paint one copper layer's complete floorplan overlay onto `ctx.painter`
+/// (used by 3D peeling view and single-pass callers).
 pub fn paint_floorplan_layer(project: &Project, layer: CopperLayer, ctx: &FloorplanPaintCtx<'_>) {
+    paint_floorplan_layer_underlay(project, layer, ctx);
+    paint_floorplan_layer_overlay(project, layer, ctx);
+    let mut placed_labels = Vec::new();
+    paint_floorplan_layer_labels(project, layer, ctx, &mut placed_labels);
+}
+
+/// **Pass 1 (Underlay):** Paint translucent area fills, `KeepClear` red diagonal
+/// hatches, optional 3D peel hatches, and corridor lane ribbons BEFORE board
+/// copper, pads, silkscreen, and placed part bodies so placed parts stay
+/// unmistakably legible on top without hover.
+pub fn paint_floorplan_layer_underlay(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+) {
+    let fp = &*project.floorplan;
+    let board = project.board();
+    let t = Tokens::get();
+
+    if let Some(layer_map) = fp.layer(layer) {
+        let steps = area_lightness_steps(layer_map);
+
+        // 1. Area fills / hatches (skipped completely in Layout reference modes
+        // so copper stays 100% unobstructed).
+        if !matches!(
+            ctx.render_style,
+            FloorplanRenderStyle::ReferenceOutlines | FloorplanRenderStyle::ReferenceCorridors
+        ) {
+            for area in &layer_map.areas {
+                let step = steps.get(&area.id).copied().unwrap_or(0);
+                let palette = area_palette_for_area(layer, area, step, ctx.color_mode);
+                let is_removed = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.removed.contains(&area.id));
+                let is_added = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.added.contains(&area.id));
+                paint_area_underlay(
+                    ctx, &board, layer_map, area, palette, is_removed, is_added, &t,
+                );
+            }
+
+            // 1b. Proposal-added areas that only exist in `proposed_floorplan`.
+            if ctx.render_style == FloorplanRenderStyle::Full
+                && let Some(preview) = ctx.proposal_preview
+                && let Some(proposed_fp) = &preview.proposed_floorplan
+                && let Some(prop_map) = proposed_fp.layer(layer)
+            {
+                let prop_steps = area_lightness_steps(prop_map);
+                for area in &prop_map.areas {
+                    if preview.added.contains(&area.id) && layer_map.area(area.id).is_none() {
+                        let step = prop_steps.get(&area.id).copied().unwrap_or(0);
+                        let palette = area_palette_for_area(layer, area, step, ctx.color_mode);
+                        paint_area_underlay(ctx, &board, prop_map, area, palette, false, true, &t);
+                    }
+                }
+            }
+        }
+
+        // 2. Corridor & fast-lane translucent ribbons (drawn under parts in Full
+        // and ReferenceCorridors modes; skipped in ReferenceOutlines).
+        if matches!(
+            ctx.render_style,
+            FloorplanRenderStyle::Full | FloorplanRenderStyle::ReferenceCorridors
+        ) {
+            for corridor in &layer_map.corridors {
+                let is_removed = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.removed.contains(&corridor.id));
+                let is_added = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.added.contains(&corridor.id));
+                paint_corridor_ribbon(ctx, layer, corridor, is_removed, is_added, &t);
+            }
+
+            if ctx.render_style == FloorplanRenderStyle::Full
+                && let Some(preview) = ctx.proposal_preview
+                && let Some(proposed_fp) = &preview.proposed_floorplan
+                && let Some(prop_map) = proposed_fp.layer(layer)
+            {
+                for corridor in &prop_map.corridors {
+                    if preview.added.contains(&corridor.id)
+                        && layer_map.corridor(corridor.id).is_none()
+                    {
+                        paint_corridor_ribbon(ctx, layer, corridor, false, true, &t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// **Pass 2 (Overlay geometry):** Paint crisp area borders, corridor spines /
+/// arrows, shared editable walls (with lock glyphs), corner handles, unplaced
+/// rough part ghosts, active power-tree lines, proposal move arrows, drag
+/// previews, and 3D clearance hulls AFTER placed parts.
+pub fn paint_floorplan_layer_overlay(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+) {
     let fp = &*project.floorplan;
     let board = project.board();
     let t = Tokens::get();
     let dark = theme::is_dark();
+    let is_full = ctx.render_style == FloorplanRenderStyle::Full;
 
     if let Some(layer_map) = fp.layer(layer) {
         let steps = area_lightness_steps(layer_map);
         let locked_corners = locked_corner_ids(layer_map);
 
-        // 1. Areas (fills, peel hatches, borders).
+        // 1. Crisp area borders (solid for Full, red dashed for KeepClear,
+        // dashed ghost for SecondaryGhost / Reference modes).
         for area in &layer_map.areas {
             let step = steps.get(&area.id).copied().unwrap_or(0);
-            let palette = area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
+            let palette = area_palette_for_area(layer, area, step, ctx.color_mode);
             let is_removed = ctx
                 .proposal_preview
                 .is_some_and(|p| p.removed.contains(&area.id));
             let is_added = ctx
                 .proposal_preview
                 .is_some_and(|p| p.added.contains(&area.id));
-            paint_area(
+            paint_area_border(
                 ctx, &board, layer_map, area, palette, is_removed, is_added, &t,
             );
         }
 
-        // 1b. Proposal-added areas that only exist in `proposed_floorplan`.
-        if let Some(preview) = ctx.proposal_preview
+        if is_full
+            && let Some(preview) = ctx.proposal_preview
             && let Some(proposed_fp) = &preview.proposed_floorplan
             && let Some(prop_map) = proposed_fp.layer(layer)
         {
@@ -433,90 +593,85 @@ pub fn paint_floorplan_layer(project: &Project, layer: CopperLayer, ctx: &Floorp
             for area in &prop_map.areas {
                 if preview.added.contains(&area.id) && layer_map.area(area.id).is_none() {
                     let step = prop_steps.get(&area.id).copied().unwrap_or(0);
-                    let palette =
-                        area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
-                    paint_area(ctx, &board, prop_map, area, palette, false, true, &t);
+                    let palette = area_palette_for_area(layer, area, step, ctx.color_mode);
+                    paint_area_border(ctx, &board, prop_map, area, palette, false, true, &t);
                 }
             }
         }
 
-        // 2. Corridors & fast lanes.
-        for corridor in &layer_map.corridors {
-            let is_removed = ctx
-                .proposal_preview
-                .is_some_and(|p| p.removed.contains(&corridor.id));
-            let is_added = ctx
-                .proposal_preview
-                .is_some_and(|p| p.added.contains(&corridor.id));
-            paint_corridor(project, ctx, layer, corridor, is_removed, is_added, &t);
-        }
-
-        // 2b. Proposal-added corridors that only exist in `proposed_floorplan`.
-        if let Some(preview) = ctx.proposal_preview
-            && let Some(proposed_fp) = &preview.proposed_floorplan
-            && let Some(prop_map) = proposed_fp.layer(layer)
-        {
-            for corridor in &prop_map.corridors {
-                if preview.added.contains(&corridor.id) && layer_map.corridor(corridor.id).is_none()
-                {
-                    paint_corridor(project, ctx, layer, corridor, false, true, &t);
+        // 2. Corridor centrelines, double-edge fast-lane rails, arrows & handles.
+        if ctx.render_style != FloorplanRenderStyle::ReferenceOutlines {
+            for corridor in &layer_map.corridors {
+                let is_removed = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.removed.contains(&corridor.id));
+                let is_added = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.added.contains(&corridor.id));
+                paint_corridor_lines(ctx, layer, corridor, is_removed, is_added, &t);
+            }
+            if is_full
+                && let Some(preview) = ctx.proposal_preview
+                && let Some(proposed_fp) = &preview.proposed_floorplan
+                && let Some(prop_map) = proposed_fp.layer(layer)
+            {
+                for corridor in &prop_map.corridors {
+                    if preview.added.contains(&corridor.id)
+                        && layer_map.corridor(corridor.id).is_none()
+                    {
+                        paint_corridor_lines(ctx, layer, corridor, false, true, &t);
+                    }
                 }
             }
         }
 
-        // 3. Shared edges (normal, hovered, selected, locked with geometric padlock).
-        for edge in &layer_map.edges {
-            let is_removed = ctx
-                .proposal_preview
-                .is_some_and(|p| p.removed.contains(&edge.id));
-            let is_added = ctx
-                .proposal_preview
-                .is_some_and(|p| p.added.contains(&edge.id));
-            paint_edge(ctx, &board, layer_map, edge, is_removed, is_added, &t, dark);
-        }
+        // 3. Shared edges & corner handles (interactive Floorplan full layer only).
+        if is_full {
+            for edge in &layer_map.edges {
+                let is_removed = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.removed.contains(&edge.id));
+                let is_added = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.added.contains(&edge.id));
+                paint_edge(ctx, &board, layer_map, edge, is_removed, is_added, &t, dark);
+            }
 
-        // 4. Area labels (above fills & corridors so they stay legible).
-        for area in &layer_map.areas {
-            let step = steps.get(&area.id).copied().unwrap_or(0);
-            let palette = area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
-            paint_area_label(ctx, &board, layer_map, area, palette, &t, dark);
-        }
-
-        // 5. Corner handles (drawn above edges when interactive).
-        if ctx.show_handles {
-            for corner in &layer_map.corners {
-                let held = locked_corners.contains(&corner.id);
-                if let Some(pt_nm) = resolve_corner_on_board(&board, &corner.position)
-                    && let Some(sp) = ctx.to_screen(pt_nm.to_mm_f64())
-                {
-                    let hot = ctx.selected == Some(corner.id) || ctx.hovered == Some(corner.id);
-                    paint_corner_handle(ctx.painter, sp, hot, held, &t);
+            if ctx.show_handles {
+                for corner in &layer_map.corners {
+                    let held = locked_corners.contains(&corner.id);
+                    if let Some(pt_nm) = resolve_corner_on_board(&board, &corner.position)
+                        && let Some(sp) = ctx.to_screen(pt_nm.to_mm_f64())
+                    {
+                        let hot = ctx.selected == Some(corner.id) || ctx.hovered == Some(corner.id);
+                        paint_corner_handle(ctx.painter, sp, hot, held, &t);
+                    }
                 }
             }
         }
     }
 
-    // 6. Power distribution tree branches on this layer.
-    if ctx.show_power_tree && !fp.power.is_empty() {
-        paint_power_tree(project, ctx, layer, &t, dark);
+    // 4. Power distribution tree lines (ONLY when toggled on or a rail is active).
+    if is_full && !fp.power.is_empty() {
+        paint_power_tree_lines(project, ctx, layer, dark);
     }
 
-    // 7. Rough positions for unplaced parts on outer layers (Decision 33).
-    if ctx.show_rough_parts && !fp.rough_positions.is_empty() {
+    // 5. Rough positions for unplaced parts on outer layers (Decision 33).
+    if is_full && ctx.show_rough_parts && !fp.rough_positions.is_empty() {
         paint_rough_positions(project, ctx, layer, &t, dark);
     }
 
-    // 8. Proposal diff move arrows / ghosts.
-    if let Some(preview) = ctx.proposal_preview {
+    // 6. Proposal diff move arrows / ghosts.
+    if is_full && let Some(preview) = ctx.proposal_preview {
         paint_proposal_moves(project, ctx, layer, preview, &t);
     }
 
-    // 9. Active drag preview rubber-band.
-    if let Some(drag) = ctx.drag_preview {
+    // 7. Active drag preview rubber-band.
+    if is_full && let Some(drag) = ctx.drag_preview {
         paint_drag_preview(project, ctx, &board, layer, drag, &t);
     }
 
-    // 10. 3D Floorplan translucent clearance hulls from the linked design
+    // 8. 3D Floorplan translucent clearance hulls from the linked design
     // (zero geometry rebuild; toggles automatically with the Floorplan overlay).
     if ctx.peel_hatch
         && let Some(side) = layer.side()
@@ -526,6 +681,82 @@ pub fn paint_floorplan_layer(project: &Project, layer: CopperLayer, ctx: &Floorp
             .and_then(|link| link.clearance.as_ref())
     {
         paint_clearance_hulls(ctx, side, clearance, &t, dark);
+    }
+}
+
+/// **Pass 2b (Unified top-most label pass):** Paint area labels, corridor /
+/// fast-lane pills, and visible power-branch pills for `layer` using a shared
+/// `placed_rects` screen-space collision avoidance list and `canvas_clear`
+/// clamping so labels NEVER clip off the viewport or stack on top of each other.
+pub fn paint_floorplan_layer_labels(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+    placed_rects: &mut Vec<Rect>,
+) {
+    let fp = &*project.floorplan;
+    let board = project.board();
+    let t = Tokens::get();
+    let dark = theme::is_dark();
+    let bounds = ctx.effective_label_bounds();
+
+    if let Some(layer_map) = fp.layer(layer) {
+        let steps = area_lightness_steps(layer_map);
+
+        // 1. Corridor / fast-lane pills first (narrow lanes need their anchor).
+        if matches!(
+            ctx.render_style,
+            FloorplanRenderStyle::Full | FloorplanRenderStyle::ReferenceCorridors
+        ) {
+            for corridor in &layer_map.corridors {
+                let is_removed = ctx
+                    .proposal_preview
+                    .is_some_and(|p| p.removed.contains(&corridor.id));
+                let is_hot = ctx.selected == Some(corridor.id) || ctx.hovered == Some(corridor.id);
+                if (corridor.fast_lane || is_hot) && !is_removed {
+                    paint_corridor_label(project, ctx, layer, corridor, bounds, placed_rects, &t);
+                }
+            }
+        }
+
+        // 2. Area labels: hovered/selected areas get first claim, then largest
+        // visible areas first so major zones stay crisp and uncrowded.
+        let mut area_order: Vec<(bool, f64, &PlanArea)> = layer_map
+            .areas
+            .iter()
+            .map(|area| {
+                let hot = ctx.selected == Some(area.id) || ctx.hovered == Some(area.id);
+                let mm2 = loop_polygon_on_board(&board, layer_map, &area.boundary)
+                    .map_or(0.0, |ring| polygon_area_mm2(&ring));
+                (hot, mm2, area)
+            })
+            .collect();
+        area_order.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+
+        for (_, _, area) in area_order {
+            let step = steps.get(&area.id).copied().unwrap_or(0);
+            let palette = area_palette_for_area(layer, area, step, ctx.color_mode);
+            paint_area_label(
+                ctx,
+                &board,
+                layer_map,
+                area,
+                palette,
+                bounds,
+                placed_rects,
+                &t,
+                dark,
+            );
+        }
+    }
+
+    // 3. Power-branch pills (ONLY when power tree is toggled on or rail hovered/selected).
+    if ctx.render_style == FloorplanRenderStyle::Full && !fp.power.is_empty() {
+        paint_power_tree_labels(project, ctx, layer, bounds, placed_rects, &t, dark);
     }
 }
 
@@ -777,8 +1008,38 @@ pub fn paint_clearance_hulls(
 // Areas: ear-clipping triangulation, holes, peeling hatch & labels
 // ---------------------------------------------------------------------------
 
+fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+/// Compute the effective area fill colour from unpremultiplied `palette.fill_opaque`
+/// so hover, selection, and removed states NEVER double-premultiply alpha.
+pub fn area_fill_color(
+    palette: AreaPalette,
+    is_removed: bool,
+    is_added: bool,
+    is_hot: bool,
+    primary: Color32,
+    base_alpha: u8,
+) -> Color32 {
+    if is_removed {
+        with_alpha(palette.fill_opaque, 28)
+    } else if is_added {
+        with_alpha(primary, 96)
+    } else if is_hot {
+        with_alpha(palette.fill_opaque, base_alpha.saturating_add(30))
+    } else {
+        with_alpha(palette.fill_opaque, base_alpha)
+    }
+}
+
+fn is_keep_clear_area(area: &PlanArea) -> bool {
+    area.uses.contains(&AreaUse::KeepClear) || is_keep_clear_function(area.function.as_deref())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_area(
+fn paint_area_underlay(
     ctx: &FloorplanPaintCtx<'_>,
     board: &SolvedBoard,
     layer_map: &LayerMap,
@@ -800,32 +1061,95 @@ fn paint_area(
         .collect();
 
     let is_hot = ctx.selected == Some(area.id) || ctx.hovered == Some(area.id);
-    let fill_color = if is_removed {
-        Color32::from_rgba_unmultiplied(palette.fill.r(), palette.fill.g(), palette.fill.b(), 65)
-    } else if is_added {
-        Color32::from_rgba_unmultiplied(
-            t.form_primary.r(),
-            t.form_primary.g(),
-            t.form_primary.b(),
-            120,
-        )
-    } else if is_hot {
-        Color32::from_rgba_unmultiplied(
-            palette.fill.r(),
-            palette.fill.g(),
-            palette.fill.b(),
-            AREA_FILL_ALPHA.saturating_add(25),
-        )
-    } else {
-        palette.fill
-    };
+    let keep_clear = is_keep_clear_area(area);
 
+    // Secondary non-active layers explicitly toggled on in 2D Floorplan view:
+    // NEVER paint solid fills stacking on top of each other — only subtle sparse
+    // directional hatch lines so the active layer and placed parts stay crisp.
+    if ctx.render_style == FloorplanRenderStyle::SecondaryGhost {
+        if !is_removed {
+            let angle = hatch_angle_deg(layer_map.layer);
+            let center = polygon_bbox_center(&outer_mm);
+            let px_per_mm = ctx.px_per_mm_at(center).max(0.25);
+            let spacing_mm =
+                (f64::from(SECONDARY_GHOST_HATCH_PX) / f64::from(px_per_mm)).clamp(0.6, 30.0);
+            let segs = hatch_polygon_clipped(&outer_mm, &holes_mm, angle, spacing_mm);
+            let accent = if keep_clear {
+                palette.border
+            } else {
+                layer_accent(layer_map.layer)
+            };
+            let hatch_stroke = Stroke::new(0.85, with_alpha(accent, 46));
+            for [a, b] in segs {
+                if let (Some(pa), Some(pb)) = (ctx.to_screen(a), ctx.to_screen(b)) {
+                    ctx.painter.line_segment([pa, pb], hatch_stroke);
+                }
+            }
+        }
+        return;
+    }
+
+    // KeepClear exclusion zones: crisp red diagonal hatch + ZERO muddy fill!
+    // (Only a whisper-light red wash when hovered/selected for clear feedback.)
+    if keep_clear {
+        if is_hot && !is_removed {
+            let wash = with_alpha(palette.fill_opaque, 26);
+            paint_polygon_mesh(ctx, &outer_mm, &holes_mm, wash);
+        }
+        if !is_removed {
+            let center = polygon_bbox_center(&outer_mm);
+            let px_per_mm = ctx.px_per_mm_at(center).max(0.25);
+            let spacing_mm =
+                (f64::from(KEEP_CLEAR_HATCH_PX) / f64::from(px_per_mm)).clamp(0.4, 24.0);
+            let segs = hatch_polygon_clipped(&outer_mm, &holes_mm, 45.0, spacing_mm);
+            let hatch_stroke = Stroke::new(if is_hot { 1.35 } else { 1.05 }, palette.hatch);
+            for [a, b] in segs {
+                if let (Some(pa), Some(pb)) = (ctx.to_screen(a), ctx.to_screen(b)) {
+                    ctx.painter.line_segment([pa, pb], hatch_stroke);
+                }
+            }
+        }
+        return;
+    }
+
+    let fill_color = area_fill_color(
+        palette,
+        is_removed,
+        is_added,
+        is_hot,
+        t.form_primary,
+        ctx.base_fill_alpha(),
+    );
+    paint_polygon_mesh(ctx, &outer_mm, &holes_mm, fill_color);
+
+    // 3D peeling view directional hatch clipped to outer minus holes.
+    if ctx.peel_hatch && !is_removed {
+        let angle = hatch_angle_deg(layer_map.layer);
+        let center = polygon_bbox_center(&outer_mm);
+        let px_per_mm = ctx.px_per_mm_at(center).max(0.25);
+        let spacing_mm = (f64::from(PEEL_HATCH_PX) / f64::from(px_per_mm)).clamp(0.4, 25.0);
+        let segs = hatch_polygon_clipped(&outer_mm, &holes_mm, angle, spacing_mm);
+        let hatch_stroke = Stroke::new(1.0, palette.hatch);
+        for [a, b] in segs {
+            if let (Some(pa), Some(pb)) = (ctx.to_screen(a), ctx.to_screen(b)) {
+                ctx.painter.line_segment([pa, pb], hatch_stroke);
+            }
+        }
+    }
+}
+
+fn paint_polygon_mesh(
+    ctx: &FloorplanPaintCtx<'_>,
+    outer_mm: &[[f64; 2]],
+    holes_mm: &[Vec<[f64; 2]>],
+    fill_color: Color32,
+) {
     // Triangulate into a single seamless `egui::Mesh`:
     // - Simple polygons (convex or concave) use ear-clipping (`ear_clip_triangulate`).
     // - Polygons with holes use `sparksmith_ui::fill::triangulate` (CDT).
     let mut mesh = Mesh::default();
     if holes_mm.is_empty() {
-        let tris = ear_clip_triangulate(&outer_mm);
+        let tris = ear_clip_triangulate(outer_mm);
         let screen_pts: Vec<Option<Pos2>> = outer_mm.iter().map(|&p| ctx.to_screen(p)).collect();
         for [a, b, c] in tris {
             if let (Some(pa), Some(pb), Some(pc)) = (screen_pts[a], screen_pts[b], screen_pts[c]) {
@@ -842,7 +1166,7 @@ fn paint_area(
         }
     } else {
         let mut rings = Vec::with_capacity(1 + holes_mm.len());
-        rings.push(outer_mm.clone());
+        rings.push(outer_mm.to_vec());
         rings.extend(holes_mm.iter().cloned());
         let (verts, tris) = sparksmith_ui::fill::triangulate(&rings);
         let screen_pts: Vec<Option<Pos2>> = verts.iter().map(|&p| ctx.to_screen(p)).collect();
@@ -867,52 +1191,171 @@ fn paint_area(
     if !mesh.indices.is_empty() {
         ctx.painter.add(Shape::mesh(mesh));
     }
+}
 
-    // 3D peeling view directional hatch clipped to outer minus holes.
-    if ctx.peel_hatch && !is_removed {
-        let angle = hatch_angle_deg(layer_map.layer);
-        let center = polygon_bbox_center(&outer_mm);
-        let px_per_mm = ctx.px_per_mm_at(center).max(0.25);
-        let spacing_mm = (f64::from(PEEL_HATCH_PX) / f64::from(px_per_mm)).clamp(0.4, 25.0);
-        let segs = hatch_polygon_clipped(&outer_mm, &holes_mm, angle, spacing_mm);
-        let hatch_stroke = Stroke::new(1.0, palette.hatch);
-        for [a, b] in segs {
-            if let (Some(pa), Some(pb)) = (ctx.to_screen(a), ctx.to_screen(b)) {
-                ctx.painter.line_segment([pa, pb], hatch_stroke);
-            }
-        }
+#[allow(clippy::too_many_arguments)]
+fn paint_area_border(
+    ctx: &FloorplanPaintCtx<'_>,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    area: &PlanArea,
+    palette: AreaPalette,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+) {
+    let Some(outer_nm) = loop_polygon_on_board(board, layer_map, &area.boundary) else {
+        return;
+    };
+    let outer_mm: Vec<[f64; 2]> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+    let mut ring_screen: Vec<Pos2> = outer_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+    if ring_screen.len() < 3 {
+        return;
+    }
+    ring_screen.push(ring_screen[0]);
+
+    let keep_clear = is_keep_clear_area(area);
+    let selected = ctx.selected == Some(area.id);
+    let hovered = ctx.hovered == Some(area.id);
+
+    if is_removed {
+        let stroke = Stroke::new(1.2, t.form_dim.gamma_multiply(0.8));
+        ctx.painter
+            .extend(Shape::dashed_line(&ring_screen, stroke, 5.0, 4.0));
+        return;
+    }
+    if is_added {
+        let stroke = Stroke::new(2.0, t.form_primary);
+        ctx.painter.add(Shape::line(ring_screen, stroke));
+        return;
     }
 
-    // Crisp area border (dashed ghost if removed, accent if added/selected).
-    let mut ring_screen: Vec<Pos2> = outer_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
-    if ring_screen.len() >= 3 {
-        ring_screen.push(ring_screen[0]);
-        if is_removed {
-            let stroke = Stroke::new(1.2, t.form_dim.gamma_multiply(0.8));
+    match ctx.render_style {
+        FloorplanRenderStyle::SecondaryGhost => {
+            let accent = if keep_clear {
+                palette.border
+            } else {
+                layer_accent(layer_map.layer)
+            };
+            let stroke = Stroke::new(
+                if selected || hovered { 1.6 } else { 1.1 },
+                with_alpha(accent, 165),
+            );
             ctx.painter
                 .extend(Shape::dashed_line(&ring_screen, stroke, 5.0, 4.0));
-        } else if is_added {
-            let stroke = Stroke::new(2.0, t.form_primary);
-            ctx.painter.add(Shape::line(ring_screen, stroke));
-        } else {
-            let stroke = if ctx.selected == Some(area.id) {
-                Stroke::new(2.2, t.form_primary)
-            } else if ctx.hovered == Some(area.id) {
-                Stroke::new(1.8, palette.border)
+        }
+        FloorplanRenderStyle::ReferenceOutlines | FloorplanRenderStyle::ReferenceCorridors => {
+            let stroke = Stroke::new(1.25, with_alpha(palette.border, 195));
+            ctx.painter
+                .extend(Shape::dashed_line(&ring_screen, stroke, 6.0, 4.0));
+        }
+        FloorplanRenderStyle::Full => {
+            if keep_clear {
+                let (w, col) = if selected {
+                    (2.2, t.form_primary)
+                } else if hovered {
+                    (2.0, palette.border)
+                } else {
+                    (1.55, palette.border)
+                };
+                ctx.painter.extend(Shape::dashed_line(
+                    &ring_screen,
+                    Stroke::new(w, col),
+                    6.0,
+                    4.0,
+                ));
             } else {
-                Stroke::new(1.1, palette.border)
-            };
-            ctx.painter.add(Shape::line(ring_screen, stroke));
+                let stroke = if selected {
+                    Stroke::new(2.2, t.form_primary)
+                } else if hovered {
+                    Stroke::new(1.9, palette.border)
+                } else {
+                    Stroke::new(1.3, palette.border)
+                };
+                ctx.painter.add(Shape::line(ring_screen, stroke));
+            }
         }
     }
 }
 
+/// Clamp a label pill rectangle inside `bounds` with at least `margin` px clearance
+/// on every edge so NO label ever clips off the viewport edge.
+pub fn clamp_label_rect(rect: Rect, bounds: Rect, margin: f32) -> Rect {
+    if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return rect;
+    }
+    let inner = bounds.shrink(margin);
+    let size = rect.size();
+    let x = if inner.width() >= size.x {
+        rect.min.x.clamp(inner.min.x, inner.max.x - size.x)
+    } else {
+        bounds.min.x + (bounds.width() - size.x).max(0.0) * 0.5
+    };
+    let y = if inner.height() >= size.y {
+        rect.min.y.clamp(inner.min.y, inner.max.y - size.y)
+    } else {
+        bounds.min.y + (bounds.height() - size.y).max(0.0) * 0.5
+    };
+    Rect::from_min_size(pos2(x, y), size)
+}
+
+/// Find a non-overlapping, viewport-clamped position for `desired` against
+/// `placed` label rects, pushing the resolved rect into `placed` on success.
+pub fn place_label_non_overlapping(
+    desired: Rect,
+    bounds: Rect,
+    margin: f32,
+    placed: &mut Vec<Rect>,
+) -> Option<Rect> {
+    let base = clamp_label_rect(desired, bounds, margin);
+    let collides = |cand: Rect, placed: &[Rect]| -> bool {
+        let padded = cand.expand(LABEL_COLLISION_PAD_PX);
+        placed.iter().any(|r| r.intersects(padded))
+    };
+
+    if !collides(base, placed) {
+        placed.push(base);
+        return Some(base);
+    }
+
+    let step_y = base.height() + LABEL_COLLISION_PAD_PX * 2.0;
+    let step_x = (base.width() * 0.55).max(36.0);
+    let offsets = [
+        vec2(0.0, step_y),
+        vec2(0.0, -step_y),
+        vec2(0.0, step_y * 2.0),
+        vec2(0.0, -step_y * 2.0),
+        vec2(step_x, 0.0),
+        vec2(-step_x, 0.0),
+        vec2(step_x, step_y),
+        vec2(-step_x, step_y),
+        vec2(step_x, -step_y),
+        vec2(-step_x, -step_y),
+        vec2(0.0, step_y * 3.0),
+        vec2(0.0, -step_y * 3.0),
+    ];
+
+    for delta in offsets {
+        let shifted = Rect::from_min_size(base.min + delta, base.size());
+        let cand = clamp_label_rect(shifted, bounds, margin);
+        if cand.center().distance(base.center()) <= 180.0 && !collides(cand, placed) {
+            placed.push(cand);
+            return Some(cand);
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_area_label(
     ctx: &FloorplanPaintCtx<'_>,
     board: &SolvedBoard,
     layer_map: &LayerMap,
     area: &PlanArea,
     palette: AreaPalette,
+    bounds: Rect,
+    placed_rects: &mut Vec<Rect>,
     t: &Tokens,
     dark: bool,
 ) {
@@ -930,81 +1373,203 @@ fn paint_area_label(
         .map(|r| r.iter().map(|p| p.to_mm_f64()).collect())
         .collect();
 
-    // Estimate projected screen extent so tiny zoomed-out areas don't overlap text.
+    // Estimate projected screen extent so tiny or off-screen areas don't clutter the canvas.
     let screen_pts: Vec<Pos2> = outer_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
     if screen_pts.len() < 3 {
         return;
     }
     let bbox = Rect::from_points(&screen_pts);
-    if bbox.width() < 28.0 || bbox.height() < 16.0 {
+    if bbox.width() < 34.0 || bbox.height() < 18.0 || !bbox.intersects(bounds) {
         return;
     }
 
     let anchor_mm = label_anchor_inside(&outer_mm, &holes_mm)
         .or_else(|| interior_point(&outer_nm, &holes_nm).map(|p| p.to_mm_f64()))
         .unwrap_or_else(|| polygon_bbox_center(&outer_mm));
-    let Some(center) = ctx.to_screen(anchor_mm) else {
+    let Some(raw_center) = ctx.to_screen(anchor_mm) else {
         return;
     };
+    // Keep anchor inside the visible intersection of the area bbox and viewport.
+    let visible_bbox = bbox.intersect(bounds);
+    let center = pos2(
+        raw_center
+            .x
+            .clamp(visible_bbox.left(), visible_bbox.right()),
+        raw_center
+            .y
+            .clamp(visible_bbox.top(), visible_bbox.bottom()),
+    );
 
-    let letter = function_spec(area.function.as_deref()).letter;
-    let title = format!("{letter} · {}", area.name);
-    let title_font = type_face::semibold(t.font_small);
-    let title_galley = ctx.painter.layout_no_wrap(title, title_font, palette.ink);
+    let is_ghost = matches!(
+        ctx.render_style,
+        FloorplanRenderStyle::SecondaryGhost
+            | FloorplanRenderStyle::ReferenceOutlines
+            | FloorplanRenderStyle::ReferenceCorridors
+    );
+    let raw_title = format_area_title(&area.name, area.function.as_deref());
+    let display_title = if ctx.render_style == FloorplanRenderStyle::SecondaryGhost {
+        format!(
+            "{} ({})",
+            raw_title,
+            copper_layer_short_name(layer_map.layer)
+        )
+    } else {
+        raw_title
+    };
+    let spec = function_spec(area.function.as_deref());
+    let keep_clear = is_keep_clear_area(area);
 
-    let area_cm2 = polygon_area_mm2(&outer_nm) / 100.0;
-    let show_detail = bbox.width() >= 68.0 && bbox.height() >= 34.0;
-    let detail_galley = if show_detail {
-        let detail_text = if area.purpose.trim().is_empty() {
-            format!("{area_cm2:.1} cm²")
-        } else {
-            let short_purpose = truncate_chars(area.purpose.trim(), 28);
-            format!("{short_purpose} · {area_cm2:.1} cm²")
-        };
-        let dim_ink = palette.ink.gamma_multiply(0.80);
+    // Budget pill width to fit narrow areas and the viewport cleanly.
+    let max_pill_w = (bbox.width() - 8.0)
+        .max(72.0)
+        .min((bounds.width() - LABEL_VIEWPORT_MARGIN_PX * 2.0 - 8.0).max(72.0));
+    let show_badge = !is_ghost && !keep_clear && spec.badge.is_some() && max_pill_w >= 118.0;
+
+    let pad = vec2(6.0, 3.0);
+    let dot_r = 3.0_f32;
+    let dot_space = dot_r * 2.0 + 5.0;
+
+    let badge_galley = if show_badge && let Some(tag) = spec.badge {
         Some(ctx.painter.layout_no_wrap(
-            detail_text,
-            FontId::proportional(t.font_small - 1.0),
-            dim_ink,
+            tag.to_owned(),
+            type_face::semibold((t.font_small - 1.5).max(8.5)),
+            palette.border,
         ))
     } else {
         None
     };
+    let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+    let max_title_w = (max_pill_w - pad.x * 2.0 - dot_space - badge_w).max(40.0);
 
-    let pad = vec2(4.0, 2.0);
-    let total_w = title_galley
-        .size()
-        .x
-        .max(detail_galley.as_ref().map_or(0.0, |g| g.size().x));
-    let total_h = title_galley.size().y + detail_galley.as_ref().map_or(0.0, |g| g.size().y + 1.0);
-    let pill = Rect::from_center_size(center, vec2(total_w, total_h) + pad * 2.0);
-    let backing = if dark {
-        Color32::from_rgba_unmultiplied(24, 28, 36, 150)
+    let title_font = type_face::semibold(t.font_small);
+    let title_ink = if is_ghost {
+        palette.ink.gamma_multiply(0.85)
     } else {
-        Color32::from_rgba_unmultiplied(250, 251, 252, 165)
+        palette.ink
+    };
+    let title_text =
+        truncate_to_width(ctx.painter, &display_title, title_font.clone(), max_title_w);
+    let title_galley = ctx
+        .painter
+        .layout_no_wrap(title_text, title_font, title_ink);
+
+    let area_cm2 = polygon_area_mm2(&outer_nm) / 100.0;
+    let show_detail = !is_ghost && bbox.width() >= 96.0 && bbox.height() >= 42.0;
+    let detail_galley = if show_detail {
+        let detail_raw = if area.purpose.trim().is_empty() {
+            format!("{area_cm2:.1} cm²")
+        } else {
+            format!("{} · {area_cm2:.1} cm²", area.purpose.trim())
+        };
+        let detail_font = FontId::proportional((t.font_small - 1.0).max(9.0));
+        let detail_text = truncate_to_width(
+            ctx.painter,
+            &detail_raw,
+            detail_font.clone(),
+            (max_pill_w - pad.x * 2.0).max(48.0),
+        );
+        let dim_ink = palette.ink.gamma_multiply(0.76);
+        Some(
+            ctx.painter
+                .layout_no_wrap(detail_text, detail_font, dim_ink),
+        )
+    } else {
+        None
+    };
+
+    let row_w = dot_space + badge_w + title_galley.size().x;
+    let total_w = row_w.max(detail_galley.as_ref().map_or(0.0, |g| g.size().x));
+    let total_h = title_galley.size().y + detail_galley.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    let desired = Rect::from_center_size(center, vec2(total_w, total_h) + pad * 2.0);
+
+    let Some(pill) =
+        place_label_non_overlapping(desired, bounds, LABEL_VIEWPORT_MARGIN_PX, placed_rects)
+    else {
+        return;
+    };
+
+    let backing = if dark {
+        Color32::from_rgba_unmultiplied(20, 24, 32, if is_ghost { 165 } else { 205 })
+    } else {
+        Color32::from_rgba_unmultiplied(252, 253, 255, if is_ghost { 180 } else { 215 })
     };
     ctx.painter.rect_filled(pill, t.radius_sm, backing);
+    ctx.painter.rect_stroke(
+        pill,
+        t.radius_sm,
+        Stroke::new(
+            1.0,
+            with_alpha(palette.border, if is_ghost { 130 } else { 190 }),
+        ),
+        egui::StrokeKind::Inside,
+    );
 
-    let title_pos = pos2(center.x - title_galley.size().x * 0.5, pill.top() + pad.y);
-    ctx.painter.galley(title_pos, title_galley, palette.ink);
+    let row_x = pill.left() + pad.x + (total_w - row_w) * 0.5;
+    let row_top = pill.top() + pad.y;
+    let dot_center = pos2(row_x + dot_r, row_top + title_galley.size().y * 0.5);
+    let dot_color = if ctx.render_style == FloorplanRenderStyle::SecondaryGhost {
+        layer_accent(layer_map.layer)
+    } else {
+        palette.border
+    };
+    ctx.painter.circle_filled(dot_center, dot_r, dot_color);
+
+    let mut cursor_x = row_x + dot_space;
+    if let Some(bg) = badge_galley {
+        let chip_size = vec2(bg.size().x + 6.0, bg.size().y + 1.0);
+        let chip_y = row_top + (title_galley.size().y - chip_size.y) * 0.5;
+        let chip_rect = Rect::from_min_size(pos2(cursor_x, chip_y), chip_size);
+        ctx.painter
+            .rect_filled(chip_rect, 3.0, with_alpha(palette.border, 38));
+        ctx.painter
+            .galley(chip_rect.min + vec2(3.0, 0.5), bg, palette.border);
+        cursor_x += chip_size.x + 6.0;
+    }
+
+    ctx.painter
+        .galley(pos2(cursor_x, row_top), title_galley, title_ink);
     if let Some(detail) = detail_galley {
         let detail_pos = pos2(
-            center.x - detail.size().x * 0.5,
+            pill.center().x - detail.size().x * 0.5,
             pill.bottom() - pad.y - detail.size().y,
         );
         ctx.painter
-            .galley(detail_pos, detail, palette.ink.gamma_multiply(0.80));
+            .galley(detail_pos, detail, palette.ink.gamma_multiply(0.76));
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
+fn truncate_to_width(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
+    if painter
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_width
+    {
+        return text.to_owned();
     }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 2 {
+        return text.to_owned();
+    }
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        let w = painter
+            .layout_no_wrap(cand, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,8 +1713,30 @@ fn locked_corner_ids(layer_map: &LayerMap) -> BTreeSet<Id> {
 // Corridors & Fast lanes
 // ---------------------------------------------------------------------------
 
-fn paint_corridor(
-    project: &Project,
+fn corridor_accent(
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+) -> Color32 {
+    if is_added || ctx.selected == Some(corridor.id) || ctx.hovered == Some(corridor.id) {
+        t.form_primary
+    } else if is_removed {
+        t.form_dim
+    } else if corridor.fast_lane && ctx.color_mode == FloorplanColorMode::Function {
+        if theme::is_dark() {
+            Color32::from_rgb(76, 198, 212)
+        } else {
+            Color32::from_rgb(20, 134, 152)
+        }
+    } else {
+        layer_accent(layer)
+    }
+}
+
+fn paint_corridor_ribbon(
     ctx: &FloorplanPaintCtx<'_>,
     layer: CopperLayer,
     corridor: &PlanCorridor,
@@ -1162,31 +1749,47 @@ fn paint_corridor(
     }
     let spine_mm: Vec<[f64; 2]> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
     let width_mm = corridor.width_nm.to_mm_f64().max(0.2);
-    let accent =
-        if is_added || ctx.selected == Some(corridor.id) || ctx.hovered == Some(corridor.id) {
-            t.form_primary
-        } else if is_removed {
-            t.form_dim
-        } else {
-            layer_accent(layer)
-        };
+    let accent = corridor_accent(ctx, layer, corridor, is_removed, is_added, t);
 
-    // 1. Planned-width translucent ribbon (projected in board space so 3D peeling perspective stays true).
+    // Planned-width translucent ribbon drawn in Pass 1 (under parts & copper).
     let ribbon_alpha = if is_removed {
-        40
+        28
+    } else if ctx.render_style == FloorplanRenderStyle::ReferenceCorridors {
+        if corridor.fast_lane { 54 } else { 38 }
     } else if corridor.fast_lane {
-        95
+        76
     } else {
-        72
+        56
     };
-    let ribbon_color =
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), ribbon_alpha);
+    let ribbon_color = with_alpha(accent, ribbon_alpha);
     paint_ribbon_strip(ctx, &spine_mm, width_mm, ribbon_color);
+}
 
-    // 2. Fast lane distinct double-edge border along both sides of the ribbon.
-    if corridor.fast_lane && !is_removed {
+fn paint_corridor_lines(
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+) {
+    if corridor.spine.len() < 2 {
+        return;
+    }
+    let spine_mm: Vec<[f64; 2]> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+    let width_mm = corridor.width_nm.to_mm_f64().max(0.2);
+    let accent = corridor_accent(ctx, layer, corridor, is_removed, is_added, t);
+    let ghost = ctx.render_style == FloorplanRenderStyle::SecondaryGhost;
+    let line_color = if ghost {
+        with_alpha(accent, 130)
+    } else {
+        accent
+    };
+
+    // Fast lane distinct double-edge border along both sides of the ribbon.
+    if corridor.fast_lane && !is_removed && !ghost {
         let (left_edge, right_edge) = offset_polyline_edges(&spine_mm, width_mm * 0.5);
-        let edge_stroke = Stroke::new(1.4, accent);
+        let edge_stroke = Stroke::new(1.3, with_alpha(line_color, 195));
         for side in [&left_edge, &right_edge] {
             let pts: Vec<Pos2> = side.iter().filter_map(|&p| ctx.to_screen(p)).collect();
             if pts.len() >= 2 {
@@ -1195,44 +1798,37 @@ fn paint_corridor(
         }
     }
 
-    // 3. Spine centreline (solid for fast lane, dashed for standard corridor / ghost).
+    // Spine centreline (solid for fast lane, dashed for standard corridor / ghost).
     let spine_screen: Vec<Pos2> = spine_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
     if spine_screen.len() >= 2 {
         let center_w = if ctx.selected == Some(corridor.id) {
             2.4
         } else if corridor.fast_lane {
-            1.8
+            1.7
         } else {
-            1.4
+            1.3
         };
-        let stroke = Stroke::new(center_w, accent);
-        if corridor.fast_lane && !is_removed {
+        let stroke = Stroke::new(center_w, line_color);
+        if corridor.fast_lane && !is_removed && !ghost {
             ctx.painter.add(Shape::line(spine_screen.clone(), stroke));
         } else {
             ctx.painter
                 .extend(Shape::dashed_line(&spine_screen, stroke, 6.0, 4.0));
         }
 
-        // 4. Flow arrowhead at the end of the spine.
+        // Flow arrowhead at the end of the spine.
         let n = spine_screen.len();
         paint_arrowhead(
             ctx.painter,
             spine_screen[n - 1],
             spine_screen[n - 2],
-            accent,
-            9.0,
-            4.0,
+            line_color,
+            8.5,
+            3.8,
         );
 
-        // 5. Fast lane pill label ("Top · 90 Ω" or "{layer} · {name}").
-        if corridor.fast_lane && !is_removed {
-            let mid = polyline_screen_midpoint(&spine_screen);
-            let label = fast_lane_pill_label(project, layer, corridor);
-            paint_pill_label(ctx.painter, mid - vec2(0.0, 12.0), &label, accent, t);
-        }
-
-        // 6. Spine handles when selected in Floorplan mode.
-        if ctx.show_handles && ctx.selected == Some(corridor.id) && !is_removed {
+        // Spine handles when selected in Floorplan mode.
+        if ctx.show_handles && ctx.selected == Some(corridor.id) && !is_removed && !ghost {
             for &pt in &spine_screen {
                 ctx.painter.circle_filled(pt, 4.2, t.form_primary);
                 ctx.painter
@@ -1240,6 +1836,44 @@ fn paint_corridor(
             }
         }
     }
+}
+
+fn paint_corridor_label(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    bounds: Rect,
+    placed_rects: &mut Vec<Rect>,
+    t: &Tokens,
+) {
+    if corridor.spine.len() < 2 {
+        return;
+    }
+    let spine_screen: Vec<Pos2> = corridor
+        .spine
+        .iter()
+        .filter_map(|p| ctx.to_screen(p.to_mm_f64()))
+        .collect();
+    if spine_screen.len() < 2 {
+        return;
+    }
+    let bbox = Rect::from_points(&spine_screen);
+    if !bbox.intersects(bounds) {
+        return;
+    }
+    let accent = corridor_accent(ctx, layer, corridor, false, false, t);
+    let mid = polyline_screen_midpoint(&spine_screen);
+    let label = fast_lane_pill_label(project, layer, corridor);
+    paint_pill_label_clamped(
+        ctx.painter,
+        mid - vec2(0.0, 12.0),
+        &label,
+        accent,
+        bounds,
+        placed_rects,
+        t,
+    );
 }
 
 /// Format a fast lane's pill label: `"{layer} · {ohms} Ω"` when a diff-pair or
@@ -1333,21 +1967,91 @@ pub fn power_carrier_label(carrier: &PowerCarrier) -> &'static str {
     }
 }
 
-fn paint_power_tree(
-    project: &Project,
-    ctx: &FloorplanPaintCtx<'_>,
-    layer: CopperLayer,
-    t: &Tokens,
-    dark: bool,
-) {
-    let board = project.board();
-    let power_color = if dark {
+/// Format a power-branch pill label that ALWAYS includes the rail net name and
+/// NEVER emits `"current unknown"` (e.g. `"VBUS · pour"` or `"3V3 · 600 mA"`).
+pub fn format_power_branch_label(
+    rail_name: &str,
+    current_ua: Option<u32>,
+    carrier: &PowerCarrier,
+) -> String {
+    let rail = rail_name.trim();
+    let rail = if rail.is_empty() { "Power" } else { rail };
+    match current_ua {
+        Some(ua) if ua > 0 => {
+            let current = format_branch_current_short(ua);
+            format!("{rail} · {current}")
+        }
+        _ => format!("{rail} · {}", power_carrier_label(carrier)),
+    }
+}
+
+fn format_branch_current_short(ua: u32) -> String {
+    if ua >= 1_000_000 {
+        let amps = f64::from(ua) / 1_000_000.0;
+        if (amps - amps.round()).abs() < 1e-4 {
+            format!("{:.0} A", amps.round())
+        } else {
+            format!("{amps:.1} A")
+        }
+    } else if ua >= 1_000 {
+        let ma = f64::from(ua) / 1_000.0;
+        if (ma - ma.round()).abs() < 1e-4 {
+            format!("{:.0} mA", ma.round())
+        } else {
+            format!("{ma:.1} mA")
+        }
+    } else {
+        format!("{ua} µA")
+    }
+}
+
+fn rail_is_visible(ctx: &FloorplanPaintCtx<'_>, rail: &PowerRailPlan) -> bool {
+    ctx.show_power_tree
+        || ctx.selected_power_rail == Some(rail.net)
+        || ctx.selected == Some(rail.net)
+        || ctx.hovered == Some(rail.net)
+}
+
+/// Primary outer copper layer for a fallback source->load star rail so Top and
+/// Bottom never print duplicate fallback lines or pills.
+fn fallback_star_layer(project: &Project, rail: &PowerRailPlan) -> CopperLayer {
+    if let Some(src_id) = rail.source_instance {
+        if let Some(p) = project.placement_of(src_id) {
+            return CopperLayer::from(p.layer);
+        }
+        if let Some(rp) = project
+            .floorplan
+            .rough_positions
+            .iter()
+            .find(|r| r.instance == src_id)
+        {
+            return CopperLayer::from(rp.side);
+        }
+    }
+    CopperLayer::Top
+}
+
+fn power_tree_color(dark: bool) -> Color32 {
+    if dark {
         Color32::from_rgb(240, 174, 88)
     } else {
         Color32::from_rgb(184, 96, 18)
-    };
+    }
+}
+
+fn paint_power_tree_lines(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    dark: bool,
+) {
+    let board = project.board();
+    let power_color = power_tree_color(dark);
 
     for rail in &project.floorplan.power {
+        if !rail_is_visible(ctx, rail) {
+            continue;
+        }
         if !rail.branches.is_empty() {
             for branch in &rail.branches {
                 if !branch_matches_layer(project, branch, layer) {
@@ -1361,10 +2065,11 @@ fn paint_power_tree(
                 else {
                     continue;
                 };
-                paint_power_branch(ctx, from_mm, to_mm, branch, power_color, t);
+                paint_power_branch_line(ctx, from_mm, to_mm, branch, power_color);
             }
-        } else if matches!(layer, CopperLayer::Top | CopperLayer::Bottom) {
-            // Fallback: direct source -> load star lines when explicit branches aren't authored yet.
+        } else if layer == fallback_star_layer(project, rail) {
+            // Fallback: direct source -> load star lines on the source's primary layer only
+            // (deduplicated so Top + Bottom never paint duplicate lines or pills).
             let Some(src_id) = rail.source_instance else {
                 continue;
             };
@@ -1381,20 +2086,95 @@ fn paint_power_tree(
                 ctx.painter
                     .line_segment([a, b], Stroke::new(2.2, power_color));
                 paint_arrowhead(ctx.painter, b, a, power_color, 7.0, 3.5);
-                let label = format!("{} · track", format_power_current(load.current_ua));
-                paint_pill_label(ctx.painter, a.lerp(b, 0.5), &label, power_color, t);
             }
         }
     }
 }
 
-fn paint_power_branch(
+fn paint_power_tree_labels(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    bounds: Rect,
+    placed_rects: &mut Vec<Rect>,
+    t: &Tokens,
+    dark: bool,
+) {
+    let board = project.board();
+    let power_color = power_tree_color(dark);
+
+    for rail in &project.floorplan.power {
+        if !rail_is_visible(ctx, rail) {
+            continue;
+        }
+        let rail_name = project.net_name(rail.net);
+        if !rail.branches.is_empty() {
+            for branch in &rail.branches {
+                if !branch_matches_layer(project, branch, layer) {
+                    continue;
+                }
+                let Some(from_mm) = resolve_power_node(project, &board, layer, rail, &branch.from)
+                else {
+                    continue;
+                };
+                let Some(to_mm) = resolve_power_node(project, &board, layer, rail, &branch.to)
+                else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (ctx.to_screen(from_mm), ctx.to_screen(to_mm)) else {
+                    continue;
+                };
+                let label =
+                    format_power_branch_label(rail_name, branch.current_ua, &branch.carrier);
+                paint_pill_label_clamped(
+                    ctx.painter,
+                    a.lerp(b, 0.5),
+                    &label,
+                    power_color,
+                    bounds,
+                    placed_rects,
+                    t,
+                );
+            }
+        } else if layer == fallback_star_layer(project, rail) {
+            let Some(src_id) = rail.source_instance else {
+                continue;
+            };
+            let Some(src_mm) = instance_board_pos(project, src_id) else {
+                continue;
+            };
+            let track_carrier = PowerCarrier::Track {
+                width_nm: sparksmith_core::units::Nm::ZERO,
+                layer,
+            };
+            for load in &rail.loads {
+                let Some(dst_mm) = instance_board_pos(project, load.instance) else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (ctx.to_screen(src_mm), ctx.to_screen(dst_mm)) else {
+                    continue;
+                };
+                let label = format_power_branch_label(rail_name, load.current_ua, &track_carrier);
+                paint_pill_label_clamped(
+                    ctx.painter,
+                    a.lerp(b, 0.5),
+                    &label,
+                    power_color,
+                    bounds,
+                    placed_rects,
+                    t,
+                );
+            }
+        }
+    }
+}
+
+fn paint_power_branch_line(
     ctx: &FloorplanPaintCtx<'_>,
     from_mm: [f64; 2],
     to_mm: [f64; 2],
     branch: &PowerBranch,
     color: Color32,
-    t: &Tokens,
 ) {
     let (Some(a), Some(b)) = (ctx.to_screen(from_mm), ctx.to_screen(to_mm)) else {
         return;
@@ -1420,7 +2200,7 @@ fn paint_power_branch(
             ));
         }
         PowerCarrier::Pour { .. } => {
-            let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85);
+            let halo = with_alpha(color, 85);
             ctx.painter
                 .line_segment([a, b], Stroke::new(line_w + 4.0, halo));
             ctx.painter.line_segment([a, b], Stroke::new(2.0, color));
@@ -1431,13 +2211,6 @@ fn paint_power_branch(
     }
 
     paint_arrowhead(ctx.painter, b, a, color, 8.0, 3.8);
-
-    let label = format!(
-        "{} · {}",
-        format_power_current(branch.current_ua),
-        power_carrier_label(&branch.carrier)
-    );
-    paint_pill_label(ctx.painter, a.lerp(b, 0.5), &label, color, t);
 }
 
 fn branch_matches_layer(project: &Project, branch: &PowerBranch, layer: CopperLayer) -> bool {
@@ -1509,11 +2282,12 @@ fn paint_rough_positions(
     } else {
         Color32::from_rgb(38, 42, 50)
     };
-    let base_fill = if dark {
-        Color32::from_rgba_unmultiplied(45, 50, 62, 135)
+    let base_fill_opaque = if dark {
+        Color32::from_rgb(45, 50, 62)
     } else {
-        Color32::from_rgba_unmultiplied(250, 251, 252, 150)
+        Color32::from_rgb(250, 251, 252)
     };
+    let base_fill = with_alpha(base_fill_opaque, if dark { 135 } else { 150 });
 
     for rp in &project.floorplan.rough_positions {
         if rp.side != side {
@@ -1537,22 +2311,9 @@ fn paint_rough_positions(
             .map_or_else(|| format!("#{}", rp.instance), |i| i.designator.clone());
 
         let (fill, stroke_col, stroke_w) = if is_removed {
-            (
-                Color32::from_rgba_unmultiplied(base_fill.r(), base_fill.g(), base_fill.b(), 50),
-                t.form_dim,
-                1.1,
-            )
+            (with_alpha(base_fill_opaque, 50), t.form_dim, 1.1)
         } else if is_added || hot {
-            (
-                Color32::from_rgba_unmultiplied(
-                    t.form_primary.r(),
-                    t.form_primary.g(),
-                    t.form_primary.b(),
-                    75,
-                ),
-                t.form_primary,
-                2.0,
-            )
+            (with_alpha(t.form_primary, 75), t.form_primary, 2.0)
         } else {
             (base_fill, ink, 1.3)
         };
@@ -2539,21 +3300,27 @@ fn paint_arrowhead(
     ));
 }
 
-fn paint_pill_label(
+fn paint_pill_label_clamped(
     painter: &egui::Painter,
     center: Pos2,
     text: &str,
     accent: Color32,
+    bounds: Rect,
+    placed_rects: &mut Vec<Rect>,
     t: &Tokens,
 ) {
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        type_face::semibold((t.font_small - 0.5).max(9.0)),
-        t.form_ink,
-    );
+    let font = type_face::semibold((t.font_small - 0.5).max(9.0));
     let pad = vec2(6.0, 2.5);
-    let rect = Rect::from_center_size(center, galley.size() + pad * 2.0);
-    painter.rect_filled(rect, rect.height() * 0.5, t.panel.gamma_multiply(0.92));
+    let max_text_w = (bounds.width() - LABEL_VIEWPORT_MARGIN_PX * 2.0 - pad.x * 2.0).max(48.0);
+    let trimmed = truncate_to_width(painter, text, font.clone(), max_text_w);
+    let galley = painter.layout_no_wrap(trimmed, font, t.form_ink);
+    let desired = Rect::from_center_size(center, galley.size() + pad * 2.0);
+    let Some(rect) =
+        place_label_non_overlapping(desired, bounds, LABEL_VIEWPORT_MARGIN_PX, placed_rects)
+    else {
+        return;
+    };
+    painter.rect_filled(rect, rect.height() * 0.5, t.panel.gamma_multiply(0.94));
     painter.rect_stroke(
         rect,
         rect.height() * 0.5,
@@ -3147,6 +3914,110 @@ mod tests {
         assert_eq!(
             with_clearance_2d, without_clearance_2d,
             "2D mode should not extrude 3D clearance hulls"
+        );
+    }
+
+    #[test]
+    fn label_clamping_keeps_pills_inside_canvas_clear_and_separates_stacked_rects() {
+        let bounds = Rect::from_min_max(pos2(20.0, 40.0), pos2(620.0, 440.0));
+        // Label overflowing off left edge (like "N N · Antenna keep-clear In1") gets clamped inside with >= 6 px margin.
+        let off_left = Rect::from_min_size(pos2(-45.0, 100.0), vec2(140.0, 22.0));
+        let clamped_left = clamp_label_rect(off_left, bounds, LABEL_VIEWPORT_MARGIN_PX);
+        assert!(clamped_left.min.x >= bounds.min.x + LABEL_VIEWPORT_MARGIN_PX - 1e-3);
+        assert!(clamped_left.max.x <= bounds.max.x - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+        assert!(clamped_left.min.y >= bounds.min.y + LABEL_VIEWPORT_MARGIN_PX - 1e-3);
+        assert!(clamped_left.max.y <= bounds.max.y - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+
+        // Label overflowing off bottom-right corner also stays strictly inside.
+        let off_br = Rect::from_min_size(pos2(590.0, 430.0), vec2(120.0, 24.0));
+        let clamped_br = clamp_label_rect(off_br, bounds, LABEL_VIEWPORT_MARGIN_PX);
+        assert!(clamped_br.min.x >= bounds.min.x + LABEL_VIEWPORT_MARGIN_PX - 1e-3);
+        assert!(clamped_br.max.x <= bounds.max.x - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+        assert!(clamped_br.max.y <= bounds.max.y - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+
+        // Collision avoidance separates identical stacked rects so no two labels overlap.
+        let mut placed = Vec::new();
+        let stacked = Rect::from_center_size(pos2(120.0, 180.0), vec2(110.0, 22.0));
+        let first =
+            place_label_non_overlapping(stacked, bounds, LABEL_VIEWPORT_MARGIN_PX, &mut placed);
+        let second =
+            place_label_non_overlapping(stacked, bounds, LABEL_VIEWPORT_MARGIN_PX, &mut placed);
+        let third =
+            place_label_non_overlapping(stacked, bounds, LABEL_VIEWPORT_MARGIN_PX, &mut placed);
+        assert!(first.is_some() && second.is_some() && third.is_some());
+        assert_eq!(placed.len(), 3);
+        for (i, a) in placed.iter().enumerate() {
+            assert!(a.min.x >= bounds.min.x + LABEL_VIEWPORT_MARGIN_PX - 1e-3);
+            assert!(a.max.x <= bounds.max.x - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+            assert!(a.min.y >= bounds.min.y + LABEL_VIEWPORT_MARGIN_PX - 1e-3);
+            assert!(a.max.y <= bounds.max.y - LABEL_VIEWPORT_MARGIN_PX + 1e-3);
+            for b in &placed[i + 1..] {
+                assert!(
+                    !a.intersects(*b),
+                    "placed labels must never overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_power_branch_label_includes_rail_and_never_emits_current_unknown() {
+        let pour = PowerCarrier::Pour { area: 1 };
+        let track = PowerCarrier::Track {
+            width_nm: nm(0.8),
+            layer: CopperLayer::Top,
+        };
+        let plane = PowerCarrier::Plane {
+            layer: CopperLayer::Inner(2),
+        };
+
+        let vbus_unknown = format_power_branch_label("VBUS", None, &pour);
+        assert_eq!(vbus_unknown, "VBUS · pour");
+        assert!(!vbus_unknown.contains("current unknown"));
+
+        let vbus_zero = format_power_branch_label("VBUS", Some(0), &plane);
+        assert_eq!(vbus_zero, "VBUS · plane");
+        assert!(!vbus_zero.contains("current unknown"));
+
+        let v33_600ma = format_power_branch_label("3V3", Some(600_000), &track);
+        assert_eq!(v33_600ma, "3V3 · 600 mA");
+        assert!(!v33_600ma.contains("current unknown"));
+
+        let v5_2a = format_power_branch_label("5V", Some(2_000_000), &pour);
+        assert_eq!(v5_2a, "5V · 2 A");
+        assert!(!v5_2a.contains("current unknown"));
+    }
+
+    #[test]
+    fn area_fill_color_uses_opaque_base_without_double_premultiplication() {
+        let opaque = Color32::from_rgb(220, 160, 60);
+        let pal = AreaPalette {
+            fill: Color32::from_rgba_unmultiplied(220, 160, 60, AREA_FILL_ALPHA),
+            fill_opaque: opaque,
+            border: opaque,
+            ink: Color32::WHITE,
+            hatch: opaque,
+        };
+        let primary = Color32::from_rgb(80, 140, 240);
+
+        let hot = area_fill_color(pal, false, false, true, primary, AREA_FILL_ALPHA);
+        let [hr, hg, hb, ha] = hot.to_srgba_unmultiplied();
+        assert_eq!(ha, AREA_FILL_ALPHA.saturating_add(30));
+        assert!(
+            (i16::from(hr) - 220).abs() <= 4
+                && (i16::from(hg) - 160).abs() <= 4
+                && (i16::from(hb) - 60).abs() <= 4,
+            "hot fill must preserve unpremultiplied fill_opaque RGB, got [{hr}, {hg}, {hb}, {ha}]"
+        );
+
+        let removed = area_fill_color(pal, true, false, false, primary, AREA_FILL_ALPHA);
+        let [rr, rg, rb, ra] = removed.to_srgba_unmultiplied();
+        assert_eq!(ra, 28);
+        assert!(
+            (i16::from(rr) - 220).abs() <= 12
+                && (i16::from(rg) - 160).abs() <= 12
+                && (i16::from(rb) - 60).abs() <= 12,
+            "removed fill must preserve unpremultiplied fill_opaque RGB, got [{rr}, {rg}, {rb}, {ra}]"
         );
     }
 }
