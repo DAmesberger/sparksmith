@@ -518,7 +518,20 @@ impl Runner<'_, '_> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
         if let Some(subject) = subject {
-            self.label = format!("{}: {}", workflow.title, subject.trim());
+            let first_line = subject
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or_default();
+            let raw = format!("{}: {first_line}", workflow.title);
+            const MAX_TURN_LABEL_CHARS: usize = 160;
+            self.label = if raw.chars().count() > MAX_TURN_LABEL_CHARS {
+                let mut clipped: String = raw.chars().take(MAX_TURN_LABEL_CHARS - 1).collect();
+                clipped.push('…');
+                clipped
+            } else {
+                raw
+            };
         }
         let reply = self.call("project.turn_begin", json!({"label": self.label}))?;
         let turn = reply["turn"]
@@ -1377,7 +1390,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.0");
+        assert_eq!(workflow.version, "1.1");
         assert_eq!(
             workflow.check(),
             Ok(()),

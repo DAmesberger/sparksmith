@@ -3692,7 +3692,7 @@ fn round3(v: f64) -> f64 {
 /// Lightweight local incremental DRC baseline snapshot used during candidate
 /// evaluation instead of rebuilding full-board `BoardCopper` / `CopperGraph`.
 #[derive(Clone)]
-struct LocalDrcAnchor {
+pub(crate) struct LocalDrcAnchor {
     tracks: BTreeMap<Id, (Point, Point, f64, CopperLayer)>,
     vias: BTreeMap<Id, (Point, f64, f64)>,
     edges: Arc<BoardEdges>,
@@ -3700,9 +3700,26 @@ struct LocalDrcAnchor {
     holes: Arc<Vec<(CopperRing, CopperObject)>>,
 }
 
+impl LocalDrcAnchor {
+    /// Refresh only the tracked copper snapshot after an accepted edit,
+    /// reusing the precomputed board edges and pad/mounting holes.
+    pub(crate) fn sync_copper(&mut self, project: &Project) {
+        self.tracks = project
+            .tracks
+            .iter()
+            .map(|t| (t.id, (t.start, t.end, t.width, t.layer)))
+            .collect();
+        self.vias = project
+            .vias
+            .iter()
+            .map(|v| (v.id, (v.position, v.drill, v.diameter)))
+            .collect();
+    }
+}
+
 /// Capture a fast local DRC baseline for `project` (O(T + V + H), zero copper
 /// clearance pair scanning).
-fn drc_defect_counts(project: &Project) -> LocalDrcAnchor {
+pub(crate) fn drc_defect_counts(project: &Project) -> LocalDrcAnchor {
     let tracks = project
         .tracks
         .iter()
@@ -3730,7 +3747,7 @@ fn drc_defect_counts(project: &Project) -> LocalDrcAnchor {
 /// or modified tracks and vias against nearby copper (`router::check_committed`
 /// via `RouteIndex::near`), board/cutout edges, hole-to-hole drill spacing
 /// (including same-net), and open via-in-pad paste checks.
-fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool {
+pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool {
     let mut changed_tracks: BTreeSet<Id> = BTreeSet::new();
     let mut changed_track_refs: Vec<&Track> = Vec::new();
     for t in &after.tracks {

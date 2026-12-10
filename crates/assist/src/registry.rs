@@ -611,7 +611,10 @@ impl RegistryClient {
         });
         match self.get(&route, self.silence(|n| n.search)) {
             Ok(bytes) => {
-                let mine = self.private_search(text, limit, offset)?;
+                // Private shard may be empty or lack fields referenced by public
+                // parametric queries; never let a private-shard miss discard
+                // public Hub search hits.
+                let mine = self.private_search(text, limit, offset).unwrap_or_default();
                 let wire: wire::SearchReply<Hit> =
                     wire::decode_search(&bytes).map_err(|e| match e {
                         sparksmith_hub_contract::Error::Unreadable(e) => {
@@ -1096,6 +1099,7 @@ enum SearchJob {
         generation: u64,
         text: String,
         limit: usize,
+        nl: bool,
     },
     /// No search is wanted any more.
     Drop,
@@ -1234,6 +1238,18 @@ impl RegistryWorker {
             generation,
             text: text.to_owned(),
             limit,
+            nl: false,
+        });
+    }
+
+    /// Ask for natural-language AI search (`POST /v1/search/nl`) as `generation`.
+    pub fn search_nl(&self, generation: u64, text: &str, limit: usize) {
+        self.latest.fetch_max(generation, Ordering::SeqCst);
+        let _ = self.searches.send(SearchJob::Search {
+            generation,
+            text: text.to_owned(),
+            limit,
+            nl: true,
         });
     }
 
@@ -1404,9 +1420,38 @@ struct Search {
 }
 
 impl Search {
-    fn run(&self, generation: u64, text: String, limit: usize) {
+    fn run(&self, generation: u64, text: String, limit: usize, nl: bool) {
         let started = Instant::now();
-        let result = self.client.search(&text, limit, 0);
+        let result = if nl {
+            let req = SearchNlRequest {
+                text: text.clone(),
+                limit: Some(limit.max(1) as u64),
+                category: None,
+                include_snippets: false,
+            };
+            self.client.search_nl(&req).map(|reply| {
+                let mut chips = reply.chips;
+                if !reply.intent.trim().is_empty() && !chips.contains(&reply.intent) {
+                    chips.insert(0, reply.intent);
+                }
+                let results = reply
+                    .results
+                    .into_iter()
+                    .filter_map(|row| online_row(row.hit, row.id, row.review))
+                    .collect();
+                OnlineReport {
+                    source: self.client.host.clone(),
+                    snapshot: reply.snapshot,
+                    chips,
+                    total: reply.total,
+                    results,
+                    offline: None,
+                    took_us: reply.took_us,
+                }
+            })
+        } else {
+            self.client.search(&text, limit, 0)
+        };
         let round_trip_ms = started.elapsed().as_secs_f64() * 1000.0;
         // A newer search was asked while this one ran: drop its reply.
         if generation != self.latest.load(Ordering::SeqCst) {
@@ -1451,6 +1496,7 @@ fn search_loop(search: &Search, jobs: &Receiver<SearchJob>, debounce: Duration) 
             generation,
             text,
             limit,
+            nl,
         } = job
         else {
             continue;
@@ -1463,7 +1509,7 @@ fn search_loop(search: &Search, jobs: &Receiver<SearchJob>, debounce: Duration) 
         let started = std::thread::Builder::new()
             .name("registry-search".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
-                cancel.scope(|| own.run(generation, text, limit));
+                cancel.scope(|| own.run(generation, text, limit, nl));
             }));
         if let Err(error) = started {
             let _ = search.sender.send(RegistryEvent::Search {

@@ -249,14 +249,17 @@ impl App {
                     }
                     self.live_indicator(ui);
                     self.update_pill(ui);
-                    self.hub_status_chip(ui);
-                    let (_, drag) = ui.allocate_exact_size(
-                        vec2(ui.available_width().max(0.0), APP_BAR_HEIGHT - t.space_8),
-                        egui::Sense::drag(),
-                    );
-                    if drag.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(t.space_4);
+                        self.hub_status_chip(ui);
+                        let (_, drag) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(0.0), APP_BAR_HEIGHT - t.space_8),
+                            egui::Sense::drag(),
+                        );
+                        if drag.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                    });
                 });
             });
     }

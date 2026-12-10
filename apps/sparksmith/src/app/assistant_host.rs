@@ -244,10 +244,8 @@ impl App {
         let keyring = page.keyring();
         let registry_url = self.sources.registry_setting().url;
         let (settings, shipped, _) = ai_settings(page.config_dir())?;
-        super::settings_ai::readiness(&settings, keyring)?;
-        let setting = settings
-            .run_endpoint()
-            .cloned()
+        super::settings_ai::readiness_for(&settings, keyring, &registry_url)?;
+        let setting = super::settings_ai::effective_run_endpoint(&settings, keyring, &registry_url)
             .ok_or(super::settings_ai::NOT_CONNECTED)?;
         let profile = setting
             .waiting_profile(&shipped, &settings.network_or(&shipped))
@@ -385,6 +383,11 @@ impl App {
         if self.settings_window.ai.take_connected() {
             self.assistant.setup_checked = false;
         }
+        if matches!(self.assistant.conversation.state, State::NotSetUp(_))
+            && self.signed_in_handle().is_some()
+        {
+            self.assistant.setup_checked = false;
+        }
         if self.assistant.setup_checked || self.assistant.model.is_some() {
             return;
         }
@@ -393,9 +396,11 @@ impl App {
         if !matches!(state, State::Idle | State::NotSetUp(_)) {
             return;
         }
+        let registry_url = self.sources.registry_setting().url;
         let page = &self.settings_window.ai;
-        let ready = ai_settings(page.config_dir())
-            .and_then(|(settings, ..)| super::settings_ai::readiness(&settings, page.keyring()));
+        let ready = ai_settings(page.config_dir()).and_then(|(settings, ..)| {
+            super::settings_ai::readiness_for(&settings, page.keyring(), &registry_url)
+        });
         *state = match ready {
             Ok(()) => State::Idle,
             Err(why) => State::NotSetUp(why),

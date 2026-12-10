@@ -331,6 +331,8 @@ struct Online {
     generation: u64,
     /// The text last asked.
     asked: Option<String>,
+    /// Explicit "Search with AI" natural-language request queued for `app.rs`.
+    nl_pending: Option<(u64, String)>,
     reply: Option<crate::online_library::OnlineSearch>,
 }
 
@@ -783,6 +785,11 @@ impl PlacePalette {
         self.online.generation = self.online.generation.wrapping_add(1);
         self.online.asked = Some(text.clone());
         Some((self.online.generation, text))
+    }
+
+    /// Take a queued explicit "Search with AI" natural-language request.
+    pub fn take_online_nl_request(&mut self) -> Option<(u64, String)> {
+        self.online.nl_pending.take()
     }
 
     /// The newest registry search generation asked.
@@ -1830,10 +1837,19 @@ impl PlacePalette {
             self.refresh(engine);
         }
         if ai_search_clicked {
-            if let Some(name) = &self.online.name {
-                self.notice = Some(format!(
-                    "Natural-language AI search is not yet advertised by {name}; showing local smart parametric results."
-                ));
+            let text = self.search_text();
+            if self.online.name.is_some() {
+                if text.trim().is_empty() {
+                    self.notice =
+                        Some("Type a part description first, then click Search with AI.".into());
+                } else {
+                    self.online.generation = self.online.generation.wrapping_add(1);
+                    self.online.asked = Some(text.clone());
+                    self.online.reply = None;
+                    self.online.nl_pending = Some((self.online.generation, text));
+                    self.notice = None;
+                    self.local_generation = self.local_generation.wrapping_add(1);
+                }
             } else {
                 self.notice = Some(
                     "Offline mode — smart parametric search is active locally; connect an online registry in Settings › Libraries for AI search."

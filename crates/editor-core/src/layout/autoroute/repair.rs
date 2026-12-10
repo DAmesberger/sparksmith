@@ -9,7 +9,8 @@
 //! runs under deterministic `BTreeMap`/`BTreeSet` ordering and counted node
 //! budgets derived from `RoutingProfile`.
 use super::connect::{
-    SingleOutcome, connect_pad_pair_cached, net_constraints, own_plane_layers, plane_layers_for,
+    SingleOutcome, adds_drc_defect, connect_pad_pair_cached, drc_defect_counts, net_constraints,
+    own_plane_layers, plane_layers_for,
 };
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::global::AutorouteBrief;
@@ -1492,6 +1493,11 @@ fn realize_window_assignment(
         }
     }
 
+    // Fast local DRC pre-filter (O(local R-tree)) before full CopperGraph / DRC gate.
+    let local_anchor = drc_defect_counts(base_project);
+    if adds_drc_defect(&local_anchor, &trial) {
+        return None;
+    }
     // Verify all window nets are connected AND zero new DRC findings were introduced.
     let g_after = CopperGraph::of(&trial);
     let w_set: BTreeSet<Id> = window.nets.iter().map(|n| n.net).collect();

@@ -702,9 +702,18 @@ impl App {
         );
         let size = vec2(galley.size().x + t.space_16, t.control_height);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, t.radius_sm, t.app_bar_hover);
-        }
+        let bg = if response.hovered() || response.has_focus() {
+            t.app_bar_hover
+        } else {
+            t.app_bar_tab_active
+        };
+        ui.painter().rect(
+            rect.shrink2(vec2(0.0, 2.0)),
+            t.radius_sm,
+            bg,
+            egui::Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
         ui.painter()
             .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -931,7 +940,7 @@ impl App {
             window_title,
         )
         .show_body(ctx, |ui| {
-            kit::actions(ui, |ui| {
+            ui.horizontal(|ui| {
                 let current_btn = if self.project_sync.tab == SyncTab::CurrentProject {
                     Button::Primary
                 } else {
@@ -991,11 +1000,13 @@ impl App {
                     ui,
                     &mut self.project_sync.review_state,
                 );
+                return;
             } else if self.project_sync.tab == SyncTab::Programs {
                 program_actions = program_hub_ui::program_hub_panel_ui(
                     ui,
                     &mut self.project_sync.program_state,
                 );
+                return;
             } else if self.project_sync.tab == SyncTab::BrowseHub {
                 if let Some(err) = &self.project_sync.hub_error {
                     kit::refusal_wrapped(ui, err);

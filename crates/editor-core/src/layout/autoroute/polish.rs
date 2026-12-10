@@ -13,6 +13,7 @@
 //!
 //! Every single gloss edit is strictly gated on a forked `Project` by exact DRC
 //! (`layout::checks` delta) and `CopperGraph` connectivity preservation.
+use super::connect::{LocalDrcAnchor, adds_drc_defect, drc_defect_counts};
 use crate::geometry::{Point, distance, segments_cross};
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
@@ -63,6 +64,7 @@ pub fn gloss_board(
     let length_before = total_track_length(project);
     let baseline_drc = polish_drc_keys(project);
     let open_before = CopperGraph::of(project).airwires().len();
+    let mut anchor = drc_defect_counts(project);
 
     let mut target_nets: Vec<Id> = project
         .tracks
@@ -75,25 +77,50 @@ pub fn gloss_board(
         .collect();
     target_nets.sort_unstable();
 
+    // Helper: run a sub-pass with fast local DRC (`LocalDrcAnchor`) per micro-edit,
+    // then run ONE exact full-board `polish_drc_keys` gate at the end of the sub-pass
+    // (reverting cleanly if any unexpected global finding like a dangling stub appeared).
+    let run_gated = |project: &mut Project,
+                     anchor: &mut LocalDrcAnchor,
+                     f: &dyn Fn(&mut Project, &mut LocalDrcAnchor) -> usize|
+     -> usize {
+        let before_pass = project.clone();
+        let count = f(project, anchor);
+        if count > 0 {
+            let after = polish_drc_keys(project);
+            if !after.keys().all(|k| baseline_drc.contains_key(k)) {
+                *project = before_pass;
+                anchor.sync_copper(project);
+                return 0;
+            }
+        }
+        count
+    };
+
     // 1. Redundant 2-via jog elimination.
-    report.vias_removed =
-        eliminate_redundant_vias(project, &target_nets, open_before, &baseline_drc);
+    report.vias_removed = run_gated(project, &mut anchor, &|p, a| {
+        eliminate_redundant_vias(p, &target_nets, open_before, a)
+    });
 
     // 2. Stairstep, U-turn, collinear, vanishing-leg, and loop cleanup.
-    report.stairsteps_cleaned =
-        cleanup_polylines(project, &target_nets, open_before, &baseline_drc);
+    report.stairsteps_cleaned = run_gated(project, &mut anchor, &|p, a| {
+        cleanup_polylines(p, &target_nets, open_before, a)
+    });
 
     // 3. Micro-jog elimination (< 2 * width interior kinks).
-    report.micro_jogs_collapsed =
-        eliminate_micro_jogs(project, &target_nets, open_before, &baseline_drc);
+    report.micro_jogs_collapsed = run_gated(project, &mut anchor, &|p, a| {
+        eliminate_micro_jogs(p, &target_nets, open_before, a)
+    });
 
     // 4. Centerline SMD pad-exit alignment.
-    report.pad_exits_aligned =
-        align_smd_pad_exits(project, &target_nets, open_before, &baseline_drc);
+    report.pad_exits_aligned = run_gated(project, &mut anchor, &|p, a| {
+        align_smd_pad_exits(p, &target_nets, open_before, a)
+    });
 
     // 5. Gentle obstacle-centering relaxation.
-    report.segments_centered =
-        relax_wall_hugging_segments(project, &target_nets, open_before, &baseline_drc);
+    report.segments_centered = run_gated(project, &mut anchor, &|p, a| {
+        relax_wall_hugging_segments(p, &target_nets, open_before, a)
+    });
 
     let length_after = total_track_length(project);
     report.length_saved_mm = round4((length_before - length_after).max(0.0));
@@ -108,10 +135,11 @@ fn eliminate_redundant_vias(
     project: &mut Project,
     nets: &[Id],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> usize {
     let mut removed = 0usize;
     let mut attempts = 0usize;
+    let pads = layout::pads(project);
 
     for &net in nets {
         if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS {
@@ -122,7 +150,7 @@ fn eliminate_redundant_vias(
             if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS {
                 break;
             }
-            let Some(jog) = find_redundant_via_jog(project, net) else {
+            let Some(jog) = find_redundant_via_jog(project, &pads, net) else {
                 break;
             };
             attempts += 1;
@@ -178,8 +206,9 @@ fn eliminate_redundant_vias(
             if new_len > old_len * 1.35 + 2.0 {
                 break;
             }
-            if candidate_valid(&trial, open_before, baseline_drc) {
+            if candidate_valid(&trial, open_before, anchor) {
                 *project = trial;
+                anchor.sync_copper(project);
                 removed += 2;
             } else {
                 break;
@@ -201,7 +230,7 @@ struct ViaJog {
 /// joined by a simple unbranched chain of unlocked tracks on layer `L_alt`,
 /// while both `v1` and `v2` connect to tracks on a single common layer `L_main`
 /// (and neither via touches a pad on `L_alt` or branches to other layers).
-fn find_redundant_via_jog(project: &Project, net: Id) -> Option<ViaJog> {
+fn find_redundant_via_jog(project: &Project, pads: &[WorldPad], net: Id) -> Option<ViaJog> {
     let vias: Vec<&Via> = project
         .vias
         .iter()
@@ -210,7 +239,6 @@ fn find_redundant_via_jog(project: &Project, net: Id) -> Option<ViaJog> {
     if vias.len() < 2 {
         return None;
     }
-    let pads = layout::pads(project);
     let net_tracks: Vec<&Track> = project.tracks.iter().filter(|t| t.net == net).collect();
 
     // Group tracks touching each via by layer.
@@ -263,7 +291,7 @@ fn find_redundant_via_jog(project: &Project, net: Id) -> Option<ViaJog> {
                 // Walk strictly on `alt_layer` from `va` to `vb` and check that it is an
                 // isolated unlocked bridge (no T-junctions, no pads on `alt_layer`, no other vias).
                 if let Some((bridge_ids, width)) =
-                    trace_isolated_bridge(&net_tracks, &sorted_vias, &pads, net, alt_layer, va, vb)
+                    trace_isolated_bridge(&net_tracks, &sorted_vias, pads, net, alt_layer, va, vb)
                 {
                     return Some(ViaJog {
                         via_a: va.clone(),
@@ -524,7 +552,7 @@ fn try_commit_chain(
     chain: &TrackChain,
     new_points: &[Point],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> bool {
     let cleaned = simplify_polyline(new_points);
     if cleaned.len() < 2 {
@@ -553,8 +581,9 @@ fn try_commit_chain(
     if apply_routes(&mut trial, edits).is_err() {
         return false;
     }
-    if candidate_valid(&trial, open_before, baseline_drc) {
+    if candidate_valid(&trial, open_before, anchor) {
         *project = trial;
+        anchor.sync_copper(project);
         true
     } else {
         false
@@ -569,7 +598,7 @@ fn cleanup_polylines(
     project: &mut Project,
     nets: &[Id],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> usize {
     let mut cleaned = 0usize;
     for &net in nets {
@@ -590,13 +619,13 @@ fn cleanup_polylines(
             // over 3- or 4-segment detours when strictly shorter and DRC-clean).
             if best.len() >= 4
                 && let Some(shortened) = collapse_uturns_and_stairsteps(&best)
-                && try_commit_chain(project, &chain, &shortened, open_before, baseline_drc)
+                && try_commit_chain(project, &chain, &shortened, open_before, anchor)
             {
                 cleaned += 1;
                 continue;
             }
             if !points_equal(&chain.points, &best)
-                && try_commit_chain(project, &chain, &best, open_before, baseline_drc)
+                && try_commit_chain(project, &chain, &best, open_before, anchor)
             {
                 cleaned += 1;
             }
@@ -689,7 +718,7 @@ fn eliminate_micro_jogs(
     project: &mut Project,
     nets: &[Id],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> usize {
     let mut collapsed = 0usize;
     for &net in nets {
@@ -720,7 +749,7 @@ fn eliminate_micro_jogs(
                 cand.extend(bridge);
                 cand.extend_from_slice(&chain.points[(k + 3)..]);
                 if !has_acute(&cand)
-                    && try_commit_chain(project, &chain, &cand, open_before, baseline_drc)
+                    && try_commit_chain(project, &chain, &cand, open_before, anchor)
                 {
                     collapsed += 1;
                     found = true;
@@ -732,7 +761,7 @@ fn eliminate_micro_jogs(
                 cand2.extend(bridge_rev);
                 cand2.extend_from_slice(&chain.points[(k + 3)..]);
                 if !has_acute(&cand2)
-                    && try_commit_chain(project, &chain, &cand2, open_before, baseline_drc)
+                    && try_commit_chain(project, &chain, &cand2, open_before, anchor)
                 {
                     collapsed += 1;
                     found = true;
@@ -753,7 +782,7 @@ fn align_smd_pad_exits(
     project: &mut Project,
     nets: &[Id],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> usize {
     let mut aligned = 0usize;
     let pads = layout::pads(project);
@@ -849,7 +878,7 @@ fn align_smd_pad_exits(
                 cand = simplify_polyline(&cand);
                 if !has_acute(&cand)
                     && poly_len(&cand) <= poly_len(&chain.points) + 0.5
-                    && try_commit_chain(project, &chain, &cand, open_before, baseline_drc)
+                    && try_commit_chain(project, &chain, &cand, open_before, anchor)
                 {
                     aligned += 1;
                     updated = true;
@@ -870,9 +899,10 @@ fn relax_wall_hugging_segments(
     project: &mut Project,
     nets: &[Id],
     open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
+    anchor: &mut LocalDrcAnchor,
 ) -> usize {
     let mut centered = 0usize;
+    let mut obstacles = Obstacles::of(project);
 
     for &net in nets {
         if centered >= MAX_CENTER_RELAX_EDITS {
@@ -893,7 +923,6 @@ fn relax_wall_hugging_segments(
                 let rules = BoardRules::of(project);
                 let min_clear =
                     rules.clearance(CopperObject::Track, Some(net), CopperObject::Track, None);
-                let obstacles = Obstacles::of(project);
 
                 for k in 1..(chain.points.len() - 2) {
                     let p0 = chain.points[k];
@@ -978,9 +1007,10 @@ fn relax_wall_hugging_segments(
                 }
             }
             if let Some(cand) = pending_cand
-                && try_commit_chain(project, &chain, &cand, open_before, baseline_drc)
+                && try_commit_chain(project, &chain, &cand, open_before, anchor)
             {
                 centered += 1;
+                obstacles = Obstacles::of(project);
             }
         }
     }
@@ -1195,17 +1225,12 @@ fn total_track_length(project: &Project) -> f64 {
         .sum()
 }
 
-fn candidate_valid(
-    trial: &Project,
-    open_before: usize,
-    baseline_drc: &BTreeMap<String, String>,
-) -> bool {
-    let g = CopperGraph::of(trial);
-    if g.airwires().len() > open_before {
+fn candidate_valid(trial: &Project, open_before: usize, anchor: &LocalDrcAnchor) -> bool {
+    if adds_drc_defect(anchor, trial) {
         return false;
     }
-    let after = polish_drc_keys(trial);
-    after.keys().all(|k| baseline_drc.contains_key(k))
+    let g = CopperGraph::of(trial);
+    g.airwires().len() <= open_before
 }
 
 fn polish_drc_keys(project: &Project) -> BTreeMap<String, String> {

@@ -413,8 +413,13 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
             } else {
                 for org in &state.orgs {
                     let selected = state.selected_org_slug.as_deref() == Some(org.slug.as_str());
+                    let prog_word = if org.program_count == 1 {
+                        "program"
+                    } else {
+                        "programs"
+                    };
                     let summary = format!(
-                        "{} (/{}) · {} · {} programs · {}/{} editor seats (reviewers free)",
+                        "{} (/{}) · {} · {} {prog_word} · {}/{} editor seats (reviewers free)",
                         org.name,
                         org.slug,
                         org.role.as_str(),

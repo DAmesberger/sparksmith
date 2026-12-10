@@ -1264,8 +1264,10 @@ impl PcbEditor {
                 }
 
                 let can_route = !project.placements.is_empty();
-                if ui_kit::button(ui, "Autoroute (follow plan)", Button::Enabled(can_route))
-                    .on_hover_text("Autoroute connections following floorplan corridors and areas")
+                if ui_kit::button(ui, "SparkRoute", Button::Enabled(can_route))
+                    .on_hover_text(
+                        "Run SparkRoute autorouting following floorplan corridors and areas",
+                    )
                     .clicked()
                 {
                     let profile =

@@ -450,6 +450,11 @@ impl OnlineLibrary {
         self.worker.search(generation, text, ONLINE_ROWS);
     }
 
+    /// Natural-language AI search (`POST /v1/search/nl`) as `generation`.
+    pub fn search_nl_async(&self, generation: u64, text: &str) {
+        self.worker.search_nl(generation, text, ONLINE_ROWS);
+    }
+
     /// Tier-2 natural-language search (`OnlineSource::search_nl`, `parts-contract 1.7`).
     /// Returns `Ok(None)` when signed out, offline, or when the server declines
     /// NL search (401/402/403/404) so callers degrade cleanly to lexical/offline search.

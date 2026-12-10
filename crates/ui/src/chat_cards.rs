@@ -650,8 +650,22 @@ pub fn confirm(ui: &mut Ui, view: &Confirm<'_>, active: bool, rows: impl FnOnce(
 /// assistive technology and the scenario driver.
 pub fn compact_row<R>(ui: &mut Ui, title: &str, error: Option<&str>, control: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
-    let inner = ui
-        .horizontal(|ui| {
+    let stacked = ui.available_width() < 420.0;
+    let inner = if stacked {
+        ui.vertical(|ui| {
+            ui.set_width(dimension(ui.available_width()));
+            ui.add(egui::Label::new(RichText::new(title).size(t.font_label).color(t.form_dim)).wrap());
+            ui.add_space(t.space_2);
+            let info = egui::UiStackInfo::default().with_tag_value(LABEL, title.to_owned());
+            ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+                ui.set_width(dimension(ui.available_width()));
+                control(ui)
+            })
+            .inner
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
             ui.set_width(dimension(ui.available_width()));
             let width = (ui.available_width() * 0.3).clamp(t.space_24 * 2.0, t.space_24 * 4.0);
             ui.allocate_ui(vec2(width, row_height()), |ui| {
@@ -665,7 +679,8 @@ pub fn compact_row<R>(ui: &mut Ui, title: &str, error: Option<&str>, control: im
             })
             .inner
         })
-        .inner;
+        .inner
+    };
     if let Some(error) = error {
         text(ui, error, Text::Error(error));
     }

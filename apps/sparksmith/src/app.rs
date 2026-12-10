@@ -270,7 +270,14 @@ impl App {
         project_sync::deep_link::set_ui(&cc.egui_ctx);
         // A system quit wakes the UI too (src/system_quit.rs).
         crate::system_quit::set_ui(&cc.egui_ctx);
-        let sources = LibrarySources::from_env(&cc.egui_ctx);
+        let mut sources = LibrarySources::from_env(&cc.egui_ctx);
+        if sources.online().is_none()
+            && sparksmith_assist::model::keys::account_token_has(
+                sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+            )
+        {
+            let _ = sources.ensure_online_enabled();
+        }
         // The user's keymap over the defaults; what cannot apply is
         // reported and kept.
         let mut registry = crate::commands::Registry::standard();
@@ -1086,7 +1093,9 @@ impl App {
     /// arrive (see `library_bundles`).
     fn library_requests(&mut self, ctx: &egui::Context) {
         let palette = self.schematic.palette_mut();
-        if let Some((generation, text)) = palette.take_online_request() {
+        if let Some((generation, text)) = palette.take_online_nl_request() {
+            self.sources.online_search_nl_async(generation, &text);
+        } else if let Some((generation, text)) = palette.take_online_request() {
             self.sources.online_search(generation, &text);
         } else if !palette.is_open() {
             self.sources.online_cancel(palette.online_generation());

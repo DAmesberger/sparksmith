@@ -251,6 +251,7 @@ fn system_check(
 /// key (in the keychain, or for Anthropic in `ANTHROPIC_API_KEY`), a signed-in
 /// Sparksmith account, or a server on this computer. Why not, in the person's
 /// words.
+#[cfg(test)]
 pub(crate) fn readiness(settings: &AssistSettings, keyring: Keyring) -> Result<(), String> {
     readiness_for(
         settings,
@@ -259,12 +260,36 @@ pub(crate) fn readiness(settings: &AssistSettings, keyring: Keyring) -> Result<(
     )
 }
 
+/// The endpoint the chat runs on: the user's configured connection, or — when
+/// no custom/BYO connection is configured yet and a Sparksmith account is
+/// signed in — the shipped built-in Sparksmith AI relay preset.
+pub(crate) fn effective_run_endpoint(
+    settings: &AssistSettings,
+    keyring: Keyring,
+    registry_url: &str,
+) -> Option<EndpointSetting> {
+    if let Some(setting) = settings.run_endpoint() {
+        return Some(setting.clone());
+    }
+    if settings.endpoints.is_empty()
+        && keyring.has_account(registry_url)
+        && let Ok(shipped) = Shipped::locate()
+        && let Some(preset) = shipped
+            .endpoint_presets
+            .iter()
+            .find(|p| p.endpoint.provider == Wire::SparksmithAccount)
+    {
+        return Some(preset.endpoint.clone());
+    }
+    None
+}
+
 pub(crate) fn readiness_for(
     settings: &AssistSettings,
     keyring: Keyring,
     registry_url: &str,
 ) -> Result<(), String> {
-    let Some(setting) = settings.run_endpoint() else {
+    let Some(setting) = effective_run_endpoint(settings, keyring, registry_url) else {
         return Err(NOT_CONNECTED.into());
     };
     setting
@@ -283,7 +308,7 @@ pub(crate) fn readiness_for(
         && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
     // A server on this computer, or one on the local network over plain
     // HTTP, takes no key: none is sent there.
-    if endpoint.is_loopback() || endpoint.is_unencrypted() || has_key(keyring, setting) || env {
+    if endpoint.is_loopback() || endpoint.is_unencrypted() || has_key(keyring, &setting) || env {
         Ok(())
     } else {
         Err(NOT_CONNECTED.into())

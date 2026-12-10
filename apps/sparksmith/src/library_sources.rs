@@ -843,6 +843,13 @@ impl LibrarySources {
         }
     }
 
+    /// Ask the registry for an AI natural-language palette search (`POST /v1/search/nl`).
+    pub fn online_search_nl_async(&self, generation: u64, text: &str) {
+        if let Some(online) = &self.online {
+            online.search_nl_async(generation, text);
+        }
+    }
+
     /// Tier-2 natural-language search via `OnlineSource::search_nl`; returns
     /// `Ok(None)` cleanly when offline, disabled, or unsigned-in.
     #[allow(dead_code)]

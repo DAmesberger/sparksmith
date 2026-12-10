@@ -1058,6 +1058,7 @@ fn body(
         kit::check_row(ui, "Drill and drill map", &mut o.drill);
         kit::check_row(ui, "Placement and BOM", &mut o.assembly);
         kit::check_row(ui, "PDF drawings", &mut o.drawings);
+        kit::check_row(ui, "ODB++ v8.1 archive", &mut o.odb);
     });
     kit::section(
         ui,

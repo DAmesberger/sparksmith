@@ -8,6 +8,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 - **Ask once in one grouped card.** Use `assist.ask` only when a genuine design decision is missing from the brief or project (board outline, layer count, connector edge, rail current, or fab profile).
 - **Respect locked geometry.** Never move a part locked with `layout.placement_lock` or an edge locked with `plan.edge_lock` unless the person explicitly unlocks it.
 - **Keep terminology generic.** Refer to any external mechanical context as a **linked design** through an assembly link.
+- **Keep replies concise and clean.** Present scannable 2–5 bullet summaries with key engineering numbers only; never narrate internal tool names or raw JSON payloads in visible replies, and let the person expand details on demand.
 
 ## Stage 1: Requirements and Parts
 
