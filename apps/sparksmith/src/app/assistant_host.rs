@@ -184,6 +184,64 @@ fn call(entry: &str, params: Value) -> Call {
     }
 }
 
+/// Extract an [`AutorouteBrief`] when `request` is a standalone `layout.autoroute`
+/// call (via direct workflow entry, `act`, or single-item `apply`) whose expected
+/// revision matches `current_rev`, so it can run on the background worker thread.
+fn extract_background_autoroute_brief(
+    request: &ToolRequest,
+    current_rev: u64,
+) -> Option<sparksmith_core::layout::autoroute::AutorouteBrief> {
+    let entry = request.run.as_ref().is_some_and(|r| r.entry);
+    let (top_rev, params) = if entry {
+        if request.verb != "layout.autoroute" {
+            return None;
+        }
+        (
+            request
+                .input
+                .get("expected_revision")
+                .and_then(Value::as_u64),
+            &request.input,
+        )
+    } else if request.verb == sparksmith_assist::verbs::ACT {
+        if request.input["name"].as_str() != Some("layout.autoroute") {
+            return None;
+        }
+        (
+            request
+                .input
+                .get("expected_revision")
+                .and_then(Value::as_u64),
+            request.input.get("params")?,
+        )
+    } else if request.verb == sparksmith_assist::verbs::APPLY {
+        let ops = request.input["operations"].as_array()?;
+        if ops.len() != 1 || ops[0]["op"].as_str() != Some("layout.autoroute") {
+            return None;
+        }
+        (
+            request
+                .input
+                .get("expected_revision")
+                .and_then(Value::as_u64),
+            ops[0].get("params")?,
+        )
+    } else {
+        return None;
+    };
+    if let Some(exp) = top_rev.or_else(|| params.get("expected_revision").and_then(Value::as_u64))
+        && exp != current_rev
+    {
+        return None;
+    }
+    let mut cleaned = params.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("expected_revision");
+        obj.remove("dry_run");
+    }
+    serde_json::from_value::<sparksmith_core::layout::autoroute::AutorouteBrief>(cleaned).ok()
+}
+
 /// The undo label of a message's turn: "AI assistant: " and the message's
 /// start.
 pub(super) fn turn_label(text: &str) -> String {
@@ -420,6 +478,7 @@ impl App {
         match action {
             Action::Send => self.assistant_send(ctx),
             Action::Stop => {
+                self.autoroute.cancel();
                 self.generators.stop_chat();
                 self.files.cancel_run_new();
                 self.files.cancel_run_save();
@@ -1484,7 +1543,7 @@ impl App {
     /// tool calls and its end.
     pub(super) fn serve_assistant(&mut self, ctx: &egui::Context) {
         for _ in 0..PER_FRAME {
-            if self.assistant.held.is_some() {
+            if self.assistant.held.is_some() || self.autoroute.is_assistant_running() {
                 return;
             }
             let Some(job) = &self.assistant.job else {
@@ -1604,6 +1663,47 @@ impl App {
         if permissions.edits != Rule::Always {
             // Edits follow the person's rule too: the gate asks about each.
             grant.mode = sparksmith_automation::Mode::AskEveryTime;
+        }
+        // Offload single `layout.autoroute` calls onto the background worker thread
+        // so the desktop UI stays 60 fps responsive and `Stop` cancels cleanly.
+        let rev_now = self.engine.revision();
+        if !self.assistant.session.has_staged_autoroute(rev_now)
+            && (allowed || permissions.edits == Rule::Always)
+            && !self.autoroute.is_running()
+            && self.engine.project().rules.require().is_ok()
+            && let Some(brief) = extract_background_autoroute_brief(&request, rev_now)
+            && grant
+                .modules
+                .get("layout")
+                .is_some_and(|c| *c >= sparksmith_core::Class::Edit)
+        {
+            let opening = self.engine.opening();
+            let project = self.engine.project().clone();
+            match self.autoroute.start(
+                ctx.clone(),
+                opening,
+                rev_now,
+                project,
+                brief,
+                crate::autoroute_worker::AutorouteOrigin::Assistant {
+                    request: Box::new(request),
+                    allowed,
+                },
+            ) {
+                Ok(()) => return,
+                Err((
+                    _,
+                    crate::autoroute_worker::AutorouteOrigin::Assistant { request: req, .. },
+                )) => {
+                    // Fall back to synchronous execution if thread spawn failed.
+                    let _ = req.reply.send(Called::refused(json!({
+                        "ok": false,
+                        "error": {"code": "autoroute.busy", "message": "SparkRoute is already running."}
+                    })));
+                    return;
+                }
+                Err((_, crate::autoroute_worker::AutorouteOrigin::Manual)) => return,
+            }
         }
         self.mirror_sources();
         if request.run.is_none() {

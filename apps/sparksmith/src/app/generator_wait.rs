@@ -236,7 +236,9 @@ impl App {
 
     /// Work the application bar offers Stop for, in words.
     pub(super) fn stoppable(&self) -> Option<&'static str> {
-        if self.generators.is_waiting() && self.generators.online.waiting() > 0 {
+        if self.autoroute.is_running() {
+            Some("SparkRoute routing\u{2026}")
+        } else if self.generators.is_waiting() && self.generators.online.waiting() > 0 {
             Some("Waiting for the online library\u{2026}")
         } else if self.generators.is_waiting() {
             Some("Waiting for a generator\u{2026}")
@@ -251,6 +253,10 @@ impl App {
 
     /// Stop on it.
     pub(super) fn stop_work(&mut self, ctx: &egui::Context) {
+        let stopped_assistant_route = self.autoroute.is_assistant_running();
+        if self.autoroute.cancel() && stopped_assistant_route {
+            self.assistant.stop();
+        }
         for origin in self.generators.stop() {
             let stopped = "generator.cancelled: stopped; nothing was changed";
             self.refuse(ctx, origin, Error::Invalid(stopped.into()), None);

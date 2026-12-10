@@ -1572,21 +1572,8 @@ impl PcbEditor {
             }
             "autoroute" if self.needs_profile(&engine.project().rules, "Can't autoroute") => {
                 self.end_route();
-                let profile =
-                    sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
-                let brief = layout::autoroute::AutorouteBrief::default();
-                if let Ok(plan) =
-                    layout::autoroute::plan_autoroute(engine.project(), &brief, &profile)
-                    && (!plan.edits.add.is_empty()
-                        || !plan.edits.replace.is_empty()
-                        || !plan.edits.remove.is_empty()
-                        || !plan.edits.vias.is_empty()
-                        || !plan.edits.move_vias.is_empty())
-                {
-                    return Some(Operation::Layout(LayoutCommand::ApplyRoute {
-                        edits: plan.edits,
-                    }));
-                }
+                self.floorplan.pending_autoroute =
+                    Some(layout::autoroute::AutorouteBrief::default());
             }
             "via" if self.needs_profile(&engine.project().rules, "Can't place a via") => {
                 self.end_route();

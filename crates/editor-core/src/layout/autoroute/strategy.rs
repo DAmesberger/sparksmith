@@ -37,7 +37,6 @@ use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::copper::BoardCopper;
-use crate::layout::fill::{FillCache, compute_stale};
 use crate::layout::return_path::ReferencePlaneIndex;
 use crate::layout::route_space::{RouteSpace, SpaceObstacleKind};
 use crate::layout::several::Objects;
@@ -1527,6 +1526,12 @@ pub fn plan_autoroute_with_strategy(
     let mut pair_nets: BTreeSet<Id> = BTreeSet::new();
     let use_floorplan = brief.prefer_floorplan && !work.floorplan.is_empty();
 
+    // Stage 0: Compute stale copper pours BEFORE global routing and plane fanout
+    // so board-wide planes (In1=GND, In2=+3V3) are active in CopperGraph up front.
+    if brief.refill_pours && work.fills.iter().any(|f| f.computed.is_none()) {
+        super::board::refill_stale_pours_in_place(&mut work);
+    }
+
     // Stage 0.5 (Slice A7): Automatic Yan-Wong MCF escape fanout on qualifying
     // BGA grid arrays before global negotiated routing.
     let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
@@ -2057,18 +2062,7 @@ pub fn plan_autoroute_with_strategy(
 
     // Refill stale copper pours on `work` if requested so connectivity verifies cleanly.
     if brief.refill_pours && !work.fills.is_empty() {
-        let mut cache = FillCache::default();
-        if let Ok(computed) = compute_stale(&work, &mut cache)
-            && !computed.is_empty()
-        {
-            let computed_map: BTreeMap<Id, crate::model::fill::FilledCopper> =
-                computed.into_iter().collect();
-            for fill in work.fills.iter_mut() {
-                if let Some(copper) = computed_map.get(&fill.id) {
-                    fill.computed = Some(copper.clone());
-                }
-            }
-        }
+        super::board::refill_stale_pours_in_place(&mut work);
     }
 
     // Stage 6 (Slice A6): Deterministic, DRC-gated Post-Route Gloss pass

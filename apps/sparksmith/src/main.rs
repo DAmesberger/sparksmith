@@ -4,6 +4,7 @@
 mod about;
 mod app;
 mod assistant;
+mod autoroute_worker;
 mod build_info;
 #[cfg(test)]
 mod bundle_tests;

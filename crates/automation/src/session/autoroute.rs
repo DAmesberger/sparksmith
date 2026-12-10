@@ -194,14 +194,19 @@ impl Session {
             }));
         }
         self.engine.project().rules.require()?;
-        let profile = load_profile(&params.brief.profile)?;
-        let strategy = self.routing_strategy();
-        let plan = plan_autoroute_with_strategy(
-            self.engine.project(),
-            &params.brief,
-            &profile,
-            strategy.as_ref(),
-        )?;
+        let plan = match self.take_staged_autoroute(rev) {
+            Some(staged) => staged,
+            None => {
+                let profile = load_profile(&params.brief.profile)?;
+                let strategy = self.routing_strategy();
+                plan_autoroute_with_strategy(
+                    self.engine.project(),
+                    &params.brief,
+                    &profile,
+                    strategy.as_ref(),
+                )?
+            }
+        };
 
         if !params.dry_run {
             let mut ops: Vec<Operation> = Vec::new();

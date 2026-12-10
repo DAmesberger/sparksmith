@@ -110,6 +110,13 @@ pub fn plan_autoroute(
 
     let use_floorplan = brief.prefer_floorplan && !work.floorplan.is_empty();
 
+    // Stage 0: Pre-route stale copper pour computation so board-wide planes
+    // (e.g. In1=GND, In2=+3V3) are active in `CopperGraph` BEFORE global
+    // routing and Stage 2b SMD plane fanout, avoiding point-to-point rail routing.
+    if brief.refill_pours && work.fills.iter().any(|f| f.computed.is_none()) {
+        refill_stale_pours_in_place(&mut work);
+    }
+
     // Stage 0.5 (Slice A7): Automatic Yan-Wong MCF escape fanout on qualifying
     // BGA grid arrays before global negotiated routing.
     let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
@@ -712,18 +719,8 @@ pub fn plan_autoroute(
     // plane-net SMD pads that were stranded in isolated outer pour islands!
     let has_fills = !work.fills.is_empty();
     let do_refill = brief.refill_pours && has_fills;
-    let refill_work = |w: &mut Project| {
-        let mut cache = FillCache::default();
-        if let Ok(computed) = compute_stale(w, &mut cache) {
-            for (fill_id, copper) in computed {
-                if let Some(fill) = w.fills.iter_mut().find(|f| f.id == fill_id) {
-                    fill.computed = Some(copper);
-                }
-            }
-        }
-    };
     if do_refill {
-        refill_work(&mut work);
+        refill_stale_pours_in_place(&mut work);
 
         // Stage 5b: Stitch stranded pads of plane-filled nets (e.g. Top SMD
         // GND pads whose outer pour island got split by signal tracks) down to
@@ -774,7 +771,7 @@ pub fn plan_autoroute(
                 );
                 if n_conn > 0 {
                     stitched_any = true;
-                    refill_work(&mut work);
+                    refill_stale_pours_in_place(&mut work);
                 }
             }
 
@@ -806,7 +803,7 @@ pub fn plan_autoroute(
                 ) {
                     SingleOutcome::Routed { .. } => {
                         stitched_any = true;
-                        refill_work(&mut work);
+                        refill_stale_pours_in_place(&mut work);
                     }
                     SingleOutcome::Blocked { reason, cuts, .. } => {
                         blockers.insert(net, (Some(reason), cuts));
@@ -816,7 +813,7 @@ pub fn plan_autoroute(
             }
         }
         if stitched_any {
-            refill_work(&mut work);
+            refill_stale_pours_in_place(&mut work);
         }
     }
 
@@ -1098,6 +1095,19 @@ fn choose_ripup_victims(
     ranked.into_iter().take(3).map(|(_, n)| n).collect()
 }
 
+/// Compute any stale copper fills in `work` and attach their copper polygons
+/// in place so `CopperGraph` and plane fanout see solid power/ground planes.
+pub(super) fn refill_stale_pours_in_place(work: &mut Project) {
+    let mut cache = FillCache::default();
+    if let Ok(computed) = compute_stale(work, &mut cache) {
+        for (fill_id, copper) in computed {
+            if let Some(fill) = work.fills.iter_mut().find(|f| f.id == fill_id) {
+                fill.computed = Some(copper);
+            }
+        }
+    }
+}
+
 /// Real copper/DRC error-level findings on `project` (for findings diff & clean pass).
 fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -1118,4 +1128,31 @@ fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn stale_plane_fills_are_computed_before_routing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        for fill in &mut p.fills {
+            fill.computed = None;
+        }
+        let had_fills = !p.fills.is_empty();
+        let brief = AutorouteBrief::default();
+        let profile = RoutingProfile::default();
+        let plan = plan_autoroute(&p, &brief, &profile)?;
+        assert_eq!(plan.report.open_connections, 0);
+        if had_fills {
+            assert!(plan.refill_pours);
+        }
+        Ok(())
+    }
 }

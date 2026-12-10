@@ -15,8 +15,7 @@ use crate::kit::hover_card::{Content, Over};
 use crate::kit::severity::Level;
 use crate::kit::{self, ItemRow};
 use egui::{Pos2, Ui};
-use sparksmith_core::layout::LayoutCommand;
-use sparksmith_core::layout::autoroute::{self, AutorouteBrief};
+use sparksmith_core::layout::autoroute::AutorouteBrief;
 use sparksmith_core::model::floorplan::{
     AreaUse, CornerPosition, DecisionOutcome, FactRef, PlanArea, PlanCorridor, PlanEdge,
     PlanEdgeKind, PlanProposal, ProposalKind, ProposalStatus, Rationale, RoughPosition,
@@ -187,6 +186,8 @@ pub(super) struct FloorplanUi {
     pub(super) live_notes: Option<PlanNotesReport>,
     /// Atomic batch queued by Plan card quick actions (Place parts / Check suggestions).
     pub(super) pending_batch: Option<(String, Vec<Operation>)>,
+    /// Deferred SparkRoute autoroute request queued for the background worker.
+    pub(super) pending_autoroute: Option<AutorouteBrief>,
 }
 
 impl FloorplanUi {
@@ -661,6 +662,11 @@ impl PcbEditor {
     /// Take a queued atomic multi-operation batch from the Plan card (e.g. Place parts / Propose).
     pub fn take_floorplan_batch(&mut self) -> Option<(String, Vec<Operation>)> {
         self.floorplan.pending_batch.take()
+    }
+
+    /// Take a queued SparkRoute / autoroute brief to run on the background worker thread.
+    pub fn take_pending_autoroute(&mut self) -> Option<AutorouteBrief> {
+        self.floorplan.pending_autoroute.take()
     }
 
     /// Active `PlanNotesReport` (live during drag, else cached for current revision).
@@ -1270,42 +1276,10 @@ impl PcbEditor {
                     )
                     .clicked()
                 {
-                    let profile =
-                        sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
-                    let brief = AutorouteBrief {
+                    self.floorplan.pending_autoroute = Some(AutorouteBrief {
                         prefer_floorplan: true,
                         ..AutorouteBrief::default()
-                    };
-                    let strategy = sparksmith_io::shipped::load_routing_strategy();
-                    match autoroute::strategy::plan_autoroute_with_strategy(
-                        project,
-                        &brief,
-                        &profile,
-                        strategy.as_ref(),
-                    ) {
-                        Ok(plan)
-                            if !plan.edits.add.is_empty()
-                                || !plan.edits.replace.is_empty()
-                                || !plan.edits.remove.is_empty()
-                                || !plan.edits.vias.is_empty()
-                                || !plan.edits.move_vias.is_empty() =>
-                        {
-                            op = Some(Operation::Layout(LayoutCommand::ApplyRoute {
-                                edits: plan.edits,
-                            }));
-                        }
-                        Ok(_) => {
-                            kit::toast::post(
-                                ui.ctx(),
-                                Level::Info,
-                                "No open connections needed routing",
-                                Vec::new(),
-                            );
-                        }
-                        Err(err) => {
-                            kit::toast::post(ui.ctx(), Level::Warning, err.to_string(), Vec::new());
-                        }
-                    }
+                    });
                 }
 
                 if ui_kit::button(

@@ -110,6 +110,8 @@ pub struct App {
     scene: SceneController,
     /// Stale copper fills refill off the UI thread.
     fills: crate::fill_worker::FillWorker,
+    /// SparkRoute autorouting runs off the UI thread so the viewport stays responsive.
+    autoroute: crate::autoroute_worker::AutorouteWorker,
     /// A plugin run's call whose request is being made ready off the UI
     /// thread ([`run_calls`]).
     preparing: Option<run_calls::Preparing>,
@@ -419,6 +421,7 @@ impl App {
             opening: engine.opening(),
             scene: SceneController::new(ctx.clone(), viewport),
             fills: crate::fill_worker::FillWorker::start(ctx.clone()),
+            autoroute: crate::autoroute_worker::AutorouteWorker::default(),
             preparing: None,
             #[cfg(test)]
             hold_prepare: None,
@@ -895,6 +898,143 @@ impl App {
         }
         for text in polled.errors {
             self.say(Level::Warning, text);
+        }
+    }
+
+    /// Launch any manual Toolbar/Floorplan SparkRoute request off the UI thread
+    /// and poll the background autoroute worker for completion.
+    fn poll_autoroute(&mut self, ctx: &egui::Context) {
+        if let Some(brief) = self.pcb.take_pending_autoroute() {
+            self.start_manual_autoroute(ctx, brief);
+        }
+        let Some(done) = self.autoroute.poll() else {
+            return;
+        };
+        match done.origin {
+            crate::autoroute_worker::AutorouteOrigin::Manual => {
+                if self.engine.opening() != done.opening
+                    || self.engine.revision() != done.base_revision
+                {
+                    self.say(
+                        Level::Info,
+                        "Board changed while SparkRoute ran; result discarded",
+                    );
+                    return;
+                }
+                match done.outcome {
+                    Ok(plan) => {
+                        let mut ops: Vec<Operation> = Vec::new();
+                        if !plan.removed_vias.vias.is_empty()
+                            || !plan.removed_vias.tracks.is_empty()
+                        {
+                            ops.push(Operation::Layout(
+                                sparksmith_core::layout::LayoutCommand::DeleteObjects {
+                                    objects: plan.removed_vias,
+                                },
+                            ));
+                        }
+                        let has_edits = !plan.edits.add.is_empty()
+                            || !plan.edits.replace.is_empty()
+                            || !plan.edits.remove.is_empty()
+                            || !plan.edits.vias.is_empty()
+                            || !plan.edits.move_vias.is_empty();
+                        if has_edits {
+                            ops.push(Operation::Layout(
+                                sparksmith_core::layout::LayoutCommand::ApplyRoute {
+                                    edits: plan.edits,
+                                },
+                            ));
+                        }
+                        if plan.refill_pours && !self.engine.project().fills.is_empty() {
+                            ops.push(Operation::Fill(FillCommand::Refill {
+                                target: sparksmith_core::layout::fill::RefillTarget::Stale,
+                            }));
+                        }
+                        if ops.is_empty() {
+                            self.say(Level::Info, "No open connections needed routing");
+                        } else {
+                            let evaluators = sparksmith_core::Evaluators {
+                                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                                board: crate::pcb_editor::board_shape::host_evaluator(),
+                            };
+                            let rev = self.engine.revision();
+                            match self.engine.apply_all_hosted(rev, ops, evaluators) {
+                                Ok(_) => {
+                                    let r = &plan.report;
+                                    let msg = format!(
+                                        "SparkRoute routed {}/{} nets ({} vias) in {:.1}s",
+                                        r.nets_routed,
+                                        r.nets_total,
+                                        r.total_vias,
+                                        done.elapsed_secs
+                                    );
+                                    self.say_with(Level::Ok, msg, vec![ToastAction::Undo]);
+                                }
+                                Err(err) => {
+                                    self.say(Level::Warning, crate::refusal::shown_error(&err));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => self.say(Level::Warning, err),
+                }
+            }
+            crate::autoroute_worker::AutorouteOrigin::Assistant { request, allowed } => {
+                if self.engine.opening() != done.opening {
+                    return;
+                }
+                match done.outcome {
+                    Ok(plan) if self.engine.revision() == done.base_revision => {
+                        self.assistant
+                            .session
+                            .stage_autoroute_plan(done.base_revision, plan);
+                        self.run_chat_call(ctx, *request, allowed);
+                    }
+                    Ok(_) => {
+                        // Document changed while routing: replay normally so stale error reports cleanly.
+                        self.run_chat_call(ctx, *request, allowed);
+                    }
+                    Err(err) => {
+                        let rev = self.engine.revision();
+                        let _ = request.reply.send(sparksmith_assist::desk::Called {
+                            envelope: serde_json::json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "autoroute.failed",
+                                    "message": err,
+                                }
+                            }),
+                            before: rev,
+                            after: rev,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_manual_autoroute(
+        &mut self,
+        ctx: &egui::Context,
+        brief: sparksmith_core::layout::autoroute::AutorouteBrief,
+    ) {
+        if let Err(err) = self.engine.project().rules.require() {
+            self.say(Level::Warning, crate::refusal::shown_error(&err));
+            return;
+        }
+        let opening = self.engine.opening();
+        let rev = self.engine.revision();
+        let project = self.engine.project().clone();
+        match self.autoroute.start(
+            ctx.clone(),
+            opening,
+            rev,
+            project,
+            brief,
+            crate::autoroute_worker::AutorouteOrigin::Manual,
+        ) {
+            Ok(()) => self.say(Level::Info, "SparkRoute running in background\u{2026}"),
+            Err((why, _)) => self.say(Level::Warning, why),
         }
     }
 
@@ -1535,6 +1675,7 @@ impl App {
             // The old document's: reset.
             engine,
             opening,
+            autoroute,
             part,
             schematic,
             pcb,
@@ -1603,6 +1744,7 @@ impl App {
             recent_seen: _,
         } = self;
         *opening = engine.opening();
+        autoroute.cancel();
         *welcome = None;
         sources.forget_project();
         part.document_opened();
@@ -2214,6 +2356,7 @@ impl eframe::App for App {
         self.poll_sheet(&ctx);
         self.file_effects(&ctx);
         self.refill_fills(&ctx);
+        self.poll_autoroute(&ctx);
         self.serve_run_new();
         self.serve_run_save();
         self.recent_projects(&ctx);

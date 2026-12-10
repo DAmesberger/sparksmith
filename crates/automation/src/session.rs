@@ -1611,6 +1611,9 @@ pub struct Session {
     /// ([`Session::prepare_generate`]), taken by the call with the same
     /// parameters at the same revision.
     prepared: Option<generators::Prepared>,
+    /// A `layout.autoroute` plan computed off the host's thread
+    /// ([`Session::stage_autoroute_plan`]), taken by the call at the same revision.
+    staged_autoroute: Option<(u64, sparksmith_core::layout::autoroute::AutoroutePlan)>,
 }
 
 /// A test fixture, never in the product: a session on the core's fixture
@@ -1674,6 +1677,7 @@ impl Session {
             seen: rebase::Seen::default(),
             plan_history,
             prepared: None,
+            staged_autoroute: None,
         }
     }
     /// A session without a project of its own, for a host that only lends
@@ -1703,6 +1707,38 @@ impl Session {
         >,
     ) {
         self.flow_backend = backend;
+    }
+    /// Stage an off-thread `AutoroutePlan` computed at `revision` so the next
+    /// `layout.autoroute` call at that exact revision commits immediately without
+    /// blocking the caller thread.
+    pub fn stage_autoroute_plan(
+        &mut self,
+        revision: u64,
+        plan: sparksmith_core::layout::autoroute::AutoroutePlan,
+    ) {
+        self.staged_autoroute = Some((revision, plan));
+    }
+    /// Whether an off-thread `AutoroutePlan` is currently staged for `revision`.
+    pub fn has_staged_autoroute(&self, revision: u64) -> bool {
+        self.staged_autoroute
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev == revision)
+    }
+    /// Consume a staged `AutoroutePlan` if it matches `revision`.
+    pub(super) fn take_staged_autoroute(
+        &mut self,
+        revision: u64,
+    ) -> Option<sparksmith_core::layout::autoroute::AutoroutePlan> {
+        let matches = self
+            .staged_autoroute
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev == revision);
+        if matches {
+            self.staged_autoroute.take().map(|(_, plan)| plan)
+        } else {
+            self.staged_autoroute = None;
+            None
+        }
     }
     pub fn engine(&self) -> &Engine {
         &self.engine
