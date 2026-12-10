@@ -21,10 +21,11 @@ use crate::layout::limits::{BoardRules, mm};
 use crate::layout::{CopperRing, LayoutCommand, board_placeable, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadSide};
+use crate::model::block::MemberRole;
 use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry, flatten};
 use crate::model::fill::KeepoutLayers;
 use crate::model::floorplan::{
-    ALONG_PPM_MAX, AreaUse, MAX_ROUGH_POSITIONS, PlacementIntent, RoughPosition,
+    ALONG_PPM_MAX, AreaUse, CorridorNetGroup, MAX_ROUGH_POSITIONS, PlacementIntent, RoughPosition,
 };
 use crate::model::{CopperLayer, Layer, Project};
 use crate::rules::{CopperObject, RuleKey};
@@ -166,30 +167,37 @@ pub struct PlacementPlan {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PadLayerKind {
+pub(crate) enum PadLayerKind {
     Component,
     Opposite,
     ThroughHole,
 }
 
 #[derive(Clone, Debug)]
-struct LocalPartFootprint {
-    /// Closed courtyard rings in datum-local mm coordinates, with their side
-    /// relative to the component. Always non-empty (falls back to envelope/pads).
-    courtyards: Vec<(Side, Vec<Point>)>,
-    /// Pad copper/hole outlines in datum-local mm coordinates.
-    pads: Vec<(PadLayerKind, Vec<Point>)>,
+pub(crate) struct LocalPartFootprint {
+    /// Closed courtyard & body-envelope rings in datum-local mm coordinates,
+    /// with their side relative to the component. Always includes the package
+    /// body envelope and covers all pads when no courtyard is authored.
+    pub(crate) courtyards: Vec<(Side, Vec<Point>)>,
+    /// Package body envelope ring in datum-local mm coordinates (used by the
+    /// pose solver to detect self-body airwire wrap-around).
+    pub(crate) body_ring: Vec<Point>,
+    /// Pad copper/hole outlines in datum-local mm coordinates (ALL pads:
+    /// Component SMD, Opposite SMD, and ThroughHole).
+    pub(crate) pads: Vec<(PadLayerKind, Vec<Point>)>,
     /// Connected copper pads `(net_id, datum_local_center_mm)` for HPWL and
     /// airwire-crossing placement scoring.
-    net_pads: Vec<(Id, Point)>,
-    /// Axis-aligned bounds in datum-local mm coordinates (union of courtyards & pads).
-    local_bounds: Bounds,
+    pub(crate) net_pads: Vec<(Id, Point)>,
+    /// Axis-aligned bounds in datum-local mm coordinates (union of courtyards, body & pads).
+    pub(crate) local_bounds: Bounds,
     /// Approximate courtyard area in um² for deterministic large-first ordering.
-    area_um2: i64,
+    pub(crate) area_um2: i64,
+    /// Total physical pad count.
+    pub(crate) pad_count: usize,
 }
 
 impl LocalPartFootprint {
-    fn of(project: &Project, instance: Id) -> Option<Self> {
+    pub(crate) fn of(project: &Project, instance: Id) -> Option<Self> {
         let inst = project.instance(instance)?;
         let physical = instances::resolve(&project.library, inst).ok()?.physical?;
         let footprint = &physical.footprint.definition;
@@ -252,8 +260,9 @@ impl LocalPartFootprint {
             include_ring(ring);
         }
 
-        // Always include the package envelope in local bounds, and synthesize a
-        // courtyard from envelope + pads when the footprint authored none.
+        // Always include the package envelope in local bounds AND effective
+        // collision polygons so a missing or undersized courtyard can never
+        // allow overlapping bodies or pads.
         let envelope = footprint.envelope_outline(&physical.package.definition);
         let env_corners: Vec<Point> = envelope
             .corners()
@@ -261,12 +270,24 @@ impl LocalPartFootprint {
             .map(|p| to_datum.apply(p))
             .collect();
         include_ring(&env_corners);
+        let body_ring = if env_corners.len() >= 3 {
+            env_corners.clone()
+        } else {
+            let b = union_bounds
+                .unwrap_or_else(|| Bounds::point([0.0, 0.0]).inflated(FALLBACK_HALF_MM));
+            let c = b.corners();
+            vec![c[0], c[1], c[2], c[3]]
+        };
 
         if courtyards.is_empty() {
             let box_bounds = union_bounds
                 .unwrap_or_else(|| Bounds::point([0.0, 0.0]).inflated(FALLBACK_HALF_MM));
             let c = box_bounds.corners();
             courtyards.push((Side::Component, vec![c[0], c[1], c[2], c[3]]));
+        } else if env_corners.len() >= 3 {
+            // Ensure the body envelope itself is always protected even if an
+            // authored courtyard was drawn smaller than the package body.
+            courtyards.push((Side::Component, env_corners));
         }
 
         // Collect connected pad centres in datum-local coordinates for HPWL
@@ -296,27 +317,32 @@ impl LocalPartFootprint {
 
         Some(Self {
             courtyards,
+            body_ring,
             pads,
             net_pads,
             local_bounds,
             area_um2,
+            pad_count: footprint.pads.len(),
         })
     }
 
-    fn fallback() -> Self {
+    pub(crate) fn fallback() -> Self {
         let local_bounds = Bounds::point([0.0, 0.0]).inflated(FALLBACK_HALF_MM);
         let c = local_bounds.corners();
+        let ring = vec![c[0], c[1], c[2], c[3]];
         Self {
-            courtyards: vec![(Side::Component, vec![c[0], c[1], c[2], c[3]])],
+            courtyards: vec![(Side::Component, ring.clone())],
+            body_ring: ring,
             pads: Vec::new(),
             net_pads: Vec::new(),
             local_bounds,
             area_um2: 4_000_000,
+            pad_count: 0,
         }
     }
 
     /// Transform from datum-local coordinates to board coordinates for `(pos, rot, side)`.
-    fn pose_transform(pos: Point, rot: Angle, side: Layer) -> Transform2 {
+    pub(crate) fn pose_transform(pos: Point, rot: Angle, side: Layer) -> Transform2 {
         Transform2 {
             translate: pos,
             rotation_deg: rot.to_degrees_f64(),
@@ -378,19 +404,19 @@ impl LocalPartFootprint {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedArea {
-    name: String,
-    layer: CopperLayer,
-    uses: Vec<AreaUse>,
-    outer: Vec<PointNm>,
-    outer_mm: Vec<Point>,
-    holes: Vec<Vec<PointNm>>,
-    holes_mm: Vec<Vec<Point>>,
-    bounds: Bounds,
+pub(crate) struct ResolvedArea {
+    pub(crate) name: String,
+    pub(crate) layer: CopperLayer,
+    pub(crate) uses: Vec<AreaUse>,
+    pub(crate) outer: Vec<PointNm>,
+    pub(crate) outer_mm: Vec<Point>,
+    pub(crate) holes: Vec<Vec<PointNm>>,
+    pub(crate) holes_mm: Vec<Vec<Point>>,
+    pub(crate) bounds: Bounds,
 }
 
 impl ResolvedArea {
-    fn contains_nm(&self, pt: PointNm) -> bool {
+    pub(crate) fn contains_nm(&self, pt: PointNm) -> bool {
         polygon_contains_inclusive(&self.outer, pt)
             && self
                 .holes
@@ -398,7 +424,7 @@ impl ResolvedArea {
                 .all(|h| !polygon_contains_inclusive(h, pt))
     }
 
-    fn distance_outside_mm(&self, pt_nm: PointNm) -> f64 {
+    pub(crate) fn distance_outside_mm(&self, pt_nm: PointNm) -> f64 {
         if self.contains_nm(pt_nm) {
             return 0.0;
         }
@@ -413,34 +439,34 @@ impl ResolvedArea {
 }
 
 #[derive(Clone, Debug)]
-struct EdgeIntentRef {
-    edge: String,
-    along_ppm: Option<u32>,
-    fixed: bool,
+pub(crate) struct EdgeIntentRef {
+    pub(crate) edge: String,
+    pub(crate) along_ppm: Option<u32>,
+    pub(crate) fixed: bool,
 }
 
 #[derive(Clone, Debug)]
-struct NearIntentRef {
-    target_instance: Id,
-    max_distance_nm: Option<Nm>,
+pub(crate) struct NearIntentRef {
+    pub(crate) target_instance: Id,
+    pub(crate) max_distance_nm: Option<Nm>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct IntentIndex {
-    areas: BTreeMap<Id, ResolvedArea>,
-    edge_by_inst: BTreeMap<Id, Vec<EdgeIntentRef>>,
-    area_by_inst: BTreeMap<Id, Vec<Id>>,
-    near_by_inst: BTreeMap<Id, Vec<NearIntentRef>>,
-    blocks_by_inst: BTreeMap<Id, Vec<Id>>,
-    block_area: BTreeMap<Id, Id>,
-    side_by_inst: BTreeMap<Id, Vec<Layer>>,
-    orientation_by_inst: BTreeMap<Id, Vec<Angle>>,
+pub(crate) struct IntentIndex {
+    pub(crate) areas: BTreeMap<Id, ResolvedArea>,
+    pub(crate) edge_by_inst: BTreeMap<Id, Vec<EdgeIntentRef>>,
+    pub(crate) area_by_inst: BTreeMap<Id, Vec<Id>>,
+    pub(crate) near_by_inst: BTreeMap<Id, Vec<NearIntentRef>>,
+    pub(crate) blocks_by_inst: BTreeMap<Id, Vec<Id>>,
+    pub(crate) block_area: BTreeMap<Id, Id>,
+    pub(crate) side_by_inst: BTreeMap<Id, Vec<Layer>>,
+    pub(crate) orientation_by_inst: BTreeMap<Id, Vec<Angle>>,
     /// All instances referenced by any intent, block intent, or area membership.
-    referenced_instances: BTreeSet<Id>,
+    pub(crate) referenced_instances: BTreeSet<Id>,
 }
 
 impl IntentIndex {
-    fn build(project: &Project, board: &SolvedBoard) -> Self {
+    pub(crate) fn build(project: &Project, board: &SolvedBoard) -> Self {
         let mut idx = Self::default();
         // 1. Resolve all floorplan areas and record explicit area memberships.
         for layer_map in &project.floorplan.layers {
@@ -583,7 +609,7 @@ impl IntentIndex {
             .unwrap_or(Angle::ZERO)
     }
 
-    fn has_fixed_edge(&self, instance: Id) -> bool {
+    pub(crate) fn has_fixed_edge(&self, instance: Id) -> bool {
         self.edge_by_inst
             .get(&instance)
             .is_some_and(|v| v.iter().any(|e| e.fixed))
@@ -661,7 +687,7 @@ fn min_distance_to_ring(ring: &[Point], p: Point) -> f64 {
 /// `"right"`, `"top"`, `"left"`, or custom sketch edge names), compass aliases
 /// (`"north"`, `"south"`, `"east"`, `"west"`), case-insensitive matches, or
 /// zero-based edge indices (`"0"`, `"1"`, …).
-fn resolve_board_edge<'a>(board: &'a SolvedBoard, name: &str) -> Option<&'a SolvedEdge> {
+pub(crate) fn resolve_board_edge<'a>(board: &'a SolvedBoard, name: &str) -> Option<&'a SolvedEdge> {
     if let Some(edge) = board.edge(&EdgeName(name.to_owned())) {
         return Some(edge);
     }
@@ -1182,13 +1208,13 @@ pub fn apply_rough_positions(project: &mut Project, positions: &[RoughPosition])
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Pose {
-    position: PointNm,
-    side: Layer,
-    rotation: Angle,
+pub(crate) struct Pose {
+    pub(crate) position: PointNm,
+    pub(crate) side: Layer,
+    pub(crate) rotation: Angle,
 }
 
-fn existing_poses(project: &Project) -> BTreeMap<Id, Pose> {
+pub(crate) fn existing_poses(project: &Project) -> BTreeMap<Id, Pose> {
     let mut poses = BTreeMap::new();
     for p in &project.placements {
         if let Ok(pos) = PointNm::from_mm_f64_rounded(p.position) {
@@ -1666,17 +1692,52 @@ struct KeepoutObstacle {
     layers: KeepoutLayers,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CorridorObstacle {
+    pub(crate) side: Layer,
+    pub(crate) spine_mm: Vec<Point>,
+    pub(crate) half_w_mm: f64,
+    pub(crate) bounds: Bounds,
+    pub(crate) corridor_nets: BTreeSet<Id>,
+    pub(crate) member_instances: BTreeSet<Id>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct KeepClearObstacle {
+    pub(crate) side: Layer,
+    pub(crate) bounds: Bounds,
+    pub(crate) outer_mm: Vec<Point>,
+    pub(crate) holes_mm: Vec<Vec<Point>>,
+    pub(crate) exempt_instances: BTreeSet<Id>,
+}
+
+/// Spatial obstacle index enforcing strict geometric legality during placement
+/// and pose optimization: courtyards, body envelopes, ALL SMD & through-hole
+/// pads, board edges/cutouts, mounting holes, keepouts, surface `KeepClear`/
+/// `Isolation` zones, and surface `PlanCorridor` exclusions for non-members.
 #[derive(Clone, Debug, Default)]
-struct PlacedObstacles {
-    courtyards_top: Vec<(Bounds, Vec<Point>)>,
-    courtyards_bottom: Vec<(Bounds, Vec<Point>)>,
-    through_pads: Vec<(Bounds, Vec<Point>)>,
+pub struct PlacedObstacles {
+    courtyards_top: Vec<(Id, Bounds, Vec<Point>)>,
+    courtyards_bottom: Vec<(Id, Bounds, Vec<Point>)>,
+    smd_pads_top: Vec<(Id, Bounds, Vec<Point>)>,
+    smd_pads_bottom: Vec<(Id, Bounds, Vec<Point>)>,
+    through_pads: Vec<(Id, Bounds, Vec<Point>)>,
     keepouts: Vec<KeepoutObstacle>,
     mounting_holes: Vec<(Point, f64)>,
+    pub(crate) corridors: Vec<CorridorObstacle>,
+    pub(crate) keep_clear_zones: Vec<KeepClearObstacle>,
 }
 
 impl PlacedObstacles {
-    fn from_project(
+    /// Build a complete obstacle index from `project`, excluding any currently
+    /// moving instances (which will be re-added as they are placed).
+    pub fn from_project_for(project: &Project, moving_instances: &BTreeSet<Id>) -> Self {
+        let board = project.board();
+        let rules = BoardRules::of(project);
+        Self::from_project(project, &board, &rules, moving_instances)
+    }
+
+    pub(crate) fn from_project(
         project: &Project,
         board: &SolvedBoard,
         rules: &BoardRules<'_>,
@@ -1734,21 +1795,114 @@ impl PlacedObstacles {
             obs.mounting_holes.push((hole.at, drill_r.max(washer_r)));
         }
 
-        // 4. Fixed (locked or non-targeted) existing placements.
+        // 4. Surface-layer floorplan KeepClear / Isolation areas & PlanCorridors.
+        let mut insts_by_net: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        for net in &project.nets {
+            for ep in &net.terminals {
+                insts_by_net.entry(net.id).or_default().push(ep.instance);
+            }
+        }
+        for lm in &project.floorplan.layers {
+            let side = match lm.layer {
+                CopperLayer::Top => Layer::Top,
+                CopperLayer::Bottom => Layer::Bottom,
+                CopperLayer::Inner(_) => continue,
+            };
+            for area in &lm.areas {
+                let restricted = area
+                    .uses
+                    .iter()
+                    .any(|u| matches!(u, AreaUse::KeepClear | AreaUse::Isolation));
+                if !restricted || area.uses.contains(&AreaUse::Parts) {
+                    continue;
+                }
+                let Some(outer_nm) = area_polygon(project, lm, area) else {
+                    continue;
+                };
+                let outer_mm: Vec<Point> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+                if outer_mm.len() < 3 {
+                    continue;
+                }
+                let Some(bounds) = Bounds::of(outer_mm.iter().copied()) else {
+                    continue;
+                };
+                let holes_mm: Vec<Vec<Point>> = area
+                    .holes
+                    .iter()
+                    .filter_map(|h| loop_polygon_on_board(board, lm, h))
+                    .map(|h| h.iter().map(|p| p.to_mm_f64()).collect())
+                    .collect();
+                let mut exempt_instances: BTreeSet<Id> =
+                    area.members.parts.iter().copied().collect();
+                for &blk_id in &area.members.blocks {
+                    if let Some(blk) = project.block(blk_id) {
+                        exempt_instances.extend(blk.members.iter().copied());
+                    }
+                }
+                obs.keep_clear_zones.push(KeepClearObstacle {
+                    side,
+                    bounds,
+                    outer_mm,
+                    holes_mm,
+                    exempt_instances,
+                });
+            }
+            for corridor in &lm.corridors {
+                if corridor.spine.len() < 2 {
+                    continue;
+                }
+                let spine_mm: Vec<Point> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+                let half_w_mm = (corridor.width_nm.to_mm_f64() * 0.5).max(0.35);
+                let Some(raw_bounds) = Bounds::of(spine_mm.iter().copied()) else {
+                    continue;
+                };
+                let bounds = raw_bounds.inflated(half_w_mm);
+                let corridor_nets = expand_corridor_nets(project, corridor);
+                let mut member_instances = BTreeSet::new();
+                for &net_id in &corridor_nets {
+                    if let Some(insts) = insts_by_net.get(&net_id) {
+                        member_instances.extend(insts.iter().copied());
+                    }
+                }
+                obs.corridors.push(CorridorObstacle {
+                    side,
+                    spine_mm,
+                    half_w_mm,
+                    bounds,
+                    corridor_nets,
+                    member_instances,
+                });
+            }
+        }
+
+        // 5. Fixed (locked or non-targeted) existing placements.
         for placement in &project.placements {
             if moving_instances.contains(&placement.instance) {
                 continue;
             }
             if let Some(fp) = LocalPartFootprint::of(project, placement.instance) {
                 let rot = Angle::normalized((placement.rotation_deg * 1000.0).round() as i64);
-                obs.add_part(&fp, placement.position, rot, placement.layer);
+                obs.add_part(
+                    placement.instance,
+                    &fp,
+                    placement.position,
+                    rot,
+                    placement.layer,
+                );
             }
         }
 
         obs
     }
 
-    fn add_part(&mut self, fp: &LocalPartFootprint, pos: Point, rot: Angle, side: Layer) {
+    pub(crate) fn add_part(
+        &mut self,
+        instance: Id,
+        fp: &LocalPartFootprint,
+        pos: Point,
+        rot: Angle,
+        side: Layer,
+    ) {
         let t = LocalPartFootprint::pose_transform(pos, rot, side);
         for (c_side, local_ring) in &fp.courtyards {
             let ring: Vec<Point> = local_ring.iter().map(|&p| t.apply(p)).collect();
@@ -1758,24 +1912,56 @@ impl PlacedObstacles {
                     Side::Opposite => opposite_side(side),
                 };
                 match board_side {
-                    Layer::Top => self.courtyards_top.push((bounds, ring)),
-                    Layer::Bottom => self.courtyards_bottom.push((bounds, ring)),
+                    Layer::Top => self.courtyards_top.push((instance, bounds, ring)),
+                    Layer::Bottom => self.courtyards_bottom.push((instance, bounds, ring)),
                 }
             }
         }
         for (pad_kind, local_ring) in &fp.pads {
-            if *pad_kind == PadLayerKind::ThroughHole {
-                let ring: Vec<Point> = local_ring.iter().map(|&p| t.apply(p)).collect();
-                if let Some(bounds) = Bounds::of(ring.iter().copied()) {
-                    self.through_pads.push((bounds, ring));
+            let ring: Vec<Point> = local_ring.iter().map(|&p| t.apply(p)).collect();
+            let Some(bounds) = Bounds::of(ring.iter().copied()) else {
+                continue;
+            };
+            match pad_kind {
+                PadLayerKind::ThroughHole => {
+                    self.through_pads.push((instance, bounds, ring));
                 }
+                PadLayerKind::Component => match side {
+                    Layer::Top => self.smd_pads_top.push((instance, bounds, ring)),
+                    Layer::Bottom => self.smd_pads_bottom.push((instance, bounds, ring)),
+                },
+                PadLayerKind::Opposite => match side {
+                    Layer::Top => self.smd_pads_bottom.push((instance, bounds, ring)),
+                    Layer::Bottom => self.smd_pads_top.push((instance, bounds, ring)),
+                },
             }
         }
     }
 
+    pub(crate) fn remove_part(&mut self, instance: Id) {
+        self.courtyards_top.retain(|(id, _, _)| *id != instance);
+        self.courtyards_bottom.retain(|(id, _, _)| *id != instance);
+        self.smd_pads_top.retain(|(id, _, _)| *id != instance);
+        self.smd_pads_bottom.retain(|(id, _, _)| *id != instance);
+        self.through_pads.retain(|(id, _, _)| *id != instance);
+    }
+
+    pub(crate) fn replace_part(
+        &mut self,
+        instance: Id,
+        fp: &LocalPartFootprint,
+        pos: Point,
+        rot: Angle,
+        side: Layer,
+    ) {
+        self.remove_part(instance);
+        self.add_part(instance, fp, pos, rot, side);
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn is_legal(
+    pub(crate) fn is_legal(
         &self,
+        instance: Id,
         fp: &LocalPartFootprint,
         pos: Point,
         rot: Angle,
@@ -1785,6 +1971,36 @@ impl PlacedObstacles {
         pad_edge_clearance: f64,
         courtyard_clearance: f64,
         pad_clearance: f64,
+    ) -> bool {
+        self.is_legal_ignoring(
+            instance,
+            fp,
+            pos,
+            rot,
+            side,
+            board_edges,
+            board_bounds,
+            pad_edge_clearance,
+            courtyard_clearance,
+            pad_clearance,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_legal_ignoring(
+        &self,
+        instance: Id,
+        fp: &LocalPartFootprint,
+        pos: Point,
+        rot: Angle,
+        side: Layer,
+        board_edges: &BoardEdges,
+        board_bounds: &Bounds,
+        pad_edge_clearance: f64,
+        courtyard_clearance: f64,
+        pad_clearance: f64,
+        ignore_instances: &[Id],
     ) -> bool {
         let t = LocalPartFootprint::pose_transform(pos, rot, side);
         // Fast reject: check transformed local_bounds corners against board bounds.
@@ -1805,8 +2021,11 @@ impl PlacedObstacles {
             return false;
         }
 
-        // 1. Check courtyard rings against board outline/cutouts, keepouts,
-        //    mounting holes, and already-placed parts.
+        let is_ignored = |id: Id| id == instance || ignore_instances.contains(&id);
+
+        // 1. Check courtyard + body rings against board outline/cutouts, keepouts,
+        //    KeepClear/Isolation zones, non-member surface corridors, mounting
+        //    holes, and already-placed courtyards + SMD pads + through-hole pads.
         for (c_side, local_ring) in &fp.courtyards {
             let ring: Vec<Point> = local_ring.iter().map(|&p| t.apply(p)).collect();
             let Some(bounds) = Bounds::of(ring.iter().copied()) else {
@@ -1835,29 +2054,55 @@ impl PlacedObstacles {
                     return false;
                 }
             }
+            for kc in &self.keep_clear_zones {
+                if kc.side == board_side
+                    && !kc.exempt_instances.contains(&instance)
+                    && polygon_conflicts_keep_clear(&ring, bounds, kc)
+                {
+                    return false;
+                }
+            }
+            for corr in &self.corridors {
+                if corr.side == board_side
+                    && !corr.member_instances.contains(&instance)
+                    && polygon_conflicts_corridor(&ring, bounds, corr)
+                {
+                    return false;
+                }
+            }
             for &(hole_at, hole_r) in &self.mounting_holes {
                 if circle_conflicts_polygon(hole_at, hole_r, &ring, bounds) {
                     return false;
                 }
             }
-            let existing = match board_side {
-                Layer::Top => &self.courtyards_top,
-                Layer::Bottom => &self.courtyards_bottom,
+            let (existing_courts, existing_smds) = match board_side {
+                Layer::Top => (&self.courtyards_top, &self.smd_pads_top),
+                Layer::Bottom => (&self.courtyards_bottom, &self.smd_pads_bottom),
             };
-            for (eb, er) in existing {
-                if polygon_conflicts(&ring, bounds, er, *eb, courtyard_clearance) {
+            for (eid, eb, er) in existing_courts {
+                if !is_ignored(*eid)
+                    && polygon_conflicts(&ring, bounds, er, *eb, courtyard_clearance)
+                {
                     return false;
                 }
             }
-            for (tb, tr) in &self.through_pads {
-                if polygon_conflicts(&ring, bounds, tr, *tb, 0.0) {
+            for (sid, sb, sr) in existing_smds {
+                if !is_ignored(*sid)
+                    && polygon_conflicts(&ring, bounds, sr, *sb, courtyard_clearance)
+                {
+                    return false;
+                }
+            }
+            for (tid, tb, tr) in &self.through_pads {
+                if !is_ignored(*tid) && polygon_conflicts(&ring, bounds, tr, *tb, 0.0) {
                     return false;
                 }
             }
         }
 
-        // 2. Check pad rings against board-edge clearance, keepouts, mounting holes,
-        //    and opposite-side courtyards for through-hole pads.
+        // 2. Check ALL pad rings (Component SMD, Opposite SMD, AND ThroughHole)
+        //    against board-edge clearance, keepouts, KeepClear/Isolation zones,
+        //    non-member corridors, mounting holes, courtyards, and existing pads.
         for (pad_kind, local_ring) in &fp.pads {
             let ring: Vec<Point> = local_ring.iter().map(|&p| t.apply(p)).collect();
             let Some(bounds) = Bounds::of(ring.iter().copied()) else {
@@ -1892,20 +2137,77 @@ impl PlacedObstacles {
                     return false;
                 }
             }
-            if *pad_kind == PadLayerKind::ThroughHole {
-                for (eb, er) in &self.courtyards_top {
-                    if polygon_conflicts(&ring, bounds, er, *eb, 0.0) {
-                        return false;
+            match pad_kind {
+                PadLayerKind::ThroughHole => {
+                    for kc in &self.keep_clear_zones {
+                        if !kc.exempt_instances.contains(&instance)
+                            && polygon_conflicts_keep_clear(&ring, bounds, kc)
+                        {
+                            return false;
+                        }
+                    }
+                    for corr in &self.corridors {
+                        if !corr.member_instances.contains(&instance)
+                            && polygon_conflicts_corridor(&ring, bounds, corr)
+                        {
+                            return false;
+                        }
+                    }
+                    for (eid, eb, er) in self.courtyards_top.iter().chain(&self.courtyards_bottom) {
+                        if !is_ignored(*eid) && polygon_conflicts(&ring, bounds, er, *eb, 0.0) {
+                            return false;
+                        }
+                    }
+                    for (pid, pb, pr) in self
+                        .through_pads
+                        .iter()
+                        .chain(&self.smd_pads_top)
+                        .chain(&self.smd_pads_bottom)
+                    {
+                        if !is_ignored(*pid)
+                            && polygon_conflicts(&ring, bounds, pr, *pb, pad_clearance)
+                        {
+                            return false;
+                        }
                     }
                 }
-                for (eb, er) in &self.courtyards_bottom {
-                    if polygon_conflicts(&ring, bounds, er, *eb, 0.0) {
-                        return false;
+                PadLayerKind::Component | PadLayerKind::Opposite => {
+                    let pad_side = if *pad_kind == PadLayerKind::Component {
+                        side
+                    } else {
+                        opposite_side(side)
+                    };
+                    for kc in &self.keep_clear_zones {
+                        if kc.side == pad_side
+                            && !kc.exempt_instances.contains(&instance)
+                            && polygon_conflicts_keep_clear(&ring, bounds, kc)
+                        {
+                            return false;
+                        }
                     }
-                }
-                for (tb, tr) in &self.through_pads {
-                    if polygon_conflicts(&ring, bounds, tr, *tb, pad_clearance) {
-                        return false;
+                    for corr in &self.corridors {
+                        if corr.side == pad_side
+                            && !corr.member_instances.contains(&instance)
+                            && polygon_conflicts_corridor(&ring, bounds, corr)
+                        {
+                            return false;
+                        }
+                    }
+                    let (same_courts, same_smds) = match pad_side {
+                        Layer::Top => (&self.courtyards_top, &self.smd_pads_top),
+                        Layer::Bottom => (&self.courtyards_bottom, &self.smd_pads_bottom),
+                    };
+                    for (eid, eb, er) in same_courts {
+                        if !is_ignored(*eid) && polygon_conflicts(&ring, bounds, er, *eb, 0.0) {
+                            return false;
+                        }
+                    }
+                    for (pid, pb, pr) in same_smds.iter().chain(&self.through_pads) {
+                        if !is_ignored(*pid)
+                            && polygon_conflicts(&ring, bounds, pr, *pb, pad_clearance)
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1913,6 +2215,445 @@ impl PlacedObstacles {
 
         true
     }
+}
+
+pub(crate) fn expand_corridor_nets(
+    project: &Project,
+    corridor: &crate::model::floorplan::PlanCorridor,
+) -> BTreeSet<Id> {
+    let mut nets = BTreeSet::new();
+    for &id in corridor.start_order.iter().chain(&corridor.end_order) {
+        nets.insert(id);
+    }
+    for grp in &corridor.net_groups {
+        match grp {
+            CorridorNetGroup::Net { net } => {
+                nets.insert(*net);
+            }
+            CorridorNetGroup::DiffPair { pair } => {
+                if let Some(dp) = project.rules.diff_pair(*pair) {
+                    nets.insert(dp.positive);
+                    nets.insert(dp.negative);
+                }
+            }
+            CorridorNetGroup::LengthGroup { group } => {
+                if let Some(lg) = project.rules.length_groups.iter().find(|g| g.id == *group) {
+                    for &n in &lg.nets {
+                        nets.insert(n);
+                    }
+                    for &p in &lg.pairs {
+                        if let Some(dp) = project.rules.diff_pair(p) {
+                            nets.insert(dp.positive);
+                            nets.insert(dp.negative);
+                        }
+                    }
+                }
+            }
+            CorridorNetGroup::NetClass { class } => {
+                for net in &project.nets {
+                    if project.rules.class_of(net.id, &net.name) == Some(*class) {
+                        nets.insert(net.id);
+                    }
+                }
+            }
+            CorridorNetGroup::Label { name } => {
+                let needle = name.trim().to_ascii_lowercase();
+                if !needle.is_empty() {
+                    for net in &project.nets {
+                        if net.name.to_ascii_lowercase().contains(&needle) {
+                            nets.insert(net.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    nets
+}
+
+pub(crate) fn polygon_conflicts_corridor(
+    ring: &[Point],
+    ring_bounds: Bounds,
+    corr: &CorridorObstacle,
+) -> bool {
+    if !ring_bounds.intersects(&corr.bounds) || corr.spine_mm.len() < 2 {
+        return false;
+    }
+    for seg in corr.spine_mm.windows(2) {
+        let seg_min = [seg[0][0].min(seg[1][0]), seg[0][1].min(seg[1][1])];
+        let seg_max = [seg[0][0].max(seg[1][0]), seg[0][1].max(seg[1][1])];
+        let seg_bounds = Bounds {
+            min: seg_min,
+            max: seg_max,
+        }
+        .inflated(corr.half_w_mm);
+        if !ring_bounds.intersects(&seg_bounds) {
+            continue;
+        }
+        if polygon_contains(ring, seg[0]) || polygon_contains(ring, seg[1]) {
+            return true;
+        }
+        if polyline_polygon_distance(seg, ring) < corr.half_w_mm - EPS_MM {
+            return true;
+        }
+    }
+    false
+}
+
+fn polygon_conflicts_keep_clear(
+    ring: &[Point],
+    ring_bounds: Bounds,
+    kc: &KeepClearObstacle,
+) -> bool {
+    if !polygon_conflicts(ring, ring_bounds, &kc.outer_mm, kc.bounds, 0.0) {
+        return false;
+    }
+    // If every vertex of `ring` lies strictly inside a hole of `kc`, it is clear.
+    for hole in &kc.holes_mm {
+        if ring.iter().all(|&p| polygon_contains(hole, p)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Net-class placement weight table:
+/// - Diff pairs: `4.0×`
+/// - Fast-lane corridor nets: `3.5×`
+/// - Intra-block nets: `2.5×`
+/// - Normal signal nets: `1.0×`
+/// - Global power / ground planes: `0.15×`
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NetWeights {
+    pub(crate) by_net: BTreeMap<Id, f64>,
+    pub(crate) global_plane_nets: BTreeSet<Id>,
+    pub(crate) diff_pair_nets: BTreeSet<Id>,
+    pub(crate) fast_lane_nets: BTreeSet<Id>,
+}
+
+impl NetWeights {
+    pub(crate) fn of(project: &Project, congestion_boost_nets: &BTreeSet<Id>) -> Self {
+        let mut out = Self::default();
+        for dp in &project.rules.diff_pairs {
+            out.diff_pair_nets.insert(dp.positive);
+            out.diff_pair_nets.insert(dp.negative);
+        }
+        for lm in &project.floorplan.layers {
+            for corr in &lm.corridors {
+                if corr.fast_lane {
+                    out.fast_lane_nets
+                        .extend(expand_corridor_nets(project, corr));
+                }
+            }
+        }
+        // Identify nets whose endpoints touch >= 2 members of the same Block.
+        let mut intra_block_nets: BTreeSet<Id> = BTreeSet::new();
+        for net in &project.nets {
+            let mut block_hits: BTreeMap<Id, usize> = BTreeMap::new();
+            for ep in &net.terminals {
+                if let Some(blk) = crate::instances::blocks::block_of(project, ep.instance) {
+                    let c = block_hits.entry(blk.id).or_insert(0);
+                    *c += 1;
+                    if *c >= 2 {
+                        intra_block_nets.insert(net.id);
+                    }
+                }
+            }
+        }
+        let poured_nets: BTreeSet<Id> = project.fills.iter().filter_map(|f| f.net).collect();
+        let power_rail_nets: BTreeSet<Id> = project.floorplan.power.iter().map(|p| p.net).collect();
+
+        for net in &project.nets {
+            let mut unique_insts: BTreeSet<Id> = BTreeSet::new();
+            for ep in &net.terminals {
+                unique_insts.insert(ep.instance);
+            }
+            let deg = unique_insts.len();
+            let upper = net.name.trim().to_ascii_uppercase();
+            let looks_power_gnd = upper == "GND"
+                || upper == "AGND"
+                || upper == "DGND"
+                || upper == "PGND"
+                || upper == "VSS"
+                || upper == "VCC"
+                || upper == "VDD"
+                || upper == "3V3"
+                || upper == "3.3V"
+                || upper == "5V"
+                || upper == "VBUS"
+                || upper.starts_with("GND_")
+                || upper.ends_with("_GND")
+                || poured_nets.contains(&net.id)
+                || power_rail_nets.contains(&net.id);
+
+            let is_global_plane = deg > 12 || (looks_power_gnd && deg >= 5);
+            if is_global_plane {
+                out.global_plane_nets.insert(net.id);
+            }
+
+            let mut w: f64 = if is_global_plane {
+                0.15
+            } else if out.diff_pair_nets.contains(&net.id) {
+                4.0
+            } else if out.fast_lane_nets.contains(&net.id) {
+                3.5
+            } else if intra_block_nets.contains(&net.id) {
+                2.5
+            } else {
+                1.0
+            };
+            if congestion_boost_nets.contains(&net.id) {
+                w = w.max(5.0);
+            }
+            out.by_net.insert(net.id, w);
+        }
+        out
+    }
+
+    pub(crate) fn weight(&self, net_id: Id) -> f64 {
+        self.by_net.get(&net_id).copied().unwrap_or(1.0)
+    }
+
+    pub(crate) fn is_signal(&self, net_id: Id) -> bool {
+        !self.global_plane_nets.contains(&net_id)
+    }
+}
+
+/// Compute Prim MST airwire segments `(net_id, inst_a, pt_a, inst_b, pt_b)` for
+/// all placed signal nets (optionally skipping a set of nets or instances).
+pub(crate) fn build_signal_mst_segments(
+    poses: &BTreeMap<Id, Pose>,
+    footprints: &BTreeMap<Id, LocalPartFootprint>,
+    net_weights: &NetWeights,
+    skip_nets: Option<&BTreeSet<Id>>,
+    skip_instance: Option<Id>,
+) -> Vec<(Id, Id, Point, Id, Point)> {
+    let mut pads_by_net: BTreeMap<Id, Vec<(Id, Point)>> = BTreeMap::new();
+    for (&inst_id, &pose) in poses {
+        if skip_instance == Some(inst_id) {
+            continue;
+        }
+        let Some(fp) = footprints.get(&inst_id) else {
+            continue;
+        };
+        let tr =
+            LocalPartFootprint::pose_transform(pose.position.to_mm_f64(), pose.rotation, pose.side);
+        for &(net_id, local_pt) in &fp.net_pads {
+            if !net_weights.is_signal(net_id) {
+                continue;
+            }
+            if skip_nets.is_some_and(|s| s.contains(&net_id)) {
+                continue;
+            }
+            pads_by_net
+                .entry(net_id)
+                .or_default()
+                .push((inst_id, tr.apply(local_pt)));
+        }
+    }
+    let mut segs = Vec::new();
+    for (net_id, pts) in pads_by_net {
+        let m = pts.len();
+        if m < 2 {
+            continue;
+        }
+        let mut in_tree = vec![false; m];
+        in_tree[0] = true;
+        for _ in 1..m {
+            let mut best: Option<(usize, usize)> = None;
+            let mut best_d = f64::INFINITY;
+            for i in 0..m {
+                if !in_tree[i] {
+                    continue;
+                }
+                for j in 0..m {
+                    if in_tree[j] {
+                        continue;
+                    }
+                    let d = distance(pts[i].1, pts[j].1);
+                    if d < best_d {
+                        best_d = d;
+                        best = Some((i, j));
+                    }
+                }
+            }
+            if let Some((i, j)) = best {
+                in_tree[j] = true;
+                if pts[i].0 != pts[j].0 {
+                    segs.push((net_id, pts[i].0, pts[i].1, pts[j].0, pts[j].1));
+                }
+            }
+        }
+    }
+    segs
+}
+
+/// Project `p` onto polyline `spine` returning `(distance_mm, arc_length_mm)`.
+pub(crate) fn project_onto_polyline(spine: &[Point], p: Point) -> (f64, f64) {
+    if spine.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut best_dist = f64::INFINITY;
+    let mut best_s = 0.0_f64;
+    let mut acc = 0.0_f64;
+    for w in spine.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let len2 = dx * dx + dy * dy;
+        let len = len2.sqrt();
+        let t = if len2 > 1e-18 {
+            (((p[0] - w[0][0]) * dx + (p[1] - w[0][1]) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = [w[0][0] + t * dx, w[0][1] + t * dy];
+        let d = distance(p, q);
+        if d < best_dist {
+            best_dist = d;
+            best_s = acc + t * len;
+        }
+        acc += len;
+    }
+    (
+        if best_dist.is_finite() {
+            best_dist
+        } else {
+            0.0
+        },
+        best_s,
+    )
+}
+
+/// Point at arc-length `s_mm` along `spine`.
+pub(crate) fn point_at_arc_length(spine: &[Point], s_mm: f64) -> Point {
+    if spine.is_empty() {
+        return [0.0, 0.0];
+    }
+    if spine.len() == 1 {
+        return spine[0];
+    }
+    let total: f64 = spine.windows(2).map(|w| distance(w[0], w[1])).sum();
+    let target = s_mm.clamp(0.0, total);
+    let mut acc = 0.0;
+    for w in spine.windows(2) {
+        let len = distance(w[0], w[1]);
+        if acc + len >= target && len > 1e-9 {
+            let t = ((target - acc) / len).clamp(0.0, 1.0);
+            return [
+                w[0][0] + t * (w[1][0] - w[0][0]),
+                w[0][1] + t * (w[1][1] - w[0][1]),
+            ];
+        }
+        acc += len;
+    }
+    *spine.last().unwrap_or(&spine[0])
+}
+
+/// Compute inline corridor spine target `(target_pt_mm, spine_mm)` for unlocked
+/// inline corridor-member parts (such as ESD diode `D1` or series termination
+/// resistors `R1`/`R2` on `USB_D`) strictly interpolated along the corridor
+/// centerline between source and sink endpoints (`J1 -> D1 -> U1`).
+pub(crate) fn inline_corridor_target_for(
+    project: &Project,
+    instance: Id,
+    corridors: &[CorridorObstacle],
+    intents: &IntentIndex,
+    poses: &BTreeMap<Id, Pose>,
+    footprints: &BTreeMap<Id, LocalPartFootprint>,
+) -> Option<(Point, Vec<Point>)> {
+    if intents.has_any_edge(instance) {
+        return None;
+    }
+    let fp = footprints.get(&instance)?;
+    let role =
+        crate::instances::blocks::block_of(project, instance).and_then(|b| b.role_of(instance));
+    let des = part_label(project, instance).to_ascii_uppercase();
+    let explicit_inline = matches!(role, Some(MemberRole::Esd | MemberRole::SeriesTerm));
+
+    for corr in corridors {
+        if !corr.member_instances.contains(&instance) || corr.spine_mm.len() < 2 {
+            continue;
+        }
+        // Check if this part is an inline pass-through / protection / termination
+        // component on the corridor (not a large endpoint IC or connector).
+        let is_small_inline = fp.pad_count <= 8
+            && (explicit_inline
+                || des.starts_with('D')
+                || des.starts_with("TVS")
+                || des.starts_with('R')
+                || des.starts_with('L')
+                || des.starts_with("FB"));
+        let touches_diff_pair_both = project.rules.diff_pairs.iter().any(|dp| {
+            corr.corridor_nets.contains(&dp.positive)
+                && corr.corridor_nets.contains(&dp.negative)
+                && fp.net_pads.iter().any(|(n, _)| *n == dp.positive)
+                && fp.net_pads.iter().any(|(n, _)| *n == dp.negative)
+        });
+        // Need at least 2 other members on the corridor (e.g. J1 and U1) to be inline between them,
+        // unless explicitly tagged Esd/SeriesTerm.
+        let other_members: Vec<Id> = corr
+            .member_instances
+            .iter()
+            .copied()
+            .filter(|&m| m != instance)
+            .collect();
+        if !explicit_inline
+            && !(is_small_inline && (other_members.len() >= 2 || touches_diff_pair_both))
+        {
+            continue;
+        }
+
+        let total_len: f64 = corr.spine_mm.windows(2).map(|w| distance(w[0], w[1])).sum();
+        if total_len <= 1e-6 {
+            continue;
+        }
+
+        // Project placed/anchored endpoints on this corridor onto the spine.
+        let mut endpoint_s: Vec<(bool, f64)> = Vec::new();
+        for &other in &other_members {
+            if let Some(&pose) = poses.get(&other) {
+                let is_edge = intents.has_any_edge(other)
+                    || project.placement_of(other).is_some_and(|p| p.locked);
+                let (_, s) = project_onto_polyline(&corr.spine_mm, pose.position.to_mm_f64());
+                endpoint_s.push((is_edge, s));
+            }
+        }
+        let (s_src, s_sink) = if endpoint_s.len() >= 2 {
+            endpoint_s.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let first = endpoint_s[0];
+            let last = endpoint_s[endpoint_s.len() - 1];
+            // Place source on the edge/connector side if one end is edge-anchored.
+            if !first.0 && last.0 {
+                (last.1, first.1)
+            } else {
+                (first.1, last.1)
+            }
+        } else if endpoint_s.len() == 1 {
+            let s0 = endpoint_s[0].1;
+            if s0 <= total_len * 0.5 {
+                (s0, total_len)
+            } else {
+                (s0, 0.0)
+            }
+        } else {
+            (0.0, total_len)
+        };
+
+        let frac = if matches!(role, Some(MemberRole::Esd))
+            || des.starts_with('D')
+            || des.starts_with("TVS")
+        {
+            0.35
+        } else if matches!(role, Some(MemberRole::SeriesTerm)) || des.starts_with('R') {
+            0.55
+        } else {
+            0.50
+        };
+        let target_s = s_src + frac * (s_sink - s_src);
+        let pt = point_at_arc_length(&corr.spine_mm, target_s);
+        return Some((pt, corr.spine_mm.clone()));
+    }
+    None
 }
 
 fn keepout_hits_layer(layers: &KeepoutLayers, layer: CopperLayer) -> bool {
@@ -1963,7 +2704,7 @@ fn circle_conflicts_polygon(
     min_distance_to_ring(poly, center) < r - 1e-9
 }
 
-fn is_placement_locked(project: &Project, instance: Id) -> bool {
+pub(crate) fn is_placement_locked(project: &Project, instance: Id) -> bool {
     if project.placement_of(instance).is_some_and(|p| p.locked) {
         return true;
     }
@@ -1975,9 +2716,18 @@ fn is_placement_locked(project: &Project, instance: Id) -> bool {
 /// Computes legal placements for targeted parts near their rough / intent
 /// positions without mutating `project` (inherently supporting `dry_run`),
 /// respecting locked parts, board edges, cutouts, mounting holes, keepouts,
-/// and courtyard clearances. Reports every unmet placement intent with its
-/// exact shortfall while still placing all other legal parts.
+/// courtyard clearances, all SMD/through-hole pads, surface `KeepClear`/
+/// `Isolation` zones, and surface `PlanCorridor` exclusions. Runs the joint
+/// symbolic pose & pin-alignment optimizer after initial legalization.
 pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result<PlacementPlan> {
+    plan_legal_placement_with_sa_budget(project, request, None)
+}
+
+pub(crate) fn plan_legal_placement_with_sa_budget(
+    project: &Project,
+    request: &PlaceRequest,
+    sa_iters_override: Option<usize>,
+) -> Result<PlacementPlan> {
     let board = project.board();
     let board_edges = BoardEdges::of(project);
     let board_bounds = board.bounds();
@@ -2074,9 +2824,14 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
         }
     }
 
-    // 2. Build footprints for all targets and any referenced Near targets.
+    // 2. Build footprints for all targets, all placed parts, and referenced Near targets.
     let mut footprints: BTreeMap<Id, LocalPartFootprint> = BTreeMap::new();
-    for &id in target_ids.iter().chain(intents.referenced_instances.iter()) {
+    for id in target_ids
+        .iter()
+        .copied()
+        .chain(intents.referenced_instances.iter().copied())
+        .chain(project.placements.iter().map(|p| p.instance))
+    {
         if !footprints.contains_key(&id)
             && let Some(fp) = LocalPartFootprint::of(project, id)
         {
@@ -2230,6 +2985,11 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
         Vec::new()
     };
 
+    let net_weights = NetWeights::of(project, &BTreeSet::new());
+    let mut initial_anchors: BTreeMap<Id, PointNm> = BTreeMap::new();
+    let mut legally_placed_ids: Vec<Id> = Vec::new();
+    let mut inline_spines: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+
     for id in ordered_targets {
         let Some(fp) = footprints.get(&id) else {
             unplaceable.push(UnplaceablePart {
@@ -2254,8 +3014,9 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
             continue;
         };
 
-        // Re-anchor dynamically for `Near` intents if target is already legally placed.
-        let anchor_pose = refine_anchor_for_placed_neighbors(
+        // Re-anchor dynamically for inline corridor members (e.g. D1 ESD on USB_D)
+        // and `Near` / `Block` intents once neighbors are placed.
+        let mut anchor_pose = refine_anchor_for_placed_neighbors(
             id,
             base_pose,
             &board,
@@ -2264,6 +3025,25 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
             &footprints,
             project,
         );
+        let inline_spine = if let Some((spine_pt, spine)) = inline_corridor_target_for(
+            project,
+            id,
+            &obstacles.corridors,
+            &intents,
+            &final_poses,
+            &footprints,
+        ) {
+            if let Ok(spine_nm) = PointNm::from_mm_f64_rounded(spine_pt)
+                && point_inside_board(&board, spine_nm)
+            {
+                anchor_pose.position = spine_nm;
+            }
+            inline_spines.insert(id, spine.clone());
+            Some(spine)
+        } else {
+            None
+        };
+        initial_anchors.insert(id, anchor_pose.position);
 
         let candidate_rotations = candidate_rotations_for(id, anchor_pose.rotation, &intents);
         let side = anchor_pose.side;
@@ -2295,6 +3075,10 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
             }
         }
 
+        // Global inter-net MST segments for ALL other signal nets already on the board.
+        let other_mst_segments =
+            build_signal_mst_segments(&final_poses, &footprints, &net_weights, None, Some(id));
+
         let ctx = SearchContext {
             instance: id,
             fp,
@@ -2309,6 +3093,9 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
             final_poses: &final_poses,
             keep_clear_areas: &keep_clear_areas,
             neighbor_pads: &neighbor_pads,
+            other_mst_segments: &other_mst_segments,
+            net_weights: &net_weights,
+            inline_corridor_spine: inline_spine.as_deref(),
             cut_points: &cut_points,
             pad_edge_clearance,
             courtyard_clearance,
@@ -2317,8 +3104,7 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
 
         if let Some((chosen_pos, chosen_rot)) = find_best_legal_pose(&ctx) {
             let pos_mm = chosen_pos.to_mm_f64();
-            let rot_deg = chosen_rot.to_degrees_f64();
-            obstacles.add_part(fp, pos_mm, chosen_rot, side);
+            obstacles.add_part(id, fp, pos_mm, chosen_rot, side);
             final_poses.insert(
                 id,
                 Pose {
@@ -2327,47 +3113,7 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
                     rotation: chosen_rot,
                 },
             );
-            let relocated = relocate_ids.contains(&id);
-            let disp_mm = distance(anchor_pose.position.to_mm_f64(), pos_mm);
-
-            // Emit LayoutCommand::Move only if a relocated part actually changed pose;
-            // always emit LayoutCommand::Place for unplaced parts.
-            let should_emit = if relocated {
-                project.placement_of(id).is_none_or(|p| {
-                    distance(p.position, pos_mm) > EPS_MM
-                        || (p.rotation_deg - rot_deg).abs() > 1e-4
-                        || p.layer != side
-                })
-            } else {
-                true
-            };
-            if should_emit {
-                let cmd = if relocated {
-                    LayoutCommand::Move {
-                        instance: id,
-                        position: pos_mm,
-                        rotation_deg: rot_deg,
-                        layer: side,
-                    }
-                } else {
-                    LayoutCommand::Place {
-                        instance: id,
-                        position: pos_mm,
-                        rotation_deg: rot_deg,
-                        layer: side,
-                    }
-                };
-                operations.push(cmd);
-            }
-            placed_results.push(PlacedPartResult {
-                instance: id,
-                designator: part_label(project, id),
-                side,
-                position: chosen_pos,
-                rotation: chosen_rot,
-                relocated,
-                displacement_mm: disp_mm,
-            });
+            legally_placed_ids.push(id);
         } else {
             unplaceable.push(UnplaceablePart {
                 instance: id,
@@ -2378,6 +3124,91 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
                 ),
             });
         }
+    }
+
+    // 5b. Post-legalization Joint Symbolic Pose & Pin-Alignment Optimization pass
+    //     over all unlocked movable parts strictly preserving `PlacedObstacles::is_legal`.
+    if !legally_placed_ids.is_empty() {
+        let movable_opt: Vec<Id> = legally_placed_ids
+            .iter()
+            .copied()
+            .filter(|&id| !is_placement_locked(project, id))
+            .collect();
+        if !movable_opt.is_empty() {
+            let cfg = super::pose_solver::PoseSolverConfig {
+                congestion_boost_nets: BTreeSet::new(),
+                seed: 0,
+                max_sa_iters: sa_iters_override.unwrap_or(0),
+            };
+            let _ = super::pose_solver::optimize_placed_poses(
+                project,
+                &board,
+                &board_edges,
+                &board_bounds,
+                &intents,
+                &footprints,
+                &mut obstacles,
+                &mut final_poses,
+                &movable_opt,
+                &inline_spines,
+                pad_edge_clearance,
+                courtyard_clearance,
+                pad_clearance,
+                &cfg,
+            );
+        }
+    }
+
+    // 5c. Emit operations and results from the final legally-optimized poses.
+    for id in legally_placed_ids {
+        let Some(&pose) = final_poses.get(&id) else {
+            continue;
+        };
+        let pos_mm = pose.position.to_mm_f64();
+        let rot_deg = pose.rotation.to_degrees_f64();
+        let side = pose.side;
+        let relocated = relocate_ids.contains(&id);
+        let anchor_mm = initial_anchors.get(&id).map_or(pos_mm, |p| p.to_mm_f64());
+        let disp_mm = distance(anchor_mm, pos_mm);
+
+        // Emit LayoutCommand::Move only if a relocated part actually changed pose;
+        // always emit LayoutCommand::Place for unplaced parts.
+        let should_emit = if relocated {
+            project.placement_of(id).is_none_or(|p| {
+                distance(p.position, pos_mm) > EPS_MM
+                    || (p.rotation_deg - rot_deg).abs() > 1e-4
+                    || p.layer != side
+            })
+        } else {
+            true
+        };
+        if should_emit {
+            let cmd = if relocated {
+                LayoutCommand::Move {
+                    instance: id,
+                    position: pos_mm,
+                    rotation_deg: rot_deg,
+                    layer: side,
+                }
+            } else {
+                LayoutCommand::Place {
+                    instance: id,
+                    position: pos_mm,
+                    rotation_deg: rot_deg,
+                    layer: side,
+                }
+            };
+            operations.push(cmd);
+        }
+        placed_results.push(PlacedPartResult {
+            instance: id,
+            designator: part_label(project, id),
+            side,
+            position: pose.position,
+            rotation: pose.rotation,
+            relocated,
+            displacement_mm: disp_mm,
+        });
     }
 
     // 6. Evaluate EVERY placement intent on the final placement state.
@@ -2482,7 +3313,11 @@ fn refine_anchor_for_placed_neighbors(
     base
 }
 
-fn candidate_rotations_for(id: Id, preferred: Angle, intents: &IntentIndex) -> Vec<Angle> {
+pub(crate) fn candidate_rotations_for(
+    id: Id,
+    preferred: Angle,
+    intents: &IntentIndex,
+) -> Vec<Angle> {
     if let Some(orients) = intents.orientation_by_inst.get(&id)
         && let Some(&fixed_rot) = orients.first()
     {
@@ -2512,6 +3347,9 @@ struct SearchContext<'a> {
     final_poses: &'a BTreeMap<Id, Pose>,
     keep_clear_areas: &'a [&'a ResolvedArea],
     neighbor_pads: &'a BTreeMap<Id, Vec<Point>>,
+    other_mst_segments: &'a [(Id, Id, Point, Id, Point)],
+    net_weights: &'a NetWeights,
+    inline_corridor_spine: Option<&'a [Point]>,
     cut_points: &'a [Point],
     pad_edge_clearance: f64,
     courtyard_clearance: f64,
@@ -2522,14 +3360,16 @@ struct SearchContext<'a> {
 const CUT_REPULSION_RADIUS_MM: f64 = 2.0;
 
 /// Canonical deterministic fixed-point score for a legal candidate pose: lower is better.
-/// Prioritizes hard/soft placement intents, then KeepClear areas, then cut
-/// repulsion, airwire crossings, deterministic HPWL + anchor distance, and
+/// Prioritizes hard/soft placement intents, then KeepClear areas, then corridor
+/// spine adherence (for inline corridor members), cut repulsion, global inter-net
+/// airwire crossings, net-class-weighted pad HPWL + anchor distance, and
 /// coordinate tie-breakers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateScore {
     intent_violations: u32,
     shortfall_um: i64,
     keep_clear_hits: u32,
+    corridor_dev_um: i64,
     cut_repulsion_um: i64,
     airwire_crossings: u32,
     anchor_and_hpwl_um: i64,
@@ -2601,7 +3441,7 @@ fn score_candidate(
         }
     }
 
-    // 4. Soft KeepClear floorplan areas (suggestion only, never blocks legality).
+    // 4. Soft KeepClear floorplan areas (for exempt/fallback tracking).
     let mut keep_clear_hits = 0_u32;
     let copper_layer = CopperLayer::from(ctx.side);
     for area in ctx.keep_clear_areas {
@@ -2609,6 +3449,13 @@ fn score_candidate(
             keep_clear_hits += 1;
         }
     }
+
+    // 4b. Inline corridor-member spine adherence (quantized to 0.25 mm buckets so
+    //     minor alignment shifts along the spine don't fight crossing elimination).
+    let corridor_dev_um = ctx.inline_corridor_spine.map_or(0_i64, |spine| {
+        let (d_mm, _) = project_onto_polyline(spine, pos_mm);
+        ((d_mm / 0.25).floor() as i64) * 250
+    });
 
     // 5. Cut repulsion penalty (fixed-point micrometres) away from tight cuts.
     let mut cut_repulsion_mm = 0.0_f64;
@@ -2620,7 +3467,7 @@ fn score_candidate(
     }
     let cut_repulsion_um = (cut_repulsion_mm * 1000.0).round() as i64;
 
-    // 6. Deterministic fixed-point HPWL wirelength & airwire-crossing rotation penalty.
+    // 6. Net-class-weighted pad HPWL & GLOBAL inter-net MST airwire crossings.
     let mut hpwl_mm = 0.0_f64;
     let mut airwire_crossings = 0_u32;
     if !ctx.neighbor_pads.is_empty() && !ctx.fp.net_pads.is_empty() {
@@ -2636,10 +3483,15 @@ fn score_candidate(
                 let db = (world_pt[0] - b[0]).abs() + (world_pt[1] - b[1]).abs();
                 da.total_cmp(&db)
             }) {
-                hpwl_mm += (world_pt[0] - nearest[0]).abs() + (world_pt[1] - nearest[1]).abs();
-                segs.push((net_id, world_pt, nearest));
+                let w = ctx.net_weights.weight(net_id);
+                hpwl_mm +=
+                    w * ((world_pt[0] - nearest[0]).abs() + (world_pt[1] - nearest[1]).abs());
+                if ctx.net_weights.is_signal(net_id) {
+                    segs.push((net_id, world_pt, nearest));
+                }
             }
         }
+        // Self-fanout crossings across different signal nets on this part.
         for i in 0..segs.len() {
             for j in (i + 1)..segs.len() {
                 if segs[i].0 != segs[j].0
@@ -2648,16 +3500,24 @@ fn score_candidate(
                     airwire_crossings = airwire_crossings.saturating_add(1);
                 }
             }
+            // Global inter-net crossings against ALL other nets' MST segments!
+            for &(other_net, _, oa, _, ob) in ctx.other_mst_segments {
+                if segs[i].0 != other_net && placement_airwires_cross(segs[i].1, segs[i].2, oa, ob)
+                {
+                    airwire_crossings = airwire_crossings.saturating_add(1);
+                }
+            }
         }
     }
     let hpwl_um = (hpwl_mm * 1000.0).round() as i64;
     let anchor_dist_um = (distance(pos_mm, ctx.anchor.to_mm_f64()) * 1000.0).round() as i64;
-    let anchor_and_hpwl_um = anchor_dist_um.saturating_add(hpwl_um / 4);
+    let anchor_and_hpwl_um = anchor_dist_um.saturating_add(hpwl_um / 3);
 
     CandidateScore {
         intent_violations: violations,
         shortfall_um: (shortfall_mm * 1000.0).round() as i64,
         keep_clear_hits,
+        corridor_dev_um,
         cut_repulsion_um,
         airwire_crossings,
         anchor_and_hpwl_um,
@@ -2669,7 +3529,7 @@ fn score_candidate(
     }
 }
 
-fn placement_airwires_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+pub(crate) fn placement_airwires_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
     let orient = |p: Point, q: Point, r: Point| -> f64 {
         (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     };
@@ -2691,6 +3551,7 @@ fn try_candidate_point(
     let mut improved_to_perfect = false;
     for (rot_idx, &rot) in ctx.candidate_rotations.iter().enumerate() {
         if !ctx.obstacles.is_legal(
+            ctx.instance,
             ctx.fp,
             pt_mm,
             rot,
@@ -2706,9 +3567,13 @@ fn try_candidate_point(
         let score = score_candidate(ctx, pt_nm, rot, rot_idx);
         if best.is_none_or(|(bs, _, _)| score < bs) {
             *best = Some((score, pt_nm, rot));
+            // Only short-circuit zero-displacement when crossings and corridor
+            // deviation are also zero!
             if score.intent_violations == 0
                 && score.keep_clear_hits == 0
+                && score.corridor_dev_um == 0
                 && score.cut_repulsion_um == 0
+                && score.airwire_crossings == 0
                 && score.dist2_nm2 == 0
             {
                 improved_to_perfect = true;
@@ -2721,7 +3586,7 @@ fn try_candidate_point(
 fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
     let mut best: Option<(CandidateScore, PointNm, Angle)> = None;
 
-    // Phase 0: Exact anchor position (zero displacement fast path).
+    // Phase 0: Exact anchor position (short-circuits ONLY when 0 violations AND 0 crossings).
     if try_candidate_point(ctx, ctx.anchor, &mut best) {
         return best.map(|(_, p, r)| (p, r));
     }
@@ -2760,9 +3625,11 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
                             let _ = try_candidate_point(ctx, pt_nm, &mut best);
                         }
                     }
-                    if best
-                        .is_some_and(|(s, _, _)| s.intent_violations == 0 && s.keep_clear_hits == 0)
-                    {
+                    if best.is_some_and(|(s, _, _)| {
+                        s.intent_violations == 0
+                            && s.keep_clear_hits == 0
+                            && s.airwire_crossings == 0
+                    }) {
                         break;
                     }
                 }
@@ -2771,7 +3638,7 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
     }
 
     // Phase 2: Dedicated area scan for parts with an InArea / Block-area intent.
-    if best.is_none_or(|(s, _, _)| s.intent_violations > 0)
+    if best.is_none_or(|(s, _, _)| s.intent_violations > 0 || s.airwire_crossings > 0)
         && let Some(area_ids) = ctx.intents.area_by_inst.get(&ctx.instance)
         && let Some(first_area_id) = area_ids.first()
         && let Some(area) = ctx.intents.areas.get(first_area_id)
@@ -2800,18 +3667,12 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
                 .then_with(|| a.x_nm.cmp(&b.x_nm))
         });
         for pt_nm in area_pts {
-            if let Some((bs, _, _)) = best
-                && bs.intent_violations == 0
-                && bs.keep_clear_hits == 0
-                && dist2(pt_nm, ctx.anchor) >= bs.dist2_nm2
-            {
-                break;
-            }
             let _ = try_candidate_point(ctx, pt_nm, &mut best);
         }
     }
 
-    // Phase 3: Local expanding spiral around anchor.
+    // Phase 3: Local expanding spiral around anchor (no premature dist2 cutoff
+    //          when airwire crossings or HPWL can still improve!).
     let anchor_mm = ctx.anchor.to_mm_f64();
     let has_tight_near = ctx
         .intents
@@ -2826,16 +3687,18 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
     } else {
         FINE_STEP_MM
     };
-    for ring in 1..=LOCAL_SPIRAL_RINGS {
-        let min_ring_dist_nm = ((f64::from(ring) * spiral_step) * 1_000_000.0) as i128;
-        let min_ring_dist2 = min_ring_dist_nm * min_ring_dist_nm;
-        if let Some((bs, _, _)) = best
-            && bs.intent_violations == 0
-            && bs.keep_clear_hits == 0
-            && min_ring_dist2 > bs.dist2_nm2
-        {
-            break;
-        }
+    let max_rings = if best.is_some_and(|(s, _, _)| {
+        s.intent_violations == 0
+            && s.keep_clear_hits == 0
+            && s.corridor_dev_um == 0
+            && s.airwire_crossings == 0
+    }) {
+        // Still allow a compact local neighborhood for better weighted HPWL.
+        4
+    } else {
+        LOCAL_SPIRAL_RINGS
+    };
+    for ring in 1..=max_rings {
         let mut ring_pts: Vec<PointNm> = Vec::with_capacity((ring * 8) as usize);
         for dy in -ring..=ring {
             for dx in -ring..=ring {
@@ -2867,6 +3730,16 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
         for pt_nm in ring_pts {
             let _ = try_candidate_point(ctx, pt_nm, &mut best);
         }
+        if ring >= 6
+            && best.is_some_and(|(s, _, _)| {
+                s.intent_violations == 0
+                    && s.keep_clear_hits == 0
+                    && s.corridor_dev_um == 0
+                    && s.airwire_crossings == 0
+            })
+        {
+            break;
+        }
     }
 
     // Phase 4: Whole-board deterministic scan if still no legal pose (or if
@@ -2895,13 +3768,6 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
                     .then_with(|| a.x_nm.cmp(&b.x_nm))
             });
             for pt_nm in grid_pts {
-                if let Some((bs, _, _)) = best
-                    && bs.intent_violations == 0
-                    && bs.keep_clear_hits == 0
-                    && dist2(pt_nm, ctx.anchor) >= bs.dist2_nm2
-                {
-                    break;
-                }
                 let _ = try_candidate_point(ctx, pt_nm, &mut best);
             }
             if best.is_some() {
@@ -2914,7 +3780,7 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn edge_shortfall_mm(
+pub(crate) fn edge_shortfall_mm(
     board: &SolvedBoard,
     solved: &SolvedEdge,
     along_ppm: Option<u32>,

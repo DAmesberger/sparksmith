@@ -96,8 +96,8 @@ fn abutting_separate_and_opposite_side_courtyards_pass() -> Result<()> {
 }
 
 #[test]
-fn parts_without_a_courtyard_are_not_checked() -> Result<()> {
-    let (mut project, _, _) = board(0.0, [Layer::Top, Layer::Top])?;
+fn parts_without_a_courtyard_synthesize_fallback_hull_and_report_overlap() -> Result<()> {
+    let (mut project, r1, r2) = board(0.0, [Layer::Top, Layer::Top])?;
     for footprint in &mut project.library.footprints {
         footprint
             .definition
@@ -105,7 +105,21 @@ fn parts_without_a_courtyard_are_not_checked() -> Result<()> {
             .retain(|g| g.layer != DrawingLayer::Courtyard);
     }
     assert!(placed_courtyards(&project).is_empty());
-    assert!(overlaps(&project).is_empty());
+    let found = overlaps(&project);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = found
+        .first()
+        .ok_or_else(|| Error::NotFound("finding".into()))?;
+    assert!(f.objects.contains(&ObjectRef::Instance { id: r1 }));
+    assert!(f.objects.contains(&ObjectRef::Instance { id: r2 }));
+    assert!(
+        placement_overlap_conflict(&project, r2, [10.0, 10.0], 0.0, Layer::Top).is_some(),
+        "overlap conflict helper must detect synthesized body+pad overlap"
+    );
+    assert!(
+        placement_overlap_conflict(&project, r2, [25.0, 10.0], 0.0, Layer::Top).is_none(),
+        "well-separated placement must report no conflict"
+    );
     Ok(())
 }
 

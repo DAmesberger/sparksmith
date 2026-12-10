@@ -9,7 +9,7 @@ use crate::diagnostics::{Error, Result};
 use crate::geometry::Point;
 use crate::ids::Id;
 use crate::model::Project;
-use crate::model::block::{Block, MAX_BLOCK_NAME};
+use crate::model::block::{Block, BlockKind, BlockMemberRole, MAX_BLOCK_NAME, RectNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -188,6 +188,9 @@ pub fn add(project: &mut Project, name: Option<&str>, parts: &[Id]) -> Result<Id
         name,
         members: members.into_iter().collect(),
         locked: false,
+        kind: None,
+        roles: Vec::new(),
+        room: None,
     });
     Ok(id)
 }
@@ -223,7 +226,59 @@ pub fn set_members(project: &mut Project, id: Id, take: &[Id], release: &[Id]) -
             block.name
         )));
     }
-    edit(project, id)?.members = next.into_iter().collect();
+    let blk = edit(project, id)?;
+    blk.members = next.into_iter().collect();
+    blk.roles
+        .retain(|r| blk.members.binary_search(&r.instance).is_ok());
+    Ok(())
+}
+
+/// Set optional functional metadata (`kind`, `roles`, `room`) on an existing
+/// block, validating that every named role belongs to a current member once
+/// and that any reserved `room` has ordered bounds.
+pub fn set_metadata(
+    project: &mut Project,
+    id: Id,
+    kind: Option<Option<BlockKind>>,
+    roles: Option<Vec<BlockMemberRole>>,
+    room: Option<Option<RectNm>>,
+) -> Result<()> {
+    let block_members = find(project, id)?.members.clone();
+    if let Some(ref role_list) = roles {
+        let mut seen = BTreeSet::new();
+        for entry in role_list {
+            if block_members.binary_search(&entry.instance).is_err() {
+                return Err(Error::Invalid(format!(
+                    "{} is not a member of block {id}",
+                    part_name(project, entry.instance)
+                )));
+            }
+            if !seen.insert(entry.instance) {
+                return Err(Error::Invalid(format!(
+                    "{} has more than one role in block {id}",
+                    part_name(project, entry.instance)
+                )));
+            }
+        }
+    }
+    if let Some(Some(rect)) = room
+        && !rect.is_ordered()
+    {
+        return Err(Error::Invalid(
+            "block room min coordinates must not exceed max coordinates".into(),
+        ));
+    }
+    let blk = edit(project, id)?;
+    if let Some(k) = kind {
+        blk.kind = k;
+    }
+    if let Some(mut role_list) = roles {
+        role_list.sort_by_key(|r| r.instance);
+        blk.roles = role_list;
+    }
+    if let Some(r) = room {
+        blk.room = r;
+    }
     Ok(())
 }
 
@@ -260,6 +315,9 @@ pub fn follow_instances(project: &mut Project) {
     let live: BTreeSet<Id> = project.instances.iter().map(|i| i.id).collect();
     for block in project.blocks.iter_mut() {
         block.members.retain(|id| live.contains(id));
+        block
+            .roles
+            .retain(|r| block.members.binary_search(&r.instance).is_ok());
     }
     project.blocks.retain(|b| !b.members.is_empty());
 }
@@ -290,6 +348,20 @@ pub(crate) fn check(project: &Project) -> Result<()> {
             if !seen.insert(*id) {
                 return invalid("a part is in one block at most");
             }
+        }
+        let mut seen_roles = BTreeSet::new();
+        for role in &block.roles {
+            if block.members.binary_search(&role.instance).is_err() {
+                return invalid("a block role names a part that is not in the block");
+            }
+            if !seen_roles.insert(role.instance) {
+                return invalid("a block lists at most one role per part");
+            }
+        }
+        if let Some(room) = block.room
+            && !room.is_ordered()
+        {
+            return invalid("a block's room bounds are inverted");
         }
     }
     Ok(())

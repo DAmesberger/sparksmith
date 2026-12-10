@@ -7,13 +7,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::Operation;
+use sparksmith_core::geometry::point_valid;
 use sparksmith_core::ids::Id;
+use sparksmith_core::layout::blocks::{ArrangedBlockPart, BlockArrangeRequest, arrange_block};
+use sparksmith_core::layout::{LayoutCommand, board_placeable, placement_overlap_conflict};
+use sparksmith_core::model::block::BlockMemberRole;
 use sparksmith_core::model::floorplan::{
     AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, OrientedEdge,
     PlacementIntent, PlanDecision, PlanEdgeKind, PlanProposal, PowerRailPlan, Rationale,
     RoughPosition,
 };
-use sparksmith_core::model::{CopperLayer, Project};
+use sparksmith_core::model::{CopperLayer, Layer, Placement, Project};
 use sparksmith_core::plan::notes::{
     NoteKind, NoteStatus, PlanNote, PlanNotesSummary, evaluate_notes_with_strategy,
 };
@@ -25,8 +29,8 @@ use sparksmith_core::plan::{
     PlanDiff, area_polygon, diff, edge_polyline, polygon_area_mm2, polyline_length_mm,
     resolve_corner,
 };
-use sparksmith_core::units::{Nm, PointNm};
-use std::collections::VecDeque;
+use sparksmith_core::units::{Angle, Nm, PointNm};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// Maximum per-session revision snapshots retained for `plan.diff`.
@@ -251,8 +255,28 @@ pub struct PlanNotesReply {
     pub compact: Option<String>,
 }
 
+fn default_top_layer() -> Layer {
+    Layer::Top
+}
+
+/// One explicit verified placement pose (e.g. from a sampled L5 option in
+/// `plan.sample_placements`) to commit atomically without re-running rough placement.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplicitPose {
+    pub instance: Id,
+    /// Target board coordinates `[x_mm, y_mm]`.
+    pub position: [f64; 2],
+    /// Rotation in degrees counter-clockwise (default `0.0`).
+    #[serde(default)]
+    pub rotation_deg: f64,
+    /// Board side (`top` or `bottom`, default `top`).
+    #[serde(default = "default_top_layer")]
+    pub side: Layer,
+}
+
 /// Parameters for `plan.place`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanPlaceParams {
     /// The document revision this request was prepared against.
@@ -269,6 +293,59 @@ pub struct PlanPlaceParams {
     /// When true, computes the legal placement plan without modifying the board.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// Optional explicit verified poses (e.g. from a chosen `plan.sample_placements`
+    /// option). When non-empty, validates and commits these exact poses atomically
+    /// instead of re-solving rough poses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poses: Vec<ExplicitPose>,
+}
+
+/// Parameters for `plan.apply_option`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanApplyOptionParams {
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// Exact verified poses from a sampled placement option to commit atomically.
+    pub poses: Vec<ExplicitPose>,
+    /// When true, validates the poses without modifying the board.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Parameters for `block.arrange`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockArrangeParams {
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// Target functional block ID.
+    pub block: Id,
+    /// Optional anchor instance override (defaults to the block's `Anchor` role
+    /// or its largest member).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Id>,
+    /// Optional functional role overrides for members of this block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<BlockMemberRole>,
+    /// When true, computes tight relative poses without modifying the board.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Reply for `block.arrange`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockArrangeReply {
+    pub revision: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    pub block: Id,
+    pub anchor: Id,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arranged: Vec<ArrangedBlockPart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unplaceable: Vec<String>,
 }
 
 /// Reply for `plan.place`.
@@ -451,6 +528,13 @@ impl Session {
     }
 
     pub(super) fn plan_place(&mut self, params: PlanPlaceParams) -> Result<Value> {
+        if !params.poses.is_empty() {
+            return self.apply_explicit_poses(
+                params.expected_revision,
+                params.poses,
+                params.dry_run,
+            );
+        }
         let rev = params.expected_revision;
         if rev != self.engine.revision() {
             return Err(crate::Error::Document(sparksmith_core::Error::Stale {
@@ -478,6 +562,190 @@ impl Session {
             dry_run: params.dry_run,
             placed: plan.placed,
             unmet_intents: plan.unmet_intents,
+            unplaceable: plan.unplaceable,
+        })?)
+    }
+
+    pub(super) fn plan_apply_option(&mut self, params: PlanApplyOptionParams) -> Result<Value> {
+        self.apply_explicit_poses(params.expected_revision, params.poses, params.dry_run)
+    }
+
+    fn apply_explicit_poses(
+        &mut self,
+        expected_revision: u64,
+        poses: Vec<ExplicitPose>,
+        dry_run: bool,
+    ) -> Result<Value> {
+        if expected_revision != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: expected_revision,
+                actual: self.engine.revision(),
+            }));
+        }
+        if poses.is_empty() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                "plan.apply_option requires at least one pose".into(),
+            )));
+        }
+
+        let (ops, placed) = {
+            let _context = self.engine.enter_context();
+            let project = self.engine.project();
+            let mut seen = BTreeSet::new();
+            let mut trial = project.clone();
+            let mut ops = Vec::with_capacity(poses.len());
+            let mut placed = Vec::with_capacity(poses.len());
+
+            for entry in &poses {
+                if !seen.insert(entry.instance) {
+                    return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                        format!("duplicate pose for instance {}", entry.instance),
+                    )));
+                }
+                let Some(inst) = project.instance(entry.instance) else {
+                    return Err(crate::Error::Document(sparksmith_core::Error::NotFound(
+                        format!("unknown instance {}", entry.instance),
+                    )));
+                };
+                if !board_placeable(project, entry.instance) {
+                    return Err(crate::Error::Document(sparksmith_core::Error::Conflict(
+                        format!("{} has no physical footprint selected", inst.designator),
+                    )));
+                }
+                if project
+                    .placement_of(entry.instance)
+                    .is_some_and(|p| p.locked)
+                    || sparksmith_core::instances::blocks::block_of(project, entry.instance)
+                        .is_some_and(|b| b.locked)
+                {
+                    return Err(crate::Error::Document(sparksmith_core::Error::Conflict(
+                        format!("{} is locked and cannot be moved", inst.designator),
+                    )));
+                }
+                if !point_valid(entry.position) || !entry.rotation_deg.is_finite() {
+                    return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                        format!("non-finite pose for {}", inst.designator),
+                    )));
+                }
+                let pos_nm = PointNm::from_mm_f64_rounded(entry.position)?;
+                let rot_angle = Angle::normalized((entry.rotation_deg * 1000.0).round() as i64);
+                let relocated = project.placement_of(entry.instance).is_some();
+
+                if let Some(existing) = trial
+                    .placements
+                    .iter_mut()
+                    .find(|p| p.instance == entry.instance)
+                {
+                    existing.position = entry.position;
+                    existing.rotation_deg = entry.rotation_deg;
+                    existing.layer = entry.side;
+                } else {
+                    let at = trial
+                        .placements
+                        .partition_point(|p| p.instance < entry.instance);
+                    trial.placements.insert(
+                        at,
+                        Placement {
+                            instance: entry.instance,
+                            position: entry.position,
+                            rotation_deg: entry.rotation_deg,
+                            layer: entry.side,
+                            locked: false,
+                            fill_override: Default::default(),
+                            pad_fill_overrides: Vec::new(),
+                        },
+                    );
+                }
+
+                let cmd = if relocated {
+                    LayoutCommand::Move {
+                        instance: entry.instance,
+                        position: entry.position,
+                        rotation_deg: entry.rotation_deg,
+                        layer: entry.side,
+                    }
+                } else {
+                    LayoutCommand::Place {
+                        instance: entry.instance,
+                        position: entry.position,
+                        rotation_deg: entry.rotation_deg,
+                        layer: entry.side,
+                    }
+                };
+                ops.push(Operation::Layout(cmd));
+                placed.push(PlacedPartResult {
+                    instance: entry.instance,
+                    designator: inst.designator.clone(),
+                    side: entry.side,
+                    position: pos_nm,
+                    rotation: rot_angle,
+                    relocated,
+                    displacement_mm: 0.0,
+                });
+            }
+
+            // Verify zero courtyard or SMD/through-hole pad overlap across the
+            // entire committed state before mutating the board!
+            for entry in &poses {
+                if let Some(conflict) = placement_overlap_conflict(
+                    &trial,
+                    entry.instance,
+                    entry.position,
+                    entry.rotation_deg,
+                    entry.side,
+                ) {
+                    return Err(crate::Error::Document(sparksmith_core::Error::Conflict(
+                        format!("pose rejected: {conflict}"),
+                    )));
+                }
+            }
+
+            (ops, placed)
+        };
+
+        if !dry_run && !ops.is_empty() {
+            self.engine
+                .apply_all_hosted(expected_revision, ops, super::hosted())?;
+        }
+        Ok(serde_json::to_value(PlanPlaceReply {
+            revision: self.engine.revision(),
+            dry_run,
+            placed,
+            unmet_intents: Vec::new(),
+            unplaceable: Vec::new(),
+        })?)
+    }
+
+    pub(super) fn block_arrange(&mut self, params: BlockArrangeParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        let plan = {
+            let _context = self.engine.enter_context();
+            arrange_block(
+                self.engine.project(),
+                &BlockArrangeRequest {
+                    block: params.block,
+                    anchor: params.anchor,
+                    roles: params.roles,
+                    dry_run: params.dry_run,
+                },
+            )?
+        };
+        if !params.dry_run && !plan.operations.is_empty() {
+            let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
+            self.engine.apply_all_hosted(rev, ops, super::hosted())?;
+        }
+        Ok(serde_json::to_value(BlockArrangeReply {
+            revision: self.engine.revision(),
+            dry_run: params.dry_run,
+            block: plan.block,
+            anchor: plan.anchor,
+            arranged: plan.arranged,
             unplaceable: plan.unplaceable,
         })?)
     }

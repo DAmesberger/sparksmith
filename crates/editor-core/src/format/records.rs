@@ -242,7 +242,7 @@ pub const BLOCKS: Collection = Collection {
     header: &[],
     type_field: None,
     sort: &["id"],
-    records: records!(&["id", "name", "locked", "members"]),
+    records: records!(&["id", "name", "locked", "members", "kind", "roles", "room"]),
     numbers: Numbers::IntegersOnly,
 };
 

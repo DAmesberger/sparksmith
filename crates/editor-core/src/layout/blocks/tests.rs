@@ -145,6 +145,9 @@ fn a_block_is_made_named_changed_and_deleted_in_one_step_each() -> Fallible {
             name: "Block 1".into(),
             members: vec![r1.min(r2), r1.max(r2)],
             locked: false,
+            kind: None,
+            roles: Vec::new(),
+            room: None,
         }
     );
     assert_eq!(engine.project().placements, start.placements);
@@ -726,5 +729,160 @@ fn a_flip_names_what_it_leaves_as_the_checks_count_it() -> Fallible {
     }
     engine.undo()?;
     assert_eq!(engine.project(), &before);
+    Ok(())
+}
+
+/// Functional block metadata (`BlockKind`, `BlockMemberRole`, `RectNm`) round-trips
+/// cleanly through the file format while legacy blocks omit those optional fields,
+/// and invalid role/room definitions are refused on load.
+#[test]
+fn functional_block_metadata_round_trips_and_validates() -> Fallible {
+    use crate::model::block::{BlockKind, BlockMemberRole, MemberRole, RectNm};
+    use crate::units::PointNm;
+
+    let (mut engine, r1, r2) = pair()?;
+    let id = block(&mut engine, &[r1, r2], Some("Buck5V"))?;
+
+    let mut proj = engine.project().clone();
+    crate::instances::blocks::set_metadata(
+        &mut proj,
+        id,
+        Some(Some(BlockKind::PowerConverter)),
+        Some(vec![
+            BlockMemberRole {
+                instance: r1,
+                role: MemberRole::Anchor,
+            },
+            BlockMemberRole {
+                instance: r2,
+                role: MemberRole::Decoupling,
+            },
+        ]),
+        Some(Some(RectNm {
+            min: PointNm::from_mm_f64_rounded([5.0, 5.0])?,
+            max: PointNm::from_mm_f64_rounded([30.0, 20.0])?,
+        })),
+    )?;
+    let mut file = engine.to_file();
+    file.project = proj;
+    let engine = Engine::from_file(file)?;
+
+    let bytes = format::encode(&engine.to_file())?;
+    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    assert_eq!(reopened.project().blocks, engine.project().blocks);
+    let blk = reopened.project().block(id).ok_or("block missing")?;
+    assert_eq!(blk.kind, Some(BlockKind::PowerConverter));
+    assert_eq!(blk.anchor(), Some(r1));
+    assert_eq!(blk.role_of(r2), Some(MemberRole::Decoupling));
+    assert!(blk.room.is_some());
+
+    // BlockRow exposes functional metadata and roles.
+    let list = rows(reopened.project());
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].kind, Some(BlockKind::PowerConverter));
+    assert!(
+        list[0]
+            .parts
+            .iter()
+            .any(|p| p.instance == r1 && p.role == Some(MemberRole::Anchor))
+    );
+    assert!(
+        list[0]
+            .parts
+            .iter()
+            .any(|p| p.instance == r2 && p.role == Some(MemberRole::Decoupling))
+    );
+
+    // Inverted room bounds or non-member role must be refused on load.
+    let mut bad_room = reopened.to_file();
+    bad_room.project.blocks[0].room = Some(RectNm {
+        min: PointNm::from_mm_f64_rounded([30.0, 20.0])?,
+        max: PointNm::from_mm_f64_rounded([5.0, 5.0])?,
+    });
+    assert!(Engine::from_file(bad_room).is_err());
+
+    let mut bad_role = reopened.to_file();
+    bad_role.project.blocks[0].roles.push(BlockMemberRole {
+        instance: 99_999,
+        role: MemberRole::Support,
+    });
+    assert!(Engine::from_file(bad_role).is_err());
+    Ok(())
+}
+
+/// `block.arrange` packs decoupling, ESD, and support passives tightly around
+/// the block's anchor with zero courtyard or SMD-pad overlaps.
+#[test]
+fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
+    use crate::model::block::{BlockKind, BlockMemberRole, MemberRole};
+
+    let (mut engine, r1, r2) = pair()?;
+    let r3 = third(&mut engine)?;
+    // Place r1 (anchor) at (20, 20); r2 far away at (45, 30); r3 unplaced!
+    run(&mut engine, mv(r1, [20.0, 20.0]))?;
+    run(&mut engine, mv(r2, [45.0, 30.0]))?;
+    let id = block(&mut engine, &[r1, r2, r3], Some("McuCore"))?;
+
+    let mut proj = engine.project().clone();
+    crate::instances::blocks::set_metadata(
+        &mut proj,
+        id,
+        Some(Some(BlockKind::McuCore)),
+        Some(vec![
+            BlockMemberRole {
+                instance: r1,
+                role: MemberRole::Anchor,
+            },
+            BlockMemberRole {
+                instance: r2,
+                role: MemberRole::Decoupling,
+            },
+            BlockMemberRole {
+                instance: r3,
+                role: MemberRole::Support,
+            },
+        ]),
+        None,
+    )?;
+    let mut file = engine.to_file();
+    file.project = proj;
+    engine = Engine::from_file(file)?;
+
+    let plan = arrange_block(
+        engine.project(),
+        &BlockArrangeRequest {
+            block: id,
+            anchor: None,
+            roles: Vec::new(),
+            dry_run: false,
+        },
+    )?;
+    assert_eq!(plan.anchor, r1);
+    assert!(plan.unplaceable.is_empty(), "{:?}", plan.unplaceable);
+    assert_eq!(plan.arranged.len(), 2, "{:?}", plan.arranged);
+
+    let rev = engine.revision();
+    let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
+    engine.apply_all_hosted(rev, ops, crate::Evaluators::default())?;
+
+    let p1 = at(&engine, r1)?.position;
+    let p2 = at(&engine, r2)?.position;
+    let p3 = at(&engine, r3)?.position;
+    assert!(
+        crate::geometry::distance(p1, p2) < 8.0,
+        "decoupling member should be packed tightly near anchor: p1={p1:?}, p2={p2:?}"
+    );
+    assert!(
+        crate::geometry::distance(p1, p3) < 10.0,
+        "support member should be packed tightly near anchor: p1={p1:?}, p3={p3:?}"
+    );
+    let overlaps: Vec<_> = super::super::courtyard::findings(engine.project())
+        .into_iter()
+        .filter(|f| f.code == super::super::courtyard::COURTYARD_OVERLAP)
+        .collect();
+    assert!(
+        overlaps.is_empty(),
+        "arranged block must have zero overlaps: {overlaps:?}"
+    );
     Ok(())
 }

@@ -73,7 +73,7 @@ pub(crate) use copper::limit_finding as copper_limit_finding;
 pub use copper::{BoardCopper, CURVE_SLACK_MM, CopperChanges, CopperRing, ItemKey, Items};
 #[cfg(test)]
 pub(crate) use courtyard::limit_finding as courtyard_limit_finding;
-pub use courtyard::{PlacedCourtyard, placed_courtyards};
+pub use courtyard::{PlacedCourtyard, placed_courtyards, placement_overlap_conflict};
 pub use pad_hole::{PadHoleIndex, items as pad_hole_items};
 pub use placed::{
     BoardDrawing, GraphicOwner, PlacedBridge, PlacedGraphic, PlacedHole, PlacedItem, PlacedKeepout,

@@ -757,3 +757,203 @@ fn view_open_floorplan_roundtrip_over_front_door() -> Fallible<()> {
 
     Ok(())
 }
+
+#[test]
+fn sample_placements_atomic_commit_preserves_exact_option_poses_and_rejects_overlap() -> Fallible<()>
+{
+    let mut session = Session::fixture(Engine::demo()?);
+    // Sample 3 diverse options via plan.sample_placements.
+    let sampled = session.dispatch(json!({
+        "command": "plan.sample_placements",
+        "params": {
+            "relocate_unlocked": true,
+            "batch_size": 32,
+            "num_steps": 8,
+            "seed": 11
+        }
+    }));
+    assert_eq!(sampled["ok"], true, "{sampled}");
+    let options = sampled["result"]["options"]
+        .as_array()
+        .ok_or("options array")?;
+    assert!(
+        options.len() >= 2,
+        "expected multiple sampled options: {sampled}"
+    );
+
+    // Extract Option B ("Thermal Spread") exact poses to prove commit doesn't
+    // discard them and re-solve rough poses!
+    let chosen = &options[1];
+    let placed_arr = chosen["plan"]["placed"]
+        .as_array()
+        .ok_or("option placed array")?;
+    assert!(!placed_arr.is_empty());
+
+    let mut poses = Vec::with_capacity(placed_arr.len());
+    for row in placed_arr {
+        let inst = row["instance"].as_u64().ok_or("instance")?;
+        let x_mm = row["position"]["x_nm"].as_i64().ok_or("x_nm")? as f64 / 1_000_000.0;
+        let y_mm = row["position"]["y_nm"].as_i64().ok_or("y_nm")? as f64 / 1_000_000.0;
+        let rot_deg = row["rotation"].as_i64().unwrap_or(0) as f64 / 1_000.0;
+        let side = row["side"].as_str().unwrap_or("Top");
+        poses.push(json!({
+            "instance": inst,
+            "position": [x_mm, y_mm],
+            "rotation_deg": rot_deg,
+            "side": side
+        }));
+    }
+
+    // 1. Commit via `plan.apply_option` atomically in one undo step.
+    let rev = session.engine().revision();
+    let applied = session.dispatch(json!({
+        "command": "plan.apply_option",
+        "params": {
+            "expected_revision": rev,
+            "poses": poses,
+            "dry_run": false
+        }
+    }));
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["revision"], rev + 1);
+    for pose in &poses {
+        let inst = pose["instance"].as_u64().ok_or("inst")?;
+        let exp_x = pose["position"][0].as_f64().ok_or("x")?;
+        let exp_y = pose["position"][1].as_f64().ok_or("y")?;
+        let exp_rot = pose["rotation_deg"].as_f64().ok_or("rot")?;
+        let pl = session
+            .engine()
+            .project()
+            .placement_of(inst)
+            .ok_or("missing placement")?;
+        assert!(
+            (pl.position[0] - exp_x).abs() < 1e-4 && (pl.position[1] - exp_y).abs() < 1e-4,
+            "part {inst} position {:?} did not match chosen option [{exp_x}, {exp_y}]",
+            pl.position
+        );
+        assert!(
+            (pl.rotation_deg - exp_rot).abs() < 1e-3,
+            "part {inst} rotation {} did not match chosen option {exp_rot}",
+            pl.rotation_deg
+        );
+    }
+
+    // 2. Undo in one step, then commit the same exact poses via `plan.place { poses }`.
+    let undone = session.dispatch(json!({
+        "command": "project.undo",
+        "params": {"expected_revision": session.engine().revision()}
+    }));
+    assert_eq!(undone["ok"], true, "{undone}");
+    let rev2 = session.engine().revision();
+    let via_place = session.dispatch(json!({
+        "command": "plan.place",
+        "params": {
+            "expected_revision": rev2,
+            "poses": poses,
+            "dry_run": false
+        }
+    }));
+    assert_eq!(via_place["ok"], true, "{via_place}");
+    assert_eq!(via_place["result"]["revision"], rev2 + 1);
+
+    // 3. Reject overlapping explicit poses!
+    if poses.len() >= 2 {
+        let rev3 = session.engine().revision();
+        let bad = session.dispatch(json!({
+            "command": "plan.apply_option",
+            "params": {
+                "expected_revision": rev3,
+                "poses": [
+                    {"instance": poses[0]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "Top"},
+                    {"instance": poses[1]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "Top"}
+                ],
+                "dry_run": false
+            }
+        }));
+        assert_eq!(
+            bad["ok"], false,
+            "overlapping explicit poses must be rejected: {bad}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn block_arrange_verb_packs_block_atomically_without_overlap() -> Fallible<()> {
+    let mut session = Session::fixture(Engine::demo()?);
+    let ids: Vec<u64> = session
+        .engine()
+        .project()
+        .placements
+        .iter()
+        .map(|p| p.instance)
+        .collect();
+    assert!(ids.len() >= 2);
+    let anchor = ids[0];
+    let support = ids[1];
+
+    // Create a block of R1 (anchor) + R2 (support).
+    let added = apply_editor_op(
+        &mut session,
+        "Block",
+        "block.add",
+        json!({"parts": [anchor, support], "name": "PowerStage"}),
+    )?;
+    let block_id = added["result"]["outcome"]["block"]
+        .as_u64()
+        .ok_or("block id")?;
+
+    // Dry-run arrange first.
+    let rev = session.engine().revision();
+    let preview = session.dispatch(json!({
+        "command": "block.arrange",
+        "params": {
+            "expected_revision": rev,
+            "block": block_id,
+            "anchor": anchor,
+            "roles": [
+                {"instance": anchor, "role": "anchor"},
+                {"instance": support, "role": "decoupling"}
+            ],
+            "dry_run": true
+        }
+    }));
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["result"]["dry_run"], true);
+    assert_eq!(preview["result"]["revision"], rev);
+
+    // Commit arrange atomically.
+    let committed = session.dispatch(json!({
+        "command": "block.arrange",
+        "params": {
+            "expected_revision": rev,
+            "block": block_id,
+            "anchor": anchor,
+            "roles": [
+                {"instance": anchor, "role": "anchor"},
+                {"instance": support, "role": "decoupling"}
+            ],
+            "dry_run": false
+        }
+    }));
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["result"]["anchor"], anchor);
+    assert!(
+        committed["result"]["unplaceable"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{committed}"
+    );
+    // Verify zero courtyard/pad overlaps on the arranged board!
+    let overlaps: Vec<_> = sparksmith_core::layout::courtyard::findings(session.engine().project())
+        .into_iter()
+        .filter(|f| f.code == sparksmith_core::layout::courtyard::COURTYARD_OVERLAP)
+        .collect();
+    assert!(
+        overlaps.is_empty(),
+        "arranged block must not overlap: {overlaps:?}"
+    );
+
+    Ok(())
+}

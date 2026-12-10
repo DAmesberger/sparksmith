@@ -24,14 +24,18 @@
 //!   locked components NEVER move by even 1 nm.
 use super::geometry::{area_polygon, interior_point};
 use super::notes::evaluate_notes_with_strategy;
-use super::place::{PlaceRequest, PlacementPlan, plan_legal_placement};
+use super::place::{
+    CorridorObstacle, IntentIndex, LocalPartFootprint, NetWeights, PlaceRequest, PlacementPlan,
+    existing_poses, expand_corridor_nets, inline_corridor_target_for,
+    plan_legal_placement_with_sa_budget, polygon_conflicts_corridor,
+};
 use crate::diagnostics::{Error, Result};
-use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance};
+use crate::geometry::{Bounds, Point, distance, polygon_contains, polygons_overlap};
 use crate::ids::Id;
 use crate::instances;
 use crate::layout::autoroute::strategy::RoutingStrategy;
 use crate::layout::{self, LayoutCommand, board_placeable, placed_keepouts};
-use crate::model::floorplan::{AreaUse, CorridorNetGroup, PlacementIntent, RoughPosition};
+use crate::model::floorplan::{AreaUse, PlacementIntent, RoughPosition};
 use crate::model::{CopperLayer, Layer, Placement, Project};
 use crate::units::{Angle, PointNm};
 use schemars::JsonSchema;
@@ -153,6 +157,17 @@ pub struct FlowNetEdge {
     pub weight: f32,
 }
 
+/// Surface-layer floorplan corridor polyline for exact segment-distance
+/// repulsion of non-member movable parts (exempting corridor members like `D1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowCorridor {
+    pub spine_mm: Vec<[f32; 2]>,
+    pub half_w_mm: f32,
+    /// Indices into `FlowPlacementProblem::movable` that belong to this corridor
+    /// and are therefore exempt from corridor repulsion.
+    pub member_movable_indices: Vec<u32>,
+}
+
 /// Complete flat representation of a flow-matching placement batch problem,
 /// structured for zero-copy upload to GPU compute buffers (`wgpu`) or exact
 /// execution on [`CpuFlowStepBackend`].
@@ -163,6 +178,7 @@ pub struct FlowPlacementProblem {
     pub movable: Vec<FlowPartSpec>,
     pub fixed: Vec<FlowFixedPart>,
     pub keepouts: Vec<FlowKeepoutBox>,
+    pub corridors: Vec<FlowCorridor>,
     pub net_edges: Vec<FlowNetEdge>,
 }
 
@@ -423,7 +439,50 @@ pub fn compute_particle_velocity(
             }
         }
 
-        // Floorplan area / edge intent anchor attraction.
+        // Exact segment-distance repulsion from surface corridors for NON-member
+        // parts only (corridor-member parts like D1 ESD are exempt and instead
+        // attracted onto the corridor spine via `target_anchor_mm`).
+        let part_r = si.half_w_mm.max(si.half_h_mm);
+        for corr in &problem.corridors {
+            if corr.member_movable_indices.contains(&(i as u32)) {
+                continue;
+            }
+            let req = corr.half_w_mm + part_r + 0.25;
+            for seg in corr.spine_mm.windows(2) {
+                let a = seg[0];
+                let b = seg[1];
+                let abx = b[0] - a[0];
+                let aby = b[1] - a[1];
+                let len2 = abx * abx + aby * aby;
+                let t = if len2 > 1e-10 {
+                    (((pi[0] - a[0]) * abx + (pi[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let qx = a[0] + t * abx;
+                let qy = a[1] + t * aby;
+                let mut dx = pi[0] - qx;
+                let mut dy = pi[1] - qy;
+                let dist = dx.hypot(dy);
+                if dist < req {
+                    if dist < 1e-4 {
+                        // Deterministic perpendicular normal to segment.
+                        let len = len2.sqrt().max(1e-4);
+                        let sign = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                        dx = (-aby / len) * sign;
+                        dy = (abx / len) * sign;
+                    } else {
+                        dx /= dist;
+                        dy /= dist;
+                    }
+                    let push = (req - dist) * 2.4 + 0.55;
+                    bound_fx += dx * push;
+                    bound_fy += dy * push;
+                }
+            }
+        }
+
+        // Floorplan area / edge / inline-corridor intent anchor attraction.
         if let Some(anchor) = si.target_anchor_mm {
             bound_fx += (anchor[0] - pi[0]) * si.target_anchor_weight;
             bound_fy += (anchor[1] - pi[1]) * si.target_anchor_weight;
@@ -831,9 +890,30 @@ fn build_flow_problem(
     let board_min_mm = [bb.min[0] as f32, bb.min[1] as f32];
     let board_max_mm = [bb.max[0] as f32, bb.max[1] as f32];
 
-    // Precompute area centers for any floorplan area-membership or area intents.
+    // Precompute area centers, intent/block anchors, and inline corridor spine targets.
     let area_centers = floorplan_area_centers(project);
-    let intent_anchors = intent_anchor_map(project, &area_centers, bb);
+    let mut intent_anchors = intent_anchor_map(project, &area_centers, bb);
+    let intents_idx = IntentIndex::build(project, &board);
+    let fixed_poses = existing_poses(project);
+    let mut all_fps: BTreeMap<Id, LocalPartFootprint> = BTreeMap::new();
+    for &id in movable_ids.iter().chain(fixed_ids.iter()) {
+        if let Some(fp) = LocalPartFootprint::of(project, id) {
+            all_fps.insert(id, fp);
+        }
+    }
+    let corridor_obs = collect_corridor_obstacles(project);
+    for &id in movable_ids {
+        if let Some((pt, _)) = inline_corridor_target_for(
+            project,
+            id,
+            &corridor_obs,
+            &intents_idx,
+            &fixed_poses,
+            &all_fps,
+        ) {
+            intent_anchors.insert(id, ([pt[0] as f32, pt[1] as f32], 2.4));
+        }
+    }
 
     let mut movable = Vec::with_capacity(movable_ids.len());
     let mut idx_by_instance: BTreeMap<Id, u32> = BTreeMap::new();
@@ -894,11 +974,15 @@ fn build_flow_problem(
     }
 
     // Respect surface-layer floorplan KeepClear / Isolation / Reserve / Quiet
-    // areas (without `Parts` use) and surface-layer bus / fast-lane corridors
-    // as repulsion keepout boxes on both CPU and GPU flow rollouts.
+    // areas (without `Parts` use) as keepout boxes, and surface-layer corridors
+    // as exact-distance polylines exempting corridor-member parts (like D1).
     collect_floorplan_flow_keepouts(project, &mut keepouts);
+    let corridors =
+        collect_floorplan_flow_corridors(&corridor_obs, &idx_by_instance, movable.len());
 
-    // Build undirected weighted netlist attraction edges (clique-normalized per net).
+    // Build undirected net-class-weighted netlist attraction edges + intra-block
+    // cohesion springs so functional blocks and high-speed pairs pack cleanly.
+    let net_weights = NetWeights::of(project, &BTreeSet::new());
     let mut edge_weights: BTreeMap<(u32, u32), f32> = BTreeMap::new();
     for net in &project.nets {
         let mut nodes: Vec<u32> = net
@@ -911,13 +995,12 @@ fn build_flow_problem(
         if nodes.len() < 2 {
             continue;
         }
-        // Skip ultra-high-fanout global nets (e.g. GND spanning > 16 parts) from
-        // overwhelming signal nets, keeping a light pull instead.
         let deg = nodes.len();
-        let w = if deg > 12 {
-            0.15 / (deg as f32)
+        let class_w = net_weights.weight(net.id) as f32;
+        let w = if !net_weights.is_signal(net.id) {
+            (0.15 / (deg as f32)).min(0.05)
         } else {
-            1.0 / ((deg - 1) as f32)
+            class_w / ((deg - 1) as f32)
         };
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
@@ -927,6 +1010,47 @@ fn build_flow_problem(
                 if (a as usize) < movable.len() || (b as usize) < movable.len() {
                     let key = if a < b { (a, b) } else { (b, a) };
                     *edge_weights.entry(key).or_insert(0.0) += w;
+                }
+            }
+        }
+    }
+    // Intra-block cohesion springs from `project.blocks`.
+    for blk in &project.blocks {
+        let block_nodes: Vec<(Id, u32)> = blk
+            .members
+            .iter()
+            .filter_map(|&id| idx_by_instance.get(&id).map(|&idx| (id, idx)))
+            .collect();
+        if block_nodes.len() < 2 {
+            continue;
+        }
+        if let Some(anchor_id) = blk.anchor()
+            && let Some(&anchor_idx) = idx_by_instance.get(&anchor_id)
+        {
+            for &(m_id, m_idx) in &block_nodes {
+                if m_id == anchor_id {
+                    continue;
+                }
+                if (m_idx as usize) < movable.len() || (anchor_idx as usize) < movable.len() {
+                    let key = if m_idx < anchor_idx {
+                        (m_idx, anchor_idx)
+                    } else {
+                        (anchor_idx, m_idx)
+                    };
+                    *edge_weights.entry(key).or_insert(0.0) += 2.2;
+                }
+            }
+        } else {
+            let deg = block_nodes.len();
+            let w = 2.0 / ((deg - 1) as f32);
+            for i in 0..block_nodes.len() {
+                for j in (i + 1)..block_nodes.len() {
+                    let a = block_nodes[i].1;
+                    let b = block_nodes[j].1;
+                    if (a as usize) < movable.len() || (b as usize) < movable.len() {
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        *edge_weights.entry(key).or_insert(0.0) += w;
+                    }
                 }
             }
         }
@@ -942,6 +1066,7 @@ fn build_flow_problem(
         movable,
         fixed,
         keepouts,
+        corridors,
         net_edges,
     }
 }
@@ -1002,12 +1127,29 @@ fn intent_anchor_map(
     board_bounds: Bounds,
 ) -> BTreeMap<Id, ([f32; 2], f32)> {
     let mut out: BTreeMap<Id, ([f32; 2], f32)> = BTreeMap::new();
-    // Area members first (lower priority than explicit intents).
+    // Block room centers (lowest anchor priority, overridden by areas/intents).
+    for blk in &project.blocks {
+        if let Some(room) = blk.room {
+            let c = room.center().to_mm_f64();
+            let center = [c[0] as f32, c[1] as f32];
+            for &m in &blk.members {
+                out.entry(m).or_insert((center, 1.05));
+            }
+        }
+    }
+    // Area members (both individual parts AND blocks) next.
     for lm in &project.floorplan.layers {
         for area in &lm.areas {
             if let Some(&center) = area_centers.get(&area.id) {
                 for &part in &area.members.parts {
-                    out.entry(part).or_insert((center, 0.85));
+                    out.insert(part, (center, 0.85));
+                }
+                for &blk_id in &area.members.blocks {
+                    if let Some(blk) = project.block(blk_id) {
+                        for &m in &blk.members {
+                            out.insert(m, (center, 0.95));
+                        }
+                    }
                 }
             }
         }
@@ -1020,6 +1162,16 @@ fn intent_anchor_map(
             PlacementIntent::InArea { instance, area } => {
                 if let Some(&center) = area_centers.get(area) {
                     out.insert(*instance, (center, 1.25));
+                }
+            }
+            PlacementIntent::Block { block, area } => {
+                if let Some(area_id) = area
+                    && let Some(&center) = area_centers.get(area_id)
+                    && let Some(blk) = project.block(*block)
+                {
+                    for &m in &blk.members {
+                        out.insert(m, (center, 1.30));
+                    }
                 }
             }
             PlacementIntent::Edge {
@@ -1227,6 +1379,8 @@ struct EvaluatedCandidate {
     regime: usize,
     plan: PlacementPlan,
     metrics: PlacementMetrics,
+    /// Courtyard/pad-level encroachments onto surface corridors or KeepClear zones.
+    corridor_encroachments: usize,
     /// Legalized positions per movable instance (mm) for spatial diversity deduplication.
     positions: BTreeMap<Id, Point>,
 }
@@ -1270,7 +1424,7 @@ fn legalize_and_score(
         relocate_unlocked: true,
         dry_run: true,
     };
-    let mut plan = plan_legal_placement(&scratch, &req)?;
+    let mut plan = plan_legal_placement_with_sa_budget(&scratch, &req, Some(40))?;
 
     // Hard safety guard: strip any locked instance if ever emitted (must be 0 nm).
     plan.placed
@@ -1312,11 +1466,13 @@ fn legalize_and_score(
         }
     }
 
-    let metrics = score_candidate_project(&scratch, &plan, strategy);
+    let corridor_encroachments = count_surface_floorplan_encroachments(&scratch);
+    let metrics = score_candidate_project(&scratch, &plan, strategy, corridor_encroachments);
     Ok(Some(EvaluatedCandidate {
         regime,
         plan,
         metrics,
+        corridor_encroachments,
         positions,
     }))
 }
@@ -1325,6 +1481,7 @@ fn score_candidate_project(
     candidate: &Project,
     plan: &PlacementPlan,
     strategy: Option<&RoutingStrategy>,
+    corridor_encroachments: usize,
 ) -> PlacementMetrics {
     let notes_report = evaluate_notes_with_strategy(candidate, strategy);
     let short_notes = notes_report.summary.short;
@@ -1433,7 +1590,6 @@ fn score_candidate_project(
 
     let unmet_intents = plan.unmet_intents.len();
     let unplaceable = plan.unplaceable.len();
-    let corridor_encroachments = count_surface_floorplan_encroachments(candidate);
     let board_diag = (bb.max[0] - bb.min[0])
         .hypot(bb.max[1] - bb.min[1])
         .max(1.0);
@@ -1463,10 +1619,9 @@ fn score_candidate_project(
 }
 
 /// Collect surface-layer (`Top`/`Bottom`) floorplan `KeepClear`/`Isolation`/
-/// `Reserve`/`Quiet` non-part areas and surface-layer `PlanCorridor`/`fast_lane`
-/// spine ribbons as repulsion boxes so `L5` flow rollouts (both CPU and `wgpu`
-/// GPU) actively keep unrelated parts clear of routing highways and keep-clear
-/// zones.
+/// `Reserve`/`Quiet` non-part areas as repulsion boxes (corridors are handled
+/// separately via exact segment-distance [`FlowCorridor`]s so corridor-member
+/// parts like `D1` are never repelled away from their own corridor!).
 fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutBox>) {
     let mut layers: Vec<&crate::model::floorplan::LayerMap> =
         project.floorplan.layers.iter().collect();
@@ -1476,7 +1631,7 @@ fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutB
         if !matches!(lm.layer, CopperLayer::Top | CopperLayer::Bottom) {
             continue;
         }
-        // 1. Floorplan non-part keep-clear / isolation / reserve / quiet areas.
+        // Floorplan non-part keep-clear / isolation / reserve / quiet areas.
         for area in &lm.areas {
             let is_keep_clear_like = area.uses.iter().any(|u| {
                 matches!(
@@ -1499,42 +1654,121 @@ fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutB
                 });
             }
         }
-
-        // 2. Surface-layer bus corridors & fast lanes: decompose each spine
-        //    segment into an axis-aligned clearance ribbon box.
-        for corridor in &lm.corridors {
-            let half_w = (corridor.width_nm.to_mm_f64() * 0.5).clamp(0.4, 4.0) as f32;
-            for seg in corridor.spine.windows(2) {
-                let a = seg[0].to_mm_f64();
-                let b = seg[1].to_mm_f64();
-                let x0 = a[0].min(b[0]) as f32 - half_w;
-                let y0 = a[1].min(b[1]) as f32 - half_w;
-                let x1 = a[0].max(b[0]) as f32 + half_w;
-                let y1 = a[1].max(b[1]) as f32 + half_w;
-                if x1 > x0 && y1 > y0 {
-                    out.push(FlowKeepoutBox {
-                        min_mm: [x0, y0],
-                        max_mm: [x1, y1],
-                    });
-                }
-            }
-        }
     }
 }
 
-/// Count unlocked placed components whose centers encroach on a surface-layer
-/// floorplan `KeepClear`/`Isolation`/`Reserve` area (non-member) or a
-/// surface-layer `PlanCorridor`/`fast_lane` ribbon for nets the part does not
-/// connect to.
+fn collect_corridor_obstacles(project: &Project) -> Vec<CorridorObstacle> {
+    let mut insts_by_net: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for net in &project.nets {
+        for ep in &net.terminals {
+            insts_by_net.entry(net.id).or_default().push(ep.instance);
+        }
+    }
+    let mut out = Vec::new();
+    for lm in &project.floorplan.layers {
+        let side = match lm.layer {
+            CopperLayer::Top => Layer::Top,
+            CopperLayer::Bottom => Layer::Bottom,
+            CopperLayer::Inner(_) => continue,
+        };
+        for corridor in &lm.corridors {
+            if corridor.spine.len() < 2 {
+                continue;
+            }
+            let spine_mm: Vec<Point> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+            let half_w_mm = (corridor.width_nm.to_mm_f64() * 0.5).max(0.35);
+            let Some(raw_b) = Bounds::of(spine_mm.iter().copied()) else {
+                continue;
+            };
+            let corridor_nets = expand_corridor_nets(project, corridor);
+            let mut member_instances = BTreeSet::new();
+            for &net_id in &corridor_nets {
+                if let Some(insts) = insts_by_net.get(&net_id) {
+                    member_instances.extend(insts.iter().copied());
+                }
+            }
+            out.push(CorridorObstacle {
+                side,
+                spine_mm,
+                half_w_mm,
+                bounds: raw_b.inflated(half_w_mm),
+                corridor_nets,
+                member_instances,
+            });
+        }
+    }
+    out
+}
+
+fn collect_floorplan_flow_corridors(
+    corridors: &[CorridorObstacle],
+    idx_by_instance: &BTreeMap<Id, u32>,
+    movable_len: usize,
+) -> Vec<FlowCorridor> {
+    corridors
+        .iter()
+        .map(|c| {
+            let member_movable_indices: Vec<u32> = c
+                .member_instances
+                .iter()
+                .filter_map(|id| idx_by_instance.get(id).copied())
+                .filter(|&idx| (idx as usize) < movable_len)
+                .collect();
+            FlowCorridor {
+                spine_mm: c
+                    .spine_mm
+                    .iter()
+                    .map(|p| [p[0] as f32, p[1] as f32])
+                    .collect(),
+                half_w_mm: c.half_w_mm as f32,
+                member_movable_indices,
+            }
+        })
+        .collect()
+}
+
+/// Count unlocked placed components whose FULL transformed courtyard or pad
+/// polygons encroach on a surface-layer floorplan `KeepClear`/`Isolation`/
+/// `Reserve` area (non-member) or a surface-layer `PlanCorridor`/`fast_lane`
+/// ribbon for nets the part does not connect to.
 fn count_surface_floorplan_encroachments(project: &Project) -> usize {
     if project.floorplan.layers.is_empty() {
         return 0;
     }
-    // Map each instance -> set of net IDs connected to its terminals.
-    let mut nets_by_inst: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-    for net in &project.nets {
-        for ep in &net.terminals {
-            nets_by_inst.entry(ep.instance).or_default().insert(net.id);
+    let corridors = collect_corridor_obstacles(project);
+
+    type BoundedRing = (Bounds, Vec<Point>);
+    type PartPolys = (Id, Layer, Vec<BoundedRing>);
+    // Precompute transformed effective courtyard + pad polygons per unlocked part.
+    let mut part_polys: Vec<PartPolys> = Vec::new();
+    for pl in &project.placements {
+        if pl.locked {
+            continue;
+        }
+        let Some(fp) = LocalPartFootprint::of(project, pl.instance) else {
+            continue;
+        };
+        let rot = Angle::normalized((pl.rotation_deg * 1000.0).round() as i64);
+        let tr = LocalPartFootprint::pose_transform(pl.position, rot, pl.layer);
+        let mut rings = Vec::new();
+        for (_, local) in &fp.courtyards {
+            let ring: Vec<Point> = local.iter().map(|&p| tr.apply(p)).collect();
+            if ring.len() >= 3
+                && let Some(b) = Bounds::of(ring.iter().copied())
+            {
+                rings.push((b, ring));
+            }
+        }
+        for (_, local) in &fp.pads {
+            let ring: Vec<Point> = local.iter().map(|&p| tr.apply(p)).collect();
+            if ring.len() >= 3
+                && let Some(b) = Bounds::of(ring.iter().copied())
+            {
+                rings.push((b, ring));
+            }
+        }
+        if !rings.is_empty() {
+            part_polys.push((pl.instance, pl.layer, rings));
         }
     }
 
@@ -1546,7 +1780,7 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
             CopperLayer::Inner(_) => continue,
         };
 
-        // Check non-part KeepClear / Isolation / Reserve areas.
+        // Check non-part KeepClear / Isolation / Reserve areas using full polygons.
         for area in &lm.areas {
             let restricted = area.uses.iter().any(|u| {
                 matches!(
@@ -1564,54 +1798,36 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
                 continue;
             }
             let poly: Vec<Point> = poly_nm.iter().map(|p| p.to_mm_f64()).collect();
-            for pl in &project.placements {
-                if pl.locked || pl.layer != side || area.members.parts.contains(&pl.instance) {
+            let Some(area_b) = Bounds::of(poly.iter().copied()) else {
+                continue;
+            };
+            for (inst, pl_side, rings) in &part_polys {
+                if *pl_side != side || area.members.parts.contains(inst) {
                     continue;
                 }
-                if polygon_contains(&poly, pl.position) {
+                let hits = rings.iter().any(|(rb, ring)| {
+                    rb.intersects(&area_b)
+                        && (polygons_overlap(ring, &poly)
+                            || ring.iter().any(|&p| polygon_contains(&poly, p)))
+                });
+                if hits {
                     encroachments += 1;
                 }
             }
         }
+    }
 
-        // Check surface-layer corridors & fast lanes (excluding parts connected to corridor nets).
-        for corridor in &lm.corridors {
-            if corridor.spine.len() < 2 {
+    // Check surface-layer corridors using full transformed courtyard+pad polygons.
+    for corr in &corridors {
+        for (inst, pl_side, rings) in &part_polys {
+            if *pl_side != corr.side || corr.member_instances.contains(inst) {
                 continue;
             }
-            let mut corridor_nets: BTreeSet<Id> = BTreeSet::new();
-            for grp in &corridor.net_groups {
-                match grp {
-                    CorridorNetGroup::Net { net } => {
-                        corridor_nets.insert(*net);
-                    }
-                    CorridorNetGroup::DiffPair { pair } => {
-                        if let Some(dp) = project.rules.diff_pair(*pair) {
-                            corridor_nets.insert(dp.positive);
-                            corridor_nets.insert(dp.negative);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let half_w = (corridor.width_nm.to_mm_f64() * 0.5).max(0.4);
-            let spine: Vec<Point> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
-            for pl in &project.placements {
-                if pl.locked || pl.layer != side {
-                    continue;
-                }
-                if nets_by_inst
-                    .get(&pl.instance)
-                    .is_some_and(|ns| ns.iter().any(|n| corridor_nets.contains(n)))
-                {
-                    continue;
-                }
-                let inside = spine
-                    .windows(2)
-                    .any(|w| segment_distance(pl.position, w[0], w[1]) <= half_w);
-                if inside {
-                    encroachments += 1;
-                }
+            let hits = rings
+                .iter()
+                .any(|(rb, ring)| polygon_conflicts_corridor(ring, *rb, corr));
+            if hits {
+                encroachments += 1;
             }
         }
     }
@@ -1657,13 +1873,14 @@ fn select_top_three_options(
     let mut chosen_indices: Vec<usize> = Vec::with_capacity(3);
     let mut options: Vec<ScoredPlacementOption> = Vec::with_capacity(3);
 
-    // Role 0: Option A — "Compact Routing" (minimize HPWL, crossings, unmet intents, short notes)
+    // Role 0: Option A — "Compact Routing" (minimize HPWL, crossings, unmet intents, short notes, corridor encroachments)
     if let Some(idx) = pick_best_diverse(candidates, &chosen_indices, movable_ids, |c| {
         c.metrics.hpwl_mm * 1.3
             + (c.metrics.crossing_count as f64) * 6.0
             + (c.metrics.unmet_intents as f64) * 40.0
             + (c.metrics.unplaceable as f64) * 100.0
             + (c.metrics.short_notes as f64) * 15.0
+            + (c.corridor_encroachments as f64) * 80.0
             + c.metrics
                 .l4_clean_pass_prob
                 .map_or(0.0, |p| (1.0 - p) * 30.0)
@@ -1684,6 +1901,7 @@ fn select_top_three_options(
             + (c.metrics.unmet_intents as f64) * 40.0
             + (c.metrics.unplaceable as f64) * 100.0
             + (c.metrics.short_notes as f64) * 15.0
+            + (c.corridor_encroachments as f64) * 80.0
             + if c.regime == 1 { -0.5 } else { 0.0 }
     }) {
         chosen_indices.push(idx);
@@ -1697,6 +1915,7 @@ fn select_top_three_options(
             + (c.metrics.unmet_intents as f64) * 40.0
             + (c.metrics.unplaceable as f64) * 100.0
             + (c.metrics.short_notes as f64) * 15.0
+            + (c.corridor_encroachments as f64) * 80.0
             + c.metrics
                 .l4_clean_pass_prob
                 .map_or(0.0, |p| (1.0 - p) * 25.0)
@@ -1963,6 +2182,7 @@ mod tests {
                 half_h_mm: 1.0,
             }],
             keepouts: Vec::new(),
+            corridors: Vec::new(),
             net_edges: vec![FlowNetEdge {
                 a: 0,
                 b: 1,
