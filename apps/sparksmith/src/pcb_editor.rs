@@ -1555,6 +1555,15 @@ impl PcbEditor {
                         Button::new("place-part", "component", "3D part")
                             .selected(self.part_chooser.is_open())
                             .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
+                        Button::new("make-block", "polygon", "Block")
+                            .enabled(!not_layout && self.make_block().is_ok())
+                            .tip(if not_layout {
+                                "Group selected parts into a block; switch to Layout to group"
+                            } else if self.make_block().is_err() {
+                                "Select one or more parts to group into a block"
+                            } else {
+                                "Group the selected parts into a dashed-border block"
+                            }),
                     ],
                 },
                 Group {
@@ -1737,6 +1746,11 @@ impl PcbEditor {
             "place" => {
                 self.end_route();
                 self.place_request = true;
+            }
+            "make-block" => {
+                if let Ok(op) = self.make_block() {
+                    return Some(op);
+                }
             }
             "refill" if !engine.project().fills.is_empty() => {
                 return Some(Operation::Fill(layout::fill::FillCommand::Refill {
@@ -2414,6 +2428,8 @@ impl PcbEditor {
             } else if end || crate::keys::pressed(ui.ctx(), "pcb.cancel") {
                 if self.floorplan.drag.is_some() {
                     self.cancel_floorplan_drag();
+                } else if self.cancel_block_outline_edit() {
+                    // Exited block outline vertex drag or edit mode.
                 } else {
                     // With Select and nothing under way, Esc clears the
                     // selection; otherwise it ends the tool or gesture first.
@@ -2475,13 +2491,47 @@ impl PcbEditor {
         if double {
             self.finish_route();
         }
-        self.floorplan.hovered_canvas = if response.hovered() && self.floorplan.drag.is_none() {
+        // Dragging a vertex or edge midpoint of a block's complex polygon
+        // outline works in BOTH Layout and Floorplan modes when outline-edit
+        // mode is active.
+        if matches!(self.mode, PcbMode::Layout | PcbMode::Floorplan)
+            && self.tool == Tool::Select
+            && !self.update.is_open()
+            && response.drag_started_by(PointerButton::Primary)
+            && let Some(start) = ui.input(|i| i.pointer.press_origin()).or(pointer)
+            && let Some((block_id, handle)) = self.block_outline_handle_at(project, view, start)
+        {
+            self.start_block_outline_drag(project, block_id, handle);
+        }
+        if self.blocks.outline_drag.is_some()
+            && let Some(at) = cursor
+        {
+            self.update_block_outline_drag(project, at);
+        }
+        if response.drag_stopped_by(PointerButton::Primary) && self.blocks.outline_drag.is_some() {
+            operation = self.finish_block_outline_drag();
+        }
+        // Double-clicking a vertex of an edited block outline removes it (when > 3 pts).
+        if matches!(self.mode, PcbMode::Layout | PcbMode::Floorplan)
+            && self.tool == Tool::Select
+            && response.double_clicked()
+            && let Some(at) = pointer
+            && let Some((block_id, blocks::OutlineHandle::Vertex(i))) =
+                self.block_outline_handle_at(project, view, at)
+        {
+            operation = self.remove_block_outline_vertex(project, block_id, i);
+        }
+        self.floorplan.hovered_canvas = if response.hovered()
+            && self.floorplan.drag.is_none()
+            && self.blocks.outline_drag.is_none()
+        {
             pointer.and_then(|p| self.hit_floorplan_2d(project, view, p))
         } else {
             None
         };
         if self.mode == PcbMode::Floorplan
             && self.tool == Tool::Select
+            && self.blocks.outline_drag.is_none()
             && !self.update.is_open()
             && response.drag_started_by(PointerButton::Primary)
             && let Some(start) = ui.input(|i| i.pointer.press_origin()).or(pointer)
@@ -2500,6 +2550,7 @@ impl PcbEditor {
         // A handle of the selected fill's outline drags the handle.
         if self.mode == PcbMode::Layout
             && self.tool == Tool::Select
+            && self.blocks.outline_drag.is_none()
             && !self.update.is_open()
             && response.drag_started_by(PointerButton::Primary)
             && let Some(start) = ui.input(|i| i.pointer.press_origin()).or(pointer)
@@ -2534,6 +2585,7 @@ impl PcbEditor {
         }
         if self.mode == PcbMode::Layout
             && self.tool == Tool::Select
+            && self.blocks.outline_drag.is_none()
             && self.fill_drag.is_none()
             && self.legend_drag.is_none()
             && self.anchor_pick.is_none()
@@ -2765,8 +2817,16 @@ impl PcbEditor {
                     }
                 }
             } else if self.mode == PcbMode::Floorplan && self.tool == Tool::Select {
-                let hit = pointer.and_then(|p| self.hit_floorplan_2d(project, view, p));
-                self.floorplan.selected = hit.map(FloorplanSelection::from_hit);
+                if self
+                    .block_outline_handle_at(project, view, screen(at))
+                    .is_none()
+                {
+                    let hit = pointer.and_then(|p| self.hit_floorplan_2d(project, view, p));
+                    self.floorplan.selected = hit.map(FloorplanSelection::from_hit);
+                    if let Some(floorplan_paint::FloorplanHit::Block { id }) = hit {
+                        self.select_block(id);
+                    }
+                }
             } else if self.layout_dimension_click(ui, project, &view, screen(at)) {
                 // The Dimension tool's pick, or a click on a drawn
                 // dimension: it selects it, a double-click opens its value
@@ -2775,8 +2835,12 @@ impl PcbEditor {
                 // ⇧ or ⌘ adds what is under the pointer, or takes it out.
                 let hit = self.hit_at(project, at, tolerance, metric);
                 self.toggle_hit(hit, project);
-            } else if self.fill_handle_at(project, view, screen(at)).is_none() {
-                // A click on a handle of the selected fill keeps it
+            } else if self.fill_handle_at(project, view, screen(at)).is_none()
+                && self
+                    .block_outline_handle_at(project, view, screen(at))
+                    .is_none()
+            {
+                // A click on a handle of the selected fill or edited block keeps it
                 // selected, so a double-click there can remove the vertex.
                 self.select_at(project, at, tolerance, metric);
             }

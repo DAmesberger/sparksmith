@@ -14,7 +14,10 @@ use super::floorplan_colors::{
     area_palette_for_area, format_area_title, function_spec, hatch_angle_deg,
     is_keep_clear_function, layer_accent,
 };
+use super::hold_mark::{self, Hold};
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, epaint::Vertex, pos2, vec2};
+use sparksmith_core::layout::blocks as layout_blocks;
+use sparksmith_core::model::Block;
 use sparksmith_core::model::assembly_link::ClearanceEnvelope;
 use sparksmith_core::model::board::SolvedBoard;
 use sparksmith_core::model::floorplan::{
@@ -71,6 +74,7 @@ pub enum FloorplanHit {
     RoughPart { instance: Id },
     Edge { layer: CopperLayer, id: Id },
     Corridor { layer: CopperLayer, id: Id },
+    Block { id: Id },
     Area { layer: CopperLayer, id: Id },
 }
 
@@ -100,6 +104,15 @@ pub enum DragPreview {
         side: Layer,
         to_mm: [f64; 2],
         rotation_deg: f64,
+    },
+    BlockMove {
+        block: Id,
+        by_mm: [f64; 2],
+    },
+    BlockOutline {
+        block: Id,
+        outline_mm: Vec<[f64; 2]>,
+        blocked: bool,
     },
 }
 
@@ -392,6 +405,10 @@ pub struct FloorplanPaintCtx<'a> {
     pub show_rough_parts: bool,
     pub hovered: Option<Id>,
     pub selected: Option<Id>,
+    /// Currently selected layout block (highlighted in Floorplan 2D & 3D Peel).
+    pub selected_block: Option<Id>,
+    /// Block currently in complex-polygon outline vertex-edit mode.
+    pub editing_block_outline: Option<Id>,
     /// Selected power-rail net ID (shows that rail's branches/pills even when
     /// `show_power_tree` is off).
     pub selected_power_rail: Option<Id>,
@@ -415,6 +432,8 @@ impl<'a> FloorplanPaintCtx<'a> {
             show_rough_parts: true,
             hovered: None,
             selected: None,
+            selected_block: None,
+            editing_block_outline: None,
             selected_power_rail: None,
             label_bounds: None,
             drag_preview: None,
@@ -547,6 +566,11 @@ pub fn paint_floorplan_layer_underlay(
             }
         }
     }
+
+    // 3. Complex-polygon layout block translucent tints UNDER placed parts.
+    if ctx.render_style == FloorplanRenderStyle::Full && !project.blocks.is_empty() {
+        paint_blocks_underlay(project, layer, ctx, &t);
+    }
 }
 
 /// **Pass 2 (Overlay geometry):** Paint crisp area borders, corridor spines /
@@ -671,6 +695,11 @@ pub fn paint_floorplan_layer_overlay(
         paint_drag_preview(project, ctx, &board, layer, drag, &t);
     }
 
+    // 7b. Complex-polygon layout block dash-dot borders & vertex edit handles.
+    if is_full && !project.blocks.is_empty() {
+        paint_blocks_overlay(project, layer, ctx, &t);
+    }
+
     // 8. 3D Floorplan translucent clearance hulls from the linked design
     // (zero geometry rebuild; toggles automatically with the Floorplan overlay).
     if ctx.peel_hatch
@@ -757,6 +786,11 @@ pub fn paint_floorplan_layer_labels(
     // 3. Power-branch pills (ONLY when power tree is toggled on or rail hovered/selected).
     if ctx.render_style == FloorplanRenderStyle::Full && !fp.power.is_empty() {
         paint_power_tree_labels(project, ctx, layer, bounds, placed_rects, &t, dark);
+    }
+
+    // 4. Layout block clamped pill labels (`{name} · {N} parts` + `"Blueprint"` badge).
+    if ctx.render_style == FloorplanRenderStyle::Full && !project.blocks.is_empty() {
+        paint_blocks_labels(project, layer, ctx, bounds, placed_rects, &t, dark);
     }
 }
 
@@ -2709,6 +2743,345 @@ fn paint_drag_preview(
 }
 
 // ---------------------------------------------------------------------------
+// Complex-polygon layout blocks in Floorplan 2D & 3D Peel
+// ---------------------------------------------------------------------------
+
+/// Dash-dot pattern for layout block borders (matches `blocks.rs`).
+const BLOCK_DASHES: [f32; 2] = [8.0, 2.0];
+const BLOCK_GAPS: [f32; 2] = [3.0, 3.0];
+
+/// Primary outer copper layer on which `block` sits in 3D Peel view:
+/// `Bottom` when all placed members are on the bottom side, else `Top`.
+fn block_surface_layer(project: &Project, block: &Block) -> CopperLayer {
+    let mut saw_top = false;
+    let mut saw_bottom = false;
+    for &m in &block.members {
+        if let Some(pl) = project.placement_of(m) {
+            match pl.layer {
+                Layer::Top => saw_top = true,
+                Layer::Bottom => saw_bottom = true,
+            }
+        }
+    }
+    if saw_bottom && !saw_top {
+        CopperLayer::Bottom
+    } else {
+        CopperLayer::Top
+    }
+}
+
+fn should_paint_block_on_layer(
+    project: &Project,
+    block: &Block,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+) -> bool {
+    !ctx.peel_hatch || block_surface_layer(project, block) == layer
+}
+
+/// Resolve a block's live polygon ring (mm), applying any active drag or
+/// outline-vertex edit preview. Returns `(ring_mm, blocked)`.
+fn live_block_ring_mm(
+    block: &Block,
+    base_ring: &[[f64; 2]],
+    ctx: &FloorplanPaintCtx<'_>,
+) -> (Vec<[f64; 2]>, bool) {
+    if let Some(drag) = ctx.drag_preview {
+        match drag {
+            DragPreview::BlockMove { block: id, by_mm } if *id == block.id => {
+                let shifted = base_ring
+                    .iter()
+                    .map(|p| [p[0] + by_mm[0], p[1] + by_mm[1]])
+                    .collect();
+                return (shifted, false);
+            }
+            DragPreview::BlockOutline {
+                block: id,
+                outline_mm,
+                blocked,
+            } if *id == block.id => {
+                return (outline_mm.clone(), *blocked);
+            }
+            _ => {}
+        }
+    }
+    (base_ring.to_vec(), false)
+}
+
+fn block_parts_label(count: usize) -> String {
+    match count {
+        1 => "1 part".to_owned(),
+        n => format!("{n} parts"),
+    }
+}
+
+/// Pass 1 (Underlay): paint subtle translucent complex-polygon fills for every
+/// layout block UNDER placed parts using ear-clip triangulation so L-shapes,
+/// notches, and concave outlines fill cleanly in both 2D and 3D Peel.
+fn paint_blocks_underlay(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+    t: &Tokens,
+) {
+    let borders = layout_blocks::borders(project);
+    for (id, base_ring) in borders {
+        let Some(block) = project.block(id) else {
+            continue;
+        };
+        if !should_paint_block_on_layer(project, block, layer, ctx) {
+            continue;
+        }
+        let (ring_mm, blocked) = live_block_ring_mm(block, &base_ring, ctx);
+        if ring_mm.len() < 3 {
+            continue;
+        }
+        let selected = ctx.selected_block == Some(id) || ctx.selected == Some(id);
+        let hovered = ctx.hovered == Some(id);
+        let base_color = if blocked {
+            t.form_error
+        } else if selected {
+            t.body_selected
+        } else {
+            t.form_primary
+        };
+        let alpha = if ctx.peel_hatch {
+            if selected { 52 } else { 34 }
+        } else if selected {
+            40
+        } else if hovered {
+            32
+        } else {
+            24
+        };
+        let fill = with_alpha(base_color, alpha);
+        paint_polygon_mesh(ctx, &ring_mm, &[], fill);
+    }
+}
+
+/// Pass 2 (Overlay): paint crisp dash-dot borders for every layout block
+/// (supporting complex concave polygons) plus interactive vertex & edge-midpoint
+/// handles when outline-edit mode is active for that block.
+fn paint_blocks_overlay(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+    t: &Tokens,
+) {
+    let borders = layout_blocks::borders(project);
+    for (id, base_ring) in borders {
+        let Some(block) = project.block(id) else {
+            continue;
+        };
+        if !should_paint_block_on_layer(project, block, layer, ctx) {
+            continue;
+        }
+        let (ring_mm, blocked) = live_block_ring_mm(block, &base_ring, ctx);
+        if ring_mm.len() < 3 {
+            continue;
+        }
+        let screen: Vec<Pos2> = ring_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+        let Some(first) = screen.first().copied() else {
+            continue;
+        };
+        let selected = ctx.selected_block == Some(id) || ctx.selected == Some(id);
+        let hovered = ctx.hovered == Some(id);
+        let editing = ctx.editing_block_outline == Some(id);
+        let color = if blocked {
+            t.form_error
+        } else if selected || editing {
+            t.body_selected
+        } else if hovered {
+            t.form_primary
+        } else {
+            t.text
+        };
+        let stroke_w = if selected || editing {
+            2.2
+        } else if hovered {
+            1.9
+        } else {
+            1.65
+        };
+        let mut closed = screen.clone();
+        closed.push(first);
+        ctx.painter.extend(Shape::dashed_line_with_offset(
+            &closed,
+            Stroke::new(stroke_w, color),
+            &BLOCK_DASHES,
+            &BLOCK_GAPS,
+            0.0,
+        ));
+
+        if editing && ctx.show_handles {
+            paint_block_edit_handles(ctx.painter, &screen, color, t);
+        }
+    }
+}
+
+/// Paint draggable corner vertex handles and edge-midpoint insert handles for
+/// a block whose complex `outline` is being edited.
+pub(super) fn paint_block_edit_handles(
+    painter: &egui::Painter,
+    screen: &[Pos2],
+    accent: Color32,
+    t: &Tokens,
+) {
+    let n = screen.len();
+    if n < 3 {
+        return;
+    }
+    // Edge midpoints (small diamonds to drag and insert a new vertex).
+    for i in 0..n {
+        let a = screen[i];
+        let b = screen[(i + 1) % n];
+        if a.distance(b) < 20.0 {
+            continue;
+        }
+        let mid = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let r = 3.5_f32;
+        let diamond = vec![
+            pos2(mid.x, mid.y - r),
+            pos2(mid.x + r, mid.y),
+            pos2(mid.x, mid.y + r),
+            pos2(mid.x - r, mid.y),
+        ];
+        painter.add(Shape::convex_polygon(
+            diamond,
+            t.panel,
+            Stroke::new(1.2, accent),
+        ));
+    }
+    // Vertices (crisp square handles).
+    let half = vec2(4.0, 4.0);
+    for &p in screen {
+        let rect = Rect::from_center_size(p, half * 2.0);
+        painter.rect_filled(rect, 1.5, t.panel);
+        painter.rect_stroke(
+            rect,
+            1.5,
+            Stroke::new(1.6, accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Pass 2b (Labels): paint clamped, collision-avoided pill labels
+/// `{block.name} · {N} parts` + `"Blueprint"` badge when a blueprint resolves.
+fn paint_blocks_labels(
+    project: &Project,
+    layer: CopperLayer,
+    ctx: &FloorplanPaintCtx<'_>,
+    bounds: Rect,
+    placed_rects: &mut Vec<Rect>,
+    t: &Tokens,
+    dark: bool,
+) {
+    let borders = layout_blocks::borders(project);
+    for (id, base_ring) in borders {
+        let Some(block) = project.block(id) else {
+            continue;
+        };
+        if !should_paint_block_on_layer(project, block, layer, ctx) {
+            continue;
+        }
+        let (ring_mm, blocked) = live_block_ring_mm(block, &base_ring, ctx);
+        if ring_mm.len() < 3 {
+            continue;
+        }
+        let screen: Vec<Pos2> = ring_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+        if screen.len() < 3 {
+            continue;
+        }
+        let bbox = Rect::from_points(&screen);
+        if !bbox.intersects(bounds) {
+            continue;
+        }
+
+        let selected = ctx.selected_block == Some(id) || ctx.selected == Some(id);
+        let accent = if blocked {
+            t.form_error
+        } else if selected {
+            t.body_selected
+        } else {
+            t.form_primary
+        };
+        let has_blueprint = layout_blocks::resolve_world_blueprint(project, block).is_some();
+
+        let title = format!(
+            "{} · {}",
+            block.name,
+            block_parts_label(block.members.len())
+        );
+        let font = type_face::semibold(t.font_small);
+        let ink = if selected { t.body_selected } else { t.text };
+        let title_galley = ctx.painter.layout_no_wrap(title, font, ink);
+
+        let bp_galley = has_blueprint.then(|| {
+            ctx.painter.layout_no_wrap(
+                "Blueprint".to_owned(),
+                type_face::semibold((t.font_small - 1.5).max(8.5)),
+                accent,
+            )
+        });
+
+        let lock_w = if block.locked {
+            hold_mark::GLYPH + 4.0
+        } else {
+            0.0
+        };
+        let bp_w = bp_galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        let pad = vec2(6.0, 3.0);
+        let content_w = lock_w + title_galley.size().x + bp_w;
+        let content_h = title_galley.size().y;
+
+        // Place pill just below the block's top-center (or center if tall) and clamp into viewport.
+        let desired_center = pos2(
+            bbox.center().x,
+            (bbox.bottom() + content_h * 0.5 + pad.y + 3.0).min(bounds.bottom() - 16.0),
+        );
+        let desired =
+            Rect::from_center_size(desired_center, vec2(content_w, content_h) + pad * 2.0);
+        let pill =
+            place_label_non_overlapping(desired, bounds, LABEL_VIEWPORT_MARGIN_PX, placed_rects)
+                .unwrap_or_else(|| clamp_label_rect(desired, bounds, LABEL_VIEWPORT_MARGIN_PX));
+
+        let backing = if dark {
+            Color32::from_rgba_unmultiplied(20, 24, 32, 220)
+        } else {
+            Color32::from_rgba_unmultiplied(252, 253, 255, 228)
+        };
+        ctx.painter.rect_filled(pill, t.radius_sm, backing);
+        ctx.painter.rect_stroke(
+            pill,
+            t.radius_sm,
+            Stroke::new(if selected { 1.4 } else { 1.0 }, with_alpha(accent, 210)),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut x = pill.left() + pad.x;
+        let y = pill.top() + pad.y;
+        if block.locked {
+            let glyph = pos2(x + hold_mark::GLYPH * 0.5, y + content_h * 0.5);
+            hold_mark::paint_glyph(ctx.painter, glyph, hold_mark::GLYPH, Hold::Locked);
+            x += lock_w;
+        }
+        ctx.painter.galley(pos2(x, y), title_galley, ink);
+        x += content_w - lock_w - bp_w;
+
+        if let Some(bg) = bp_galley {
+            let chip_size = vec2(bg.size().x + 6.0, bg.size().y + 1.0);
+            let chip_y = y + (content_h - chip_size.y) * 0.5;
+            let chip_rect = Rect::from_min_size(pos2(x + 6.0, chip_y), chip_size);
+            ctx.painter
+                .rect_filled(chip_rect, 3.0, with_alpha(accent, 38));
+            ctx.painter
+                .galley(chip_rect.min + vec2(3.0, 0.5), bg, accent);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pure hit-testing helpers (work identically in 2D and 3D peeling view)
 // ---------------------------------------------------------------------------
 
@@ -2875,8 +3248,44 @@ pub fn hit_test_rough_part(
     None
 }
 
+/// Hit-test a layout block (its complex `outline` or derived border hull) on
+/// `surface` in screen space — hits either the dashed border (within
+/// `edge_tol_px`) or the interior of the polygon.
+pub fn hit_test_block(
+    project: &Project,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+    edge_tol_px: f32,
+) -> Option<Id> {
+    if project.blocks.is_empty() {
+        return None;
+    }
+    let borders = layout_blocks::borders(project);
+    for (id, ring_mm) in borders.into_iter().rev() {
+        let screen: Vec<Pos2> = ring_mm
+            .iter()
+            .filter_map(|p| surface.to_screen([p[0], p[1], z_mm]))
+            .collect();
+        if screen.len() < 3 {
+            continue;
+        }
+        if point_in_polygon_px(&screen, pointer) {
+            return Some(id);
+        }
+        for i in 0..screen.len() {
+            let a = screen[i];
+            let b = screen[(i + 1) % screen.len()];
+            if point_to_polyline_dist_px(pointer, &[a, b]) <= edge_tol_px {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// Composite hit-test in interaction priority order:
-/// corner → rough part → edge → corridor → area.
+/// corner → rough part → edge → corridor → block → area.
 pub fn hit_test_floorplan(
     project: &Project,
     layer: CopperLayer,
@@ -2895,6 +3304,9 @@ pub fn hit_test_floorplan(
     }
     if let Some(id) = hit_test_corridor(project, layer, surface, z_mm, pointer, 4.0) {
         return Some(FloorplanHit::Corridor { layer, id });
+    }
+    if let Some(id) = hit_test_block(project, surface, z_mm, pointer, 6.0) {
+        return Some(FloorplanHit::Block { id });
     }
     if let Some(id) = hit_test_area(project, layer, surface, z_mm, pointer) {
         return Some(FloorplanHit::Area { layer, id });
