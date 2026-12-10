@@ -114,6 +114,10 @@ pub struct App {
     fills: crate::fill_worker::FillWorker,
     /// SparkRoute autorouting runs off the UI thread so the viewport stays responsive.
     autoroute: crate::autoroute_worker::AutorouteWorker,
+    /// Interactive routing power-tools (`layout.fanout`, `layout.tune_pairs`) run off-thread.
+    routing_tools: crate::autoroute_worker::RoutingToolsWorker,
+    /// Non-blocking 3D PDN / IR-drop GPU heatmap controller & overlay state.
+    pdn_heatmap: crate::pdn_heatmap::PdnHeatmapState,
     /// Last completed autoroute report (used by the opt-in stuck-route reproducer modal).
     last_autoroute_report: Option<sparksmith_core::layout::autoroute::AutorouteReport>,
     /// Heavy assistant/workflow/Live MCP ops run off the UI thread with cancel tokens.
@@ -440,6 +444,8 @@ impl App {
             scene: SceneController::new(ctx.clone(), viewport),
             fills: crate::fill_worker::FillWorker::start(ctx.clone()),
             autoroute: crate::autoroute_worker::AutorouteWorker::default(),
+            routing_tools: crate::autoroute_worker::RoutingToolsWorker::default(),
+            pdn_heatmap: crate::pdn_heatmap::PdnHeatmapState::default(),
             last_autoroute_report: None,
             engine_worker: crate::engine_worker::EngineWorker::default(),
             preparing: None,
@@ -1091,6 +1097,157 @@ impl App {
         }
     }
 
+    /// Launch any pending off-thread `Fanout` or `Tune pairs` request and apply
+    /// completed results in 1 atomic undo step.
+    fn poll_routing_tools(&mut self, ctx: &egui::Context) {
+        use crate::autoroute_worker::{RoutingToolKind, RoutingToolOutcome};
+        if let Some(req) = self.pcb.take_pending_fanout() {
+            if let Err(err) = self.engine.project().rules.require() {
+                self.say(Level::Warning, crate::refusal::shown_error(&err));
+            } else {
+                let opening = self.engine.opening();
+                let rev = self.engine.revision();
+                let project = self.engine.project().clone();
+                match self.routing_tools.start(
+                    ctx.clone(),
+                    opening,
+                    rev,
+                    project,
+                    RoutingToolKind::Fanout(req),
+                ) {
+                    Ok(()) => self.say(Level::Info, "Fanout running in background\u{2026}"),
+                    Err(why) => self.say(Level::Warning, why),
+                }
+            }
+        }
+        if let Some(req) = self.pcb.take_pending_tune_pairs() {
+            if let Err(err) = self.engine.project().rules.require() {
+                self.say(Level::Warning, crate::refusal::shown_error(&err));
+            } else {
+                let opening = self.engine.opening();
+                let rev = self.engine.revision();
+                let project = self.engine.project().clone();
+                match self.routing_tools.start(
+                    ctx.clone(),
+                    opening,
+                    rev,
+                    project,
+                    RoutingToolKind::TunePairs(req),
+                ) {
+                    Ok(()) => self.say(
+                        Level::Info,
+                        "Tuning differential pairs in background\u{2026}",
+                    ),
+                    Err(why) => self.say(Level::Warning, why),
+                }
+            }
+        }
+        let Some(done) = self.routing_tools.poll() else {
+            return;
+        };
+        if self.engine.opening() != done.opening || self.engine.revision() != done.base_revision {
+            self.say(
+                Level::Info,
+                "Board changed while routing tool ran; result discarded",
+            );
+            return;
+        }
+        let evaluators = sparksmith_core::Evaluators {
+            footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+            board: crate::pcb_editor::board_shape::host_evaluator(),
+        };
+        match done.outcome {
+            RoutingToolOutcome::Fanout(Ok(plan)) => {
+                let has_edits = !plan.edits.add.is_empty()
+                    || !plan.edits.replace.is_empty()
+                    || !plan.edits.remove.is_empty()
+                    || !plan.edits.vias.is_empty()
+                    || !plan.edits.move_vias.is_empty();
+                if !has_edits {
+                    self.say(Level::Info, "No pads needed fanout");
+                    return;
+                }
+                let rev = self.engine.revision();
+                let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
+                    edits: plan.edits,
+                });
+                match self.engine.apply_all_hosted(rev, vec![op], evaluators) {
+                    Ok(_) => {
+                        let r = &plan.report;
+                        self.say_with(
+                            Level::Ok,
+                            format!(
+                                "Fanout escaped {}/{} pads (+{} tracks, +{} vias) in {:.1}s",
+                                r.pads_escaped,
+                                r.pads_total,
+                                r.tracks_added,
+                                r.vias_added,
+                                done.elapsed_secs
+                            ),
+                            vec![ToastAction::Undo],
+                        );
+                    }
+                    Err(err) => self.say(Level::Warning, crate::refusal::shown_error(&err)),
+                }
+            }
+            RoutingToolOutcome::Fanout(Err(err)) => self.say(Level::Warning, err),
+            RoutingToolOutcome::TunePairs(Ok(plan)) => {
+                let has_edits = !plan.edits.add.is_empty()
+                    || !plan.edits.replace.is_empty()
+                    || !plan.edits.remove.is_empty()
+                    || !plan.edits.vias.is_empty()
+                    || !plan.edits.move_vias.is_empty();
+                if !has_edits {
+                    self.say(
+                        Level::Info,
+                        "Differential pairs already within skew tolerance",
+                    );
+                    return;
+                }
+                let rev = self.engine.revision();
+                let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
+                    edits: plan.edits,
+                });
+                match self.engine.apply_all_hosted(rev, vec![op], evaluators) {
+                    Ok(_) => {
+                        let r = &plan.report;
+                        self.say_with(
+                            Level::Ok,
+                            format!(
+                                "Tuned {} pair(s) (+{:.2} mm) in {:.1}s",
+                                r.pairs.len(),
+                                r.total_added_mm,
+                                done.elapsed_secs
+                            ),
+                            vec![ToastAction::Undo],
+                        );
+                    }
+                    Err(err) => self.say(Level::Warning, crate::refusal::shown_error(&err)),
+                }
+            }
+            RoutingToolOutcome::TunePairs(Err(err)) => self.say(Level::Warning, err),
+        }
+    }
+
+    /// Keep the 3D PDN heatmap overlay synced off-thread and cleared whenever
+    /// turned Off or outside PCB 3D view.
+    fn sync_pdn_heatmap(&mut self, ctx: &egui::Context) {
+        if self.pcb.take_pending_pdn_cycle() {
+            let next = self.pdn_heatmap.cycle_mode();
+            self.say(Level::Info, format!("3D PDN Heatmap: {}", next.label()));
+        }
+        self.pcb.set_pdn_mode_mirror(self.pdn_heatmap.mode());
+        let pcb_3d = self.workspace == Workspace::Pcb && self.pcb.is_3d();
+        self.pdn_heatmap.sync_viewport(
+            ctx,
+            pcb_3d,
+            self.engine.opening(),
+            self.engine.revision(),
+            self.engine.project(),
+            &mut self.scene.viewport,
+        );
+    }
+
     /// Tell the person something: a toast now, and the same text in
     /// Messages. The severity is explicit, never guessed from the text.
     fn say(&mut self, level: Level, text: impl Into<String>) {
@@ -1729,6 +1886,8 @@ impl App {
             engine,
             opening,
             autoroute,
+            routing_tools,
+            pdn_heatmap,
             last_autoroute_report,
             engine_worker,
             part,
@@ -1806,6 +1965,10 @@ impl App {
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
+        routing_tools.cancel();
+        pdn_heatmap.cancel_in_flight();
+        *pdn_heatmap = crate::pdn_heatmap::PdnHeatmapState::default();
+        scene.viewport.set_pdn_heatmap(None);
         *last_autoroute_report = None;
         engine_worker.cancel_all();
         *welcome = None;
@@ -2164,6 +2327,13 @@ impl App {
                 let ctx = ui.ctx().clone();
                 let operation = self.pcb.variant_pill(ui, rect, self.engine.project(), row);
                 self.apply(&ctx, crate::refusal::Origin::Command, operation);
+                if crate::pdn_heatmap::show_legend_pill(ui, rect, &self.pdn_heatmap) {
+                    self.pdn_heatmap
+                        .set_mode(crate::pdn_heatmap::PdnOverlayMode::Off);
+                    self.pcb
+                        .set_pdn_mode_mirror(crate::pdn_heatmap::PdnOverlayMode::Off);
+                    self.scene.viewport.set_pdn_heatmap(None);
+                }
             }
             pick
         };
@@ -2422,6 +2592,8 @@ impl eframe::App for App {
         self.file_effects(&ctx);
         self.refill_fills(&ctx);
         self.poll_autoroute(&ctx);
+        self.poll_routing_tools(&ctx);
+        self.sync_pdn_heatmap(&ctx);
         self.poll_engine_worker(&ctx);
         self.poll_ai_balance(&ctx);
         self.serve_run_new();

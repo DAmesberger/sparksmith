@@ -412,6 +412,14 @@ pub struct PcbEditor {
     /// a selection's Delete or Lock. `App::apply` applies both in one undo
     /// step, or neither.
     pub(crate) first: Option<Operation>,
+    /// Pending off-thread `layout.fanout` request queued by the Ribbon or palette.
+    pending_fanout: Option<layout::autoroute::FanoutRequest>,
+    /// Pending off-thread `layout.tune_pairs` request queued by the Ribbon or palette.
+    pending_tune_pairs: Option<layout::autoroute::tune::TunePairsRequest>,
+    /// Mirrored 3D PDN heatmap display mode (synced from `App` for the Ribbon button).
+    pdn_mode_mirror: crate::pdn_heatmap::PdnOverlayMode,
+    /// Pending 3D PDN heatmap mode cycle requested from the Ribbon or palette.
+    pending_pdn_cycle: bool,
     /// Two-finger scrolling across frames.
     trackpad: crate::navigation::Trackpad,
     mode: PcbMode,
@@ -684,6 +692,10 @@ impl Default for PcbEditor {
     fn default() -> Self {
         Self {
             first: None,
+            pending_fanout: None,
+            pending_tune_pairs: None,
+            pdn_mode_mirror: crate::pdn_heatmap::PdnOverlayMode::Off,
+            pending_pdn_cycle: false,
             trackpad: Default::default(),
             mode: PcbMode::Layout,
             view_3d: false,
@@ -846,6 +858,26 @@ impl PcbEditor {
             reports: old.reports,
             ..Self::default()
         };
+    }
+
+    /// Take any pending off-thread `layout.fanout` request once.
+    pub fn take_pending_fanout(&mut self) -> Option<layout::autoroute::FanoutRequest> {
+        self.pending_fanout.take()
+    }
+
+    /// Take any pending off-thread `layout.tune_pairs` request once.
+    pub fn take_pending_tune_pairs(&mut self) -> Option<layout::autoroute::tune::TunePairsRequest> {
+        self.pending_tune_pairs.take()
+    }
+
+    /// Keep the Ribbon's 3D PDN Heatmap button state in sync with `App`.
+    pub fn set_pdn_mode_mirror(&mut self, mode: crate::pdn_heatmap::PdnOverlayMode) {
+        self.pdn_mode_mirror = mode;
+    }
+
+    /// Take any pending 3D PDN Heatmap cycle request once.
+    pub fn take_pending_pdn_cycle(&mut self) -> bool {
+        std::mem::take(&mut self.pending_pdn_cycle)
     }
 
     /// The layers PCB 3D shows: its own toggles, with the outer copper and
@@ -1416,6 +1448,11 @@ impl PcbEditor {
             };
         }
         let pending = !layout::sync_preview(engine.project()).is_empty();
+        let project = engine.project();
+        let has_pairs_or_groups =
+            !project.rules.diff_pairs.is_empty() || !project.rules.length_groups.is_empty();
+        let has_unlocked_copper =
+            project.tracks.iter().any(|t| !t.locked) || project.vias.iter().any(|v| !v.locked);
         Ribbon {
             tabs,
             groups: vec![
@@ -1442,11 +1479,40 @@ impl PcbEditor {
                                 "Route copper from a pad"
                             }),
                         Button::new("autoroute", "trace", "Autoroute")
-                            .enabled(!self.is_3d() && !engine.project().placements.is_empty())
+                            .enabled(!self.is_3d() && !project.placements.is_empty())
                             .tip(if self.is_3d() {
                                 "Autoroute all open connections on the board; switch to Layout to autoroute"
                             } else {
                                 "Autoroute all open connections on the board; one undo step"
+                            }),
+                        Button::new("fanout", "trace", "Fanout")
+                            .enabled(!not_layout && !project.placements.is_empty())
+                            .tip(if not_layout {
+                                "Escape BGA and fine-pitch SMD pads to planes; switch to Layout to run fanout"
+                            } else if project.placements.is_empty() {
+                                "Place components on the board before running fanout"
+                            } else {
+                                "Escape BGA and fine-pitch SMD pads to planes off-thread; one undo step"
+                            }),
+                        Button::new("tune-pairs", "dimension", "Tune pairs")
+                            .enabled(!not_layout && !project.tracks.is_empty() && has_pairs_or_groups)
+                            .tip(if not_layout {
+                                "Match differential-pair skew and length groups; switch to Layout first"
+                            } else if !has_pairs_or_groups {
+                                "Define a differential pair or length group in High speed rules first"
+                            } else if project.tracks.is_empty() {
+                                "Route differential-pair tracks before tuning pairs"
+                            } else {
+                                "Automatically match differential-pair skew and length groups off-thread; one undo step"
+                            }),
+                        Button::new("unroute-board", "close", "Unroute")
+                            .enabled(!not_layout && has_unlocked_copper)
+                            .tip(if not_layout {
+                                "Remove all unlocked tracks and vias on the board; switch to Layout first"
+                            } else if !has_unlocked_copper {
+                                "No unlocked tracks or vias to unroute"
+                            } else {
+                                "Remove all unlocked tracks and vias on the board; locked copper stays intact; one undo step"
                             }),
                         Button::new("via", "circle", "Via")
                             .enabled(!not_layout)
@@ -1457,11 +1523,11 @@ impl PcbEditor {
                                 "Place a through via on a net"
                             }),
                         Button::new("tune", "dimension", "Tune")
-                            .enabled(!not_layout && !engine.project().tracks.is_empty())
+                            .enabled(!not_layout && !project.tracks.is_empty())
                             .selected(self.tool == Tool::Tune)
                             .tip(if not_layout {
                                 "Meander a track to its length target; switch to Layout to tune"
-                            } else if engine.project().tracks.is_empty() {
+                            } else if project.tracks.is_empty() {
                                 "Meander a track to its length target; route a track first"
                             } else {
                                 "Meander a track to its length target"
@@ -1516,7 +1582,7 @@ impl PcbEditor {
                                 "Write text on the top or bottom silkscreen"
                             }),
                         Button::new("refill", "update", "Refill")
-                            .enabled(!engine.project().fills.is_empty())
+                            .enabled(!project.fills.is_empty())
                             .tip("Compute the copper of every fill from the board as it is now"),
                         Button::new(
                             "plan-overlay",
@@ -1539,6 +1605,20 @@ impl PcbEditor {
                 Group {
                     label: "Output",
                     tools: vec![
+                        Button::new(
+                            "pdn-heatmap",
+                            "render_scene",
+                            self.pdn_mode_mirror.ribbon_label(),
+                        )
+                        .enabled(!project.nets.is_empty())
+                        .selected(
+                            self.is_3d()
+                                && self.pdn_mode_mirror
+                                    != crate::pdn_heatmap::PdnOverlayMode::Off,
+                        )
+                        .tip(
+                            "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
+                        ),
                         Button::new("production", "export", "Production")
                             .selected(self.production.is_some())
                             .tip("Check the board and write Gerber, drill, assembly and drawing files"),
@@ -1590,6 +1670,41 @@ impl PcbEditor {
                 self.end_route();
                 self.floorplan.pending_autoroute =
                     Some(layout::autoroute::AutorouteBrief::default());
+            }
+            "fanout" if self.needs_profile(&engine.project().rules, "Can't run fanout") => {
+                self.end_route();
+                let mut instances: Vec<Id> = self.group.parts.iter().copied().collect();
+                if instances.is_empty()
+                    && let Some(id) = self.instance
+                    && engine.project().placements.iter().any(|p| p.instance == id)
+                {
+                    instances.push(id);
+                }
+                self.pending_fanout = Some(layout::autoroute::FanoutRequest {
+                    instances,
+                    ..Default::default()
+                });
+            }
+            "tune-pairs" if self.needs_profile(&engine.project().rules, "Can't tune pairs") => {
+                self.end_route();
+                self.pending_tune_pairs =
+                    Some(layout::autoroute::tune::TunePairsRequest::default());
+            }
+            "unroute-board" if !self.view_3d => {
+                self.end_route();
+                let req = layout::autoroute::UnrouteRequest {
+                    all: true,
+                    ..Default::default()
+                };
+                if let Ok((objects, _)) = layout::autoroute::unroute::plan(engine.project(), &req)
+                    && (!objects.tracks.is_empty() || !objects.vias.is_empty())
+                {
+                    return Some(Operation::Layout(LayoutCommand::DeleteObjects { objects }));
+                }
+            }
+            "pdn-heatmap" => {
+                self.set_mode(PcbMode::ThreeD);
+                self.pending_pdn_cycle = true;
             }
             "via" if self.needs_profile(&engine.project().rules, "Can't place a via") => {
                 self.end_route();
@@ -2812,6 +2927,34 @@ impl PcbEditor {
         crate::review_pins_ui::paint_layout_review_pins(ui, &painter, surface, |x_nm, y_nm| {
             view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
         });
+        let active_ws = if self.mode == PcbMode::Floorplan {
+            "floorplan"
+        } else {
+            "layout"
+        };
+        crate::collab_ui::paint_active_workspace_presence(
+            &painter,
+            active_ws,
+            |pos_nm| {
+                Some(view.screen([
+                    pos_nm[0] as f64 / 1_000_000.0,
+                    pos_nm[1] as f64 / 1_000_000.0,
+                ]))
+            },
+            |item_id| {
+                let placement = project.placements.iter().find(|p| {
+                    project.instance(p.instance).is_some_and(|inst| {
+                        inst.designator == item_id || format!("inst:{}", inst.id) == item_id
+                    })
+                })?;
+                let corners = self.cross_corners(project, placement)?;
+                let mut r = Rect::NOTHING;
+                for corner in corners {
+                    r.extend_with(view.screen(corner));
+                }
+                r.is_positive().then_some(r)
+            },
+        );
         if let Some(pill) = self.pills(ui, rect, project) {
             operation = Some(pill);
         }

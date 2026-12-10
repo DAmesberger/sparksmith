@@ -37,6 +37,9 @@ pub(super) enum Hit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Part(Id),
+    /// A pad with an electrical net: offers the part's rows plus net actions
+    /// including `Unroute net`.
+    Pad(Id, Id),
     Track(Id),
     Via(Id),
     Fill(Id),
@@ -62,6 +65,8 @@ pub(super) enum Act {
     DeleteTrack(Id),
     DeleteVia(Id),
     SelectNet(Id),
+    /// Rip up all unlocked tracks and vias on one net in one undo step.
+    UnrouteNet(Id),
     Refill(Id),
     DeleteFill(Id),
     /// Delete the group's tracks, vias and fills.
@@ -99,7 +104,13 @@ impl PcbEditor {
                 self.select_hit(hit);
                 Target::Part(instance)
             }
-            Hit::Pad(instance, _) | Hit::Part(instance) => {
+            Hit::Pad(instance, Some(net)) => {
+                if self.instance != Some(instance) {
+                    self.select_hit(hit);
+                }
+                Target::Pad(instance, net)
+            }
+            Hit::Pad(instance, None) | Hit::Part(instance) => {
                 if self.instance != Some(instance) {
                     self.select_hit(hit);
                 }
@@ -145,9 +156,17 @@ impl PcbEditor {
         }
     }
 
-    /// The net rows of a track or via on `net`.
-    fn net_rows(&self, ctx: &egui::Context, net: Id) -> Rows<Act> {
+    /// The net rows of a track, via, or pad on `net`.
+    fn net_rows(
+        &self,
+        ctx: &egui::Context,
+        project: &sparksmith_core::Project,
+        net: Id,
+        reviewing: bool,
+    ) -> Rows<Act> {
         let lit = self.highlighted == Some(net);
+        let has_unlocked_copper = project.tracks.iter().any(|t| t.net == net && !t.locked)
+            || project.vias.iter().any(|v| v.net == net && !v.locked);
         vec![
             None,
             Some(Entry::act(
@@ -166,6 +185,12 @@ impl PcbEditor {
                 },
                 self.view_toggle_state(crate::commands::PcbView::HighlightNet)
                     .is_ok(),
+            )),
+            Some(Entry::act(
+                "Unroute net",
+                "close",
+                Act::UnrouteNet(net),
+                has_unlocked_copper && !reviewing,
             )),
         ]
     }
@@ -254,6 +279,13 @@ impl PcbEditor {
                 ]);
                 rows
             }
+            Target::Pad(instance, net) => {
+                let mut rows = self.menu_rows(ctx, engine, Target::Part(instance));
+                if !rows.is_empty() {
+                    rows.extend(self.net_rows(ctx, project, net, reviewing));
+                }
+                rows
+            }
             Target::Track(id) => {
                 let Some(track) = project.tracks.iter().find(|t| t.id == id) else {
                     return Vec::new();
@@ -267,7 +299,7 @@ impl PcbEditor {
                     )
                     .key_of(ctx, "pcb.delete"),
                 )];
-                rows.extend(self.net_rows(ctx, track.net));
+                rows.extend(self.net_rows(ctx, project, track.net, reviewing));
                 rows
             }
             Target::Via(id) => {
@@ -283,7 +315,7 @@ impl PcbEditor {
                     )
                     .key_of(ctx, "pcb.delete"),
                 )];
-                rows.extend(self.net_rows(ctx, via.net));
+                rows.extend(self.net_rows(ctx, project, via.net, reviewing));
                 rows
             }
             Target::Fill(id) => {
@@ -472,6 +504,18 @@ impl PcbEditor {
             Act::SelectNet(net) => {
                 self.set_selection(None, None, Some(net));
                 None
+            }
+            Act::UnrouteNet(net) => {
+                let req = sparksmith_core::layout::autoroute::UnrouteRequest {
+                    nets: vec![net],
+                    ..Default::default()
+                };
+                let (objects, _) =
+                    sparksmith_core::layout::autoroute::unroute::plan(project, &req).ok()?;
+                if objects.tracks.is_empty() && objects.vias.is_empty() {
+                    return None;
+                }
+                layout(LayoutCommand::DeleteObjects { objects })
             }
             Act::Refill(id) => Some(Operation::Fill(FillCommand::Refill {
                 target: RefillTarget::One(id),

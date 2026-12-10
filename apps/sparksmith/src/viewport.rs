@@ -1181,7 +1181,6 @@ impl Viewport {
 
     /// Update or clear the live 3D PDN heatmap overlay without rebuilding any
     /// board geometry or material streams.
-    #[allow(dead_code)]
     pub fn set_pdn_heatmap(&mut self, overlay: Option<PdnHeatmapOverlay>) {
         if let Ok(mut slot) = self.pdn_heatmap_slot.lock() {
             match overlay {
@@ -1195,6 +1194,11 @@ impl Viewport {
                 }
             }
         }
+    }
+
+    /// Whether a live 3D PDN heatmap overlay is currently active on this viewport.
+    pub fn pdn_heatmap_active(&self) -> bool {
+        self.pdn_heatmap_key != 0
     }
 
     /// Realistic PCB frame drawn by Sparksmith's [`PcbRenderer`].

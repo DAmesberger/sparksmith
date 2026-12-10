@@ -1659,6 +1659,28 @@
     ]
   },
   {
+    "id": "command/pcb.fanout",
+    "title": "Fanout",
+    "summary": "Place components on the board before running fanout",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.fanout"
+    },
+    "keywords": [
+      "escape",
+      "bga",
+      "qfn",
+      "smd",
+      "pad",
+      "plane",
+      "via",
+      "fanout"
+    ]
+  },
+  {
     "id": "command/pcb.fill",
     "title": "Fill",
     "summary": "Draw a copper fill outline",
@@ -3498,6 +3520,31 @@
     ]
   },
   {
+    "id": "command/pcb.pdn-heatmap",
+    "title": "PDN heatmap (3D)",
+    "summary": "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB",
+      "default_key": null,
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "pdn",
+      "ir",
+      "drop",
+      "voltage",
+      "current",
+      "density",
+      "heatmap",
+      "thermal",
+      "power",
+      "rail",
+      "3d"
+    ]
+  },
+  {
     "id": "command/pcb.place",
     "title": "Place component",
     "summary": "Place a part without pins (fiducial, mounting hole, logo) on the board",
@@ -3582,6 +3629,27 @@
       "pour",
       "zone",
       "recompute"
+    ]
+  },
+  {
+    "id": "command/pcb.report-stuck-route",
+    "title": "Report Stuck Route…",
+    "summary": "Autoroute open connections on the board in one undo step using negotiated topological routing and push-and-shove realization.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/layout.autoroute"
+    },
+    "keywords": [
+      "stuck",
+      "route",
+      "reproducer",
+      "anonymized",
+      "telemetry",
+      "diagnostics",
+      "autoroute"
     ]
   },
   {
@@ -3732,6 +3800,52 @@
     ]
   },
   {
+    "id": "command/pcb.tune-pairs",
+    "title": "Tune pairs",
+    "summary": "Define a differential pair or length group in High speed rules first",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.tune_pairs"
+    },
+    "keywords": [
+      "differential",
+      "pair",
+      "skew",
+      "match",
+      "length",
+      "group",
+      "meander",
+      "tune"
+    ]
+  },
+  {
+    "id": "command/pcb.unroute-board",
+    "title": "Unroute board",
+    "summary": "No unlocked tracks or vias to unroute",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.unroute"
+    },
+    "keywords": [
+      "unroute",
+      "rip",
+      "up",
+      "clear",
+      "remove",
+      "unlocked",
+      "tracks",
+      "vias",
+      "copper",
+      "board"
+    ]
+  },
+  {
     "id": "command/pcb.update",
     "title": "Update PCB from schematic",
     "summary": "Preview bringing schematic changes to the board",
@@ -3790,6 +3904,28 @@
     ]
   },
   {
+    "id": "command/project.compare",
+    "title": "Compare / Hardware Diff…",
+    "summary": "Compare / Hardware Diff from any workspace.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "guide/project-sync"
+    },
+    "keywords": [
+      "compare",
+      "diff",
+      "schematic",
+      "placement",
+      "copper",
+      "bom",
+      "revision",
+      "changes"
+    ]
+  },
+  {
     "id": "command/project.sync",
     "title": "Sync project…",
     "summary": "Sync project from any workspace.",
@@ -3808,7 +3944,8 @@
       "history",
       "restore",
       "share",
-      "visibility"
+      "visibility",
+      "e2ee"
     ]
   },
   {

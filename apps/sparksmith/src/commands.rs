@@ -693,6 +693,10 @@ impl Command {
             Action::Ribbon(Workspace::Pcb, RibbonEvent::Tool(id)) => match id {
                 "route" => "entry/layout.route_apply",
                 "autoroute" => "entry/layout.autoroute",
+                "fanout" => "entry/layout.fanout",
+                "tune-pairs" => "entry/layout.tune_pairs",
+                "unroute-board" => "entry/layout.unroute",
+                "pdn-heatmap" => "panel/model-3d",
                 "via" => "entry/layout.add_via",
                 "tune" => "entry/layout.tune_length",
                 "dimension" => "entry/layout.dimension_add",
@@ -1409,7 +1413,7 @@ fn defaults() -> Vec<Command> {
             "Compare / Hardware Diff…",
             A::CompareProjects,
         )
-        .icon("layers")
+        .icon("display")
         .keywords("compare diff schematic placement copper bom revision changes"),
         app(
             "pcb.report-stuck-route",
@@ -1947,6 +1951,33 @@ fn defaults() -> Vec<Command> {
         )
         .icon("trace")
         .keywords("auto route traces connect nets"),
+        tool(
+            "pcb.fanout",
+            "Fanout",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "fanout",
+        )
+        .icon("trace")
+        .keywords("escape bga qfn smd pad plane via fanout"),
+        tool(
+            "pcb.tune-pairs",
+            "Tune pairs",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "tune-pairs",
+        )
+        .icon("dimension")
+        .keywords("differential pair skew match length group meander tune"),
+        tool(
+            "pcb.unroute-board",
+            "Unroute board",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "unroute-board",
+        )
+        .icon("close")
+        .keywords("unroute rip up clear remove unlocked tracks vias copper board"),
         tool("pcb.via", "Via", C::PcbLayout, Workspace::Pcb, "via")
             .chord(Chord::key(K::V))
             .icon("circle")
@@ -2035,6 +2066,15 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::P).with_shift())
         .icon("update")
         .keywords("pour zone recompute"),
+        tool(
+            "pcb.pdn-heatmap",
+            "PDN heatmap (3D)",
+            C::Pcb,
+            Workspace::Pcb,
+            "pdn-heatmap",
+        )
+        .icon("render_scene")
+        .keywords("pdn ir drop voltage current density heatmap thermal power rail 3d"),
         tool(
             "pcb.production",
             "Production files…",
