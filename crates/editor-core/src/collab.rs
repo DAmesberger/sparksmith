@@ -1210,6 +1210,27 @@ fn compute_block_inverse(
             }
             ops
         }
+        BlockCommand::SetOutline { id, .. } => {
+            let old = before.block(*id)?;
+            vec![Operation::Block(BlockCommand::SetOutline {
+                id: *id,
+                outline: old.outline.clone(),
+            })]
+        }
+        BlockCommand::SetSheetRegion { id, .. } => {
+            let old = before.block(*id)?;
+            vec![Operation::Block(BlockCommand::SetSheetRegion {
+                id: *id,
+                region: old.sheet_region.clone(),
+            })]
+        }
+        BlockCommand::SetBlueprint { id, .. } => {
+            let old = before.block(*id)?;
+            vec![Operation::Block(BlockCommand::SetBlueprint {
+                id: *id,
+                blueprint: old.blueprint.clone(),
+            })]
+        }
         _ => return None,
     };
     Some(inv)

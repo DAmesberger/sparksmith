@@ -4,7 +4,10 @@ use crate::format::as_saved;
 use crate::ids::Endpoint;
 use crate::library::bundle::{AssetBytes, PackedAsset, asset_hash};
 use crate::library::footprint_source::{DimKind, DimValue, SketchPointId, SketchRef};
-use crate::model::block::{BlockKind, BlockMemberRole, MemberRole, RectNm};
+use crate::model::block::{
+    BlockBlueprint, BlockTemplateLink, BlueprintPlacement, BlueprintProximity, BlueprintRoute,
+    BlueprintRouteKind, BlueprintTerminal, BlueprintVia, SheetBlockRegion,
+};
 use crate::model::board::ConstraintTarget;
 use crate::model::dimension::{BoardRef, FeatureRef, PartDimension, PartRelation};
 use crate::model::floorplan::{
@@ -73,35 +76,113 @@ fn manifest_contains_explicit_format_version_and_no_local_paths() -> Fallible {
 }
 
 #[test]
-fn floorplan_and_blocks_with_kind_roles_room_round_trip() -> Fallible {
+fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip() -> Fallible {
+    use crate::model::Layer;
+    use std::collections::BTreeMap;
+
     let mut file = Engine::demo()?.to_file();
     let inst_a = file.project.instances[0].id;
     let inst_b = file.project.instances[1].id;
+    let sheet_id = file.project.sheets.first();
 
-    // Add a Track A block with kind, roles and integer nm room.
+    // Add a generic template block with complex L-shaped outline, sheet_region,
+    // and internal-only BlockBlueprint (all integer nm).
     let block_id = file.project.next_id;
     file.project.next_id += 1;
+    let l_outline = vec![
+        PointNm::new(Nm::new(0)?, Nm::new(0)?),
+        PointNm::new(Nm::new(20_000_000)?, Nm::new(0)?),
+        PointNm::new(Nm::new(20_000_000)?, Nm::new(8_000_000)?),
+        PointNm::new(Nm::new(10_000_000)?, Nm::new(8_000_000)?),
+        PointNm::new(Nm::new(10_000_000)?, Nm::new(16_000_000)?),
+        PointNm::new(Nm::new(0)?, Nm::new(16_000_000)?),
+    ];
     file.project.blocks.push(Block {
         id: block_id,
         name: "Power Stage".into(),
         members: vec![inst_a, inst_b],
         locked: false,
-        kind: Some(BlockKind::PowerConverter),
-        roles: vec![
-            BlockMemberRole {
-                instance: inst_a,
-                role: MemberRole::Anchor,
-            },
-            BlockMemberRole {
+        sheet_region: Some(SheetBlockRegion {
+            sheet: sheet_id,
+            outline: vec![
+                PointNm::new(Nm::new(10_000_000)?, Nm::new(10_000_000)?),
+                PointNm::new(Nm::new(40_000_000)?, Nm::new(10_000_000)?),
+                PointNm::new(Nm::new(40_000_000)?, Nm::new(30_000_000)?),
+                PointNm::new(Nm::new(10_000_000)?, Nm::new(30_000_000)?),
+            ],
+        }),
+        outline: l_outline,
+        template: None,
+        blueprint: Some(BlockBlueprint {
+            source: Some("datasheet-ref".into()),
+            anchor: Some(inst_a),
+            placements: vec![
+                BlueprintPlacement {
+                    instance: inst_a,
+                    offset_nm: PointNm::new(Nm::ZERO, Nm::ZERO),
+                    rotation_mdeg: 0,
+                    side: Layer::Top,
+                },
+                BlueprintPlacement {
+                    instance: inst_b,
+                    offset_nm: PointNm::new(Nm::new(5_000_000)?, Nm::new(0)?),
+                    rotation_mdeg: 90_000,
+                    side: Layer::Top,
+                },
+            ],
+            routes: vec![BlueprintRoute {
+                net_anchor: Some(BlueprintTerminal {
+                    instance: inst_a,
+                    pad: "2".into(),
+                }),
+                layer: CopperLayer::Top,
+                width_nm: Nm::new(400_000)?,
+                points: vec![
+                    PointNm::new(Nm::new(1_000_000)?, Nm::ZERO),
+                    PointNm::new(Nm::new(4_000_000)?, Nm::ZERO),
+                ],
+                kind: BlueprintRouteKind::Track,
+            }],
+            vias: vec![BlueprintVia {
+                net_anchor: BlueprintTerminal {
+                    instance: inst_a,
+                    pad: "2".into(),
+                },
+                offset_nm: PointNm::new(Nm::new(2_500_000)?, Nm::ZERO),
+                drill_nm: Nm::new(300_000)?,
+                diameter_nm: Nm::new(600_000)?,
+            }],
+            constraints: vec![BlueprintProximity {
                 instance: inst_b,
-                role: MemberRole::Decoupling,
-            },
-        ],
-        room: Some(RectNm {
-            min: PointNm::new(Nm::new(1_000_000)?, Nm::new(2_000_000)?),
-            max: PointNm::new(Nm::new(15_000_000)?, Nm::new(12_000_000)?),
+                near_instance: inst_a,
+                max_dist_nm: Nm::new(6_000_000)?,
+            }],
         }),
     });
+
+    // Also add a linked instanced block (using another instance if present, or cloning inst_a's ref)
+    // to verify BlockTemplateLink round-trips in board/blocks.jsonl.
+    if file.project.instances.len() >= 3 {
+        let inst_c = file.project.instances[2].id;
+        let inst_block_id = file.project.next_id;
+        file.project.next_id += 1;
+        let mut member_map = BTreeMap::new();
+        member_map.insert(inst_a, inst_c);
+        file.project.blocks.push(Block {
+            id: inst_block_id,
+            name: "Power Stage 2".into(),
+            members: vec![inst_c],
+            locked: false,
+            sheet_region: None,
+            outline: Vec::new(),
+            template: Some(BlockTemplateLink {
+                template_block: block_id,
+                member_map,
+                auto_sync: true,
+            }),
+            blueprint: None,
+        });
+    }
 
     // Add a floorplan with corners, shared edges and an area (all integer nm).
     let c1 = file.project.next_id;
@@ -212,9 +293,10 @@ fn floorplan_and_blocks_with_kind_roles_room_round_trip() -> Fallible {
             .ok_or("missing board/blocks.jsonl")?
             .as_slice(),
     )?;
-    assert!(blocks_text.contains("\"kind\":\"power_converter\""));
-    assert!(blocks_text.contains("\"roles\""));
-    assert!(blocks_text.contains("\"room\""));
+    assert!(blocks_text.contains("\"sheet_region\""));
+    assert!(blocks_text.contains("\"outline\""));
+    assert!(blocks_text.contains("\"blueprint\""));
+    assert!(blocks_text.contains("\"net_anchor\""));
     Ok(())
 }
 

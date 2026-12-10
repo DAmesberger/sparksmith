@@ -1127,10 +1127,12 @@ fn intent_anchor_map(
     board_bounds: Bounds,
 ) -> BTreeMap<Id, ([f32; 2], f32)> {
     let mut out: BTreeMap<Id, ([f32; 2], f32)> = BTreeMap::new();
-    // Block room centers (lowest anchor priority, overridden by areas/intents).
+    // Block outline centers (lowest anchor priority, overridden by areas/intents).
     for blk in &project.blocks {
-        if let Some(room) = blk.room {
-            let c = room.center().to_mm_f64();
+        if blk.outline.len() >= 3
+            && let Some(b) = Bounds::of(blk.outline.iter().map(|p| p.to_mm_f64()))
+        {
+            let c = b.center();
             let center = [c[0] as f32, c[1] as f32];
             for &m in &blk.members {
                 out.entry(m).or_insert((center, 1.05));

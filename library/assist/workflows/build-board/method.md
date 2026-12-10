@@ -27,9 +27,9 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 *Design phase: `schematic`*
 
-**Core verbs:** batch `schematic.place_symbol` + `schematic.connect_net_label` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
+**Core verbs:** batch `schematic.place_symbol` + `schematic.connect_net_label` + `block.add` / `block.set_sheet_region` / `block.instance_schematic` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
 
-1. **Place symbols and power rails cleanly.** Group by functional block (power, MCU/logic, analog/sensors, interfaces/connectors) with clean left-to-right signal flow.
+1. **Place symbols, define blocks, and instance repeated subcircuits.** Group related subcircuits into generic blocks (`block.add`, optional dashed `block.set_sheet_region`) with clean left-to-right signal flow; for repeated channels/stages, duplicate with `block.instance_schematic` so every linked instance stays mapped to its template via `member_map`.
 2. **Wire with net labels and buses.** Prefer `schematic.connect_net_label` and structured buses for multi-signal interfaces (SPI, I2C, UART, USB, RMII/RGMII) to avoid tangled cross-sheet wires. Include required decoupling, pull-ups, ESD protection, and star-ground net ties.
 3. **Run ERC and resolve blocking issues.** Inspect `project.issues` (schematic scope) and resolve unconnected inputs, missing power flags, or pin-direction conflicts before leaving the schematic.
 4. Submit the schematic summary with `assist.step_result`.
@@ -46,7 +46,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 - `plan.power_set` / `plan.intent_set`, then `query plan.notes {}`
 
 1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones.
-2. **Group functional blocks and lock fixed anchors.** Use `block.add` to group functional subcircuits (power converter, USB+ESD interface, MCU core + decoupling, user interface) before global placement, then present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
+2. **Group blocks, set custom outlines/blueprints, and lock fixed anchors.** Group subcircuits with `block.add` (and optional complex polygon `block.set_outline` for L-shapes/notches, or internal-only datasheet reference `block.set_blueprint` / `block.capture_blueprint` / `block.apply_blueprint` with automatic instance sync) before global placement, then present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
 3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set` (assigning functional blocks to areas via `PlacementIntent::Block`).
 4. **Verify `plan.notes`.** Inspect every `short` note and resolve bottlenecks via `plan.propose` / `plan.decide` before placing parts.
 5. Submit the floorplan & anchor summary with `assist.step_result`.
@@ -57,7 +57,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 **Core verbs:** `apply` `block.arrange` (optional per block), `query plan.sample_placements {}`, then `apply` `plan.apply_option` (or `plan.place` with `poses` / `{"dry_run": false, "relocate_unlocked": true}`).
 
-1. **Arrange functional blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` to pack critical subcircuit passives (decoupling caps `<= 1.5 mm` from target VCC/GND pins, inline ESD diodes & series resistors on diff-pair axes, compact switching loops) around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents.
+1. **Arrange blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` (honoring any attached `BlockBlueprint` poses/proximity constraints or pure netlist connectivity) and `block.apply_blueprint` to pack critical subcircuit passives around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents.
 2. **Compare objective scores.** Report each candidate's HPWL (mm), airwire crossings, `L4` routability %, `plan.notes` short count, and concise engineering rationale (e.g. compact power loop vs. thermal separation vs. single-sided assembly).
 3. **Commit the chosen option atomically.** Once the person picks an option (or confirms the recommended option), commit the exact verified poses from that option atomically via `plan.apply_option` (or `plan.place` with `poses`).
 4. Submit the placement summary with `assist.step_result`.
@@ -68,8 +68,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 **Core verbs:** `act layout.autoroute {"prefer_floorplan": true, "profile": "default"}`, `query layout.route_report {}`, `query project.issues {"scope":{"kind":"all"}}`, `apply` `plan.suggest {}` / `plan.decide {"proposal": <id>, "outcome": "accepted", "by": "assistant", "note": "..."}`, `layout.tune_pairs`, `layout.fanout`.
 
-1. **Autoroute with floorplan guidance.** Run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper and differential-pair rules.
-2. **Inspect `RouteDiagnostics` & `A9` conflict cores.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`) for open nets, portal overflows, return-path breaks, DRC findings, and minimal UNSAT conflict cores.
+1. **Autoroute with floorplan & blueprint guidance.** Run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper, internal block blueprints (exact Pass 3a commit + Pass 3b obstacle-dodging mimicry across all linked instances, leaving external port nets free), and differential-pair rules.
+2. **Inspect `RouteDiagnostics`, `blueprint_adherence` & `A9` conflict cores.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`) for open nets, portal overflows, return-path breaks, `blueprint_adherence`, DRC findings, and minimal UNSAT conflict cores.
 3. **Run bounded repair rounds (up to 3).** For any open cut or diagnostic violation:
    - Call `plan.suggest` to produce fork-verified floorplan/placement repair proposals.
    - Apply accepted repairs through `plan.propose` / `plan.decide` without moving locked anchors.

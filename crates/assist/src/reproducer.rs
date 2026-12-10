@@ -739,6 +739,7 @@ mod tests {
             }],
             unsat_cores: vec![],
             repair_options: vec![],
+            blueprint_adherence: vec![],
         };
 
         let bundle = build_anonymized_reproducer(&project, None, Some(&diag))?;

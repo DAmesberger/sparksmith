@@ -191,8 +191,16 @@ impl Operation {
             | Self::Plan(_)
             | Self::Block(
                 instances::blocks::BlockCommand::BoardMove { .. }
-                | instances::blocks::BlockCommand::BoardLock { .. },
+                | instances::blocks::BlockCommand::BoardLock { .. }
+                | instances::blocks::BlockCommand::SetOutline { .. }
+                | instances::blocks::BlockCommand::SetBlueprint { .. }
+                | instances::blocks::BlockCommand::CaptureBlueprint { .. }
+                | instances::blocks::BlockCommand::ApplyBlueprint { .. },
             ) => Area::Pcb,
+            Self::Block(
+                instances::blocks::BlockCommand::SetSheetRegion { .. }
+                | instances::blocks::BlockCommand::InstanceSchematic { .. },
+            ) => Area::Schematic,
             Self::Schematic(
                 schematic::SchematicCommand::SetProperties { .. }
                 | schematic::SchematicCommand::RenameProject { .. },
@@ -2516,6 +2524,53 @@ impl Engine {
                     }
                     B::BoardLock { ids, locked } => {
                         layout::blocks::lock(project, &ids, locked)?;
+                    }
+                    B::SetOutline { id, outline } => {
+                        instances::blocks::set_outline(project, id, outline)?;
+                    }
+                    B::SetSheetRegion { id, region } => {
+                        instances::blocks::set_sheet_region(project, id, region)?;
+                    }
+                    B::SetBlueprint { id, blueprint } => {
+                        instances::blocks::set_blueprint(project, id, blueprint)?;
+                    }
+                    B::CaptureBlueprint {
+                        id,
+                        source,
+                        sync_instances,
+                    } => {
+                        layout::blocks::capture_and_store_blueprint(
+                            project,
+                            id,
+                            source,
+                            sync_instances,
+                            evaluators.board,
+                        )?;
+                        layout::validate(project)?;
+                    }
+                    B::ApplyBlueprint { id, apply_routes } => {
+                        layout::blocks::apply_blueprint(
+                            project,
+                            id,
+                            apply_routes,
+                            evaluators.board,
+                        )?;
+                        layout::validate(project)?;
+                    }
+                    B::InstanceSchematic {
+                        source_block,
+                        sheet,
+                        offset_nm,
+                        name,
+                    } => {
+                        let block = schematic::blocks::instance_schematic(
+                            project,
+                            source_block,
+                            sheet,
+                            offset_nm,
+                            name.as_deref(),
+                        )?;
+                        outcome = Outcome::BlockAdded { block };
                     }
                 }
                 if next != *candidate.project {

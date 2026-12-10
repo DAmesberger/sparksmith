@@ -3837,7 +3837,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
     let Some(max_skew) = work.rules.signal(class).pair_max_skew else {
         return;
     };
-    let target_tol = max_skew.clamp(0.02, 0.15);
+    let target_tol = max_skew.clamp(0.02, 0.10);
     let before_pair_imp = pair_impedance_defects(work, pair);
 
     let measure_pair = |project: &Project| -> Option<PairLengthMeasurement> {
@@ -3854,18 +3854,26 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
         Some((lp, ln, None))
     };
 
-    for _ in 0..3 {
+    for _ in 0..4 {
         let Some((len_p, len_n, path_ids)) = measure_pair(work) else {
             return;
         };
         let skew = (len_p - len_n).abs();
-        if skew <= max_skew || skew <= target_tol {
+        if skew <= target_tol {
             return;
         }
-        let (shorter_net, path_set) = if len_p < len_n {
-            (pair.positive, path_ids.as_ref().map(|a| &a[0]))
+        let (shorter_net, partner_net, path_set) = if len_p < len_n {
+            (
+                pair.positive,
+                pair.negative,
+                path_ids.as_ref().map(|a| &a[0]),
+            )
         } else {
-            (pair.negative, path_ids.as_ref().map(|a| &a[1]))
+            (
+                pair.negative,
+                pair.positive,
+                path_ids.as_ref().map(|a| &a[1]),
+            )
         };
         let mut candidates: Vec<(f64, Id)> = work
             .tracks
@@ -3874,7 +3882,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
                 t.net == shorter_net && !t.locked && path_set.is_none_or(|set| set.contains(&t.id))
             })
             .map(|t| (euclid(t.start, t.end), t.id))
-            .filter(|(len, _)| *len >= 1.2)
+            .filter(|(len, _)| *len >= 0.6)
             .collect();
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
         if candidates.is_empty() {
@@ -3884,10 +3892,35 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
         let obstacles = Obstacles::of(work);
         let graph = CopperGraph::of(work);
         let mut improved = false;
-        'tune: for (_, track_id) in candidates.into_iter().take(6) {
+        'tune: for (_, track_id) in candidates.into_iter().take(8) {
             for &chunk in &[skew, skew * 0.5, skew.min(1.5)] {
-                if chunk < 0.05 {
+                if chunk < 0.02 {
                     continue;
+                }
+                // Try away-from-partner phase-matching bump first (Sawtooth/Trombone)
+                // so tight coupled pairs close skew cleanly without encroaching on partner.
+                if let Ok(plan) = meander::plan_pair_phase_bump(
+                    work,
+                    &obstacles,
+                    &graph,
+                    track_id,
+                    partner_net,
+                    chunk,
+                    None,
+                    None,
+                    None,
+                ) {
+                    let mut trial = work.clone();
+                    if apply_routes(&mut trial, plan.edits).is_ok()
+                        && !adds_drc_defect(before_drc, &trial)
+                        && pair_impedance_defects(&trial, pair) <= before_pair_imp
+                        && let Some((np, nn, _)) = measure_pair(&trial)
+                        && (np - nn).abs() + 0.005 < skew
+                    {
+                        *work = trial;
+                        improved = true;
+                        break 'tune;
+                    }
                 }
                 for style in [MeanderStyle::Trombone, MeanderStyle::Accordion] {
                     let req = TuneRequest {
@@ -3909,7 +3942,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
                         continue;
                     }
                     if let Some((np, nn, _)) = measure_pair(&trial)
-                        && (np - nn).abs() + 0.01 < skew
+                        && (np - nn).abs() + 0.005 < skew
                     {
                         *work = trial;
                         improved = true;

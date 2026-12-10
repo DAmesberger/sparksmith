@@ -5,10 +5,14 @@
 //! layering invariant) and translates corridors, fast lanes, area uses, and
 //! power plans into soft routing preferences and per-portal cost multipliers —
 //! never hard walls.
+use super::blueprint::{BlueprintBarrier, BlueprintNetGuide};
 use super::global::NetBrief;
 use super::profile::RoutingProfile;
 use super::topo::PortalPricing;
-use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance, segments_gap};
+use crate::geometry::{
+    Bounds, Point, distance, polygon_contains, polyline_polygon_distance, segment_distance,
+    segments_gap,
+};
 use crate::ids::Id;
 use crate::layout;
 use crate::layout::route_space::RouteSpace;
@@ -127,6 +131,13 @@ pub struct FloorplanNetHint {
     /// Portals `(layer, portal_id)` inside member `Routing`/`Pour`/`Return`
     /// areas or matching `PowerCarrier::Pour` areas.
     pub area_discount_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Portals `(layer, portal_id)` along a fallback [`BlueprintNetGuide`] (`0.35x` attraction).
+    pub blueprint_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Portals `(layer, portal_id)` inside a blueprint block region but off the
+    /// [`BlueprintNetGuide`] polyline (`3.0x` off-guide penalty).
+    pub blueprint_off_guide_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Preferred track width (mm) from a [`BlueprintNetGuide`], if any.
+    pub preferred_width_mm: Option<f64>,
 }
 
 /// Merged per-net soft parameters combining floorplan hints with any explicit
@@ -210,6 +221,9 @@ pub struct FloorplanGuidance {
     /// Protected corridor ribbons (`Forbid` or `fast_lane`) for direct-router
     /// and plane-fanout encroachment checks.
     pub protected_corridors: Vec<ProtectedCorridorRibbon>,
+    /// Protected blueprint `Keepout`/`Pour` polygons blocking foreign-net
+    /// direct-router and plane-fanout encroachment.
+    pub protected_barriers: Vec<BlueprintBarrier>,
     /// Planned arrival order of nets across `(layer, portal_id)` from
     /// `PlanCorridor::start_order` / `end_order`, already oriented along `p.a -> p.b`.
     pub corridor_portal_orders: BTreeMap<(CopperLayer, u32), Vec<Id>>,
@@ -545,6 +559,7 @@ impl FloorplanGuidance {
             net_hints,
             penalty_zones,
             protected_corridors,
+            protected_barriers: Vec::new(),
             corridor_portal_orders,
             intra_area_nets,
             corridor_discount: profile.floorplan_corridor_discount.clamp(0.1, 1.0),
@@ -552,8 +567,107 @@ impl FloorplanGuidance {
         }
     }
 
+    /// Merge Pass 3b [`BlueprintNetGuide`] corridors (`0.35x` attraction along
+    /// the reference polyline, `3.0x` off-guide penalty inside the block region,
+    /// preferred layer & width) and blueprint `Keepout`/`Pour` foreign-net
+    /// barriers onto `space`.
+    pub fn merge_blueprint(
+        &mut self,
+        space: &RouteSpace,
+        guides: &[BlueprintNetGuide],
+        barriers: &[BlueprintBarrier],
+    ) {
+        if guides.is_empty() && barriers.is_empty() {
+            return;
+        }
+        if self.layer_portal_counts.is_empty() {
+            self.layer_portal_counts = space.layers.iter().map(|ls| ls.portals.len()).collect();
+            self.layer_indices = space
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(i, ls)| (ls.layer, i))
+                .collect();
+            if self.corridor_discount <= 0.0 {
+                self.corridor_discount = 0.65;
+            }
+            if self.area_discount <= 0.0 {
+                self.area_discount = 0.85;
+            }
+        }
+
+        for guide in guides {
+            let hint = self.net_hints.entry(guide.net).or_default();
+            push_layer_front(&mut hint.prefer_layers, guide.preferred_layer);
+            if guide.preferred_width_mm > 0.0 {
+                hint.preferred_width_mm = Some(
+                    hint.preferred_width_mm
+                        .map_or(guide.preferred_width_mm, |prev| {
+                            prev.max(guide.preferred_width_mm)
+                        }),
+                );
+            }
+            if guide.polyline.len() >= 2
+                && let Some(&li) = self.layer_indices.get(&guide.preferred_layer)
+                && let Some(ls) = space.layers.get(li)
+            {
+                let reach = guide.corridor_half_width_mm + 0.5;
+                for p in &ls.portals {
+                    if p.is_constraint {
+                        continue;
+                    }
+                    let d = segment_to_polyline_dist(p.a, p.b, &guide.polyline);
+                    if d <= reach {
+                        hint.blueprint_portals.insert((guide.preferred_layer, p.id));
+                    } else if guide.region_bounds.contains(p.midpoint()) {
+                        hint.blueprint_off_guide_portals
+                            .insert((guide.preferred_layer, p.id));
+                    }
+                }
+            }
+        }
+
+        for barrier in barriers {
+            self.protected_barriers.push(barrier.clone());
+            if barrier.polygon.len() < 3 {
+                continue;
+            }
+            let Some(&li) = self.layer_indices.get(&barrier.layer) else {
+                continue;
+            };
+            let Some(ls) = space.layers.get(li) else {
+                continue;
+            };
+            let mut portals = Vec::new();
+            for p in &ls.portals {
+                if p.is_constraint {
+                    continue;
+                }
+                let mid = p.midpoint();
+                if polygon_contains(&barrier.polygon, mid)
+                    || (barrier.bounds.inflated(0.15).contains(mid)
+                        && polyline_polygon_distance(&[p.a, p.b], &barrier.polygon) <= 0.15)
+                {
+                    portals.push(p.id);
+                }
+            }
+            if !portals.is_empty() {
+                self.penalty_zones.push(AreaPenaltyZone {
+                    layer: barrier.layer,
+                    layer_idx: li,
+                    factor: 25.0,
+                    forbid: true,
+                    member_nets: barrier.member_nets.clone(),
+                    portals,
+                });
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.net_hints.is_empty() && self.penalty_zones.is_empty()
+        self.net_hints.is_empty()
+            && self.penalty_zones.is_empty()
+            && self.protected_barriers.is_empty()
     }
 
     pub fn net_hint(&self, net: Id) -> Option<&FloorplanNetHint> {
@@ -569,7 +683,8 @@ impl FloorplanGuidance {
     }
 
     /// True if segment `a -> b` on `layer` for `net` invades any
-    /// `CrossingPolicy::Forbid` corridor of which `net` is NOT a member.
+    /// `CrossingPolicy::Forbid` corridor or blueprint `Keepout`/`Pour` barrier
+    /// of which `net` is NOT a member.
     pub fn segment_violates_forbid_corridor(
         &self,
         net: Id,
@@ -577,21 +692,41 @@ impl FloorplanGuidance {
         a: Point,
         b: Point,
     ) -> bool {
-        self.protected_corridors.iter().any(|c| {
+        let hit_corridor = self.protected_corridors.iter().any(|c| {
             c.forbid
                 && c.layer == layer
                 && !c.member_nets.contains(&net)
                 && segment_to_polyline_dist(a, b, &c.spine) <= c.half_width_mm
+        });
+        if hit_corridor {
+            return true;
+        }
+        self.protected_barriers.iter().any(|bar| {
+            bar.layer == layer
+                && !bar.member_nets.contains(&net)
+                && (polygon_contains(&bar.polygon, a)
+                    || polygon_contains(&bar.polygon, b)
+                    || polyline_polygon_distance(&[a, b], &bar.polygon) <= 0.05)
         })
     }
 
     /// True if point `pt` on `layer` lies inside any `Forbid` or `fast_lane`
-    /// corridor of which `net` is NOT a member.
+    /// corridor or blueprint `Keepout`/`Pour` barrier of which `net` is NOT a member.
     pub fn point_in_protected_corridor(&self, net: Id, layer: CopperLayer, pt: Point) -> bool {
-        self.protected_corridors.iter().any(|c| {
+        let hit_corridor = self.protected_corridors.iter().any(|c| {
             c.layer == layer
                 && !c.member_nets.contains(&net)
                 && point_to_polyline_dist(pt, &c.spine) <= c.half_width_mm + 0.15
+        });
+        if hit_corridor {
+            return true;
+        }
+        self.protected_barriers.iter().any(|bar| {
+            bar.layer == layer
+                && !bar.member_nets.contains(&net)
+                && (polygon_contains(&bar.polygon, pt)
+                    || (bar.bounds.inflated(0.15).contains(pt)
+                        && polyline_polygon_distance(&[pt, pt], &bar.polygon) <= 0.15))
         })
     }
 
@@ -680,6 +815,25 @@ impl FloorplanGuidance {
                     && let Some(slot) = discounts.get_mut(li).and_then(|v| v.get_mut(pid as usize))
                 {
                     *slot = slot.min(self.corridor_discount);
+                    any_non_unit = true;
+                }
+            }
+            for &(layer, pid) in &hint.blueprint_portals {
+                if let Some(&li) = self.layer_indices.get(&layer)
+                    && let Some(slot) = discounts.get_mut(li).and_then(|v| v.get_mut(pid as usize))
+                {
+                    *slot = slot.min(0.35);
+                    any_non_unit = true;
+                }
+            }
+            for &(layer, pid) in &hint.blueprint_off_guide_portals {
+                if hint.blueprint_portals.contains(&(layer, pid)) {
+                    continue;
+                }
+                if let Some(&li) = self.layer_indices.get(&layer)
+                    && let Some(slot) = penalties.get_mut(li).and_then(|v| v.get_mut(pid as usize))
+                {
+                    *slot = slot.max(3.0);
                     any_non_unit = true;
                 }
             }
@@ -2002,9 +2156,10 @@ mod tests {
             name: "AnalogBlock".into(),
             members: vec![r1],
             locked: false,
-            kind: None,
-            roles: Vec::new(),
-            room: None,
+            sheet_region: None,
+            outline: Vec::new(),
+            template: None,
+            blueprint: None,
         });
 
         let mut s = BTreeSet::new();
@@ -2287,9 +2442,10 @@ mod tests {
             name: "LocalBlock".into(),
             members: vec![b1, b2],
             locked: false,
-            kind: None,
-            roles: Vec::new(),
-            room: None,
+            sheet_region: None,
+            outline: Vec::new(),
+            template: None,
+            blueprint: None,
         });
 
         // Floorplan:

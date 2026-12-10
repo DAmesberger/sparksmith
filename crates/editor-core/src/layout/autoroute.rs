@@ -5,6 +5,7 @@
 //!   (`global.rs`) with routing profiles loaded as library data (`profile.rs`).
 //! - Slice A4b: Whole-board detailed realization + selective rip-up and reroute
 //!   (`board.rs`) and per-net status reporting (`report.rs`).
+pub mod blueprint;
 pub mod board;
 pub mod connect;
 pub mod diagnostics;
@@ -23,6 +24,7 @@ pub mod tune;
 pub mod unroute;
 pub mod wavefront;
 
+pub use blueprint::BlockBlueprintAdherence;
 pub use board::{
     AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
     plan_autoroute, plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,

@@ -625,22 +625,30 @@ fn local_constrained(
         ConstrainedStyle::Trombone => local(MeanderStyle::Trombone, length, bumps, a, s, side),
         ConstrainedStyle::Accordion => local(MeanderStyle::Accordion, length, bumps, a, s, side),
         ConstrainedStyle::Sawtooth => {
-            // Each sawtooth tooth has base `2 * s_base`, height `a`, and 45° flanks
-            // (with small top chamfer if `a < s_base`, or flat top of width `s` when taller).
+            // Compact 45° triangular sawtooth bumps: when `a <= half_w` each
+            // tooth is a pure 45° triangle (zero parallel flat top, avoiding
+            // spurious diff-pair parallel-gap impedance mismatch); taller teeth
+            // rise vertically below the 45° apex.
             let pitch = 2.0 * s;
             let along = bumps as f64 * pitch;
             let u0 = ((length - along) / 2.0).max(0.0);
             let v = |x: f64| x * side;
+            let half_w = if bumps > 1 { s * 0.5 } else { s * 0.85 };
             let mut corners = vec![[0.0, 0.0]];
             for i in 0..bumps {
-                let x = u0 + i as f64 * pitch;
-                let ramp = a.min(s * 0.85);
-                corners.push([x, 0.0]);
-                corners.push([x + ramp, v(a)]);
-                if pitch - 2.0 * ramp > 1e-6 {
-                    corners.push([x + pitch - ramp, v(a)]);
+                let xc = u0 + (i as f64 + 0.5) * pitch;
+                if a <= half_w {
+                    corners.push([xc - a, 0.0]);
+                    corners.push([xc, v(a)]);
+                    corners.push([xc + a, 0.0]);
+                } else {
+                    let leg = a - half_w;
+                    corners.push([xc - half_w, 0.0]);
+                    corners.push([xc - half_w, v(leg)]);
+                    corners.push([xc, v(a)]);
+                    corners.push([xc + half_w, v(leg)]);
+                    corners.push([xc + half_w, 0.0]);
                 }
-                corners.push([x + pitch, 0.0]);
             }
             corners.push([length, 0.0]);
             chamfer(&corners, (s / 6.0).min(a / 4.0))
@@ -984,13 +992,22 @@ pub fn plan_pair_phase_bump(
 ) -> Result<MeanderPlan> {
     let track = tuned_track(project, track_id)?;
     let away = side_away_from_partner(project, track, partner_net);
+    let mut spacings = vec![spacing];
+    if spacing.is_none() {
+        let s_min = min_spacing(project, track.width);
+        if s_min + 1e-6 < default_spacing(project, track.width) {
+            spacings.push(Some(s_min));
+        }
+    }
     let mut last_err = None;
-    for style in [ConstrainedStyle::Sawtooth, ConstrainedStyle::Trombone] {
-        match plan_in_region(
-            project, obstacles, graph, track_id, want_mm, style, amplitude, spacing, away, region,
-        ) {
-            Ok(plan) => return Ok(plan),
-            Err(e) => last_err = Some(e),
+    for sp in spacings {
+        for style in [ConstrainedStyle::Sawtooth, ConstrainedStyle::Trombone] {
+            match plan_in_region(
+                project, obstacles, graph, track_id, want_mm, style, amplitude, sp, away, region,
+            ) {
+                Ok(plan) => return Ok(plan),
+                Err(e) => last_err = Some(e),
+            }
         }
     }
     // If away-side didn't have a partner nearby, also try unconstrained side.

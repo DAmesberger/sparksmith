@@ -912,10 +912,6 @@ fn block_arrange_verb_packs_block_atomically_without_overlap() -> Fallible<()> {
             "expected_revision": rev,
             "block": block_id,
             "anchor": anchor,
-            "roles": [
-                {"instance": anchor, "role": "anchor"},
-                {"instance": support, "role": "decoupling"}
-            ],
             "dry_run": true
         }
     }));
@@ -930,10 +926,6 @@ fn block_arrange_verb_packs_block_atomically_without_overlap() -> Fallible<()> {
             "expected_revision": rev,
             "block": block_id,
             "anchor": anchor,
-            "roles": [
-                {"instance": anchor, "role": "anchor"},
-                {"instance": support, "role": "decoupling"}
-            ],
             "dry_run": false
         }
     }));

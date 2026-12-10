@@ -19,7 +19,6 @@ use crate::layout::LayoutCommand;
 use crate::layout::board_edge::BoardEdges;
 use crate::layout::limits::BoardRules;
 use crate::model::Project;
-use crate::model::block::MemberRole;
 use crate::model::board::SolvedBoard;
 use crate::rules::{CopperObject, RuleKey};
 use crate::units::{Angle, PointNm};
@@ -736,16 +735,7 @@ pub(crate) fn optimize_placed_poses(
             .iter()
             .copied()
             .filter(|&id| {
-                movable_set.contains(&id)
-                    && (footprints.get(&id).is_some_and(|fp| fp.pad_count <= 2)
-                        || matches!(
-                            blk.role_of(id),
-                            Some(
-                                MemberRole::Decoupling
-                                    | MemberRole::SeriesTerm
-                                    | MemberRole::Support
-                            )
-                        ))
+                movable_set.contains(&id) && footprints.get(&id).is_some_and(|fp| fp.pad_count <= 2)
             })
             .collect();
         for i in 0..passives.len() {
