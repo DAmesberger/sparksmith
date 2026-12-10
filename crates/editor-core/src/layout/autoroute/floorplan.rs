@@ -8,14 +8,14 @@
 use super::global::NetBrief;
 use super::profile::RoutingProfile;
 use super::topo::PortalPricing;
-use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance};
+use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance, segments_gap};
 use crate::ids::Id;
 use crate::layout;
 use crate::layout::route_space::RouteSpace;
 use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry};
 use crate::model::floorplan::{
-    ALONG_PPM_MAX, AreaUse, CornerPosition, CorridorNetGroup, LayerMap, OrientedEdge, PlanArea,
-    PlanCorridor, PlanEdge, PowerCarrier,
+    ALONG_PPM_MAX, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, LayerMap,
+    OrientedEdge, PlanArea, PlanCorridor, PlanEdge, PowerCarrier,
 };
 use crate::model::{CopperLayer, Project};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,85 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Priority boost granted to nets on a `fast_lane` floorplan corridor so they
 /// route right after differential pairs and ahead of normal single-ended nets.
 pub const FAST_LANE_PRIORITY_BOOST: i32 = 50;
+
+/// Hierarchical staged routing tier (lower tiers route earlier and are
+/// protected with higher victim resistance during rip-up & reroute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoutingTier {
+    /// Tier 0: Differential pairs & fast-lane corridor nets.
+    DiffPairOrFastLane = 0,
+    /// Tier 1: Intra-block local nets (all connected pads belong to instances
+    /// inside the same `project.blocks` functional block).
+    IntraBlock = 1,
+    /// Tier 2: Intra-area local nets (all connected pads reside inside the
+    /// same `project.floorplan` `PlanArea`).
+    IntraArea = 2,
+    /// Tier 3: Inter-area global signals & buses.
+    #[default]
+    GlobalSignal = 3,
+}
+
+/// Classify every net in `project` into its deterministic [`RoutingTier`].
+pub fn classify_routing_tiers(
+    project: &Project,
+    guidance: &FloorplanGuidance,
+) -> BTreeMap<Id, RoutingTier> {
+    let mut tiers: BTreeMap<Id, RoutingTier> = BTreeMap::new();
+    let mut pair_nets: BTreeSet<Id> = BTreeSet::new();
+    for dp in &project.rules.diff_pairs {
+        pair_nets.insert(dp.positive);
+        pair_nets.insert(dp.negative);
+    }
+
+    // Build instance -> set of block IDs for intra-block membership checks.
+    let mut inst_blocks: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for blk in &*project.blocks {
+        for &inst in &blk.members {
+            inst_blocks.entry(inst).or_default().insert(blk.id);
+        }
+    }
+
+    for net in &*project.nets {
+        let nid = net.id;
+        if pair_nets.contains(&nid) || guidance.net_hint(nid).is_some_and(|h| h.fast_lane) {
+            tiers.insert(nid, RoutingTier::DiffPairOrFastLane);
+            continue;
+        }
+        // Check Tier 1: all connected terminal instances share at least one Block.
+        let mut insts: BTreeSet<Id> = BTreeSet::new();
+        for ep in &net.terminals {
+            if project.placement_of(ep.instance).is_some() {
+                insts.insert(ep.instance);
+            }
+        }
+        let is_intra_block = if insts.len() >= 2 {
+            let mut iter = insts.iter();
+            let first_blocks = iter.next().and_then(|id| inst_blocks.get(id));
+            if let Some(first) = first_blocks {
+                first.iter().any(|bid| {
+                    insts
+                        .iter()
+                        .all(|id| inst_blocks.get(id).is_some_and(|s| s.contains(bid)))
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_intra_block {
+            tiers.insert(nid, RoutingTier::IntraBlock);
+            continue;
+        }
+        // Check Tier 2: all connected pads lie inside a common floorplan PlanArea.
+        if guidance.intra_area_nets.contains(&nid) {
+            tiers.insert(nid, RoutingTier::IntraArea);
+            continue;
+        }
+        tiers.insert(nid, RoutingTier::GlobalSignal);
+    }
+    tiers
+}
 
 /// Extra clearance margin (mm) beyond `corridor.width / 2` when matching
 /// `RouteSpace` portal midpoints to a floorplan corridor spine.
@@ -96,14 +175,29 @@ pub fn merge_net_prefs(
     }
 }
 
-/// One floorplan area carrying a soft crossing penalty for non-member nets
-/// (`Quiet`, `KeepClear`, or `Isolation`).
+/// One floorplan area or corridor carrying a crossing penalty (or hard ban)
+/// for non-member nets.
 #[derive(Clone, Debug)]
 struct AreaPenaltyZone {
+    layer: CopperLayer,
     layer_idx: usize,
     factor: f64,
+    forbid: bool,
     member_nets: BTreeSet<Id>,
     portals: Vec<u32>,
+}
+
+/// Resolved corridor ribbon with `CrossingPolicy::Forbid` (or `fast_lane`),
+/// used to keep non-member direct fallbacks and plane fanout vias out of
+/// protected corridors.
+#[derive(Clone, Debug)]
+pub struct ProtectedCorridorRibbon {
+    pub layer: CopperLayer,
+    pub spine: Vec<Point>,
+    pub half_width_mm: f64,
+    pub member_nets: BTreeSet<Id>,
+    pub forbid: bool,
+    pub fast_lane: bool,
 }
 
 /// Resolved floorplan guidance mapped onto a specific `RouteSpace`.
@@ -113,6 +207,14 @@ pub struct FloorplanGuidance {
     layer_indices: BTreeMap<CopperLayer, usize>,
     pub net_hints: BTreeMap<Id, FloorplanNetHint>,
     penalty_zones: Vec<AreaPenaltyZone>,
+    /// Protected corridor ribbons (`Forbid` or `fast_lane`) for direct-router
+    /// and plane-fanout encroachment checks.
+    pub protected_corridors: Vec<ProtectedCorridorRibbon>,
+    /// Planned arrival order of nets across `(layer, portal_id)` from
+    /// `PlanCorridor::start_order` / `end_order`, already oriented along `p.a -> p.b`.
+    pub corridor_portal_orders: BTreeMap<(CopperLayer, u32), Vec<Id>>,
+    /// Nets with `>= 2` pads whose pads ALL reside inside a common `PlanArea`.
+    pub intra_area_nets: BTreeSet<Id>,
     corridor_discount: f64,
     area_discount: f64,
 }
@@ -138,7 +240,49 @@ impl FloorplanGuidance {
 
         let mut net_hints: BTreeMap<Id, FloorplanNetHint> = BTreeMap::new();
         let mut penalty_zones: Vec<AreaPenaltyZone> = Vec::new();
+        let mut protected_corridors: Vec<ProtectedCorridorRibbon> = Vec::new();
+        let mut corridor_portal_orders: BTreeMap<(CopperLayer, u32), Vec<Id>> = BTreeMap::new();
         let mut area_portals_by_id: BTreeMap<Id, (CopperLayer, Vec<u32>)> = BTreeMap::new();
+        let mut intra_area_nets: BTreeSet<Id> = BTreeSet::new();
+
+        // Collect placed pad positions per net for Tier 2 intra-area containment.
+        let mut pads_by_net: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+        for p in layout::pads(project) {
+            pads_by_net.entry(p.net).or_default().push(p.position);
+        }
+
+        // Collect plane/pour owner nets per layer so reference-layer protection
+        // exempts the plane's own net.
+        let mut plane_owners_by_layer: BTreeMap<CopperLayer, BTreeSet<Id>> = BTreeMap::new();
+        for fill in &*project.fills {
+            if let Some(net) = fill.net {
+                plane_owners_by_layer
+                    .entry(fill.layer)
+                    .or_default()
+                    .insert(net);
+            }
+        }
+        for rail in &fp.power {
+            for branch in &rail.branches {
+                match &branch.carrier {
+                    PowerCarrier::Plane { layer } => {
+                        plane_owners_by_layer
+                            .entry(*layer)
+                            .or_default()
+                            .insert(rail.net);
+                    }
+                    PowerCarrier::Pour { area } => {
+                        if let Some(layer) = find_area_layer(fp, *area) {
+                            plane_owners_by_layer
+                                .entry(layer)
+                                .or_default()
+                                .insert(rail.net);
+                        }
+                    }
+                    PowerCarrier::Track { .. } => {}
+                }
+            }
+        }
 
         // 1. Resolve areas across all floorplan layers.
         for layer_map in &fp.layers {
@@ -177,6 +321,26 @@ impl FloorplanGuidance {
                     }
                 }
 
+                // Detect nets whose pads ALL lie inside this PlanArea (Tier 2
+                // intra-area local nets) and grant soft home-region containment.
+                let is_restricted = area
+                    .uses
+                    .iter()
+                    .any(|u| matches!(u, AreaUse::KeepClear | AreaUse::Isolation));
+                if !is_restricted {
+                    for (&nid, pts) in &pads_by_net {
+                        if pts.len() >= 2 && pts.iter().all(|&pt| resolved.contains(pt)) {
+                            intra_area_nets.insert(nid);
+                            if !portals.is_empty() {
+                                let hint = net_hints.entry(nid).or_default();
+                                for &pid in &portals {
+                                    hint.area_discount_portals.insert((layer_map.layer, pid));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut penalty_factor = 1.0_f64;
                 for &u in &area.uses {
                     let f = match u {
@@ -192,8 +356,10 @@ impl FloorplanGuidance {
                 }
                 if penalty_factor > 1.0 && !portals.is_empty() {
                     penalty_zones.push(AreaPenaltyZone {
+                        layer: layer_map.layer,
                         layer_idx: li,
                         factor: penalty_factor,
+                        forbid: false,
                         member_nets,
                         portals,
                     });
@@ -204,19 +370,19 @@ impl FloorplanGuidance {
         // 2. Resolve corridors and fast lanes across all floorplan layers.
         for layer_map in &fp.layers {
             let layer = layer_map.layer;
-            let ls = layer_indices
-                .get(&layer)
-                .and_then(|&li| space.layers.get(li));
+            let li_opt = layer_indices.get(&layer).copied();
+            let ls = li_opt.and_then(|li| space.layers.get(li));
             for corridor in &layer_map.corridors {
                 let nets = expand_corridor_nets(project, corridor);
-                if nets.is_empty() {
-                    continue;
-                }
                 let spine = corridor_spine_mm(corridor);
                 let half_width = corridor.width_nm.to_mm_f64().max(0.0) * 0.5;
-                let reach = half_width + CORRIDOR_PORTAL_PAD_MM;
+                let member_reach = half_width + CORRIDOR_PORTAL_PAD_MM;
+                let non_member_reach = half_width + 0.15;
 
+                // True portal-segment vs corridor-spine polyline distance so
+                // long CDT portals in open areas stay matched!
                 let mut matched_portals = Vec::new();
+                let mut strict_portals = Vec::new();
                 if spine.len() >= 2
                     && let Some(ls) = ls
                 {
@@ -224,9 +390,108 @@ impl FloorplanGuidance {
                         if p.is_constraint {
                             continue;
                         }
-                        if point_to_polyline_dist(p.midpoint(), &spine) <= reach {
+                        let d = segment_to_polyline_dist(p.a, p.b, &spine);
+                        if d <= member_reach {
                             matched_portals.push(p.id);
                         }
+                        if d <= non_member_reach {
+                            strict_portals.push(p.id);
+                        }
+                    }
+                }
+
+                // Feed `start_order` / `end_order` into per-portal arrival
+                // ordering (oriented along `p.a -> p.b`) for `SiblingOrderTable`.
+                let arrival_order: &[Id] = if !corridor.start_order.is_empty() {
+                    &corridor.start_order
+                } else {
+                    &corridor.end_order
+                };
+                if arrival_order.len() >= 2
+                    && spine.len() >= 2
+                    && let Some(ls) = ls
+                {
+                    let spine_dir = [
+                        spine[spine.len() - 1][0] - spine[0][0],
+                        spine[spine.len() - 1][1] - spine[0][1],
+                    ];
+                    // Left-hand lateral normal of corridor spine.
+                    let spine_left = [-spine_dir[1], spine_dir[0]];
+                    for &pid in &matched_portals {
+                        if let Some(p) = ls.portals.get(pid as usize) {
+                            let p_vec = [p.b[0] - p.a[0], p.b[1] - p.a[1]];
+                            let dot = p_vec[0] * spine_left[0] + p_vec[1] * spine_left[1];
+                            let mut ordered = arrival_order.to_vec();
+                            if dot < 0.0 {
+                                ordered.reverse();
+                            }
+                            corridor_portal_orders.insert((layer, pid), ordered);
+                        }
+                    }
+                }
+
+                // Enforce non-member corridor crossing penalties & `Forbid` bans.
+                if let Some(li) = li_opt
+                    && !strict_portals.is_empty()
+                {
+                    let (factor, forbid) = match corridor.crossing {
+                        CrossingPolicy::AllowSameLayer => (8.0, false),
+                        CrossingPolicy::AllowByVia => (25.0, false),
+                        CrossingPolicy::Forbid => (25.0, true),
+                    };
+                    penalty_zones.push(AreaPenaltyZone {
+                        layer,
+                        layer_idx: li,
+                        factor,
+                        forbid,
+                        member_nets: nets.clone(),
+                        portals: strict_portals.clone(),
+                    });
+                }
+
+                if spine.len() >= 2
+                    && (corridor.crossing == CrossingPolicy::Forbid || corridor.fast_lane)
+                {
+                    protected_corridors.push(ProtectedCorridorRibbon {
+                        layer,
+                        spine: spine.clone(),
+                        half_width_mm: half_width,
+                        member_nets: nets.clone(),
+                        forbid: corridor.crossing == CrossingPolicy::Forbid,
+                        fast_lane: corridor.fast_lane,
+                    });
+                }
+
+                // Honor `PlanCorridor::reference_layer`: penalize foreign
+                // signal traces that would split the reference plane directly
+                // beneath this corridor.
+                if let Some(ref_layer) = corridor.reference_layer
+                    && spine.len() >= 2
+                    && let Some(&ref_li) = layer_indices.get(&ref_layer)
+                    && let Some(ref_ls) = space.layers.get(ref_li)
+                {
+                    let mut ref_portals = Vec::new();
+                    for p in &ref_ls.portals {
+                        if p.is_constraint {
+                            continue;
+                        }
+                        if segment_to_polyline_dist(p.a, p.b, &spine) <= non_member_reach {
+                            ref_portals.push(p.id);
+                        }
+                    }
+                    if !ref_portals.is_empty() {
+                        let ref_members = plane_owners_by_layer
+                            .get(&ref_layer)
+                            .cloned()
+                            .unwrap_or_default();
+                        penalty_zones.push(AreaPenaltyZone {
+                            layer: ref_layer,
+                            layer_idx: ref_li,
+                            factor: 20.0,
+                            forbid: false,
+                            member_nets: ref_members,
+                            portals: ref_portals,
+                        });
                     }
                 }
 
@@ -279,6 +544,9 @@ impl FloorplanGuidance {
             layer_indices,
             net_hints,
             penalty_zones,
+            protected_corridors,
+            corridor_portal_orders,
+            intra_area_nets,
             corridor_discount: profile.floorplan_corridor_discount.clamp(0.1, 1.0),
             area_discount: profile.floorplan_area_discount.clamp(0.1, 1.0),
         }
@@ -290,6 +558,60 @@ impl FloorplanGuidance {
 
     pub fn net_hint(&self, net: Id) -> Option<&FloorplanNetHint> {
         self.net_hints.get(&net)
+    }
+
+    /// Planned net arrival order for `(layer, portal_id)` from corridor
+    /// `start_order`/`end_order`, oriented along `portal.a -> portal.b`.
+    pub fn corridor_order_for(&self, layer: CopperLayer, portal_id: u32) -> Option<&[Id]> {
+        self.corridor_portal_orders
+            .get(&(layer, portal_id))
+            .map(Vec::as_slice)
+    }
+
+    /// True if segment `a -> b` on `layer` for `net` invades any
+    /// `CrossingPolicy::Forbid` corridor of which `net` is NOT a member.
+    pub fn segment_violates_forbid_corridor(
+        &self,
+        net: Id,
+        layer: CopperLayer,
+        a: Point,
+        b: Point,
+    ) -> bool {
+        self.protected_corridors.iter().any(|c| {
+            c.forbid
+                && c.layer == layer
+                && !c.member_nets.contains(&net)
+                && segment_to_polyline_dist(a, b, &c.spine) <= c.half_width_mm
+        })
+    }
+
+    /// True if point `pt` on `layer` lies inside any `Forbid` or `fast_lane`
+    /// corridor of which `net` is NOT a member.
+    pub fn point_in_protected_corridor(&self, net: Id, layer: CopperLayer, pt: Point) -> bool {
+        self.protected_corridors.iter().any(|c| {
+            c.layer == layer
+                && !c.member_nets.contains(&net)
+                && point_to_polyline_dist(pt, &c.spine) <= c.half_width_mm + 0.15
+        })
+    }
+
+    /// Hard-banned portals `(layer, portal_id)` for `own_nets` from
+    /// `CrossingPolicy::Forbid` corridors.
+    pub fn forbidden_portals_for(&self, own_nets: &[Id]) -> BTreeSet<(CopperLayer, u32)> {
+        let mut out = BTreeSet::new();
+        for zone in &self.penalty_zones {
+            if !zone.forbid {
+                continue;
+            }
+            let is_member = own_nets.iter().any(|n| zone.member_nets.contains(n));
+            if is_member {
+                continue;
+            }
+            for &pid in &zone.portals {
+                out.insert((zone.layer, pid));
+            }
+        }
+        out
     }
 
     /// Combine floorplan hints for a differential pair `[positive, negative]`.
@@ -389,16 +711,26 @@ impl FloorplanGuidance {
         discounts
     }
 
-    /// Build a standalone `PortalPricing` carrying floorplan soft multipliers
-    /// for `own_nets` (used during detailed fallback & rip-up reroute).
+    /// Build a standalone `PortalPricing` carrying floorplan soft multipliers,
+    /// `CrossingPolicy::Forbid` hard portal bans, and fast-lane via-cost
+    /// overrides for `own_nets` (used during detailed realization & rip-up).
     pub fn portal_pricing_for(&self, own_nets: &[Id]) -> PortalPricing {
         let multipliers = self.portal_multipliers_for(own_nets);
-        if multipliers.is_empty() {
+        let forbidden_portals = self.forbidden_portals_for(own_nets);
+        let via_cost_override = own_nets
+            .iter()
+            .filter_map(|n| self.net_hints.get(n).and_then(|h| h.via_cost_mm))
+            .fold(None, |acc: Option<f64>, v| {
+                Some(acc.map_or(v, |prev| prev.max(v)))
+            });
+        if multipliers.is_empty() && forbidden_portals.is_empty() && via_cost_override.is_none() {
             return PortalPricing::default();
         }
         PortalPricing {
             penalties: Vec::new(),
             multipliers,
+            forbidden_portals,
+            via_cost_override,
             via_pricing: Default::default(),
             allow_overuse: false,
         }
@@ -500,6 +832,111 @@ pub fn nets_leaving_floorplan_corridors(project: &Project) -> BTreeSet<Id> {
     }
 
     left
+}
+
+/// Measure how much of `edits` (or committed tracks on `own_nets`) falls outside
+/// their assigned floorplan corridor ribbons (or off-layer for a fast lane).
+/// Used to choose between alternative elbow orientations (`flipped = false / true`)
+/// during detailed realization so corridor members hug their planned lane.
+pub fn edits_outside_corridor_mm(
+    project: &Project,
+    edits: &layout::RouteEditSet,
+    own_nets: &[Id],
+) -> f64 {
+    let fp = &*project.floorplan;
+    if fp.layers.is_empty() || edits.add.is_empty() || own_nets.is_empty() {
+        return 0.0;
+    }
+    let corridors = resolved_corridors_for_nets(project, own_nets);
+    if corridors.is_empty() {
+        return 0.0;
+    }
+    let mut penalty = 0.0;
+    for tr in &edits.add {
+        if let Some(net_corridors) = corridors.get(&tr.net) {
+            penalty += track_corridor_outside_cost(tr.layer, tr.start, tr.end, net_corridors);
+        }
+    }
+    penalty
+}
+
+/// Measure how much of `project`'s committed tracks on `own_nets` fall outside
+/// their assigned floorplan corridor ribbons. Returns `0.0` immediately when
+/// `project.floorplan` has no corridors for `own_nets`.
+pub fn tracks_outside_corridor_mm(project: &Project, own_nets: &[Id]) -> f64 {
+    let fp = &*project.floorplan;
+    if fp.layers.is_empty() || project.tracks.is_empty() || own_nets.is_empty() {
+        return 0.0;
+    }
+    let corridors = resolved_corridors_for_nets(project, own_nets);
+    if corridors.is_empty() {
+        return 0.0;
+    }
+    let mut penalty = 0.0;
+    for tr in &*project.tracks {
+        if let Some(net_corridors) = corridors.get(&tr.net) {
+            penalty += track_corridor_outside_cost(tr.layer, tr.start, tr.end, net_corridors);
+        }
+    }
+    penalty
+}
+
+fn resolved_corridors_for_nets(
+    project: &Project,
+    own_nets: &[Id],
+) -> BTreeMap<Id, Vec<ResolvedCorridor>> {
+    let mut out: BTreeMap<Id, Vec<ResolvedCorridor>> = BTreeMap::new();
+    for layer_map in &project.floorplan.layers {
+        for corridor in &layer_map.corridors {
+            let spine = corridor_spine_mm(corridor);
+            if spine.len() < 2 {
+                continue;
+            }
+            let nets = expand_corridor_nets(project, corridor);
+            let half_width_mm = corridor.width_nm.to_mm_f64().max(0.0) * 0.5;
+            for &net in own_nets {
+                if nets.contains(&net) {
+                    out.entry(net).or_default().push(ResolvedCorridor {
+                        layer: layer_map.layer,
+                        spine: spine.clone(),
+                        half_width_mm,
+                        fast_lane: corridor.fast_lane,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn track_corridor_outside_cost(
+    layer: CopperLayer,
+    start: Point,
+    end: Point,
+    net_corridors: &[ResolvedCorridor],
+) -> f64 {
+    let mid = [0.5 * (start[0] + end[0]), 0.5 * (start[1] + end[1])];
+    let has_fast_lane = net_corridors.iter().any(|c| c.fast_lane);
+    let mut best_excess = f64::INFINITY;
+    for c in net_corridors {
+        if has_fast_lane && c.layer != layer {
+            continue;
+        }
+        let d = point_to_polyline_dist(mid, &c.spine);
+        let limit = c.half_width_mm + CORRIDOR_RIBBON_TOL_MM;
+        let excess = (d - limit).max(0.0);
+        if excess < best_excess {
+            best_excess = excess;
+        }
+    }
+    let seg_len = distance(start, end);
+    if !best_excess.is_finite() {
+        seg_len + 10.0
+    } else if best_excess > 0.0 {
+        seg_len + best_excess
+    } else {
+        0.0
+    }
 }
 
 /// Resolved area polygon (outer ring and optional holes) in mm.
@@ -791,6 +1228,17 @@ fn point_to_polyline_dist(p: Point, spine: &[Point]) -> f64 {
         _ => spine
             .windows(2)
             .map(|w| segment_distance(p, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min),
+    }
+}
+
+fn segment_to_polyline_dist(a: Point, b: Point, spine: &[Point]) -> f64 {
+    match spine.len() {
+        0 => f64::INFINITY,
+        1 => segment_distance(spine[0], a, b),
+        _ => spine
+            .windows(2)
+            .map(|w| segments_gap(a, b, w[0], w[1]))
             .fold(f64::INFINITY, f64::min),
     }
 }
@@ -1733,6 +2181,228 @@ mod tests {
             if let Ok(p) = parsed {
                 assert_eq!(p, RoutingProfile::default());
             }
+        }
+    }
+
+    #[test]
+    fn hierarchical_staged_routing_tiers_order_diff_fast_block_area_global() {
+        let Some((mut engine, net_a, net_b)) = crossing_nets_engine() else {
+            return;
+        };
+        // Add 4 more resistor instances so we have 4 distinct nets covering all 4 tiers:
+        // - Tier 0: FastLane (`net_fast` = net_b)
+        // - Tier 1: IntraBlock (`net_block`)
+        // - Tier 2: IntraArea (`net_area`)
+        // - Tier 3: GlobalSignal (`net_global` = net_a)
+        let template = match engine.project().instances.first() {
+            Some(t) => t.clone(),
+            None => return,
+        };
+        let comp_ref = ComponentRef::new(template.component.id, Revision::FIRST);
+        let mut extra = Vec::new();
+        for pos in [[-20.0, 10.0], [-16.0, 10.0], [16.0, 10.0], [20.0, 10.0]] {
+            let rev = engine.revision();
+            let Ok(Outcome::InstancePlaced { instance, .. }) = engine.apply(
+                rev,
+                Operation::Instance(InstanceCommand::Place(NewInstance {
+                    sheet: None,
+                    component: comp_ref,
+                    designator: None,
+                    properties: Vec::new(),
+                    representation: Some(template.representation),
+                    unit: Some(UnitId(1)),
+                    position: Some(pt_nm(pos[0], pos[1])),
+                    physical: template.physical,
+                })),
+            ) else {
+                return;
+            };
+            extra.push(instance);
+        }
+        let [b1, b2, a1, a2] = extra[..] else {
+            return;
+        };
+        for (u, v) in [(b1, b2), (a1, a2)] {
+            let rev = engine.revision();
+            let _ = engine.apply(
+                rev,
+                Operation::Schematic(SchematicCommand::Connect {
+                    from: Endpoint {
+                        instance: u,
+                        terminal: TerminalId(2),
+                    }
+                    .into(),
+                    to: Endpoint {
+                        instance: v,
+                        terminal: TerminalId(1),
+                    }
+                    .into(),
+                }),
+            );
+        }
+        for (inst, pos) in [
+            (b1, [8.0, 8.0]),
+            (b2, [14.0, 8.0]),
+            (a1, [38.0, 8.0]),
+            (a2, [44.0, 8.0]),
+        ] {
+            let rev = engine.revision();
+            let _ = engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::Place {
+                    instance: inst,
+                    position: pos,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }),
+            );
+        }
+        let mut proj = engine.project().clone();
+        proj.tracks.clear();
+        proj.vias.clear();
+
+        let net_block = match proj.nets.iter().find(|n| {
+            n.terminals
+                .iter()
+                .any(|e| e.instance == b1 && e.terminal == TerminalId(2))
+        }) {
+            Some(n) => n.id,
+            None => return,
+        };
+        let net_area = match proj.nets.iter().find(|n| {
+            n.terminals
+                .iter()
+                .any(|e| e.instance == a1 && e.terminal == TerminalId(2))
+        }) {
+            Some(n) => n.id,
+            None => return,
+        };
+
+        // Block containing [b1, b2] -> makes `net_block` Tier 1 (IntraBlock).
+        proj.blocks.push(Block {
+            id: 9101,
+            name: "LocalBlock".into(),
+            members: vec![b1, b2],
+            locked: false,
+        });
+
+        // Floorplan:
+        // - Fast lane corridor for `net_b` -> Tier 0 (DiffPairOrFastLane).
+        // - PlanArea covering [a1, a2] at x=[34..48], y=[4..14] -> Tier 2 (IntraArea).
+        // - `net_a` spans (10,12)->(50,28) outside any block/area -> Tier 3 (GlobalSignal).
+        let mut fp = Floorplan::default();
+        fp.layer_mut(CopperLayer::Top).corridors.push(PlanCorridor {
+            id: 5300,
+            name: "fast_lane_tier0".into(),
+            net_groups: vec![CorridorNetGroup::Net { net: net_b }],
+            spine: vec![pt_nm(10.0, 28.0), pt_nm(50.0, 12.0)],
+            width_nm: nm_mm(6.0),
+            start_order: Vec::new(),
+            end_order: Vec::new(),
+            reference_layer: None,
+            crossing: CrossingPolicy::Forbid,
+            fast_lane: true,
+            rationale: None,
+        });
+        add_rect_area(
+            fp.layer_mut(CopperLayer::Top),
+            6600,
+            "local_area_tier2",
+            34.0,
+            4.0,
+            48.0,
+            14.0,
+            proj.board_size[0],
+            vec![AreaUse::Routing],
+            AreaMembers::default(),
+            None,
+        );
+        proj.floorplan = fp.into();
+
+        let profile = RoutingProfile::default();
+        let brief = AutorouteBrief::default();
+        let space = RouteSpace::of(&proj);
+        let guidance = FloorplanGuidance::from_project(&proj, &space, &profile);
+        let tiers = classify_routing_tiers(&proj, &guidance);
+        assert_eq!(tiers.get(&net_b), Some(&RoutingTier::DiffPairOrFastLane));
+        assert_eq!(tiers.get(&net_block), Some(&RoutingTier::IntraBlock));
+        assert_eq!(tiers.get(&net_area), Some(&RoutingTier::IntraArea));
+        assert_eq!(tiers.get(&net_a), Some(&RoutingTier::GlobalSignal));
+
+        let global = solve_global(&proj, &brief, &profile);
+        let pos_of = |nid: Id| {
+            global
+                .order
+                .iter()
+                .position(|&tid| global.tasks.get(tid).is_some_and(|t| t.net == nid))
+        };
+        let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+            pos_of(net_b),
+            pos_of(net_block),
+            pos_of(net_area),
+            pos_of(net_a),
+        ) else {
+            return;
+        };
+        assert!(
+            p0 < p1 && p1 < p2 && p2 < p3,
+            "expected strict staged order Tier0(fast) < Tier1(block) < Tier2(area) < Tier3(global), got ({p0}, {p1}, {p2}, {p3})"
+        );
+    }
+
+    #[test]
+    fn forbid_corridor_blocks_non_member_tracks_on_corridor_layer() {
+        let Some((mut proj, net_a, net_b)) = crossing_nets_board() else {
+            return;
+        };
+        // Give `net_b` a `CrossingPolicy::Forbid` fast-lane corridor on Top.
+        // Non-member `net_a` MUST route around/under it (e.g. via Bottom), with
+        // ZERO non-member tracks invading the corridor ribbon on Top!
+        let spine = vec![pt_nm(10.0, 28.0), pt_nm(50.0, 12.0)];
+        let width_mm = 6.0;
+        let mut fp = Floorplan::default();
+        fp.layer_mut(CopperLayer::Top).corridors.push(PlanCorridor {
+            id: 5400,
+            name: "usb_forbid_lane".into(),
+            net_groups: vec![CorridorNetGroup::Net { net: net_b }],
+            spine: spine.clone(),
+            width_nm: nm_mm(width_mm),
+            start_order: Vec::new(),
+            end_order: Vec::new(),
+            reference_layer: None,
+            crossing: CrossingPolicy::Forbid,
+            fast_lane: true,
+            rationale: None,
+        });
+        proj.floorplan = fp.into();
+
+        let plan = plan_autoroute(
+            &proj,
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+        );
+        assert!(plan.is_ok(), "plan_autoroute failed: {plan:?}");
+        if let Ok(plan) = plan {
+            assert!(
+                plan.report.clean_pass,
+                "expected clean pass around Forbid corridor: {:?}",
+                plan.report
+            );
+            let spine_mm: Vec<Point> = spine.iter().map(|p| p.to_mm_f64()).collect();
+            let invading: Vec<_> = plan
+                .edits
+                .add
+                .iter()
+                .filter(|t| {
+                    t.net == net_a
+                        && t.layer == CopperLayer::Top
+                        && segment_to_polyline_dist(t.start, t.end, &spine_mm) <= width_mm * 0.5
+                })
+                .collect();
+            assert!(
+                invading.is_empty(),
+                "expected 0 non-member tracks invading Forbid corridor on Top, got {invading:?}"
+            );
         }
     }
 }

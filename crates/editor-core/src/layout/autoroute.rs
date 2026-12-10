@@ -23,7 +23,10 @@ pub mod tune;
 pub mod unroute;
 pub mod wavefront;
 
-pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
+pub use board::{
+    AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
+    plan_autoroute, plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,
+};
 pub use connect::{
     ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,
 };
@@ -32,7 +35,10 @@ pub use diagnostics::{
     ReturnPathBreak, ReturnPathBreakKind, RouteDiagnostics, build_diagnostics, diagnose_board,
 };
 pub use escape::{FanoutPadResult, FanoutPlan, FanoutReport, FanoutRequest, plan_fanout};
-pub use floorplan::{FloorplanGuidance, FloorplanNetHint, nets_leaving_floorplan_corridors};
+pub use floorplan::{
+    FloorplanGuidance, FloorplanNetHint, RoutingTier, classify_routing_tiers,
+    nets_leaving_floorplan_corridors,
+};
 pub use global::{
     AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context,
     solve_global_with_wavefront,

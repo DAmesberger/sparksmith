@@ -539,14 +539,58 @@ impl LayerSpace {
     }
 }
 
+/// Under-IC / thermal-pad keep-clear zone across all copper layers:
+/// foreign nets (not connected to any pad of `instance`) pay a strong soft
+/// cost (`5.0×`) to traverse portals inside this IC's courtyard or thermal pad.
+#[derive(Clone, Debug)]
+pub struct IcKeepClearZone {
+    pub instance: Id,
+    pub member_nets: BTreeSet<Id>,
+}
+
 /// Full multi-layer topological space model for a board.
 #[derive(Clone, Debug)]
 pub struct RouteSpace {
     pub layers: Vec<LayerSpace>,
     pub via_sites: Vec<ViaSite>,
+    /// Under-IC / thermal-pad keep-clear zones across all copper layers.
+    pub ic_keep_clear: Vec<IcKeepClearZone>,
+    /// Per `(layer_idx, portal_id)` list of indices into `ic_keep_clear` that
+    /// this portal lies inside or crosses.
+    pub portal_ic_zones: Vec<Vec<Vec<u32>>>,
 }
 
 impl RouteSpace {
+    /// Soft cost multiplier (`5.0` when traversing inside a foreign multi-pin
+    /// IC courtyard or thermal pad, `1.0` otherwise).
+    pub fn ic_keep_clear_multiplier(
+        &self,
+        layer_idx: usize,
+        portal_id: u32,
+        net: Id,
+        pair_nets: Option<[Id; 2]>,
+    ) -> f64 {
+        let Some(zone_ids) = self
+            .portal_ic_zones
+            .get(layer_idx)
+            .and_then(|v| v.get(portal_id as usize))
+        else {
+            return 1.0;
+        };
+        for &zi in zone_ids {
+            if let Some(zone) = self.ic_keep_clear.get(zi as usize) {
+                let is_member = zone.member_nets.contains(&net)
+                    || pair_nets.is_some_and(|[p, n]| {
+                        zone.member_nets.contains(&p) || zone.member_nets.contains(&n)
+                    });
+                if !is_member {
+                    return 5.0;
+                }
+            }
+        }
+        1.0
+    }
+
     /// Build the space model for `project` with default full options.
     pub fn of(project: &Project) -> Self {
         Self::build(project, &RouteSpaceOptions::full())
@@ -631,7 +675,15 @@ impl RouteSpace {
             Vec::new()
         };
 
-        Self { layers, via_sites }
+        let (ic_keep_clear, portal_ic_zones) =
+            compute_ic_keep_clear_zones(project, &placed, &all_lands, &layers);
+
+        Self {
+            layers,
+            via_sites,
+            ic_keep_clear,
+            portal_ic_zones,
+        }
     }
 
     pub fn layer(&self, layer: CopperLayer) -> Option<&LayerSpace> {
@@ -2375,6 +2427,164 @@ fn estimate_annular_wall(land: &CopperRing, hole: &CopperRing) -> f64 {
     let bottom = hb.min[1] - lb.min[1];
     let top = lb.max[1] - hb.max[1];
     left.min(right).min(bottom).min(top).max(0.0)
+}
+
+/// Identify large multi-pin ICs (`>= 8` pads and `>= 4 mm` span) and thermal
+/// pads (`>= 2×2 mm` or `>= 4 mm²`) and mark portals intersecting their
+/// interior across ALL copper layers with a soft keep-clear zone (`5.0×` for
+/// foreign nets, exempting nets attached to that IC's own pads).
+fn compute_ic_keep_clear_zones(
+    project: &Project,
+    placed: &[super::PlacedPad],
+    all_lands: &[physical::Land],
+    layers: &[LayerSpace],
+) -> (Vec<IcKeepClearZone>, Vec<Vec<Vec<u32>>>) {
+    let mut portal_ic_zones: Vec<Vec<Vec<u32>>> = layers
+        .iter()
+        .map(|ls| vec![Vec::new(); ls.portals.len()])
+        .collect();
+
+    // Collect per-instance pad count, pad-center bounds, and member nets.
+    struct InstInfo {
+        pad_count: usize,
+        pad_bounds: Option<Bounds>,
+        member_nets: BTreeSet<Id>,
+        thermal_polys: Vec<(Vec<Point>, Bounds)>,
+    }
+    let mut by_inst: BTreeMap<Id, InstInfo> = BTreeMap::new();
+    for pp in placed {
+        let entry = by_inst.entry(pp.instance).or_insert_with(|| InstInfo {
+            pad_count: 0,
+            pad_bounds: None,
+            member_nets: BTreeSet::new(),
+            thermal_polys: Vec::new(),
+        });
+        entry.pad_count += 1;
+        let b = pp.outline().bounds(0.0);
+        entry.pad_bounds = Some(match entry.pad_bounds {
+            Some(prev) => prev.union(b),
+            None => b,
+        });
+    }
+    for net in &*project.nets {
+        for ep in &net.terminals {
+            if let Some(info) = by_inst.get_mut(&ep.instance) {
+                info.member_nets.insert(net.id);
+            }
+        }
+    }
+    for land in all_lands {
+        let physical::LandOwner::Pad { instance, .. } = land.owner else {
+            continue;
+        };
+        let Some(bounds) = land.ring.bounds else {
+            continue;
+        };
+        let dx = bounds.max[0] - bounds.min[0];
+        let dy = bounds.max[1] - bounds.min[1];
+        if (dx >= 2.0 && dy >= 2.0) || (dx * dy >= 4.0 && dx >= 1.4 && dy >= 1.4) {
+            let poly = decimate_polygon(&land.ring.ring, MAX_PAD_VERTICES);
+            if poly.len() >= 3
+                && let Some(info) = by_inst.get_mut(&instance)
+            {
+                info.thermal_polys.push((poly, bounds));
+            }
+        }
+    }
+
+    // Gather authored courtyards keyed by instance.
+    let mut courtyards_by_inst: BTreeMap<Id, Vec<(Vec<Point>, Bounds)>> = BTreeMap::new();
+    for c in super::courtyard::placed_courtyards(project) {
+        let poly = c.shape.flatten(0.05);
+        if poly.len() >= 3
+            && let Some(b) = Bounds::of(poly.iter().copied())
+        {
+            courtyards_by_inst
+                .entry(c.instance)
+                .or_default()
+                .push((poly, b));
+        }
+    }
+
+    let mut zones: Vec<IcKeepClearZone> = Vec::new();
+    let mut zone_polys: Vec<Vec<(Vec<Point>, Bounds)>> = Vec::new();
+
+    for (instance, info) in by_inst {
+        let big_ic = info.pad_count >= 8
+            && info
+                .pad_bounds
+                .is_some_and(|b| (b.max[0] - b.min[0]).max(b.max[1] - b.min[1]) >= 4.0);
+        let has_thermal = !info.thermal_polys.is_empty();
+        if !big_ic && !has_thermal {
+            continue;
+        }
+        let mut polys: Vec<(Vec<Point>, Bounds)> = info.thermal_polys;
+        if big_ic {
+            if let Some(cys) = courtyards_by_inst.get(&instance) {
+                polys.extend(cys.iter().cloned());
+            } else if let Some(b) = info.pad_bounds {
+                let inset = 0.35_f64;
+                let x0 = b.min[0] + inset;
+                let y0 = b.min[1] + inset;
+                let x1 = b.max[0] - inset;
+                let y1 = b.max[1] - inset;
+                if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
+                    let rect = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    let rb = Bounds {
+                        min: [x0, y0],
+                        max: [x1, y1],
+                    };
+                    polys.push((rect, rb));
+                }
+            }
+        }
+        if polys.is_empty() {
+            continue;
+        }
+        zones.push(IcKeepClearZone {
+            instance,
+            member_nets: info.member_nets,
+        });
+        zone_polys.push(polys);
+    }
+
+    if zones.is_empty() {
+        return (zones, portal_ic_zones);
+    }
+
+    for (li, ls) in layers.iter().enumerate() {
+        for p in &ls.portals {
+            if p.is_constraint {
+                continue;
+            }
+            let Some(p_bounds) = Bounds::of([p.a, p.b]) else {
+                continue;
+            };
+            let q1 = [
+                p.a[0] + 0.25 * (p.b[0] - p.a[0]),
+                p.a[1] + 0.25 * (p.b[1] - p.a[1]),
+            ];
+            let mid = p.midpoint();
+            let q3 = [
+                p.a[0] + 0.75 * (p.b[0] - p.a[0]),
+                p.a[1] + 0.75 * (p.b[1] - p.a[1]),
+            ];
+            for (zi, polys) in zone_polys.iter().enumerate() {
+                let hits = polys.iter().any(|(poly, b)| {
+                    b.inflated(0.05).intersects(&p_bounds)
+                        && (polygon_contains(poly, mid)
+                            || polygon_contains(poly, q1)
+                            || polygon_contains(poly, q3)
+                            || polyline_polygon_distance(&[p.a, p.b], poly) <= 0.05)
+                });
+                if hits {
+                    portal_ic_zones[li][p.id as usize].push(zi as u32);
+                }
+            }
+        }
+    }
+
+    (zones, portal_ic_zones)
 }
 
 #[cfg(test)]

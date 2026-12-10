@@ -5,6 +5,7 @@
 //! Supports both single-net string-pulling ([`pull_string`]) and
 //! sibling-ordered multi-net lateral slot allocation across shared portals
 //! ([`pull_string_with_siblings`]) with 45° diagonal setback margins.
+use super::floorplan::FloorplanGuidance;
 use super::global::GlobalPlan;
 use super::topo::{TopoLeg, TopoParams};
 use crate::geometry::Point;
@@ -49,6 +50,17 @@ impl SiblingOrderTable {
     /// Compute deterministic crossing-minimizing sibling orders for every
     /// portal traversed by >= 2 distinct nets in `plan`.
     pub fn from_global(space: &RouteSpace, plan: &GlobalPlan) -> Self {
+        Self::from_global_with_floorplan(space, plan, None)
+    }
+
+    /// Compute deterministic sibling orders across shared portals, honoring
+    /// explicit `PlanCorridor::start_order`/`end_order` when `guidance` is
+    /// provided.
+    pub fn from_global_with_floorplan(
+        space: &RouteSpace,
+        plan: &GlobalPlan,
+        guidance: Option<&FloorplanGuidance>,
+    ) -> Self {
         let mut by_portal: BTreeMap<(CopperLayer, u32), Vec<PortalSibling>> = BTreeMap::new();
         for task in &plan.tasks {
             let Some(path) = plan.paths.get(&task.id) else {
@@ -88,8 +100,17 @@ impl SiblingOrderTable {
         }
         let mut slots = BTreeMap::new();
         for (key, mut list) in by_portal {
-            // Keep one entry per distinct net (widest width if a net traverses twice).
+            let explicit_order = guidance.and_then(|g| g.corridor_order_for(key.0, key.1));
+            // Keep one entry per distinct net; honor explicit corridor arrival
+            // order first when provided, falling back to lateral projection.
             list.sort_by(|x, y| {
+                if let Some(ord) = explicit_order {
+                    let rx = ord.iter().position(|&n| n == x.net);
+                    let ry = ord.iter().position(|&n| n == y.net);
+                    if let (Some(ix), Some(iy)) = (rx, ry) {
+                        return ix.cmp(&iy).then(x.net.cmp(&y.net));
+                    }
+                }
                 x.lateral_key
                     .total_cmp(&y.lateral_key)
                     .then(x.net.cmp(&y.net))
@@ -364,7 +385,9 @@ fn simplify(points: &[Point]) -> Vec<Point> {
             dedup.push(p);
         }
     }
-    // Remove nearly collinear intermediate vertices.
+    // Remove nearly collinear intermediate vertices and shallow Euclidean kinks
+    // whose perpendicular deviation from the chord `a -> p` is tiny, producing
+    // minimal 0°/45°/90°-friendly corner runs before `step_same_layer`.
     let mut out: Vec<Point> = Vec::with_capacity(dedup.len());
     for &p in &dedup {
         while out.len() >= 2 {
@@ -372,14 +395,18 @@ fn simplify(points: &[Point]) -> Vec<Point> {
             let b = out[out.len() - 1];
             let ab = euclid(a, b);
             let bc = euclid(b, p);
-            if ab < 1e-9 || bc < 1e-9 {
+            let ac = euclid(a, p);
+            if ab < 1e-9 || bc < 1e-9 || ac < 1e-9 {
                 out.pop();
                 continue;
             }
-            let cross_norm =
-                ((b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])).abs() / (ab * bc);
+            let area2 = ((b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])).abs();
+            let cross_norm = area2 / (ab * bc);
+            let perp_dist = area2 / ac;
             let dot = (b[0] - a[0]) * (p[0] - b[0]) + (b[1] - a[1]) * (p[1] - b[1]);
-            if cross_norm < 1e-3 && dot > 0.0 {
+            // Collapse strictly collinear vertices, shallow (< ~5°) bends, or
+            // tiny sub-0.12 mm Euclidean jogs along a forward run.
+            if dot > 0.0 && (cross_norm < 0.085 || (perp_dist < 0.12 && ab.min(bc) < 0.8)) {
                 out.pop();
             } else {
                 break;

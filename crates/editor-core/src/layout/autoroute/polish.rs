@@ -27,13 +27,14 @@ use crate::rules::CopperObject;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Counted budget caps so gloss stays fast and deterministic even on dense boards.
-const MAX_REDUNDANT_VIA_ATTEMPTS: usize = 64;
-const MAX_CHAIN_CLEANUP_EDITS: usize = 128;
-const MAX_MICRO_JOG_EDITS: usize = 128;
-const MAX_PAD_EXIT_EDITS: usize = 128;
-const MAX_CENTER_RELAX_EDITS: usize = 64;
+const MAX_REDUNDANT_VIA_ATTEMPTS: usize = 512;
+const MAX_CHAIN_CLEANUP_EDITS: usize = 1024;
+const MAX_MICRO_JOG_EDITS: usize = 1024;
+const MAX_PAD_EXIT_EDITS: usize = 1024;
+const MAX_CENTER_RELAX_EDITS: usize = 512;
 
 /// Summary of gloss improvements applied by [`gloss_board`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -46,7 +47,8 @@ pub struct PolishReport {
     pub length_saved_mm: f64,
 }
 
-/// Run the complete deterministic, DRC-gated Gloss pass in place on `project`.
+/// Run the complete deterministic, per-edit DRC-gated Gloss pass in place on
+/// `project`.
 ///
 /// Only unlocked copper belonging to nets in `scope` (when `Some`) and NOT in
 /// `protected_nets` (e.g. differential pairs whose coupling & skew are owned by
@@ -56,8 +58,19 @@ pub fn gloss_board(
     scope: Option<&BTreeSet<Id>>,
     protected_nets: &BTreeSet<Id>,
 ) -> PolishReport {
+    gloss_board_cancellable(project, scope, protected_nets, None)
+}
+
+/// Cancellable variant of [`gloss_board`].
+pub fn gloss_board_cancellable(
+    project: &mut Project,
+    scope: Option<&BTreeSet<Id>>,
+    protected_nets: &BTreeSet<Id>,
+    cancel: Option<&AtomicBool>,
+) -> PolishReport {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let mut report = PolishReport::default();
-    if project.tracks.is_empty() {
+    if project.tracks.is_empty() || is_cancelled() {
         return report;
     }
 
@@ -77,50 +90,70 @@ pub fn gloss_board(
         .collect();
     target_nets.sort_unstable();
 
-    // Helper: run a sub-pass with fast local DRC (`LocalDrcAnchor`) per micro-edit,
-    // then run ONE exact full-board `polish_drc_keys` gate at the end of the sub-pass
-    // (reverting cleanly if any unexpected global finding like a dangling stub appeared).
-    let run_gated = |project: &mut Project,
-                     anchor: &mut LocalDrcAnchor,
-                     f: &dyn Fn(&mut Project, &mut LocalDrcAnchor) -> usize|
-     -> usize {
-        let before_pass = project.clone();
-        let count = f(project, anchor);
-        if count > 0 {
-            let after = polish_drc_keys(project);
-            if !after.keys().all(|k| baseline_drc.contains_key(k)) {
-                *project = before_pass;
-                anchor.sync_copper(project);
-                return 0;
-            }
-        }
-        count
-    };
+    // Every single edit inside each sub-pass is individually gated against BOTH
+    // fast local DRC (`LocalDrcAnchor`) AND exact `polish_drc_keys` delta so one
+    // failing candidate rolls back ONLY itself and never discards clean edits.
 
     // 1. Redundant 2-via jog elimination.
-    report.vias_removed = run_gated(project, &mut anchor, &|p, a| {
-        eliminate_redundant_vias(p, &target_nets, open_before, a)
-    });
+    if !is_cancelled() {
+        report.vias_removed = eliminate_redundant_vias(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
 
-    // 2. Stairstep, U-turn, collinear, vanishing-leg, and loop cleanup.
-    report.stairsteps_cleaned = run_gated(project, &mut anchor, &|p, a| {
-        cleanup_polylines(p, &target_nets, open_before, a)
-    });
+    // 2. Stairstep, 45° zigzag, U-turn, multi-segment octilinear shortcut,
+    //    collinear, vanishing-leg, and loop cleanup.
+    if !is_cancelled() {
+        report.stairsteps_cleaned = cleanup_polylines(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
 
     // 3. Micro-jog elimination (< 2 * width interior kinks).
-    report.micro_jogs_collapsed = run_gated(project, &mut anchor, &|p, a| {
-        eliminate_micro_jogs(p, &target_nets, open_before, a)
-    });
+    if !is_cancelled() {
+        report.micro_jogs_collapsed = eliminate_micro_jogs(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
 
     // 4. Centerline SMD pad-exit alignment.
-    report.pad_exits_aligned = run_gated(project, &mut anchor, &|p, a| {
-        align_smd_pad_exits(p, &target_nets, open_before, a)
-    });
+    if !is_cancelled() {
+        report.pad_exits_aligned = align_smd_pad_exits(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
 
     // 5. Gentle obstacle-centering relaxation.
-    report.segments_centered = run_gated(project, &mut anchor, &|p, a| {
-        relax_wall_hugging_segments(p, &target_nets, open_before, a)
-    });
+    if !is_cancelled() {
+        report.segments_centered = relax_wall_hugging_segments(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
 
     let length_after = total_track_length(project);
     report.length_saved_mm = round4((length_before - length_after).max(0.0));
@@ -136,23 +169,37 @@ fn eliminate_redundant_vias(
     nets: &[Id],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut removed = 0usize;
     let mut attempts = 0usize;
     let pads = layout::pads(project);
 
     for &net in nets {
-        if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS {
+        if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             break;
         }
-        // Repeat while a redundant 2-via jog is found on `net` (bounded).
-        for _ in 0..8 {
-            if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS {
+        // Track tried `(va.id, vb.id)` pairs on this net so one failed pair
+        // NEVER aborts checking the remaining redundant vias on `net`.
+        let mut tried_pairs: BTreeSet<(Id, Id)> = BTreeSet::new();
+        for _ in 0..32 {
+            if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 break;
             }
-            let Some(jog) = find_redundant_via_jog(project, &pads, net) else {
+            let Some(jog) = find_redundant_via_jog(project, &pads, net, &tried_pairs) else {
                 break;
             };
+            let pair_key = if jog.via_a.id <= jog.via_b.id {
+                (jog.via_a.id, jog.via_b.id)
+            } else {
+                (jog.via_b.id, jog.via_a.id)
+            };
+            tried_pairs.insert(pair_key);
             attempts += 1;
 
             let mut trial = project.clone();
@@ -165,54 +212,55 @@ fn eliminate_redundant_vias(
                 .retain(|t| !jog.bridge_track_ids.contains(&t.id));
 
             // Route directly from `via_a.position` to `via_b.position` on `main_layer`
-            // strictly through `router::plan`.
+            // strictly through `router::plan` (trying both elbow orientations).
             let index = RouteIndex::of(&trial);
-            let step_req = RouteStepRequest {
-                net,
-                head: jog.via_a.position,
-                to: jog.via_b.position,
-                width: jog.width,
-                layer: jog.main_layer,
-                posture: Posture::Diagonal,
-                flipped: false,
-                via: None,
-                via_layer: None,
-                mode: RouteMode::Walkaround,
-                move_vias: false,
-                max_detour: Some(1.6),
-            };
-            let plan = router::plan(&trial, &index, &step_req);
-            if distance(plan.end, jog.via_b.position) > 0.02
-                || (plan.edits.add.is_empty() && plan.edits.replace.is_empty())
-            {
-                // Also try direct straight line via `RouteMode::Ignore` in case
-                // `Walkaround` stopped short on a same-net pad edge.
-                let straight_req = RouteStepRequest {
-                    mode: RouteMode::Ignore,
-                    ..step_req
+            let mut routed_ok = false;
+            for &flipped in &[false, true] {
+                let mut probe = trial.clone();
+                let step_req = RouteStepRequest {
+                    net,
+                    head: jog.via_a.position,
+                    to: jog.via_b.position,
+                    width: jog.width,
+                    layer: jog.main_layer,
+                    posture: Posture::Diagonal,
+                    flipped,
+                    via: None,
+                    via_layer: None,
+                    mode: RouteMode::Walkaround,
+                    move_vias: false,
+                    max_detour: Some(1.6),
                 };
-                let sp = router::plan(&trial, &index, &straight_req);
-                if distance(sp.end, jog.via_b.position) > 0.02
-                    || apply_routes(&mut trial, sp.edits).is_err()
+                let plan = router::plan(&probe, &index, &step_req);
+                let applied = if distance(plan.end, jog.via_b.position) <= 0.02
+                    && (!plan.edits.add.is_empty() || !plan.edits.replace.is_empty())
                 {
+                    apply_routes(&mut probe, plan.edits).is_ok()
+                } else {
+                    let straight_req = RouteStepRequest {
+                        mode: RouteMode::Ignore,
+                        ..step_req
+                    };
+                    let sp = router::plan(&probe, &index, &straight_req);
+                    distance(sp.end, jog.via_b.position) <= 0.02
+                        && apply_routes(&mut probe, sp.edits).is_ok()
+                };
+                if !applied {
+                    continue;
+                }
+                let new_len = total_track_length(&probe);
+                let old_len = total_track_length(project);
+                if new_len <= old_len * 1.35 + 2.0
+                    && candidate_valid(&probe, open_before, anchor, baseline_drc)
+                {
+                    *project = probe;
+                    anchor.sync_copper(project);
+                    removed += 2;
+                    routed_ok = true;
                     break;
                 }
-            } else if apply_routes(&mut trial, plan.edits).is_err() {
-                break;
             }
-
-            let new_len = total_track_length(&trial);
-            let old_len = total_track_length(project);
-            if new_len > old_len * 1.35 + 2.0 {
-                break;
-            }
-            if candidate_valid(&trial, open_before, anchor) {
-                *project = trial;
-                anchor.sync_copper(project);
-                removed += 2;
-            } else {
-                break;
-            }
+            let _ = routed_ok;
         }
     }
     removed
@@ -230,7 +278,12 @@ struct ViaJog {
 /// joined by a simple unbranched chain of unlocked tracks on layer `L_alt`,
 /// while both `v1` and `v2` connect to tracks on a single common layer `L_main`
 /// (and neither via touches a pad on `L_alt` or branches to other layers).
-fn find_redundant_via_jog(project: &Project, pads: &[WorldPad], net: Id) -> Option<ViaJog> {
+fn find_redundant_via_jog(
+    project: &Project,
+    pads: &[WorldPad],
+    net: Id,
+    tried_pairs: &BTreeSet<(Id, Id)>,
+) -> Option<ViaJog> {
     let vias: Vec<&Via> = project
         .vias
         .iter()
@@ -264,6 +317,14 @@ fn find_redundant_via_jog(project: &Project, pads: &[WorldPad], net: Id) -> Opti
             continue;
         }
         for vb in &sorted_vias[(i + 1)..] {
+            let pair_key = if va.id <= vb.id {
+                (va.id, vb.id)
+            } else {
+                (vb.id, va.id)
+            };
+            if tried_pairs.contains(&pair_key) {
+                continue;
+            }
             let lb = via_layers(vb);
             if lb.len() != 2 {
                 continue;
@@ -545,20 +606,25 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
 }
 
 /// Replace `chain` in `project` with `new_points` on a forked copy; commits
-/// ONLY when `apply_routes` succeeds, connectivity is preserved, and zero new
-/// DRC findings are introduced.
+/// ONLY when `apply_routes` succeeds, octilinearity is preserved, connectivity
+/// is preserved, and zero new DRC findings are introduced.
 fn try_commit_chain(
     project: &mut Project,
     chain: &TrackChain,
     new_points: &[Point],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
 ) -> bool {
     let cleaned = simplify_polyline(new_points);
     if cleaned.len() < 2 {
         return false;
     }
     if points_equal(&chain.points, &cleaned) {
+        return false;
+    }
+    // Never degrade an octilinear chain into non-octilinear angles.
+    if is_all_octilinear(&chain.points) && !is_all_octilinear(&cleaned) {
         return false;
     }
     let mut edits = RouteEditSet::default();
@@ -581,7 +647,7 @@ fn try_commit_chain(
     if apply_routes(&mut trial, edits).is_err() {
         return false;
     }
-    if candidate_valid(&trial, open_before, anchor) {
+    if candidate_valid(&trial, open_before, anchor, baseline_drc) {
         *project = trial;
         anchor.sync_copper(project);
         true
@@ -591,7 +657,8 @@ fn try_commit_chain(
 }
 
 // ---------------------------------------------------------------------------
-// Sub-pass 2: Collinear, vanishing-leg, loop, U-turn, and stairstep cleanup
+// Sub-pass 2: Collinear, vanishing-leg, loop, U-turn, stairstep, 45° zigzag,
+//             and multi-segment octilinear shortcut cleanup
 // ---------------------------------------------------------------------------
 
 fn cleanup_polylines(
@@ -599,15 +666,19 @@ fn cleanup_polylines(
     nets: &[Id],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut cleaned = 0usize;
     for &net in nets {
-        if cleaned >= MAX_CHAIN_CLEANUP_EDITS {
+        if cleaned >= MAX_CHAIN_CLEANUP_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let chains = extract_chains(project, net);
         for chain in chains {
-            if cleaned >= MAX_CHAIN_CLEANUP_EDITS {
+            if cleaned >= MAX_CHAIN_CLEANUP_EDITS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 break;
             }
             if chain.points.len() < 3 {
@@ -615,17 +686,38 @@ fn cleanup_polylines(
             }
             // Step A: basic simplification (vanishing legs, collinear merges, loops).
             let best = simplify_polyline(&chain.points);
-            // Step B: U-turn & stairstep shortcutting (tries octilinear 2-leg bridge
-            // over 3- or 4-segment detours when strictly shorter and DRC-clean).
-            if best.len() >= 4
-                && let Some(shortened) = collapse_uturns_and_stairsteps(&best)
-                && try_commit_chain(project, &chain, &shortened, open_before, anchor)
-            {
-                cleaned += 1;
-                continue;
+            // Step B: U-turn, 90° stairstep, and 45° zigzag (`H-45-H-45`, `V-45-V-45`,
+            // `45-H-45-H`, etc.) collapse (trying both octilinear elbow orientations).
+            if best.len() >= 4 {
+                let mut committed = false;
+                for alt in [false, true] {
+                    if let Some(shortened) = collapse_uturns_and_stairsteps(&best, alt)
+                        && !has_acute(&shortened)
+                        && try_commit_chain(
+                            project,
+                            &chain,
+                            &shortened,
+                            open_before,
+                            anchor,
+                            baseline_drc,
+                        )
+                    {
+                        cleaned += 1;
+                        committed = true;
+                        break;
+                    }
+                }
+                if committed {
+                    continue;
+                }
+                // Step C: Multi-segment octilinear shortcutting over windows of 3..=6 segments.
+                if try_shortcut_chain(project, &chain, &best, open_before, anchor, baseline_drc) {
+                    cleaned += 1;
+                    continue;
+                }
             }
             if !points_equal(&chain.points, &best)
-                && try_commit_chain(project, &chain, &best, open_before, anchor)
+                && try_commit_chain(project, &chain, &best, open_before, anchor, baseline_drc)
             {
                 cleaned += 1;
             }
@@ -634,13 +726,68 @@ fn cleanup_polylines(
     cleaned
 }
 
+/// Try replacing any 3..=6 segment interior span `pts[i..=j]` with a cleaner
+/// 1- or 2-segment octilinear bridge when it strictly reduces bend count
+/// without growing length (or strictly shortens the trace) and passes per-edit DRC.
+fn try_shortcut_chain(
+    project: &mut Project,
+    chain: &TrackChain,
+    pts: &[Point],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+) -> bool {
+    let n = pts.len();
+    if n < 4 {
+        return false;
+    }
+    let max_span = 6usize.min(n - 1);
+    for span in (3..=max_span).rev() {
+        for i in 0..=(n - 1 - span) {
+            let j = i + span;
+            let sub_old = poly_len(&pts[i..=j]);
+            for bridge in [
+                octilinear_bridge(pts[i], pts[j]),
+                octilinear_bridge_alt(pts[i], pts[j]),
+            ] {
+                let sub_new = poly_len(&bridge);
+                let fewer_bends =
+                    span >= 4 && bridge.len() < (j - i + 1) && sub_new <= sub_old + 0.02;
+                let shorter = sub_new + 0.02 < sub_old;
+                if !fewer_bends && !shorter {
+                    continue;
+                }
+                let mut cand = pts[..i].to_vec();
+                cand.extend(bridge);
+                cand.extend_from_slice(&pts[(j + 1)..]);
+                let cand = simplify_polyline(&cand);
+                if cand.len() < pts.len()
+                    && !has_acute(&cand)
+                    && try_commit_chain(project, chain, &cand, open_before, anchor, baseline_drc)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Detect and collapse U-turns (`A -> B -> C -> D` where `AB` and `CD` run
-/// antiparallel) and stairsteps (`A -> B -> C -> D -> E` alternating H/V) into
-/// clean shorter octilinear 45°/90° runs.
-fn collapse_uturns_and_stairsteps(pts: &[Point]) -> Option<Vec<Point>> {
+/// antiparallel), 90° stairsteps (`H-V-H-V`), and 45° zigzags (`H-45-H-45`,
+/// `V-45-V-45`, `45-H-45-H`, `45-135-45-135`) into clean shorter octilinear runs.
+fn collapse_uturns_and_stairsteps(pts: &[Point], alt_bridge: bool) -> Option<Vec<Point>> {
     let orig_len = poly_len(pts);
+    let orig_verts = pts.len();
     let mut cur = pts.to_vec();
     let mut changed = false;
+    let make_bridge = |a: Point, b: Point| {
+        if alt_bridge {
+            octilinear_bridge_alt(a, b)
+        } else {
+            octilinear_bridge(a, b)
+        }
+    };
 
     // 1. U-turn pockets: 4 consecutive vertices [i..i+4] where seg(i,i+1) · seg(i+2,i+3) < -0.5.
     let mut i = 0usize;
@@ -649,7 +796,7 @@ fn collapse_uturns_and_stairsteps(pts: &[Point]) -> Option<Vec<Point>> {
         if let (Some(u1), Some(u3)) = (unit(a, b), unit(c, d))
             && dot(u1, u3) < -0.5
         {
-            let bridge = octilinear_bridge(a, d);
+            let bridge = make_bridge(a, d);
             let sub_old = distance(a, b) + distance(b, c) + distance(c, d);
             let sub_new = poly_len(&bridge);
             if sub_new + 0.02 < sub_old {
@@ -664,34 +811,32 @@ fn collapse_uturns_and_stairsteps(pts: &[Point]) -> Option<Vec<Point>> {
         i += 1;
     }
 
-    // 2. Stairstep zigzags: 5 consecutive vertices [i..i+5] forming H-V-H-V or V-H-V-H.
+    // 2. Alternating octilinear stairsteps & 45° zigzags: 5 consecutive vertices
+    //    `[j..=j+4]` where seg0 || seg2 and seg1 || seg3 (covers H-V-H-V,
+    //    V-H-V-H, H-45-H-45, V-45-V-45, 45-H-45-H, 45-V-45-V, 45-135-45-135).
     let mut j = 0usize;
     while j + 4 < cur.len() {
         let seg_slice = &cur[j..=j + 4];
-        let mut alt_hv = true;
-        let mut prev_h: Option<bool> = None;
-        for w in seg_slice.windows(2) {
-            let dx = (w[1][0] - w[0][0]).abs();
-            let dy = (w[1][1] - w[0][1]).abs();
-            let is_h = dy < 1e-4 && dx > 1e-4;
-            let is_v = dx < 1e-4 && dy > 1e-4;
-            if !is_h && !is_v {
-                alt_hv = false;
-                break;
-            }
-            if let Some(ph) = prev_h
-                && ph == is_h
-            {
-                alt_hv = false;
-                break;
-            }
-            prev_h = Some(is_h);
-        }
-        if alt_hv {
-            let bridge = octilinear_bridge(seg_slice[0], seg_slice[4]);
+        let dirs: [Option<Point>; 4] = [
+            unit(seg_slice[0], seg_slice[1]),
+            unit(seg_slice[1], seg_slice[2]),
+            unit(seg_slice[2], seg_slice[3]),
+            unit(seg_slice[3], seg_slice[4]),
+        ];
+        let is_zigzag = if let [Some(d0), Some(d1), Some(d2), Some(d3)] = dirs {
+            let all_oct = [d0, d1, d2, d3].iter().all(|&d| is_octilinear_dir(d));
+            let s0_par_s2 = cross(d0, d2).abs() < 1e-3 && dot(d0, d2) > 0.5;
+            let s1_par_s3 = cross(d1, d3).abs() < 1e-3 && dot(d1, d3) > 0.5;
+            let alternating = cross(d0, d1).abs() > 0.2;
+            all_oct && s0_par_s2 && s1_par_s3 && alternating
+        } else {
+            false
+        };
+        if is_zigzag {
+            let bridge = make_bridge(seg_slice[0], seg_slice[4]);
             let sub_old = poly_len(seg_slice);
             let sub_new = poly_len(&bridge);
-            if sub_new + 0.01 < sub_old {
+            if bridge.len() < 5 && sub_new <= sub_old + 0.01 {
                 let mut next = cur[..j].to_vec();
                 next.extend(bridge);
                 next.extend_from_slice(&cur[(j + 5)..]);
@@ -703,7 +848,7 @@ fn collapse_uturns_and_stairsteps(pts: &[Point]) -> Option<Vec<Point>> {
         j += 1;
     }
 
-    if changed && poly_len(&cur) + 1e-4 < orig_len {
+    if changed && (poly_len(&cur) + 1e-4 < orig_len || cur.len() < orig_verts) {
         Some(cur)
     } else {
         None
@@ -719,15 +864,18 @@ fn eliminate_micro_jogs(
     nets: &[Id],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut collapsed = 0usize;
     for &net in nets {
-        if collapsed >= MAX_MICRO_JOG_EDITS {
+        if collapsed >= MAX_MICRO_JOG_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let chains = extract_chains(project, net);
         for chain in chains {
-            if collapsed >= MAX_MICRO_JOG_EDITS {
+            if collapsed >= MAX_MICRO_JOG_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 break;
             }
             if chain.points.len() < 4 {
@@ -749,7 +897,7 @@ fn eliminate_micro_jogs(
                 cand.extend(bridge);
                 cand.extend_from_slice(&chain.points[(k + 3)..]);
                 if !has_acute(&cand)
-                    && try_commit_chain(project, &chain, &cand, open_before, anchor)
+                    && try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc)
                 {
                     collapsed += 1;
                     found = true;
@@ -761,7 +909,7 @@ fn eliminate_micro_jogs(
                 cand2.extend(bridge_rev);
                 cand2.extend_from_slice(&chain.points[(k + 3)..]);
                 if !has_acute(&cand2)
-                    && try_commit_chain(project, &chain, &cand2, open_before, anchor)
+                    && try_commit_chain(project, &chain, &cand2, open_before, anchor, baseline_drc)
                 {
                     collapsed += 1;
                     found = true;
@@ -783,12 +931,14 @@ fn align_smd_pad_exits(
     nets: &[Id],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut aligned = 0usize;
     let pads = layout::pads(project);
 
     for &net in nets {
-        if aligned >= MAX_PAD_EXIT_EDITS {
+        if aligned >= MAX_PAD_EXIT_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let smd_pads: Vec<&WorldPad> = pads.iter().filter(|p| p.net == net && !p.through).collect();
@@ -878,7 +1028,7 @@ fn align_smd_pad_exits(
                 cand = simplify_polyline(&cand);
                 if !has_acute(&cand)
                     && poly_len(&cand) <= poly_len(&chain.points) + 0.5
-                    && try_commit_chain(project, &chain, &cand, open_before, anchor)
+                    && try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc)
                 {
                     aligned += 1;
                     updated = true;
@@ -900,17 +1050,21 @@ fn relax_wall_hugging_segments(
     nets: &[Id],
     open_before: usize,
     anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut centered = 0usize;
     let mut obstacles = Obstacles::of(project);
 
     for &net in nets {
-        if centered >= MAX_CENTER_RELAX_EDITS {
+        if centered >= MAX_CENTER_RELAX_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let chains = extract_chains(project, net);
         for chain in chains {
-            if centered >= MAX_CENTER_RELAX_EDITS {
+            if centered >= MAX_CENTER_RELAX_EDITS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 break;
             }
             // Need at least 3 segments (4 points) so an interior segment `pts[k]..pts[k+1]`
@@ -998,6 +1152,7 @@ fn relax_wall_hugging_segments(
                     cand = simplify_polyline(&cand);
 
                     if !has_acute(&cand)
+                        && is_all_octilinear(&cand)
                         && poly_len(&cand) <= poly_len(&chain.points) + 0.5
                         && min_clear.is_finite()
                     {
@@ -1007,7 +1162,7 @@ fn relax_wall_hugging_segments(
                 }
             }
             if let Some(cand) = pending_cand
-                && try_commit_chain(project, &chain, &cand, open_before, anchor)
+                && try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc)
             {
                 centered += 1;
                 obstacles = Obstacles::of(project);
@@ -1103,9 +1258,29 @@ fn drop_short(points: &[Point]) -> Vec<Point> {
     for (i, p) in points.iter().enumerate() {
         let last = i + 1 == n;
         match out.last() {
-            Some(q) if distance(*q, *p) < MIN_SEGMENT_MM => {
+            Some(&q) if distance(q, *p) < 1e-4 => {
+                // Truly duplicate point: always safe to drop.
                 if last && out.len() > 1 {
                     out.pop();
+                    out.push(*p);
+                }
+            }
+            Some(&q) if distance(q, *p) < MIN_SEGMENT_MM => {
+                // Only collapse a short segment when doing so preserves
+                // octilinearity with the neighboring vertex.
+                let next_ok = if last {
+                    out.len() > 1 && is_octilinear_seg(out[out.len() - 2], *p)
+                } else {
+                    points
+                        .get(i + 1)
+                        .is_some_and(|&nxt| is_octilinear_seg(q, nxt))
+                };
+                if next_ok {
+                    if last && out.len() > 1 {
+                        out.pop();
+                        out.push(*p);
+                    }
+                } else {
                     out.push(*p);
                 }
             }
@@ -1113,6 +1288,24 @@ fn drop_short(points: &[Point]) -> Vec<Point> {
         }
     }
     out
+}
+
+fn is_octilinear_dir(u: Point) -> bool {
+    u[0].abs() < 1e-3 || u[1].abs() < 1e-3 || (u[0].abs() - u[1].abs()).abs() < 1e-3
+}
+
+fn is_octilinear_seg(a: Point, b: Point) -> bool {
+    let dx = (b[0] - a[0]).abs();
+    let dy = (b[1] - a[1]).abs();
+    let m = dx.max(dy);
+    if m < 1e-6 {
+        return true;
+    }
+    dx < 1e-3 || dy < 1e-3 || (dx - dy).abs() < 1.5e-3 * m.max(1.0)
+}
+
+fn is_all_octilinear(pts: &[Point]) -> bool {
+    pts.windows(2).all(|w| is_octilinear_seg(w[0], w[1]))
 }
 
 fn merge_collinear(points: &[Point]) -> Vec<Point> {
@@ -1225,12 +1418,24 @@ fn total_track_length(project: &Project) -> f64 {
         .sum()
 }
 
-fn candidate_valid(trial: &Project, open_before: usize, anchor: &LocalDrcAnchor) -> bool {
+fn candidate_valid(
+    trial: &Project,
+    open_before: usize,
+    anchor: &LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+) -> bool {
     if adds_drc_defect(anchor, trial) {
         return false;
     }
     let g = CopperGraph::of(trial);
-    g.airwires().len() <= open_before
+    if g.airwires().len() > open_before {
+        return false;
+    }
+    // Exact per-edit DRC gate (checks clearance, dangling stubs, vias, etc.)
+    // so a failing candidate rolls back ONLY itself and never discards other
+    // clean edits in the sub-pass!
+    let after = polish_drc_keys(trial);
+    after.keys().all(|k| baseline_drc.contains_key(k))
 }
 
 fn polish_drc_keys(project: &Project) -> BTreeMap<String, String> {
@@ -1456,6 +1661,117 @@ mod tests {
                 .keys()
                 .all(|k| baseline2.contains_key(k)),
             "relaxation must introduce zero new DRC findings"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gloss_collapses_45_degree_zigzag_and_gates_per_edit_without_global_rollback() -> Fallible {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        // Net 1: a 4-segment H-45-H-45 zigzag in clear space that MUST collapse
+        // cleanly into a crisp 2-segment octilinear run!
+        let zigzag_pts = [
+            [18.0, 20.0],
+            [22.0, 20.0], // H
+            [24.0, 22.0], // 45°
+            [28.0, 22.0], // H
+            [30.0, 24.0], // 45°
+        ];
+        for w in zigzag_pts.windows(2) {
+            apply(
+                &mut p,
+                LayoutCommand::Route {
+                    request: RouteRequest {
+                        net: 1,
+                        start: w[0],
+                        end: w[1],
+                        width: 0.25,
+                        layer: CopperLayer::Top,
+                    },
+                },
+            )?;
+        }
+
+        // Net 2: a 4-segment H-45-H-45 zigzag whose shortcut diagonal is BLOCKED
+        // by a locked net-1 obstacle via sitting directly inside its elbow!
+        // Because DRC gating is per-edit, net 2's blocked shortcut must fail
+        // ONLY itself and NEVER roll back net 1's clean zigzag collapse!
+        let blocked_pts = [
+            [18.0, 28.0],
+            [22.0, 28.0],
+            [24.0, 30.0],
+            [28.0, 30.0],
+            [30.0, 32.0],
+        ];
+        for w in blocked_pts.windows(2) {
+            apply(
+                &mut p,
+                LayoutCommand::Route {
+                    request: RouteRequest {
+                        net: 2,
+                        start: w[0],
+                        end: w[1],
+                        width: 0.25,
+                        layer: CopperLayer::Top,
+                    },
+                },
+            )?;
+        }
+        // Locked obstacle track on net 1 sitting right where net 2's shortcut
+        // would sweep (at y=30, x=20..22 and x=26..28 at y=28.5).
+        for (s, e) in [([20.0, 30.2], [22.0, 30.2]), ([25.5, 28.2], [27.5, 28.2])] {
+            apply(
+                &mut p,
+                LayoutCommand::Route {
+                    request: RouteRequest {
+                        net: 1,
+                        start: s,
+                        end: e,
+                        width: 0.4,
+                        layer: CopperLayer::Top,
+                    },
+                },
+            )?;
+            if let Some(tid) = p.tracks.last().map(|t| t.id) {
+                apply(
+                    &mut p,
+                    LayoutCommand::SetTrackLock {
+                        id: tid,
+                        locked: true,
+                    },
+                )?;
+            }
+        }
+
+        let baseline = polish_drc_keys(&p);
+        let report = gloss_board(&mut p, None, &BTreeSet::new());
+
+        assert!(
+            report.stairsteps_cleaned >= 1,
+            "expected 45° zigzag collapsed on net 1: {report:?}"
+        );
+        let net1_unlocked_segs = p.tracks.iter().filter(|t| t.net == 1 && !t.locked).count();
+        assert!(
+            net1_unlocked_segs <= 2,
+            "expected net 1 H-45-H-45 zigzag collapsed to <= 2 segments, got {net1_unlocked_segs}"
+        );
+        // Every remaining track segment must remain strictly octilinear.
+        for t in &p.tracks {
+            assert!(
+                is_octilinear_seg(t.start, t.end),
+                "gloss introduced non-octilinear segment: {:?} -> {:?}",
+                t.start,
+                t.end
+            );
+        }
+        assert!(
+            polish_drc_keys(&p).keys().all(|k| baseline.contains_key(k)),
+            "gloss must introduce zero new DRC findings"
         );
         Ok(())
     }

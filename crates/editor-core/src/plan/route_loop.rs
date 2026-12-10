@@ -22,13 +22,13 @@ use super::propose::{
     suggest_proposals_with_diagnostics,
 };
 use super::sample::{SamplePlacementsRequest, sample_placements};
-use crate::diagnostics::Result;
+use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
-use crate::layout::autoroute::board::AutorouteReport;
+use crate::layout::autoroute::board::{AutorouteHooks, AutorouteReport};
 use crate::layout::autoroute::diagnostics::diagnose_board;
 use crate::layout::autoroute::global::AutorouteBrief;
 use crate::layout::autoroute::profile::RoutingProfile;
-use crate::layout::autoroute::strategy::{RoutingStrategy, plan_autoroute_with_strategy};
+use crate::layout::autoroute::strategy::{RoutingStrategy, plan_autoroute_with_strategy_and_hooks};
 use crate::layout::autoroute::synth::{
     CraftsmanshipMetrics, apply_plan_to_clone, evaluate_craftsmanship,
 };
@@ -137,6 +137,28 @@ pub fn run_neurosymbolic_route_loop(
     strategy: Option<&RoutingStrategy>,
     options: &NeuroLoopOptions,
 ) -> Result<(Project, NeuroLoopReport)> {
+    run_neurosymbolic_route_loop_with_hooks(
+        project,
+        profile,
+        strategy,
+        options,
+        &AutorouteHooks::default(),
+    )
+}
+
+/// Cancellable, progress-streaming form of [`run_neurosymbolic_route_loop`].
+pub fn run_neurosymbolic_route_loop_with_hooks(
+    project: &Project,
+    profile: &RoutingProfile,
+    strategy: Option<&RoutingStrategy>,
+    options: &NeuroLoopOptions,
+    hooks: &AutorouteHooks<'_>,
+) -> Result<(Project, NeuroLoopReport)> {
+    if hooks.is_cancelled() {
+        return Err(Error::Invalid(
+            "autoroute.cancelled: routing cancelled".into(),
+        ));
+    }
     let mut base = project.clone();
     if options.brief.rip_up_existing {
         let req = UnrouteRequest {
@@ -148,7 +170,8 @@ pub fn run_neurosymbolic_route_loop(
     }
 
     // Step 1: Initial Layer 1 + Layer 2 autoroute on the starting placement.
-    let initial_plan = plan_autoroute_with_strategy(&base, &options.brief, profile, strategy)?;
+    let initial_plan =
+        plan_autoroute_with_strategy_and_hooks(&base, &options.brief, profile, strategy, hooks)?;
     let initial_report = initial_plan.report.clone();
     let mut best_project = apply_plan_to_clone(&base, &initial_plan);
     let mut best_report = initial_plan.report;
@@ -165,6 +188,11 @@ pub fn run_neurosymbolic_route_loop(
     // Step 2: Bounded diagnostic repair rounds (`1..=max_repair_rounds`) while
     // open connections or new DRC findings remain.
     for round in 1..=options.max_repair_rounds {
+        if hooks.is_cancelled() {
+            return Err(Error::Invalid(
+                "autoroute.cancelled: routing cancelled".into(),
+            ));
+        }
         if best_report.clean_pass
             && best_report.open_connections == 0
             && best_report.findings_new.is_empty()
@@ -201,8 +229,18 @@ pub fn run_neurosymbolic_route_loop(
             }
             let mut reroute_brief = options.brief.clone();
             reroute_brief.rip_up_existing = false;
-            let Ok(plan) = plan_autoroute_with_strategy(&cand, &reroute_brief, profile, strategy)
-            else {
+            let Ok(plan) = plan_autoroute_with_strategy_and_hooks(
+                &cand,
+                &reroute_brief,
+                profile,
+                strategy,
+                hooks,
+            ) else {
+                if hooks.is_cancelled() {
+                    return Err(Error::Invalid(
+                        "autoroute.cancelled: routing cancelled".into(),
+                    ));
+                }
                 continue;
             };
             let routed = apply_plan_to_clone(&cand, &plan);
@@ -259,8 +297,18 @@ pub fn run_neurosymbolic_route_loop(
                 reroute_brief.rip_up_existing = false;
             }
 
-            let Ok(plan) = plan_autoroute_with_strategy(&cand, &reroute_brief, profile, strategy)
-            else {
+            let Ok(plan) = plan_autoroute_with_strategy_and_hooks(
+                &cand,
+                &reroute_brief,
+                profile,
+                strategy,
+                hooks,
+            ) else {
+                if hooks.is_cancelled() {
+                    return Err(Error::Invalid(
+                        "autoroute.cancelled: routing cancelled".into(),
+                    ));
+                }
                 continue;
             };
             let routed = apply_plan_to_clone(&cand, &plan);
@@ -316,9 +364,18 @@ pub fn run_neurosymbolic_route_loop(
                     }
                     let mut reroute_brief = options.brief.clone();
                     reroute_brief.rip_up_existing = true;
-                    let Ok(plan) =
-                        plan_autoroute_with_strategy(&cand, &reroute_brief, profile, strategy)
-                    else {
+                    let Ok(plan) = plan_autoroute_with_strategy_and_hooks(
+                        &cand,
+                        &reroute_brief,
+                        profile,
+                        strategy,
+                        hooks,
+                    ) else {
+                        if hooks.is_cancelled() {
+                            return Err(Error::Invalid(
+                                "autoroute.cancelled: routing cancelled".into(),
+                            ));
+                        }
                         continue;
                     };
                     let routed = apply_plan_to_clone(&cand, &plan);

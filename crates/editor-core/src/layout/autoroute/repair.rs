@@ -9,8 +9,8 @@
 //! runs under deterministic `BTreeMap`/`BTreeSet` ordering and counted node
 //! budgets derived from `RoutingProfile`.
 use super::connect::{
-    SingleOutcome, adds_drc_defect, connect_pad_pair_cached, drc_defect_counts, net_constraints,
-    own_plane_layers, plane_layers_for,
+    SingleOutcome, adds_drc_defect, connect_pad_pair_cached, drc_defect_counts,
+    fanout_smd_pads_to_plane, net_constraints, own_plane_layers, plane_layers_for,
 };
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::global::AutorouteBrief;
@@ -32,6 +32,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Hard ceiling on nets included in one bounded local repair window.
 pub const MAX_WINDOW_NETS: usize = 12;
@@ -97,6 +98,9 @@ pub struct WindowNet {
     pub width_mm: f64,
     pub pad_a: WorldPad,
     pub pad_b: WorldPad,
+    /// Additional Prim-MST pad pairs for multi-pin nets (`>= 3` pads) so
+    /// unrouting and re-routing the net restores 100% of its connections.
+    pub extra_pad_pairs: Vec<(WorldPad, WorldPad)>,
     pub allowed_layers: Vec<CopperLayer>,
     pub prefer_layers: Vec<CopperLayer>,
     pub via_budget: u32,
@@ -154,11 +158,31 @@ pub fn repair_unresolved_windows(
     scope: &Option<BTreeSet<Id>>,
     pair_nets: &BTreeSet<Id>,
 ) -> BoardRepairSummary {
+    repair_unresolved_windows_cancellable(
+        work, space, blockers, brief, profile, scope, pair_nets, None,
+    )
+}
+
+/// Cancellable variant of [`repair_unresolved_windows`].
+#[allow(clippy::too_many_arguments)]
+pub fn repair_unresolved_windows_cancellable(
+    work: &mut Project,
+    space: &mut RouteSpace,
+    blockers: &mut BTreeMap<Id, (Option<String>, Vec<CutReport>)>,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    scope: &Option<BTreeSet<Id>>,
+    pair_nets: &BTreeSet<Id>,
+    cancel: Option<&AtomicBool>,
+) -> BoardRepairSummary {
     let mut summary = BoardRepairSummary::default();
     let mut attempted_seeds: BTreeSet<Id> = BTreeSet::new();
 
     // Up to 4 disjoint local windows per board to keep budget tightly bounded.
     for _ in 0..4 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let graph = CopperGraph::of(work);
         let next_open = graph.airwires().into_iter().find(|(pa, _)| {
             let n = pa.net;
@@ -179,8 +203,8 @@ pub fn repair_unresolved_windows(
             .map(|(_, c)| c.clone())
             .unwrap_or_default();
 
-        match solve_local_window(
-            work, space, seed_net, &pa, &pb, &seed_cuts, brief, profile, pair_nets,
+        match solve_local_window_cancellable(
+            work, space, seed_net, &pa, &pb, &seed_cuts, brief, profile, pair_nets, cancel,
         ) {
             WindowRepairOutcome::Solved { nets_repaired, .. } => {
                 summary.windows_solved += 1;
@@ -218,6 +242,27 @@ pub fn solve_local_window(
     profile: &RoutingProfile,
     pair_nets: &BTreeSet<Id>,
 ) -> WindowRepairOutcome {
+    solve_local_window_cancellable(
+        work, space, seed_net, pa, pb, seed_cuts, brief, profile, pair_nets, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_local_window_cancellable(
+    work: &mut Project,
+    space: &RouteSpace,
+    seed_net: Id,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    seed_cuts: &[CutReport],
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    pair_nets: &BTreeSet<Id>,
+    cancel: Option<&AtomicBool>,
+) -> WindowRepairOutcome {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return WindowRepairOutcome::BudgetExhausted { nodes_explored: 0 };
+    }
     let window = extract_window(
         work, space, seed_net, pa, pb, seed_cuts, brief, profile, pair_nets,
     );
@@ -270,6 +315,7 @@ pub fn solve_local_window(
         profile,
         &baseline_drc,
         pbs_budget,
+        cancel,
     ) {
         *work = solved_proj;
         return WindowRepairOutcome::Solved {
@@ -294,6 +340,7 @@ pub fn solve_local_window(
         profile,
         &baseline_drc,
         cp_budget,
+        cancel,
     )
 }
 
@@ -426,23 +473,22 @@ fn extract_window(
         .map(|(_, n)| n)
         .collect();
 
-    // Build WindowNet records.
+    // Build WindowNet records, computing full Prim-MST pad pairs for multi-pin
+    // nets (`>= 3` pads) so unrouting and re-routing preserves ALL connections.
     let all_pads = layout::pads(project);
     let mut window_nets: Vec<WindowNet> = Vec::new();
     for nid in selected_ids {
-        let pair_ep = if let Some((a, b)) = open_pairs.get(&nid) {
-            Some((a.clone(), b.clone()))
-        } else {
-            let npads: Vec<WorldPad> = all_pads.iter().filter(|p| p.net == nid).cloned().collect();
-            if npads.len() >= 2 {
-                Some((npads[0].clone(), npads[npads.len() - 1].clone()))
-            } else {
-                None
-            }
-        };
-        let Some((pad_a, pad_b)) = pair_ep else {
+        let npads: Vec<WorldPad> = all_pads.iter().filter(|p| p.net == nid).cloned().collect();
+        if npads.len() < 2 {
+            continue;
+        }
+        let seed_pair = open_pairs.get(&nid).map(|(a, b)| (a, b));
+        let mst_edges = mst_pad_pairs(&npads, seed_pair);
+        let mut edge_iter = mst_edges.into_iter();
+        let Some((pad_a, pad_b)) = edge_iter.next() else {
             continue;
         };
+        let extra_pad_pairs: Vec<(WorldPad, WorldPad)> = edge_iter.collect();
         let pref = brief.net_pref(project, nid);
         let Ok((allowed_layers, via_budget)) = net_constraints(
             project,
@@ -461,6 +507,7 @@ fn extract_window(
             width_mm,
             pad_a,
             pad_b,
+            extra_pad_pairs,
             allowed_layers,
             prefer_layers: pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
             via_budget,
@@ -584,6 +631,8 @@ fn generate_top_k_corridors(
             .map(|l| vec![0.0; l.portals.len()])
             .collect(),
         multipliers: Vec::new(),
+        forbidden_portals: BTreeSet::new(),
+        via_cost_override: None,
         via_pricing: topo::ViaSitePricing {
             penalties: vec![0.0; space.via_sites.len()],
         },
@@ -720,6 +769,7 @@ fn run_pbs_cbs_stage(
     profile: &RoutingProfile,
     baseline_drc: &BTreeMap<String, String>,
     node_budget: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Option<(Project, usize)> {
     let n = window.nets.len();
     let root_assign = vec![0usize; n];
@@ -739,7 +789,7 @@ fn run_pbs_cbs_stage(
 
     let mut explored = 0usize;
     while let Some(Reverse((_, _, node_idx))) = heap.pop() {
-        if explored >= node_budget {
+        if explored >= node_budget || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         explored += 1;
@@ -1122,6 +1172,7 @@ fn run_exact_cp_stage(
     profile: &RoutingProfile,
     baseline_drc: &BTreeMap<String, String>,
     node_budget: usize,
+    cancel: Option<&AtomicBool>,
 ) -> WindowRepairOutcome {
     let all_active: Vec<usize> = (0..window.nets.len()).collect();
     let mut nogoods: Vec<Nogood> = Vec::new();
@@ -1129,6 +1180,11 @@ fn run_exact_cp_stage(
 
     // Conflict-directed nogood refinement loop (up to 8 realization-nogood retries).
     for _ in 0..8 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return WindowRepairOutcome::BudgetExhausted {
+                nodes_explored: total_nodes,
+            };
+        }
         let remaining = node_budget.saturating_sub(total_nodes);
         if remaining == 0 {
             return WindowRepairOutcome::BudgetExhausted {
@@ -1447,6 +1503,16 @@ fn realize_window_assignment(
     for &idx in order {
         let wn = &window.nets[idx];
         let cand = window.corridors[idx].get(assignment[idx])?;
+        let own_planes = own_plane_layers(&trial, wn.net);
+        if !own_planes.is_empty() {
+            let t_b = trial.tracks.len();
+            let v_b = trial.vias.len();
+            let _ =
+                fanout_smd_pads_to_plane(&mut trial, wn.net, wn.width_mm, &own_planes, brief.mode);
+            if trial.tracks.len() > t_b || trial.vias.len() > v_b {
+                space.patch_since(&trial, t_b, v_b);
+            }
+        }
         let pref = brief.net_pref(&trial, wn.net);
         let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
             let merged =
@@ -1460,36 +1526,83 @@ fn realize_window_assignment(
                 PortalPricing::default(),
             )
         };
-        let t_before = trial.tracks.len();
-        let v_before = trial.vias.len();
-        let (outcome, _, _) = connect_pad_pair_cached(
-            &mut trial,
-            &space,
-            base_aux,
-            None,
-            profile,
-            wn.net,
-            wn.width_mm,
-            &wn.pad_a,
-            &wn.pad_b,
-            &wn.allowed_layers,
-            &prefer_layers,
-            &corridor,
-            wn.via_budget,
-            brief.max_detour,
-            brief.mode,
-            &fp_pricing,
-            Some(&cand.path),
-        );
-        if !matches!(outcome, SingleOutcome::Routed { .. }) {
-            return None;
+        // Route primary pad pair `(pad_a, pad_b)` unless plane fanout already joined them.
+        let need_primary = own_planes.is_empty()
+            || !pads_joined_in_graph(&CopperGraph::of(&trial), &wn.pad_a, &wn.pad_b);
+        if need_primary {
+            let t_before = trial.tracks.len();
+            let v_before = trial.vias.len();
+            let (outcome, _, _) = connect_pad_pair_cached(
+                &mut trial,
+                &space,
+                base_aux,
+                None,
+                profile,
+                wn.net,
+                wn.width_mm,
+                &wn.pad_a,
+                &wn.pad_b,
+                &wn.allowed_layers,
+                &prefer_layers,
+                &corridor,
+                wn.via_budget,
+                brief.max_detour,
+                brief.mode,
+                &fp_pricing,
+                Some(&cand.path),
+            );
+            if !matches!(outcome, SingleOutcome::Routed { .. }) {
+                return None;
+            }
+            if trial.tracks.len() < t_before || trial.vias.len() < v_before {
+                space = RouteSpace::of(&trial);
+            } else if trial.tracks.len() > t_before || trial.vias.len() > v_before {
+                let new_tracks = trial.tracks.get(t_before..).unwrap_or(&[]);
+                let new_vias = trial.vias.get(v_before..).unwrap_or(&[]);
+                space.patch_local(&trial, new_tracks, new_vias);
+            }
         }
-        if trial.tracks.len() < t_before || trial.vias.len() < v_before {
-            space = RouteSpace::of(&trial);
-        } else if trial.tracks.len() > t_before || trial.vias.len() > v_before {
-            let new_tracks = trial.tracks.get(t_before..).unwrap_or(&[]);
-            let new_vias = trial.vias.get(v_before..).unwrap_or(&[]);
-            space.patch_local(&trial, new_tracks, new_vias);
+
+        // Route ALL remaining MST pad pairs for multi-pin nets (`>= 3` pads) so
+        // `g_after.airwires()` verifies every pin connected!
+        if !wn.extra_pad_pairs.is_empty() {
+            for (ea, eb) in &wn.extra_pad_pairs {
+                if pads_joined_in_graph(&CopperGraph::of(&trial), ea, eb) {
+                    continue;
+                }
+                let fresh_space = RouteSpace::of(&trial);
+                let fresh_ref = ReferencePlaneIndex::of(&trial);
+                let fresh_aux = SpaceGraphAux::with_reference_planes(&fresh_space, &fresh_ref);
+                let fresh_pricing = if use_floorplan {
+                    FloorplanGuidance::from_project(&trial, &fresh_space, profile)
+                        .portal_pricing_for(&[wn.net])
+                } else {
+                    PortalPricing::default()
+                };
+                let (outcome, _, _) = connect_pad_pair_cached(
+                    &mut trial,
+                    &fresh_space,
+                    &fresh_aux,
+                    None,
+                    profile,
+                    wn.net,
+                    wn.width_mm,
+                    ea,
+                    eb,
+                    &wn.allowed_layers,
+                    &prefer_layers,
+                    &corridor,
+                    wn.via_budget,
+                    brief.max_detour,
+                    brief.mode,
+                    &fresh_pricing,
+                    None,
+                );
+                if !matches!(outcome, SingleOutcome::Routed { .. }) {
+                    return None;
+                }
+                space = RouteSpace::of(&trial);
+            }
         }
     }
 
@@ -1703,6 +1816,82 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+/// Compute deterministic Prim-MST pad pairs covering all pads of a net,
+/// placing `seed_pair` first when provided so the open cut edge stays primary.
+fn mst_pad_pairs(
+    pads: &[WorldPad],
+    seed_pair: Option<(&WorldPad, &WorldPad)>,
+) -> Vec<(WorldPad, WorldPad)> {
+    let n = pads.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut in_tree = vec![false; n];
+    let mut edges: Vec<(WorldPad, WorldPad)> = Vec::with_capacity(n - 1);
+
+    let seed_indices = seed_pair.and_then(|(sa, sb)| {
+        let ia = pads
+            .iter()
+            .position(|p| p.instance == sa.instance && p.pad == sa.pad)?;
+        let ib = pads
+            .iter()
+            .position(|p| p.instance == sb.instance && p.pad == sb.pad)?;
+        (ia != ib).then_some((ia, ib))
+    });
+
+    if let Some((ia, ib)) = seed_indices {
+        in_tree[ia] = true;
+        in_tree[ib] = true;
+        edges.push((pads[ia].clone(), pads[ib].clone()));
+    } else {
+        in_tree[0] = true;
+    }
+
+    while edges.len() + 1 < n {
+        let mut best: Option<(f64, usize, usize)> = None;
+        for i in 0..n {
+            if !in_tree[i] {
+                continue;
+            }
+            for j in 0..n {
+                if in_tree[j] {
+                    continue;
+                }
+                let d = distance(pads[i].position, pads[j].position);
+                if best.is_none_or(|(bd, bi, bj)| {
+                    d < bd - 1e-9 || ((d - bd).abs() <= 1e-9 && (i, j) < (bi, bj))
+                }) {
+                    best = Some((d, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else {
+            break;
+        };
+        in_tree[j] = true;
+        edges.push((pads[i].clone(), pads[j].clone()));
+    }
+    edges
+}
+
+fn pads_joined_in_graph(graph: &CopperGraph, a: &WorldPad, b: &WorldPad) -> bool {
+    let idx_a = graph
+        .pads()
+        .iter()
+        .position(|p| p.instance == a.instance && p.pad == a.pad);
+    let idx_b = graph
+        .pads()
+        .iter()
+        .position(|p| p.instance == b.instance && p.pad == b.pad);
+    let (Some(ia), Some(ib)) = (idx_a, idx_b) else {
+        return false;
+    };
+    graph
+        .islands()
+        .iter()
+        .any(|isl| isl.pads.contains(&ia) && isl.pads.contains(&ib))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,6 +2090,78 @@ mod tests {
             }
         }
         assert!(CopperGraph::of(&project).airwires().is_empty());
+        assert!(repair_drc_keys(&project).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_window_repair_solves_multi_pin_three_pad_net_in_window() -> Fallible {
+        // Two nets through two tight slots, where SIG_1 (net 951) is a 3-pin
+        // multi-pad net (J_L -> J_R -> J_EXTRA): verifies Stage 4b preserves
+        // and routes ALL MST pad pairs of multi-pin window nets instead of
+        // only routing (npads[0], npads[last]) and failing `g_after.airwires()`.
+        let mut project = build_bottleneck_board(0.95, 2, true)?;
+        let mut extra_inst = project.instances[1].clone();
+        extra_inst.id = 912;
+        extra_inst.designator = "J_M".into();
+        project.instances.push(extra_inst);
+        project.placements.push(Placement {
+            instance: 912,
+            position: [44.0, 29.0],
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+            locked: true,
+            fill_override: Default::default(),
+            pad_fill_overrides: Default::default(),
+        });
+        if let Some(net_951) = project.nets.iter_mut().find(|n| n.id == 951) {
+            net_951.terminals.push(Endpoint {
+                instance: 912,
+                terminal: TerminalId(1),
+            });
+        }
+        // Confirm net 951 truly has 3 pads before repair.
+        let pads_951 = layout::pads(&project)
+            .into_iter()
+            .filter(|p| p.net == 951)
+            .count();
+        assert_eq!(pads_951, 3, "expected 3 pads on multi-pin net 951");
+
+        let space = RouteSpace::of(&project);
+        let graph = CopperGraph::of(&project);
+        let (pa, pb) = graph
+            .airwires()
+            .into_iter()
+            .find(|(a, _)| a.net == 951)
+            .ok_or("no airwire for net 951")?;
+
+        let outcome = solve_local_window(
+            &mut project,
+            &space,
+            951,
+            &pa,
+            &pb,
+            &[],
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+            &BTreeSet::new(),
+        );
+        match outcome {
+            WindowRepairOutcome::Solved { nets_repaired, .. } => {
+                assert!(nets_repaired.contains(&951));
+                assert!(nets_repaired.contains(&952));
+            }
+            other => {
+                return Err(format!(
+                    "expected multi-pin 3-pad window repair solved, got {other:?}"
+                )
+                .into());
+            }
+        }
+        assert!(
+            CopperGraph::of(&project).airwires().is_empty(),
+            "expected all 3 pads of net 951 and all pads of net 952 connected"
+        );
         assert!(repair_drc_keys(&project).is_empty());
         Ok(())
     }
