@@ -311,6 +311,9 @@ pub(super) fn print_event(event: Event) {
         | Event::Condensed(_)
         | Event::Nudged { .. }
         | Event::RelayTelemetry(_)
+        | Event::SubagentGroupStarted { .. }
+        | Event::SubagentTaskUpdated { .. }
+        | Event::SubagentGroupFinished { .. }
         | Event::Usage(_)
         | Event::Call {
             state: CallState::Writing | CallState::Running { .. },

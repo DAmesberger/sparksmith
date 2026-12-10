@@ -40,6 +40,7 @@ use sparksmith_automation::Session;
 use sparksmith_core::Document;
 use sparksmith_ui::chat_cards;
 use sparksmith_ui::mission_cards;
+use sparksmith_ui::subagent_cards;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, type_face};
 use std::collections::HashSet;
@@ -158,6 +159,11 @@ pub enum Action {
     /// Generate fabrication / ODB++ / panel outputs (`fabrication.generate`).
     MissionGenerateFab {
         card_id: u64,
+    },
+    /// Apply a `board_clone` subagent candidate ChangeSet in 1 atomic undo step.
+    ApplySubagentCandidate {
+        group_id: String,
+        changeset_id: String,
     },
 }
 
@@ -376,6 +382,8 @@ pub struct Assistant {
     pub balance_popover_open: bool,
     /// Whether the numbered `01..06` Mission Stage Card stack is expanded.
     pub mission_stages_open: bool,
+    /// Bounded in-memory store of `board_clone` subagent candidate ChangeSets.
+    pub candidates: std::sync::Arc<sparksmith_assist::subagent::CandidateStore>,
 }
 
 impl Default for Assistant {
@@ -434,6 +442,7 @@ impl Default for Assistant {
             balance_error: None,
             balance_popover_open: false,
             mission_stages_open: false,
+            candidates: std::sync::Arc::new(sparksmith_assist::subagent::CandidateStore::new()),
         }
     }
 }
@@ -634,6 +643,7 @@ impl Assistant {
                     | Action::MissionAutorouteSuggest { .. }
                     | Action::MissionAutorouteApplyRepair { .. }
                     | Action::MissionGenerateFab { .. }
+                    | Action::ApplySubagentCandidate { .. }
             )
         }) {
             self.follow = true;
@@ -1509,6 +1519,123 @@ impl Assistant {
                         }
                         Some(mission_cards::VisualCritiqueFabAction::GenerateFab) => {
                             actions.push(Action::MissionGenerateFab { card_id: card.id });
+                        }
+                        None => {}
+                    }
+                }
+                Item::SubagentGroup(card) => {
+                    let any_active = card.tasks.iter().any(|task| {
+                        matches!(
+                            task.status,
+                            sparksmith_assist::subagent::SubagentStatus::Queued
+                                | sparksmith_assist::subagent::SubagentStatus::Running
+                        )
+                    });
+                    if any_active {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(120));
+                    }
+                    let winner_idx = card
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, task)| {
+                            task.isolation == sparksmith_assist::subagent::Isolation::BoardClone
+                                && task.status
+                                    == sparksmith_assist::subagent::SubagentStatus::Completed
+                                && task.changeset_id.is_some()
+                        })
+                        .max_by(|(_, a), (_, b)| {
+                            let sa = a.scorecard.as_ref().map_or(f64::NEG_INFINITY, |s| s.score);
+                            let sb = b.scorecard.as_ref().map_or(f64::NEG_INFINITY, |s| s.score);
+                            sa.total_cmp(&sb)
+                        })
+                        .map(|(i, _)| i);
+                    let rows: Vec<subagent_cards::SubagentTaskRowView<'_>> = card
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, task)| subagent_cards::SubagentTaskRowView {
+                            id: &task.id,
+                            role: match task.role {
+                                sparksmith_assist::model::AgentRole::Coordinator => {
+                                    subagent_cards::SubagentRoleTag::Coordinator
+                                }
+                                sparksmith_assist::model::AgentRole::Research => {
+                                    subagent_cards::SubagentRoleTag::Research
+                                }
+                                sparksmith_assist::model::AgentRole::PartAuthor => {
+                                    subagent_cards::SubagentRoleTag::PartAuthor
+                                }
+                                sparksmith_assist::model::AgentRole::Review => {
+                                    subagent_cards::SubagentRoleTag::Review
+                                }
+                                sparksmith_assist::model::AgentRole::LayoutSandbox => {
+                                    subagent_cards::SubagentRoleTag::LayoutSandbox
+                                }
+                                sparksmith_assist::model::AgentRole::Summarize => {
+                                    subagent_cards::SubagentRoleTag::Summarize
+                                }
+                            },
+                            isolation: match task.isolation {
+                                sparksmith_assist::subagent::Isolation::ReadOnly => {
+                                    subagent_cards::SubagentIsolationTag::ReadOnly
+                                }
+                                sparksmith_assist::subagent::Isolation::BoardClone => {
+                                    subagent_cards::SubagentIsolationTag::BoardClone
+                                }
+                            },
+                            status: match task.status {
+                                sparksmith_assist::subagent::SubagentStatus::Queued => {
+                                    subagent_cards::SubagentTaskStatus::Queued
+                                }
+                                sparksmith_assist::subagent::SubagentStatus::Running => {
+                                    subagent_cards::SubagentTaskStatus::Running
+                                }
+                                sparksmith_assist::subagent::SubagentStatus::Completed => {
+                                    subagent_cards::SubagentTaskStatus::Completed
+                                }
+                                sparksmith_assist::subagent::SubagentStatus::Failed => {
+                                    subagent_cards::SubagentTaskStatus::Failed
+                                }
+                                sparksmith_assist::subagent::SubagentStatus::Cancelled => {
+                                    subagent_cards::SubagentTaskStatus::Cancelled
+                                }
+                            },
+                            turns_used: task.turns_used,
+                            summary: &task.summary,
+                            scorecard: task.scorecard.as_ref().map(|sc| {
+                                subagent_cards::SubagentScorecardView {
+                                    erc_errors: sc.erc_errors,
+                                    drc_errors: sc.drc_errors,
+                                    unrouted_nets: sc.unrouted_nets,
+                                    total_wire_length_mm: sc.total_wire_length_mm,
+                                    via_count: sc.via_count,
+                                    ops_count: sc.ops_count,
+                                    score: sc.score,
+                                }
+                            }),
+                            changeset_id: task.changeset_id.as_deref(),
+                            is_winner: winner_idx == Some(i),
+                            applied: task.applied,
+                        })
+                        .collect();
+                    let view = subagent_cards::SubagentGroupView {
+                        group_id: &card.group_id,
+                        tasks: &rows,
+                        expanded: card.expanded,
+                        applied_note: card.applied_note.as_deref(),
+                    };
+                    let id = egui::Id::unique(("subagent-group-card", index));
+                    match subagent_cards::subagent_group_card(ui, id, &view) {
+                        Some(subagent_cards::SubagentGroupAction::ToggleExpanded) => {
+                            card.expanded = !card.expanded;
+                        }
+                        Some(subagent_cards::SubagentGroupAction::ApplyCandidate(changeset_id)) => {
+                            actions.push(Action::ApplySubagentCandidate {
+                                group_id: card.group_id.clone(),
+                                changeset_id,
+                            });
                         }
                         None => {}
                     }

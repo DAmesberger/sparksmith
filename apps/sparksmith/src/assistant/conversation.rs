@@ -333,6 +333,29 @@ pub struct VisualCritiqueFabCard {
     pub status_note: Option<String>,
 }
 
+/// One specialist row inside a [`SubagentGroupCard`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentTaskRow {
+    pub id: String,
+    pub role: sparksmith_assist::model::AgentRole,
+    pub isolation: sparksmith_assist::subagent::Isolation,
+    pub status: sparksmith_assist::subagent::SubagentStatus,
+    pub turns_used: u32,
+    pub summary: String,
+    pub scorecard: Option<sparksmith_assist::subagent::Scorecard>,
+    pub changeset_id: Option<String>,
+    pub applied: bool,
+}
+
+/// Compact collapsible parallel Subagent Group Card in the transcript.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentGroupCard {
+    pub group_id: String,
+    pub tasks: Vec<SubagentTaskRow>,
+    pub expanded: bool,
+    pub applied_note: Option<String>,
+}
+
 /// One item of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -368,6 +391,8 @@ pub enum Item {
     AutorouteRepair(AutorouteRepairCard),
     /// Embedded snapshot preview, visual critique checklist, and Fab CTA card.
     VisualCritiqueFab(VisualCritiqueFabCard),
+    /// Collapsible parallel subagent fan-out group card (`spawn_agents`).
+    SubagentGroup(SubagentGroupCard),
     /// The divider where the chat condensed what the model is sent
     /// (`docs/assistant-panel.md` §6.5): its line, and the kept record it
     /// unfolds to. The transcript above is unchanged.
@@ -607,6 +632,77 @@ impl Conversation {
                 }
                 self.relay_telemetry = Some(meta);
             }
+            Event::SubagentGroupStarted { group_id, tasks } => {
+                let rows = tasks
+                    .into_iter()
+                    .map(|t| SubagentTaskRow {
+                        id: t.id,
+                        role: t.role,
+                        isolation: t.isolation,
+                        status: sparksmith_assist::subagent::SubagentStatus::Queued,
+                        turns_used: 0,
+                        summary: t.goal,
+                        scorecard: None,
+                        changeset_id: None,
+                        applied: false,
+                    })
+                    .collect();
+                self.push(Item::SubagentGroup(SubagentGroupCard {
+                    group_id,
+                    tasks: rows,
+                    expanded: false,
+                    applied_note: None,
+                }));
+            }
+            Event::SubagentTaskUpdated {
+                group_id,
+                task_id,
+                status,
+                turns_used,
+                summary,
+                scorecard,
+                changeset_id,
+            } => {
+                if let Some(card) = self.subagent_group_mut(&group_id)
+                    && let Some(row) = card.tasks.iter_mut().find(|r| r.id == task_id)
+                {
+                    row.status = status;
+                    row.turns_used = turns_used;
+                    if let Some(text) = summary
+                        && !text.trim().is_empty()
+                    {
+                        row.summary = text;
+                    }
+                    if scorecard.is_some() {
+                        row.scorecard = scorecard;
+                    }
+                    if changeset_id.is_some() {
+                        row.changeset_id = changeset_id;
+                    }
+                }
+            }
+            Event::SubagentGroupFinished {
+                group_id,
+                decisions,
+            } => {
+                if let Some(card) = self.subagent_group_mut(&group_id) {
+                    for decision in decisions {
+                        if let Some(row) = card.tasks.iter_mut().find(|r| r.id == decision.id) {
+                            row.status = decision.status;
+                            row.turns_used = decision.turns_used;
+                            if !decision.summary.trim().is_empty() {
+                                row.summary = decision.summary;
+                            }
+                            if decision.scorecard.is_some() {
+                                row.scorecard = decision.scorecard;
+                            }
+                            if decision.changeset_id.is_some() {
+                                row.changeset_id = decision.changeset_id;
+                            }
+                        }
+                    }
+                }
+            }
             // Internal harness nudges stay in diagnostics/traces rather than
             // cluttering the user's chat transcript.
             Event::Nudged { .. } | Event::Response { .. } | Event::Warning(_) => {}
@@ -746,6 +842,13 @@ impl Conversation {
     pub fn visual_critique_fab_mut(&mut self, id: u64) -> Option<&mut VisualCritiqueFabCard> {
         self.items.iter_mut().find_map(|item| match item {
             Item::VisualCritiqueFab(card) if card.id == id => Some(card),
+            _ => None,
+        })
+    }
+
+    pub fn subagent_group_mut(&mut self, group_id: &str) -> Option<&mut SubagentGroupCard> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::SubagentGroup(card) if card.group_id == group_id => Some(card),
             _ => None,
         })
     }

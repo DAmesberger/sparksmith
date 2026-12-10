@@ -58,6 +58,13 @@ pub struct RunCall {
 pub enum FromTurn {
     Event(Event),
     Tool(ToolRequest),
+    /// Request a cheap forked `Engine` + `Grant` snapshot for `spawn_agents`.
+    Snapshot(Sender<Result<sparksmith_assist::subagent::SubagentSnapshot, String>>),
+    /// Request atomic 1-step application of a `board_clone` candidate ChangeSet.
+    ApplyCandidate {
+        changeset: Box<sparksmith_assist::subagent::ChangeSet>,
+        reply: Sender<Result<sparksmith_assist::subagent::ApplyResult, String>>,
+    },
     /// The turn ended; the history, grown by it, comes back.
     Done {
         outcome: Outcome,
@@ -128,6 +135,7 @@ fn stopped() -> Value {
 pub fn start(
     config: ChatConfig,
     connect: Connect,
+    candidates: Arc<sparksmith_assist::subagent::CandidateStore>,
     mut history: Vec<Message>,
     message: Vec<Part>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -139,6 +147,71 @@ pub fn start(
     std::thread::Builder::new()
         .name("assistant-turn".into())
         .spawn(sparksmith_core::library::standards::carried(move || {
+            // Build host subagent runtime sharing this turn's connection factory,
+            // bounded candidate store, and cancellation token.
+            let connect_sub = Arc::clone(&connect);
+            let tx_snap = tx.clone();
+            let flag_snap = Arc::clone(&flag);
+            let wake_snap = Arc::clone(&wake);
+            let tx_apply = tx.clone();
+            let flag_apply = Arc::clone(&flag);
+            let wake_apply = Arc::clone(&wake);
+            let subagent_runtime = Arc::new(sparksmith_assist::subagent::SubagentRuntime {
+                connect: Arc::new(move || connect_sub().map_err(sparksmith_assist::Error::Config)),
+                snapshot: Arc::new(move || {
+                    let (reply_tx, reply_rx) = channel();
+                    if tx_snap.send(FromTurn::Snapshot(reply_tx)).is_err() {
+                        return Err(sparksmith_assist::Error::Config(
+                            "the turn ended before snapshot could be taken".into(),
+                        ));
+                    }
+                    wake_snap();
+                    loop {
+                        match reply_rx.recv_timeout(POLL) {
+                            Ok(Ok(snap)) => return Ok(snap),
+                            Ok(Err(why)) => return Err(sparksmith_assist::Error::Config(why)),
+                            Err(RecvTimeoutError::Timeout)
+                                if !flag_snap.load(Ordering::Relaxed) => {}
+                            Err(_) => {
+                                return Err(sparksmith_assist::Error::Config(
+                                    "snapshot cancelled when parent turn stopped".into(),
+                                ));
+                            }
+                        }
+                    }
+                }),
+                candidates,
+                apply_changeset: Some(Arc::new(move |changeset| {
+                    let (reply_tx, reply_rx) = channel();
+                    if tx_apply
+                        .send(FromTurn::ApplyCandidate {
+                            changeset: Box::new(changeset.clone()),
+                            reply: reply_tx,
+                        })
+                        .is_err()
+                    {
+                        return Err(sparksmith_assist::Error::Config(
+                            "the turn ended before candidate could be applied".into(),
+                        ));
+                    }
+                    wake_apply();
+                    loop {
+                        match reply_rx.recv_timeout(POLL) {
+                            Ok(Ok(res)) => return Ok(res),
+                            Ok(Err(why)) => return Err(sparksmith_assist::Error::Config(why)),
+                            Err(RecvTimeoutError::Timeout)
+                                if !flag_apply.load(Ordering::Relaxed) => {}
+                            Err(_) => {
+                                return Err(sparksmith_assist::Error::Config(
+                                    "candidate apply cancelled when parent turn stopped".into(),
+                                ));
+                            }
+                        }
+                    }
+                })),
+            });
+            let config = config.with_subagents(subagent_runtime);
+
             // Stop ends what the turn's thread waits for, the model included.
             let stop = Cancel::from(Arc::clone(&flag));
             let outcome = stop.scope(|| match connect() {

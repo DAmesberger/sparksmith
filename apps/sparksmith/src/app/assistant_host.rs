@@ -799,6 +799,63 @@ impl App {
             Action::MissionAutorouteReportStuck => self.open_stuck_route_reproducer(),
             Action::MissionVisualRefresh { card_id } => self.mission_visual_refresh(ctx, card_id),
             Action::MissionGenerateFab { card_id } => self.mission_generate_fab(card_id),
+            Action::ApplySubagentCandidate {
+                group_id,
+                changeset_id,
+            } => self.apply_subagent_candidate_from_card(&group_id, &changeset_id),
+        }
+    }
+
+    /// Atomically apply a `board_clone` subagent [`sparksmith_assist::subagent::ChangeSet`]
+    /// to the live engine in 1 undoable step.
+    fn apply_subagent_changeset(
+        &mut self,
+        changeset: &sparksmith_assist::subagent::ChangeSet,
+    ) -> Result<sparksmith_assist::subagent::ApplyResult, String> {
+        let grant = self.chat_grant().ok().map(|(g, _)| g);
+        let from = (self.engine.revision(), self.engine.document().clone());
+        let outcome = changeset
+            .apply_to_engine(&mut self.engine, grant.as_ref(), None)
+            .map_err(|e| e.to_string())?;
+        if outcome.applied
+            && let Some(turn) = self.assistant.turn.as_mut()
+        {
+            turn.called(from, &self.engine);
+        }
+        Ok(outcome)
+    }
+
+    fn apply_subagent_candidate_from_card(&mut self, group_id: &str, changeset_id: &str) {
+        let Some(changeset) = self.assistant.candidates.get(changeset_id) else {
+            self.say(
+                Level::Warning,
+                format!("Candidate {changeset_id} is no longer available in memory."),
+            );
+            return;
+        };
+        match self.apply_subagent_changeset(&changeset) {
+            Ok(outcome) => {
+                let status = format!(
+                    "Applied candidate {} ({} ops) in 1 undo step.",
+                    changeset.task_id, outcome.ops_count
+                );
+                if let Some(card) = self.assistant.conversation.subagent_group_mut(group_id) {
+                    card.applied_note = Some(status.clone());
+                    for row in &mut card.tasks {
+                        if row.changeset_id.as_deref() == Some(changeset_id) {
+                            row.applied = true;
+                        }
+                    }
+                }
+                self.say(Level::Ok, status.clone());
+                self.assistant.notes.push(format!(
+                    "The person applied subagent candidate {} ({changeset_id}): {status}",
+                    changeset.task_id
+                ));
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Candidate apply refused: {why}"));
+            }
         }
     }
 
@@ -1748,6 +1805,8 @@ impl App {
         let prev_stop_reason = self.assistant.conversation.last_stop_reason.take();
         config.harness = sparksmith_assist::model::HarnessHeaders {
             run_id: Some(self.assistant.conversation.harness_run_id.clone()),
+            parent_run_id: None,
+            agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
             turn: Some(self.assistant.conversation.harness_turn),
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             outcome: prev_outcome,
@@ -1794,6 +1853,7 @@ impl App {
         match worker::start(
             config,
             model.connect,
+            Arc::clone(&self.assistant.candidates),
             history,
             message,
             Arc::new(move || wake.request_repaint()),
@@ -1854,6 +1914,27 @@ impl App {
                         })));
                     } else {
                         self.run_chat_call(ctx, request, false);
+                    }
+                }
+                FromTurn::Snapshot(reply) => {
+                    if cancelled {
+                        let _ = reply.send(Err("turn stopped".into()));
+                    } else {
+                        let snap = self.chat_grant().map(|(grant, _)| {
+                            sparksmith_assist::subagent::SubagentSnapshot {
+                                engine: self.engine.fork(),
+                                grant,
+                            }
+                        });
+                        let _ = reply.send(snap);
+                    }
+                }
+                FromTurn::ApplyCandidate { changeset, reply } => {
+                    if cancelled {
+                        let _ = reply.send(Err("turn stopped".into()));
+                    } else {
+                        let res = self.apply_subagent_changeset(changeset.as_ref());
+                        let _ = reply.send(res);
                     }
                 }
                 FromTurn::Done { outcome, history } => self.finish_turn(ctx, outcome, history),

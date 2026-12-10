@@ -158,6 +158,8 @@ pub struct ChatConfig {
     pub hub_project: Option<String>,
     /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
     pub harness: crate::model::HarnessHeaders,
+    /// Optional parallel subagent runtime (`spawn_agents` + `apply_candidate`).
+    pub subagents: Option<std::sync::Arc<crate::subagent::SubagentRuntime>>,
 }
 
 impl ChatConfig {
@@ -192,7 +194,38 @@ impl ChatConfig {
             ai_mode: None,
             hub_project: None,
             harness: crate::model::HarnessHeaders::default(),
+            subagents: None,
         })
+    }
+
+    /// Expose `spawn_agents` and `apply_candidate` in this coordinator turn's tool catalog.
+    pub fn enable_subagent_tools(&mut self) {
+        if !self
+            .tools
+            .iter()
+            .any(|t| t.name == crate::subagent::SPAWN_AGENTS_TOOL)
+        {
+            self.tools.push(crate::subagent::spawn_agents_tool_spec());
+        }
+        if !self
+            .tools
+            .iter()
+            .any(|t| t.name == crate::subagent::APPLY_CANDIDATE_TOOL)
+        {
+            self.tools
+                .push(crate::subagent::apply_candidate_tool_spec());
+        }
+    }
+
+    /// Attach a [`crate::subagent::SubagentRuntime`] and enable the coordinator's
+    /// `spawn_agents` and `apply_candidate` tools.
+    pub fn with_subagents(
+        mut self,
+        runtime: std::sync::Arc<crate::subagent::SubagentRuntime>,
+    ) -> Self {
+        self.subagents = Some(runtime);
+        self.enable_subagent_tools();
+        self
     }
 
     /// Why this model can't chat, if it can't: the chat works through
@@ -629,7 +662,35 @@ pub fn turn_controlled(
             events(row(CallState::Running {
                 input: input.clone(),
             }));
-            let answer = tools.call(&name, &input);
+            let answer = if name == crate::subagent::SPAWN_AGENTS_TOOL {
+                if let Some(runtime) = &config.subagents {
+                    let parent = crate::subagent::ParentContext {
+                        profile: config.profile.clone(),
+                        harness: config.harness.clone(),
+                        phase: Some(active_phase),
+                        ai_mode: config.ai_mode,
+                        hub_project: config.hub_project.clone(),
+                        max_turns_override: None,
+                    };
+                    crate::subagent::execute_spawn_agents(
+                        &input,
+                        &parent,
+                        runtime.as_ref(),
+                        events,
+                        cancel,
+                    )
+                } else {
+                    tools.call(&name, &input)
+                }
+            } else if name == crate::subagent::APPLY_CANDIDATE_TOOL {
+                if let Some(runtime) = &config.subagents {
+                    crate::subagent::execute_apply_candidate(&input, runtime.as_ref())
+                } else {
+                    tools.call(&name, &input)
+                }
+            } else {
+                tools.call(&name, &input)
+            };
             let ok = answer["ok"] == true;
             if ok && context::made_progress(&name, &input, &answer["result"]) {
                 changed_at = usage(&tally).tokens;

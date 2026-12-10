@@ -199,12 +199,84 @@ impl RelayTelemetry {
     }
 }
 
+/// Specialist role of an agent run sent in `X-Sparksmith-Agent-Role` to
+/// `ai.sparksmith.io` (`Provider::SparksmithAccount` only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    #[default]
+    Coordinator,
+    Research,
+    PartAuthor,
+    Review,
+    LayoutSandbox,
+    Summarize,
+}
+
+impl AgentRole {
+    pub const ALL: [Self; 6] = [
+        Self::Coordinator,
+        Self::Research,
+        Self::PartAuthor,
+        Self::Review,
+        Self::LayoutSandbox,
+        Self::Summarize,
+    ];
+
+    /// Exact canonical `X-Sparksmith-Agent-Role` wire string.
+    pub const fn as_header(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Research => "research",
+            Self::PartAuthor => "part_author",
+            Self::Review => "review",
+            Self::LayoutSandbox => "layout_sandbox",
+            Self::Summarize => "summarize",
+        }
+    }
+
+    /// Parse a canonical `X-Sparksmith-Agent-Role` header value.
+    pub fn parse_header(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coordinator" => Some(Self::Coordinator),
+            "research" => Some(Self::Research),
+            "part_author" => Some(Self::PartAuthor),
+            "review" => Some(Self::Review),
+            "layout_sandbox" => Some(Self::LayoutSandbox),
+            "summarize" => Some(Self::Summarize),
+            _ => None,
+        }
+    }
+
+    /// Short human-readable badge label for UI cards.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Coordinator => "Coordinator",
+            Self::Research => "Research",
+            Self::PartAuthor => "Part Author",
+            Self::Review => "Review",
+            Self::LayoutSandbox => "Layout Sandbox",
+            Self::Summarize => "Summarize",
+        }
+    }
+
+    /// True for specialist roles permitted inside `spawn_agents` (never `Coordinator`).
+    pub const fn is_specialist(self) -> bool {
+        !matches!(self, Self::Coordinator)
+    }
+}
+
 /// Prompt-free harness telemetry headers sent ONLY to `ai.sparksmith.io`
 /// (`Provider::SparksmithAccount`, zero PII or prompt text).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HarnessHeaders {
     /// Random UUIDv4 per chat thread or workflow run (`X-Sparksmith-Run-Id`).
     pub run_id: Option<String>,
+    /// Parent coordinator's UUIDv4 emitted on all spawned subagent calls
+    /// (`X-Sparksmith-Parent-Run-Id`).
+    pub parent_run_id: Option<String>,
+    /// Agent role (`X-Sparksmith-Agent-Role`); defaults to `"coordinator"` when unset.
+    pub agent_role: Option<AgentRole>,
     /// 1-based inner LLM round-trip index in that run (`X-Sparksmith-Turn`).
     pub turn: Option<u32>,
     /// Desktop app version override (`X-Sparksmith-App-Version`; defaults to `CARGO_PKG_VERSION`).

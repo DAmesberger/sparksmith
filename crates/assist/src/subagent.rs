@@ -1,0 +1,1425 @@
+//! Parallel subagent engine (`spawn_agents` + `apply_candidate`) with strict
+//! isolation, hard safety caps, deterministic ERC/DRC scorecards, and atomic
+//! 1-step undoable `ChangeSet` application.
+//!
+//! ## Architecture & Invariants
+//! - **Hard safety caps:**
+//!   - `MAX_CONCURRENCY = 4` via `std::thread::scope` + bounded work queue (zero unbounded threads).
+//!   - `MAX_FAN_OUT = 6` (`1..=6` unique tasks per `spawn_agents` call).
+//!   - `MAX_DEPTH = 1` (`spawn_agents` and `apply_candidate` are NEVER in any subagent's tool catalog).
+//!   - Shared `cancel: &AtomicBool`: stopping the parent cancels every running subagent immediately.
+//!   - Per-subagent turn cap: `8..=12` (default `10`, clamped to `<= 12`).
+//! - **Phase 1 — `isolation: "read_only"`:**
+//!   - Immutable `Arc<Document>` snapshot shared across workers; read-only `Grant` (`Class::Read`) +
+//!     tool wrapper refusing all mutating verbs (`apply`, `act`, `show`).
+//! - **Phase 2 — `isolation: "board_clone"`:**
+//!   - Isolated cloned `Engine` / `Session` per worker; records applied mutations into a replayable
+//!     [`ChangeSet`] stored in a bounded [`CandidateStore`], computes deterministic ERC/DRC +
+//!     airwire [`Scorecard`], and applies any winning candidate atomically in **1 undoable step**.
+//! - **KV-cache & trace isolation:**
+//!   - Raw subagent `messages[]`, tool calls, and raw tool outputs NEVER enter the parent chat
+//!     `messages[]`. Only structured, distilled [`AgentDecision`] envelopes return to the parent.
+//!   - Works identically across `SparksmithAccount`, BYOK Anthropic/OpenAI, and local Ollama;
+//!     `X-Sparksmith-*` headers (`X-Sparksmith-Agent-Role`, `X-Sparksmith-Parent-Run-Id`) are
+//!     strictly scoped to `Provider::SparksmithAccount` by [`crate::model::openai::OpenAiBackend`].
+use crate::model::{
+    AgentRole, AiPrivacyMode, DesignPhase, HarnessHeaders, Message, ModelBackend, ModelProfile,
+    ModelRequest, Part, Role, StopReason, ToolSpec, new_harness_run_id,
+};
+use crate::verbs::Agent;
+use crate::{Error, Event, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sparksmith_automation::front::NoOne;
+use sparksmith_automation::{Grant, Mode, Session};
+use sparksmith_core::{Class, Engine, Operation, Project};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// Coordinator tool name for spawning parallel specialist subagents.
+pub const SPAWN_AGENTS_TOOL: &str = "spawn_agents";
+/// Companion coordinator tool name for atomically applying a `board_clone` candidate.
+pub const APPLY_CANDIDATE_TOOL: &str = "apply_candidate";
+
+/// Maximum parallel worker threads per `spawn_agents` fan-out.
+pub const MAX_CONCURRENCY: usize = 4;
+/// Maximum tasks permitted in a single `spawn_agents` call.
+pub const MAX_FAN_OUT: usize = 6;
+/// Maximum subagent nesting depth (subagents can never spawn subagents).
+pub const MAX_DEPTH: u8 = 1;
+/// Lower bound of per-subagent turn cap.
+pub const MIN_SUBAGENT_TURNS: u32 = 8;
+/// Default per-subagent turn cap.
+pub const DEFAULT_SUBAGENT_TURNS: u32 = 10;
+/// Upper bound of per-subagent turn cap.
+pub const MAX_SUBAGENT_TURNS: u32 = 12;
+/// Maximum `board_clone` candidate `ChangeSet`s kept in memory per store.
+pub const MAX_STORED_CANDIDATES: usize = 32;
+
+/// Isolation mode for a spawned subagent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// Immutable snapshot of the document; mutating verbs are refused.
+    ReadOnly,
+    /// Sandboxed clone of the board `Engine`; mutations are captured in a replayable `ChangeSet`.
+    BoardClone,
+}
+
+impl Isolation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::BoardClone => "board_clone",
+        }
+    }
+}
+
+/// Live execution status of a single subagent task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl SubagentStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// One specialist task requested by the coordinator via `spawn_agents`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentTaskSpec {
+    pub id: String,
+    pub role: AgentRole,
+    pub isolation: Isolation,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_refs: Vec<String>,
+}
+
+/// Wire input of the `spawn_agents` coordinator tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnAgentsInput {
+    pub tasks: Vec<SubagentTaskSpec>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+}
+
+/// Wire input of the `apply_candidate` coordinator tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyCandidateInput {
+    pub changeset_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Public task metadata emitted in [`Event::SubagentGroupStarted`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTaskInfo {
+    pub id: String,
+    pub role: AgentRole,
+    pub isolation: Isolation,
+    pub goal: String,
+}
+
+/// Deterministic ERC/DRC + routing scorecard computed on a `board_clone` sandbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scorecard {
+    pub erc_errors: u32,
+    pub drc_errors: u32,
+    pub unrouted_nets: u32,
+    pub total_wire_length_mm: f64,
+    pub via_count: u32,
+    pub ops_count: u32,
+    pub score: f64,
+}
+
+/// Compute a deterministic ERC/DRC + unrouted-net scorecard for `project`.
+pub fn compute_scorecard(
+    project: &Project,
+    check_settings: &sparksmith_core::layout::CheckSettings,
+    ops_count: u32,
+) -> Scorecard {
+    let erc_errors = u32::try_from(sparksmith_core::erc::checks(project).len()).unwrap_or(u32::MAX);
+    let drc_errors = u32::try_from(sparksmith_core::layout::checks(project, check_settings).len())
+        .unwrap_or(u32::MAX);
+    let airwires = sparksmith_core::layout::airwires(project);
+    let unrouted_set: BTreeSet<sparksmith_core::Id> = airwires.iter().map(|(a, _)| a.net).collect();
+    let unrouted_nets = u32::try_from(unrouted_set.len()).unwrap_or(u32::MAX);
+    let raw_length_mm: f64 = project
+        .tracks
+        .iter()
+        .map(|track| {
+            let dx = track.end[0] - track.start[0];
+            let dy = track.end[1] - track.start[1];
+            dx.hypot(dy)
+        })
+        .sum();
+    let total_wire_length_mm = (raw_length_mm * 1000.0).round() / 1000.0;
+    let via_count = u32::try_from(project.vias.len()).unwrap_or(u32::MAX);
+    let raw_score = 1000.0
+        - f64::from(erc_errors) * 100.0
+        - f64::from(drc_errors) * 50.0
+        - f64::from(unrouted_nets) * 25.0
+        - total_wire_length_mm * 0.1
+        - f64::from(via_count);
+    let score = (raw_score * 100.0).round() / 100.0;
+    Scorecard {
+        erc_errors,
+        drc_errors,
+        unrouted_nets,
+        total_wire_length_mm,
+        via_count,
+        ops_count,
+        score,
+    }
+}
+
+/// Structured, distilled decision returned by a subagent to the coordinator.
+///
+/// Raw subagent `messages[]`, tool calls, and raw tool outputs NEVER enter the
+/// parent chat transcript; only this structured `AgentDecision` envelope is
+/// returned to keep the parent KV-cache clean.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentDecision {
+    pub id: String,
+    pub role: AgentRole,
+    pub isolation: Isolation,
+    pub status: SubagentStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorecard: Option<Scorecard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset_id: Option<String>,
+    pub turns_used: u32,
+}
+
+/// One recorded mutating verb call inside a `board_clone` sandbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedMutation {
+    pub verb: String,
+    pub input: Value,
+}
+
+/// Cloneable wrapper around [`Engine`] using cheap copy-on-write [`Engine::fork`].
+pub struct SandboxedEngine(Engine);
+
+impl std::fmt::Debug for SandboxedEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedEngine")
+            .field("revision", &self.0.revision())
+            .finish()
+    }
+}
+
+impl Clone for SandboxedEngine {
+    fn clone(&self) -> Self {
+        Self(self.0.fork())
+    }
+}
+
+impl SandboxedEngine {
+    pub fn new(engine: Engine) -> Self {
+        Self(engine)
+    }
+
+    pub fn fork(&self) -> Engine {
+        self.0.fork()
+    }
+}
+
+/// Replayable, 1-step atomic undoable candidate patch produced by a `board_clone` subagent.
+#[derive(Clone, Debug)]
+pub struct ChangeSet {
+    pub changeset_id: String,
+    pub task_id: String,
+    pub role: AgentRole,
+    pub label: String,
+    pub base_revision: u64,
+    pub mutations: Vec<RecordedMutation>,
+    pub operations: Vec<Operation>,
+    pub result_engine: Option<SandboxedEngine>,
+    pub scorecard: Scorecard,
+}
+
+/// Result of atomically applying a [`ChangeSet`] to a live [`Engine`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub changeset_id: String,
+    pub applied: bool,
+    pub before_revision: u64,
+    pub after_revision: u64,
+    pub ops_count: u32,
+    pub label: String,
+}
+
+impl ChangeSet {
+    /// Construct a replayable [`ChangeSet`] directly from core [`Operation`]s
+    /// and a computed [`Scorecard`].
+    pub fn from_operations(
+        task_id: impl Into<String>,
+        role: AgentRole,
+        base_revision: u64,
+        operations: Vec<Operation>,
+        scorecard: Scorecard,
+    ) -> Self {
+        let task_id = task_id.into();
+        let changeset_id = new_changeset_id();
+        let label = format!("Apply candidate: {task_id}");
+        Self {
+            changeset_id,
+            task_id,
+            role,
+            label,
+            base_revision,
+            mutations: Vec::new(),
+            operations,
+            result_engine: None,
+            scorecard,
+        }
+    }
+
+    /// Apply this candidate atomically to `engine` in **1 undoable step**.
+    ///
+    /// - When direct `operations` are present (no prebuilt sandbox engine), uses
+    ///   [`Engine::apply_all_hosted`].
+    /// - When `result_engine` is present and `engine.revision() == base_revision`,
+    ///   adopts the validated sandbox document atomically via [`Engine::adopt_built`].
+    /// - When `engine` moved past `base_revision`, replays `mutations` against a
+    ///   forked `Session` and adopts the validated result atomically; any refusal
+    ///   leaves `engine` completely unchanged.
+    pub fn apply_to_engine(
+        &self,
+        engine: &mut Engine,
+        grant: Option<&Grant>,
+        custom_label: Option<&str>,
+    ) -> Result<ApplyResult> {
+        let before = engine.revision();
+        let effective_label = custom_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.label.as_str())
+            .to_owned();
+
+        if self.operations.is_empty() && self.mutations.is_empty() && self.result_engine.is_none() {
+            return Ok(ApplyResult {
+                changeset_id: self.changeset_id.clone(),
+                applied: false,
+                before_revision: before,
+                after_revision: before,
+                ops_count: 0,
+                label: effective_label,
+            });
+        }
+
+        let grouped = engine.begin_group(&effective_label).is_ok();
+        let apply_res: Result<()> = (|| {
+            if !self.operations.is_empty() && self.result_engine.is_none() {
+                engine
+                    .apply_all_hosted(
+                        before,
+                        self.operations.clone(),
+                        sparksmith_core::Evaluators::default(),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| Error::Config(format!("candidate apply failed: {e}")))
+            } else if let Some(built) = &self.result_engine
+                && before == self.base_revision
+            {
+                engine
+                    .adopt_built(before, built.fork(), "Apply subagent candidate")
+                    .map_err(|e| Error::Config(format!("candidate apply failed: {e}")))
+            } else if !self.mutations.is_empty() {
+                let mut replayed = Session::new(engine.fork());
+                let default_grant = default_sandbox_grant();
+                let active_grant = grant.unwrap_or(&default_grant);
+                for step in &self.mutations {
+                    let mut input = step.input.clone();
+                    if let Some(obj) = input.as_object_mut()
+                        && obj.contains_key("expected_revision")
+                    {
+                        obj.insert(
+                            "expected_revision".into(),
+                            json!(replayed.engine().revision()),
+                        );
+                    }
+                    let envelope = Agent {
+                        session: &mut replayed,
+                        grant: active_grant,
+                        turn: None,
+                        window: None,
+                        asker: &mut NoOne,
+                    }
+                    .verb(&step.verb, input);
+                    if envelope["ok"] != true {
+                        let msg = envelope["error"]["message"]
+                            .as_str()
+                            .unwrap_or("replay step refused");
+                        return Err(Error::Config(format!(
+                            "candidate rebase failed on {}: {msg}",
+                            step.verb
+                        )));
+                    }
+                }
+                let built = replayed.engine().fork();
+                engine
+                    .adopt_built(before, built, "Apply subagent candidate")
+                    .map_err(|e| Error::Config(format!("candidate apply failed: {e}")))
+            } else {
+                Err(Error::Config(format!(
+                    "candidate {} cannot apply at revision {before} (prepared for revision {})",
+                    self.changeset_id, self.base_revision
+                )))
+            }
+        })();
+        if grouped {
+            let _ = engine.end_group();
+        }
+        apply_res?;
+        let after = engine.revision();
+        Ok(ApplyResult {
+            changeset_id: self.changeset_id.clone(),
+            applied: after != before,
+            before_revision: before,
+            after_revision: after,
+            ops_count: self.scorecard.ops_count,
+            label: effective_label,
+        })
+    }
+}
+
+/// Bounded thread-safe in-memory store for `board_clone` candidate [`ChangeSet`]s.
+#[derive(Debug, Default)]
+pub struct CandidateStore {
+    entries: Mutex<VecDeque<ChangeSet>>,
+}
+
+impl CandidateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a candidate `ChangeSet`, evicting the oldest if at [`MAX_STORED_CANDIDATES`].
+    pub fn insert(&self, changeset: ChangeSet) -> String {
+        let id = changeset.changeset_id.clone();
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() >= MAX_STORED_CANDIDATES {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(changeset);
+        }
+        id
+    }
+
+    /// Look up a stored candidate by `changeset_id`.
+    pub fn get(&self, changeset_id: &str) -> Option<ChangeSet> {
+        self.entries.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|c| c.changeset_id == changeset_id)
+                .cloned()
+        })
+    }
+
+    /// Remove all stored candidates (for example when opening a new document).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().map_or(0, |g| g.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Immutable/cloned project snapshot handed to a `spawn_agents` fan-out.
+pub struct SubagentSnapshot {
+    pub engine: Engine,
+    pub grant: Grant,
+}
+
+/// Factory closure for creating a fresh [`ModelBackend`] per subagent worker.
+pub type BackendFactory = Arc<dyn Fn() -> Result<Box<dyn ModelBackend>> + Send + Sync>;
+
+/// Factory closure for snapshotting the live document/engine for a fan-out.
+pub type SnapshotFactory = Arc<dyn Fn() -> Result<SubagentSnapshot> + Send + Sync>;
+
+/// Optional callback to apply a [`ChangeSet`] atomically to the live document.
+pub type ApplyChangesetFn = Arc<dyn Fn(&ChangeSet) -> Result<ApplyResult> + Send + Sync>;
+
+/// Host runtime enabling parallel `spawn_agents` execution and `apply_candidate`.
+#[derive(Clone)]
+pub struct SubagentRuntime {
+    pub connect: BackendFactory,
+    pub snapshot: SnapshotFactory,
+    pub candidates: Arc<CandidateStore>,
+    pub apply_changeset: Option<ApplyChangesetFn>,
+}
+
+impl std::fmt::Debug for SubagentRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubagentRuntime")
+            .field("candidates_stored", &self.candidates.len())
+            .field("can_apply", &self.apply_changeset.is_some())
+            .finish()
+    }
+}
+
+/// Context inherited from the parent coordinator turn.
+#[derive(Clone, Debug)]
+pub struct ParentContext {
+    pub profile: ModelProfile,
+    pub harness: HarnessHeaders,
+    pub phase: Option<DesignPhase>,
+    pub ai_mode: Option<AiPrivacyMode>,
+    pub hub_project: Option<String>,
+    pub max_turns_override: Option<u32>,
+}
+
+/// Resolve and clamp per-subagent turn cap into `8..=12` (default `10`).
+pub fn resolve_turn_cap(requested: Option<u32>) -> u32 {
+    requested
+        .unwrap_or(DEFAULT_SUBAGENT_TURNS)
+        .clamp(MIN_SUBAGENT_TURNS, MAX_SUBAGENT_TURNS)
+}
+
+/// JSON tool specification for the coordinator's `spawn_agents` tool.
+pub fn spawn_agents_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: SPAWN_AGENTS_TOOL.into(),
+        description: "Spawn 1 to 6 parallel specialist subagents (up to 4 concurrent) in \
+                      `read_only` or `board_clone` isolation. Each specialist runs its own \
+                      bounded tool loop and returns a structured AgentDecision (with deterministic \
+                      ERC/DRC scorecard and replayable changeset_id for board_clone candidates)."
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tasks"],
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_FAN_OUT,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "role", "isolation", "goal"],
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Unique task identifier within this fan-out."
+                            },
+                            "role": {
+                                "type": "string",
+                                "enum": ["research", "part_author", "review", "layout_sandbox", "summarize"]
+                            },
+                            "isolation": {
+                                "type": "string",
+                                "enum": ["read_only", "board_clone"]
+                            },
+                            "goal": {
+                                "type": "string",
+                                "description": "Focused engineering objective for this specialist."
+                            },
+                            "context_refs": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional context references (refdes, nets, issue codes, datasheet pages)."
+                            }
+                        }
+                    }
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "minimum": MIN_SUBAGENT_TURNS,
+                    "maximum": MAX_SUBAGENT_TURNS,
+                    "description": "Optional per-subagent turn cap (default 10, clamped to 8..=12)."
+                }
+            }
+        }),
+    }
+}
+
+/// JSON tool specification for the coordinator's `apply_candidate` companion tool.
+pub fn apply_candidate_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: APPLY_CANDIDATE_TOOL.into(),
+        description: "Atomically apply a winning `board_clone` subagent candidate ChangeSet \
+                      to the live project in 1 undoable step."
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["changeset_id"],
+            "properties": {
+                "changeset_id": {
+                    "type": "string",
+                    "description": "The changeset_id returned by a board_clone subagent in spawn_agents."
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional undo step label."
+                }
+            }
+        }),
+    }
+}
+
+/// Tool catalog exposed to a subagent: NEVER contains `spawn_agents` or
+/// `apply_candidate` (`MAX_DEPTH = 1`), and restricts `read_only` workers to
+/// strictly read-only verbs (`find`, `describe`, `query`).
+pub fn subagent_tools_for(isolation: Isolation) -> Vec<ToolSpec> {
+    let allowed: &[&str] = match isolation {
+        Isolation::ReadOnly => &[
+            crate::verbs::FIND,
+            crate::verbs::DESCRIBE,
+            crate::verbs::QUERY,
+        ],
+        Isolation::BoardClone => &[
+            crate::verbs::FIND,
+            crate::verbs::DESCRIBE,
+            crate::verbs::QUERY,
+            crate::verbs::APPLY,
+            crate::verbs::ACT,
+        ],
+    };
+    crate::verbs::tools()
+        .into_iter()
+        .filter(|spec| {
+            allowed.contains(&spec.name.as_str())
+                && spec.name != SPAWN_AGENTS_TOOL
+                && spec.name != APPLY_CANDIDATE_TOOL
+        })
+        .collect()
+}
+
+/// Restrict `grant` to strictly read-only (`Class::Read`) across every module.
+pub fn read_only_grant(base: &Grant) -> Grant {
+    let mut modules = BTreeMap::new();
+    for (module, class) in &base.modules {
+        modules.insert(module.clone(), (*class).min(Class::Read));
+    }
+    Grant {
+        mode: Mode::AutoAllowEdits,
+        folders: Vec::new(),
+        modules,
+        reach: Some(Vec::new()),
+        entries: Vec::new(),
+    }
+}
+
+/// Restrict `grant` for a `board_clone` sandbox: allows document edits/reads
+/// inside the isolated clone, with zero filesystem/network/window side effects.
+pub fn sandbox_grant(base: &Grant) -> Grant {
+    let mut modules = BTreeMap::new();
+    for (module, class) in &base.modules {
+        if module == "view" {
+            continue;
+        }
+        modules.insert(module.clone(), (*class).min(Class::Edit));
+    }
+    Grant {
+        mode: Mode::AutoAllowEdits,
+        folders: Vec::new(),
+        modules,
+        reach: Some(Vec::new()),
+        entries: Vec::new(),
+    }
+}
+
+fn default_sandbox_grant() -> Grant {
+    let mut modules = BTreeMap::new();
+    for module in sparksmith_core::permission::MODULES {
+        if module.id != "view" {
+            modules.insert(module.id.to_owned(), Class::Edit);
+        }
+    }
+    Grant {
+        mode: Mode::AutoAllowEdits,
+        folders: Vec::new(),
+        modules,
+        reach: Some(Vec::new()),
+        entries: Vec::new(),
+    }
+}
+
+/// Validate a parsed [`SpawnAgentsInput`] against all hard safety caps.
+pub fn validate_spawn_input(input: &SpawnAgentsInput) -> std::result::Result<(), (String, String)> {
+    if input.tasks.is_empty() {
+        return Err((
+            "subagent.empty_tasks".into(),
+            "spawn_agents requires at least 1 task.".into(),
+        ));
+    }
+    if input.tasks.len() > MAX_FAN_OUT {
+        return Err((
+            "subagent.max_fan_out".into(),
+            format!(
+                "spawn_agents accepts at most {MAX_FAN_OUT} tasks per call (got {}).",
+                input.tasks.len()
+            ),
+        ));
+    }
+    let mut seen_ids = HashSet::with_capacity(input.tasks.len());
+    for task in &input.tasks {
+        let id = task.id.trim();
+        if id.is_empty() {
+            return Err((
+                "subagent.invalid_id".into(),
+                "every subagent task must have a non-empty id.".into(),
+            ));
+        }
+        if !seen_ids.insert(id.to_owned()) {
+            return Err((
+                "subagent.duplicate_id".into(),
+                format!("duplicate subagent task id {id:?} in spawn_agents."),
+            ));
+        }
+        if !task.role.is_specialist() {
+            return Err((
+                "subagent.invalid_role".into(),
+                format!(
+                    "task {id:?} cannot use role \"coordinator\"; choose research, part_author, review, layout_sandbox, or summarize."
+                ),
+            ));
+        }
+        if task.goal.trim().is_empty() {
+            return Err((
+                "subagent.empty_goal".into(),
+                format!("task {id:?} must specify a non-empty goal."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse & execute a `spawn_agents` coordinator tool call, streaming live
+/// `Event::Subagent*` notifications on `events` and returning the transport
+/// envelope (`{"ok": true, "result": {"group_id", "decisions"}}` or structured refusal).
+pub fn execute_spawn_agents(
+    raw_input: &Value,
+    parent: &ParentContext,
+    runtime: &SubagentRuntime,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Value {
+    let parsed: SpawnAgentsInput = match serde_json::from_value(raw_input.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return crate::verbs::failure(
+                "subagent.invalid_input",
+                format!("invalid spawn_agents arguments: {err}"),
+            );
+        }
+    };
+    if let Err((code, message)) = validate_spawn_input(&parsed) {
+        return crate::verbs::failure(&code, message);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return crate::verbs::failure(
+            "subagent.cancelled",
+            "Not run: the parent turn was stopped.".into(),
+        );
+    }
+    let snapshot = match (runtime.snapshot)() {
+        Ok(snap) => snap,
+        Err(err) => {
+            return crate::verbs::failure(
+                "subagent.snapshot_failed",
+                format!("could not snapshot project for subagents: {err}"),
+            );
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return crate::verbs::failure(
+            "subagent.cancelled",
+            "Not run: the parent turn was stopped.".into(),
+        );
+    }
+
+    let group_id = new_group_id();
+    let max_turns = parent
+        .max_turns_override
+        .map(|n| n.clamp(1, MAX_SUBAGENT_TURNS))
+        .unwrap_or_else(|| resolve_turn_cap(parsed.max_turns));
+    let task_infos: Vec<SubagentTaskInfo> = parsed
+        .tasks
+        .iter()
+        .map(|t| SubagentTaskInfo {
+            id: t.id.clone(),
+            role: t.role,
+            isolation: t.isolation,
+            goal: t.goal.clone(),
+        })
+        .collect();
+    events(Event::SubagentGroupStarted {
+        group_id: group_id.clone(),
+        tasks: task_infos,
+    });
+
+    let decisions = run_fan_out_inner(
+        &group_id,
+        &parsed.tasks,
+        max_turns,
+        parent,
+        snapshot,
+        runtime,
+        events,
+        cancel,
+    );
+
+    events(Event::SubagentGroupFinished {
+        group_id: group_id.clone(),
+        decisions: decisions.clone(),
+    });
+
+    json!({
+        "ok": true,
+        "result": {
+            "group_id": group_id,
+            "decisions": decisions,
+        }
+    })
+}
+
+/// Execute an `apply_candidate` coordinator tool call.
+pub fn execute_apply_candidate(raw_input: &Value, runtime: &SubagentRuntime) -> Value {
+    let parsed: ApplyCandidateInput = match serde_json::from_value(raw_input.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return crate::verbs::failure(
+                "subagent.invalid_input",
+                format!("invalid apply_candidate arguments: {err}"),
+            );
+        }
+    };
+    let Some(mut changeset) = runtime.candidates.get(parsed.changeset_id.trim()) else {
+        return crate::verbs::failure(
+            "subagent.candidate_not_found",
+            format!(
+                "no stored candidate with changeset_id {:?}",
+                parsed.changeset_id
+            ),
+        );
+    };
+    if let Some(label) = parsed
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        changeset.label = label.to_owned();
+    }
+    let Some(apply_fn) = &runtime.apply_changeset else {
+        return crate::verbs::failure(
+            "subagent.apply_unavailable",
+            "this host does not support live candidate application via apply_candidate".into(),
+        );
+    };
+    match apply_fn(&changeset) {
+        Ok(outcome) => json!({ "ok": true, "result": outcome }),
+        Err(err) => crate::verbs::failure("subagent.apply_failed", err.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fan_out_inner(
+    group_id: &str,
+    tasks: &[SubagentTaskSpec],
+    max_turns: u32,
+    parent: &ParentContext,
+    snapshot: SubagentSnapshot,
+    runtime: &SubagentRuntime,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Vec<AgentDecision> {
+    let worker_count = tasks.len().min(MAX_CONCURRENCY);
+    let base_revision = snapshot.engine.revision();
+    let check_settings = *snapshot.engine.check_settings();
+    let base_grant = Arc::new(snapshot.grant);
+
+    // Prepare one cheap copy-on-write forked Engine per task (at most MAX_FAN_OUT = 6)
+    // so each worker owns its isolated Engine without requiring Sync on Engine.
+    let queue: Mutex<VecDeque<(usize, &SubagentTaskSpec, Engine)>> = Mutex::new(
+        tasks
+            .iter()
+            .enumerate()
+            .map(|(idx, task)| (idx, task, snapshot.engine.fork()))
+            .collect(),
+    );
+    let results: Mutex<Vec<Option<AgentDecision>>> = Mutex::new(vec![None; tasks.len()]);
+
+    let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let queue = &queue;
+            let results = &results;
+            let ev_tx = ev_tx.clone();
+            let base_grant = Arc::clone(&base_grant);
+            scope.spawn(move || {
+                loop {
+                    let next = match queue.lock() {
+                        Ok(mut q) => q.pop_front(),
+                        Err(_) => None,
+                    };
+                    let Some((idx, task, task_engine)) = next else {
+                        break;
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        let decision = cancelled_decision(task, 0);
+                        let _ = ev_tx.send(Event::SubagentTaskUpdated {
+                            group_id: group_id.to_owned(),
+                            task_id: task.id.clone(),
+                            status: SubagentStatus::Cancelled,
+                            turns_used: 0,
+                            summary: Some(decision.summary.clone()),
+                            scorecard: None,
+                            changeset_id: None,
+                        });
+                        if let Ok(mut out) = results.lock()
+                            && let Some(slot) = out.get_mut(idx)
+                        {
+                            *slot = Some(decision);
+                        }
+                        continue;
+                    }
+                    let _ = ev_tx.send(Event::SubagentTaskUpdated {
+                        group_id: group_id.to_owned(),
+                        task_id: task.id.clone(),
+                        status: SubagentStatus::Running,
+                        turns_used: 0,
+                        summary: None,
+                        scorecard: None,
+                        changeset_id: None,
+                    });
+                    let decision = run_single_subagent(
+                        group_id,
+                        task,
+                        max_turns,
+                        parent,
+                        task_engine,
+                        base_revision,
+                        &check_settings,
+                        &base_grant,
+                        runtime,
+                        &ev_tx,
+                        cancel,
+                    );
+                    let _ = ev_tx.send(Event::SubagentTaskUpdated {
+                        group_id: group_id.to_owned(),
+                        task_id: task.id.clone(),
+                        status: decision.status,
+                        turns_used: decision.turns_used,
+                        summary: Some(decision.summary.clone()),
+                        scorecard: decision.scorecard.clone(),
+                        changeset_id: decision.changeset_id.clone(),
+                    });
+                    if let Ok(mut out) = results.lock()
+                        && let Some(slot) = out.get_mut(idx)
+                    {
+                        *slot = Some(decision);
+                    }
+                }
+            });
+        }
+        // Drop the parent's sender so `ev_rx` closes as soon as every worker exits.
+        drop(ev_tx);
+        while let Ok(event) = ev_rx.recv() {
+            events(event);
+        }
+    });
+
+    let collected = results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    collected
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            opt.unwrap_or_else(|| {
+                let task = &tasks[idx];
+                AgentDecision {
+                    id: task.id.clone(),
+                    role: task.role,
+                    isolation: task.isolation,
+                    status: SubagentStatus::Failed,
+                    summary: "subagent terminated without producing a decision".into(),
+                    findings: Vec::new(),
+                    recommendations: Vec::new(),
+                    scorecard: None,
+                    changeset_id: None,
+                    turns_used: 0,
+                }
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_subagent(
+    group_id: &str,
+    task: &SubagentTaskSpec,
+    max_turns: u32,
+    parent: &ParentContext,
+    sandbox_engine: Engine,
+    base_revision: u64,
+    check_settings: &sparksmith_core::layout::CheckSettings,
+    base_grant: &Grant,
+    runtime: &SubagentRuntime,
+    ev_tx: &mpsc::Sender<Event>,
+    cancel: &AtomicBool,
+) -> AgentDecision {
+    let mut backend = match (runtime.connect)() {
+        Ok(b) => b,
+        Err(err) => {
+            return AgentDecision {
+                id: task.id.clone(),
+                role: task.role,
+                isolation: task.isolation,
+                status: SubagentStatus::Failed,
+                summary: format!("could not connect model backend: {err}"),
+                findings: Vec::new(),
+                recommendations: Vec::new(),
+                scorecard: None,
+                changeset_id: None,
+                turns_used: 0,
+            };
+        }
+    };
+
+    let child_run_id = new_harness_run_id();
+    let parent_run_id = parent
+        .harness
+        .run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some(group_id.to_owned()));
+
+    let mut session = Session::new(sandbox_engine);
+    let sandbox_start_rev = session.engine().revision();
+    let grant = match task.isolation {
+        Isolation::ReadOnly => read_only_grant(base_grant),
+        Isolation::BoardClone => sandbox_grant(base_grant),
+    };
+    let tools = subagent_tools_for(task.isolation);
+    let system = subagent_system_prompt(task);
+    let mut messages = vec![Message {
+        role: Role::User,
+        content: vec![Part::text(subagent_user_prompt(task))],
+    }];
+
+    let mut recorded_mutations: Vec<RecordedMutation> = Vec::new();
+    let mut ops_count: u32 = 0;
+    let mut turns_used: u32 = 0;
+    let mut final_text = String::new();
+    let mut status = SubagentStatus::Completed;
+    let started = Instant::now();
+    let max_duration = Duration::from_secs(300);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return cancelled_decision(task, turns_used);
+        }
+        if turns_used >= max_turns {
+            if final_text.trim().is_empty() {
+                final_text =
+                    format!("Reached subagent turn cap ({max_turns} turns) before final answer.");
+            }
+            break;
+        }
+        if started.elapsed() >= max_duration {
+            status = SubagentStatus::Failed;
+            final_text = "Subagent timed out before completing its goal.".into();
+            break;
+        }
+
+        turns_used = turns_used.saturating_add(1);
+        let mut child_harness = parent.harness.clone();
+        child_harness.run_id = Some(child_run_id.clone());
+        child_harness.parent_run_id = parent_run_id.clone();
+        child_harness.agent_role = Some(task.role);
+        child_harness.turn = Some(turns_used);
+        backend.set_harness_headers(child_harness);
+
+        let request = ModelRequest {
+            system: &system,
+            tools: &tools,
+            messages: &messages,
+            max_output_tokens: parent.profile.output.per_request,
+            timeout: Some(max_duration.saturating_sub(started.elapsed())),
+            reasoning: None,
+            phase: parent.phase.map(DesignPhase::as_header),
+            ai_mode: parent.ai_mode.map(AiPrivacyMode::as_header),
+            hub_project: parent.hub_project.as_deref(),
+        };
+
+        let reply = match backend.stream(&request, &mut |_| {}, cancel) {
+            Ok(reply) => reply,
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled_decision(task, turns_used);
+                }
+                status = SubagentStatus::Failed;
+                final_text = format!("subagent model error: {err}");
+                break;
+            }
+        };
+
+        if reply.stop == StopReason::Stopped || cancel.load(Ordering::Relaxed) {
+            return cancelled_decision(task, turns_used);
+        }
+
+        let text_parts: Vec<&str> = reply
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !text_parts.is_empty() {
+            final_text = text_parts.join("\n\n");
+        }
+
+        if let StopReason::Refusal { category } = &reply.stop {
+            status = SubagentStatus::Failed;
+            final_text = format!("subagent declined: {category}");
+            break;
+        }
+
+        let calls: Vec<(String, String, Value, Option<String>)> = reply
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                Part::ToolCall {
+                    id,
+                    name,
+                    input,
+                    malformed,
+                    ..
+                } => Some((id.clone(), name.clone(), input.clone(), malformed.clone())),
+                _ => None,
+            })
+            .collect();
+
+        messages.push(Message {
+            role: Role::Assistant,
+            content: reply.content,
+        });
+
+        let _ = ev_tx.send(Event::SubagentTaskUpdated {
+            group_id: group_id.to_owned(),
+            task_id: task.id.clone(),
+            status: SubagentStatus::Running,
+            turns_used,
+            summary: None,
+            scorecard: None,
+            changeset_id: None,
+        });
+
+        if calls.is_empty() {
+            break;
+        }
+
+        let mut results: Vec<Part> = Vec::with_capacity(calls.len());
+        for (call_id, name, input, malformed) in calls {
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled_decision(task, turns_used);
+            }
+            if let Some(why) = malformed {
+                results.push(Part::ToolResult {
+                    call_id,
+                    text: format!("Invalid arguments: {why}"),
+                    error: true,
+                    images: Vec::new(),
+                });
+                continue;
+            }
+            let envelope = dispatch_subagent_tool(
+                task.isolation,
+                &mut session,
+                &grant,
+                &name,
+                &input,
+                &mut recorded_mutations,
+                &mut ops_count,
+            );
+            let ok = envelope["ok"] == true;
+            let mut body = if ok {
+                envelope["result"].clone()
+            } else {
+                envelope["error"].clone()
+            };
+            crate::run::integers_as_text(&mut body);
+            results.push(Part::ToolResult {
+                call_id,
+                text: body.to_string(),
+                error: !ok,
+                images: Vec::new(),
+            });
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: results,
+        });
+    }
+
+    let (summary, findings, recommendations) = distill_decision_text(&final_text);
+
+    let (scorecard, changeset_id) =
+        if task.isolation == Isolation::BoardClone && status == SubagentStatus::Completed {
+            let sc = compute_scorecard(session.engine().project(), check_settings, ops_count);
+            let mutated =
+                session.engine().revision() != sandbox_start_rev || !recorded_mutations.is_empty();
+            let cid = if mutated {
+                let cs = ChangeSet {
+                    changeset_id: new_changeset_id(),
+                    task_id: task.id.clone(),
+                    role: task.role,
+                    label: format!("Apply candidate: {}", task.id),
+                    base_revision,
+                    mutations: recorded_mutations,
+                    operations: Vec::new(),
+                    result_engine: Some(SandboxedEngine::new(session.engine().fork())),
+                    scorecard: sc.clone(),
+                };
+                Some(runtime.candidates.insert(cs))
+            } else {
+                None
+            };
+            (Some(sc), cid)
+        } else {
+            (None, None)
+        };
+
+    AgentDecision {
+        id: task.id.clone(),
+        role: task.role,
+        isolation: task.isolation,
+        status,
+        summary,
+        findings,
+        recommendations,
+        scorecard,
+        changeset_id,
+        turns_used,
+    }
+}
+
+/// Dispatch one tool call inside a subagent sandbox, strictly enforcing
+/// `MAX_DEPTH = 1` and `ReadOnly` vs `BoardClone` isolation.
+fn dispatch_subagent_tool(
+    isolation: Isolation,
+    session: &mut Session,
+    grant: &Grant,
+    verb: &str,
+    input: &Value,
+    recorded_mutations: &mut Vec<RecordedMutation>,
+    ops_count: &mut u32,
+) -> Value {
+    if verb == SPAWN_AGENTS_TOOL || verb == APPLY_CANDIDATE_TOOL {
+        return crate::verbs::failure(
+            "subagent.max_depth",
+            format!("Refused: {verb} is unavailable inside subagents (MAX_DEPTH = {MAX_DEPTH})."),
+        );
+    }
+    if verb == crate::verbs::SHOW {
+        return crate::verbs::failure(
+            "subagent.no_window",
+            "Refused: subagents run headless and cannot steer the UI window.".into(),
+        );
+    }
+    match isolation {
+        Isolation::ReadOnly => {
+            if !matches!(
+                verb,
+                crate::verbs::FIND | crate::verbs::DESCRIBE | crate::verbs::QUERY
+            ) {
+                return crate::verbs::failure(
+                    "subagent.read_only",
+                    format!(
+                        "Refused: verb {verb:?} is forbidden in read_only isolation; only find, describe, and query are permitted."
+                    ),
+                );
+            }
+            Agent {
+                session,
+                grant,
+                turn: None,
+                window: None,
+                asker: &mut NoOne,
+            }
+            .verb(verb, input.clone())
+        }
+        Isolation::BoardClone => {
+            let before = session.engine().revision();
+            let envelope = Agent {
+                session,
+                grant,
+                turn: None,
+                window: None,
+                asker: &mut NoOne,
+            }
+            .verb(verb, input.clone());
+            let after = session.engine().revision();
+            if envelope["ok"] == true && after != before {
+                recorded_mutations.push(RecordedMutation {
+                    verb: verb.to_owned(),
+                    input: input.clone(),
+                });
+                let delta = if verb == crate::verbs::APPLY {
+                    input["operations"]
+                        .as_array()
+                        .map_or(1, |ops| u32::try_from(ops.len()).unwrap_or(1).max(1))
+                } else {
+                    1
+                };
+                *ops_count = ops_count.saturating_add(delta);
+            }
+            envelope
+        }
+    }
+}
+
+fn cancelled_decision(task: &SubagentTaskSpec, turns_used: u32) -> AgentDecision {
+    AgentDecision {
+        id: task.id.clone(),
+        role: task.role,
+        isolation: task.isolation,
+        status: SubagentStatus::Cancelled,
+        summary: "Cancelled when parent run stopped.".into(),
+        findings: Vec::new(),
+        recommendations: Vec::new(),
+        scorecard: None,
+        changeset_id: None,
+        turns_used,
+    }
+}
+
+fn subagent_system_prompt(task: &SubagentTaskSpec) -> String {
+    let role_guidance = match task.role {
+        AgentRole::Research => {
+            "You are a focused EDA Research specialist. Inspect the project, components, nets, and datasheets to answer the goal accurately."
+        }
+        AgentRole::PartAuthor => {
+            "You are a focused EDA Part Author specialist. Verify pinouts, packages, footprints, and component specifications with precision."
+        }
+        AgentRole::Review => {
+            "You are a focused EDA Design Review specialist. Audit schematic connectivity, ERC/DRC issues, decoupling, and layout integrity."
+        }
+        AgentRole::LayoutSandbox => {
+            "You are a focused PCB Layout Sandbox specialist working on an isolated board clone. Explore placement/routing improvements cleanly."
+        }
+        AgentRole::Summarize => {
+            "You are a focused Engineering Summarization specialist. Distill project facts, findings, and open risks clearly."
+        }
+        AgentRole::Coordinator => "You are a focused EDA specialist.",
+    };
+    let iso_guidance = match task.isolation {
+        Isolation::ReadOnly => {
+            "Isolation: read_only. You may only inspect the design using find, describe, and query. Do not attempt mutations."
+        }
+        Isolation::BoardClone => {
+            "Isolation: board_clone. You are operating on a sandboxed clone of the board; your edits will be scored deterministically for ERC/DRC/routing before the coordinator decides whether to apply them."
+        }
+    };
+    format!(
+        "{role_guidance}\n{iso_guidance}\n\
+         When finished, respond with a JSON object:\n\
+         {{\"summary\": \"...\", \"findings\": [\"...\"], \"recommendations\": [\"...\"]}}"
+    )
+}
+
+fn subagent_user_prompt(task: &SubagentTaskSpec) -> String {
+    if task.context_refs.is_empty() {
+        format!("Task ID: {}\nGoal: {}", task.id, task.goal)
+    } else {
+        format!(
+            "Task ID: {}\nGoal: {}\nContext refs: {}",
+            task.id,
+            task.goal,
+            task.context_refs.join(", ")
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct DistilledEnvelope {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    findings: Vec<String>,
+    #[serde(default)]
+    recommendations: Vec<String>,
+}
+
+/// Distill a subagent's final reply text into structured `(summary, findings, recommendations)`
+/// without imposing any arbitrary char/token truncation cap.
+pub fn distill_decision_text(raw: &str) -> (String, Vec<String>, Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new(), Vec::new());
+    }
+    if let Some(parsed) = try_parse_distilled_json(trimmed) {
+        return (parsed.summary, parsed.findings, parsed.recommendations);
+    }
+    // Check for a fenced ```json ... ``` block inside prose.
+    if let Some(start) = trimmed.find("```json") {
+        let rest = &trimmed[start + "```json".len()..];
+        if let Some(end) = rest.find("```")
+            && let Some(parsed) = try_parse_distilled_json(rest[..end].trim())
+        {
+            return (parsed.summary, parsed.findings, parsed.recommendations);
+        }
+    }
+    (trimmed.to_owned(), Vec::new(), Vec::new())
+}
+
+fn try_parse_distilled_json(text: &str) -> Option<DistilledEnvelope> {
+    let parsed: DistilledEnvelope = serde_json::from_str(text).ok()?;
+    if parsed.summary.trim().is_empty()
+        && parsed.findings.is_empty()
+        && parsed.recommendations.is_empty()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn new_group_id() -> String {
+    let full = new_harness_run_id();
+    let short: String = full.chars().take(8).collect();
+    format!("sg-{short}")
+}
+
+fn new_changeset_id() -> String {
+    let full = new_harness_run_id();
+    let short: String = full.chars().take(12).collect();
+    format!("cs-{short}")
+}
+
+#[cfg(test)]
+#[path = "subagent/tests.rs"]
+mod tests;
