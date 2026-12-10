@@ -3528,3 +3528,7 @@ mod assistant_tests;
 #[cfg(test)]
 #[path = "assistant_ask_tests.rs"]
 mod assistant_ask_tests;
+
+#[cfg(test)]
+#[path = "beta2_ui_gates_tests.rs"]
+mod beta2_ui_gates_tests;
