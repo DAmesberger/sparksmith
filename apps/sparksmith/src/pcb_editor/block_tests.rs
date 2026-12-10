@@ -771,3 +771,254 @@ fn block_pictures() -> Fallible {
     std::fs::write(dir.join("block-card.png"), card.png().ok_or("png")?)?;
     Ok(())
 }
+
+/// Helper: click a painted text label inside `subject_slot` across two frames
+/// (pointer press then release) and return any emitted `Operation`.
+fn click_card_button(
+    ctx: &egui::Context,
+    editor: &mut PcbEditor,
+    engine: &Engine,
+    label: &str,
+) -> Result<(Option<Operation>, egui::FullOutput), Box<dyn std::error::Error>> {
+    let run_card = |ctx: &egui::Context,
+                    editor: &mut PcbEditor,
+                    engine: &Engine,
+                    events: Vec<Event>|
+     -> (Option<Operation>, egui::FullOutput) {
+        let mut op = None;
+        let out = crate::test_frame::run(
+            ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                op = editor.subject_slot(ui, engine).output;
+            },
+        );
+        (op, out)
+    };
+    let (_, initial) = run_card(ctx, editor, engine, vec![]);
+    let target = crate::kit::text::tests::painted(&initial)
+        .into_iter()
+        .find(|(text, ..)| text == label)
+        .map(|(_, rect, ..)| rect.center())
+        .ok_or_else(|| {
+            let texts: Vec<String> = crate::kit::text::tests::painted(&initial)
+                .into_iter()
+                .map(|(t, ..)| t)
+                .collect();
+            format!("button `{label}` not found in card; painted: {texts:?}")
+        })?;
+    let (op1, _) = run_card(
+        ctx,
+        editor,
+        engine,
+        vec![
+            Event::PointerMoved(target),
+            Event::PointerButton {
+                pos: target,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let (op2, out2) = run_card(
+        ctx,
+        editor,
+        engine,
+        vec![Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    Ok((op1.or(op2), out2))
+}
+
+/// The PCB Layout Ribbon exposes a `Block` button in the `Edit` group that is
+/// enabled when >= 1 part is selected in Layout view and emits `BlockCommand::Add`.
+#[test]
+fn ribbon_block_button_groups_selected_parts_in_layout() -> Fallible {
+    let engine = Engine::demo()?;
+    let mut editor = PcbEditor::default();
+    let r1 = engine
+        .project()
+        .instance_by_designator("R1")
+        .ok_or("no R1")?
+        .id;
+
+    // Disabled when nothing is selected.
+    let ribbon_empty = editor.ribbon(&engine);
+    let edit_group = ribbon_empty
+        .groups
+        .iter()
+        .find(|g| g.label == "Edit")
+        .ok_or("Edit group missing")?;
+    let block_btn = edit_group
+        .tools
+        .iter()
+        .find(|t| t.id == "make-block")
+        .ok_or("make-block tool missing from Edit group")?;
+    assert_eq!(block_btn.label, "Block");
+    assert!(
+        !block_btn.enabled,
+        "Block button should be disabled with no selection"
+    );
+
+    // Enabled when >= 1 part is selected in Layout view.
+    editor.set_selection(Some(r1), None, None);
+    let ribbon_sel = editor.ribbon(&engine);
+    let block_btn_sel = ribbon_sel
+        .groups
+        .iter()
+        .find(|g| g.label == "Edit")
+        .and_then(|g| g.tools.iter().find(|t| t.id == "make-block"))
+        .ok_or("make-block missing")?;
+    assert!(
+        block_btn_sel.enabled,
+        "Block button should be enabled when a part is selected"
+    );
+
+    // Invoking the ribbon tool emits BlockCommand::Add for the selected part(s).
+    let op = editor.on_tool("make-block", &engine);
+    assert!(
+        matches!(
+            op,
+            Some(Operation::Block(BlockCommand::Add { ref parts, name: None }))
+                if parts == &vec![r1]
+        ),
+        "expected BlockCommand::Add for [R1], got {op:?}"
+    );
+
+    // Disabled when switched to Floorplan or 3D view.
+    editor.on_tab("floorplan");
+    let ribbon_fp = editor.ribbon(&engine);
+    let block_btn_fp = ribbon_fp
+        .groups
+        .iter()
+        .find(|g| g.label == "Edit")
+        .and_then(|g| g.tools.iter().find(|t| t.id == "make-block"))
+        .ok_or("make-block missing in floorplan")?;
+    assert!(
+        !block_btn_fp.enabled,
+        "Block button should be disabled outside Layout view"
+    );
+    Ok(())
+}
+
+/// Block Inspector Card Shape & Blueprint controls emit exact `Operation::Block`
+/// commands (`SetOutline`, `CaptureBlueprint`, `ApplyBlueprint`, `Arrange`,
+/// `SetBlueprint { blueprint: None }`) and paint canvas blueprint guides cleanly.
+#[test]
+fn block_inspector_blueprint_and_outline_controls_emit_expected_commands() -> Fallible {
+    let mut c = canvas()?;
+    let block_id = c.block;
+    c.editor.select_block(block_id);
+    c.frame(Modifiers::NONE, vec![]);
+
+    // 1. Click "Edit outline" -> initializes custom outline from derived hull via SetOutline.
+    let (edit_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Edit outline")?;
+    assert_eq!(c.editor.editing_block_outline(), Some(block_id));
+    assert!(
+        matches!(
+            edit_op,
+            Some(Operation::Block(BlockCommand::SetOutline { id, ref outline }))
+                if id == block_id && outline.len() >= 3
+        ),
+        "Edit outline should initialize block.outline from derived hull; got {edit_op:?}"
+    );
+    c.apply(edit_op)?;
+
+    // 2. Click "Capture blueprint" -> emits BlockCommand::CaptureBlueprint.
+    let (cap_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Capture blueprint")?;
+    assert!(
+        matches!(
+            cap_op,
+            Some(Operation::Block(BlockCommand::CaptureBlueprint {
+                id,
+                source: Some(ref src),
+                sync_instances: true
+            })) if id == block_id && src == "Captured from board"
+        ),
+        "expected CaptureBlueprint, got {cap_op:?}"
+    );
+    c.apply(cap_op)?;
+    assert!(
+        c.engine
+            .project()
+            .block(block_id)
+            .is_some_and(|b| b.blueprint.is_some()),
+        "blueprint should be stored on the block"
+    );
+
+    // 3. Selected block with blueprint paints dashed blueprint preview on 2D Layout canvas without panic.
+    let (canvas_out, _) = c.paint(Modifiers::NONE, vec![]);
+    assert!(!canvas_out.shapes.is_empty());
+
+    // 4. Click "Apply blueprint" -> emits BlockCommand::ApplyBlueprint { apply_routes: true }.
+    let (apply_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Apply blueprint")?;
+    assert!(
+        matches!(
+            apply_op,
+            Some(Operation::Block(BlockCommand::ApplyBlueprint {
+                id,
+                apply_routes: true
+            })) if id == block_id
+        ),
+        "expected ApplyBlueprint, got {apply_op:?}"
+    );
+    c.apply(apply_op)?;
+
+    // 5. Click "Arrange" -> computes generic block arrangement cleanly without panic.
+    let (arr_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Arrange")?;
+    if let Some(op) = arr_op {
+        c.apply(Some(op))?;
+    } else if let Some((_, ops)) = c.editor.take_floorplan_batch() {
+        let rev = c.engine.revision();
+        c.engine
+            .apply_all_hosted(rev, ops, sparksmith_core::Evaluators::default())?;
+    }
+
+    // 6. Click "Clear" -> emits BlockCommand::SetBlueprint { id, blueprint: None }.
+    let (clear_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Clear")?;
+    assert!(
+        matches!(
+            clear_op,
+            Some(Operation::Block(BlockCommand::SetBlueprint {
+                id,
+                blueprint: None
+            })) if id == block_id
+        ),
+        "expected SetBlueprint(None), got {clear_op:?}"
+    );
+    c.apply(clear_op)?;
+    assert!(
+        c.engine
+            .project()
+            .block(block_id)
+            .is_some_and(|b| b.blueprint.is_none())
+    );
+
+    // 7. Click "Reset to hull" -> emits BlockCommand::SetOutline { id, outline: [] }.
+    let (reset_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Reset to hull")?;
+    assert!(
+        matches!(
+            reset_op,
+            Some(Operation::Block(BlockCommand::SetOutline { id, ref outline }))
+                if id == block_id && outline.is_empty()
+        ),
+        "expected SetOutline([]), got {reset_op:?}"
+    );
+    c.apply(reset_op)?;
+    assert!(
+        c.engine
+            .project()
+            .block(block_id)
+            .is_some_and(|b| b.outline.is_empty())
+    );
+    Ok(())
+}

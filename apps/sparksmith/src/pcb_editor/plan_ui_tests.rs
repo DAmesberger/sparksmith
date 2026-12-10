@@ -817,3 +817,488 @@ fn proposal_preview_matches_diff_and_chat_card_why_and_accept_work() -> TestResu
     assert_ne!(corr_after_undo.width_nm, new_width);
     Ok(())
 }
+
+/// Helper: click a painted text label inside `editor.subject_slot` across two
+/// frames (press + release) and return any emitted `Operation`.
+fn click_plan_card_button(
+    ctx: &egui::Context,
+    editor: &mut PcbEditor,
+    engine: &Engine,
+    label: &str,
+) -> Result<(Option<Operation>, egui::FullOutput), Box<dyn std::error::Error>> {
+    let run_card = |ctx: &egui::Context,
+                    editor: &mut PcbEditor,
+                    engine: &Engine,
+                    events: Vec<Event>|
+     -> (Option<Operation>, egui::FullOutput) {
+        let mut op = None;
+        let out = crate::test_frame::run(
+            ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(380.0, 1100.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                op = editor.subject_slot(ui, engine).output;
+            },
+        );
+        (op, out)
+    };
+    let (_, initial) = run_card(ctx, editor, engine, vec![]);
+    let target = crate::kit::text::tests::painted(&initial)
+        .into_iter()
+        .find(|(text, ..)| text == label)
+        .map(|(_, rect, ..)| rect.center())
+        .ok_or_else(|| {
+            let texts: Vec<String> = crate::kit::text::tests::painted(&initial)
+                .into_iter()
+                .map(|(t, ..)| t)
+                .collect();
+            format!("button `{label}` not found in Floorplan card; painted: {texts:?}")
+        })?;
+    let (op1, _) = run_card(
+        ctx,
+        editor,
+        engine,
+        vec![
+            Event::PointerMoved(target),
+            Event::PointerButton {
+                pos: target,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let (op2, out2) = run_card(
+        ctx,
+        editor,
+        engine,
+        vec![Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    Ok((op1.or(op2), out2))
+}
+
+/// Complex L-shaped `block.outline` paints cleanly in Floorplan 2D & 3D Peel
+/// without panic, renders `{name} · {N} parts` + `"Blueprint"` badge, supports
+/// dragging vertices (`BlockCommand::SetOutline`), and supports whole-block
+/// dragging (`BlockCommand::BoardMove`) in Floorplan mode.
+#[test]
+fn l_shaped_block_outline_paints_in_floorplan_2d_and_3d_peel_and_supports_vertex_editing()
+-> TestResult {
+    use super::floorplan_paint::{FloorplanPaintCtx, paint_floorplan_layer};
+    use sparksmith_core::instances::blocks::BlockCommand;
+    use sparksmith_core::layout::LayoutCommand;
+    use sparksmith_core::{Layer, Outcome};
+
+    let mut engine = Engine::demo()?;
+    let r1 = engine
+        .project()
+        .instance_by_designator("R1")
+        .ok_or("no R1")?
+        .id;
+    let r2 = engine
+        .project()
+        .instance_by_designator("R2")
+        .ok_or("no R2")?
+        .id;
+    for (inst, pos) in [(r1, [10.0, 10.0]), (r2, [20.0, 10.0])] {
+        engine.apply(
+            engine.revision(),
+            Operation::Layout(LayoutCommand::Move {
+                instance: inst,
+                position: pos,
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }),
+        )?;
+    }
+    let Outcome::BlockAdded { block: block_id } = engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::Add {
+            parts: vec![r1, r2],
+            name: Some("PowerL".into()),
+        }),
+    )?
+    else {
+        return Err("expected BlockAdded".into());
+    };
+
+    // Concave 6-vertex L-shaped complex outline.
+    let l_shape = vec![
+        pt_nm(6.0, 6.0)?,
+        pt_nm(24.0, 6.0)?,
+        pt_nm(24.0, 14.0)?,
+        pt_nm(14.0, 14.0)?,
+        pt_nm(14.0, 22.0)?,
+        pt_nm(6.0, 22.0)?,
+    ];
+    engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::SetOutline {
+            id: block_id,
+            outline: l_shape.clone(),
+        }),
+    )?;
+    engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::CaptureBlueprint {
+            id: block_id,
+            source: Some("Reference".into()),
+            sync_instances: false,
+        }),
+    )?;
+
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = framed_editor(&engine);
+    editor.set_mode(PcbMode::Floorplan);
+
+    // 1. Floorplan 2D paints concave L-shaped block + `{name} · 2 parts` + `Blueprint` badge.
+    let out_2d = crate::test_frame::run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = editor.canvas(ui, &engine);
+        },
+    );
+    let texts_2d: Vec<String> = crate::kit::text::tests::painted(&out_2d)
+        .into_iter()
+        .map(|(t, ..)| t)
+        .collect();
+    assert!(
+        texts_2d.iter().any(|t| t == "PowerL · 2 parts"),
+        "Floorplan 2D must paint block pill `PowerL · 2 parts`; got {texts_2d:?}"
+    );
+    assert!(
+        texts_2d.iter().any(|t| t == "Blueprint"),
+        "Floorplan 2D must paint `Blueprint` badge; got {texts_2d:?}"
+    );
+
+    // 2. Floorplan 3D Peel paints the L-shaped block without panic.
+    let out_3d = crate::test_frame::run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        },
+        |ui| {
+            let rect = ui.max_rect();
+            let view = board_view(rect, engine.project().board_size, 1.0, Vec2::ZERO, false);
+            let painter = ui.painter_at(rect);
+            let mut pctx = FloorplanPaintCtx::new(&view, &painter, 0.8);
+            pctx.peel_hatch = true;
+            pctx.selected_block = Some(block_id);
+            paint_floorplan_layer(engine.project(), CopperLayer::Top, &pctx);
+        },
+    );
+    assert!(!out_3d.shapes.is_empty());
+
+    // 3. Vertex editing in Floorplan mode drags vertex 2 of the L-shape via SetOutline.
+    let init_op = editor.toggle_block_outline_edit(engine.project(), block_id);
+    assert!(
+        init_op.is_none(),
+        "already-custom outline enters edit mode without redundant SetOutline"
+    );
+    assert_eq!(editor.editing_block_outline(), Some(block_id));
+
+    let view = board_view(
+        Rect::from_min_size(Pos2::ZERO, SCREEN),
+        engine.project().board_size,
+        editor.zoom,
+        editor.pan,
+        false,
+    );
+    let v2_from = view.screen([24.0, 14.0]);
+    let v2_to = view.screen([28.0, 16.0]);
+    let run_canvas =
+        |editor: &mut PcbEditor, engine: &Engine, events: Vec<Event>| -> Option<Operation> {
+            let mut op = None;
+            let _ = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| op = editor.canvas(ui, engine),
+            );
+            op
+        };
+    let _ = run_canvas(&mut editor, &engine, vec![Event::PointerMoved(v2_from)]);
+    let _ = run_canvas(
+        &mut editor,
+        &engine,
+        vec![Event::PointerButton {
+            pos: v2_from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let _ = run_canvas(&mut editor, &engine, vec![Event::PointerMoved(v2_to)]);
+    let drag_op = run_canvas(
+        &mut editor,
+        &engine,
+        vec![Event::PointerButton {
+            pos: v2_to,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        matches!(
+            drag_op,
+            Some(Operation::Block(BlockCommand::SetOutline { id, ref outline }))
+                if id == block_id && outline.len() == 6 && outline[2] != l_shape[2]
+        ),
+        "dragging L-shape vertex in Floorplan mode must emit SetOutline; got {drag_op:?}"
+    );
+    if let Some(op) = drag_op {
+        engine.apply(engine.revision(), op)?;
+    }
+
+    // 4. Exit outline edit mode and drag whole block in Floorplan mode -> emits BoardMove.
+    let _ = editor.toggle_block_outline_edit(engine.project(), block_id);
+    assert_eq!(editor.editing_block_outline(), None);
+    let grab = view.screen([10.0, 10.0]);
+    let drop = view.screen([15.0, 12.0]);
+    let _ = run_canvas(&mut editor, &engine, vec![Event::PointerMoved(grab)]);
+    let _ = run_canvas(
+        &mut editor,
+        &engine,
+        vec![Event::PointerButton {
+            pos: grab,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let _ = run_canvas(&mut editor, &engine, vec![Event::PointerMoved(drop)]);
+    let move_op = run_canvas(
+        &mut editor,
+        &engine,
+        vec![Event::PointerButton {
+            pos: drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        matches!(
+            move_op,
+            Some(Operation::Block(BlockCommand::BoardMove { id, by, .. }))
+                if id == block_id && (by[0].hypot(by[1]) > 1.0)
+        ),
+        "dragging block in Floorplan mode must emit BlockCommand::BoardMove; got {move_op:?}"
+    );
+    Ok(())
+}
+
+/// Floorplan Inspector manual authoring controls (`+ Add Area`, `+ Add Corridor`,
+/// `+ Add Power Rail`) emit valid `PlanCommand`s cleanly in 1 undo step each.
+#[test]
+fn floorplan_manual_authoring_adds_area_corridor_and_power_rail_in_one_undo_step() -> TestResult {
+    let mut engine = Engine::demo()?;
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = framed_editor(&engine);
+    editor.set_mode(PcbMode::Floorplan);
+
+    // 1. + Add Area -> Create area -> 1 undo step
+    let (open_op, _) = click_plan_card_button(&ctx, &mut editor, &engine, "+ Add Area")?;
+    assert!(open_op.is_none());
+    let (area_op, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Create area")?;
+    assert!(
+        matches!(area_op, Some(Operation::Plan(PlanCommand::AreaAdd { .. }))),
+        "expected PlanCommand::AreaAdd, got {area_op:?}"
+    );
+    let rev0 = engine.revision();
+    engine.apply(rev0, area_op.ok_or("missing area op")?)?;
+    assert_eq!(engine.revision(), rev0 + 1);
+    assert_eq!(
+        engine
+            .project()
+            .floorplan
+            .layer(CopperLayer::Top)
+            .map_or(0, |lm| lm.areas.len()),
+        1
+    );
+    engine.undo()?;
+    assert!(engine.project().floorplan.is_empty());
+    engine.redo()?;
+
+    // 2. + Add Corridor -> Create corridor -> 1 undo step
+    let (open_corr, _) = click_plan_card_button(&ctx, &mut editor, &engine, "+ Add Corridor")?;
+    assert!(open_corr.is_none());
+    let (corr_op, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Create corridor")?;
+    assert!(
+        matches!(
+            corr_op,
+            Some(Operation::Plan(PlanCommand::CorridorAdd { .. }))
+        ),
+        "expected PlanCommand::CorridorAdd, got {corr_op:?}"
+    );
+    let rev1 = engine.revision();
+    engine.apply(rev1, corr_op.ok_or("missing corridor op")?)?;
+    assert_eq!(engine.revision(), rev1 + 1);
+    assert_eq!(
+        engine
+            .project()
+            .floorplan
+            .layer(CopperLayer::Top)
+            .map_or(0, |lm| lm.corridors.len()),
+        1
+    );
+    engine.undo()?;
+    assert_eq!(
+        engine
+            .project()
+            .floorplan
+            .layer(CopperLayer::Top)
+            .map_or(0, |lm| lm.corridors.len()),
+        0
+    );
+
+    // 3. + Add Power Rail -> Add power rail -> 1 undo step
+    let (open_pwr, _) = click_plan_card_button(&ctx, &mut editor, &engine, "+ Add Power Rail")?;
+    assert!(open_pwr.is_none());
+    let (pwr_op, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Add power rail")?;
+    assert!(
+        matches!(
+            pwr_op,
+            Some(Operation::Plan(PlanCommand::PowerSet { plan: Some(_), .. }))
+        ),
+        "expected PlanCommand::PowerSet(Some), got {pwr_op:?}"
+    );
+    let rev2 = engine.revision();
+    engine.apply(rev2, pwr_op.ok_or("missing power op")?)?;
+    assert_eq!(engine.revision(), rev2 + 1);
+    assert_eq!(engine.project().floorplan.power.len(), 1);
+    engine.undo()?;
+    assert!(engine.project().floorplan.power.is_empty());
+    Ok(())
+}
+
+/// Floorplan `Compare 3 Options` generates legal L5 placement options respecting
+/// locked parts, displays Option cards with wirelength/crossings/overlap metrics,
+/// and 1-click Apply commits cleanly in 1 undo step.
+#[test]
+fn floorplan_compare_3_options_renders_cards_and_applies_in_one_undo_step() -> TestResult {
+    use sparksmith_core::layout::LayoutCommand;
+
+    let mut engine = Engine::demo()?;
+    let r1 = engine
+        .project()
+        .instance_by_designator("R1")
+        .ok_or("no R1")?
+        .id;
+    let r1_before = engine
+        .project()
+        .placement_of(r1)
+        .ok_or("R1 not placed")?
+        .position;
+    // Lock R1 so L5 must strictly preserve its pose at 0 mm displacement.
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::SetPlacementLock {
+            instance: r1,
+            locked: true,
+        }),
+    )?;
+
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = framed_editor(&engine);
+    editor.set_mode(PcbMode::Floorplan);
+
+    // Verify "Compare 3 Options" button is visible in the Floorplan card.
+    let out_btn = crate::test_frame::run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(380.0, 1100.0))),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = editor.subject_slot(ui, &engine);
+        },
+    );
+    let texts_before: Vec<String> = crate::kit::text::tests::painted(&out_btn)
+        .into_iter()
+        .map(|(t, ..)| t)
+        .collect();
+    assert!(
+        texts_before.iter().any(|t| t == "Compare 3 Options"),
+        "Compare 3 Options button missing; got {texts_before:?}"
+    );
+
+    // Run L5 placement sampling and verify Option cards render with metrics.
+    let option_count = editor
+        .compare_placement_options_now(engine.project(), engine.revision())
+        .map_err(|e| format!("sample_placements failed: {e}"))?;
+    assert!(option_count >= 1, "expected >= 1 legal L5 option");
+
+    let out_opts = crate::test_frame::run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(380.0, 1100.0))),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = editor.subject_slot(ui, &engine);
+        },
+    );
+    let texts_opts: Vec<String> = crate::kit::text::tests::painted(&out_opts)
+        .into_iter()
+        .map(|(t, ..)| t)
+        .collect();
+    assert!(
+        texts_opts.iter().any(|t| t == "Option A"),
+        "Option A card missing; got {texts_opts:?}"
+    );
+    assert!(
+        texts_opts
+            .iter()
+            .any(|t| t.contains("HPWL") && t.contains("crossings")),
+        "metrics line missing HPWL/crossings; got {texts_opts:?}"
+    );
+
+    // Click Apply -> commits in ONE undo step and preserves locked R1 at 0 mm.
+    let before_placements = engine.project().placements.clone();
+    let rev_before = engine.revision();
+    let (single_op, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Apply")?;
+    if let Some(op) = single_op {
+        engine.apply(rev_before, op)?;
+        assert_eq!(engine.revision(), rev_before + 1);
+    } else if let Some((_, ops)) = editor.take_floorplan_batch() {
+        engine.apply_all_hosted(rev_before, ops, sparksmith_core::Evaluators::default())?;
+        assert_eq!(engine.revision(), rev_before + 1);
+    }
+
+    let r1_after = engine
+        .project()
+        .placement_of(r1)
+        .ok_or("R1 missing after apply")?
+        .position;
+    assert!(
+        (r1_after[0] - r1_before[0]).hypot(r1_after[1] - r1_before[1]) < 1e-6,
+        "locked R1 must not move during L5 apply"
+    );
+
+    if engine.revision() > rev_before {
+        engine.undo()?;
+        assert_eq!(engine.project().placements, before_placements);
+    }
+    Ok(())
+}

@@ -7,8 +7,8 @@
 use super::floorplan_colors::FloorplanColorMode;
 use super::floorplan_paint::{
     DragPreview, FloorplanHit, FloorplanPaintCtx, FloorplanRenderStyle, ProposalPreview,
-    hit_test_floorplan, paint_floorplan_layer_labels, paint_floorplan_layer_overlay,
-    paint_floorplan_layer_underlay,
+    hit_test_block, hit_test_floorplan, paint_floorplan_layer_labels,
+    paint_floorplan_layer_overlay, paint_floorplan_layer_underlay,
 };
 use super::{BoardView, PcbEditor, PcbMode, snap};
 use crate::kit::card::{CardResponse, Inspector, Region};
@@ -16,10 +16,13 @@ use crate::kit::hover_card::{Content, Over};
 use crate::kit::severity::Level;
 use crate::kit::{self, ItemRow};
 use egui::{Pos2, Ui};
+use sparksmith_core::instances::blocks::BlockCommand;
 use sparksmith_core::layout::autoroute::AutorouteBrief;
+use sparksmith_core::layout::blocks as layout_blocks;
 use sparksmith_core::model::floorplan::{
-    AreaUse, CornerPosition, DecisionOutcome, FactRef, PlanArea, PlanCorridor, PlanEdge,
-    PlanEdgeKind, PlanProposal, ProposalKind, ProposalStatus, Rationale, RoughPosition,
+    AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, DecisionOutcome,
+    FactRef, PlanArea, PlanCorridor, PlanEdge, PlanEdgeKind, PlanProposal, PowerBranch,
+    PowerCarrier, ProposalKind, ProposalStatus, Rationale, RoughPosition,
 };
 use sparksmith_core::plan::geometry::{
     BOARD_EDGE_SNAP_MM, edge_polyline_on_board, loop_polygon_on_board, polygon_area_mm2,
@@ -28,8 +31,12 @@ use sparksmith_core::plan::geometry::{
 use sparksmith_core::plan::notes::{NoteStatus, PlanNote, PlanNotesReport, evaluate_notes};
 use sparksmith_core::plan::place::{PlaceRequest, plan_legal_placement};
 use sparksmith_core::plan::propose::suggest_proposals;
-use sparksmith_core::plan::{CornerTarget, PlanCommand};
-use sparksmith_core::units::{Angle, PointMm, PointNm};
+use sparksmith_core::plan::sample::{
+    SamplePlacementsRequest, SamplePlacementsResult, sample_placements,
+};
+use sparksmith_core::plan::{CornerTarget, PlanCommand, PowerRailInput};
+use sparksmith_core::rules::signal::DiffPairId;
+use sparksmith_core::units::{Angle, Length, Nm, PointMm, PointNm};
 use sparksmith_core::{CopperLayer, Engine, Id, Layer, Operation, Point, Project};
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
@@ -41,6 +48,7 @@ pub enum FloorplanSelection {
     Edge { layer: CopperLayer, id: Id },
     Corner { layer: CopperLayer, id: Id },
     Corridor { layer: CopperLayer, id: Id },
+    Block { id: Id },
     RoughPart { instance: Id },
     PowerRail { net: Id },
 }
@@ -51,7 +59,8 @@ impl FloorplanSelection {
             Self::Area { id, .. }
             | Self::Edge { id, .. }
             | Self::Corner { id, .. }
-            | Self::Corridor { id, .. } => id,
+            | Self::Corridor { id, .. }
+            | Self::Block { id } => id,
             Self::RoughPart { instance } => instance,
             Self::PowerRail { net } => net,
         }
@@ -63,9 +72,41 @@ impl FloorplanSelection {
             FloorplanHit::RoughPart { instance } => Self::RoughPart { instance },
             FloorplanHit::Edge { layer, id } => Self::Edge { layer, id },
             FloorplanHit::Corridor { layer, id } => Self::Corridor { layer, id },
+            FloorplanHit::Block { id } => Self::Block { id },
             FloorplanHit::Area { layer, id } => Self::Area { layer, id },
         }
     }
+}
+
+/// Optional target net or differential pair chosen in the `+ Add Corridor` form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CorridorTargetChoice {
+    #[default]
+    None,
+    Net(Id),
+    DiffPair(DiffPairId),
+}
+
+/// Inline manual authoring form active inside the Floorplan Inspector card.
+#[derive(Clone, Debug)]
+pub(super) enum AuthorForm {
+    Area {
+        name: String,
+        function: String,
+        layer: CopperLayer,
+    },
+    Corridor {
+        name: String,
+        layer: CopperLayer,
+        width_mm: f64,
+        crossing: CrossingPolicy,
+        target: CorridorTargetChoice,
+    },
+    PowerRail {
+        net: Id,
+        layer: CopperLayer,
+        as_plane: bool,
+    },
 }
 
 /// Active interactive drag on a floorplan element.
@@ -235,10 +276,20 @@ pub(super) struct FloorplanUi {
     pub(super) cached_notes: Option<(u64, PlanNotesReport)>,
     /// Live notes computed on the candidate project while dragging.
     pub(super) live_notes: Option<PlanNotesReport>,
-    /// Atomic batch queued by Plan card quick actions (Place parts / Check suggestions).
+    /// Atomic batch queued by Plan card quick actions (Place parts / Check suggestions / Arrange / L5 Apply).
     pub(super) pending_batch: Option<(String, Vec<Operation>)>,
     /// Deferred SparkRoute autoroute request queued for the background worker.
     pub(super) pending_autoroute: Option<AutorouteBrief>,
+    /// Open inline manual floorplan authoring form (`+ Add Area` / `+ Add Corridor` / `+ Add Power Rail`).
+    pub(super) author_form: Option<AuthorForm>,
+    /// Cached Top-3 L5 placement options for the current document revision.
+    pub(super) l5_options: Option<(u64, SamplePlacementsResult)>,
+    /// In-flight background L5 3-option sampler receiver (native desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) l5_worker: Option<(
+        u64,
+        std::sync::mpsc::Receiver<Result<SamplePlacementsResult, String>>,
+    )>,
 }
 
 impl FloorplanUi {
@@ -299,6 +350,7 @@ pub(super) fn hit_id(hit: FloorplanHit) -> Id {
         FloorplanHit::Corner { id, .. }
         | FloorplanHit::Edge { id, .. }
         | FloorplanHit::Corridor { id, .. }
+        | FloorplanHit::Block { id }
         | FloorplanHit::Area { id, .. } => id,
         FloorplanHit::RoughPart { instance } => instance,
     }
@@ -536,6 +588,29 @@ pub(super) fn floorplan_hover_target(
             let over = Over::Rect(egui::Rect::from_center_size(
                 pointer,
                 egui::vec2(14.0, 14.0),
+            ));
+            Some((id, over, content))
+        }
+        FloorplanHit::Block { id } => {
+            let block = project.block(id)?;
+            let shape_label = if block.outline.len() >= 3 {
+                format!("Custom polygon ({} pts)", block.outline.len())
+            } else {
+                "Derived hull".to_owned()
+            };
+            let has_bp = layout_blocks::resolve_world_blueprint(project, block).is_some();
+            let mut rows = vec![
+                ("Parts", block.members.len().to_string()),
+                ("Shape", shape_label),
+                ("Blueprint", if has_bp { "Attached" } else { "None" }.into()),
+            ];
+            if block.locked {
+                rows.push(("Locked", "Yes".into()));
+            }
+            let content = Content::new(format!("Block · {}", block.name), rows);
+            let over = Over::Rect(egui::Rect::from_center_size(
+                pointer,
+                egui::vec2(20.0, 20.0),
             ));
             Some((id, over, content))
         }
@@ -894,6 +969,8 @@ impl PcbEditor {
             self.mode == PcbMode::Floorplan && style == FloorplanRenderStyle::Full;
         ctx.hovered = self.floorplan.effective_hovered_id();
         ctx.selected = self.floorplan.selected.map(FloorplanSelection::id);
+        ctx.selected_block = self.block;
+        ctx.editing_block_outline = self.blocks.editing_outline;
         ctx.selected_power_rail = self.floorplan.selected_power_rail();
         ctx.label_bounds = canvas_clear;
         ctx.drag_preview = drag_preview;
@@ -902,22 +979,28 @@ impl PcbEditor {
     }
 
     /// **Pass 1 (Underlay):** Paint translucent floorplan fills, `KeepClear` red
-    /// hatches, and corridor lane ribbons RIGHT AFTER the board outline + grid
-    /// and BEFORE pads, copper, silkscreen, courtyards, and placed part bodies.
+    /// hatches, corridor lane ribbons, and complex-polygon layout block tints
+    /// RIGHT AFTER the board outline + grid and BEFORE pads, copper, silkscreen,
+    /// courtyards, and placed part bodies.
     pub(super) fn paint_floorplan_underlay_2d(
         &self,
         painter: &egui::Painter,
         view: BoardView,
         project: &Project,
     ) {
-        if project.floorplan.is_empty() {
+        if project.floorplan.is_empty() && project.blocks.is_empty() {
             return;
         }
         let layers = self.floorplan_paint_layers_2d();
         if layers.is_empty() {
             return;
         }
-        let drag_preview = self.floorplan.drag.as_ref().map(FloorplanDrag::preview);
+        let drag_preview = self
+            .floorplan
+            .drag
+            .as_ref()
+            .map(FloorplanDrag::preview)
+            .or_else(|| self.block_drag_preview());
         let proposal_preview = self.active_proposal_preview(project);
         for (layer, style) in layers {
             let ctx = self.build_floorplan_paint_ctx_2d(
@@ -933,9 +1016,9 @@ impl PcbEditor {
     }
 
     /// **Pass 2 (Overlay + Unified Top-Most Labels):** Paint crisp area borders,
-    /// shared walls/handles, unplaced rough part ghosts, active power-tree lines,
-    /// drag/proposal previews, and ONE unified collision-free top-most label pass
-    /// AFTER all placed parts and functional blocks so no fill ever veils a label.
+    /// shared walls/handles, complex-polygon block dash-dot borders, unplaced
+    /// rough part ghosts, active power-tree lines, drag/proposal previews, and
+    /// ONE unified collision-free top-most label pass AFTER all placed parts.
     pub(super) fn paint_floorplan_overlay_2d(
         &self,
         painter: &egui::Painter,
@@ -943,17 +1026,22 @@ impl PcbEditor {
         project: &Project,
         canvas_clear: egui::Rect,
     ) {
-        if project.floorplan.is_empty() {
+        if project.floorplan.is_empty() && project.blocks.is_empty() {
             return;
         }
         let layers = self.floorplan_paint_layers_2d();
         if layers.is_empty() {
             return;
         }
-        let drag_preview = self.floorplan.drag.as_ref().map(FloorplanDrag::preview);
+        let drag_preview = self
+            .floorplan
+            .drag
+            .as_ref()
+            .map(FloorplanDrag::preview)
+            .or_else(|| self.block_drag_preview());
         let proposal_preview = self.active_proposal_preview(project);
 
-        // 2a. Crisp borders, corridors, walls, handles, rough ghosts & previews.
+        // 2a. Crisp borders, corridors, walls, handles, blocks, rough ghosts & previews.
         for &(layer, style) in &layers {
             let ctx = self.build_floorplan_paint_ctx_2d(
                 &view,
@@ -982,14 +1070,14 @@ impl PcbEditor {
         }
     }
 
-    /// Hit-test visible floorplan overlays in 2D, topmost visible layer first.
+    /// Hit-test visible floorplan overlays and layout blocks in 2D, topmost visible layer first.
     pub(super) fn hit_floorplan_2d(
         &self,
         project: &Project,
         view: BoardView,
         pointer: Pos2,
     ) -> Option<FloorplanHit> {
-        if project.floorplan.is_empty() {
+        if project.floorplan.is_empty() && project.blocks.is_empty() {
             return None;
         }
         let layers = self.visible_floorplan_layers();
@@ -997,6 +1085,11 @@ impl PcbEditor {
             if let Some(hit) = hit_test_floorplan(project, layer, &view, 0.0, pointer) {
                 return Some(hit);
             }
+        }
+        if self.mode == PcbMode::Floorplan
+            && let Some(id) = hit_test_block(project, &view, 0.0, pointer, 6.0)
+        {
+            return Some(FloorplanHit::Block { id });
         }
         None
     }
@@ -1122,6 +1215,12 @@ impl PcbEditor {
                     last_valid_pos: rp.position,
                     blocked: false,
                 });
+            }
+            FloorplanHit::Block { id } => {
+                self.select_block(id);
+                if let Err(why) = self.start_block_drag(project, id, at) {
+                    kit::toast::post(ctx, Level::Warning, why, Vec::new());
+                }
             }
             FloorplanHit::Area { .. } => {}
         }
@@ -1402,12 +1501,95 @@ impl PcbEditor {
         })
     }
 
+    /// Synchronously compute L5 Top-3 placement options for `project` at
+    /// `revision` and cache them in the Floorplan card.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn compare_placement_options_now(
+        &mut self,
+        project: &Project,
+        revision: u64,
+    ) -> Result<usize, String> {
+        let result = sample_placements(project, &SamplePlacementsRequest::default(), None)
+            .map_err(|e| e.to_string())?;
+        let count = result.options.len();
+        self.floorplan.l5_options = Some((revision, result));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.floorplan.l5_worker = None;
+        }
+        Ok(count)
+    }
+
+    /// Poll any in-flight background L5 3-option sampling job and discard
+    /// stale results if the document revision has advanced.
+    fn poll_l5_options(&mut self, ctx: &egui::Context, revision: u64) {
+        if let Some((rev, _)) = &self.floorplan.l5_options
+            && *rev != revision
+        {
+            self.floorplan.l5_options = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((rev, rx)) = self.floorplan.l5_worker.take() {
+            if rev != revision {
+                return;
+            }
+            match rx.try_recv() {
+                Ok(Ok(res)) => {
+                    if res.options.is_empty() {
+                        kit::toast::post(
+                            ctx,
+                            Level::Info,
+                            "No movable parts available to compare placement options",
+                            Vec::new(),
+                        );
+                    } else {
+                        self.floorplan.l5_options = Some((revision, res));
+                    }
+                }
+                Ok(Err(err)) => {
+                    kit::toast::post(ctx, Level::Warning, err, Vec::new());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.floorplan.l5_worker = Some((rev, rx));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
+    fn start_l5_options_sampling(&mut self, ctx: &egui::Context, project: &Project, revision: u64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let proj = project.clone();
+            let wake = ctx.clone();
+            std::thread::spawn(move || {
+                let res = sample_placements(&proj, &SamplePlacementsRequest::default(), None)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                wake.request_repaint();
+            });
+            self.floorplan.l5_worker = Some((revision, rx));
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Err(err) = self.compare_placement_options_now(project, revision) {
+                kit::toast::post(ctx, Level::Warning, err, Vec::new());
+            }
+        }
+    }
+
     fn plan_card_body(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         let project = engine.project();
         let revision = engine.revision();
+        self.poll_l5_options(ui.ctx(), revision);
         let mut op: Option<Operation> = None;
 
-        // 1. Header & Mode Controls + Quick Actions
+        // 1. Header & Mode Controls + Quick Actions + Manual Authoring
         kit::section(ui, "plan-controls", "Plan", true, None, |ui| {
             let color_options = [
                 (FloorplanColorMode::Function, "Function".to_owned()),
@@ -1476,6 +1658,26 @@ impl PcbEditor {
                     }
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                let sampling = self.floorplan.l5_worker.is_some();
+                #[cfg(target_arch = "wasm32")]
+                let sampling = false;
+                let can_compare = !project.instances.is_empty() && !sampling;
+                let compare_label = if sampling {
+                    "Sampling…"
+                } else {
+                    "Compare 3 Options"
+                };
+                if ui_kit::button(ui, compare_label, Button::Enabled(can_compare))
+                    .on_hover_text(
+                        "Generate 3 diverse legal placement options (respecting locked parts & blocks) and compare metrics before applying",
+                    )
+                    .clicked()
+                    && can_compare
+                {
+                    self.start_l5_options_sampling(ui.ctx(), project, revision);
+                }
+
                 let can_route = !project.placements.is_empty();
                 if ui_kit::button(ui, "SparkRoute", Button::Enabled(can_route))
                     .on_hover_text(
@@ -1531,7 +1733,112 @@ impl PcbEditor {
                     }
                 }
             });
+
+            // Manual floorplan authoring controls (+ Add Area / + Add Corridor / + Add Power Rail)
+            kit::rule(ui);
+            ui.horizontal_wrapped(|ui| {
+                let area_open = matches!(self.floorplan.author_form, Some(AuthorForm::Area { .. }));
+                if ui_kit::button(
+                    ui,
+                    "+ Add Area",
+                    if area_open {
+                        Button::SmallSelected
+                    } else {
+                        Button::Small
+                    },
+                )
+                .on_hover_text("Add a new draggable polygon area to the floorplan")
+                .clicked()
+                {
+                    self.floorplan.author_form = if area_open {
+                        None
+                    } else {
+                        Some(AuthorForm::Area {
+                            name: next_free_area_name(project, self.layer),
+                            function: "power".into(),
+                            layer: self.layer,
+                        })
+                    };
+                }
+
+                let corr_open = matches!(
+                    self.floorplan.author_form,
+                    Some(AuthorForm::Corridor { .. })
+                );
+                if ui_kit::button(
+                    ui,
+                    "+ Add Corridor",
+                    if corr_open {
+                        Button::SmallSelected
+                    } else {
+                        Button::Small
+                    },
+                )
+                .on_hover_text("Add a new routing corridor with draggable spine handles")
+                .clicked()
+                {
+                    self.floorplan.author_form = if corr_open {
+                        None
+                    } else {
+                        Some(AuthorForm::Corridor {
+                            name: next_free_corridor_name(project, self.layer),
+                            layer: self.layer,
+                            width_mm: 1.5,
+                            crossing: CrossingPolicy::AllowByVia,
+                            target: CorridorTargetChoice::None,
+                        })
+                    };
+                }
+
+                let has_nets = !project.nets.is_empty();
+                let power_open = matches!(
+                    self.floorplan.author_form,
+                    Some(AuthorForm::PowerRail { .. })
+                );
+                let power_style = if !has_nets {
+                    Button::Enabled(false)
+                } else if power_open {
+                    Button::SmallSelected
+                } else {
+                    Button::Small
+                };
+                if ui_kit::button(ui, "+ Add Power Rail", power_style)
+                    .on_hover_text("Plan a power rail carrier or plane layer")
+                    .on_disabled_hover_text(
+                        "Add nets on the schematic before planning a power rail",
+                    )
+                    .clicked()
+                    && has_nets
+                {
+                    self.floorplan.author_form = if power_open {
+                        None
+                    } else {
+                        let nets = sorted_power_rail_nets(project);
+                        let default_net = nets.first().map_or(0, |(id, _)| *id);
+                        let default_layer = project
+                            .stackup
+                            .layers()
+                            .into_iter()
+                            .find(|l| matches!(l, CopperLayer::Inner(_)))
+                            .unwrap_or(CopperLayer::Bottom);
+                        Some(AuthorForm::PowerRail {
+                            net: default_net,
+                            layer: default_layer,
+                            as_plane: true,
+                        })
+                    };
+                }
+            });
+
+            if let Some(created) = self.render_author_form(ui, project) {
+                op = Some(created);
+            }
         });
+
+        // 1b. L5 3-Option Placement Picker cards (Option A / Option B / Option C)
+        if let Some(l5_op) = self.render_l5_options_section(ui, revision) {
+            op = Some(l5_op);
+        }
 
         // 2. Selected element properties
         if let Some(sel) = self.floorplan.selected
@@ -1897,6 +2204,71 @@ impl PcbEditor {
                         render_rationale_block(ui, project, r, &mut jump_net, &mut jump_elem);
                     }
                 }
+                FloorplanSelection::Block { id } => {
+                    let Some(block) = project.block(id) else {
+                        kit::note(ui, "Block no longer present.");
+                        return;
+                    };
+                    let has_custom = block.outline.len() >= 3;
+                    let editing = self.blocks.editing_outline == Some(id);
+                    kit::value_row(ui, "Block", &block.name);
+                    kit::value_row(ui, "Parts", &block.members.len().to_string());
+                    kit::value_row(
+                        ui,
+                        "Shape",
+                        &if has_custom {
+                            format!("Custom polygon ({} pts)", block.outline.len())
+                        } else {
+                            "Derived hull".to_owned()
+                        },
+                    );
+                    let bp_status = if let Some(bp) = &block.blueprint {
+                        format!(
+                            "Own · {} poses · {} routes · {} vias",
+                            bp.placements.len(),
+                            bp.routes.len(),
+                            bp.vias.len()
+                        )
+                    } else if let Some(link) = &block.template {
+                        let tmpl = project
+                            .block(link.template_block)
+                            .map_or("Template", |b| b.name.as_str());
+                        format!("Instance of {tmpl}")
+                    } else {
+                        "None".to_owned()
+                    };
+                    kit::value_row(ui, "Blueprint", &bp_status);
+                    ui.horizontal_wrapped(|ui| {
+                        let style = if editing {
+                            Button::SmallSelected
+                        } else {
+                            Button::Enabled(!block.locked)
+                        };
+                        if ui_kit::button(ui, "Edit outline", style)
+                            .on_hover_text(
+                                "Edit complex block outline vertices directly on the floorplan",
+                            )
+                            .clicked()
+                            && !block.locked
+                            && let Some(edit_op) = self.toggle_block_outline_edit(project, id)
+                        {
+                            op = Some(edit_op);
+                        }
+                        if has_custom
+                            && ui_kit::button(ui, "Reset to hull", Button::Enabled(!block.locked))
+                                .on_hover_text("Revert custom block polygon back to derived hull")
+                                .clicked()
+                            && !block.locked
+                        {
+                            self.blocks.editing_outline = None;
+                            self.blocks.outline_drag = None;
+                            op = Some(Operation::Block(BlockCommand::SetOutline {
+                                id,
+                                outline: Vec::new(),
+                            }));
+                        }
+                    });
+                }
                 FloorplanSelection::RoughPart { instance } => {
                     let designator = project
                         .instance(instance)
@@ -2015,6 +2387,557 @@ impl PcbEditor {
         }
         resp.hovered
     }
+
+    /// Render the currently open inline manual authoring form (`+ Add Area` /
+    /// `+ Add Corridor` / `+ Add Power Rail`) using `kit` / `ui_kit` controls.
+    fn render_author_form(&mut self, ui: &mut Ui, project: &Project) -> Option<Operation> {
+        let mut form = self.floorplan.author_form.clone()?;
+        let mut close = false;
+        let mut created: Option<Operation> = None;
+        let mut activate_layer: Option<CopperLayer> = None;
+        let mut select_power_net: Option<Id> = None;
+
+        let layer_options: Vec<(CopperLayer, String)> = project
+            .stackup
+            .layers()
+            .into_iter()
+            .map(|l| (l, l.name()))
+            .collect();
+
+        kit::rule(ui);
+        match &mut form {
+            AuthorForm::Area {
+                name,
+                function,
+                layer,
+            } => {
+                kit::text_row(ui, "Name", name);
+                let func_options = area_function_options();
+                kit::choice_row(ui, "Function", function, &func_options);
+                if !layer_options.is_empty() {
+                    kit::choice_row(ui, "Layer", layer, &layer_options);
+                }
+                ui.horizontal(|ui| {
+                    let valid = !name.trim().is_empty();
+                    if ui_kit::button(
+                        ui,
+                        "Create area",
+                        if valid {
+                            Button::Primary
+                        } else {
+                            Button::Enabled(false)
+                        },
+                    )
+                    .clicked()
+                        && valid
+                    {
+                        match build_default_area_add(project, *layer, name.trim(), function) {
+                            Ok(cmd) => {
+                                activate_layer = Some(*layer);
+                                created = Some(Operation::Plan(cmd));
+                                close = true;
+                            }
+                            Err(msg) => {
+                                kit::toast::post(ui.ctx(), Level::Warning, msg, Vec::new());
+                            }
+                        }
+                    }
+                    if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                        close = true;
+                    }
+                });
+            }
+            AuthorForm::Corridor {
+                name,
+                layer,
+                width_mm,
+                crossing,
+                target,
+            } => {
+                kit::text_row(ui, "Name", name);
+                if !layer_options.is_empty() {
+                    kit::choice_row(ui, "Layer", layer, &layer_options);
+                }
+                kit::number_row(ui, "Width", width_mm, "mm", 0.2..=25.0);
+                let crossing_options = [
+                    (CrossingPolicy::AllowByVia, "Allow by via".to_owned()),
+                    (CrossingPolicy::Forbid, "Forbid".to_owned()),
+                ];
+                kit::choice_row(ui, "Crossing", crossing, &crossing_options);
+                let target_options = corridor_target_options(project);
+                kit::choice_row(ui, "Net / Pair", target, &target_options);
+                ui.horizontal(|ui| {
+                    let valid = !name.trim().is_empty() && *width_mm >= 0.2;
+                    if ui_kit::button(
+                        ui,
+                        "Create corridor",
+                        if valid {
+                            Button::Primary
+                        } else {
+                            Button::Enabled(false)
+                        },
+                    )
+                    .clicked()
+                        && valid
+                    {
+                        match build_default_corridor_add(
+                            project,
+                            *layer,
+                            name.trim(),
+                            *width_mm,
+                            *crossing,
+                            *target,
+                        ) {
+                            Ok(cmd) => {
+                                activate_layer = Some(*layer);
+                                created = Some(Operation::Plan(cmd));
+                                close = true;
+                            }
+                            Err(msg) => {
+                                kit::toast::post(ui.ctx(), Level::Warning, msg, Vec::new());
+                            }
+                        }
+                    }
+                    if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                        close = true;
+                    }
+                });
+            }
+            AuthorForm::PowerRail {
+                net,
+                layer,
+                as_plane,
+            } => {
+                let rail_options = sorted_power_rail_nets(project);
+                if !rail_options.is_empty() {
+                    if !rail_options.iter().any(|(id, _)| id == net) {
+                        *net = rail_options[0].0;
+                    }
+                    kit::choice_row(ui, "Rail net", net, &rail_options);
+                }
+                if !layer_options.is_empty() {
+                    kit::choice_row(ui, "Layer", layer, &layer_options);
+                }
+                let carrier_options = [
+                    (true, "Plane".to_owned()),
+                    (false, "Wide track (1.0 mm)".to_owned()),
+                ];
+                kit::choice_row(ui, "Carrier", as_plane, &carrier_options);
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "Add power rail", Button::Primary).clicked() {
+                        match build_power_rail_set(project, *net, *layer, *as_plane) {
+                            Ok(cmd) => {
+                                select_power_net = Some(*net);
+                                created = Some(Operation::Plan(cmd));
+                                close = true;
+                            }
+                            Err(msg) => {
+                                kit::toast::post(ui.ctx(), Level::Warning, msg, Vec::new());
+                            }
+                        }
+                    }
+                    if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                        close = true;
+                    }
+                });
+            }
+        }
+
+        if let Some(layer) = activate_layer {
+            self.set_floorplan_overlay(layer, true);
+        }
+        if let Some(net) = select_power_net {
+            self.floorplan.selected = Some(FloorplanSelection::PowerRail { net });
+            self.highlighted = Some(net);
+        }
+        self.floorplan.author_form = if close { None } else { Some(form) };
+        created
+    }
+
+    /// Render the compact L5 Top-3 placement option picker cards (`Option A / B / C`)
+    /// with wirelength, crossings, overlap/legality metrics, and 1-click Apply.
+    fn render_l5_options_section(&mut self, ui: &mut Ui, revision: u64) -> Option<Operation> {
+        let result = match &self.floorplan.l5_options {
+            Some((rev, res)) if *rev == revision && !res.options.is_empty() => res.clone(),
+            _ => return None,
+        };
+        let mut op: Option<Operation> = None;
+        let mut applied_or_dismissed = false;
+
+        kit::section(
+            ui,
+            "plan-l5-options",
+            "Placement options",
+            true,
+            Some(result.options.len()),
+            |ui| {
+                if result.locked_preserved > 0 {
+                    kit::note_line(
+                        ui,
+                        &format!(
+                            "{} locked part{} preserved at 0 mm",
+                            result.locked_preserved,
+                            if result.locked_preserved == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                    );
+                }
+                for (idx, opt) in result.options.iter().enumerate() {
+                    let title = format!("{} · {}", option_badge_label(&opt.id, idx), opt.label);
+                    let overlap_text = if opt.metrics.unplaceable == 0 {
+                        "0 overlaps".to_owned()
+                    } else {
+                        format!("{} unplaceable", opt.metrics.unplaceable)
+                    };
+                    let metrics_line = format!(
+                        "HPWL {:.1} mm · {} crossings · {} · Score {:.0}",
+                        opt.metrics.hpwl_mm,
+                        opt.metrics.crossing_count,
+                        overlap_text,
+                        opt.metrics.score
+                    );
+                    ui.push_id(("l5-opt", idx), |ui| {
+                        kit::value_row(ui, option_badge_label(&opt.id, idx), &opt.label);
+                        kit::note_line(ui, &metrics_line);
+                        if !opt.rationale.trim().is_empty() {
+                            kit::note_line(ui, opt.rationale.trim());
+                        }
+                        let btn_style = if idx == 0 {
+                            Button::Primary
+                        } else {
+                            Button::Normal
+                        };
+                        if ui_kit::button(ui, "Apply", btn_style)
+                            .on_hover_text("Apply this placement option cleanly in one undo step")
+                            .clicked()
+                        {
+                            let mut ops: Vec<Operation> = opt
+                                .plan
+                                .operations
+                                .iter()
+                                .cloned()
+                                .map(Operation::Layout)
+                                .collect();
+                            if ops.is_empty() {
+                                kit::toast::post(
+                                    ui.ctx(),
+                                    Level::Info,
+                                    "Parts already match this placement option",
+                                    Vec::new(),
+                                );
+                            } else if ops.len() == 1 {
+                                op = ops.pop();
+                            } else {
+                                self.floorplan.pending_batch =
+                                    Some((format!("Applied {title}"), ops));
+                            }
+                            applied_or_dismissed = true;
+                        }
+                    });
+                    if idx + 1 < result.options.len() {
+                        kit::rule(ui);
+                    }
+                }
+                kit::rule(ui);
+                if ui_kit::button(ui, "Dismiss", Button::Small).clicked() {
+                    applied_or_dismissed = true;
+                }
+            },
+        );
+
+        if applied_or_dismissed {
+            self.floorplan.l5_options = None;
+        }
+        op
+    }
+}
+
+fn option_badge_label(id: &str, index: usize) -> &'static str {
+    match id {
+        "option_a" => "Option A",
+        "option_b" => "Option B",
+        "option_c" => "Option C",
+        _ => match index {
+            0 => "Option A",
+            1 => "Option B",
+            _ => "Option C",
+        },
+    }
+}
+
+fn area_function_options() -> Vec<(String, String)> {
+    vec![
+        ("power".into(), "Power".into()),
+        ("digital".into(), "Digital / MCU".into()),
+        ("analog".into(), "Analog / RF".into()),
+        ("usb".into(), "High-speed / USB".into()),
+        ("io".into(), "Controls / IO".into()),
+        ("ground".into(), "Ground / Return".into()),
+        ("keep_clear".into(), "Keep clear".into()),
+        (String::new(), "General".into()),
+    ]
+}
+
+fn corridor_target_options(project: &Project) -> Vec<(CorridorTargetChoice, String)> {
+    let mut out = vec![(CorridorTargetChoice::None, "None".into())];
+    for pair in &project.rules.diff_pairs {
+        out.push((
+            CorridorTargetChoice::DiffPair(pair.id),
+            format!("Pair · {}", pair.name),
+        ));
+    }
+    for net in &*project.nets {
+        out.push((CorridorTargetChoice::Net(net.id), net.name.clone()));
+    }
+    out
+}
+
+fn is_power_like_net(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u == "GND"
+        || u == "AGND"
+        || u == "DGND"
+        || u == "PGND"
+        || u.contains("GND")
+        || u.contains("VDD")
+        || u.contains("VCC")
+        || u.contains("VBUS")
+        || u.contains("VIN")
+        || u.contains("3V3")
+        || u.contains("5V")
+        || u.contains("1V8")
+        || u.contains("12V")
+        || u.contains("PWR")
+        || u.starts_with('+')
+}
+
+fn sorted_power_rail_nets(project: &Project) -> Vec<(Id, String)> {
+    let mut nets: Vec<(bool, Id, String)> = project
+        .nets
+        .iter()
+        .map(|n| (!is_power_like_net(&n.name), n.id, n.name.clone()))
+        .collect();
+    nets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    nets.into_iter().map(|(_, id, name)| (id, name)).collect()
+}
+
+fn infer_rail_voltage_mv(name: &str) -> Option<i64> {
+    let u = name.to_ascii_uppercase();
+    if u.contains("GND") {
+        Some(0)
+    } else if u.contains("3V3") || u.contains("3.3V") {
+        Some(3300)
+    } else if u.contains("5V") || u.contains("VBUS") {
+        Some(5000)
+    } else if u.contains("1V8") || u.contains("1.8V") {
+        Some(1800)
+    } else if u.contains("12V") {
+        Some(12_000)
+    } else if u.contains("24V") {
+        Some(24_000)
+    } else {
+        None
+    }
+}
+
+fn next_free_area_name(project: &Project, layer: CopperLayer) -> String {
+    let existing: std::collections::BTreeSet<String> = project
+        .floorplan
+        .layer(layer)
+        .map(|lm| lm.areas.iter().map(|a| a.name.to_lowercase()).collect())
+        .unwrap_or_default();
+    for i in 1..=existing.len().saturating_add(16) {
+        let cand = format!("Area {i}");
+        if !existing.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    "Area".into()
+}
+
+fn next_free_corridor_name(project: &Project, layer: CopperLayer) -> String {
+    let existing: std::collections::BTreeSet<String> = project
+        .floorplan
+        .layer(layer)
+        .map(|lm| lm.corridors.iter().map(|c| c.name.to_lowercase()).collect())
+        .unwrap_or_default();
+    for i in 1..=existing.len().saturating_add(16) {
+        let cand = format!("Corridor {i}");
+        if !existing.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    "Corridor".into()
+}
+
+/// Build a guaranteed-legal, non-overlapping default `PlanCommand::AreaAdd`
+/// rectangle inside the board outline so the user can immediately drag its
+/// corners and shared edges.
+fn build_default_area_add(
+    project: &Project,
+    layer: CopperLayer,
+    name: &str,
+    function: &str,
+) -> Result<PlanCommand, String> {
+    let bounds = project.board().bounds();
+    let bw = (bounds.max[0] - bounds.min[0]).max(4.0);
+    let bh = (bounds.max[1] - bounds.min[1]).max(4.0);
+    let margin = (bw.min(bh) * 0.08).clamp(1.0, 4.0);
+    let uses = match function {
+        "keep_clear" => vec![AreaUse::KeepClear],
+        "ground" => vec![AreaUse::Return, AreaUse::Pour],
+        _ => vec![AreaUse::Parts, AreaUse::Routing],
+    };
+    let func_opt = (!function.trim().is_empty()).then(|| function.trim().to_owned());
+
+    let mut last_err = "Could not find free board space for a new floorplan area".to_owned();
+    // Try progressively smaller default rectangles across a clean grid inside board bounds.
+    for frac in [0.32_f64, 0.22, 0.14] {
+        let w = (bw * frac).max(3.0).min((bw - margin * 2.0).max(2.0));
+        let h = (bh * frac).max(3.0).min((bh - margin * 2.0).max(2.0));
+        let steps_x = 4_usize;
+        let steps_y = 4_usize;
+        for gy in 0..steps_y {
+            for gx in 0..steps_x {
+                let span_x = (bw - margin * 2.0 - w).max(0.0);
+                let span_y = (bh - margin * 2.0 - h).max(0.0);
+                let x0 = snap([
+                    bounds.min[0] + margin + span_x * (gx as f64) / ((steps_x - 1) as f64),
+                    0.0,
+                ])[0];
+                let y0 = snap([
+                    0.0,
+                    bounds.min[1] + margin + span_y * (gy as f64) / ((steps_y - 1) as f64),
+                ])[1];
+                let x1 = snap([x0 + w, 0.0])[0];
+                let y1 = snap([0.0, y0 + h])[1];
+                let pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                let Some(points): Option<Vec<PointMm>> =
+                    pts.iter().map(|&p| point_mm_from_f64(p)).collect()
+                else {
+                    continue;
+                };
+                let cmd = PlanCommand::AreaAdd {
+                    layer,
+                    name: name.to_owned(),
+                    points,
+                    uses: uses.clone(),
+                    function: func_opt.clone(),
+                    members: AreaMembers::default(),
+                    pour_net: None,
+                    purpose: String::new(),
+                    rationale: None,
+                };
+                let mut cand = project.clone();
+                match sparksmith_core::plan::apply(&mut cand, cmd.clone()) {
+                    Ok(_) => return Ok(cmd),
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Build a guaranteed-legal `PlanCommand::CorridorAdd` with a draggable spine
+/// inside the board bounds.
+fn build_default_corridor_add(
+    project: &Project,
+    layer: CopperLayer,
+    name: &str,
+    width_mm: f64,
+    crossing: CrossingPolicy,
+    target: CorridorTargetChoice,
+) -> Result<PlanCommand, String> {
+    let bounds = project.board().bounds();
+    let bw = (bounds.max[0] - bounds.min[0]).max(4.0);
+    let bh = (bounds.max[1] - bounds.min[1]).max(4.0);
+    let x0 = snap([bounds.min[0] + bw * 0.2, 0.0])[0];
+    let x1 = snap([bounds.min[0] + bw * 0.8, 0.0])[0];
+    let net_groups = match target {
+        CorridorTargetChoice::None => Vec::new(),
+        CorridorTargetChoice::Net(net) => vec![CorridorNetGroup::Net { net }],
+        CorridorTargetChoice::DiffPair(pair) => vec![CorridorNetGroup::DiffPair { pair }],
+    };
+    let width_nm = Nm::from_mm_f64_rounded(width_mm.clamp(0.2, 25.0)).map_err(|e| e.to_string())?;
+    let mut last_err = "Could not place corridor inside the board outline".to_owned();
+    for frac_y in [0.5_f64, 0.3, 0.7, 0.2, 0.8] {
+        let y = snap([0.0, bounds.min[1] + bh * frac_y])[1];
+        let Some(p0) = point_mm_from_f64([x0, y]) else {
+            continue;
+        };
+        let Some(p1) = point_mm_from_f64([x1, y]) else {
+            continue;
+        };
+        let cmd = PlanCommand::CorridorAdd {
+            layer,
+            name: name.to_owned(),
+            net_groups: net_groups.clone(),
+            spine: vec![p0, p1],
+            width: Length(width_nm),
+            start_order: Vec::new(),
+            end_order: Vec::new(),
+            reference_layer: None,
+            crossing,
+            fast_lane: false,
+            rationale: None,
+        };
+        let mut cand = project.clone();
+        match sparksmith_core::plan::apply(&mut cand, cmd.clone()) {
+            Ok(_) => return Ok(cmd),
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+/// Build a valid `PlanCommand::PowerSet` for `net` on target `layer`.
+fn build_power_rail_set(
+    project: &Project,
+    net: Id,
+    layer: CopperLayer,
+    as_plane: bool,
+) -> Result<PlanCommand, String> {
+    let net_name = project
+        .net(net)
+        .ok_or_else(|| format!("Unknown net {net}"))?
+        .name
+        .clone();
+    let carrier = if as_plane {
+        PowerCarrier::Plane { layer }
+    } else {
+        PowerCarrier::Track {
+            width_nm: Nm::from_mm_f64_rounded(1.0).map_err(|e| e.to_string())?,
+            layer,
+        }
+    };
+    let branch_name = format!("{net_name} main");
+    let cmd = PlanCommand::PowerSet {
+        net,
+        plan: Some(PowerRailInput {
+            source_instance: None,
+            voltage_mv: infer_rail_voltage_mv(&net_name),
+            loads: Vec::new(),
+            branches: vec![PowerBranch {
+                name: branch_name,
+                from: "Source".into(),
+                to: "Loads".into(),
+                current_ua: None,
+                carrier,
+                via_count: None,
+                rationale: None,
+            }],
+            return_net: None,
+            tie_instances: Vec::new(),
+            rationale: None,
+        }),
+    };
+    let mut cand = project.clone();
+    sparksmith_core::plan::apply(&mut cand, cmd.clone()).map_err(|e| e.to_string())?;
+    Ok(cmd)
 }
 
 fn adjacent_area_names<'a>(

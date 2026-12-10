@@ -414,7 +414,7 @@ impl PcbEditor {
         viewport: &Viewport,
         project: &Project,
     ) {
-        if project.floorplan.is_empty() {
+        if project.floorplan.is_empty() && project.blocks.is_empty() {
             return;
         }
         let proposal_preview = self.active_proposal_preview(project);
@@ -440,6 +440,7 @@ impl PcbEditor {
             ctx.show_rough_parts = true;
             ctx.hovered = hovered;
             ctx.selected = selected;
+            ctx.selected_block = self.block;
             ctx.proposal_preview = proposal_preview.as_ref();
             paint_floorplan_layer(project, layer, &ctx);
         }
