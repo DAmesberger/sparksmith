@@ -575,7 +575,8 @@ impl SchematicEditor {
                     let from = anchor(project, i)?;
                     Some([to[0] - from[0], to[1] - from[1]])
                 })
-                .or_else(|| self.group_item_delta(*item));
+                .or_else(|| self.group_item_delta(*item))
+                .or_else(|| self.block_item_delta(*item));
             let view = match delta {
                 Some(d) => View {
                     origin: view.screen(d),
