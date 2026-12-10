@@ -322,6 +322,34 @@
     }
   },
   {
+    "id": "entry/block.apply_blueprint",
+    "title": "Apply a block's blueprint",
+    "summary": "Stamp a block's own or template blueprint at its live pose.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6a9e76e785935b21",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.arrange",
+    "title": "Arrange a functional block",
+    "summary": "Arrange a functional block's passives and support parts tightly around its anchor.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6c81c329ba0acf36",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.board_lock",
     "title": "Lock or unlock blocks on the board",
     "summary": "Lock or unlock blocks on the board, as one undo step.",
@@ -350,6 +378,20 @@
     }
   },
   {
+    "id": "entry/block.capture_blueprint",
+    "title": "Capture a block's blueprint",
+    "summary": "Snapshot a block's live relative placements and strictly internal copper into its blueprint.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "0e063e6b6b7165a1",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.delete",
     "title": "Delete blocks",
     "summary": "Delete blocks as one undo step.",
@@ -360,6 +402,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "869f9ab107d4c073",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.instance_schematic",
+    "title": "Instance a block on the schematic",
+    "summary": "Duplicate a block's schematic symbols, internal wires, and local labels as a linked instance.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "17dcd3f7b0734b6b",
       "examples": []
     }
   },
@@ -402,6 +458,48 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "19c486c52d52efb8",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.set_blueprint",
+    "title": "Set a block's blueprint",
+    "summary": "Set or clear a block's generic placement and strictly internal routing blueprint.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "343b58302551f3bb",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.set_outline",
+    "title": "Set a block's PCB outline",
+    "summary": "Set or clear a block's complex PCB polygon outline in integer nanometres.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "106e8d6dd25a7013",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.set_sheet_region",
+    "title": "Set a block's schematic boundary",
+    "summary": "Set or clear a block's schematic dashed boundary polygon on a sheet.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "0fdacb9255e928e4",
       "examples": []
     }
   },
@@ -3591,6 +3689,20 @@
     }
   },
   {
+    "id": "entry/plan.apply_option",
+    "title": "Commit a sampled placement option",
+    "summary": "Atomically validate and commit verified placement poses from a sampled option.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "deda3663dcfd9baa",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/plan.area_add",
     "title": "Add a floorplan area",
     "summary": "Add a floorplan area on a copper layer, reusing shared corners and edges and anchoring board-outline corners.",
@@ -3810,7 +3922,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b84131c15c3defd4",
+      "schema_digest": "04a7b9caae0ebd72",
       "examples": []
     }
   },
@@ -3894,7 +4006,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c45175cddad3d524",
+      "schema_digest": "054f65a076f7313d",
       "examples": []
     }
   },
@@ -3908,7 +4020,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "19561b1c81774b4a",
+      "schema_digest": "81711675666870e1",
       "examples": []
     }
   },

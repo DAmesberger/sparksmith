@@ -413,12 +413,13 @@ fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> Te
     assert_eq!(engine.project().tracks.len(), before_tracks);
     assert_eq!(engine.project().vias.len(), before_vias);
 
-    // Ribbon `unroute-board` tool is enabled when unlocked copper exists and rips it up in 1 undo step.
+    // Ribbon `unroute-board` tool (under the Autoroute family) is enabled when unlocked copper exists and rips it up in 1 undo step.
     let ribbon = editor.ribbon(&engine);
     let unroute_tool = ribbon
         .groups
         .iter()
         .flat_map(|g| &g.tools)
+        .flat_map(|t| std::iter::once(t).chain(t.menu.iter()))
         .find(|t| t.id == "unroute-board")
         .ok_or("unroute-board ribbon tool")?;
     assert!(unroute_tool.enabled);
@@ -436,6 +437,7 @@ fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> Te
         .groups
         .iter()
         .flat_map(|g| &g.tools)
+        .flat_map(|t| std::iter::once(t).chain(t.menu.iter()))
         .find(|t| t.id == "unroute-board")
         .ok_or("unroute-board ribbon tool")?;
     assert!(!unroute_after.enabled);
@@ -470,6 +472,7 @@ fn routing_power_tools_and_pdn_heatmap_are_registered_and_enabled_appropriately(
             .groups
             .iter()
             .flat_map(|g| &g.tools)
+            .flat_map(|t| std::iter::once(t).chain(t.menu.iter()))
             .find(|t| t.id == id)
             .map(|t| t.enabled)
     };

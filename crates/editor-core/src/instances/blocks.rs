@@ -99,9 +99,8 @@ pub enum BlockCommand {
         #[serde(default)]
         blueprint: Option<BlockBlueprint>,
     },
-    /// Snapshot a block's live relative member placements and strictly internal
-    /// copper (tracks, vias, local pours, local keepouts) into its blueprint,
-    /// excluding any track exiting the block boundary. When `sync_instances` is
+    /// Snapshot a block's live relative placements and strictly internal copper into its blueprint.
+    /// Excludes any track exiting the block boundary. When `sync_instances` is
     /// true, propagates placements and internal copper to every linked instance
     /// with `auto_sync == true`.
     #[serde(rename = "block.capture_blueprint")]
@@ -112,18 +111,18 @@ pub enum BlockCommand {
         #[serde(default)]
         sync_instances: bool,
     },
-    /// Apply a block's own blueprint (or its linked template's blueprint via
-    /// `member_map` and `net_anchor`) at the block's live pose, updating member
-    /// placements and optionally stamping internal copper/vias/pours/keepouts.
+    /// Stamp a block's own or template blueprint at its live pose.
+    /// Updates member placements via `member_map` and `net_anchor` and
+    /// optionally stamps internal tracks, vias, pours, and keepouts.
     #[serde(rename = "block.apply_blueprint")]
     ApplyBlueprint {
         id: Id,
         #[serde(default = "default_true")]
         apply_routes: bool,
     },
-    /// Duplicate a block's schematic symbols, internal wires, and local labels
-    /// onto `sheet` shifted by `offset_nm`, omitting wires that leave the block
-    /// and creating a new linked `Block` with `auto_sync: true` in one undo step.
+    /// Duplicate a block's schematic symbols, internal wires, and local labels as a linked instance.
+    /// Places the copy onto `sheet` shifted by `offset_nm`, omitting wires that
+    /// leave the block, with `auto_sync: true` in one undo step.
     #[serde(rename = "block.instance_schematic")]
     InstanceSchematic {
         source_block: Id,

@@ -1481,42 +1481,57 @@ impl PcbEditor {
                             } else {
                                 "Route copper from a pad"
                             }),
-                        Button::new("autoroute", "trace", "Autoroute")
-                            .enabled(!self.is_3d() && !project.placements.is_empty())
-                            .tip(if self.is_3d() {
-                                "Autoroute all open connections on the board; switch to Layout to autoroute"
-                            } else {
-                                "Autoroute all open connections on the board; one undo step"
-                            }),
-                        Button::new("fanout", "trace", "Fanout")
-                            .enabled(!not_layout && !project.placements.is_empty())
-                            .tip(if not_layout {
-                                "Escape BGA and fine-pitch SMD pads to planes; switch to Layout to run fanout"
-                            } else if project.placements.is_empty() {
-                                "Place components on the board before running fanout"
-                            } else {
-                                "Escape BGA and fine-pitch SMD pads to planes off-thread; one undo step"
-                            }),
-                        Button::new("tune-pairs", "dimension", "Tune pairs")
-                            .enabled(!not_layout && !project.tracks.is_empty() && has_pairs_or_groups)
-                            .tip(if not_layout {
-                                "Match differential-pair skew and length groups; switch to Layout first"
-                            } else if !has_pairs_or_groups {
-                                "Define a differential pair or length group in High speed rules first"
-                            } else if project.tracks.is_empty() {
-                                "Route differential-pair tracks before tuning pairs"
-                            } else {
-                                "Automatically match differential-pair skew and length groups off-thread; one undo step"
-                            }),
-                        Button::new("unroute-board", "close", "Unroute")
-                            .enabled(!not_layout && has_unlocked_copper)
-                            .tip(if not_layout {
-                                "Remove all unlocked tracks and vias on the board; switch to Layout first"
-                            } else if !has_unlocked_copper {
-                                "No unlocked tracks or vias to unroute"
-                            } else {
-                                "Remove all unlocked tracks and vias on the board; locked copper stays intact; one undo step"
-                            }),
+                        Button::family(
+                            Button::new("autoroute", "trace", "Autoroute")
+                                .enabled(!self.is_3d() && !project.placements.is_empty())
+                                .tip(if self.is_3d() {
+                                    "Autoroute all open connections on the board; switch to Layout to autoroute"
+                                } else {
+                                    "Autoroute all open connections on the board; one undo step"
+                                }),
+                            vec![
+                                Button::new("autoroute", "trace", "Autoroute")
+                                    .enabled(!self.is_3d() && !project.placements.is_empty())
+                                    .tip(if self.is_3d() {
+                                        "Autoroute all open connections on the board; switch to Layout to autoroute"
+                                    } else {
+                                        "Autoroute all open connections on the board; one undo step"
+                                    }),
+                                Button::new("fanout", "trace", "Fanout")
+                                    .enabled(!not_layout && !project.placements.is_empty())
+                                    .tip(if not_layout {
+                                        "Escape BGA and fine-pitch SMD pads to planes; switch to Layout to run fanout"
+                                    } else if project.placements.is_empty() {
+                                        "Place components on the board before running fanout"
+                                    } else {
+                                        "Escape BGA and fine-pitch SMD pads to planes off-thread; one undo step"
+                                    }),
+                                Button::new("tune-pairs", "dimension", "Tune pairs")
+                                    .enabled(
+                                        !not_layout
+                                            && !project.tracks.is_empty()
+                                            && has_pairs_or_groups,
+                                    )
+                                    .tip(if not_layout {
+                                        "Match differential-pair skew and length groups; switch to Layout first"
+                                    } else if !has_pairs_or_groups {
+                                        "Define a differential pair or length group in High speed rules first"
+                                    } else if project.tracks.is_empty() {
+                                        "Route differential-pair tracks before tuning pairs"
+                                    } else {
+                                        "Automatically match differential-pair skew and length groups off-thread; one undo step"
+                                    }),
+                                Button::new("unroute-board", "close", "Unroute")
+                                    .enabled(!not_layout && has_unlocked_copper)
+                                    .tip(if not_layout {
+                                        "Remove all unlocked tracks and vias on the board; switch to Layout first"
+                                    } else if !has_unlocked_copper {
+                                        "No unlocked tracks or vias to unroute"
+                                    } else {
+                                        "Remove all unlocked tracks and vias on the board; locked copper stays intact; one undo step"
+                                    }),
+                            ],
+                        ),
                         Button::new("via", "circle", "Via")
                             .enabled(!not_layout)
                             .selected(self.tool == Tool::Via)
@@ -1596,41 +1611,70 @@ impl PcbEditor {
                         Button::new("refill", "update", "Refill")
                             .enabled(!project.fills.is_empty())
                             .tip("Compute the copper of every fill from the board as it is now"),
-                        Button::new(
-                            "plan-overlay",
-                            "polygon",
-                            self.floorplan.layout_reference.ribbon_label(),
-                        )
-                        .enabled(!not_layout)
-                        .selected(
-                            !not_layout
-                                && self.floorplan.layout_reference
-                                    != plan_card::LayoutPlanOverlay::Off,
-                        )
-                        .tip(if not_layout {
-                            "Toggle lightweight floorplan reference zones & corridors in Layout view"
-                        } else {
-                            "Cycle lightweight floorplan reference overlay (Off / Outlines / Corridors)"
-                        }),
                     ],
                 },
                 Group {
                     label: "Output",
                     tools: vec![
-                        Button::new(
-                            "pdn-heatmap",
-                            "render_scene",
-                            self.pdn_mode_mirror.ribbon_label(),
-                        )
-                        .enabled(!project.nets.is_empty())
-                        .selected(
-                            self.is_3d()
-                                && self.pdn_mode_mirror
-                                    != crate::pdn_heatmap::PdnOverlayMode::Off,
-                        )
-                        .tip(
-                            "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
-                        ),
+                        {
+                            let plan_btn = Button::new(
+                                "plan-overlay",
+                                "polygon",
+                                self.floorplan.layout_reference.ribbon_label(),
+                            )
+                            .enabled(!not_layout)
+                            .selected(
+                                !not_layout
+                                    && self.floorplan.layout_reference
+                                        != plan_card::LayoutPlanOverlay::Off,
+                            )
+                            .tip(if not_layout {
+                                "Toggle lightweight floorplan reference zones & corridors in Layout view"
+                            } else {
+                                "Cycle lightweight floorplan reference overlay (Off / Outlines / Corridors)"
+                            });
+                            let pdn_btn = Button::new(
+                                "pdn-heatmap",
+                                "render_scene",
+                                self.pdn_mode_mirror.ribbon_label(),
+                            )
+                            .enabled(!project.nets.is_empty())
+                            .selected(
+                                self.is_3d()
+                                    && self.pdn_mode_mirror
+                                        != crate::pdn_heatmap::PdnOverlayMode::Off,
+                            )
+                            .tip(
+                                "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
+                            );
+                            if self.is_3d() {
+                                Button::family(
+                                    Button::new(
+                                        "pdn-heatmap",
+                                        "render_scene",
+                                        self.pdn_mode_mirror.ribbon_label(),
+                                    )
+                                    .enabled(!project.nets.is_empty())
+                                    .tip("Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)"),
+                                    vec![pdn_btn, plan_btn],
+                                )
+                            } else {
+                                Button::family(
+                                    Button::new(
+                                        "plan-overlay",
+                                        "polygon",
+                                        self.floorplan.layout_reference.ribbon_label(),
+                                    )
+                                    .enabled(!not_layout)
+                                    .tip(if not_layout {
+                                        "Toggle lightweight floorplan reference zones & corridors in Layout view"
+                                    } else {
+                                        "Cycle lightweight floorplan reference overlay (Off / Outlines / Corridors)"
+                                    }),
+                                    vec![plan_btn, pdn_btn],
+                                )
+                            }
+                        },
                         Button::new("production", "export", "Production")
                             .selected(self.production.is_some())
                             .tip("Check the board and write Gerber, drill, assembly and drawing files"),
