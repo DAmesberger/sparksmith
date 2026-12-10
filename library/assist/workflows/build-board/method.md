@@ -33,8 +33,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 *Design phase: `floorplan`*
 
 1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones.
-2. **Lock fixed anchors.** Present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
-3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set`.
+2. **Group functional blocks and lock fixed anchors.** Use `block.add` to group functional subcircuits (power converter, USB+ESD interface, MCU core + decoupling, user interface) before global placement, then present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
+3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set` (assigning functional blocks to areas via `PlacementIntent::Block`).
 4. **Verify `plan.notes`.** Inspect every `short` note and resolve bottlenecks via `plan.propose` / `plan.decide` before placing parts.
 5. Submit the floorplan & anchor summary with `assist.step_result`.
 
@@ -42,9 +42,9 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 *Design phase: `placement`*
 
-1. **Sample 3 scored `L5` placement candidates.** Run `plan.sample_placements` (or `plan.rough_place` + `plan.place` with `dry_run: true`) to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors and intents.
+1. **Arrange functional blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` to pack critical subcircuit passives (decoupling caps `<= 1.5 mm` from target VCC/GND pins, inline ESD diodes & series resistors on diff-pair axes, compact switching loops) around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents.
 2. **Compare objective scores.** Report each candidate's HPWL (mm), airwire crossings, `L4` routability %, `plan.notes` short count, and concise engineering rationale (e.g. compact power loop vs. thermal separation vs. single-sided assembly).
-3. **Commit the chosen option.** Once the person picks an option (or confirms the recommended option), commit legal placement atomically with `plan.place` (`dry_run: false`).
+3. **Commit the chosen option atomically.** Once the person picks an option (or confirms the recommended option), commit the exact verified poses from that option atomically via `plan.apply_option` (or `plan.place` with `poses`).
 4. Submit the placement summary with `assist.step_result`.
 
 ## Stage 5: Autoroute Gloss and Repair

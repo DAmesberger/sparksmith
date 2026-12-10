@@ -1554,6 +1554,9 @@ mod tests {
             name: "AnalogBlock".into(),
             members: vec![r1],
             locked: false,
+            kind: None,
+            roles: Vec::new(),
+            room: None,
         });
 
         let mut s = BTreeSet::new();

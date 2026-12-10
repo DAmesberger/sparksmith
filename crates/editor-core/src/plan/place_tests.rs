@@ -922,4 +922,289 @@ mod tests {
         assert!(mem_pos[1] >= 20.0 && mem_pos[1] <= 34.0);
         Ok(())
     }
+
+    /// SMD pad vs SMD pad / courtyard overlaps (like C4 stacked on U1 pads) are
+    /// strictly rejected by `plan_legal_placement` AND reported by `courtyard`
+    /// DRC even when footprints have NO authored courtyard graphics!
+    #[test]
+    fn smd_pad_overlaps_rejected_without_authored_courtyards() -> crate::Result<()> {
+        let mut engine = Engine::demo()?;
+        let unplaced = add_unplaced_resistors(&mut engine, 1)?;
+        let c4 = unplaced[0];
+        let u1 = engine
+            .project()
+            .placements
+            .first()
+            .ok_or_else(|| missing("first placement"))?
+            .instance;
+        let u1_pos = engine
+            .project()
+            .placement_of(u1)
+            .ok_or_else(|| missing("u1 placement"))?
+            .position;
+
+        // Strip EVERY authored Courtyard graphic from every footprint in the project!
+        let mut proj = engine.project().clone();
+        for fp in &mut proj.library.footprints {
+            fp.definition
+                .graphics
+                .retain(|g| g.layer != crate::library::graphics::DrawingLayer::Courtyard);
+        }
+        // Lock U1 so it stays put.
+        if let Some(p) = proj.placements.iter_mut().find(|p| p.instance == u1) {
+            p.locked = true;
+        }
+        // Put C4's rough position directly on top of U1's SMD pad!
+        let rough_on_pad = RoughPosition {
+            instance: c4,
+            side: Layer::Top,
+            position: pnm(u1_pos[0] + 1.0, u1_pos[1])?,
+            rotation: Angle::ZERO,
+        };
+        apply_rough_positions(&mut proj, &[rough_on_pad])?;
+
+        let plan = plan_legal_placement(
+            &proj,
+            &PlaceRequest {
+                instances: vec![c4],
+                relocate_unlocked: false,
+                dry_run: false,
+            },
+        )?;
+        assert!(plan.unplaceable.is_empty(), "{:?}", plan.unplaceable);
+        assert_eq!(plan.placed.len(), 1);
+        let placed_c4 = plan.placed[0].position.to_mm_f64();
+        assert!(
+            distance(placed_c4, u1_pos) >= 2.0,
+            "C4 must be pushed clear of U1 SMD pads even without authored courtyards: u1={u1_pos:?}, c4={placed_c4:?}"
+        );
+
+        // Apply and verify ZERO courtyard/pad overlap findings.
+        let mut file = engine.to_file();
+        file.project = proj.clone();
+        let mut e2 = Engine::from_file(file)?;
+        let rev = e2.revision();
+        let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
+        e2.apply_all_hosted(rev, ops, Evaluators::default())?;
+        let drc_clean: Vec<_> = courtyard::findings(e2.project())
+            .into_iter()
+            .filter(|f| f.code == courtyard::COURTYARD_OVERLAP)
+            .collect();
+        assert!(
+            drc_clean.is_empty(),
+            "legalized placement must have zero courtyard overlaps: {drc_clean:?}"
+        );
+
+        // Conversely, forcing C4 directly onto U1's SMD pads MUST trigger
+        // `board.courtyard_overlap` DRC even with zero authored courtyards!
+        let mut file_bad = engine.to_file();
+        file_bad.project = proj;
+        let mut e_bad = Engine::from_file(file_bad)?;
+        let rev = e_bad.revision();
+        e_bad.apply(
+            rev,
+            Operation::Layout(LayoutCommand::Place {
+                instance: c4,
+                position: [u1_pos[0] + 0.5, u1_pos[1]],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }),
+        )?;
+        let drc_bad: Vec<_> = courtyard::findings(e_bad.project())
+            .into_iter()
+            .filter(|f| f.code == courtyard::COURTYARD_OVERLAP)
+            .collect();
+        assert!(
+            !drc_bad.is_empty(),
+            "courtyard DRC must detect synthesized SMD-pad/body overlap when courtyards are absent"
+        );
+        Ok(())
+    }
+
+    /// Unlocked non-member parts (`SW1`, `SW2`) NEVER overlap a surface
+    /// `PlanCorridor` (`USB_D fast lane`), while corridor-member `D1` is placed
+    /// inline along the corridor between `J1` and `U1`!
+    #[test]
+    fn surface_corridor_blocks_non_members_and_attracts_inline_corridor_member() -> crate::Result<()>
+    {
+        use crate::ids::{Endpoint, TerminalId};
+        use crate::model::Net;
+        use crate::model::floorplan::CorridorNetGroup;
+        use crate::units::Length;
+
+        let mut engine = Engine::demo()?;
+        let extras = add_unplaced_resistors(&mut engine, 3)?;
+        let [d1, sw1, sw2] = extras[..] else {
+            return Err(missing("3 extra parts"));
+        };
+        let mut proj = engine.project().clone();
+        // Rename parts cleanly so D1 is recognized as an inline ESD part and SW1/SW2 as non-members.
+        for inst in &mut proj.instances {
+            if inst.id == d1 {
+                inst.designator = "D1".into();
+            } else if inst.id == sw1 {
+                inst.designator = "SW1".into();
+            } else if inst.id == sw2 {
+                inst.designator = "SW2".into();
+            }
+        }
+        // Position J1 (R1) on left (x=8, y=20) and U1 (R2) on right (x=44, y=20), both locked.
+        let j1 = proj.placements[0].instance;
+        let u1 = proj.placements[1].instance;
+        for pl in &mut proj.placements {
+            if pl.instance == j1 {
+                pl.position = [8.0, 20.0];
+                pl.locked = true;
+            } else if pl.instance == u1 {
+                pl.position = [44.0, 20.0];
+                pl.locked = true;
+            }
+        }
+        // Reuse an existing net connecting J1 and U1 (or create a fresh net id),
+        // adding D1 inline on USB_D+ while SW1 and SW2 stay unrelated!
+        let usb_net = proj.next_net;
+        proj.next_net += 1;
+        // Remove those terminals from prior nets so each terminal belongs to one net.
+        let usb_eps = vec![
+            Endpoint {
+                instance: j1,
+                terminal: TerminalId(2),
+            },
+            Endpoint {
+                instance: d1,
+                terminal: TerminalId(1),
+            },
+            Endpoint {
+                instance: d1,
+                terminal: TerminalId(2),
+            },
+            Endpoint {
+                instance: u1,
+                terminal: TerminalId(1),
+            },
+        ];
+        for net in &mut proj.nets {
+            net.terminals.retain(|ep| !usb_eps.contains(ep));
+        }
+        proj.nets.retain(|n| !n.terminals.is_empty());
+        let mut sorted_eps = usb_eps;
+        sorted_eps.sort();
+        proj.nets.push(Net {
+            id: usb_net,
+            name: "USB_D+".into(),
+            terminals: sorted_eps,
+        });
+
+        // Add Top-layer USB_D fast-lane corridor along y=20 from x=8 to x=44, width 4 mm (y in [18, 22]).
+        crate::plan::apply_at(
+            &mut proj,
+            0,
+            PlanCommand::CorridorAdd {
+                layer: CopperLayer::Top,
+                name: "USB_D fast lane".into(),
+                net_groups: vec![CorridorNetGroup::Net { net: usb_net }],
+                spine: vec![pt(8.0, 20.0)?, pt(44.0, 20.0)?],
+                width: Length(Nm::from_mm_f64_rounded(4.0)?),
+                start_order: vec![usb_net],
+                end_order: vec![usb_net],
+                reference_layer: None,
+                crossing: Default::default(),
+                fast_lane: true,
+                rationale: None,
+            },
+        )?;
+
+        // Deliberately drop SW1 & SW2 rough positions RIGHT ON the USB_D corridor,
+        // and drop D1 FAR away from the corridor!
+        apply_rough_positions(
+            &mut proj,
+            &[
+                RoughPosition {
+                    instance: sw1,
+                    side: Layer::Top,
+                    position: pnm(22.0, 20.0)?,
+                    rotation: Angle::ZERO,
+                },
+                RoughPosition {
+                    instance: sw2,
+                    side: Layer::Top,
+                    position: pnm(30.0, 20.0)?,
+                    rotation: Angle::ZERO,
+                },
+                RoughPosition {
+                    instance: d1,
+                    side: Layer::Top,
+                    position: pnm(26.0, 34.0)?,
+                    rotation: Angle::ZERO,
+                },
+            ],
+        )?;
+
+        let plan = plan_legal_placement(
+            &proj,
+            &PlaceRequest {
+                instances: vec![d1, sw1, sw2],
+                relocate_unlocked: false,
+                dry_run: false,
+            },
+        )?;
+        assert!(plan.unplaceable.is_empty(), "{:?}", plan.unplaceable);
+
+        let pos_of = |id: Id| -> crate::Result<[f64; 2]> {
+            Ok(plan
+                .placed
+                .iter()
+                .find(|p| p.instance == id)
+                .ok_or_else(|| missing("placed"))?
+                .position
+                .to_mm_f64())
+        };
+        let p_sw1 = pos_of(sw1)?;
+        let p_sw2 = pos_of(sw2)?;
+        let p_d1 = pos_of(d1)?;
+
+        // SW1 & SW2 MUST be completely clear of the y=[18, 22] corridor (including courtyard/pads)!
+        assert!(
+            (p_sw1[1] - 20.0).abs() >= 2.5,
+            "non-member SW1 must not encroach on USB_D corridor (y=20±2): {p_sw1:?}"
+        );
+        assert!(
+            (p_sw2[1] - 20.0).abs() >= 2.5,
+            "non-member SW2 must not encroach on USB_D corridor (y=20±2): {p_sw2:?}"
+        );
+        // D1 (corridor member!) MUST be pulled inline along y≈20 strictly between J1 (x=8) and U1 (x=44)!
+        assert!(
+            (p_d1[1] - 20.0).abs() <= 1.5 && p_d1[0] > 10.0 && p_d1[0] < 42.0,
+            "corridor-member D1 must be placed inline between J1 and U1 along USB_D corridor: {p_d1:?}"
+        );
+
+        // Also verify L5 `sample_placements` respects the same corridor exclusion & attraction!
+        let sampled = crate::plan::sample::sample_placements(
+            &proj,
+            &crate::plan::sample::SamplePlacementsRequest {
+                instances: vec![d1, sw1, sw2],
+                relocate_unlocked: false,
+                batch_size: 32,
+                num_steps: 8,
+                seed: 3,
+            },
+            None,
+        )?;
+        assert!(!sampled.options.is_empty());
+        for opt in &sampled.options {
+            for non_member in [sw1, sw2] {
+                if let Some(p) = opt.plan.placed.iter().find(|r| r.instance == non_member) {
+                    let y = p.position.to_mm_f64()[1];
+                    assert!(
+                        (y - 20.0).abs() >= 2.5,
+                        "sampled option {} placed non-member {} on USB_D corridor: {:?}",
+                        opt.id,
+                        p.designator,
+                        p.position.to_mm_f64()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

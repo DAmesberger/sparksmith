@@ -664,6 +664,12 @@ pub enum Request {
     /// Compute and commit legal board placement from floorplan areas, rough positions and intents.
     #[serde(rename = "plan.place")]
     PlanPlace(plan::PlanPlaceParams),
+    /// Atomically validate and commit explicit verified placement poses from a sampled option.
+    #[serde(rename = "plan.apply_option")]
+    PlanApplyOption(plan::PlanApplyOptionParams),
+    /// Arrange a functional block's members tightly around its anchor without overlap.
+    #[serde(rename = "block.arrange")]
+    BlockArrange(plan::BlockArrangeParams),
     /// Generate deterministic, fork-verified floorplan proposals for fixable bottlenecks.
     #[serde(rename = "plan.suggest")]
     PlanSuggest(plan::PlanSuggestParams),
@@ -795,6 +801,8 @@ declare_requests! {
     NetProfiles "rules.net_profiles" Read "Compute net electrical profiles" [in rules, link, since(4, 3)],
     PlanNotes "plan.notes" Read "Evaluate floorplan notes" [in plan, link, since(1, 1)],
     PlanPlace "plan.place" Edit "Place parts from the floorplan" [in plan, since(1, 1)],
+    PlanApplyOption "plan.apply_option" Edit "Commit a sampled placement option" [in plan, since(1, 4)],
+    BlockArrange "block.arrange" Edit "Arrange a functional block" [in layout, since(5, 8)],
     PlanSuggest "plan.suggest" Read "Suggest floorplan proposals" [in plan, link, since(1, 1)],
     PlanSamplePlacements "plan.sample_placements" Read "Sample flow-matched placement options" [in plan, link, since(1, 3)],
     BomSupplyStatus "bom.supply_status" Read "BOM cost, stock and lifecycle status" [link, since(13, 0)],
@@ -1415,7 +1423,17 @@ impl Request {
             entry!(
                 PlanPlace,
                 "Compute and commit legal board placement from floorplan areas, rough positions and intents.",
-                "Run the deterministic constraint placer over floorplan areas, rough positions and placement intents, honouring courtyards, keepouts, board edges and locked placements. With dry_run: true returns the placement plan without modifying the board; with dry_run: false commits all moves and placements in one undo step and clears placed rough positions.",
+                "Run the deterministic constraint placer over floorplan areas, rough positions and placement intents, honouring courtyards, SMD pads, corridors, keepouts, board edges and locked placements. Pass explicit poses to commit a chosen sampled option atomically; with dry_run: true returns the plan without modifying the board.",
+            ),
+            entry!(
+                PlanApplyOption,
+                "Atomically validate and commit verified placement poses from a sampled option.",
+                "Validate that every submitted pose is unlocked, finite, and free of courtyard or SMD-pad overlaps, then commit all moves and placements in one undo step without re-running rough placement.",
+            ),
+            entry!(
+                BlockArrange,
+                "Arrange a functional block's passives and support parts tightly around its anchor.",
+                "Solve tight, collision-free relative poses for decoupling capacitors, ESD diodes, series resistors, inductors, and support parts around a functional block's anchor and commit them in one undo step.",
             ),
             entry!(
                 PlanSuggest,
@@ -2411,6 +2429,8 @@ impl Session {
             Request::NetProfiles(params) => return self.net_profiles(params),
             Request::PlanNotes(params) => return self.plan_notes(params),
             Request::PlanPlace(params) => return self.plan_place(params),
+            Request::PlanApplyOption(params) => return self.plan_apply_option(params),
+            Request::BlockArrange(params) => return self.block_arrange(params),
             Request::PlanSuggest(_) => return self.plan_suggest(),
             Request::PlanSamplePlacements(params) => return self.plan_sample_placements(params),
             Request::BomSupplyStatus(params) => return self.bom_supply_status(params),

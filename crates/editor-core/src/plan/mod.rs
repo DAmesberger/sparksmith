@@ -9,6 +9,7 @@ pub mod follow;
 pub mod geometry;
 pub mod notes;
 pub mod place;
+pub mod pose_solver;
 pub mod profiles;
 pub mod propose;
 pub mod route_loop;
