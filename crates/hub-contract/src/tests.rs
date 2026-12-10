@@ -1098,6 +1098,23 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
 
     let metrics: TurnMetrics = serde_json::from_slice(vectors::TURN_METRICS)?;
     metrics.check()?;
+    assert_eq!(metrics.erc_errors, None);
+    assert_eq!(metrics.user_steered, None);
+    let mut rich_metrics = metrics.clone();
+    rich_metrics.erc_errors = Some(0);
+    rich_metrics.drc_errors = Some(2);
+    rich_metrics.open_nets = Some(1);
+    rich_metrics.routed_nets = Some(14);
+    rich_metrics.unplaced_components = Some(0);
+    rich_metrics.subagent_count = Some(3);
+    rich_metrics.subagent_decision_chars = Some(1840);
+    rich_metrics.sandbox_winner_applied = Some(true);
+    rich_metrics.user_steered = Some(true);
+    rich_metrics.user_undid = Some(false);
+    rich_metrics.check()?;
+    let rich_json = serde_json::to_string(&rich_metrics)?;
+    let rich_back: TurnMetrics = serde_json::from_str(&rich_json)?;
+    assert_eq!(rich_back, rich_metrics);
     let mut bad_metrics = metrics.clone();
     bad_metrics.stop_reason = Some("user typed free text prompt".into());
     assert!(matches!(bad_metrics.check(), Err(Error::Invalid(_))));

@@ -634,6 +634,15 @@ pub(crate) fn converse_controlled(
     let mut repeated: Option<String> = None;
     // The last round's answering call was refused for its form.
     let mut answer_refused = false;
+    // Ensure X-Sparksmith-Run-Id is always populated on every run step.
+    let effective_run_id = config
+        .harness
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::model::new_harness_run_id);
     // Track 1-based inner LLM round-trip index (`X-Sparksmith-Turn`) across
     // rounds instead of resetting to 1 on every iteration.
     let mut step_turn = config.harness.turn.unwrap_or(0);
@@ -726,6 +735,7 @@ pub(crate) fn converse_controlled(
         }
         step_turn = step_turn.saturating_add(1);
         let mut step_harness = config.harness.clone();
+        step_harness.run_id = Some(effective_run_id.clone());
         step_harness.turn = Some(step_turn);
         backend.set_harness_headers(step_harness);
         let mut request = ModelRequest {

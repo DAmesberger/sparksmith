@@ -285,7 +285,7 @@ pub struct HarnessHeaders {
     pub outcome: Option<String>,
     /// Assistant autonomy mode (`"guided"` or `"autonomous"`, `X-Sparksmith-Autonomy`).
     pub autonomy: Option<String>,
-    /// Opt-in extended beta telemetry (`X-Sparksmith-Extended-Telemetry: 1`).
+    /// Opt-in AI improvement & diagnostics flag (`X-Sparksmith-Extended-Telemetry: 1`).
     /// Always `false` by default and hard-disabled when NDA / EU Sovereign lock is active.
     pub extended_telemetry: bool,
     /// Optional stop reason sent when extended telemetry is opted in

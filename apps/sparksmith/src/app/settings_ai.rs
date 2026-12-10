@@ -982,19 +982,19 @@ impl AiPage {
         kit::section(
             ui,
             "settings-ai-privacy-telemetry",
-            "Privacy & Beta Telemetry",
+            "Privacy & AI Diagnostics",
             false,
             None,
             |ui| {
                 let mut enabled = settings.extended_telemetry;
                 kit::check(
                     ui,
-                    "Extended Beta Telemetry (opt-in, zero prompt text)",
+                    "Help improve Sparksmith AI (opt-in, 30-day max retention)",
                     &mut enabled,
                 );
                 kit::note(
                     ui,
-                    "When enabled, sends prompt-free stop-reason and autonomy diagnostics to ai.sparksmith.io to improve SparkRoute and harness convergence. Always OFF by default and automatically disabled whenever EU Sovereign / NDA project lock is active.",
+                    "Off by default. When enabled, Sparksmith AI may retain your prompts, tool calls, and board diagnostics for up to 30 days to improve routing and harness quality. Automatically disabled on NDA-locked projects.",
                 );
                 if enabled != settings.extended_telemetry {
                     let mut next = settings.clone();

@@ -349,6 +349,36 @@ pub struct TurnMetrics {
     /// Structured stop reason (`converged`, `user_stop`, `user_paused`, `timeout`, `max_steps`, `error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Post-turn ERC error count (optional, zero PII / geometry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erc_errors: Option<u32>,
+    /// Post-turn DRC error count (optional, zero PII / geometry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drc_errors: Option<u32>,
+    /// Post-turn count of routable nets with open airwires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_nets: Option<u32>,
+    /// Post-turn count of fully routed nets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_nets: Option<u32>,
+    /// Post-turn count of schematic instances not yet placed on the PCB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unplaced_components: Option<u32>,
+    /// Number of parallel subagents executed during this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<u32>,
+    /// Total character length of distilled subagent decisions returned to the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_decision_chars: Option<u32>,
+    /// Whether a `board_clone` subagent candidate changeset was applied during this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_winner_applied: Option<bool>,
+    /// Whether the user injected a mid-run steering note during this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_steered: Option<bool>,
+    /// Whether the user undid the previous/current AI turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_undid: Option<bool>,
 }
 
 impl TurnMetrics {

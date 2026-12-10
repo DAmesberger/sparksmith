@@ -187,6 +187,14 @@ pub struct OpenTurn {
     /// on, never this, so the turn never claims that edit (review,
     /// turn ownership).
     own_end: Option<u64>,
+    /// Lightweight per-turn client timings & diagnostics (zero PII / prompt text).
+    pub metrics: sparksmith_assist::turn_metrics::TurnMetricsCollector,
+    /// Provider used for this turn (gates post-turn telemetry strictly to SparksmithAccount).
+    pub provider: Provider,
+    /// Effective AI relay URL for this turn (`None` for BYOK/local/test models).
+    pub telemetry_ai_url: Option<String>,
+    /// Effective registry URL used to look up the Sparksmith account bearer token.
+    pub telemetry_registry_url: Option<String>,
 }
 
 impl OpenTurn {
@@ -199,7 +207,27 @@ impl OpenTurn {
             others: Vec::new(),
             at: (engine.revision(), engine.document().clone()),
             own_end: None,
+            metrics: sparksmith_assist::turn_metrics::TurnMetricsCollector::default(),
+            provider: Provider::OpenAiCompatible,
+            telemetry_ai_url: None,
+            telemetry_registry_url: None,
         }
+    }
+
+    /// Attach run/turn identity and optional Sparksmith AI telemetry target to this turn.
+    pub fn with_telemetry(
+        mut self,
+        run_id: Option<String>,
+        turn: u32,
+        provider: Provider,
+        telemetry_ai_url: Option<String>,
+        telemetry_registry_url: Option<String>,
+    ) -> Self {
+        self.metrics = sparksmith_assist::turn_metrics::TurnMetricsCollector::new(run_id, turn);
+        self.provider = provider;
+        self.telemetry_ai_url = telemetry_ai_url;
+        self.telemetry_registry_url = telemetry_registry_url;
+        self
     }
 
     /// One of the turn's calls ran from `from` (revision and document) to
