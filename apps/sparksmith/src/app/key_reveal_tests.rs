@@ -200,8 +200,20 @@ fn typing_a_tip_dispatches_it() -> TestResult {
         items: ribbon_tips(&registry, Workspace::Pcb, &ribbon, &active, None),
         ..Tips::default()
     };
-    assert_eq!(type_letter(&mut tips, 'q'), TipKey::More);
-    assert!(tips.typed.is_empty(), "no tip starts with Q");
+    let unused = ('a'..='z')
+        .find(|c| {
+            !tips
+                .items
+                .iter()
+                .any(|i| i.tip.to_ascii_lowercase().starts_with(*c))
+        })
+        .ok_or("an unused tip letter")?;
+    assert_eq!(type_letter(&mut tips, unused), TipKey::More);
+    assert!(
+        tips.typed.is_empty(),
+        "no tip starts with {}",
+        unused.to_ascii_uppercase()
+    );
     let TipKey::Pick(item) = type_letter(&mut tips, 'r') else {
         return Err("R picks Route".into());
     };

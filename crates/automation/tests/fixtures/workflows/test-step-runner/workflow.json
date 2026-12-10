@@ -12,8 +12,8 @@
   ],
   "offer_when": [{"attachment": "application/pdf"}],
   "needs": [
-    {"module": "library", "major": 8, "minor": 0},
-    {"module": "generators", "major": 6, "minor": 0},
+    {"module": "library", "major": 9, "minor": 0},
+    {"module": "generators", "major": 7, "minor": 0},
     {"module": "assist", "major": 2, "minor": 0}
   ],
   "reach": {"project": "read", "library": "edit", "generators": "edit", "assist": "edit", "view": "show"},
