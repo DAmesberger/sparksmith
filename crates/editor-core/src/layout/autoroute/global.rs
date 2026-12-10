@@ -10,7 +10,7 @@ use super::connect::{
     net_constraints, open_pair_instance_edges, own_plane_layers, plane_layers_for,
     resolve_corridor_portals,
 };
-use super::floorplan::{FloorplanGuidance, merge_net_prefs};
+use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
 use super::profile::RoutingProfile;
 use super::strategy::{
     CostScheduleAction, L6_NUM_FEATURES, RoutingStrategy, build_l3b_portal_graph, build_l6_state,
@@ -37,6 +37,7 @@ use crate::rules::signal::DiffPairId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Per-net soft preferences in a routing brief.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -158,6 +159,7 @@ pub struct GlobalTask {
     pub start_pad_obj: Option<ObjectRef>,
     pub end_pad_obj: Option<ObjectRef>,
     pub priority: i32,
+    pub tier: RoutingTier,
     pub is_pair: bool,
     pub params: TopoParams,
 }
@@ -352,12 +354,48 @@ pub fn solve_global_with_context_strategy_and_wavefront(
     extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
     extra_via_history: &BTreeMap<u32, f64>,
     strategy: Option<&RoutingStrategy>,
-    mut round_log: Option<&mut Vec<RoundTelemetry>>,
+    round_log: Option<&mut Vec<RoundTelemetry>>,
     wavefront_backend: Option<&dyn WavefrontBackend>,
     force_wavefront: bool,
 ) -> GlobalPlan {
+    solve_global_with_context_strategy_wavefront_and_cancel(
+        project,
+        brief,
+        profile,
+        space,
+        aux,
+        guidance,
+        extra_portal_history,
+        extra_via_history,
+        strategy,
+        round_log,
+        wavefront_backend,
+        force_wavefront,
+        None,
+    )
+}
+
+/// Cancellable variant of [`solve_global_with_context_strategy_and_wavefront`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_context_strategy_wavefront_and_cancel(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
+    extra_via_history: &BTreeMap<u32, f64>,
+    strategy: Option<&RoutingStrategy>,
+    mut round_log: Option<&mut Vec<RoundTelemetry>>,
+    wavefront_backend: Option<&dyn WavefrontBackend>,
+    force_wavefront: bool,
+    cancel: Option<&AtomicBool>,
+) -> GlobalPlan {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let rules = BoardRules::of(project);
     let graph = CopperGraph::of(project);
+    let net_tiers = classify_routing_tiers(project, guidance);
 
     let scope: Option<BTreeSet<Id>> = if brief.nets.is_empty() {
         None
@@ -399,8 +437,7 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         let style = pair::style(project, dp.positive, allowed_layers[0]);
         let envelope = 2.0 * style.width + style.gap;
         let class = layout::net_class(project, dp.positive);
-        let (drill, diam) = project.rules.via_size(class).value;
-        let vpitch = pair::via_pitch(project, [dp.positive, dp.negative], drill, diam, style);
+        let (_, diam) = project.rules.via_size(class).value;
         let planes = plane_layers_for(project, &[dp.positive, dp.negative]);
         let (needs_unbroken_reference, _) = net_reference_requirement(project, dp.positive);
 
@@ -435,12 +472,13 @@ pub fn solve_global_with_context_strategy_and_wavefront(
                 start_pad_obj: None,
                 end_pad_obj: None,
                 priority,
+                tier: RoutingTier::DiffPairOrFastLane,
                 is_pair: true,
                 params: TopoParams {
                     net: dp.positive,
                     pair_nets: Some([dp.positive, dp.negative]),
                     width: envelope,
-                    via_diameter: vpitch + diam,
+                    via_diameter: diam,
                     allowed_layers: allowed_layers.clone(),
                     prefer_layers: prefer_layers.clone(),
                     plane_layers: planes.clone(),
@@ -487,7 +525,11 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         let prefer_layers = merged.prefer_layers;
         let corridor_names = merged.corridor;
         let priority = merged.priority;
-        let via_cost = merged.via_cost;
+        let via_cost = merged.via_cost.max(8.0);
+        let tier = net_tiers
+            .get(&net)
+            .copied()
+            .unwrap_or(RoutingTier::GlobalSignal);
         let corridor_portals = resolve_corridor_portals(space, &corridor_names);
         let planes = plane_layers_for(project, &[net]);
         let (needs_unbroken_reference, _) = net_reference_requirement(project, net);
@@ -524,6 +566,7 @@ pub fn solve_global_with_context_strategy_and_wavefront(
             start_pad_obj,
             end_pad_obj,
             priority,
+            tier,
             is_pair: false,
             params: TopoParams {
                 net,
@@ -549,9 +592,10 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         });
     }
 
-    // Deterministic initial ordering: pairs first, then optional L3a learned
-    // quantized score (when loaded), then descending priority (fast lanes
-    // before buses before normal nets), then ascending length.
+    // Deterministic hierarchical staged ordering:
+    // Tier 0 (DiffPairs -> FastLanes) -> Tier 1 (IntraBlock) ->
+    // Tier 2 (IntraArea) -> Tier 3 (GlobalSignal), then optional L3a score,
+    // descending priority, ascending length.
     let mut order: Vec<usize> = (0..tasks.len()).collect();
     if let Some(l3a) = strategy.and_then(|s| s.l3a.as_ref()) {
         let feats = extract_l3a_features(&tasks, space, project.board_size);
@@ -559,8 +603,9 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            tb.is_pair
-                .cmp(&ta.is_pair)
+            ta.tier
+                .cmp(&tb.tier)
+                .then(tb.is_pair.cmp(&ta.is_pair))
                 .then(keys[b].cmp(&keys[a]))
                 .then(tb.priority.cmp(&ta.priority))
                 .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
@@ -571,8 +616,9 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            tb.is_pair
-                .cmp(&ta.is_pair)
+            ta.tier
+                .cmp(&tb.tier)
+                .then(tb.is_pair.cmp(&ta.is_pair))
                 .then(tb.priority.cmp(&ta.priority))
                 .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
                 .then(ta.net.cmp(&tb.net))
@@ -595,12 +641,19 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         };
     }
 
-    // Precompute per-task floorplan portal multipliers once before negotiation.
+    // Precompute per-task floorplan portal multipliers & `Forbid` corridor bans once before negotiation.
     let mut task_multipliers: Vec<Vec<Vec<f64>>> = tasks
         .iter()
         .map(|task| match task.params.pair_nets {
             Some(pair_nets) => guidance.portal_multipliers_for(&pair_nets),
             None => guidance.portal_multipliers_for(&[task.net]),
+        })
+        .collect();
+    let mut task_forbidden: Vec<BTreeSet<(CopperLayer, u32)>> = tasks
+        .iter()
+        .map(|task| match task.params.pair_nets {
+            Some(pair_nets) => guidance.forbidden_portals_for(&pair_nets),
+            None => guidance.forbidden_portals_for(&[task.net]),
         })
         .collect();
 
@@ -712,8 +765,12 @@ pub fn solve_global_with_context_strategy_and_wavefront(
     let mut total_rounds = 0usize;
     let mut priority_retries = 0usize;
     let mut converged = false;
+    let mut promoted_already: BTreeSet<usize> = BTreeSet::new();
 
     for p_try in 0..=profile.max_priority_retries {
+        if is_cancelled() {
+            break;
+        }
         if p_try > 0 {
             priority_retries = p_try;
         }
@@ -731,6 +788,9 @@ pub fn solve_global_with_context_strategy_and_wavefront(
         let mut prev_overuse_delta = 0i64;
 
         for round in 0..max_rounds {
+            if is_cancelled() {
+                break;
+            }
             total_rounds += 1;
             let l6_state = build_l6_state(
                 round,
@@ -783,6 +843,9 @@ pub fn solve_global_with_context_strategy_and_wavefront(
             current_cuts.clear();
 
             for &tid in &order {
+                if is_cancelled() {
+                    break;
+                }
                 let task = &tasks[tid];
                 // Rip up ONLY `tid`'s previous portals & vias from the incremental table.
                 if let Some(prev_path) = current_paths.remove(&tid) {
@@ -797,9 +860,12 @@ pub fn solve_global_with_context_strategy_and_wavefront(
                     );
                 }
                 let multipliers = std::mem::take(&mut task_multipliers[tid]);
+                let forbidden_portals = std::mem::take(&mut task_forbidden[tid]);
                 let pricing = PortalPricing {
                     penalties: std::mem::take(&mut demand.portal_penalties),
                     multipliers,
+                    forbidden_portals,
+                    via_cost_override: None,
                     via_pricing: ViaSitePricing {
                         penalties: std::mem::take(&mut demand.via_penalties),
                     },
@@ -821,6 +887,7 @@ pub fn solve_global_with_context_strategy_and_wavefront(
                 demand.portal_penalties = pricing.penalties;
                 demand.via_penalties = pricing.via_pricing.penalties;
                 task_multipliers[tid] = pricing.multipliers;
+                task_forbidden[tid] = pricing.forbidden_portals;
                 match outcome {
                     TopoOutcome::Found(tp) => {
                         demand.add_path(
@@ -895,31 +962,58 @@ pub fn solve_global_with_context_strategy_and_wavefront(
             }
         }
 
-        if converged {
+        if converged || is_cancelled() {
             break;
         }
-        // Priority-search retry: promote the first non-pair task involved in
-        // an overused portal/via or blockage to the front (right after pairs).
+        // Priority-search retry: promote the next not-yet-promoted non-pair
+        // task involved in an overused portal/via or blockage to the front
+        // (right after Tier 0 pairs), avoiding stalling when the first
+        // overused task is already at `first_non_pair`!
         let first_non_pair = order
             .iter()
             .position(|&tid| !tasks[tid].is_pair)
             .unwrap_or(order.len());
+        let candidate_pos = |tid: usize| -> Option<usize> {
+            order
+                .iter()
+                .position(|&t| t == tid)
+                .filter(|&pos| pos > first_non_pair)
+        };
         let promote = last_overused_tasks
             .iter()
             .copied()
-            .find(|&tid| !tasks[tid].is_pair)
+            .find(|&tid| {
+                !tasks[tid].is_pair
+                    && !promoted_already.contains(&tid)
+                    && candidate_pos(tid).is_some()
+            })
             .or_else(|| {
-                order
+                order.iter().copied().find(|&tid| {
+                    !tasks[tid].is_pair
+                        && !current_paths.contains_key(&tid)
+                        && !promoted_already.contains(&tid)
+                        && candidate_pos(tid).is_some()
+                })
+            })
+            .or_else(|| {
+                last_overused_tasks
                     .iter()
                     .copied()
-                    .find(|&tid| !tasks[tid].is_pair && !current_paths.contains_key(&tid))
+                    .find(|&tid| !tasks[tid].is_pair && candidate_pos(tid).is_some())
+            })
+            .or_else(|| {
+                order.iter().copied().find(|&tid| {
+                    !tasks[tid].is_pair
+                        && !current_paths.contains_key(&tid)
+                        && candidate_pos(tid).is_some()
+                })
             });
         if let Some(target_tid) = promote
-            && let Some(pos) = order.iter().position(|&t| t == target_tid)
-            && pos > first_non_pair
+            && let Some(pos) = candidate_pos(target_tid)
         {
             let elem = order.remove(pos);
             order.insert(first_non_pair, elem);
+            promoted_already.insert(target_tid);
         } else {
             break;
         }
@@ -1196,8 +1290,11 @@ impl IncrementalDemand {
             let Some(p) = space.layers.get(li).and_then(|ls| ls.portals.get(pid)) else {
                 continue;
             };
+            if p.is_constraint {
+                continue;
+            }
             let demand = self.portal_demand_mm[li][pid];
-            if demand > p.clear_width_mm {
+            if demand.is_finite() && demand > p.clear_width_mm {
                 overused_portals += 1;
                 let overuse = demand - p.clear_width_mm;
                 self.portal_history[li][pid] += history_increment * (1.0 + overuse);
@@ -1245,7 +1342,15 @@ impl IncrementalDemand {
             let Some(p) = ls.portals.get(pid) else {
                 continue;
             };
-            let demand = self.portal_demand_mm[li][pid];
+            if p.is_constraint {
+                continue;
+            }
+            let raw_demand = self.portal_demand_mm[li][pid];
+            let demand = if raw_demand.is_finite() {
+                raw_demand
+            } else {
+                users.iter().map(|u| u.2).sum()
+            };
             if demand <= p.clear_width_mm {
                 continue;
             }

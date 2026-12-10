@@ -120,16 +120,24 @@ impl ViaSitePricing {
 }
 
 /// Optional per-portal extra cost, soft multipliers, via-site congestion
-/// pricing, and overuse permission used by PathFinder global routing (Slice
-/// A4a/A4c) and floorplan guidance.
+/// pricing, hard corridor bans, fast-lane via cost override, and overuse
+/// permission used by PathFinder global routing (Slice A4a/A4c) and floorplan
+/// guidance.
 #[derive(Clone, Debug, Default)]
 pub struct PortalPricing {
     /// Additional additive cost penalty per `(layer_idx, portal_id)`.
     pub penalties: Vec<Vec<f64>>,
     /// Per-portal multiplicative cost factor per `(layer_idx, portal_id)`
     /// (`1.0` when unset; `< 1.0` discounts floorplan corridors/areas, `> 1.0`
-    /// softly deters crossing Quiet/KeepClear/Isolation areas for non-members).
+    /// softly deters crossing Quiet/KeepClear/Isolation areas or non-member
+    /// corridors).
     pub multipliers: Vec<Vec<f64>>,
+    /// Hard-banned portals `(layer, portal_id)` (e.g. `CrossingPolicy::Forbid`
+    /// floorplan corridors for non-member nets on the corridor's layer).
+    pub forbidden_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Optional elevated via cost (mm) carried from floorplan fast-lane hints
+    /// all the way into detailed realization.
+    pub via_cost_override: Option<f64>,
     /// PathFinder v2 via-site congestion penalties (present + history).
     pub via_pricing: ViaSitePricing,
     /// When true, portals with `clear_width_mm > 0` may be crossed even if
@@ -139,6 +147,10 @@ pub struct PortalPricing {
 }
 
 impl PortalPricing {
+    pub fn is_forbidden(&self, layer: CopperLayer, portal_id: u32) -> bool {
+        self.forbidden_portals.contains(&(layer, portal_id))
+    }
+
     pub fn penalty(&self, layer_idx: usize, portal_id: u32) -> f64 {
         self.penalties
             .get(layer_idx)
@@ -534,7 +546,7 @@ pub fn find_path(
         .iter()
         .map(|l| vec![Vec::new(); l.regions.len()])
         .collect();
-    let mut parent: BTreeMap<NodeKey, (ParentEdge, Point)> = BTreeMap::new();
+    let mut parent: BTreeMap<NodeKey, (ParentEdge, Point, Option<Point>)> = BTreeMap::new();
     let mut heap: BinaryHeap<Reverse<(u64, u64, NodeKey)>> = BinaryHeap::new();
 
     for &(key, pt) in &start_nodes {
@@ -557,7 +569,7 @@ pub fn find_path(
             entries.retain(|&(v, old)| !(v >= key.vias && old >= g - 1e-9));
             entries.push((key.vias, g));
         }
-        parent.insert(key, (ParentEdge::Start, pt));
+        parent.insert(key, (ParentEdge::Start, pt, None));
         heap.push(Reverse((cost_key(g + h), cost_key(g), key)));
     }
 
@@ -581,7 +593,7 @@ pub fn find_path(
             continue;
         }
         if goal_regions.contains(&(cur.layer_idx, cur.region)) {
-            let cur_pt = parent.get(&cur).map_or(start, |(_, p)| *p);
+            let cur_pt = parent.get(&cur).map_or(start, |(_, p, _)| *p);
             let final_g = cur_g + euclid(cur_pt, end);
             goal_reached = Some((cur, final_g));
             break;
@@ -596,7 +608,9 @@ pub fn find_path(
         let Some(reg) = ls.regions.get(cur.region as usize) else {
             continue;
         };
-        let cur_pt = parent.get(&cur).map_or(reg.centroid, |(_, p)| *p);
+        let (cur_pt, cur_in_dir) = parent
+            .get(&cur)
+            .map_or((reg.centroid, None), |(_, p, d)| (*p, *d));
         let l_factor = params.layer_factor(ls.layer);
 
         // 1. Same-layer portal transitions.
@@ -613,6 +627,19 @@ pub fn find_path(
             if !portal_passable(ls, portal, rules, params, pricing.allow_overuse) {
                 continue;
             }
+            if pricing.is_forbidden(ls.layer, pid) {
+                // Exempt portals directly touching this net's own start/end pad
+                // so a pad situated on a corridor boundary is never trapped.
+                let touches_endpoint = [portal.obs_a, portal.obs_b].into_iter().any(|oi| {
+                    ls.obstacles.get(oi as usize).is_some_and(|o| {
+                        (start_pad.is_some() && o.object == start_pad)
+                            || (end_pad.is_some() && o.object == end_pad)
+                    })
+                });
+                if !touches_endpoint {
+                    continue;
+                }
+            }
             let crosses_split = aux.portal_crosses_split(cur.layer_idx, pid);
             let over_gap = aux.portal_over_gap(cur.layer_idx, pid);
             if params.needs_unbroken_reference && (crosses_split || over_gap) {
@@ -626,18 +653,52 @@ pub fn find_path(
                 1.0
             };
             let mult = pricing.multiplier(cur.layer_idx, pid);
-            let portal_scale = if corr < 1.0 && mult < 1.0 {
+            let base_portal_scale = if corr < 1.0 && mult < 1.0 {
                 corr.min(mult)
             } else {
                 corr * mult
+            };
+            // Under-IC / thermal-pad keep-clear soft penalty (5.0x for foreign nets).
+            let ic_mult =
+                space.ic_keep_clear_multiplier(cur.layer_idx, pid, params.net, params.pair_nets);
+            let portal_scale = if base_portal_scale < 1.0 {
+                base_portal_scale
+            } else {
+                base_portal_scale.max(ic_mult)
+            };
+            // Preferred H/V direction bias per layer (even=Horizontal, odd=Vertical:
+            // 1.0x along preferred axis, 1.28x cross-axis; disabled inside explicit corridors).
+            let dx = mid[0] - cur_pt[0];
+            let dy = mid[1] - cur_pt[1];
+            let d2 = dx * dx + dy * dy;
+            let axis_factor = if portal_scale < 1.0 || d2 <= 1e-9 {
+                1.0
+            } else {
+                let cross_ratio = if cur.layer_idx.is_multiple_of(2) {
+                    (dy * dy) / d2
+                } else {
+                    (dx * dx) / d2
+                };
+                1.0 + 0.28 * cross_ratio
+            };
+            // Per-bend turn penalty (0.6 mm for turns > ~32 deg) to promote crisp straight runs.
+            let out_dir = if d2 > 1e-9 {
+                let inv = 1.0 / d2.sqrt();
+                Some([dx * inv, dy * inv])
+            } else {
+                cur_in_dir
+            };
+            let bend_pen = match (cur_in_dir, out_dir) {
+                (Some(in_d), Some(od)) if in_d[0] * od[0] + in_d[1] * od[1] < 0.85 => 0.6,
+                _ => 0.0,
             };
             let split_pen = if crosses_split && params.plane_split_penalty.is_finite() {
                 params.plane_split_penalty.max(0.0)
             } else {
                 0.0
             };
-            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen;
-            let next_g = cur_g + step_dist * l_factor * portal_scale + congestion;
+            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen + bend_pen;
+            let next_g = cur_g + step_dist * l_factor * portal_scale * axis_factor + congestion;
             let next_key = NodeKey {
                 layer_idx: cur.layer_idx,
                 region: next_reg,
@@ -663,6 +724,7 @@ pub fn find_path(
                             portal: pid,
                         },
                         mid,
+                        out_dir,
                     ),
                 );
                 let h = euclid(mid, end) * h_scale;
@@ -728,6 +790,7 @@ pub fn find_path(
                                     via_idx: vi,
                                 },
                                 site.position,
+                                None,
                             ),
                         );
                         let h = euclid(site.position, end) * h_scale;
@@ -755,7 +818,7 @@ pub fn find_path(
     // Reconstruct path in forward order.
     let mut chain: Vec<(NodeKey, ParentEdge)> = Vec::new();
     let mut cursor = end_key;
-    while let Some(&(edge, _)) = parent.get(&cursor) {
+    while let Some(&(edge, _, _)) = parent.get(&cursor) {
         chain.push((cursor, edge));
         match edge {
             ParentEdge::Start => break,

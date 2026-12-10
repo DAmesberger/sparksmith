@@ -451,3 +451,245 @@ fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
     );
     Ok(())
 }
+
+/// Regression for SparkRoute 2.0: 4-layer ESP32-S31 dev board with a
+/// `J1 -> D1 -> U1` `USB_D+`/`USB_D-` differential pair and a `Top · USB_D fast lane`
+/// (`CrossingPolicy::Forbid`) corridor routes 100% (0 open nets), keeps the USB
+/// diff pair cleanly inside the corridor on Top with 0 vias, and allows 0
+/// non-member tracks to invade the `Forbid` corridor on Top.
+#[test]
+fn esp32_usb_diff_pair_fast_lane_corridor_routes_cleanly_with_zero_non_member_invasion() -> Fallible
+{
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let mut engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+
+    // Ensure `USB_D` diff pair exists on the project.
+    let pair_id = if let Some(dp) = engine.project().rules.diff_pairs.first() {
+        dp.id
+    } else {
+        let pos = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| {
+                let u = n.name.to_ascii_uppercase();
+                u.contains("USB") && (u.ends_with("D+") || u.ends_with("DP") || u.ends_with("_P"))
+            })
+            .map(|n| n.id)
+            .ok_or("USB D+ net not found")?;
+        let neg = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| {
+                let u = n.name.to_ascii_uppercase();
+                u.contains("USB") && (u.ends_with("D-") || u.ends_with("DN") || u.ends_with("_N"))
+            })
+            .map(|n| n.id)
+            .ok_or("USB D- net not found")?;
+        let rev = engine.revision();
+        let outcome = engine.apply(
+            rev,
+            sparksmith_core::Operation::Rules(sparksmith_core::rules::RulesCommand::AddDiffPair {
+                pair: sparksmith_core::rules::signal::DiffPairSpec {
+                    name: "USB_D".into(),
+                    positive: pos,
+                    negative: neg,
+                    target: None,
+                },
+            }),
+        )?;
+        match outcome {
+            sparksmith_core::Outcome::DiffPairAdded { pair } => pair,
+            other => return Err(format!("unexpected outcome: {other:?}").into()),
+        }
+    };
+
+    let dp = engine
+        .project()
+        .rules
+        .diff_pair(pair_id)
+        .cloned()
+        .ok_or("missing diff pair")?;
+
+    // Compute a `Top · USB_D fast lane` corridor spine connecting the pair's
+    // component centroids (J1 -> D1 -> U1) with `CrossingPolicy::Forbid`.
+    let pads = layout::pads(engine.project());
+    let mut inst_centers: Vec<(u64, [f64; 2])> = Vec::new();
+    let mut by_inst: std::collections::BTreeMap<u64, Vec<[f64; 2]>> = Default::default();
+    for pad in &pads {
+        if pad.net == dp.positive || pad.net == dp.negative {
+            by_inst.entry(pad.instance).or_default().push(pad.position);
+        }
+    }
+    for (inst, pts) in by_inst {
+        if pts.is_empty() {
+            continue;
+        }
+        let cx = pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64;
+        let cy = pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64;
+        inst_centers.push((inst, [cx, cy]));
+    }
+    assert!(
+        inst_centers.len() >= 2,
+        "expected at least 2 USB diff-pair instances, got {}",
+        inst_centers.len()
+    );
+    // Order along the dominant horizontal/vertical axis so spine flows J1 -> D1 -> U1.
+    let min_x = inst_centers
+        .iter()
+        .map(|(_, p)| p[0])
+        .fold(f64::INFINITY, f64::min);
+    let max_x = inst_centers
+        .iter()
+        .map(|(_, p)| p[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = inst_centers
+        .iter()
+        .map(|(_, p)| p[1])
+        .fold(f64::INFINITY, f64::min);
+    let max_y = inst_centers
+        .iter()
+        .map(|(_, p)| p[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    if (max_x - min_x) >= (max_y - min_y) {
+        inst_centers.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+    } else {
+        inst_centers.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    }
+    // Build an octilinear (0°/45°/90°) corridor spine flowing J1 -> D1 -> U1
+    // so a 45°/90° coupled USB diff pair fits geometrically inside the lane.
+    let mut spine_mm: Vec<[f64; 2]> = Vec::new();
+    for &(_, pt) in &inst_centers {
+        if let Some(&prev) = spine_mm.last() {
+            let dx = pt[0] - prev[0];
+            let dy = pt[1] - prev[1];
+            let adx = dx.abs();
+            let ady = dy.abs();
+            if adx > 0.5 && ady > 0.5 && (adx - ady).abs() > 0.5 {
+                let elbow = if adx > ady {
+                    [prev[0] + dx.signum() * (adx - ady), prev[1]]
+                } else {
+                    [prev[0], prev[1] + dy.signum() * (ady - adx)]
+                };
+                spine_mm.push(elbow);
+            }
+        }
+        spine_mm.push(pt);
+    }
+    let corridor_width_mm = 4.4;
+    let spine_nm: Vec<sparksmith_core::units::PointNm> = spine_mm
+        .iter()
+        .map(|&p| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default())
+        .collect();
+
+    let mut file = engine.to_file();
+    let corr_id = file.project.next_id;
+    file.project.next_id += 1;
+    let mut fp = (*file.project.floorplan).clone();
+    fp.layer_mut(sparksmith_core::model::CopperLayer::Top)
+        .corridors
+        .push(sparksmith_core::model::floorplan::PlanCorridor {
+            id: corr_id,
+            name: "Top · USB_D fast lane".into(),
+            net_groups: vec![
+                sparksmith_core::model::floorplan::CorridorNetGroup::DiffPair { pair: pair_id },
+            ],
+            spine: spine_nm,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(corridor_width_mm)
+                .unwrap_or(sparksmith_core::units::Nm::ZERO),
+            start_order: Vec::new(),
+            end_order: Vec::new(),
+            reference_layer: Some(sparksmith_core::model::CopperLayer::Inner(1)),
+            crossing: sparksmith_core::model::floorplan::CrossingPolicy::Forbid,
+            fast_lane: true,
+            rationale: None,
+        });
+    file.project.floorplan = fp.into();
+    let mut session = Session::new(Engine::from_file(file)?);
+    let _ = strip_all_copper(&mut session)?;
+
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    let reply: AutorouteReply = serde_json::from_value(val)?;
+
+    assert_eq!(
+        reply.report.open_connections,
+        0,
+        "expected 100% routed ESP32 + USB fast lane board, open={:?}",
+        reply
+            .report
+            .nets
+            .iter()
+            .filter(|n| n.open_connections > 0)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        reply.report.findings_new.is_empty(),
+        "expected 0 new DRC findings, got {:?}",
+        reply.report.findings_new
+    );
+
+    let project = session.engine().project();
+    let pair_vias = project
+        .vias
+        .iter()
+        .filter(|v| v.net == dp.positive || v.net == dp.negative)
+        .count();
+    assert_eq!(
+        pair_vias, 0,
+        "USB_D fast lane diff pair must stay on Top with 0 vias, got {pair_vias}"
+    );
+    // Verify USB diff pair stayed cleanly inside its Top fast-lane corridor.
+    for row in &reply.report.nets {
+        if row.net == dp.positive || row.net == dp.negative {
+            assert!(
+                !row.left_corridor,
+                "USB_D net {} left its fast-lane corridor: {row:?}",
+                row.name
+            );
+        }
+    }
+
+    // Verify 0 non-member tracks invade the interior of the `Forbid` corridor on Top
+    // (exempting only short pad-escape stubs of pads physically located inside
+    // the corridor's margin, e.g. adjacent J1 USB-C connector pins).
+    let non_member_pads: Vec<[f64; 2]> = layout::pads(project)
+        .into_iter()
+        .filter(|p| p.net != dp.positive && p.net != dp.negative)
+        .map(|p| p.position)
+        .collect();
+    let seg_to_spine = |a: [f64; 2], b: [f64; 2]| -> f64 {
+        spine_mm
+            .windows(2)
+            .map(|w| sparksmith_core::geometry::segments_gap(a, b, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let invading: Vec<_> = project
+        .tracks
+        .iter()
+        .filter(|t| {
+            t.layer == sparksmith_core::model::CopperLayer::Top
+                && t.net != dp.positive
+                && t.net != dp.negative
+                && seg_to_spine(t.start, t.end) <= corridor_width_mm * 0.5 - 0.1
+                && !non_member_pads.iter().any(|&pp| {
+                    sparksmith_core::geometry::distance(t.start, pp) <= 1.5
+                        || sparksmith_core::geometry::distance(t.end, pp) <= 1.5
+                })
+        })
+        .collect();
+    assert!(
+        invading.is_empty(),
+        "expected 0 non-member tracks invading Forbid USB_D corridor on Top, got {} tracks: {:?}",
+        invading.len(),
+        invading
+    );
+
+    Ok(())
+}

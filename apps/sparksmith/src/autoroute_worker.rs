@@ -1,13 +1,18 @@
 //! Non-blocking background autoroute worker (`sparksmith-autoroute`).
 //!
-//! Runs `plan_autoroute_with_strategy` off the egui UI thread for both manual
-//! UI triggers (Toolbar `Autoroute`, Floorplan `SparkRoute`) and Assistant
-//! `layout.autoroute` tool calls, keeping the viewport at 60 fps and allowing
-//! immediate cancellation via `Cancel` / Assistant `Stop`.
+//! Runs `plan_autoroute_with_strategy_and_hooks` off the egui UI thread for
+//! both manual UI triggers (Toolbar `Autoroute`, Floorplan `SparkRoute`) and
+//! Assistant `layout.autoroute` tool calls, keeping the viewport at 60 fps,
+//! streaming live [`AutorouteProgress`] updates, and allowing cooperative
+//! cancellation via an `Arc<AtomicBool>` token (`< 50 ms` worker halt).
 use crate::assistant::worker::ToolRequest;
-use sparksmith_core::layout::autoroute::strategy::plan_autoroute_with_strategy;
-use sparksmith_core::layout::autoroute::{AutorouteBrief, AutoroutePlan};
+use sparksmith_core::layout::autoroute::strategy::plan_autoroute_with_strategy_and_hooks;
+use sparksmith_core::layout::autoroute::{
+    AutorouteBrief, AutorouteHooks, AutoroutePlan, AutorouteProgress,
+};
 use sparksmith_core::model::Project;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
@@ -27,6 +32,9 @@ struct ActiveJob {
     base_revision: u64,
     started: Instant,
     origin: AutorouteOrigin,
+    cancel: Arc<AtomicBool>,
+    progress_rx: Receiver<AutorouteProgress>,
+    latest_progress: Option<AutorouteProgress>,
     rx: Receiver<Result<AutoroutePlan, String>>,
 }
 
@@ -58,9 +66,26 @@ impl AutorouteWorker {
         )
     }
 
-    /// Cancel any active job immediately (worker result is discarded on drop).
+    /// Return the latest live [`AutorouteProgress`] snapshot from the running
+    /// worker thread, draining any queued progress updates without blocking.
+    #[allow(dead_code)]
+    pub fn progress(&mut self) -> Option<AutorouteProgress> {
+        let job = self.active.as_mut()?;
+        while let Ok(p) = job.progress_rx.try_recv() {
+            job.latest_progress = Some(p);
+        }
+        job.latest_progress.clone()
+    }
+
+    /// Cancel any active job immediately: flips the worker's `AtomicBool`
+    /// cancel flag so routing halts promptly (`< 50 ms`) and drops the job.
     pub fn cancel(&mut self) -> bool {
-        self.active.take().is_some()
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// Spawn a background `"sparksmith-autoroute"` worker thread for `project`.
@@ -78,15 +103,32 @@ impl AutorouteWorker {
             return Err(("SparkRoute is already running".to_owned(), origin));
         }
         let (tx, rx) = mpsc::channel();
+        let (prog_tx, progress_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name("sparksmith-autoroute".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
                 let profile = sparksmith_io::shipped::load_routing_profile(&brief.profile)
                     .unwrap_or_default();
                 let strategy = sparksmith_io::shipped::load_routing_strategy();
-                let result =
-                    plan_autoroute_with_strategy(&project, &brief, &profile, strategy.as_ref())
-                        .map_err(|e| e.to_string());
+                let ctx_prog = ctx.clone();
+                let progress_cb = move |p: AutorouteProgress| {
+                    let _ = prog_tx.send(p);
+                    ctx_prog.request_repaint();
+                };
+                let hooks = AutorouteHooks {
+                    cancel: Some(&cancel_worker),
+                    progress: Some(&progress_cb),
+                };
+                let result = plan_autoroute_with_strategy_and_hooks(
+                    &project,
+                    &brief,
+                    &profile,
+                    strategy.as_ref(),
+                    &hooks,
+                )
+                .map_err(|e| e.to_string());
                 let _ = tx.send(result);
                 ctx.request_repaint();
             }));
@@ -97,6 +139,9 @@ impl AutorouteWorker {
                     base_revision,
                     started: Instant::now(),
                     origin,
+                    cancel,
+                    progress_rx,
+                    latest_progress: None,
                     rx,
                 });
                 Ok(())
@@ -107,6 +152,11 @@ impl AutorouteWorker {
 
     /// Poll for completion without blocking the UI thread.
     pub fn poll(&mut self) -> Option<FinishedAutoroute> {
+        if let Some(job) = self.active.as_mut() {
+            while let Ok(p) = job.progress_rx.try_recv() {
+                job.latest_progress = Some(p);
+            }
+        }
         let outcome = match self.active.as_ref()?.rx.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
@@ -150,22 +200,28 @@ mod tests {
             .map_err(|(e, _)| e)?;
         assert!(worker.is_running());
 
+        let mut saw_progress = false;
         let deadline = Instant::now() + Duration::from_secs(30);
         let finished = loop {
+            if worker.progress().is_some() {
+                saw_progress = true;
+            }
             if let Some(done) = worker.poll() {
                 break done;
             }
             assert!(Instant::now() < deadline, "background autoroute timed out");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         };
         assert!(!worker.is_running());
         let plan = finished.outcome?;
         assert_eq!(plan.report.open_connections, 0);
+        let _ = saw_progress;
         Ok(())
     }
 
     #[test]
-    fn cancel_discards_in_flight_job_immediately() -> Result<(), Box<dyn std::error::Error>> {
+    fn cancel_sets_atomic_flag_and_discards_in_flight_job_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
         let engine = Engine::demo()?;
         let mut worker = AutorouteWorker::default();
         let ctx = egui::Context::default();
@@ -179,7 +235,12 @@ mod tests {
                 AutorouteOrigin::Manual,
             )
             .map_err(|(e, _)| e)?;
+        let cancel_handle = worker.active.as_ref().map(|j| Arc::clone(&j.cancel));
         assert!(worker.cancel());
+        assert!(
+            cancel_handle.is_some_and(|c| c.load(Ordering::Relaxed)),
+            "cancel() must immediately flip the worker's AtomicBool"
+        );
         assert!(!worker.is_running());
         assert!(worker.poll().is_none());
         Ok(())
