@@ -347,7 +347,8 @@ impl HubPartPublishWindow {
             .name("sparksmith-hub-part-publish".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
                 let result = (|| -> Result<String, String> {
-                    let engine = Engine::from_file(EditorFile::from_document(&document))
+                    let dk = document.project.stackup.dk_estimates.0.clone();
+                    let engine = Engine::from_file_with(EditorFile::from_document(&document), &dk)
                         .map_err(|e| crate::refusal::shown_error(&e))?;
                     let mut params = params;
                     params.expected_revision = engine.revision();
