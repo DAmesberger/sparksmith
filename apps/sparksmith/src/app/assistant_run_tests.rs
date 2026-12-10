@@ -264,7 +264,7 @@ fn a_dropped_datasheet_runs_in_the_chat_and_undoes_as_one_step() -> Fallible {
         assert!(told, "{:?}", ax.app.assistant.history);
         assert!(ax.app.assistant.notes.is_empty());
         // One undo takes the whole run back: drafts, pins and all.
-        ax.button("Undo run")?;
+        ax.chat_button("Undo run")?;
         ax.settle();
         assert_eq!((drafts(&ax), undo_line(&ax)), before);
     }
