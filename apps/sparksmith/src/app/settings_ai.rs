@@ -236,8 +236,8 @@ fn system_check(
     let key = match typed {
         Some(key) => Some(key),
         None if setting.provider == Wire::SparksmithAccount => {
-            keys::account_token_get(sparksmith_io::settings::DEFAULT_REGISTRY_URL)
-                .map_err(|e| e.to_string())?
+            let hub_url = sparksmith_io::settings::effective_registry_url("");
+            keys::account_token_get(&hub_url).map_err(|e| e.to_string())?
         }
         None if endpoint.check_key_allowed().is_ok() => {
             KeySource::Keychain.resolve(&endpoint).ok().flatten()
@@ -682,7 +682,7 @@ struct AccountSnapshot {
 impl Default for AccountSnapshot {
     fn default() -> Self {
         Self {
-            registry_url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+            registry_url: sparksmith_io::settings::effective_registry_url(""),
             view: None,
             may_sign_in: true,
         }

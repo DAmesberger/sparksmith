@@ -15,7 +15,7 @@ use sparksmith_hub_contract::status::{ErrorBody, codes};
 /// Default base URL of the Sparksmith built-in AI relay.
 pub const SPARKSMITH_AI_BASE_URL: &str = "https://ai.sparksmith.io/v1";
 /// Default model selected by the relay when the client asks for built-in AI.
-pub const SPARKSMITH_AI_MODEL: &str = "zai-org/GLM-5.3";
+pub const SPARKSMITH_AI_MODEL: &str = "auto";
 /// Optional environment override for the built-in AI relay URL (staging/testing).
 pub const SPARKSMITH_AI_URL_ENV: &str = "SPARKSMITH_AI_URL";
 /// Declared context window of the built-in relay's default model.

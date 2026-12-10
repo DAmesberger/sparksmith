@@ -431,7 +431,7 @@ impl Default for Assistant {
             balance_loading: false,
             balance_error: None,
             balance_popover_open: false,
-            mission_stages_open: true,
+            mission_stages_open: false,
         }
     }
 }

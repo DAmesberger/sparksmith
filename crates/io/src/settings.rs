@@ -58,6 +58,35 @@ pub const MAX_REGISTRY_URL: usize = 256;
 /// registry. A registry on this machine (development) is set there as the
 /// URL, never shipped as the default.
 pub const DEFAULT_REGISTRY_URL: &str = "https://hub.sparksmith.io";
+/// Optional environment override for the Sparksmith Hub base URL (local
+/// staging / automated test harnesses, e.g. `http://127.0.0.1:8080`).
+pub const HUB_URL_ENV: &str = "SPARKSMITH_HUB_URL";
+
+/// Validated `SPARKSMITH_HUB_URL` override when set outside unit tests.
+pub fn hub_url_override() -> Option<String> {
+    #[cfg(not(test))]
+    if let Ok(raw) = std::env::var(HUB_URL_ENV) {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && check_registry_url(trimmed).is_ok() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Effective Hub registry base URL: honors `SPARKSMITH_HUB_URL` when set to a
+/// valid registry URL, else `configured` (falling back to [`DEFAULT_REGISTRY_URL`]).
+pub fn effective_registry_url(configured: &str) -> String {
+    if let Some(env_url) = hub_url_override() {
+        return env_url;
+    }
+    let trimmed = configured.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        DEFAULT_REGISTRY_URL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 /// One online parts registry (part-search §6, registry R0 §10), searched
 /// after every local source. Off unless the person turns it on.

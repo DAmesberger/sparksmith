@@ -283,7 +283,7 @@ impl App {
         let mut sources = LibrarySources::from_env(&cc.egui_ctx);
         if sources.online().is_none()
             && sparksmith_assist::model::keys::account_token_has(
-                sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+                &sparksmith_io::settings::effective_registry_url(""),
             )
         {
             let _ = sources.ensure_online_enabled();

@@ -181,8 +181,10 @@ impl Store for OsKeychain {
             Ok(Some(text)) => return Ok(Some(text)),
             other => other,
         };
+        let normalized_account = account.trim().trim_end_matches('/');
         if service == crate::registry::account::SERVICE
-            && account == sparksmith_io::settings::DEFAULT_REGISTRY_URL
+            && (normalized_account == sparksmith_io::settings::DEFAULT_REGISTRY_URL
+                || normalized_account == sparksmith_io::settings::effective_registry_url(""))
             && let Ok(val) = std::env::var("SPARKSMITH_ACCOUNT_TOKEN")
         {
             let trimmed = val.trim();

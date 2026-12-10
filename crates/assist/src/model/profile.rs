@@ -184,7 +184,7 @@ impl ModelProfile {
             model: model.to_owned(),
             capabilities: Capabilities {
                 tool_calling: true,
-                vision: false,
+                vision: true,
                 caching: true,
                 adaptive_thinking: false,
                 server_fallback: false,

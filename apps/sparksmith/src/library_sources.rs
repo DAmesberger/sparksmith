@@ -808,9 +808,12 @@ impl LibrarySources {
         self.online_problem.as_deref()
     }
 
-    /// The registry Settings › Libraries shows: the configured one, else
-    /// the default URL, turned off.
+    /// The registry Settings › Libraries shows: `SPARKSMITH_HUB_URL` override
+    /// when set, else the configured one, else the default URL turned off.
     pub fn registry_setting(&self) -> settings::RegistrySetting {
+        if let Some(url) = settings::hub_url_override() {
+            return settings::RegistrySetting { url, enabled: true };
+        }
         self.settings
             .registries
             .first()

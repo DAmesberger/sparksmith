@@ -56,7 +56,7 @@
         "name": "Sparksmith account",
         "provider": "sparksmith_account",
         "base_url": "https://ai.sparksmith.io/v1",
-        "model": "zai-org/GLM-5.3",
+        "model": "auto",
         "timeout_minutes": 30,
         "reasoning": {"control": "effort", "default": "low"}
       }
