@@ -458,11 +458,17 @@ pub enum AppCommand {
     Open,
     /// Open a copy of the bundled example board.
     OpenExample,
+    /// Import a KiCad project (.kicad_pro, .kicad_pcb, or .kicad_sch).
+    ImportKicad,
     /// Empty File › Open Recent.
     ClearRecent,
 
     Save,
     SaveAs,
+    /// Save as an F4 git-friendly folder project (<name>.sparksmith/).
+    SaveAsFolder,
+    /// Export a deterministic single-file (.sparksmith) ZIP copy without changing the working path.
+    ShareZip,
     /// Sync the open project with the user's Sparksmith account (P6).
     ProjectSync,
     /// Open the Desktop 4-Way Visual Hardware Diff panel (`project.compare`).
@@ -472,6 +478,10 @@ pub enum AppCommand {
     Export,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
+    /// Preview and export C / Rust / Zephyr firmware pin configuration.
+    ExportFirmware,
+    /// Publish the open component/part to the Sparksmith Hub registry.
+    PublishPartHub,
     Undo,
     Redo,
     /// The sheet's selection or, while typing, the field's own text.
@@ -665,11 +675,14 @@ impl Command {
                 A::Shortcuts => "panel/keyboard-shortcuts",
                 A::New => "entry/project.new",
                 A::Open | A::OpenExample => "entry/project.open",
-                A::Save | A::SaveAs => "entry/project.save",
+                A::ImportKicad => "workflow/kicad-import",
+                A::Save | A::SaveAs | A::SaveAsFolder | A::ShareZip => "entry/project.save",
                 A::ProjectSync | A::CompareProjects => "guide/project-sync",
                 A::ReportStuckRoute => "entry/layout.autoroute",
                 A::Export => "entry/project.export_native",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
+                A::ExportFirmware => "entry/firmware.export",
+                A::PublishPartHub => "entry/library.publish_to_registry",
                 A::Undo => "entry/project.undo",
                 A::Redo => "entry/project.redo",
                 A::ToggleIssues => "panel/issues",
@@ -1392,6 +1405,9 @@ fn defaults() -> Vec<Command> {
         app("file.open-example", "Open example board", A::OpenExample)
             .icon("open")
             .keywords("example esp32 reference sample demo starter"),
+        app("file.import-kicad", "Import KiCad project…", A::ImportKicad)
+            .icon("open")
+            .keywords("kicad import kicad_pro kicad_pcb kicad_sch migrate convert"),
         app("file.clear-recent", "Clear recent projects", A::ClearRecent)
             .icon("close")
             .keywords("open recent history forget list"),
@@ -1401,6 +1417,20 @@ fn defaults() -> Vec<Command> {
         app("file.save-as", "Save project as…", A::SaveAs)
             .chord(Chord::cmd(K::S).with_shift())
             .icon("save"),
+        app(
+            "file.save-as-folder",
+            "Save folder project (Git)…",
+            A::SaveAsFolder,
+        )
+        .icon("save")
+        .keywords("save as folder git jsonl tree version control directory f4"),
+        app(
+            "file.share-zip",
+            "Share as single file (.sparksmith)…",
+            A::ShareZip,
+        )
+        .icon("save")
+        .keywords("share zip single file archive bundle copy export"),
         app("project.sync", "Sync project…", A::ProjectSync)
             .icon("export")
             .keywords("sync cloud account revisions history restore share visibility e2ee"),
@@ -1429,6 +1459,20 @@ fn defaults() -> Vec<Command> {
         )
         .icon("save")
         .keywords("print pdf sheets schematic title block"),
+        app(
+            "file.export-firmware",
+            "Export firmware pinmap…",
+            A::ExportFirmware,
+        )
+        .icon("export")
+        .keywords("firmware pinmap gpio c header rust zephyr dtsi overlay pins"),
+        app(
+            "part.publish-hub",
+            "Publish part to Hub…",
+            A::PublishPartHub,
+        )
+        .icon("export")
+        .keywords("publish hub registry share upload component part online library"),
         app("edit.undo", "Undo", A::Undo)
             .chord(Chord::cmd(K::Z))
             .icon("undo"),

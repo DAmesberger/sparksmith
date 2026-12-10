@@ -569,6 +569,8 @@ pub struct PcbEditor {
     pub production_folder: Option<std::path::PathBuf>,
     /// A folder the dialog was just pointed at, for the app to keep.
     chosen_production_folder: Option<std::path::PathBuf>,
+    /// The Production dialog asked to open the Firmware Pinmap Export modal.
+    firmware_export_requested: bool,
     /// The board interface: its card, previews and drawn datums
     /// (`interface_card`).
     interface: interface_card::InterfaceUi,
@@ -763,6 +765,7 @@ impl Default for PcbEditor {
             production: None,
             production_folder: None,
             chosen_production_folder: None,
+            firmware_export_requested: false,
             interface: Default::default(),
             project_path: None,
             project_origin: None,

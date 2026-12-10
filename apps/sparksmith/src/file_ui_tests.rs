@@ -1176,3 +1176,43 @@ fn a_system_quit_with_nothing_unsaved_ends_the_app() -> Fallible {
     assert!(!shows(&h.shown(), TITLE));
     Ok(())
 }
+
+/// F4 Save as Folder (Git) writes a git-friendly `.sparksmith/` directory tree
+/// and switches the active document path to the folder; Share as Single File
+/// writes a deterministic F3 ZIP copy without disturbing the folder path.
+#[test]
+fn save_as_folder_switches_active_path_and_share_zip_preserves_it() -> Fallible {
+    let mut h = Harness::new()?;
+    h.edit("Folder Board")?;
+    let folder_path = h.dir.path().join("folder_board.sparksmith");
+    h.files.save_as_folder_to(folder_path.clone());
+    h.until("folder save", |h| !h.files.busy())?;
+
+    assert!(folder_path.is_dir(), "expected F4 folder on disk");
+    assert_eq!(
+        h.files.path(),
+        Some(folder_path.as_path()),
+        "active document path switches to the saved folder"
+    );
+    assert!(!h.files.dirty(), "folder save clears dirty flag");
+    assert_eq!(
+        sparksmith_io::read_project(&folder_path)?.project.name,
+        "Folder Board"
+    );
+
+    let zip_path = h.dir.path().join("shared_copy.sparksmith");
+    h.files.share_zip_to(zip_path.clone());
+    h.until("share zip", |h| !h.files.busy())?;
+
+    assert!(zip_path.is_file(), "expected single-file ZIP on disk");
+    assert_eq!(
+        h.files.path(),
+        Some(folder_path.as_path()),
+        "Share as Single File must not disturb the active folder working path"
+    );
+    assert_eq!(
+        sparksmith_io::read_project(&zip_path)?.project.name,
+        "Folder Board"
+    );
+    Ok(())
+}

@@ -138,3 +138,19 @@ fn the_slash_menu_in_the_composer_offers_a_workflow() -> Fallible {
     ax.find(Role::Button, "Accept and continue")?;
     Ok(())
 }
+
+#[test]
+fn resolve_kicad_import_path_prefers_sibling_kicad_pro() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let pro = dir.path().join("sensor.kicad_pro");
+    let pcb = dir.path().join("sensor.kicad_pcb");
+    let sch = dir.path().join("sensor.kicad_sch");
+    std::fs::write(&pro, "{}")?;
+    std::fs::write(&pcb, "(kicad_pcb)")?;
+    std::fs::write(&sch, "(kicad_sch)")?;
+
+    assert_eq!(super::resolve_kicad_import_path(pro.clone()), pro);
+    assert_eq!(super::resolve_kicad_import_path(pcb), pro);
+    assert_eq!(super::resolve_kicad_import_path(sch), pro);
+    Ok(())
+}

@@ -153,6 +153,14 @@ impl PartEditor {
         }
     }
 
+    /// The open project component lineage, if any (and not a read-only folder preview).
+    pub fn active_project_component(&self) -> Option<DefinitionId> {
+        match self.identity.current() {
+            Some(Subject::Project(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Show a library-folder item read-only. The app reads it
     /// ([`FolderAction::Preview`]); until then the canvas says so.
     pub fn open_folder(&mut self, pick: FolderPick) {
@@ -421,6 +429,7 @@ impl PartEditor {
         let mut new = false;
         let mut copy = false;
         let mut place = false;
+        let mut publish_hub = false;
         let text = self.identity_text(engine);
         let origin = self.origin_text(engine);
         let loading = self.identity.loading.as_ref().map(|(p, _)| p.name.clone());
@@ -504,6 +513,10 @@ impl PartEditor {
                     place = ui_kit::button(ui, "Place in schematic", Button::Normal)
                         .on_hover_text("Place this library item in the schematic")
                         .clicked();
+                } else if text.is_some() {
+                    publish_hub = ui_kit::button(ui, "Publish to Hub…", Button::Normal)
+                        .on_hover_text("Publish this component and its 3D package to Sparksmith Hub")
+                        .clicked();
                 }
             },
         );
@@ -520,6 +533,8 @@ impl PartEditor {
             self.identity.actions.push(FolderAction::EditCopy);
         } else if place && let Some(pick) = self.identity.previewing.clone() {
             self.identity.actions.push(FolderAction::Place(pick));
+        } else if publish_hub {
+            self.publish_hub_requested = true;
         } else if details {
             self.view = super::View::Details;
         }

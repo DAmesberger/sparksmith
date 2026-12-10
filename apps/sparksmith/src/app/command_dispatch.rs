@@ -219,8 +219,11 @@ impl App {
                 AppCommand::New
                 | AppCommand::Open
                 | AppCommand::OpenExample
+                | AppCommand::ImportKicad
                 | AppCommand::Save
                 | AppCommand::SaveAs
+                | AppCommand::SaveAsFolder
+                | AppCommand::ShareZip
                 | AppCommand::ProjectSync
                 | AppCommand::Export
                 | AppCommand::ExportSchematicPdf
@@ -349,9 +352,12 @@ impl App {
             AppCommand::New => self.files.request(file_ui::Action::New),
             AppCommand::Open => self.files.request(file_ui::Action::Open),
             AppCommand::OpenExample => self.open_example_board(),
+            AppCommand::ImportKicad => self.start_import_kicad(),
 
             AppCommand::Save => self.files.request(file_ui::Action::Save),
             AppCommand::SaveAs => self.files.request(file_ui::Action::SaveAs),
+            AppCommand::SaveAsFolder => self.files.request(file_ui::Action::SaveAsFolder),
+            AppCommand::ShareZip => self.files.request(file_ui::Action::ShareZip),
             AppCommand::ProjectSync => self.open_project_sync(ctx),
             AppCommand::CompareProjects => self.open_hardware_diff(),
             AppCommand::ReportStuckRoute => self.open_stuck_route_reproducer(),
@@ -359,6 +365,8 @@ impl App {
             AppCommand::ExportSchematicPdf => {
                 self.files.request(file_ui::Action::ExportSchematicPdf)
             }
+            AppCommand::ExportFirmware => self.open_firmware_export(),
+            AppCommand::PublishPartHub => self.open_hub_part_publish(),
             AppCommand::Undo => self.history(false),
             AppCommand::Redo => self.history(true),
             AppCommand::Copy => {
