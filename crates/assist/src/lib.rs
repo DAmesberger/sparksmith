@@ -56,6 +56,7 @@ mod run;
 pub mod settings;
 pub mod subagent;
 pub mod supply;
+pub mod turn_metrics;
 pub mod usage;
 pub mod verbs;
 pub mod workflow;

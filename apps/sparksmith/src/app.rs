@@ -185,6 +185,8 @@ pub struct App {
     system_quit: crate::system_quit::Pending,
     /// Input time of the current frame, for status messages.
     now: f64,
+    /// Wall-clock start of the current UI frame, for turn frame-stall telemetry.
+    frame_started: Option<std::time::Instant>,
     /// Time from opening the PCB 3D view to its first frame.
     open_timing: open_timing::OpenTiming,
     /// The window's state as last seen, and since when (kept once settled).
@@ -477,6 +479,7 @@ impl App {
             closing: false,
             system_quit: Default::default(),
             now: 0.0,
+            frame_started: None,
             open_timing: open_timing::OpenTiming::default(),
             window_seen: None,
             registry,
@@ -1027,6 +1030,11 @@ impl App {
                         .is_some_and(|r| r.cancel.load(std::sync::atomic::Ordering::Relaxed));
                 if cancelled || self.engine.opening() != done.opening {
                     return;
+                }
+                if request.run.is_none()
+                    && let Some(turn) = self.assistant.turn.as_mut()
+                {
+                    turn.metrics.record_autoroute_ms(done.elapsed_ms);
                 }
                 match done.outcome {
                     Ok(plan) if self.engine.revision() == done.base_revision => {
@@ -1775,6 +1783,7 @@ impl App {
             system_quit: _,
             updater: _,
             now: _,
+            frame_started: _,
             open_timing: _,
             window_seen: _,
             registry: _,
@@ -2394,6 +2403,8 @@ fn guard_close(ctx: &egui::Context, files: &mut FileUi, closing: bool) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let frame_started = std::time::Instant::now();
+        self.frame_started = Some(frame_started);
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         if self.steps.more() {
@@ -2489,6 +2500,10 @@ impl eframe::App for App {
         self.step_capture(&ctx);
         if self.open_timing.pending() {
             ctx.request_repaint();
+        }
+        if let Some(turn) = self.assistant.turn.as_mut() {
+            let delta_ms = u64::try_from(frame_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            turn.metrics.record_ui_frame_stall_ms(delta_ms);
         }
     }
 

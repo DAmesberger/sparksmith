@@ -43,6 +43,7 @@ pub struct FinishedAutoroute {
     pub opening: u64,
     pub base_revision: u64,
     pub elapsed_secs: f32,
+    pub elapsed_ms: u64,
     pub origin: AutorouteOrigin,
     pub outcome: Result<AutoroutePlan, String>,
 }
@@ -163,10 +164,12 @@ impl AutorouteWorker {
             Err(TryRecvError::Disconnected) => Err("SparkRoute worker exited unexpectedly".into()),
         };
         let job = self.active.take()?;
+        let elapsed = job.started.elapsed();
         Some(FinishedAutoroute {
             opening: job.opening,
             base_revision: job.base_revision,
-            elapsed_secs: job.started.elapsed().as_secs_f32(),
+            elapsed_secs: elapsed.as_secs_f32(),
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             origin: job.origin,
             outcome,
         })

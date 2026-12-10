@@ -214,7 +214,8 @@ impl App {
                 config.ai_mode = Some(ai_mode);
                 config.hub_project = hub_project.clone();
                 let guided = self.assistant.conversation.mode.is_guided();
-                let extended_telemetry = !self.assistant.conversation.locked_sovereign
+                let locked_sovereign = self.effective_sovereign_policy().1;
+                let extended_telemetry = !locked_sovereign
                     && self
                         .settings_window
                         .ai

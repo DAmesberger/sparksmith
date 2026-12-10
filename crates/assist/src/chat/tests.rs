@@ -952,3 +952,62 @@ fn turn_tracks_phase_across_tool_calls_and_emits_relay_telemetry() -> Fallible {
     assert_eq!(telemetry[1].phase.as_deref(), Some("routing"));
     Ok(())
 }
+
+#[test]
+fn turn_always_populates_stable_run_id_on_harness_headers() -> Fallible {
+    struct HarnessRecorder {
+        seen: Vec<crate::model::HarnessHeaders>,
+        replies: VecDeque<ModelReply>,
+    }
+    impl ModelBackend for HarnessRecorder {
+        fn label(&self) -> String {
+            "harness-recorder".into()
+        }
+        fn set_harness_headers(&mut self, headers: crate::model::HarnessHeaders) {
+            self.seen.push(headers);
+        }
+        fn send(&mut self, _request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.replies
+                .pop_front()
+                .ok_or_else(|| Error::Protocol("no more replies".into()))
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+    struct OkTools;
+    impl Tools for OkTools {
+        fn call(&mut self, _verb: &str, _input: &Value) -> Value {
+            json!({"ok": true, "result": {}})
+        }
+    }
+    let mut cfg = config()?;
+    cfg.harness.run_id = None;
+    let mut model = HarnessRecorder {
+        seen: Vec::new(),
+        replies: VecDeque::from([
+            calls(vec![call("c1", "query", json!({"name": "project.issues"}))]),
+            text("Done."),
+        ]),
+    };
+    let mut history = Vec::new();
+    let mut tools = OkTools;
+    let outcome = turn(
+        &cfg,
+        &mut model,
+        &mut history,
+        vec![Part::text("Check issues")],
+        &mut tools,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.end, End::Answered);
+    assert_eq!(model.seen.len(), 2);
+    let first_id = model.seen[0]
+        .run_id
+        .as_deref()
+        .ok_or("missing auto-generated run_id")?;
+    assert!(!first_id.is_empty());
+    assert_eq!(model.seen[1].run_id.as_deref(), Some(first_id));
+    Ok(())
+}

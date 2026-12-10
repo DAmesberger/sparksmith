@@ -254,6 +254,7 @@ pub struct FinishedToolJob {
     pub cancelled: bool,
     #[allow(dead_code)]
     pub elapsed_secs: f32,
+    pub elapsed_ms: u64,
 }
 
 struct ActiveToolJob {
@@ -488,6 +489,7 @@ impl EngineWorker {
                 });
                 let cancelled = flag.load(Ordering::Relaxed);
                 let built = (!cancelled && fork.revision() != base_revision).then_some(fork);
+                let elapsed = started.elapsed();
                 let _ = tx.send(FinishedToolJob {
                     opening,
                     base_revision,
@@ -500,7 +502,8 @@ impl EngineWorker {
                     built,
                     file_changes,
                     cancelled,
-                    elapsed_secs: started.elapsed().as_secs_f32(),
+                    elapsed_secs: elapsed.as_secs_f32(),
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 });
                 ctx.request_repaint();
             }));

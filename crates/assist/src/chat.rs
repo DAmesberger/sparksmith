@@ -458,6 +458,17 @@ pub fn turn_controlled(
     let mut active_phase = config
         .initial_phase
         .unwrap_or_else(|| DesignPhase::infer_from_messages(history));
+    // Ensure X-Sparksmith-Run-Id is always populated for every turn and its
+    // spawned subagents (`X-Sparksmith-Parent-Run-Id`) so `ai_turns.run_id`
+    // joins 1:1 with `turn_metrics_ext.run_id`.
+    let effective_run_id = config
+        .harness
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::model::new_harness_run_id);
     // Increment X-Sparksmith-Turn on every inner tool-loop LLM round-trip.
     let mut step_turn = config.harness.turn.unwrap_or(0);
     let end = loop {
@@ -522,6 +533,7 @@ pub fn turn_controlled(
         }
         step_turn = step_turn.saturating_add(1);
         let mut turn_harness = config.harness.clone();
+        turn_harness.run_id = Some(effective_run_id.clone());
         turn_harness.turn = Some(step_turn);
         backend.set_harness_headers(turn_harness);
         let prompt = estimate(history);
@@ -664,9 +676,11 @@ pub fn turn_controlled(
             }));
             let answer = if name == crate::subagent::SPAWN_AGENTS_TOOL {
                 if let Some(runtime) = &config.subagents {
+                    let mut parent_harness = config.harness.clone();
+                    parent_harness.run_id = Some(effective_run_id.clone());
                     let parent = crate::subagent::ParentContext {
                         profile: config.profile.clone(),
-                        harness: config.harness.clone(),
+                        harness: parent_harness,
                         phase: Some(active_phase),
                         ai_mode: config.ai_mode,
                         hub_project: config.hub_project.clone(),

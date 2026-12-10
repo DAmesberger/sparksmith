@@ -259,6 +259,10 @@ pub(super) struct ChatChoice {
     /// The person's limits; none: the chat runs unbounded.
     pub limits: Option<Limits>,
     pub permissions: Permissions,
+    /// Effective AI relay URL for opt-in post-turn telemetry (`SparksmithAccount` only).
+    pub telemetry_ai_url: Option<String>,
+    /// Registry URL for resolving the Sparksmith account bearer token.
+    pub telemetry_registry_url: Option<String>,
 }
 
 impl App {
@@ -296,6 +300,8 @@ impl App {
                 model: model.clone(),
                 limits: self.assistant.model_limits,
                 permissions: shipped.permissions,
+                telemetry_ai_url: None,
+                telemetry_registry_url: None,
             });
         }
         let page = &self.settings_window.ai;
@@ -308,9 +314,19 @@ impl App {
         let profile = setting
             .waiting_profile(&shipped, &settings.network_or(&shipped))
             .map_err(|e| e.to_string())?;
-        let endpoint = if profile.provider == Provider::SparksmithAccount {
-            let effective = sparksmith_assist::model::account::relay_base_url(&setting.base_url);
-            sparksmith_assist::model::Endpoint::parse(&effective).map_err(|e| e.to_string())?
+        let (telemetry_ai_url, telemetry_registry_url) =
+            if profile.provider == Provider::SparksmithAccount {
+                (
+                    Some(sparksmith_assist::model::account::relay_base_url(
+                        &setting.base_url,
+                    )),
+                    Some(registry_url.clone()),
+                )
+            } else {
+                (None, None)
+            };
+        let endpoint = if let Some(effective) = telemetry_ai_url.as_deref() {
+            sparksmith_assist::model::Endpoint::parse(effective).map_err(|e| e.to_string())?
         } else {
             setting.endpoint().map_err(|e| e.to_string())?
         };
@@ -338,6 +354,8 @@ impl App {
             },
             limits: settings.limits,
             permissions: settings.permissions_or(&shipped),
+            telemetry_ai_url,
+            telemetry_registry_url,
         })
     }
 
@@ -821,6 +839,7 @@ impl App {
             && let Some(turn) = self.assistant.turn.as_mut()
         {
             turn.called(from, &self.engine);
+            turn.metrics.record_sandbox_winner_applied();
         }
         Ok(outcome)
     }
@@ -1626,6 +1645,9 @@ impl App {
             false
         };
         if delivered {
+            if let Some(turn) = self.assistant.turn.as_mut() {
+                turn.metrics.record_user_steered();
+            }
             self.assistant.composer.clear();
             self.assistant.conversation.push(Item::You {
                 text,
@@ -1692,6 +1714,8 @@ impl App {
             model,
             limits,
             permissions,
+            telemetry_ai_url,
+            telemetry_registry_url,
         } = match self.chat_model() {
             Ok(chosen) => chosen,
             Err(why) => {
@@ -1785,21 +1809,23 @@ impl App {
         config.initial_phase = Some(inferred_phase);
         config.ai_mode = Some(self.assistant.conversation.ai_privacy_mode);
         config.hub_project = self.assistant.conversation.hub_project.clone();
-        let prev_outcome = if self.assistant.conversation.harness_turn > 0 {
-            let undone = self.assistant.conversation.last_turn_undone
+        let prev_undone = self.assistant.conversation.harness_turn > 0
+            && (self.assistant.conversation.last_turn_undone
                 || self
                     .assistant
                     .conversation
                     .last_ai_revision
-                    .is_some_and(|rev| !self.engine.still_at(rev));
-            Some(if undone { "undone" } else { "kept" }.to_owned())
+                    .is_some_and(|rev| !self.engine.still_at(rev)));
+        let prev_outcome = if self.assistant.conversation.harness_turn > 0 {
+            Some(if prev_undone { "undone" } else { "kept" }.to_owned())
         } else {
             None
         };
         self.assistant.conversation.harness_turn =
             self.assistant.conversation.harness_turn.saturating_add(1);
         self.assistant.conversation.last_turn_undone = false;
-        let extended_telemetry = !self.assistant.conversation.locked_sovereign
+        let locked_sovereign = self.effective_sovereign_policy().1;
+        let extended_telemetry = !locked_sovereign
             && ai_settings(self.settings_window.ai.config_dir())
                 .is_ok_and(|(s, ..)| s.extended_telemetry);
         let prev_stop_reason = self.assistant.conversation.last_stop_reason.take();
@@ -1820,7 +1846,15 @@ impl App {
             extended_telemetry,
             stop_reason: extended_telemetry.then_some(prev_stop_reason).flatten(),
         };
-        self.assistant.turn = Some(OpenTurn::new(turn, label, &self.engine));
+        let mut open_turn = OpenTurn::new(turn, label, &self.engine).with_telemetry(
+            Some(self.assistant.conversation.harness_run_id.clone()),
+            self.assistant.conversation.harness_turn,
+            model.profile.provider,
+            telemetry_ai_url,
+            telemetry_registry_url,
+        );
+        open_turn.metrics.record_user_undid(prev_undone);
+        self.assistant.turn = Some(open_turn);
         // The message's files: attached to the conversation (a workflow's
         // files input is filled from them) and named to the model.
         let files = std::mem::take(&mut self.assistant.files);
@@ -1900,6 +1934,13 @@ impl App {
             match message {
                 FromTurn::Event(event) => {
                     if !cancelled {
+                        if let sparksmith_assist::Event::SubagentGroupFinished {
+                            ref decisions, ..
+                        } = event
+                            && let Some(turn) = self.assistant.turn.as_mut()
+                        {
+                            turn.metrics.record_subagent_group_finished(decisions);
+                        }
                         self.assistant.conversation.apply(event);
                     }
                 }
@@ -2156,6 +2197,7 @@ impl App {
         let (mut window, engine, assistant) = self.window_for_assistant(busy);
         let entry = request.run.as_ref().is_some_and(|run| run.entry);
         let rehearsed = request.run.as_ref().is_some_and(|run| run.dry_run);
+        let call_started = std::time::Instant::now();
         let (reply, changes) = assistant.session.lend_file(engine, &host, |session| {
             let input = request.input.clone();
             if entry && rehearsed {
@@ -2202,6 +2244,7 @@ impl App {
                 )
             }
         });
+        let call_elapsed_ms = u64::try_from(call_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // A folder the call created or added: the library browser keeps it.
         self.adopt_sources();
         // It met a running generator or online request: it waits for it and
@@ -2265,6 +2308,16 @@ impl App {
             && let Some(turn) = self.assistant.turn.as_mut()
         {
             turn.called(from, &self.engine);
+            if asker.question.is_none() {
+                if request.verb == sparksmith_assist::verbs::DESCRIBE
+                    && let Some(name) = request.input["name"].as_str()
+                {
+                    turn.metrics.record_describe(name);
+                }
+                let entries = crate::engine_worker::request_entries(&request);
+                turn.metrics
+                    .record_entries_timing(&entries, call_elapsed_ms);
+            }
         }
         // An open, new project or save the call made: the file workflow
         // takes it on with the engine (review finding 8).
@@ -2388,100 +2441,113 @@ impl App {
                         "message": "Not run: the person stopped the turn. Nothing was changed."
                     }
                 })));
-            } else if let Some(built) = done.built {
-                let rev_now = self.engine.revision();
-                if rev_now != done.base_revision {
-                    let _ = done.request.reply.send(Called {
-                        envelope: crate::engine_worker::stale_envelope(
-                            &done.entry,
-                            done.base_revision,
-                            rev_now,
-                        ),
-                        before: rev_now,
-                        after: rev_now,
-                    });
-                } else {
-                    let from = (done.base_revision, done.base_document);
-                    let grouped = done
-                        .turn_label
-                        .as_deref()
-                        .is_some_and(|label| self.engine.begin_group(label).is_ok());
-                    let adopted = self
-                        .engine
-                        .adopt_built(done.base_revision, built, done.title);
-                    if grouped {
-                        let _ = self.engine.end_group();
-                    }
-                    match adopted {
-                        Ok(()) => {
-                            let after = self.engine.revision();
-                            // Surface newly recorded floorplan proposals inline.
-                            let before_ids: std::collections::BTreeSet<sparksmith_core::Id> = from
-                                .1
-                                .project
-                                .floorplan
-                                .proposals
-                                .iter()
-                                .map(|p| p.id)
-                                .collect();
-                            let new_ids: Vec<sparksmith_core::Id> = self
-                                .engine
-                                .project()
-                                .floorplan
-                                .proposals
-                                .iter()
-                                .filter(|p| !before_ids.contains(&p.id))
-                                .map(|p| p.id)
-                                .collect();
-                            for id in new_ids {
-                                self.assistant.conversation.push(Item::Proposal(id));
-                                self.assistant.follow = true;
-                            }
-                            if done.called.envelope["ok"] == true {
-                                self.surface_mission_card(
-                                    ctx,
-                                    &done.entry,
-                                    &done.called.envelope["result"],
-                                );
-                            }
-                            let auto_follow = self
-                                .assistant
-                                .permissions
-                                .is_none_or(|p| p.view == Rule::Always);
-                            if auto_follow {
-                                self.follow_assistant_edit(&from.1.project);
-                            }
-                            if done.request.run.is_none()
-                                && let Some(turn) = self.assistant.turn.as_mut()
-                            {
-                                turn.called(from, &self.engine);
-                            }
-                            self.file_changes(done.file_changes, true);
-                            let _ = done.request.reply.send(Called {
-                                envelope: done.called.envelope,
-                                before: done.base_revision,
-                                after,
-                            });
-                        }
-                        Err(err) => {
-                            let rev = self.engine.revision();
-                            let _ = done.request.reply.send(Called::refused(json!({
-                                "ok": false,
-                                "error": {
-                                    "code": "engine.commit_failed",
-                                    "message": err.to_string(),
-                                }
-                            })));
-                            let _ = rev;
-                        }
-                    }
-                }
             } else {
-                if done.called.envelope["ok"] == true {
-                    self.surface_mission_card(ctx, &done.entry, &done.called.envelope["result"]);
+                if done.request.run.is_none()
+                    && let Some(turn) = self.assistant.turn.as_mut()
+                {
+                    let entries = crate::engine_worker::request_entries(&done.request);
+                    turn.metrics
+                        .record_entries_timing(&entries, done.elapsed_ms);
                 }
-                self.file_changes(done.file_changes, true);
-                let _ = done.request.reply.send(done.called);
+                if let Some(built) = done.built {
+                    let rev_now = self.engine.revision();
+                    if rev_now != done.base_revision {
+                        let _ = done.request.reply.send(Called {
+                            envelope: crate::engine_worker::stale_envelope(
+                                &done.entry,
+                                done.base_revision,
+                                rev_now,
+                            ),
+                            before: rev_now,
+                            after: rev_now,
+                        });
+                    } else {
+                        let from = (done.base_revision, done.base_document);
+                        let grouped = done
+                            .turn_label
+                            .as_deref()
+                            .is_some_and(|label| self.engine.begin_group(label).is_ok());
+                        let adopted =
+                            self.engine
+                                .adopt_built(done.base_revision, built, done.title);
+                        if grouped {
+                            let _ = self.engine.end_group();
+                        }
+                        match adopted {
+                            Ok(()) => {
+                                let after = self.engine.revision();
+                                // Surface newly recorded floorplan proposals inline.
+                                let before_ids: std::collections::BTreeSet<sparksmith_core::Id> =
+                                    from.1
+                                        .project
+                                        .floorplan
+                                        .proposals
+                                        .iter()
+                                        .map(|p| p.id)
+                                        .collect();
+                                let new_ids: Vec<sparksmith_core::Id> = self
+                                    .engine
+                                    .project()
+                                    .floorplan
+                                    .proposals
+                                    .iter()
+                                    .filter(|p| !before_ids.contains(&p.id))
+                                    .map(|p| p.id)
+                                    .collect();
+                                for id in new_ids {
+                                    self.assistant.conversation.push(Item::Proposal(id));
+                                    self.assistant.follow = true;
+                                }
+                                if done.called.envelope["ok"] == true {
+                                    self.surface_mission_card(
+                                        ctx,
+                                        &done.entry,
+                                        &done.called.envelope["result"],
+                                    );
+                                }
+                                let auto_follow = self
+                                    .assistant
+                                    .permissions
+                                    .is_none_or(|p| p.view == Rule::Always);
+                                if auto_follow {
+                                    self.follow_assistant_edit(&from.1.project);
+                                }
+                                if done.request.run.is_none()
+                                    && let Some(turn) = self.assistant.turn.as_mut()
+                                {
+                                    turn.called(from, &self.engine);
+                                }
+                                self.file_changes(done.file_changes, true);
+                                let _ = done.request.reply.send(Called {
+                                    envelope: done.called.envelope,
+                                    before: done.base_revision,
+                                    after,
+                                });
+                            }
+                            Err(err) => {
+                                let rev = self.engine.revision();
+                                let _ = done.request.reply.send(Called::refused(json!({
+                                    "ok": false,
+                                    "error": {
+                                        "code": "engine.commit_failed",
+                                        "message": err.to_string(),
+                                    }
+                                })));
+                                let _ = rev;
+                            }
+                        }
+                    }
+                } else {
+                    if done.called.envelope["ok"] == true {
+                        self.surface_mission_card(
+                            ctx,
+                            &done.entry,
+                            &done.called.envelope["result"],
+                        );
+                    }
+                    self.file_changes(done.file_changes, true);
+                    let _ = done.request.reply.send(done.called);
+                }
             }
         }
 
@@ -2783,7 +2849,13 @@ impl App {
         // The turn's own calls' changes, and others' made meanwhile apart
         // from them, each stretch compared on its own.
         turn.caught_up(self.engine.revision(), self.engine.document());
-        self.assistant.conversation.last_stop_reason = Some(match &outcome.end {
+        if let Some(started) = self.frame_started {
+            let delta_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            turn.metrics.record_ui_frame_stall_ms(delta_ms);
+        }
+        turn.metrics
+            .record_user_undid(self.assistant.conversation.last_turn_undone);
+        let stop_reason = match &outcome.end {
             End::Answered => "converged".to_owned(),
             End::Stopped => "user_stop".to_owned(),
             End::Limit { hit, .. } => match hit {
@@ -2793,7 +2865,44 @@ impl App {
                 _ => "max_steps".to_owned(),
             },
             End::CutOff(_) | End::Declined(_) | End::Failed(_) => "error".to_owned(),
-        });
+        };
+        self.assistant.conversation.last_stop_reason = Some(stop_reason.clone());
+        let metrics = turn.metrics.finish(Some(stop_reason));
+        let (ai_mode_hub, locked_sovereign) = self.effective_sovereign_policy();
+        let ai_mode = match ai_mode_hub {
+            sparksmith_assist::hub_review::AiPrivacyMode::EuSovereign => {
+                sparksmith_assist::model::AiPrivacyMode::EuSovereign
+            }
+            sparksmith_assist::hub_review::AiPrivacyMode::EuHybrid => {
+                sparksmith_assist::model::AiPrivacyMode::EuHybrid
+            }
+            sparksmith_assist::hub_review::AiPrivacyMode::Frontier => {
+                sparksmith_assist::model::AiPrivacyMode::Frontier
+            }
+        };
+        let extended_telemetry = ai_settings(self.settings_window.ai.config_dir())
+            .is_ok_and(|(s, ..)| s.extended_telemetry);
+        if sparksmith_assist::turn_metrics::can_send_turn_metrics(
+            turn.provider,
+            extended_telemetry,
+            locked_sovereign,
+            ai_mode,
+        ) && let (Some(ai_url), Some(registry_url)) = (
+            turn.telemetry_ai_url.take(),
+            turn.telemetry_registry_url.take(),
+        ) {
+            let hub_project = self.assistant.conversation.hub_project.clone();
+            let project_snapshot = self.engine.project().clone();
+            let check_settings = *self.engine.check_settings();
+            spawn_turn_metrics_ping(
+                ai_url,
+                registry_url,
+                hub_project,
+                project_snapshot,
+                check_settings,
+                metrics,
+            );
+        }
         let id = self.assistant.conversation.next_id();
         if turn.own.is_empty() && turn.others.is_empty() {
             let card = summary_card_from_parts(
@@ -3225,6 +3334,44 @@ fn decode_snapshot_texture(
     Some((managed_id, width, height))
 }
 
+/// Spawn a detached, best-effort background thread (`"turn-metrics"`) to
+/// compute the post-turn board scorecard and `POST /v1/telemetry/turn-metrics`
+/// to `ai.sparksmith.io` (or `SPARKSMITH_AI_URL`).
+///
+/// Never blocks the UI thread and never surfaces network or keychain errors as
+/// user-visible failures.
+fn spawn_turn_metrics_ping(
+    ai_url: String,
+    registry_url: String,
+    hub_project: Option<String>,
+    project: sparksmith_core::Project,
+    check_settings: sparksmith_core::layout::CheckSettings,
+    mut metrics: sparksmith_assist::turn_metrics::TurnMetrics,
+) {
+    let _ = std::thread::Builder::new()
+        .name("turn-metrics".into())
+        .spawn(move || {
+            let scorecard =
+                sparksmith_assist::turn_metrics::compute_board_scorecard(&project, &check_settings);
+            sparksmith_assist::turn_metrics::attach_board_scorecard(&mut metrics, scorecard);
+            let Ok(Some(token)) = sparksmith_assist::model::keys::account_token_get(&registry_url)
+            else {
+                return;
+            };
+            let silence = sparksmith_assist::http::Silence {
+                after: Some(sparksmith_assist::turn_metrics::DEFAULT_TURN_METRICS_TIMEOUT),
+                set_in: "Settings › AI",
+            };
+            let _ = sparksmith_assist::turn_metrics::post_turn_metrics_with_project(
+                &ai_url,
+                &token,
+                hub_project.as_deref(),
+                &metrics,
+                silence,
+            );
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3517,6 +3664,50 @@ mod tests {
                 .any(|it| matches!(it, Item::VisualCritiqueFab(c) if c.blocking_count == 0))
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn open_turn_records_describe_timings_and_scorecard_with_run_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        let run_id = ax.app.assistant.conversation.harness_run_id.clone();
+        let mut turn = OpenTurn::new("t1".into(), "Route board".into(), &ax.app.engine)
+            .with_telemetry(
+                Some(run_id.clone()),
+                1,
+                Provider::SparksmithAccount,
+                Some("http://127.0.0.1:4321/v1".into()),
+                Some("https://hub.sparksmith.io".into()),
+            );
+        turn.metrics.record_describe("plan.propose");
+        turn.metrics.record_describe("plan.propose");
+        turn.metrics
+            .record_entries_timing(&["layout.autoroute"], 850);
+        turn.metrics.record_entries_timing(&["block.arrange"], 140);
+        turn.metrics.record_entries_timing(&["project.issues"], 35);
+        turn.metrics.record_ui_frame_stall_ms(11);
+        turn.metrics.record_user_steered();
+        turn.metrics.record_sandbox_winner_applied();
+        let sc = sparksmith_assist::turn_metrics::compute_board_scorecard(
+            ax.app.engine.project(),
+            ax.app.engine.check_settings(),
+        );
+        turn.metrics.apply_board_scorecard(sc);
+        let built = turn.metrics.finish(Some("converged".into()));
+        built.check()?;
+        assert_eq!(built.run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(built.turn, 1);
+        assert_eq!(built.autoroute_ms, Some(850));
+        assert_eq!(built.placement_ms, Some(140));
+        assert_eq!(built.drc_ms, Some(35));
+        assert_eq!(built.ui_frame_stall_ms, Some(11));
+        assert_eq!(built.describe_counts.get("plan.propose"), Some(&2));
+        assert_eq!(built.sandbox_winner_applied, Some(true));
+        assert_eq!(built.user_steered, Some(true));
+        assert_eq!(built.user_undid, Some(false));
+        assert_eq!(built.stop_reason.as_deref(), Some("converged"));
+        assert_eq!(built.unplaced_components, Some(sc.unplaced_components));
         Ok(())
     }
 }
