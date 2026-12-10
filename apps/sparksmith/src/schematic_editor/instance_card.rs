@@ -52,6 +52,7 @@ impl SchematicEditor {
                 |c| format!("{} · {}", c.meta.name, instance.component.revision),
             );
             kit::value_row(ui, "Component", &component);
+            self.instance_block_row(ui, project, instance.id);
             let newer = project
                 .library
                 .latest(instance.component.id)

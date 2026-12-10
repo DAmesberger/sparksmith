@@ -37,6 +37,7 @@ use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod blocks;
 mod clipboard;
 mod group;
 pub(crate) use group::paint_box;
@@ -194,6 +195,10 @@ enum Subject {
     BusEntryTool,
     /// A note, line or rectangle tool.
     DrawTool(DrawTool),
+    /// A selected schematic block.
+    Block(Id),
+    /// The Block dashed-area drawing tool.
+    BlockTool,
     /// Nothing selected: the sheet.
     Sheet,
 }
@@ -214,6 +219,8 @@ enum Tool {
     NoConnect,
     Label(LabelTool),
     SheetSymbol,
+    /// Draw a dashed rectangle or polygon boundary for a schematic block.
+    BlockArea,
     Draw(DrawTool),
 }
 
@@ -406,6 +413,8 @@ pub struct SchematicEditor {
     menu_request: Option<menu::Request>,
     /// A card field the menu's Edit gives the keyboard to, by its key.
     focus_field: Option<String>,
+    /// Schematic block selection, dashed-area tool, drag, and inspector state.
+    blocks: blocks::State,
 }
 
 impl Default for SchematicEditor {
@@ -501,6 +510,7 @@ impl Default for SchematicEditor {
             menu: Default::default(),
             menu_request: None,
             focus_field: None,
+            blocks: blocks::State::default(),
         }
     }
 }
@@ -1174,6 +1184,7 @@ impl SchematicEditor {
                 .collect();
             self.pin_marks = pin_marks(engine.project());
             self.prune_group(engine.project());
+            self.prune_block_selection(engine.project());
             self.placed = Arc::new(
                 engine
                     .project()
@@ -1282,6 +1293,10 @@ impl SchematicEditor {
                             .enabled(!reviewing)
                             .selected(self.tool == Tool::Label(LabelTool::Power))
                             .tip("Place a power or ground port: GND, +3V3, VBUS"),
+                        Button::new("block", "rect", "Block")
+                            .enabled(!reviewing)
+                            .selected(self.tool == Tool::BlockArea)
+                            .tip("Group selected symbols into a block, or draw a dashed block area"),
                     ],
                 },
                 Group {
@@ -1354,6 +1369,7 @@ impl SchematicEditor {
             "global-label" => Tool::Label(LabelTool::Global),
             "hierarchical-label" => Tool::Label(LabelTool::Hierarchical),
             "power" => Tool::Label(LabelTool::Power),
+            "block" => return self.activate_block_tool(engine),
             "sheet-symbol" => Tool::SheetSymbol,
             "note" => Tool::Draw(DrawTool::Note),
             "draw-line" => Tool::Draw(DrawTool::Line),
@@ -1408,6 +1424,7 @@ impl SchematicEditor {
         self.wire = None;
         self.draw_from = None;
         self.rect_from = None;
+        self.blocks.clear_draft();
         None
     }
 
@@ -1418,7 +1435,7 @@ impl SchematicEditor {
             && (self.selected_item(project).is_some()
                 || matches!(
                     self.subject(project),
-                    Subject::Instance(_) | Subject::Wire(_) | Subject::Group
+                    Subject::Instance(_) | Subject::Wire(_) | Subject::Group | Subject::Block(_)
                 ))
     }
 
@@ -1446,6 +1463,13 @@ impl SchematicEditor {
         if let Some(item) = self.selected_item(project) {
             return Subject::Item(item);
         }
+        if let Some(id) = self
+            .blocks
+            .selected
+            .filter(|id| project.block(*id).is_some())
+        {
+            return Subject::Block(id);
+        }
         match self.tool {
             Tool::Place => Subject::Place,
             Tool::Wire | Tool::Junction => Subject::Wiring,
@@ -1454,6 +1478,7 @@ impl SchematicEditor {
             Tool::NoConnect => Subject::NoConnectTool,
             Tool::Label(tool) => Subject::LabelTool(tool),
             Tool::SheetSymbol => Subject::SheetTool,
+            Tool::BlockArea => Subject::BlockTool,
             Tool::Draw(tool) => Subject::DrawTool(tool),
             Tool::Select => Subject::Sheet,
         }
@@ -1505,6 +1530,20 @@ impl SchematicEditor {
             Subject::DrawTool(DrawTool::Note) => Header::new("list", "Note", "Tool"),
             Subject::DrawTool(DrawTool::Line) => Header::new("line", "Line", "Tool"),
             Subject::DrawTool(DrawTool::Rect) => Header::new("rect", "Rectangle", "Tool"),
+            Subject::Block(id) => {
+                let name = project
+                    .block(id)
+                    .map_or_else(|| "Block".to_owned(), |b| b.name.clone());
+                Header::new("rect", name, "Block")
+            }
+            Subject::BlockTool => {
+                let title = if self.blocks.redraw_block.is_some() {
+                    "Redraw block"
+                } else {
+                    "Block"
+                };
+                Header::new("rect", title, "Tool")
+            }
             Subject::Sheet => Header::new("sketch", "Sheet", "Schematic"),
         }
     }
@@ -1519,7 +1558,11 @@ impl SchematicEditor {
             subject: egui::Id::unique(("schematic-card", subject)),
             footer: matches!(
                 subject,
-                Subject::Instance(_) | Subject::Wire(_) | Subject::Item(_) | Subject::Group
+                Subject::Instance(_)
+                    | Subject::Wire(_)
+                    | Subject::Item(_)
+                    | Subject::Group
+                    | Subject::Block(_)
             ),
             issues: self.issue_slot(engine, subject),
         }
@@ -1572,6 +1615,19 @@ impl SchematicEditor {
                 let objects = self.selected_item_refs(project);
                 let label = (!objects.is_empty())
                     .then(|| format!("on {}", items_card::header(project, item).title));
+                (IssueScope::Selection { objects }, label)
+            }
+            Subject::Block(id) => {
+                let block = project.block(id);
+                let objects = block
+                    .map(|b| {
+                        b.members
+                            .iter()
+                            .map(|&m| ObjectRef::Instance { id: m })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let label = block.map(|b| format!("on {}", b.name));
                 (IssueScope::Selection { objects }, label)
             }
             Subject::Sheet => (
@@ -1712,6 +1768,8 @@ impl SchematicEditor {
         self.item = None;
         self.item_drag = None;
         self.item_preview = None;
+        self.blocks.selected = None;
+        self.blocks.drag = None;
         if self.draft_id != id {
             if let Some(instance) = id.and_then(|id| project.instance(id)) {
                 self.draft_reference = instance.designator.clone();
@@ -1863,6 +1921,11 @@ impl SchematicEditor {
                 self.draw_tool_section(ui, tool);
                 None
             }
+            Subject::Block(id) => {
+                let block = project.block(id)?.clone();
+                self.block_section(ui, engine, &block)
+            }
+            Subject::BlockTool => self.block_tool_section(ui, engine),
             Subject::Sheet => self.sheet_section(ui, engine),
         }
     }
@@ -1893,6 +1956,10 @@ impl SchematicEditor {
                     .flatten();
             }
             Subject::Group => return self.group_footer(ui, engine),
+            Subject::Block(id) => {
+                let block = engine.project().block(id)?.clone();
+                return self.block_footer(ui, engine, &block);
+            }
             _ => None,
         }?;
         self.stage_update(engine, change)
@@ -2011,23 +2078,27 @@ impl SchematicEditor {
                 output = self.remove_item(engine, item);
             }
         }
-        // Delete or Backspace on a selected part or wire opens the review
-        // its card's Remove… or Disconnect wire… opens.
+        // Delete or Backspace on a selected part, wire or block.
         if self.tool == Tool::Select
             && !self.palette.is_open()
             && !self.update.is_open()
             && !ui.ctx().egui_wants_keyboard_input()
         {
-            let change = match self.subject(project) {
-                Subject::Instance(instance) => Some(Change::Instance {
-                    edit: InstanceChange::Remove { instance },
-                }),
-                _ => None,
-            };
-            if let Some(change) = change
-                && crate::keys::pressed(ui.ctx(), "schematic.delete")
-            {
-                output = self.stage_update(engine, change).or(output);
+            match self.subject(project) {
+                Subject::Instance(instance)
+                    if crate::keys::pressed(ui.ctx(), "schematic.delete") =>
+                {
+                    let change = Change::Instance {
+                        edit: InstanceChange::Remove { instance },
+                    };
+                    output = self.stage_update(engine, change).or(output);
+                }
+                Subject::Block(id) if crate::keys::pressed(ui.ctx(), "schematic.delete") => {
+                    output = Some(Operation::Block(
+                        sparksmith_core::instances::blocks::BlockCommand::Delete { ids: vec![id] },
+                    ));
+                }
+                _ => {}
             }
         }
         // Delete on the selected path removes its picked corner, else the
@@ -2132,6 +2203,9 @@ impl SchematicEditor {
         if let Some(op) = self.wire_keys(ui.ctx(), engine) {
             output = Some(op);
         }
+        if let Some(op) = self.block_tool_keys(ui.ctx(), engine) {
+            output = Some(op);
+        }
         if crate::keys::pressed(ui.ctx(), "schematic.cancel") {
             if self.tool == Tool::Place
                 && let Some(revision) = self.template_armed.take()
@@ -2152,6 +2226,8 @@ impl SchematicEditor {
             self.group_drag = None;
             self.box_from = None;
             self.path_drag = None;
+            self.blocks.clear_draft();
+            self.blocks.drag = None;
         }
         let origin = clear.center() + self.pan;
         let scale = self.scale;
@@ -2191,6 +2267,8 @@ impl SchematicEditor {
         }
         // The page frame, labels, ports, sheet symbols and furniture.
         self.paint_scene(&painter, view, project);
+        // Translucent tints and dash-dot borders of schematic blocks under wires & symbols.
+        self.paint_block_regions(&painter, view, project);
 
         let mut pin_hits = Vec::new();
         // Each pin's drawn line on screen: (terminal, connection end, line end).
@@ -2230,6 +2308,9 @@ impl SchematicEditor {
                     }
                 }
                 if let Some(moved) = self.group_drag.as_ref().and_then(|d| d.wire(wire.id)) {
+                    path.clone_from(moved);
+                }
+                if let Some(moved) = self.block_drag_wire(wire.id) {
                     path.clone_from(moved);
                 }
                 // A dragged corner, free end or segment: what it will store.
@@ -2316,7 +2397,9 @@ impl SchematicEditor {
                 .group_drag
                 .as_ref()
                 .filter(|_| self.group.instances.contains(&occurrence.instance))
-                .map_or([0.0, 0.0], group::GroupDrag::by);
+                .map(group::GroupDrag::by)
+                .or_else(|| self.block_drag_instance_delta(occurrence.instance))
+                .unwrap_or([0.0, 0.0]);
             let delta =
                 self.preview
                     .filter(|(id, _)| *id == occurrence.id)
@@ -2617,6 +2700,7 @@ impl SchematicEditor {
                 && self.drag.is_none()
                 && self.item_drag.is_none()
                 && self.group_drag.is_none()
+                && self.blocks.drag.is_none()
                 && self.box_from.is_none()
         });
         let body_under = resting.and_then(body_at);
@@ -2630,6 +2714,15 @@ impl SchematicEditor {
         {
             path_edit::paint_hover(&painter, points, segment);
         }
+        // Top-left block name pills and automatic external port markers over wires & symbols.
+        self.paint_block_overlays(&painter, view, project);
+        self.blocks.hovered = resting
+            .filter(|p| {
+                body_under.is_none()
+                    && self.hovered_segment.is_none()
+                    && pin_hits.iter().all(|(_, q)| q.distance(*p) >= PIN_HIT_PX)
+            })
+            .and_then(|p| self.pick_block_border(project, view, p));
         // What it is, in a card: the pin, symbol or wire a click picks; the
         // selected symbol while the canvas has the keyboard.
         let rests = !self.palette.is_open() && crate::about::Card::rests(ui.ctx());
@@ -2754,6 +2847,7 @@ impl SchematicEditor {
                 Tool::SheetSymbol | Tool::Draw(_) => {
                     output = self.tool_click(world(pointer), None);
                 }
+                Tool::BlockArea => {}
                 // A click on a junction point removes it; on a wire, or
                 // where wires cross, it puts one there.
                 Tool::Junction => {
@@ -2811,6 +2905,7 @@ impl SchematicEditor {
                     let body = body_at(pointer);
                     let id = pin.map(|p| p.instance).or(body.map(|b| b.0));
                     let item = self.item_at(project, view.world(pointer), tolerance);
+                    let block_hit = self.pick_block_border(project, view, pointer);
                     // A square is on top of everything; a segment under a
                     // symbol is the symbol's.
                     let grab = self
@@ -2830,6 +2925,10 @@ impl SchematicEditor {
                         && let Some(item) = item
                     {
                         self.select_item(Some(item), project);
+                    } else if hit_wire.is_none()
+                        && let Some(block_id) = block_hit
+                    {
+                        self.select_block(block_id, project);
                     } else {
                         self.select(None, None, project);
                         self.selected_wire = hit_wire;
@@ -2893,20 +2992,28 @@ impl SchematicEditor {
         {
             let body = body_at(pointer);
             let item = self.item_at(project, view.world(pointer), tolerance);
+            let block_hit = self.pick_block_border(project, view, pointer);
             let over_group = body.is_some_and(|(id, _)| self.group.instances.contains(&id))
                 || matches!(wire_point_at(pointer), Some((WireTarget::OnWire(on), _))
                     if self.group.wires.contains(&on.wire))
                 || item.is_some_and(|i| self.group.contains_item(i));
-            if ui.input(|i| i.modifiers.shift) || (body.is_none() && item.is_none() && !over_group)
-            {
+            if ui.input(|i| i.modifiers.shift) {
                 self.box_from = Some(pointer);
             } else if over_group {
                 self.start_group_drag(view.world(pointer));
+            } else if body.is_none() && item.is_none() {
+                if let Some(block_id) = block_hit {
+                    self.select_block(block_id, project);
+                    self.start_block_drag(project, block_id, view.world(pointer));
+                } else {
+                    self.box_from = Some(pointer);
+                }
             }
         }
         if self.tool == Tool::Select
             && !self.update.is_open()
             && self.group_drag.is_none()
+            && self.blocks.drag.is_none()
             && self.box_from.is_none()
             && self.path_drag.is_none()
             && response.drag_started_by(egui::PointerButton::Primary)
@@ -2923,6 +3030,7 @@ impl SchematicEditor {
             && !self.update.is_open()
             && self.drag.is_none()
             && self.group_drag.is_none()
+            && self.blocks.drag.is_none()
             && self.box_from.is_none()
             && self.path_drag.is_none()
             && response.drag_started_by(egui::PointerButton::Primary)
@@ -2940,6 +3048,11 @@ impl SchematicEditor {
             && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
         {
             self.group_drag_to(project, view.world(pointer), grid);
+        }
+        if self.blocks.drag.is_some()
+            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+        {
+            self.block_drag_to(project, view.world(pointer), grid);
         }
         // A corner lands on a connection point (a T), a free end on any
         // target; a segment follows the grid. None lands on its own wire.
@@ -2972,6 +3085,9 @@ impl SchematicEditor {
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             if let Some(op) = self.finish_group_drag() {
+                output = Some(op);
+            }
+            if let Some(op) = self.finish_block_drag(project) {
                 output = Some(op);
             }
             if let Some(op) = self.finish_path_drag(ui.ctx(), engine) {
@@ -3013,6 +3129,11 @@ impl SchematicEditor {
                 self.rect_from = None;
                 output = self.sheet_symbol_rect(from, world(pointer));
             }
+        }
+        if self.tool == Tool::BlockArea
+            && let Some(op) = self.block_tool_pointer(ui, &painter, &response, engine, view, grid)
+        {
+            output = Some(op);
         }
         // A line or rectangle being drawn follows the pointer.
         if let (Tool::Draw(kind), Some(from)) = (self.tool, self.draw_from)
@@ -3157,6 +3278,9 @@ impl SchematicEditor {
         if let Some(at) = self.group_drag.as_ref().and_then(|d| d.dot(end)) {
             return at;
         }
+        if let Some(at) = self.block_drag_dot(end) {
+            return at;
+        }
         match (end, self.item_preview) {
             (WireEnd::Terminal(endpoint), _) => self.preview_endpoint(project, endpoint, original),
             (WireEnd::Label(l), Some((Item::Label(id), to))) if l.label == id => to,
@@ -3283,6 +3407,16 @@ fn canvas_hint(editor: &SchematicEditor, project: &Project) -> Option<String> {
         },
         Tool::Label(_) => "Click a wire or pin to attach a label · Esc ends".to_owned(),
         Tool::SheetSymbol => "Click or drag a rectangle for a new sheet · Esc ends".to_owned(),
+        Tool::BlockArea if editor.blocks.draft_points.is_empty() => {
+            "Drag a rectangle or click corners to outline a block · Esc cancels".to_owned()
+        }
+        Tool::BlockArea if editor.blocks.draft_points.len() < 3 => {
+            "Click at least 3 corners · Backspace undoes · Esc cancels".to_owned()
+        }
+        Tool::BlockArea => {
+            "Click to add corner · click first corner, double-click, or Enter closes · Esc cancels"
+                .to_owned()
+        }
         Tool::Draw(DrawTool::Note) => "Click to add the note · Esc ends".to_owned(),
         Tool::Draw(_) if editor.draw_from.is_some() => {
             "Click the other end · Esc cancels".to_owned()
@@ -3290,6 +3424,9 @@ fn canvas_hint(editor: &SchematicEditor, project: &Project) -> Option<String> {
         Tool::Draw(_) => "Click to start · Esc ends".to_owned(),
         Tool::Select if !editor.group.is_empty() => {
             format!("Drag to move · {COMMAND_KEY}+R rotates · Shift+X mirrors · Delete removes")
+        }
+        Tool::Select if editor.blocks.selected.is_some() => {
+            "Drag dashed border to move block · Delete removes block (parts stay)".to_owned()
         }
         Tool::Select if editor.edited_path(project).is_some() => {
             "Drag reshapes · double-click adds or drops a corner · ⇧Delete splits".to_owned()

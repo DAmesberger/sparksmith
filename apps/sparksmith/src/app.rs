@@ -247,6 +247,8 @@ pub struct App {
     welcome: Option<u64>,
     /// Deterministic website media capture driver (`SPARKSMITH_CAPTURE_SPEC`).
     capture: Option<capture::CaptureDriver>,
+    /// Last PCB block selection seen, for bidirectional cross-probe sync with Schematic.
+    last_pcb_block: Option<sparksmith_core::Id>,
 }
 
 impl App {
@@ -509,6 +511,7 @@ impl App {
             updating: None,
             welcome: None,
             capture: capture::CaptureDriver::from_env(),
+            last_pcb_block: None,
         }
     }
 
@@ -686,7 +689,35 @@ impl App {
                 }
                 // A block just made is selected, its name on its card.
                 if let sparksmith_core::Outcome::BlockAdded { block } = &outcome {
+                    if let Some(region) = self.schematic.take_pending_block_region() {
+                        let rev = self.engine.revision();
+                        if self
+                            .engine
+                            .apply_hosted(
+                                rev,
+                                Operation::Block(
+                                    sparksmith_core::instances::blocks::BlockCommand::SetSheetRegion {
+                                        id: *block,
+                                        region: Some(region),
+                                    },
+                                ),
+                                evaluators,
+                            )
+                            .is_ok()
+                        {
+                            let _ = self.engine.join_last_step(rev);
+                        }
+                    }
                     self.pcb.select_block(*block);
+                    self.schematic
+                        .select_block_from_pcb(Some(*block), self.engine.project());
+                    self.last_pcb_block = Some(*block);
+                }
+                if let Some(follow) = self.schematic.take_pending_follow_op() {
+                    let rev = self.engine.revision();
+                    if self.engine.apply_hosted(rev, follow, evaluators).is_ok() {
+                        let _ = self.engine.join_last_step(rev);
+                    }
                 }
                 if let sparksmith_core::Outcome::PartsKept { parts } = &outcome {
                     self.say(
@@ -741,8 +772,16 @@ impl App {
             Err(_)
                 if schematic.as_ref().is_some_and(|command| {
                     self.schematic.review_named_merge(&self.engine, command)
-                }) => {}
-            Err(error) => self.refuse(ctx, origin, error, action.as_deref()),
+                }) =>
+            {
+                let _ = self.schematic.take_pending_block_region();
+                let _ = self.schematic.take_pending_follow_op();
+            }
+            Err(error) => {
+                let _ = self.schematic.take_pending_block_region();
+                let _ = self.schematic.take_pending_follow_op();
+                self.refuse(ctx, origin, error, action.as_deref());
+            }
         }
     }
 
@@ -1803,6 +1842,7 @@ impl App {
             recent: _,
             recent_seen: _,
             capture: _,
+            last_pcb_block,
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
@@ -1828,6 +1868,7 @@ impl App {
         *browser_menu = Default::default();
         *after_commit = Default::default();
         *updating = None;
+        *last_pcb_block = None;
         #[cfg(target_os = "macos")]
         menu_runs.clear();
         forget_in_memory(ctx);
@@ -1983,6 +2024,23 @@ impl App {
             let key = ModelKey::Project(Arc::clone(self.engine.project_arc()));
             if let Some(wait) = self.scene.prefetch(key, self.now) {
                 ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// Bidirectional block selection sync across Schematic and PCB workspaces.
+    fn sync_block_selection(&mut self) {
+        if let Some(id) = self.schematic.take_block_sync() {
+            self.pcb.select_block(id);
+            self.last_pcb_block = Some(id);
+            return;
+        }
+        let pcb_block = self.pcb.selected_block();
+        if pcb_block != self.last_pcb_block {
+            self.last_pcb_block = pcb_block;
+            if let Some(id) = pcb_block {
+                self.schematic
+                    .select_block_from_pcb(Some(id), self.engine.project());
             }
         }
     }
@@ -2464,6 +2522,7 @@ impl eframe::App for App {
         self.ribbon(ui);
         self.assistant_column(ui);
         self.workspace_area(ui);
+        self.sync_block_selection();
         if self.resize_reroute.observe(&self.engine) {
             ctx.request_repaint();
         }

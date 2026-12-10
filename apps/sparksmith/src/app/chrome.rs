@@ -817,6 +817,7 @@ impl App {
             Workspace::Schematic => browser::Lit {
                 component: self.browser_component,
                 instance: self.schematic.selected_instance(),
+                block: self.schematic.selected_block(),
                 net: self.schematic.selected_net(&self.engine),
                 sheet: Some(self.schematic.active_sheet()),
                 sheet_use: self.schematic.active_path().and_then(|p| {
@@ -897,8 +898,16 @@ impl App {
                 self.pcb.set_selection(None, Some(id), net);
             }
             Pick::Block(id) => {
-                self.workspace = Workspace::Pcb;
-                self.pcb.show_block(id, self.engine.project());
+                if self.workspace == Workspace::Schematic {
+                    self.schematic.show_block(id, self.engine.project());
+                    self.pcb.select_block(id);
+                } else {
+                    self.workspace = Workspace::Pcb;
+                    self.pcb.show_block(id, self.engine.project());
+                    self.schematic
+                        .select_block_from_pcb(Some(id), self.engine.project());
+                }
+                self.last_pcb_block = Some(id);
             }
             Pick::Board => {
                 self.workspace = Workspace::Pcb;
