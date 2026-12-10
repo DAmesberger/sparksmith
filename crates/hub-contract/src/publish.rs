@@ -15,6 +15,7 @@ use crate::sign::Ed25519Key;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Text of at most `MAX` characters, refused when longer, never cut.
@@ -402,6 +403,64 @@ pub struct GateFinding {
     pub message: Text<MAX_FINDING_MESSAGE>,
 }
 
+/// Whether a canonical `/p/{slug}` catalog part is a standard commodity value
+/// (backed by an AML table) or a specific manufacturer part number (B2-4, 1.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PartClass {
+    StandardCommodity,
+    SpecificMpn,
+}
+
+impl PartClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StandardCommodity => "standard_commodity",
+            Self::SpecificMpn => "specific_mpn",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "standard_commodity" => Some(Self::StandardCommodity),
+            "specific_mpn" => Some(Self::SpecificMpn),
+            _ => None,
+        }
+    }
+}
+
+/// One Approved Manufacturer List (AML) cross-reference entry or folded
+/// packaging variant for a canonical catalog part (B2-4, 1.9).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct AmlEntry {
+    pub manufacturer: String,
+    pub mpn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packaging_suffix: Option<String>,
+}
+
+/// Completeness flags enforced by the public catalog gate
+/// (`Symbol + Footprint + 3D`, B2-4, 1.9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PartCompleteness {
+    #[serde(default)]
+    pub has_symbol: bool,
+    #[serde(default)]
+    pub has_footprint: bool,
+    #[serde(default)]
+    pub has_3d: bool,
+}
+
+impl PartCompleteness {
+    /// True when symbol, footprint, and 3D model are all present.
+    pub fn is_complete(self) -> bool {
+        self.has_symbol && self.has_footprint && self.has_3d
+    }
+}
+
 /// One version of one of the account's entries, or of the review queue:
 /// the reply to a submission and a row of [`PartList`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +482,21 @@ pub struct PartRow {
     pub moderation: Option<Moderation>,
     /// Seconds since the Unix epoch.
     pub submitted_at: u64,
+    /// Canonical `/p/{slug}` catalog identifier (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_slug: Option<String>,
+    /// Commodity vs. specific MPN classification (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_class: Option<PartClass>,
+    /// Approved Manufacturer List / folded packaging alternates (1.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aml: Vec<AmlEntry>,
+    /// Public catalog gate completeness flags (`symbol + footprint + 3D`, 1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<PartCompleteness>,
+    /// Generator key-to-canonical-slug mapping (1.9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_map: BTreeMap<String, String>,
 }
 
 /// `GET /v1/account/parts` and `GET /v1/admin/review`: one page of rows,

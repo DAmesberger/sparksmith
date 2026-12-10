@@ -46,6 +46,19 @@ pub struct AccountAi {
     /// Search with AI, when the server has it switched on.
     #[serde(default)]
     pub search: Option<AiSearchInfo>,
+    /// Month-to-date AI spend grouped by category/phase (1.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_category: Vec<AiCategorySpend>,
+}
+
+/// Month-to-date AI spend for one category/phase in [`AccountAi::by_category`] (1.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiCategorySpend {
+    pub category: String,
+    /// Charged in nano-euros since `AccountAi::month_start`.
+    pub month_neur: i64,
+    #[serde(default)]
+    pub requests: u32,
 }
 
 /// One settled request.
@@ -67,6 +80,10 @@ pub struct AiRequest {
     /// not know, which a client shows as it is.
     #[serde(default)]
     pub purpose: Option<String>,
+    /// Optional design phase tag (e.g. `floorplan`, `schematic`, `placement`,
+    /// `routing`, `part_design`, `visual_critique`, 1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// Credit added or taken away.

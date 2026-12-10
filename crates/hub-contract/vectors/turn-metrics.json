@@ -1,0 +1,1 @@
+{"run_id":"run-46f5ba45","turn":3,"autoroute_ms":1420,"placement_ms":310,"drc_ms":85,"ui_frame_stall_ms":12,"describe_counts":{"layout.autoroute":1,"plan.propose":2},"stop_reason":"converged"}

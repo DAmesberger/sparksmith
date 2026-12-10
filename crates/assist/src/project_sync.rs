@@ -379,6 +379,8 @@ pub fn build_upload_with_remix(
         } else {
             None
         },
+        eco: None,
+        e2ee: None,
     };
     upload
         .decode()

@@ -60,7 +60,12 @@ pub const MAJOR: u32 = 1;
 /// research docs & CAS assets; Phase C organizations, multi-PCB programs,
 /// cross-company members, rolled-up BOM JSON/CSV; and per-account/per-project
 /// AI privacy modes (`eu-sovereign`/`eu-hybrid`/`frontier`).
-pub const MINOR: u32 = 8;
+/// 9: Beta 2.0/2.1 Zero-Knowledge E2EE private PCBs (`e2ee`, org `require_e2ee`,
+/// opaque E2EE co-op frames), "Git for PCBs" ECO revisions & signed release
+/// milestones, canonical `/p/{slug}` parts catalog metadata (`PartClass`,
+/// `AmlEntry`, `PartCompleteness`, `key_map`), AI category/phase ledger spend,
+/// and structurally anonymized SparkRoute stuck-route reproducers & turn metrics.
+pub const MINOR: u32 = 9;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

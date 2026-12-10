@@ -141,6 +141,35 @@ pub const MAX_RESEARCH_DOC_BYTES: u64 = 512 * 1024;
 /// Bytes of one content-addressed research document attachment (16 MiB).
 pub const MAX_DOC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
+// Zero-Knowledge E2EE, ECO revisions/milestones & SparkRoute reproducers (contract 1.9).
+
+/// Bytes of a single base64 E2EE header/key field (nonce, X25519 pubkey, wrapped DEK).
+pub const MAX_E2EE_FIELD_BYTES: usize = 4096;
+/// Bytes of an account's client-encrypted E2EE recovery backup blob (base64).
+pub const MAX_E2EE_RECOVERY_BLOB_BYTES: usize = 32 * 1024;
+/// Wrapped DEKs carried for one project.
+pub const MAX_WRAPPED_DEKS: usize = 2048;
+/// Parent revision hashes listed on one ECO commit.
+pub const MAX_ECO_PARENTS: usize = 16;
+/// Sign-off identifiers pinned to one release milestone tag.
+pub const MAX_MILESTONE_SIGNOFFS: usize = 64;
+/// Bytes of an anonymized SparkRoute stuck-route reproducer body (4 MiB).
+pub const MAX_REPRO_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum copper layers in an anonymized stuck-route reproducer.
+pub const MAX_REPRO_LAYERS: u8 = 32;
+/// Maximum vertices in a reproducer board outline or obstacle polygon.
+pub const MAX_REPRO_OUTLINE_VERTICES: usize = 4_096;
+/// Maximum anonymized pads in one stuck-route reproducer.
+pub const MAX_REPRO_PADS: usize = 50_000;
+/// Maximum anonymized obstacles in one stuck-route reproducer.
+pub const MAX_REPRO_OBSTACLES: usize = 50_000;
+/// Maximum anonymized nets in one stuck-route reproducer.
+pub const MAX_REPRO_NETS: usize = 20_000;
+/// Maximum machine diagnostic codes or `describe_counts` entries.
+pub const MAX_REPRO_DIAGNOSTIC_CODES: usize = 256;
+/// Bytes of one machine diagnostic code or verb key.
+pub const MAX_REPRO_DIAGNOSTIC_CODE_LEN: usize = 64;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

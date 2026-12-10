@@ -108,8 +108,16 @@ pub struct CollabOpEnvelope<P = serde_json::Value> {
     /// Timestamp in seconds since the Unix epoch.
     #[serde(default)]
     pub sent_at: u64,
-    /// Encoded operation payload.
+    /// Encoded operation payload (empty/null when `ciphertext_b64` carries an
+    /// E2EE frame).
     pub payload: P,
+    /// E2EE key epoch when this operation frame is end-to-end encrypted (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_epoch: Option<u32>,
+    /// Opaque base64 AES-256-GCM ciphertext relayed by Hub without reading
+    /// plaintext (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext_b64: Option<String>,
 }
 
 /// Live presence state of one participant in a cooperative editing room (1.7).
@@ -132,6 +140,13 @@ pub struct CollabPresence {
     /// Seconds since the Unix epoch when this presence was updated.
     #[serde(default)]
     pub updated_at: u64,
+    /// E2EE key epoch when cursor/selection presence is end-to-end encrypted (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_epoch: Option<u32>,
+    /// Opaque base64 AES-256-GCM encrypted presence payload relayed by Hub
+    /// without reading plaintext (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext_b64: Option<String>,
 }
 
 /// Receipt returned when storing a content-addressed binary asset via

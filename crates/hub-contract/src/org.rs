@@ -127,6 +127,26 @@ pub struct OrgSummary {
     pub member_count: u64,
     #[serde(default)]
     pub created_at: u64,
+    /// When `true`, all new boards created under this organization must enable
+    /// Zero-Knowledge E2EE (1.9).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_e2ee: bool,
+}
+
+/// Organization-level security & E2EE policy preferences (1.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgPolicy {
+    /// Require Zero-Knowledge E2EE on all new boards created under this org (1.9).
+    #[serde(default)]
+    pub require_e2ee: bool,
+    /// Optional company-held offline X25519 escrow public key (base64) for
+    /// recovering departing employees' E2EE boards (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_pubkey_b64: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// `GET /v1/orgs` reply (1.8).

@@ -1422,6 +1422,8 @@ mod tests {
                 assets: Vec::new(),
                 published_drafts: None,
             },
+            e2ee_epoch: None,
+            ciphertext_b64: None,
         };
         viewer.send_raw_op_for_test(raw_envelope)?;
         let viewer_events = viewer.poll_incoming(Duration::from_millis(200))?;

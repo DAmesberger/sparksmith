@@ -70,6 +70,15 @@ pub const ROLLED_UP_BOM: &[u8] = include_bytes!("../vectors/rolled-up-bom.json")
 /// Per-account and per-project AI privacy preferences (1.8).
 pub const ACCOUNT_AI_PREFS: &[u8] = include_bytes!("../vectors/account-ai-prefs.json");
 pub const PROJECT_AI_PREFS: &[u8] = include_bytes!("../vectors/project-ai-prefs.json");
+/// Zero-Knowledge E2EE, ECO revisions, milestones & SparkRoute telemetry (1.9).
+pub const E2EE_ENVELOPE: &[u8] = include_bytes!("../vectors/e2ee-envelope.json");
+pub const WRAPPED_DEK_LIST: &[u8] = include_bytes!("../vectors/wrapped-dek-list.json");
+pub const PROJECT_E2EE_POLICY: &[u8] = include_bytes!("../vectors/project-e2ee-policy.json");
+pub const ACCOUNT_E2EE_KEYS: &[u8] = include_bytes!("../vectors/account-e2ee-keys.json");
+pub const REVISION_ECO: &[u8] = include_bytes!("../vectors/revision-eco.json");
+pub const MILESTONE_TAG: &[u8] = include_bytes!("../vectors/milestone-tag.json");
+pub const STUCK_ROUTE_REPRODUCER: &[u8] = include_bytes!("../vectors/stuck-route-reproducer.json");
+pub const TURN_METRICS: &[u8] = include_bytes!("../vectors/turn-metrics.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

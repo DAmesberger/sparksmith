@@ -87,6 +87,11 @@ impl Registry {
                 glb: None,
                 category: None,
                 aliases: Vec::new(),
+                canonical_slug: None,
+                part_class: None,
+                aml: Vec::new(),
+                completeness: None,
+                key_map: std::collections::BTreeMap::new(),
             })
             .collect();
         match source_catalog(first.library, "Fixture registry (private)", &records) {
@@ -198,6 +203,11 @@ impl Registry {
                     trust: (public && !refused).then_some(Trust::Community),
                     moderation: None,
                     submitted_at: 1_765_300_000,
+                    canonical_slug: None,
+                    part_class: None,
+                    aml: Vec::new(),
+                    completeness: None,
+                    key_map: std::collections::BTreeMap::new(),
                 };
                 uploads
                     .parts

@@ -360,6 +360,8 @@ mod tests {
             cursor_nm: Some([12_000_000, 8_000_000]),
             selection: vec!["R1".into()],
             updated_at: 100,
+            e2ee_epoch: None,
+            ciphertext_b64: None,
         };
         let status_live = LiveSessionStatus::Connected {
             room_id: "room-1".into(),

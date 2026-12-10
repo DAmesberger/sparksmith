@@ -19,7 +19,9 @@
 //! | [`review`] | Phase B board review workspaces, spatial notes, sign-offs, research docs & CAS assets |
 //! | [`org`] | Phase C organizations, multi-PCB programs, members and rolled-up BOM |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
-//! | [`project`] | project revisions, previews, BOM, share page |
+//! | [`project`] | project revisions, ECO metadata, signed milestones, previews, BOM, share page |
+//! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys |
+//! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
 //! | [`sign`] | Ed25519 keys and signature verification |
 //! | [`status`] | statuses, error bodies and their codes |
@@ -31,6 +33,7 @@ pub mod account;
 pub mod ai;
 pub mod collab;
 pub mod documents;
+pub mod e2ee;
 pub mod hash;
 pub mod ids;
 pub mod legal;
@@ -42,6 +45,7 @@ pub mod publish;
 pub mod review;
 pub mod route;
 pub mod sign;
+pub mod sparkroute_repro;
 pub mod status;
 pub mod version;
 

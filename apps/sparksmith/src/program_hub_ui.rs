@@ -618,6 +618,7 @@ mod tests {
             program_count: 1,
             member_count: 2,
             created_at: 1_765_100_000,
+            require_e2ee: false,
         };
         let prog = ProgramSummary {
             id: 1,

@@ -1583,6 +1583,11 @@ mod hub_nl_cache_tests {
                 glb: None,
                 category: None,
                 aliases: Vec::new(),
+                canonical_slug: None,
+                part_class: None,
+                aml: Vec::new(),
+                completeness: None,
+                key_map: std::collections::BTreeMap::new(),
             })
             .collect();
         let shard = Arc::new(Shard {

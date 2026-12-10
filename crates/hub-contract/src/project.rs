@@ -5,11 +5,13 @@
 //! A revision is named by the SHA-256 of the file's bytes and names its
 //! parent; the server refuses one whose parent is not the project's latest
 //! ([`crate::status::codes::PROJECT_DIVERGED`]), so nothing is overwritten.
+use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy};
 use crate::hash::base64_decode;
 use crate::ids::ContentHash;
 use crate::limits::{
-    MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_LIST_ROWS,
-    MAX_MACHINE, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_RENDER_BYTES, MAX_TITLE,
+    MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_LABEL,
+    MAX_LIST_ROWS, MAX_MACHINE, MAX_MILESTONE_SIGNOFFS, MAX_NAME, MAX_PREVIEW_MODEL_BYTES,
+    MAX_PROJECT_BYTES, MAX_REASON, MAX_RENDER_BYTES, MAX_TITLE,
 };
 use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visibility};
 use crate::{Error, Result};
@@ -30,7 +32,7 @@ pub struct ProjectRef {
 /// its previews. The project takes the visibility, licence and download
 /// choice of its latest upload. The same bytes as the latest revision add
 /// none and only change those settings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectUpload {
     /// The revision this file was saved over; `None` for a project's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,183 @@ pub struct ProjectUpload {
     /// or names the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remix_of: Option<RemixOf>,
+    /// Structured hardware Engineering Change Order (ECO) metadata (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco: Option<Box<RevisionEco>>,
+    /// E2EE encryption header when this revision upload carries ciphertext (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<Box<E2eeEnvelope>>,
+}
+
+/// Immutable engineering quality scorecard attached to a hardware ECO revision (1.9).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineeringScorecard {
+    #[serde(default)]
+    pub erc_errors: u32,
+    #[serde(default)]
+    pub drc_errors: u32,
+    #[serde(default)]
+    pub drc_warnings: u32,
+    #[serde(default)]
+    pub open_nets: u32,
+    #[serde(default)]
+    pub via_count: u32,
+    #[serde(default)]
+    pub part_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_profile_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_mm: Option<[f64; 2]>,
+}
+
+impl EngineeringScorecard {
+    /// Validate that optional board dimensions are finite and positive.
+    pub fn check(&self) -> Result<()> {
+        if let Some([w, h]) = self.board_mm
+            && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
+        {
+            return Err(Error::Invalid(
+                "board_mm dimensions must be finite positive numbers".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Structured hardware Engineering Change Order (ECO) commit metadata (B2-1, 1.9).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RevisionEco {
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_revisions: Vec<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorecard: Option<EngineeringScorecard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset_blob: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_sig: Option<String>,
+}
+
+impl RevisionEco {
+    /// Validate ECO text bounds, parent count, and optional scorecard.
+    pub fn check(&self) -> Result<()> {
+        if self.title.trim().is_empty() {
+            return Err(Error::Invalid("ECO title must not be empty".into()));
+        }
+        if self.title.chars().count() > MAX_TITLE {
+            return Err(Error::TooLarge(format!(
+                "ECO title exceeds {MAX_TITLE} characters"
+            )));
+        }
+        if self.rationale.chars().count() > MAX_REASON {
+            return Err(Error::TooLarge(format!(
+                "ECO rationale exceeds {MAX_REASON} characters"
+            )));
+        }
+        if self.parent_revisions.len() > MAX_ECO_PARENTS {
+            return Err(Error::TooLarge(format!(
+                "ECO parent_revisions exceeds {MAX_ECO_PARENTS} entries"
+            )));
+        }
+        if let Some(scorecard) = &self.scorecard {
+            scorecard.check()?;
+        }
+        Ok(())
+    }
+}
+
+/// Release lifecycle stage of a signed hardware milestone tag (B2-1, 1.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneStage {
+    Proto,
+    Evt,
+    Dvt,
+    Pvt,
+    Production,
+}
+
+impl MilestoneStage {
+    pub const ALL: [Self; 5] = [
+        Self::Proto,
+        Self::Evt,
+        Self::Dvt,
+        Self::Pvt,
+        Self::Production,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proto => "proto",
+            Self::Evt => "evt",
+            Self::Dvt => "dvt",
+            Self::Pvt => "pvt",
+            Self::Production => "production",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == word)
+    }
+}
+
+/// Immutable, signed release milestone tag pinned to a project revision (B2-1, 1.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneTag {
+    pub name: String,
+    pub stage: MilestoneStage,
+    pub revision: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_archive_sha256: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoff_ids: Vec<String>,
+    pub author_sig: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+impl MilestoneTag {
+    /// Validate milestone name, signature presence, and signoff count bounds.
+    pub fn check(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(Error::Invalid("milestone name must not be empty".into()));
+        }
+        if self.name.chars().count() > MAX_NAME {
+            return Err(Error::TooLarge(format!(
+                "milestone name exceeds {MAX_NAME} characters"
+            )));
+        }
+        if self.author_sig.trim().is_empty() {
+            return Err(Error::Invalid(
+                "milestone author_sig must not be empty".into(),
+            ));
+        }
+        if self.signoff_ids.len() > MAX_MILESTONE_SIGNOFFS {
+            return Err(Error::TooLarge(format!(
+                "milestone signoff_ids exceeds {MAX_MILESTONE_SIGNOFFS} entries"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `GET /v1/projects/{publisher}/{project}/milestones` reply (1.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneList {
+    #[serde(default)]
+    pub milestones: Vec<MilestoneTag>,
+}
+
+impl MilestoneList {
+    pub fn check(&self) -> Result<()> {
+        rows(self.milestones.len())?;
+        for tag in &self.milestones {
+            tag.check()?;
+        }
+        Ok(())
+    }
 }
 
 /// What a remix was made from: another project and the revision of it
@@ -116,6 +295,12 @@ impl ProjectUpload {
             Ok(data)
         };
         self.previews.bom.check()?;
+        if let Some(eco) = &self.eco {
+            eco.check()?;
+        }
+        if let Some(e2ee) = &self.e2ee {
+            e2ee.check()?;
+        }
         Ok(UploadBytes {
             file: bytes(&self.file, MAX_PROJECT_BYTES, "the project file")?,
             model: bytes(&self.previews.model, MAX_PREVIEW_MODEL_BYTES, "the model")?,
@@ -128,7 +313,7 @@ impl ProjectUpload {
 /// One revision of a project, as anyone who may see the project may see
 /// it. It has no machine name: that is the owner's alone
 /// ([`OwnerRevision`]), so no public reply can carry one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevisionInfo {
     /// SHA-256 of the file's bytes.
     pub sha256: ContentHash,
@@ -137,11 +322,17 @@ pub struct RevisionInfo {
     pub bytes: u64,
     /// Seconds since the Unix epoch.
     pub uploaded_at: u64,
+    /// Optional structured hardware ECO metadata for this revision (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco: Option<Box<RevisionEco>>,
+    /// Optional E2EE envelope header when this revision is encrypted (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<Box<E2eeEnvelope>>,
 }
 
 /// A revision as its owner sees it: the reply to an upload and a row of
 /// [`RevisionList`]. Only the owner's routes send it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OwnerRevision {
     pub revision: RevisionInfo,
     /// The machine it came from; often a person's name.
@@ -150,24 +341,27 @@ pub struct OwnerRevision {
 
 /// `GET /v1/projects/{publisher}/{project}/revisions` (the owner's): one
 /// page, newest first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevisionList {
     pub total: usize,
     pub revisions: Vec<OwnerRevision>,
 }
 
 /// One of the account's projects (the owner's).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub project: ProjectRef,
     pub visibility: Visibility,
     pub latest: OwnerRevision,
     /// Revisions in its history.
     pub revisions: usize,
+    /// Optional project E2EE policy summary (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<ProjectE2eePolicy>,
 }
 
 /// `GET /v1/account/projects`: one page, the latest change first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectList {
     pub total: usize,
     pub rows: Vec<ProjectRow>,
@@ -224,7 +418,7 @@ pub struct PublicProjectsQuery {
 /// Clients derive its top render preview URL from [`ShareFile::Top`]
 /// (`Route::ShareFile(project, ShareFile::Top)`) rather than carrying absolute
 /// URLs on the wire.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublicProjectRow {
     pub project: ProjectRef,
     pub title: Text<MAX_TITLE>,
@@ -253,7 +447,7 @@ impl PublicProjectRow {
 }
 
 /// `GET /v1/projects`: one page of public showcase projects (1.7).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PublicProjectsReply {
     pub total: usize,
     pub rows: Vec<PublicProjectRow>,
@@ -341,7 +535,7 @@ impl Bom {
 
 /// `GET /v1/share/{publisher}/{project}`: what the read-only page of a
 /// public or link project shows. Its files are [`ShareFile`]s.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharePage {
     pub project: ProjectRef,
     pub title: Text<MAX_TITLE>,
@@ -358,6 +552,9 @@ pub struct SharePage {
     /// Its remixes (1.6).
     #[serde(default)]
     pub remixes: Remixes,
+    /// Optional E2EE policy metadata for opt-in `#fragment` browser decryption (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<ProjectE2eePolicy>,
 }
 
 /// A file of a share page, of its shown revision; served as itself, not as

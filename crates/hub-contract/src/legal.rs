@@ -60,7 +60,7 @@ pub struct ReportReceipt {
 }
 
 /// One project in an export, with its whole history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportedProject {
     pub project: ProjectRef,
     pub visibility: Visibility,
@@ -70,7 +70,7 @@ pub struct ExportedProject {
 
 /// `GET /v1/account/export`: everything stored for the account, as data;
 /// the part and project files themselves are fetched by their routes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccountExport {
     /// [`EXPORT_FORMAT`].
     pub format: u32,

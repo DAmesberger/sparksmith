@@ -447,6 +447,8 @@ impl CollabSession {
             base_revision: self.base_revision,
             sent_at: now_unix,
             payload: payload.clone(),
+            e2ee_epoch: None,
+            ciphertext_b64: None,
         };
         self.pending_local.push_back(PendingOp {
             client_op_id,
@@ -716,6 +718,8 @@ impl CollabSession {
                 base_revision: self.base_revision,
                 sent_at: pending.sent_at,
                 payload: pending.payload.clone(),
+                e2ee_epoch: None,
+                ciphertext_b64: None,
             })
             .collect()
     }

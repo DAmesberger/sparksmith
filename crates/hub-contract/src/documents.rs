@@ -7,10 +7,12 @@ use crate::ids::{ContentHash, LibraryId, SourceLineageId};
 use crate::limits::{
     MAX_BUNDLE_BYTES, MAX_INDEX_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARDS,
 };
+pub use crate::publish::{AmlEntry, PartClass, PartCompleteness};
 use crate::version::FORMAT;
 use crate::{Error, Result, decode, lenient};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `GET /v1/index`: the current snapshot and its shards.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -58,6 +60,21 @@ pub struct ShardEntry {
     /// Optional human-written search aliases (1.7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Canonical `/p/{slug}` catalog identifier (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_slug: Option<String>,
+    /// Commodity vs. specific MPN classification (1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_class: Option<PartClass>,
+    /// Approved Manufacturer List / folded packaging alternates (1.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aml: Vec<AmlEntry>,
+    /// Public catalog gate completeness flags (`symbol + footprint + 3D`, 1.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<PartCompleteness>,
+    /// Generator key-to-canonical-slug mapping (1.9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_map: BTreeMap<String, String>,
 }
 
 /// What a review word says.

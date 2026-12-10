@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 8));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 9));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -871,5 +871,314 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         Route::parse("GET", "/v1/orgs/acme-hw/programs/drone-v2/bom?format=xml"),
         Err(Refused::Invalid(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
+    use crate::ai::{AccountAi, AiCategorySpend, AiRequest};
+    use crate::collab::{CollabOpEnvelope, CollabPresence};
+    use crate::documents::{AmlEntry, PartClass, PartCompleteness, ShardEntry};
+    use crate::e2ee::{
+        AccountE2eeKeys, E2EE_ENVELOPE_VERSION, E2eeBlobKind, E2eeCipher, E2eeEnvelope,
+        ProjectE2eePolicy, RecipientKind, WrappedDekList, aad,
+    };
+    use crate::limits::{MAX_ACCOUNT_BYTES, MAX_LIST_BYTES, MAX_REPRO_BYTES};
+    use crate::org::{OrgPolicy, OrgSummary};
+    use crate::project::{
+        EngineeringScorecard, MilestoneList, MilestoneStage, MilestoneTag, ProjectRef,
+        ProjectUpload, RevisionEco, RevisionInfo,
+    };
+    use crate::publish::{EntryName, PartRow, PublisherSlug};
+    use crate::route::{Auth, Caching, Method};
+    use crate::sparkroute_repro::{
+        AnonNet, AnonObstacle, AnonPad, AnonRouteRules, STUCK_ROUTE_REPRO_FORMAT_VERSION,
+        StuckRouteReproducer, TurnMetrics,
+    };
+    use std::collections::BTreeMap;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 9));
+
+    // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
+    round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
+    round_trips::<WrappedDekList>(vectors::WRAPPED_DEK_LIST)?;
+    round_trips::<ProjectE2eePolicy>(vectors::PROJECT_E2EE_POLICY)?;
+    round_trips::<AccountE2eeKeys>(vectors::ACCOUNT_E2EE_KEYS)?;
+    round_trips::<RevisionEco>(vectors::REVISION_ECO)?;
+    round_trips::<MilestoneTag>(vectors::MILESTONE_TAG)?;
+    round_trips::<StuckRouteReproducer>(vectors::STUCK_ROUTE_REPRODUCER)?;
+    round_trips::<TurnMetrics>(vectors::TURN_METRICS)?;
+
+    let env: E2eeEnvelope = serde_json::from_slice(vectors::E2EE_ENVELOPE)?;
+    env.check()?;
+    assert_eq!(env.version, E2EE_ENVELOPE_VERSION);
+    assert_eq!(env.cipher, E2eeCipher::Aes256Gcm);
+    assert_eq!(env.blob_kind, E2eeBlobKind::Project);
+
+    let deks: WrappedDekList = serde_json::from_slice(vectors::WRAPPED_DEK_LIST)?;
+    deks.check()?;
+    assert_eq!(deks.deks[0].recipient_kind, RecipientKind::Account);
+
+    let policy: ProjectE2eePolicy = serde_json::from_slice(vectors::PROJECT_E2EE_POLICY)?;
+    policy.check()?;
+    assert!(policy.enabled && !policy.allow_browser_preview && policy.key_epoch == 2);
+
+    let acct_keys: AccountE2eeKeys = serde_json::from_slice(vectors::ACCOUNT_E2EE_KEYS)?;
+    acct_keys.check()?;
+
+    // Canonical AAD format & all blob kinds.
+    assert_eq!(
+        aad("acme/flight-ctrl", "rev-42", E2eeBlobKind::PreviewGlb, 3),
+        "sparksmith-e2ee-v1|acme/flight-ctrl|rev-42|preview_glb|3"
+    );
+    for kind in E2eeBlobKind::ALL {
+        assert_eq!(E2eeBlobKind::parse(kind.as_str()), Some(kind));
+        assert_eq!(kind.to_string(), kind.as_str());
+    }
+
+    // E2EE validation rejects wrong version and empty nonce.
+    let mut bad_env = env.clone();
+    bad_env.version = 2;
+    assert!(matches!(bad_env.check(), Err(Error::Invalid(_))));
+    bad_env.version = 1;
+    bad_env.nonce_b64 = String::new();
+    assert!(matches!(bad_env.check(), Err(Error::Invalid(_))));
+    let mut bad_dek = deks.deks[0].clone();
+    bad_dek.wrapped_key_b64 = "   ".into();
+    assert!(matches!(bad_dek.check(), Err(Error::Invalid(_))));
+
+    // 2. Org E2EE policy & 1.8 backward compatibility.
+    let legacy_org: OrgSummary =
+        serde_json::from_str(r#"{"id":1,"slug":"acme-hw","name":"Acme","role":"owner"}"#)?;
+    assert!(!legacy_org.require_e2ee);
+    let org_policy: OrgPolicy = serde_json::from_str(r#"{"require_e2ee":true}"#)?;
+    assert!(org_policy.require_e2ee);
+    assert_eq!(org_policy.escrow_pubkey_b64, None);
+
+    // 3. Collab E2EE opaque frames + 1.7/1.8 backward compatibility.
+    let legacy_op: CollabOpEnvelope = serde_json::from_slice(vectors::COLLAB_OP)?;
+    assert_eq!(legacy_op.e2ee_epoch, None);
+    assert_eq!(legacy_op.ciphertext_b64, None);
+    let mut e2ee_op = legacy_op;
+    e2ee_op.e2ee_epoch = Some(2);
+    e2ee_op.ciphertext_b64 = Some("YWJjZA==".into());
+    e2ee_op.payload = Value::Null;
+    let e2ee_op_back: CollabOpEnvelope = serde_json::from_slice(&serde_json::to_vec(&e2ee_op)?)?;
+    assert_eq!(e2ee_op_back, e2ee_op);
+
+    let legacy_presence: CollabPresence = serde_json::from_slice(vectors::COLLAB_PRESENCE)?;
+    assert_eq!(legacy_presence.e2ee_epoch, None);
+    assert_eq!(legacy_presence.ciphertext_b64, None);
+
+    // 4. ECO revisions & signed milestones + 1.8 backward compatibility.
+    let eco: RevisionEco = serde_json::from_slice(vectors::REVISION_ECO)?;
+    eco.check()?;
+    let bad_scorecard = EngineeringScorecard {
+        board_mm: Some([-1.0, 20.0]),
+        ..EngineeringScorecard::default()
+    };
+    assert!(matches!(bad_scorecard.check(), Err(Error::Invalid(_))));
+
+    let milestone: MilestoneTag = serde_json::from_slice(vectors::MILESTONE_TAG)?;
+    milestone.check()?;
+    assert_eq!(milestone.stage, MilestoneStage::Evt);
+    for stage in MilestoneStage::ALL {
+        assert_eq!(MilestoneStage::parse(stage.as_str()), Some(stage));
+    }
+    let mlist = MilestoneList {
+        milestones: vec![milestone.clone()],
+    };
+    mlist.check()?;
+
+    let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
+    assert_eq!(upload.eco, None);
+    assert_eq!(upload.e2ee, None);
+    upload.eco = Some(Box::new(eco.clone()));
+    upload.e2ee = Some(Box::new(env.clone()));
+    assert!(upload.decode().is_ok());
+    let rev_info: RevisionInfo = serde_json::from_str(
+        r#"{"sha256":"24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93","bytes":43,"uploaded_at":1765200000}"#,
+    )?;
+    assert_eq!(rev_info.eco, None);
+    assert_eq!(rev_info.e2ee, None);
+
+    // 5. Canonical `/p/{slug}` parts metadata on ShardEntry & PartRow (1.8 backward compat).
+    let mut shard_entry: ShardEntry = serde_json::from_str(
+        r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ex-r0603","review":"reviewed"}"#,
+    )?;
+    assert_eq!(shard_entry.canonical_slug, None);
+    assert_eq!(shard_entry.part_class, None);
+    assert!(shard_entry.aml.is_empty());
+    assert_eq!(shard_entry.completeness, None);
+    assert!(shard_entry.key_map.is_empty());
+
+    shard_entry.canonical_slug = Some("r-0402-10k-1pct".into());
+    shard_entry.part_class = Some(PartClass::StandardCommodity);
+    shard_entry.aml = vec![AmlEntry {
+        manufacturer: "Yageo".into(),
+        mpn: "RC0402FR-0710KL".into(),
+        packaging_suffix: Some("-07".into()),
+    }];
+    let comp = PartCompleteness {
+        has_symbol: true,
+        has_footprint: true,
+        has_3d: true,
+    };
+    assert!(comp.is_complete());
+    assert!(
+        !(PartCompleteness {
+            has_3d: false,
+            ..comp
+        })
+        .is_complete()
+    );
+    shard_entry.completeness = Some(comp);
+    shard_entry.key_map = BTreeMap::from([("10k_0402".into(), "r-0402-10k-1pct".into())]);
+    let shard_entry_back: ShardEntry = serde_json::from_slice(&serde_json::to_vec(&shard_entry)?)?;
+    assert_eq!(shard_entry_back, shard_entry);
+
+    let part_list: crate::publish::PartList = serde_json::from_slice(vectors::PART_LIST)?;
+    let mut part_row: PartRow = part_list.rows[0].clone();
+    assert_eq!(part_row.canonical_slug, None);
+    part_row.canonical_slug = Some("stm32h743vit6".into());
+    part_row.part_class = Some(PartClass::SpecificMpn);
+    let part_row_back: PartRow = serde_json::from_slice(&serde_json::to_vec(&part_row)?)?;
+    assert_eq!(part_row_back, part_row);
+
+    // 6. AI category/phase ledger spend (exact `month_neur` wire shape + 1.8 backward compat).
+    let mut account_ai: AccountAi = serde_json::from_slice(vectors::ACCOUNT_AI)?;
+    assert!(account_ai.by_category.is_empty());
+    assert!(account_ai.recent.iter().all(|r| r.phase.is_none()));
+    account_ai.by_category.push(AiCategorySpend {
+        category: "assistant:floorplan".into(),
+        month_neur: 5_570_000_000,
+        requests: 41,
+    });
+    account_ai.recent.push(AiRequest {
+        at: 1_765_300_100,
+        model: Some("google/gemini-4-neon".into()),
+        input_tokens: Some(12_000),
+        cached_input_tokens: Some(10_000),
+        output_tokens: Some(250),
+        cost_neur: 120_000_000,
+        purpose: Some("assistant:floorplan".into()),
+        phase: Some("floorplan".into()),
+    });
+    let ai_json = serde_json::to_string(&account_ai)?;
+    assert!(ai_json.contains("\"month_neur\":5570000000"));
+    assert!(ai_json.contains("\"phase\":\"floorplan\""));
+    let account_ai_back: AccountAi = serde_json::from_str(&ai_json)?;
+    assert_eq!(account_ai_back, account_ai);
+
+    // 7. Structurally anonymized StuckRouteReproducer & TurnMetrics validation.
+    let repro: StuckRouteReproducer = serde_json::from_slice(vectors::STUCK_ROUTE_REPRODUCER)?;
+    repro.check()?;
+    assert_eq!(repro.format_version, STUCK_ROUTE_REPRO_FORMAT_VERSION);
+
+    let mut bad_repro = repro.clone();
+    bad_repro
+        .diagnostic_codes
+        .push("net VCC_3V3 failed!".into());
+    assert!(matches!(bad_repro.check(), Err(Error::Invalid(_))));
+    let mut bad_idx_repro = repro.clone();
+    bad_idx_repro.open_net_indices.push(99);
+    assert!(matches!(bad_idx_repro.check(), Err(Error::Invalid(_))));
+    let bad_empty_repro = StuckRouteReproducer {
+        format_version: 1,
+        layer_count: 2,
+        board_outline_nm: vec![[0, 0], [10, 0]],
+        pads: vec![AnonPad::default()],
+        obstacles: vec![AnonObstacle::default()],
+        nets: vec![AnonNet::default()],
+        rules: AnonRouteRules::default(),
+        open_net_indices: vec![],
+        diagnostic_codes: vec![],
+    };
+    assert!(matches!(bad_empty_repro.check(), Err(Error::Invalid(_))));
+
+    let metrics: TurnMetrics = serde_json::from_slice(vectors::TURN_METRICS)?;
+    metrics.check()?;
+    let mut bad_metrics = metrics.clone();
+    bad_metrics.stop_reason = Some("user typed free text prompt".into());
+    assert!(matches!(bad_metrics.check(), Err(Error::Invalid(_))));
+
+    // 8. All 1.9 routes parse, round-trip target(), enforce Auth::Required & bounds.
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+        project: EntryName::parse("flight-ctrl").ok_or("proj")?,
+    };
+    let routes_1_9 = [
+        (Route::AccountE2eeKeys, Method::Get, "/v1/account/e2ee/keys"),
+        (
+            Route::UpdateAccountE2eeKeys,
+            Method::Put,
+            "/v1/account/e2ee/keys",
+        ),
+        (
+            Route::ProjectE2eePolicy(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/flight-ctrl/e2ee/policy",
+        ),
+        (
+            Route::UpdateProjectE2eePolicy(pref.clone()),
+            Method::Put,
+            "/v1/projects/acme/flight-ctrl/e2ee/policy",
+        ),
+        (
+            Route::ProjectWrappedDeks(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/flight-ctrl/e2ee/deks",
+        ),
+        (
+            Route::PutProjectWrappedDeks(pref.clone()),
+            Method::Put,
+            "/v1/projects/acme/flight-ctrl/e2ee/deks",
+        ),
+        (
+            Route::ProjectMilestones(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/flight-ctrl/milestones",
+        ),
+        (
+            Route::CreateProjectMilestone(pref),
+            Method::Post,
+            "/v1/projects/acme/flight-ctrl/milestones",
+        ),
+        (
+            Route::SparkrouteReproducers,
+            Method::Post,
+            "/v1/telemetry/sparkroute-reproducer",
+        ),
+        (
+            Route::TelemetryTurnMetrics,
+            Method::Post,
+            "/v1/telemetry/turn-metrics",
+        ),
+    ];
+    for (route, expected_method, expected_target) in &routes_1_9 {
+        assert_eq!(route.method(), *expected_method);
+        assert_eq!(route.target(), *expected_target);
+        assert_eq!(route.auth(), Auth::Required);
+        assert_eq!(route.caching(), Caching::Never);
+        let parsed = Route::parse(expected_method.as_str(), expected_target)
+            .map_err(|e| format!("{expected_target}: {e:?}"))?;
+        assert_eq!(&parsed, route);
+    }
+    assert_eq!(Route::SparkrouteReproducers.max_request(), MAX_REPRO_BYTES);
+    assert_eq!(Route::SparkrouteReproducers.max_reply(), MAX_ACCOUNT_BYTES);
+    assert_eq!(Route::TelemetryTurnMetrics.max_request(), MAX_ACCOUNT_BYTES);
+    assert_eq!(
+        Route::PutProjectWrappedDeks(ProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+            project: EntryName::parse("flight-ctrl").ok_or("proj")?,
+        })
+        .max_request(),
+        MAX_LIST_BYTES
+    );
+    // Wrong methods on 1.9 routes are refused.
+    assert!(Route::parse("GET", "/v1/telemetry/sparkroute-reproducer").is_err());
+    assert!(Route::parse("GET", "/v1/telemetry/turn-metrics").is_err());
+    assert!(Route::parse("DELETE", "/v1/account/e2ee/keys").is_err());
+    assert!(Route::parse("POST", "/v1/projects/acme/flight-ctrl/e2ee/policy").is_err());
     Ok(())
 }

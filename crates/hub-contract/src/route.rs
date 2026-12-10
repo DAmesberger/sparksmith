@@ -6,7 +6,7 @@ use crate::limits::{
     DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_BUNDLE_BYTES,
     MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES,
     MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
-    MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
+    MAX_REPRO_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
     MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
 use crate::org::{BomFormat, OrgSlug, ProgramSlug};
@@ -314,6 +314,37 @@ pub enum Route {
     /// [`crate::ai::UpdateProjectAiPreferences`], replies
     /// [`crate::ai::ProjectAiPreferences`] (1.8).
     UpdateProjectAiPreferences(ProjectRef),
+
+    // Zero-Knowledge E2EE, ECO Milestones & Opt-In Telemetry (1.9).
+    /// `GET /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`] (1.9).
+    AccountE2eeKeys,
+    /// `PUT /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`] (1.9).
+    UpdateAccountE2eeKeys,
+    /// `GET /v1/projects/{publisher}/{project}/e2ee/policy`:
+    /// [`crate::e2ee::ProjectE2eePolicy`] (1.9).
+    ProjectE2eePolicy(ProjectRef),
+    /// `PUT /v1/projects/{publisher}/{project}/e2ee/policy`:
+    /// [`crate::e2ee::ProjectE2eePolicy`] (1.9).
+    UpdateProjectE2eePolicy(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/e2ee/deks`:
+    /// [`crate::e2ee::WrappedDekList`] (1.9).
+    ProjectWrappedDeks(ProjectRef),
+    /// `PUT /v1/projects/{publisher}/{project}/e2ee/deks`:
+    /// [`crate::e2ee::WrappedDekList`] (1.9).
+    PutProjectWrappedDeks(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/milestones`:
+    /// [`crate::project::MilestoneList`] (1.9).
+    ProjectMilestones(ProjectRef),
+    /// `POST /v1/projects/{publisher}/{project}/milestones`:
+    /// [`crate::project::MilestoneTag`] (1.9).
+    CreateProjectMilestone(ProjectRef),
+    /// `POST /v1/telemetry/sparkroute-reproducer`:
+    /// [`crate::sparkroute_repro::StuckRouteReproducer`], replies
+    /// [`crate::sparkroute_repro::ReproducerReceipt`] (1.9).
+    SparkrouteReproducers,
+    /// `POST /v1/telemetry/turn-metrics`:
+    /// [`crate::sparkroute_repro::TurnMetrics`] (1.9).
+    TelemetryTurnMetrics,
 }
 
 /// Why a request is no route of the contract.
@@ -357,12 +388,18 @@ impl Route {
             | Self::InviteOrgMember(_)
             | Self::CreateProgram(_)
             | Self::AddProgramProject(..)
-            | Self::InviteProgramMember(..) => Method::Post,
+            | Self::InviteProgramMember(..)
+            | Self::CreateProjectMilestone(_)
+            | Self::SparkrouteReproducers
+            | Self::TelemetryTurnMetrics => Method::Post,
             Self::CollabAssetPut(..)
             | Self::UpsertProjectDoc(..)
             | Self::UpsertProgramDoc(..)
             | Self::UpdateAccountAiPreferences
-            | Self::UpdateProjectAiPreferences(_) => Method::Put,
+            | Self::UpdateProjectAiPreferences(_)
+            | Self::UpdateAccountE2eeKeys
+            | Self::UpdateProjectE2eePolicy(_)
+            | Self::PutProjectWrappedDeks(_) => Method::Put,
             Self::Revoke
             | Self::DeleteVersion(_)
             | Self::DeleteProject(_)
@@ -404,7 +441,11 @@ impl Route {
             | Self::ProgramBom(..)
             | Self::ProgramDoc(..)
             | Self::AccountAiPreferences
-            | Self::ProjectAiPreferences(_) => Method::Get,
+            | Self::ProjectAiPreferences(_)
+            | Self::AccountE2eeKeys
+            | Self::ProjectE2eePolicy(_)
+            | Self::ProjectWrappedDeks(_)
+            | Self::ProjectMilestones(_) => Method::Get,
         }
     }
 
@@ -522,6 +563,18 @@ impl Route {
             Self::ProjectAiPreferences(p) | Self::UpdateProjectAiPreferences(p) => {
                 format!("{}/ai/preferences", project(p))
             }
+            Self::AccountE2eeKeys | Self::UpdateAccountE2eeKeys => "/v1/account/e2ee/keys".into(),
+            Self::ProjectE2eePolicy(p) | Self::UpdateProjectE2eePolicy(p) => {
+                format!("{}/e2ee/policy", project(p))
+            }
+            Self::ProjectWrappedDeks(p) | Self::PutProjectWrappedDeks(p) => {
+                format!("{}/e2ee/deks", project(p))
+            }
+            Self::ProjectMilestones(p) | Self::CreateProjectMilestone(p) => {
+                format!("{}/milestones", project(p))
+            }
+            Self::SparkrouteReproducers => "/v1/telemetry/sparkroute-reproducer".into(),
+            Self::TelemetryTurnMetrics => "/v1/telemetry/turn-metrics".into(),
         }
     }
 
@@ -629,7 +682,17 @@ impl Route {
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
-            | Self::UpdateProjectAiPreferences(_) => Auth::Required,
+            | Self::UpdateProjectAiPreferences(_)
+            | Self::AccountE2eeKeys
+            | Self::UpdateAccountE2eeKeys
+            | Self::ProjectE2eePolicy(_)
+            | Self::UpdateProjectE2eePolicy(_)
+            | Self::ProjectWrappedDeks(_)
+            | Self::PutProjectWrappedDeks(_)
+            | Self::ProjectMilestones(_)
+            | Self::CreateProjectMilestone(_)
+            | Self::SparkrouteReproducers
+            | Self::TelemetryTurnMetrics => Auth::Required,
         }
     }
 
@@ -665,7 +728,10 @@ impl Route {
             | Self::OrgDetail(_)
             | Self::ProgramDetail(..)
             | Self::ProgramDoc(..)
-            | Self::UpsertProgramDoc(..) => MAX_LIST_BYTES,
+            | Self::UpsertProgramDoc(..)
+            | Self::ProjectWrappedDeks(_)
+            | Self::PutProjectWrappedDeks(_)
+            | Self::ProjectMilestones(_) => MAX_LIST_BYTES,
             Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
             Self::CollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
             Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
@@ -718,7 +784,14 @@ impl Route {
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
-            | Self::UpdateProjectAiPreferences(_) => MAX_ACCOUNT_BYTES,
+            | Self::UpdateProjectAiPreferences(_)
+            | Self::AccountE2eeKeys
+            | Self::UpdateAccountE2eeKeys
+            | Self::ProjectE2eePolicy(_)
+            | Self::UpdateProjectE2eePolicy(_)
+            | Self::CreateProjectMilestone(_)
+            | Self::SparkrouteReproducers
+            | Self::TelemetryTurnMetrics => MAX_ACCOUNT_BYTES,
         }
     }
 
@@ -730,6 +803,8 @@ impl Route {
             Self::CollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
             Self::UpsertProjectDoc(..) | Self::UpsertProgramDoc(..) => MAX_RESEARCH_DOC_BYTES,
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
+            Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
+            Self::SparkrouteReproducers => MAX_REPRO_BYTES,
             Self::Notice | Self::DataReport => MAX_REPORT_BYTES,
             _ => match self.method() {
                 Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
@@ -789,6 +864,15 @@ impl Route {
                     Self::AccountAiPreferences
                 }
             }
+            "account/e2ee/keys" => {
+                if method == Method::Put.as_str() {
+                    Self::UpdateAccountE2eeKeys
+                } else {
+                    Self::AccountE2eeKeys
+                }
+            }
+            "telemetry/sparkroute-reproducer" => Self::SparkrouteReproducers,
+            "telemetry/turn-metrics" => Self::TelemetryTurnMetrics,
             "orgs" => {
                 if method == Method::Post.as_str() {
                     Self::CreateOrg
@@ -926,6 +1010,27 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
                 Route::UpdateProjectAiPreferences(r)
             } else {
                 Route::ProjectAiPreferences(r)
+            }
+        }),
+        ["projects", p, n, "e2ee", "policy"] => project(p, n).map(|r| {
+            if method == Method::Put.as_str() {
+                Route::UpdateProjectE2eePolicy(r)
+            } else {
+                Route::ProjectE2eePolicy(r)
+            }
+        }),
+        ["projects", p, n, "e2ee", "deks"] => project(p, n).map(|r| {
+            if method == Method::Put.as_str() {
+                Route::PutProjectWrappedDeks(r)
+            } else {
+                Route::ProjectWrappedDeks(r)
+            }
+        }),
+        ["projects", p, n, "milestones"] => project(p, n).map(|r| {
+            if method == Method::Post.as_str() {
+                Route::CreateProjectMilestone(r)
+            } else {
+                Route::ProjectMilestones(r)
             }
         }),
         ["orgs", org] => OrgSlug::parse(org).map(Route::OrgDetail),

@@ -72,6 +72,11 @@ fn fixture() -> std::result::Result<(Bundle, Shard), Box<dyn std::error::Error>>
             glb: None,
             category: None,
             aliases: Vec::new(),
+            canonical_slug: None,
+            part_class: None,
+            aml: Vec::new(),
+            completeness: None,
+            key_map: std::collections::BTreeMap::new(),
         })
         .collect();
     Ok((
@@ -216,6 +221,7 @@ fn account_ai() -> sparksmith_hub_contract::ai::AccountAi {
         output_tokens: Some(tokens[2]),
         cost_neur,
         purpose: Some(purpose.into()),
+        phase: None,
     };
     let price = |model: &str, input: &str, cached_input: &str, output: &str| AiPrice {
         model: model.into(),
@@ -260,6 +266,7 @@ fn account_ai() -> sparksmith_hub_contract::ai::AccountAi {
             included_per_month: Some(100),
             included_remaining: Some(98),
         }),
+        by_category: Vec::new(),
     }
 }
 
@@ -392,6 +399,8 @@ impl Registry {
                                 parent: None,
                                 bytes: 15,
                                 uploaded_at: 1_765_200_000,
+                                eco: None,
+                                e2ee: None,
                             },
                             licence: sparksmith_hub_contract::publish::Spdx::parse("CC0-1.0"),
                             download: true,
@@ -707,6 +716,11 @@ fn publishing_vectors(
         trust: Some(Trust::Community),
         moderation: None,
         submitted_at: 1_765_000_000,
+        canonical_slug: None,
+        part_class: None,
+        aml: Vec::new(),
+        completeness: None,
+        key_map: std::collections::BTreeMap::new(),
     };
     let project = ProjectRef {
         publisher: PublisherSlug::parse("maker").ok_or("slug")?,
@@ -725,12 +739,16 @@ fn publishing_vectors(
         parent: None,
         bytes: 40,
         uploaded_at: 1_765_000_000,
+        eco: None,
+        e2ee: None,
     };
     let latest = RevisionInfo {
         sha256: bytes_hash(&file),
         parent: Some(first.sha256),
         bytes: file.len() as u64,
         uploaded_at: 1_765_200_000,
+        eco: None,
+        e2ee: None,
     };
     let owned = |revision: &RevisionInfo| -> std::result::Result<OwnerRevision, String> {
         Ok(OwnerRevision {
@@ -771,6 +789,8 @@ fn publishing_vectors(
             bom: bom.clone(),
         },
         remix_of: Some(remix_of.clone()),
+        eco: None,
+        e2ee: None,
     };
     let history = vec![owned(&latest)?, owned(&first)?];
     let notice = Notice {
@@ -861,6 +881,7 @@ fn publishing_vectors(
                     visibility: Visibility::Public,
                     latest: owned(&latest)?,
                     revisions: 2,
+                    e2ee: None,
                 }],
             }),
         ),
@@ -881,6 +902,7 @@ fn publishing_vectors(
                         project: EntryName::parse("blinky-remix").ok_or("name")?,
                     }],
                 },
+                e2ee: None,
             }),
         ),
         ("notice.json", json(&notice)),
@@ -1039,6 +1061,8 @@ fn publishing_vectors(
                     cursor_nm: Some([12_500_000, -4_000_000]),
                     selection: vec!["R1".into()],
                     updated_at: 1_765_200_100,
+                    e2ee_epoch: None,
+                    ciphertext_b64: None,
                 }],
                 max_editors: 4,
             }),
@@ -1053,6 +1077,8 @@ fn publishing_vectors(
                 base_revision: latest.sha256,
                 sent_at: 1_765_200_105,
                 payload: serde_json::json!({"kind": "move", "id": "R1", "dx_nm": 1_000_000}),
+                e2ee_epoch: None,
+                ciphertext_b64: None,
             }),
         ),
         (
@@ -1065,6 +1091,8 @@ fn publishing_vectors(
                 cursor_nm: Some([12_500_000, -4_000_000]),
                 selection: vec!["R1".into()],
                 updated_at: 1_765_200_100,
+                e2ee_epoch: None,
+                ciphertext_b64: None,
             }),
         ),
         (
@@ -1155,6 +1183,7 @@ fn publishing_vectors(
                     program_count: 1,
                     member_count: 2,
                     created_at: 1_765_100_000,
+                    require_e2ee: false,
                 },
                 members: vec![sparksmith_hub_contract::org::MemberRow {
                     id: 1,
