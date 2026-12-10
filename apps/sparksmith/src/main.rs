@@ -125,10 +125,13 @@ fn main() -> eframe::Result {
     // unsaved work as ⌘Q does.
     #[cfg(target_os = "macos")]
     system_quit::install();
+    let capture_size = app::capture::requested_window_size();
     let mut viewport = egui::ViewportBuilder::default()
         // The menu entry's name (packaging/linux), so its icon is the window's.
         .with_app_id(sparksmith_core::product::BUNDLE_ID)
-        .with_inner_size(if compact {
+        .with_inner_size(if let Some(size) = capture_size {
+            size
+        } else if compact {
             [900.0, 680.0]
         } else {
             [1380.0, 900.0]
@@ -137,11 +140,19 @@ fn main() -> eframe::Result {
         .with_title_shown(false)
         .with_titlebar_shown(false)
         .with_fullsize_content_view(true);
+    if capture_size.is_some() {
+        viewport = viewport
+            .with_position([0.0, 0.0])
+            .with_decorations(false)
+            .with_resizable(false);
+    }
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
     // As the window was left: full screen, maximized or its frame.
-    let kept = (!compact).then(app::window_state::kept).flatten();
+    let kept = (!compact && capture_size.is_none())
+        .then(app::window_state::kept)
+        .flatten();
     let options = eframe::NativeOptions {
         viewport: app::window_state::restore(viewport, kept),
         renderer: eframe::Renderer::Wgpu,

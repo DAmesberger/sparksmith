@@ -61,49 +61,7 @@ jobs:
           APPSTORE_API_KEY_P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
           APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
           APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
-        run: |
-          missing=""
-          for name in MAC_CERTIFICATE_P12 MAC_CERTIFICATE_PASSWORD MAC_KEYCHAIN_PASSWORD \
-                      APPSTORE_API_KEY_P8 APPSTORE_API_KEY_ID APPSTORE_API_ISSUER_ID; do
-            [ -n "${!name}" ] || missing="$missing $name"
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::Signing was asked for, but these repository secrets are not set:$missing (docs/releasing.md)"
-            exit 1
-          fi
-          secrets="$RUNNER_TEMP/signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -m 700 "$secrets"
-          keychain="$secrets/signing.keychain-db"
-          echo "SIGNING_DIR=$secrets" >> "$GITHUB_ENV"
-          echo "SPARKSMITH_MAC_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
-          security create-keychain -p "$MAC_KEYCHAIN_PASSWORD" "$keychain"
-          # Locks itself after six hours, the longest a job runs.
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$MAC_KEYCHAIN_PASSWORD" "$keychain"
-          printf '%s' "$MAC_CERTIFICATE_P12" | base64 --decode > "$secrets/certificate.p12"
-          security import "$secrets/certificate.p12" -k "$keychain" \
-            -P "$MAC_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm -f "$secrets/certificate.p12"
-          # Apple's Developer ID intermediate, so the chain is complete without Xcode.
-          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer \
-            -o "$secrets/DeveloperIDG2CA.cer"
-          security import "$secrets/DeveloperIDG2CA.cer" -k "$keychain"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "$MAC_KEYCHAIN_PASSWORD" "$keychain" > /dev/null
-          # The search list too, for the certificate chain; the old list is
-          # put back at the end.
-          security list-keychains -d user | tr -d '"' | xargs > "$secrets/search-list"
-          security list-keychains -d user -s "$keychain" $(cat "$secrets/search-list")
-          identity=$(security find-identity -v -p codesigning "$keychain" \
-            | awk '/Developer ID Application/ { print $2; exit }')
-          if [ -z "$identity" ]; then
-            echo "::error::MAC_CERTIFICATE_P12 holds no Developer ID Application identity"
-            exit 1
-          fi
-          echo "SPARKSMITH_MAC_IDENTITY=$identity" >> "$GITHUB_ENV"
-          printf '%s' "$APPSTORE_API_KEY_P8" > "$secrets/AuthKey.p8"
-          chmod 600 "$secrets/AuthKey.p8"
-          echo "SPARKSMITH_NOTARY_KEY=$secrets/AuthKey.p8" >> "$GITHUB_ENV"
+        run: bash packaging/macos-keychain.sh setup
       - name: Build the package
         env:
           # Asked to sign: refuse an ad hoc package instead of shipping one.
@@ -157,10 +115,4 @@ jobs:
       # leave the machine, and the keychain search list is as it was.
       - name: Remove the signing keychain
         if: always() && env.SIGNED == 'true'
-        run: |
-          [ -n "${SIGNING_DIR:-}" ] || exit 0
-          if [ -f "$SIGNING_DIR/search-list" ]; then
-            security list-keychains -d user -s $(cat "$SIGNING_DIR/search-list")
-          fi
-          security delete-keychain "$SIGNING_DIR/signing.keychain-db" 2>/dev/null || true
-          rm -rf "$SIGNING_DIR"
+        run: bash packaging/macos-keychain.sh cleanup
