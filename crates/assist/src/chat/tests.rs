@@ -892,19 +892,12 @@ fn turn_tracks_phase_across_tool_calls_and_emits_relay_telemetry() -> Fallible {
     )]);
     first.relay_meta = Some(RelayTelemetry {
         mode: Some("eu-sovereign".into()),
-        tier: Some("frontier".into()),
         phase: Some("floorplan".into()),
-        cache: Some("hit".into()),
-        knowledge: vec!["usbc".into()],
-        ..RelayTelemetry::default()
     });
     let mut second = text("Routed cleanly.");
     second.relay_meta = Some(RelayTelemetry {
         mode: Some("eu-sovereign".into()),
-        tier: Some("frontier".into()),
         phase: Some("routing".into()),
-        cache: Some("hit".into()),
-        ..RelayTelemetry::default()
     });
     let mut model = CapturingModel {
         phases: Vec::new(),

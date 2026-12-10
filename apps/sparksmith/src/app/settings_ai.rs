@@ -1320,12 +1320,8 @@ fn sparksmith_account_choice(
         Check::Running(..) => {
             kit::note(ui, "Waiting for the model's answer…");
         }
-        Check::Passed(checked, _) => {
-            kit::status(
-                ui,
-                &format!("Connected: {} answered.", checked.model),
-                kit::Tone::Note,
-            );
+        Check::Passed(_, _) => {
+            kit::status(ui, "Connected to Sparksmith AI.", kit::Tone::Note);
         }
         Check::Failed(why) => {
             kit::refusal_wrapped(ui, &format!("Test failed: {why}"));

@@ -1441,12 +1441,7 @@ mod tests {
             }]);
             wire.response_headers = vec![
                 ("x-sparksmith-mode".into(), "eu-sovereign".into()),
-                ("x-sparksmith-harness".into(), "glm".into()),
-                ("x-sparksmith-tier".into(), "frontier".into()),
                 ("x-sparksmith-phase".into(), "routing".into()),
-                ("x-sparksmith-cache".into(), "hit".into()),
-                ("x-sparksmith-knowledge".into(), "esp32,usbc".into()),
-                ("x-sparksmith-compacted".into(), "2".into()),
             ];
             let mut backend = OpenAiBackend::new(ModelProfile::sparksmith_account(""), wire);
             let out = if streamed_mode {
@@ -1471,12 +1466,7 @@ mod tests {
                 .relay_meta
                 .ok_or_else(|| Error::Protocol("missing meta".into()))?;
             assert_eq!(meta.mode.as_deref(), Some("eu-sovereign"));
-            assert_eq!(meta.harness.as_deref(), Some("glm"));
-            assert_eq!(meta.tier.as_deref(), Some("frontier"));
             assert_eq!(meta.phase.as_deref(), Some("routing"));
-            assert_eq!(meta.cache.as_deref(), Some("hit"));
-            assert_eq!(meta.knowledge, vec!["esp32", "usbc"]);
-            assert_eq!(meta.compacted, Some(2));
         }
 
         // 2. BYO OpenAiCompatible / local endpoint NEVER sends X-Sparksmith-* headers.

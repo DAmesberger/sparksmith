@@ -162,29 +162,22 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
-/// Telemetry returned by `ai.sparksmith.io` in `x-sparksmith-*` response
-/// headers. Always `None` for BYO / local / offline endpoints.
+/// Public user-facing telemetry returned by `ai.sparksmith.io` in
+/// `x-sparksmith-*` response headers (`mode` and `phase` only — zero internal
+/// model, harness, tier, knowledge, or compaction details). Always `None` for
+/// BYO / local / offline endpoints.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub knowledge: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compacted: Option<u32>,
 }
 
 impl RelayTelemetry {
-    /// Parses `x-sparksmith-*` response headers (case-insensitive names).
-    /// Returns `None` when no relay telemetry headers were present.
+    /// Parses public `x-sparksmith-mode` and `x-sparksmith-phase` response
+    /// headers (case-insensitive names). Any other headers are ignored.
+    /// Returns `None` when neither public header was present.
     pub fn from_headers(headers: &[(String, String)]) -> Option<Self> {
         let mut meta = Self::default();
         for (name, value) in headers {
@@ -194,21 +187,7 @@ impl RelayTelemetry {
             }
             match name.to_ascii_lowercase().as_str() {
                 "x-sparksmith-mode" => meta.mode = Some(trimmed.to_owned()),
-                "x-sparksmith-harness" => meta.harness = Some(trimmed.to_owned()),
-                "x-sparksmith-tier" => meta.tier = Some(trimmed.to_owned()),
                 "x-sparksmith-phase" => meta.phase = Some(trimmed.to_owned()),
-                "x-sparksmith-cache" => meta.cache = Some(trimmed.to_owned()),
-                "x-sparksmith-knowledge" => {
-                    meta.knowledge = trimmed
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                }
-                "x-sparksmith-compacted" => {
-                    meta.compacted = trimmed.parse::<u32>().ok().filter(|&n| n > 0);
-                }
                 _ => {}
             }
         }
@@ -216,13 +195,7 @@ impl RelayTelemetry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mode.is_none()
-            && self.harness.is_none()
-            && self.tier.is_none()
-            && self.phase.is_none()
-            && self.knowledge.is_empty()
-            && self.cache.is_none()
-            && self.compacted.is_none()
+        self.mode.is_none() && self.phase.is_none()
     }
 }
 
@@ -968,14 +941,11 @@ mod tests {
     fn relay_telemetry_parses_headers_case_insensitively() {
         let headers = vec![
             ("X-Sparksmith-Mode".into(), "eu-sovereign".into()),
+            ("x-sparksmith-phase".into(), "routing".into()),
+            // Internal headers (if ever seen) are strictly ignored.
             ("x-sparksmith-harness".into(), "glm".into()),
             ("x-sparksmith-tier".into(), "frontier".into()),
-            ("x-sparksmith-phase".into(), "routing".into()),
-            ("x-sparksmith-cache".into(), "hit".into()),
-            (
-                "x-sparksmith-knowledge".into(),
-                "esp32, usbc, multilayer_stackup".into(),
-            ),
+            ("x-sparksmith-knowledge".into(), "esp32, usbc".into()),
             ("x-sparksmith-compacted".into(), "4".into()),
         ];
         let meta = RelayTelemetry::from_headers(&headers);
@@ -983,12 +953,7 @@ mod tests {
             meta,
             Some(RelayTelemetry {
                 mode: Some("eu-sovereign".into()),
-                harness: Some("glm".into()),
-                tier: Some("frontier".into()),
                 phase: Some("routing".into()),
-                knowledge: vec!["esp32".into(), "usbc".into(), "multilayer_stackup".into()],
-                cache: Some("hit".into()),
-                compacted: Some(4),
             })
         );
         assert_eq!(RelayTelemetry::from_headers(&[]), None);

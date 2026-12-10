@@ -48,16 +48,11 @@ impl PrivacyModeOption {
     }
 }
 
-/// Borrowed view of `x-sparksmith-*` telemetry returned by `ai.sparksmith.io`.
+/// Borrowed view of public `x-sparksmith-*` telemetry returned by `ai.sparksmith.io`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RelayTelemetryView<'a> {
     pub mode: Option<&'a str>,
-    pub harness: Option<&'a str>,
-    pub tier: Option<&'a str>,
     pub phase: Option<&'a str>,
-    pub knowledge: &'a [&'a str],
-    pub cache: Option<&'a str>,
-    pub compacted: Option<u32>,
 }
 
 /// View for [`mission_header_bar`].
@@ -144,51 +139,19 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
             }
         });
 
-        // Row 2: Optional ai.sparksmith.io telemetry badges (silently hidden when None).
-        if let Some(meta) = view.telemetry {
-            let mut has_badge = false;
-            if meta.mode.is_some()
-                || meta.tier.is_some()
-                || meta.cache.is_some()
-                || !meta.knowledge.is_empty()
-                || meta.compacted.is_some_and(|n| n > 0)
-            {
-                has_badge = true;
-            }
-            if has_badge {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(mode) = meta.mode {
-                        let (label, accent) = match mode {
-                            "eu-sovereign" => ("EU Sovereign (Locked)", Some(t.form_success)),
-                            "eu-hybrid" => ("EU Hybrid", Some(t.accent)),
-                            "frontier" => ("Frontier", Some(t.form_primary)),
-                            other => (other, None),
-                        };
-                        pill(ui, label, t.input_fill(), t.form_ink, accent);
-                    }
-                    if let Some(tier) = meta.tier {
-                        let label = format!("Tier: {tier}");
-                        pill(ui, &label, t.input_fill(), t.form_dim, Some(t.border));
-                    }
-                    if let Some(cache) = meta.cache {
-                        let (label, ink, border) = if cache.eq_ignore_ascii_case("hit") {
-                            ("Cache hit", t.form_success, Some(t.form_success))
-                        } else {
-                            ("Cache miss", t.form_dim, Some(t.border))
-                        };
-                        pill(ui, label, t.input_fill(), ink, border);
-                    }
-                    if let Some(compacted) = meta.compacted.filter(|&n| n > 0) {
-                        let label = format!("Compacted {compacted}");
-                        pill(ui, &label, t.input_fill(), t.form_dim, Some(t.border));
-                    }
-                    for chip in meta.knowledge {
-                        if !chip.trim().is_empty() {
-                            pill(ui, chip, t.input_fill(), t.form_ink, Some(t.border));
-                        }
-                    }
-                });
-            }
+        // Row 2: Optional public ai.sparksmith.io mode badge (silently hidden when None).
+        if let Some(meta) = view.telemetry
+            && let Some(mode) = meta.mode
+        {
+            ui.horizontal_wrapped(|ui| {
+                let (label, accent) = match mode {
+                    "eu-sovereign" => ("EU Sovereign (Locked)", Some(t.form_success)),
+                    "eu-hybrid" => ("EU Hybrid", Some(t.accent)),
+                    "frontier" => ("Frontier", Some(t.form_primary)),
+                    other => (other, None),
+                };
+                pill(ui, label, t.input_fill(), t.form_ink, accent);
+            });
         }
 
         // Row 3: Inline 3-way AI Privacy Mode selector when connected to ai.sparksmith.io.
@@ -914,22 +877,13 @@ mod tests {
         assert!(!h.nodes.iter().any(|n| n.name.contains("Cache")));
         assert!(!h.nodes.iter().any(|n| n.role == Role::Button));
 
-        // Connected to ai.sparksmith.io: shows telemetry pills & clickable privacy selector.
-        let knowledge = ["esp32", "usbc"];
+        // Connected to ai.sparksmith.io: shows public mode pill & clickable privacy selector.
         let got = Cell::new(None);
         let mut draw_online = |ui: &mut Ui| {
             let view = MissionHeaderView {
                 phase_label: "Routing",
                 steps: &steps,
-                telemetry: Some(RelayTelemetryView {
-                    mode: Some("eu-hybrid"),
-                    harness: Some("glm"),
-                    tier: Some("frontier"),
-                    phase: Some("routing"),
-                    knowledge: &knowledge,
-                    cache: Some("hit"),
-                    compacted: Some(3),
-                }),
+                telemetry: Some(RelayTelemetryView { mode: Some("eu-hybrid"), phase: Some("routing") }),
                 connected_relay: true,
                 privacy_mode: PrivacyModeOption::EuHybrid,
                 locked_sovereign: false,
@@ -940,10 +894,7 @@ mod tests {
         };
         h.settle(&mut draw_online);
         h.buttons_fit();
-        assert!(h.nodes.iter().any(|n| n.name == "Tier: frontier"));
-        assert!(h.nodes.iter().any(|n| n.name == "Cache hit"));
-        assert!(h.nodes.iter().any(|n| n.name == "Compacted 3"));
-        assert!(h.nodes.iter().any(|n| n.name == "esp32"));
+        assert!(h.nodes.iter().any(|n| n.name == "EU Hybrid"));
         h.click(Role::Button, "EU Sovereign", &mut draw_online);
         assert_eq!(got.take(), Some(MissionHeaderAction::SelectPrivacyMode(PrivacyModeOption::EuSovereign)));
 

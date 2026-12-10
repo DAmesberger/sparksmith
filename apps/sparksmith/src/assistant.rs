@@ -1064,22 +1064,11 @@ impl Assistant {
                 },
             })
             .collect();
-        let knowledge_refs: Vec<&str> = self
-            .conversation
-            .relay_telemetry
-            .as_ref()
-            .map(|meta| meta.knowledge.iter().map(String::as_str).collect())
-            .unwrap_or_default();
         let telemetry = if connected_relay {
             self.conversation.relay_telemetry.as_ref().map(|meta| {
                 mission_cards::RelayTelemetryView {
                     mode: meta.mode.as_deref(),
-                    harness: meta.harness.as_deref(),
-                    tier: meta.tier.as_deref(),
                     phase: meta.phase.as_deref(),
-                    knowledge: &knowledge_refs,
-                    cache: meta.cache.as_deref(),
-                    compacted: meta.compacted,
                 }
             })
         } else {

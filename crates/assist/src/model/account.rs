@@ -608,17 +608,17 @@ mod tests {
 
     #[test]
     fn http_wire_captures_relay_telemetry_headers_on_post_and_stream() -> Result<()> {
-        let json_body = r#"{"model":"zai-org/GLM-5.3","choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#;
+        let json_body = r#"{"model":"auto","choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#;
         let post_reply = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-sparksmith-mode: eu-sovereign\r\nx-sparksmith-harness: glm\r\nx-sparksmith-tier: frontier\r\nx-sparksmith-phase: floorplan\r\nx-sparksmith-cache: hit\r\nx-sparksmith-knowledge: esp32,usbc\r\nx-sparksmith-compacted: 3\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json_body}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-sparksmith-mode: eu-sovereign\r\nx-sparksmith-phase: floorplan\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json_body}",
             json_body.len()
         );
         let sse_body = concat!(
-            "data: {\"model\":\"zai-org/GLM-5.3\",\"choices\":[{\"delta\":{\"content\":\"Streamed.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"model\":\"auto\",\"choices\":[{\"delta\":{\"content\":\"Streamed.\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         let stream_reply = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-sparksmith-mode: eu-hybrid\r\nx-sparksmith-tier: full\r\nx-sparksmith-phase: routing\r\nx-sparksmith-cache: miss\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-sparksmith-mode: eu-hybrid\r\nx-sparksmith-phase: routing\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
             sse_body.len()
         );
         let (base, handle) = fixture_server(vec![post_reply, stream_reply])?;
@@ -645,12 +645,7 @@ mod tests {
             .relay_meta
             .ok_or_else(|| Error::Protocol("missing POST relay_meta".into()))?;
         assert_eq!(meta.mode.as_deref(), Some("eu-sovereign"));
-        assert_eq!(meta.harness.as_deref(), Some("glm"));
-        assert_eq!(meta.tier.as_deref(), Some("frontier"));
         assert_eq!(meta.phase.as_deref(), Some("floorplan"));
-        assert_eq!(meta.cache.as_deref(), Some("hit"));
-        assert_eq!(meta.knowledge, vec!["esp32", "usbc"]);
-        assert_eq!(meta.compacted, Some(3));
 
         let cancel = AtomicBool::new(false);
         let stream_out = backend.stream(&req, &mut |_| {}, &cancel)?;
@@ -658,9 +653,7 @@ mod tests {
             .relay_meta
             .ok_or_else(|| Error::Protocol("missing stream relay_meta".into()))?;
         assert_eq!(smeta.mode.as_deref(), Some("eu-hybrid"));
-        assert_eq!(smeta.tier.as_deref(), Some("full"));
         assert_eq!(smeta.phase.as_deref(), Some("routing"));
-        assert_eq!(smeta.cache.as_deref(), Some("miss"));
         let _ = handle.join();
         Ok(())
     }
