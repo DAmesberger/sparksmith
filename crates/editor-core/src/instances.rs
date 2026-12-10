@@ -845,10 +845,11 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
             "Choose a published component revision first.".into(),
         ));
     };
+    let first = first_choices(project, request.component);
     let (representation, unit) = match (request.representation, request.unit) {
         (Some(representation), Some(unit)) => (representation, unit),
         (representation, unit) => {
-            let first = first_choices(project, request.component).ok_or_else(|| {
+            let first = first.as_ref().ok_or_else(|| {
                 Error::Invalid(format!(
                     "{} has no symbol with a unit to draw, so it cannot be placed on a sheet. Place it on the board only (component.place_board_only), or add a symbol to the component first.",
                     component.meta.name
@@ -860,6 +861,7 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
             )
         }
     };
+    let physical = request.physical.or_else(|| first.and_then(|f| f.physical));
     let designator = match request.designator {
         Some(designator) => designator,
         None => next_designator(project, &component.definition.designator_prefix)?,
@@ -868,7 +870,7 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
     let population = tie
         .map(|s| crate::model::Population::from(s.form))
         .unwrap_or_default();
-    let ties = ties::initial_usage(&project.library, &component.definition, request.physical);
+    let ties = ties::initial_usage(&project.library, &component.definition, physical);
     let id = project.allocate()?;
     project.instances.push(ComponentInstance {
         ties,
@@ -877,7 +879,7 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
         designator,
         properties: InstanceFields::new(),
         representation,
-        physical: request.physical,
+        physical,
         unused_units: BTreeSet::new(),
         no_connect: BTreeSet::new(),
         functions: FunctionSelections::new(),

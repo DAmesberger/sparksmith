@@ -30,7 +30,7 @@ A specific engineer request that explicitly says **go ahead without stopping** (
 
 Read guides via `query help.topic {"id":"guide/first-board"}` (also `guide/libraries`, `guide/routing`, `guide/fab-output`, `finding/<code>`).
 
-Search with `query library.search {"query":"..."}` before making a part; reuse generic hits across values, never draft passives/connectors by hand. If a hit offers a make op, run it once then search again. For missing ICs, ask for the datasheet. Never invent a part or pinout.
+Search with `query library.search {"query":"..."}` before making a part; reuse generic hits across values, never draft passives/connectors by hand. Send `library.generate_part` alone (never batched), then search again. For missing ICs, ask for the datasheet. Never invent a part or pinout.
 
 Batch same-step edits. For wiring, read placed pins once, state connections briefly, wire in one apply (use `schematic.connect_net_label` for power/net labels). Check findings. For pours, call `fill.add` with an explicit >=3-point outline then `fill.refill`.
 

@@ -403,7 +403,7 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
     // Refuse any remaining unknown file by name.
     if let Some(extra) = remaining.iter().next() {
         return Err(Error::Invalid(format!(
-            "container.entry: {extra:?} is not part of the project format"
+            "container.entry: '{extra}' is not part of the project format"
         )));
     }
 
@@ -812,8 +812,11 @@ fn decode_sheets(
             layout::read_collection(&path, bytes, &records::SHEET, version)?;
         let header_sheet = parsed.header.get("sheet").and_then(Value::as_u64);
         if header_sheet != Some(u64::from(sheet.id.0)) {
+            let found = header_sheet
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "missing".to_owned());
             return Err(Error::Invalid(format!(
-                "{path}, line 1: header sheet {header_sheet:?} does not match file sheet {}",
+                "{path}, line 1: header sheet {found} does not match file sheet {}",
                 sheet.id.0
             )));
         }
@@ -1591,7 +1594,7 @@ fn decode_revision<T: DeserializeOwned + Serialize>(
         layout::read_document(path, bytes, &records::LIBRARY_REVISION, version)?;
     if rev.id != expected_id || rev.revision != expected_rev {
         return Err(Error::Invalid(format!(
-            "container.entry: {path:?} holds {} {} but its path names {} {}",
+            "container.entry: '{path}' holds {} {} but its path names {} {}",
             rev.id, rev.revision, expected_id, expected_rev
         )));
     }
@@ -1644,7 +1647,7 @@ fn decode_library(
     for path in lib_paths {
         let Some((kind, id, rev)) = parse_revision_path(&path) else {
             return Err(Error::Invalid(format!(
-                "container.entry: {path:?} is not a valid library revision path"
+                "container.entry: '{path}' is not a valid library revision path"
             )));
         };
         let bytes = take_required(files, remaining, &path)?;
@@ -1722,7 +1725,7 @@ fn decode_library(
     // Check for any unreferenced asset entries left in `remaining`.
     if let Some(extra_asset) = remaining.iter().find(|p| p.starts_with(ASSET_FOLDER)) {
         return Err(Error::Invalid(format!(
-            "container.asset: container entry {extra_asset:?} is not an asset the project packs"
+            "container.asset: container entry '{extra_asset}' is not an asset the project packs"
         )));
     }
 
@@ -1824,21 +1827,21 @@ fn decode_drafts(files: &FileSet, remaining: &mut BTreeSet<&str>, version: u32) 
     for path in draft_paths {
         let Some((kind, id)) = parse_draft_path(&path) else {
             return Err(Error::Invalid(format!(
-                "container.entry: {path:?} is not a valid draft path"
+                "container.entry: '{path}' is not a valid draft path"
             )));
         };
         let bytes = take_required(files, remaining, &path)?;
         let draft: Draft = layout::read_document(&path, bytes, &records::DRAFT_ITEM, version)?;
         if draft.id != id || draft.definition.kind() != kind {
             return Err(Error::Invalid(format!(
-                "container.entry: {path:?} holds {:?} {} which does not match its path",
-                draft.definition.kind(),
+                "container.entry: '{path}' holds {} {} which does not match its path",
+                kind_folder(draft.definition.kind()),
                 draft.id
             )));
         }
         if by_id.insert(id, draft).is_some() {
             return Err(Error::Invalid(format!(
-                "container.entry: {path:?} repeats draft lineage {id}"
+                "container.entry: '{path}' repeats draft lineage {id}"
             )));
         }
     }

@@ -65,9 +65,9 @@ After drawing the floorplan, run `query` `plan.notes` and inspect every row (`co
 
 ## Stage 3: Place
 
-1. **Rough positions.** Run `plan.rough_place` so unplaced parts receive rough positions derived from their areas and placement intents (rough positions exist in the floorplan only until a part is placed on the board).
-2. **Preview legal placement.** Run `plan.place` with `dry_run: true` to run the constraint placer without mutating the board. Review every unmet intent and its shortfall amount.
-3. **Adjust if needed, then commit.** If a critical intent cannot be met, refine the relevant area or intent (or record a `plan.propose` / `plan.decide` revision) and preview again. Once acceptable, commit with `plan.place` (`dry_run: false`). Report placed count and any unmet intents via `assist.step_result`.
+1. **Rough positions.** Run `apply` `plan.rough_place` so unplaced parts receive rough positions derived from their areas and placement intents (rough positions exist in the floorplan only until a part is placed on the board).
+2. **Preview legal placement.** Run `query` `plan.sample_placements {}` (omit `instances` to evaluate all unplaced parts without mutating the board) or `apply` `plan.place` with `"dry_run": true` inside `plan.place`'s own `params` (never on the outer `apply` envelope). Review every unmet intent and its shortfall amount.
+3. **Adjust if needed, then commit.** If a critical intent cannot be met, refine the relevant area or intent (or record a `plan.propose` / `plan.decide` revision) and preview again. Once acceptable, commit with `apply` `plan.apply_option` or `apply` `plan.place` (sent ALONE, without outer `apply.dry_run`). Report placed count and any unmet intents via `assist.step_result`.
 
 ## Stage 4: Route
 

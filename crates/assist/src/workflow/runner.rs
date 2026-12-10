@@ -1468,7 +1468,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.4");
+        assert_eq!(workflow.version, "1.5");
         assert_eq!(
             workflow.check(),
             Ok(()),

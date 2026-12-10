@@ -1606,7 +1606,7 @@ impl PcbEditor {
                 "Power tree overlay",
                 &mut self.floorplan.show_power_tree,
             );
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let has_unplaced = project
                     .instances
                     .iter()
@@ -1658,6 +1658,20 @@ impl PcbEditor {
                     }
                 }
 
+                let can_route = !project.placements.is_empty();
+                if ui_kit::button(ui, "SparkRoute", Button::Enabled(can_route))
+                    .on_hover_text(
+                        "Run SparkRoute autorouting following floorplan corridors and areas",
+                    )
+                    .clicked()
+                {
+                    self.floorplan.pending_autoroute = Some(AutorouteBrief {
+                        prefer_floorplan: true,
+                        ..AutorouteBrief::default()
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 let sampling = self.floorplan.l5_worker.is_some();
                 #[cfg(target_arch = "wasm32")]
@@ -1676,19 +1690,6 @@ impl PcbEditor {
                     && can_compare
                 {
                     self.start_l5_options_sampling(ui.ctx(), project, revision);
-                }
-
-                let can_route = !project.placements.is_empty();
-                if ui_kit::button(ui, "SparkRoute", Button::Enabled(can_route))
-                    .on_hover_text(
-                        "Run SparkRoute autorouting following floorplan corridors and areas",
-                    )
-                    .clicked()
-                {
-                    self.floorplan.pending_autoroute = Some(AutorouteBrief {
-                        prefer_floorplan: true,
-                        ..AutorouteBrief::default()
-                    });
                 }
 
                 if ui_kit::button(
@@ -1736,7 +1737,7 @@ impl PcbEditor {
 
             // Manual floorplan authoring controls (+ Add Area / + Add Corridor / + Add Power Rail)
             kit::rule(ui);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let area_open = matches!(self.floorplan.author_form, Some(AuthorForm::Area { .. }));
                 if ui_kit::button(
                     ui,
@@ -1789,7 +1790,8 @@ impl PcbEditor {
                         })
                     };
                 }
-
+            });
+            ui.horizontal(|ui| {
                 let has_nets = !project.nets.is_empty();
                 let power_open = matches!(
                     self.floorplan.author_form,

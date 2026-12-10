@@ -54,8 +54,6 @@ pub(crate) enum FixtureKind {
     Esp32Parametric,
     /// 0-error part design example (`OPA2333AIDR`).
     PartDesignOpa2333,
-    /// 0-error ESP32-S31 module example.
-    Esp32WroomModule,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -541,7 +539,7 @@ pub(crate) fn manifest() -> Vec<ShotSpec> {
             format: MediaFormat::Mp4AndPoster { duration_secs: 10 },
             target_location: "Homepage Hub & Teams & /teams-and-collaboration",
             choreography: "Shared multi-board workspace framing clean 2D and 3D review views with 0 errors",
-            fixture: FixtureKind::Esp32WroomModule,
+            fixture: FixtureKind::Esp32Floorplan,
             workspace: "pcb",
             pcb_mode: Some("3d"),
             show_browser: true,
@@ -948,7 +946,6 @@ struct PreparedFixtures {
     esp32_floorplan: PathBuf,
     esp32_parametric: PathBuf,
     part_opa2333: PathBuf,
-    esp32_wroom: PathBuf,
 }
 
 impl PreparedFixtures {
@@ -957,7 +954,6 @@ impl PreparedFixtures {
             FixtureKind::Esp32Floorplan => &self.esp32_floorplan,
             FixtureKind::Esp32Parametric => &self.esp32_parametric,
             FixtureKind::PartDesignOpa2333 => &self.part_opa2333,
-            FixtureKind::Esp32WroomModule => &self.esp32_wroom,
         }
     }
 }
@@ -965,7 +961,6 @@ impl PreparedFixtures {
 fn prepare_fixtures(repo: &Path, scratch: &Path) -> Result<PreparedFixtures> {
     let esp32_src = repo.join("examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
     let opa_src = repo.join("examples/opa2333-mcp-1/OPA2333AIDR.sparksmith");
-    let wroom_src = repo.join("examples/esp32-s31-wroom-3/esp32-s31-wroom-3.sparksmith");
 
     // Pre-seed a clean 0-error 4-layer ESP32-S31 project with populated
     // color-coded floorplan zones & corridors so all 4 ViewToggle shots and
@@ -979,14 +974,10 @@ fn prepare_fixtures(repo: &Path, scratch: &Path) -> Result<PreparedFixtures> {
     let part_opa2333 = scratch.join("OPA2333AIDR.sparksmith");
     std::fs::copy(&opa_src, &part_opa2333)?;
 
-    let esp32_wroom = scratch.join("esp32-s31-wroom-3.sparksmith");
-    std::fs::copy(&wroom_src, &esp32_wroom)?;
-
     Ok(PreparedFixtures {
         esp32_floorplan,
         esp32_parametric,
         part_opa2333,
-        esp32_wroom,
     })
 }
 

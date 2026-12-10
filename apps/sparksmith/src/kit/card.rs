@@ -247,9 +247,11 @@ pub fn card<R>(
     let slot_height = t.control_height + ui.spacing().item_spacing.y;
     let footer_height = if inspector.footer { FOOTER_HEIGHT } else { 0.0 };
     let body_height = (ui.available_height() - slot_height - footer_height).max(0.0);
+    let avail_width = ui.available_width().max(0.0);
     let key = ui.scope_id().with("card-body");
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(key)
+        .max_width(avail_width)
         .max_height(body_height)
         .min_scrolled_height(body_height)
         .auto_shrink([false, false]);
@@ -258,6 +260,7 @@ pub fn card<R>(
     }
     let body_top = ui.cursor().top();
     let shown = scroll.show(ui, |ui| {
+        ui.set_max_width(avail_width);
         ui.add_space(t.space_4);
         let inner = egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(t.space_8 as i8, 0))
