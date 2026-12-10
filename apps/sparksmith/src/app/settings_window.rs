@@ -124,6 +124,16 @@ pub(crate) struct LibrariesPage {
     pub my_parts: Option<(String, crate::online_library::MyPartsView)>,
     /// A change to one of the person's parts waiting for their Confirm.
     pub confirm: Option<crate::online_library::PartAction>,
+    /// Short fingerprint of the local OS-keychain X25519 E2EE keypair, if set.
+    pub e2ee_fingerprint: Option<String>,
+    /// Input field for importing a 24-word or `SSK1-...` Recovery Key into the OS keychain.
+    pub e2ee_import_input: String,
+    /// Status/error message for E2EE key actions.
+    pub e2ee_note: Option<(String, bool)>,
+    /// User clicked "Initialize E2EE Key…" in Settings › Libraries.
+    pub e2ee_init_requested: bool,
+    /// User clicked "Import Recovery Key" in Settings › Libraries.
+    pub e2ee_import_requested: bool,
 }
 
 impl Default for SettingsWindow {
@@ -681,7 +691,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 8] {
+    pub(super) fn open_system_windows(&self) -> [bool; 10] {
         [
             self.messages_open,
             self.help.open,
@@ -691,6 +701,8 @@ impl super::App {
             self.project_sync.is_open(),
             self.part_publish.is_open(),
             self.updater.is_open(),
+            self.hardware_diff.is_open(),
+            self.reproducer.is_open(),
         ]
     }
 
@@ -713,6 +725,8 @@ impl super::App {
             project_sync,
             part_publish,
             updates,
+            hardware_diff,
+            reproducer,
         ] = super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -737,6 +751,12 @@ impl super::App {
         if !updates {
             self.updater.close();
         }
+        if !hardware_diff {
+            self.hardware_diff.close();
+        }
+        if !reproducer {
+            self.reproducer.close();
+        }
         self.system_windows = [
             messages,
             shortcuts,
@@ -746,6 +766,8 @@ impl super::App {
             project_sync,
             part_publish,
             updates,
+            hardware_diff,
+            reproducer,
         ];
     }
 
@@ -768,6 +790,12 @@ impl super::App {
         if page.my_parts.is_none() {
             page.confirm = None;
         }
+        page.e2ee_fingerprint = sparksmith_assist::e2ee::keychain_load_keypair(&page.url)
+            .ok()
+            .flatten()
+            .map(|kp| kp.fingerprint());
+        page.e2ee_init_requested = false;
+        page.e2ee_import_requested = false;
         page.may_sign_in = self.sources.online().is_some_and(|o| o.may_sign_in());
         page.account_note = self
             .sources
@@ -881,11 +909,51 @@ impl super::App {
             self.sources.set_network(config.as_deref());
         }
         let libraries = &mut self.settings_window.libraries;
+        let want_e2ee_init = std::mem::take(&mut libraries.e2ee_init_requested);
+        let want_e2ee_import = std::mem::take(&mut libraries.e2ee_import_requested);
         if libraries.changed {
             libraries.error = self
                 .sources
                 .set_registry(&libraries.url, libraries.enabled)
                 .err();
+        }
+        if want_e2ee_init {
+            let url = self.sources.registry_setting().url;
+            self.initialize_local_e2ee_key(&url);
+            self.settings_window.libraries.e2ee_note = Some((
+                "Generated X25519 keypair in OS keychain. Save your Recovery Key from the dialog."
+                    .into(),
+                false,
+            ));
+        }
+        if want_e2ee_import {
+            let url = self.sources.registry_setting().url;
+            let raw = std::mem::take(&mut self.settings_window.libraries.e2ee_import_input);
+            match sparksmith_assist::e2ee::AccountKeypair::from_recovery_key(&raw) {
+                Ok(kp) => match sparksmith_assist::e2ee::keychain_store_keypair(&url, &kp) {
+                    Ok(()) => {
+                        let fp = kp.fingerprint();
+                        let wire = kp.to_wire_public_keys(None);
+                        std::thread::spawn(move || {
+                            if let Some(c) =
+                                sparksmith_assist::e2ee::HubE2eeClient::from_keychain_optional(&url)
+                            {
+                                let _ = c.put_account_keys(&wire);
+                            }
+                        });
+                        self.settings_window.libraries.e2ee_note = Some((
+                            format!("Imported Recovery Key into OS keychain ({fp})."),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.settings_window.libraries.e2ee_note = Some((e.to_string(), true));
+                    }
+                },
+                Err(e) => {
+                    self.settings_window.libraries.e2ee_note = Some((e.to_string(), true));
+                }
+            }
         }
         if self.settings_window.lists_changed {
             let lists = std::mem::take(&mut self.settings_window.lists);
@@ -1073,6 +1141,51 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
             },
         );
     }
+    kit::section(
+        ui,
+        "settings-e2ee-keys",
+        "Zero-Knowledge E2EE Keys (OS Keychain)",
+        false,
+        None,
+        |ui| {
+            kit::value_row(
+                ui,
+                "X25519 key",
+                page.e2ee_fingerprint
+                    .as_deref()
+                    .unwrap_or("Not initialized"),
+            );
+            kit::actions(ui, |ui| {
+                let label = if page.e2ee_fingerprint.is_some() {
+                    "Rotate / New E2EE Key…"
+                } else {
+                    "Initialize E2EE Key…"
+                };
+                if ui_kit::button(ui, label, Button::Normal).clicked() {
+                    page.e2ee_init_requested = true;
+                }
+            });
+            kit::text_row(ui, "Recovery Key", &mut page.e2ee_import_input);
+            kit::actions(ui, |ui| {
+                let can_import = !page.e2ee_import_input.trim().is_empty();
+                if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import)).clicked()
+                {
+                    page.e2ee_import_requested = true;
+                }
+            });
+            if let Some((msg, is_err)) = &page.e2ee_note {
+                kit::status(
+                    ui,
+                    msg,
+                    if *is_err {
+                        kit::Tone::Error
+                    } else {
+                        kit::Tone::Dim
+                    },
+                );
+            }
+        },
+    );
     kit::hint(
         ui,
         "Placing a part copies it into the project; nothing needs the network later",

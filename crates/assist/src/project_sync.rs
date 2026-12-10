@@ -12,6 +12,7 @@ use crate::model::keys::Secret;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::Project;
 use sparksmith_hub_contract::account::Account;
+use sparksmith_hub_contract::e2ee::E2eeEnvelope;
 use sparksmith_hub_contract::hash::{base64_encode, bytes_hash};
 use sparksmith_hub_contract::ids::ContentHash;
 use sparksmith_hub_contract::limits::{
@@ -101,6 +102,10 @@ pub struct LocalSyncRecord {
     pub download: bool,
     #[serde(default)]
     pub uploaded_at: u64,
+    /// Whether Zero-Knowledge E2EE is enabled for this synced private project.
+    /// Never stores any key material.
+    #[serde(default)]
+    pub e2ee_enabled: bool,
 }
 
 /// Local per-file sync index (`<data>/project-sync.json`), keyed by canonical
@@ -260,6 +265,15 @@ fn text_bounded<const MAX: usize>(s: &str) -> Option<Text<MAX>> {
     if cut.is_empty() { None } else { Text::new(cut) }
 }
 
+/// Return a contract-valid empty [`Bom`] used when Zero-Knowledge E2EE is
+/// enabled so no plaintext component/MPN data is transmitted to Hub.
+pub fn empty_redacted_bom() -> Bom {
+    Bom {
+        format: BOM_FORMAT,
+        lines: Vec::new(),
+    }
+}
+
 /// Build the `parts-contract` typed [`Bom`] for `project` under its active
 /// assembly variant.
 pub fn build_contract_bom(project: &Project) -> Result<Bom, SyncError> {
@@ -341,6 +355,17 @@ pub fn build_upload_with_remix(
     input: UploadInput<'_>,
     remix_of: Option<RemixOf>,
 ) -> Result<ProjectUpload, SyncError> {
+    build_upload_with_e2ee(input, remix_of, None)
+}
+
+/// Assemble and locally validate a [`ProjectUpload`] with optional `remix_of`
+/// attribution (contract 1.6) and optional Zero-Knowledge E2EE [`E2eeEnvelope`]
+/// header (contract 1.9).
+pub fn build_upload_with_e2ee(
+    input: UploadInput<'_>,
+    remix_of: Option<RemixOf>,
+    e2ee: Option<E2eeEnvelope>,
+) -> Result<ProjectUpload, SyncError> {
     if input.file_bytes.len() > MAX_PROJECT_BYTES {
         return Err(SyncError::Config(format!(
             "project file is {} bytes; the maximum upload is {MAX_PROJECT_BYTES} bytes",
@@ -380,7 +405,7 @@ pub fn build_upload_with_remix(
             None
         },
         eco: None,
-        e2ee: None,
+        e2ee: e2ee.map(Box::new),
     };
     upload
         .decode()
@@ -489,6 +514,92 @@ impl ProjectSyncClient {
             )));
         }
         Ok(bytes)
+    }
+
+    /// Download a revision and transparently decrypt it locally when `envelope`
+    /// is present (or when revision metadata reports E2EE). Uses the local OS
+    /// keychain X25519 keypair to unwrap the project DEK from Hub.
+    pub fn download_revision_decrypted(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+        envelope: Option<&E2eeEnvelope>,
+    ) -> Result<Vec<u8>, SyncError> {
+        let raw = self.download_revision(project, sha256)?;
+        let resolved_envelope = match envelope {
+            Some(env) => Some(env.clone()),
+            None => self
+                .list_revisions(project, Page::default())
+                .ok()
+                .and_then(|list| {
+                    list.revisions
+                        .into_iter()
+                        .find(|r| r.revision.sha256 == sha256)
+                        .and_then(|r| r.revision.e2ee.map(|b| *b))
+                }),
+        };
+        let Some(env) = resolved_envelope else {
+            return Ok(raw);
+        };
+        let keypair = crate::e2ee::keychain_load_keypair(self.base_url())
+            .map_err(|e| SyncError::Config(format!("E2EE keychain read failed: {e}")))?
+            .ok_or_else(|| {
+                SyncError::Config(
+                    "This revision is end-to-end encrypted. Import your Recovery Key under Settings › Libraries first."
+                        .into(),
+                )
+            })?;
+        let e2ee_client = crate::e2ee::HubE2eeClient::new(self.base_url(), self.token.clone())
+            .map_err(|e| SyncError::Config(e.to_string()))?;
+        let deks = e2ee_client
+            .get_project_deks(project)
+            .map_err(|e| SyncError::Http(format!("could not fetch wrapped DEKs: {e}")))?;
+        let project_id = crate::e2ee::project_aad_id(project);
+        let dek = crate::e2ee::unwrap_project_dek(&keypair, &deks, &project_id, env.key_epoch)
+            .map_err(|e| SyncError::Integrity(format!("could not unwrap project DEK: {e}")))?;
+        crate::e2ee::decrypt_blob(
+            &dek,
+            &project_id,
+            crate::e2ee::E2EE_REVISION_SCOPE,
+            &env,
+            &raw,
+        )
+        .map_err(|e| SyncError::Integrity(format!("could not decrypt E2EE revision: {e}")))
+    }
+
+    /// Download a revision (decrypting transparently if E2EE) and save it as a
+    /// brand-new sibling file (never overwriting `beside` or any existing file).
+    pub fn download_as_separate_file_decrypted(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+        envelope: Option<&E2eeEnvelope>,
+        beside: &Path,
+        tag: &str,
+    ) -> Result<PathBuf, SyncError> {
+        let bytes = self.download_revision_decrypted(project, sha256, envelope)?;
+        let target = unique_sibling_path(beside, tag, sha256)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| SyncError::Io(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&target, &bytes)
+            .map_err(|e| SyncError::Io(format!("cannot write {}: {e}", target.display())))?;
+        Ok(target)
+    }
+
+    /// Download one of the account's project revisions (decrypting transparently
+    /// if E2EE) into `target_dir` as a brand-new local `.sparksmith` file.
+    pub fn download_project_to_dir_decrypted(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+        envelope: Option<&E2eeEnvelope>,
+        target_dir: &Path,
+        tag: &str,
+    ) -> Result<PathBuf, SyncError> {
+        let bytes = self.download_revision_decrypted(project, sha256, envelope)?;
+        write_unique_project_file(target_dir, project.project.as_str(), tag, sha256, &bytes)
     }
 
     /// Download a revision and save it as a brand-new sibling file (never
@@ -1215,6 +1326,7 @@ mod tests {
                 licence: None,
                 download: false,
                 uploaded_at: rev1.revision.uploaded_at,
+                e2ee_enabled: false,
             },
         );
         store.save_to(&store_path)?;

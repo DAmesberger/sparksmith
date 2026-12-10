@@ -551,6 +551,9 @@ pub struct AutorouteRepairView<'a> {
     pub repair_summary: Option<&'a str>,
     /// True once a proposal is ready for one-click `plan.decide`.
     pub can_apply_repair: bool,
+    /// When `Some(reason)`, disables the opt-in "Report Stuck Route…" action
+    /// (e.g. `eu-sovereign` or NDA project lock is active).
+    pub report_stuck_route_blocked: Option<&'a str>,
     pub status_note: Option<&'a str>,
 }
 
@@ -559,6 +562,7 @@ pub struct AutorouteRepairView<'a> {
 pub enum AutorouteRepairAction {
     SuggestFixes,
     ApplyRepair,
+    ReportStuckRoute,
 }
 
 /// Live autoroute/repair card surfacing `RouteDiagnostics` (open nets, portal
@@ -614,9 +618,26 @@ pub fn autoroute_repair_card(ui: &mut Ui, view: &AutorouteRepairView<'_>, active
         {
             chat_cards::note(ui, &format!("Staged repair: {repair}"));
         }
+        let mut reported = false;
+        let is_incomplete = view.open_nets > 0 || view.portal_overflows > 0 || !view.conflict_cores.is_empty();
+        if is_incomplete {
+            let blocked = view.report_stuck_route_blocked;
+            let btn = crate::ui_kit::button(ui, "Report Stuck Route…", crate::ui_kit::Button::Enabled(blocked.is_none()));
+            let resp = if let Some(why) = blocked {
+                btn.on_disabled_hover_text(why)
+            } else {
+                btn.on_hover_text("Preview and optionally send anonymized board geometry (no net names or designators)")
+            };
+            if blocked.is_none() && resp.clicked() {
+                reported = true;
+            }
+        }
         let apply_why = if view.can_apply_repair { "" } else { "Run Suggest fixes first to stage a repair proposal" };
         let buttons = [FooterButton::new("Suggest fixes"), FooterButton::primary("Apply repair").unless(apply_why)];
         let key = chat_cards::card_key(ui, active);
+        if reported {
+            return Some(AutorouteRepairAction::ReportStuckRoute);
+        }
         match (chat_cards::footer(ui, &buttons), key) {
             (Some(1), _) | (None, Some(CardKey::Accept)) if view.can_apply_repair => Some(AutorouteRepairAction::ApplyRepair),
             (Some(0), _) => Some(AutorouteRepairAction::SuggestFixes),
@@ -1119,6 +1140,7 @@ mod tests {
                 conflict_cores: &cores,
                 repair_summary: Some("Widen USB corridor by 0.6 mm and rotate U2 90°"),
                 can_apply_repair: true,
+                report_stuck_route_blocked: None,
                 status_note: None,
             };
             if let Some(a) = autoroute_repair_card(ui, &view, true) {
@@ -1131,6 +1153,8 @@ mod tests {
         assert_eq!(got.take(), Some(AutorouteRepairAction::SuggestFixes));
         h.click(Role::Button, "Apply repair", &mut draw);
         assert_eq!(got.take(), Some(AutorouteRepairAction::ApplyRepair));
+        h.click(Role::Button, "Report Stuck Route…", &mut draw);
+        assert_eq!(got.take(), Some(AutorouteRepairAction::ReportStuckRoute));
     }
 
     #[test]

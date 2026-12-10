@@ -13,6 +13,7 @@ mod command_dispatch;
 mod command_palette;
 mod generator_wait;
 pub(crate) mod help_sheet;
+mod hub2_windows;
 mod run_calls;
 
 mod key_reveal;
@@ -112,6 +113,8 @@ pub struct App {
     fills: crate::fill_worker::FillWorker,
     /// SparkRoute autorouting runs off the UI thread so the viewport stays responsive.
     autoroute: crate::autoroute_worker::AutorouteWorker,
+    /// Last completed autoroute report (used by the opt-in stuck-route reproducer modal).
+    last_autoroute_report: Option<sparksmith_core::layout::autoroute::AutorouteReport>,
     /// Heavy assistant/workflow/Live MCP ops run off the UI thread with cancel tokens.
     engine_worker: crate::engine_worker::EngineWorker,
     /// A plugin run's call whose request is being made ready off the UI
@@ -132,9 +135,9 @@ pub struct App {
     messages: Messages,
     messages_open: bool,
     /// Messages, Keyboard shortcuts, Settings, Connect AI assistants,
-    /// library sources, project sync, part publish preview, and Updates open
-    /// last frame, in that order (`system_windows`).
-    system_windows: [bool; 8],
+    /// library sources, project sync, part publish preview, Updates,
+    /// Hardware Diff, and Stuck-Route Reproducer open last frame (`system_windows`).
+    system_windows: [bool; 10],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -213,6 +216,8 @@ pub struct App {
     settings_window: settings_window::SettingsWindow,
     project_sync: project_sync::ProjectSyncWindow,
     part_publish: part_publish_modal::PartPublishModal,
+    hardware_diff: hub2_windows::HardwareDiffHost,
+    reproducer: hub2_windows::ReproducerHost,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -430,6 +435,7 @@ impl App {
             scene: SceneController::new(ctx.clone(), viewport),
             fills: crate::fill_worker::FillWorker::start(ctx.clone()),
             autoroute: crate::autoroute_worker::AutorouteWorker::default(),
+            last_autoroute_report: None,
             engine_worker: crate::engine_worker::EngineWorker::default(),
             preparing: None,
             #[cfg(test)]
@@ -447,7 +453,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 8],
+            system_windows: [false; 10],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -482,6 +488,8 @@ impl App {
             settings_window: Default::default(),
             project_sync: Default::default(),
             part_publish: Default::default(),
+            hardware_diff: Default::default(),
+            reproducer: Default::default(),
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -972,13 +980,25 @@ impl App {
                             match self.engine.apply_all_hosted(rev, ops, evaluators) {
                                 Ok(_) => {
                                     let r = &plan.report;
-                                    let msg = format!(
-                                        "SparkRoute routed {}/{} nets ({} vias) in {:.1}s",
-                                        r.nets_routed,
-                                        r.nets_total,
-                                        r.total_vias,
-                                        done.elapsed_secs
-                                    );
+                                    let msg = if r.nets_open > 0 || r.open_connections > 0 {
+                                        format!(
+                                            "SparkRoute routed {}/{} nets ({} open, {} vias) in {:.1}s — run 'Report Stuck Route…' from Command Palette if stuck",
+                                            r.nets_routed,
+                                            r.nets_total,
+                                            r.nets_open,
+                                            r.total_vias,
+                                            done.elapsed_secs
+                                        )
+                                    } else {
+                                        format!(
+                                            "SparkRoute routed {}/{} nets ({} vias) in {:.1}s",
+                                            r.nets_routed,
+                                            r.nets_total,
+                                            r.total_vias,
+                                            done.elapsed_secs
+                                        )
+                                    };
+                                    self.last_autoroute_report = Some(plan.report);
                                     self.say_with(Level::Ok, msg, vec![ToastAction::Undo]);
                                 }
                                 Err(err) => {
@@ -1697,6 +1717,7 @@ impl App {
             engine,
             opening,
             autoroute,
+            last_autoroute_report,
             engine_worker,
             part,
             schematic,
@@ -1758,6 +1779,8 @@ impl App {
             settings_window: _,
             project_sync: _,
             part_publish,
+            hardware_diff: _,
+            reproducer: _,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -1769,6 +1792,7 @@ impl App {
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
+        *last_autoroute_report = None;
         engine_worker.cancel_all();
         *welcome = None;
         sources.forget_project();
@@ -2447,6 +2471,8 @@ impl eframe::App for App {
         self.settings(&ctx);
         self.project_sync_window(&ctx);
         self.part_publish_window(&ctx);
+        self.hardware_diff_window(&ctx);
+        self.reproducer_window(&ctx);
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

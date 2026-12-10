@@ -31,6 +31,11 @@ unicode-normalization = "0.1"
 schemars.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
+# Zero-Knowledge E2EE private PCBs (X25519 + HKDF-SHA256 + AES-256-GCM).
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+hkdf = "0.12"
+zeroize = { version = "1", features = ["derive"] }
 # The publisher key: made here, kept in the keychain, signs entry manifests.
 ed25519-dalek.workspace = true
 getrandom.workspace = true

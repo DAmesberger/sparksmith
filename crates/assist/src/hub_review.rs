@@ -123,6 +123,16 @@ impl HubTransport {
             .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))
     }
 
+    pub(crate) fn raw_get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        max_reply: u64,
+    ) -> Result<T, HubError> {
+        let raw = self.request_raw(Method::Get, path, None, &[], max_reply)?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| HubError::Http(format!("invalid reply for {path}: {e}")))
+    }
+
     pub(crate) fn request(
         &self,
         route: &Route,
@@ -140,9 +150,24 @@ impl HubTransport {
             }
         }
         let target = route.target();
+        self.request_raw(
+            route.method(),
+            &target,
+            body,
+            extra_headers,
+            route.max_reply(),
+        )
+    }
+
+    pub(crate) fn request_raw(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+        extra_headers: &[(&str, &str)],
+        limit: u64,
+    ) -> Result<Vec<u8>, HubError> {
         let url = format!("{}{target}", self.endpoint.base());
-        let method = route.method();
-        let limit = route.max_reply();
         let agents = Agents::new(self.endpoint.is_loopback());
         let bearer = format!("Bearer {}", self.token.expose());
         let token_clean = self.token.clone();
