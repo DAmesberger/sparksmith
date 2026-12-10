@@ -796,6 +796,7 @@ impl App {
                 card_id,
                 proposal_id,
             } => self.mission_autoroute_apply_repair(card_id, proposal_id),
+            Action::MissionAutorouteReportStuck => self.open_stuck_route_reproducer(),
             Action::MissionVisualRefresh { card_id } => self.mission_visual_refresh(ctx, card_id),
             Action::MissionGenerateFab { card_id } => self.mission_generate_fab(card_id),
         }

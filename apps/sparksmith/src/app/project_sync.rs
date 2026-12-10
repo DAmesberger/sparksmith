@@ -14,8 +14,15 @@ use crate::online_library::{AccountAction, AccountView, open_in_browser};
 use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
 use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
+use sparksmith_assist::e2ee::{
+    AccountKeypair, DekRecipient, E2EE_REVISION_SCOPE, HubE2eeClient, HubE2eeEnvelope,
+    HubMilestoneTag, HubProjectE2eePolicy, HubRecipientKind, MilestoneStage, ProjectDek,
+    encrypt_project_bundle, keychain_load_keypair, keychain_store_keypair, project_aad_id,
+    unwrap_project_dek, wrap_dek_for_recipients,
+};
 use sparksmith_assist::hub_org::{
-    HubOrgClient, OrgDetailReply, OrgSlug, OrgSummary, ProgramDetail, ProgramSlug, RolledUpBom,
+    HubOrgClient, OrgDetailReply, OrgPolicy, OrgSlug, OrgSummary, ProgramDetail, ProgramSlug,
+    RolledUpBom,
 };
 use sparksmith_assist::hub_review::{
     AiPrivacyMode, CreateNoteRequest, CreateReviewRequest, DocSlug, HubReviewClient,
@@ -26,7 +33,7 @@ use sparksmith_assist::project_sync::{
     DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
     SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
     SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncVisibility,
-    UploadInput, build_contract_bom, build_upload_with_remix, default_hub_downloads_dir,
+    UploadInput, build_contract_bom, build_upload_with_e2ee, default_hub_downloads_dir,
     default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
     format_bytes, suggest_project_slug,
 };
@@ -447,18 +454,32 @@ enum ProgramJobDone {
     Failed(String),
 }
 
+/// Copy-once Recovery Key modal shown immediately when initializing a fresh
+/// X25519 E2EE account keypair for the first time.
+#[derive(Clone, Debug)]
+pub(super) struct RecoveryKeyModal {
+    pub fingerprint: String,
+    pub phrase_24_words: String,
+    pub hex_key: String,
+    pub copied_note: Option<String>,
+}
+
 /// Result of a background current-project sync worker job.
 enum JobDone {
     Refreshed {
         record: Option<LocalSyncRecord>,
         revisions: Vec<SyncOwnerRevision>,
         share_url: Option<String>,
+        e2ee_policy: Option<HubProjectE2eePolicy>,
+        milestones: Vec<HubMilestoneTag>,
+        org_policy: Option<OrgPolicy>,
         error: Option<String>,
     },
     Uploaded {
         record: LocalSyncRecord,
         revisions: Vec<SyncOwnerRevision>,
         share_url: Option<String>,
+        generated_recovery: Option<RecoveryKeyModal>,
     },
     Diverged {
         message: String,
@@ -473,6 +494,7 @@ enum JobDone {
         visibility: SyncVisibility,
         share_url: Option<String>,
     },
+    MilestoneCreated(HubMilestoneTag),
     Failed(String),
 }
 
@@ -579,6 +601,20 @@ pub(super) struct ProjectSyncWindow {
     program_state: ProgramHubState,
     /// Active background Phase C org/program/AI worker receiver.
     program_job: Option<Receiver<ProgramJobDone>>,
+    /// Zero-Knowledge E2EE enabled for the current private project.
+    e2ee_enabled: bool,
+    /// Organization policy enforces E2EE (`require_e2ee == true`), locking the toggle ON.
+    org_require_e2ee: bool,
+    /// Optional organization offline X25519 escrow public key (base64).
+    org_escrow_pubkey_b64: Option<String>,
+    /// Copy-once Recovery Key modal shown when initializing E2EE keys for the first time.
+    recovery_modal: Option<RecoveryKeyModal>,
+    /// Signed ECO release milestones (`GET /v1/projects/{pub}/{proj}/milestones`).
+    milestones: Vec<HubMilestoneTag>,
+    /// New ECO milestone name input (e.g. `"Rev A"`).
+    new_milestone_name: String,
+    /// New ECO milestone lifecycle stage (`None` defaults to `MilestoneStage::Proto`).
+    new_milestone_stage: Option<MilestoneStage>,
     #[cfg(test)]
     signed_in_override: Option<bool>,
     #[cfg(test)]
@@ -592,6 +628,18 @@ impl ProjectSyncWindow {
 
     pub(crate) fn close(&mut self) {
         self.open = false;
+    }
+
+    pub(super) fn is_sovereign_locked(&self) -> bool {
+        self.program_state.is_project_sovereign_locked()
+    }
+
+    pub(super) fn effective_privacy_mode(&self) -> AiPrivacyMode {
+        self.program_state.effective_ai_mode()
+    }
+
+    pub(super) fn show_recovery_modal(&mut self, modal: RecoveryKeyModal) {
+        self.recovery_modal = Some(modal);
     }
 
     #[cfg(test)]
@@ -633,6 +681,10 @@ impl ProjectSyncWindow {
         self.visibility = Some(VisibilityChoice::Unset);
         self.licence = "MIT".into();
         self.download = false;
+        self.e2ee_enabled = self.org_require_e2ee;
+        self.milestones.clear();
+        self.new_milestone_name = "Rev A".into();
+        self.new_milestone_stage = Some(MilestoneStage::Proto);
 
         if let Some(p) = &path
             && let Ok(store_path) = ProjectSyncStore::default_path()
@@ -643,6 +695,7 @@ impl ProjectSyncWindow {
                 self.visibility = Some(VisibilityChoice::from_sync(rec.visibility));
                 self.licence = rec.licence.clone().unwrap_or_else(|| "MIT".into());
                 self.download = rec.download;
+                self.e2ee_enabled = rec.e2ee_enabled || self.org_require_e2ee;
                 self.record = Some(rec);
             }
             self.pending_remix = store.pending_remix(p).cloned();
@@ -870,6 +923,7 @@ impl App {
     /// Poll background project sync & Hub jobs and draw the Project Sync / Hub window.
     pub(super) fn project_sync_window(&mut self, ctx: &egui::Context) {
         self.poll_project_sync(ctx);
+        self.e2ee_recovery_key_modal(ctx);
         if !self.project_sync.open {
             return;
         }
@@ -896,7 +950,10 @@ impl App {
         let mut want_sign_in = false;
         let mut want_account_action: Option<AccountAction> = None;
         let mut want_open_copy: Option<PathBuf> = None;
-        let mut want_restore: Option<SyncHash> = None;
+        let mut want_restore: Option<(SyncHash, Option<HubE2eeEnvelope>)> = None;
+        let mut want_compare_rev: Option<(SyncHash, Option<HubE2eeEnvelope>)> = None;
+        let mut want_create_milestone = false;
+        let mut want_init_e2ee_key = false;
         let mut want_visibility: Option<SyncVisibility> = None;
         let mut want_hub_refresh = false;
         let mut want_open_my_project: Option<(SyncProjectRef, SyncHash)> = None;
@@ -1295,10 +1352,42 @@ impl App {
                         let choice = self.project_sync.visibility_choice();
                         kit::choice_row(ui, "Visibility", choice, &vis_options);
                         let current_vis = *choice;
-                        if matches!(
+                        if current_vis == VisibilityChoice::Private {
+                            if self.project_sync.org_require_e2ee {
+                                self.project_sync.e2ee_enabled = true;
+                                kit::value_row(
+                                    ui,
+                                    "End-to-End Encrypted",
+                                    "Locked ON (required by organization policy)",
+                                );
+                            } else {
+                                kit::check(
+                                    ui,
+                                    "End-to-End Encrypted (Zero-Knowledge)",
+                                    &mut self.project_sync.e2ee_enabled,
+                                );
+                            }
+                            if self.project_sync.e2ee_enabled {
+                                kit::note(
+                                    ui,
+                                    "Encrypts .sparksmith & preview blobs locally with AES-256-GCM before upload. Keys stay in your OS keychain.",
+                                );
+                                if !sparksmith_assist::e2ee::keychain_has_keypair(&registry_url)
+                                    && ui_kit::button(
+                                        ui,
+                                        "Initialize E2EE Recovery Key…",
+                                        Button::Normal,
+                                    )
+                                    .clicked()
+                                {
+                                    want_init_e2ee_key = true;
+                                }
+                            }
+                        } else if matches!(
                             current_vis,
                             VisibilityChoice::Public | VisibilityChoice::Link
                         ) {
+                            self.project_sync.e2ee_enabled = false;
                             kit::text_row(ui, "Licence (SPDX)", &mut self.project_sync.licence);
                             kit::note(
                                 ui,
@@ -1358,6 +1447,33 @@ impl App {
                         {
                             want_visibility = Some(new_vis);
                         }
+                        if rec.visibility == SyncVisibility::Private {
+                            if self.project_sync.org_require_e2ee {
+                                self.project_sync.e2ee_enabled = true;
+                                kit::value_row(
+                                    ui,
+                                    "End-to-End Encrypted",
+                                    "Locked ON (required by organization policy)",
+                                );
+                            } else {
+                                kit::check(
+                                    ui,
+                                    "End-to-End Encrypted (Zero-Knowledge)",
+                                    &mut self.project_sync.e2ee_enabled,
+                                );
+                            }
+                            if self.project_sync.e2ee_enabled
+                                && !sparksmith_assist::e2ee::keychain_has_keypair(&registry_url)
+                                && ui_kit::button(
+                                    ui,
+                                    "Initialize E2EE Recovery Key…",
+                                    Button::Normal,
+                                )
+                                .clicked()
+                            {
+                                want_init_e2ee_key = true;
+                            }
+                        }
                         kit::actions(ui, |ui| {
                             if dirty && ui_kit::button(ui, "Save first", Button::Normal).clicked() {
                                 want_save = true;
@@ -1398,22 +1514,87 @@ impl App {
                                     } else {
                                         ""
                                     };
+                                    let e2ee_mark = if rev.revision.e2ee.is_some() {
+                                        " · E2EE"
+                                    } else {
+                                        ""
+                                    };
                                     let summary = format!(
-                                        "{short} · {} · {}{current_mark}",
+                                        "{short} · {} · {}{e2ee_mark}{current_mark}",
                                         format_bytes(rev.revision.bytes),
                                         rev.machine.as_str()
                                     );
+                                    let env = rev.revision.e2ee.as_deref().cloned();
                                     ui.push_id(sha.to_string(), |ui| {
                                         if kit::summary_row(
                                             ui,
                                             &summary,
                                             (!busy).then_some("Restore copy"),
                                         ) {
-                                            want_restore = Some(sha);
+                                            want_restore = Some((sha, env.clone()));
+                                        }
+                                        if !busy
+                                            && ui_kit::button(ui, "Compare", Button::Small)
+                                                .clicked()
+                                        {
+                                            want_compare_rev = Some((sha, env));
                                         }
                                     });
                                 }
                             }
+                        },
+                    );
+
+                    let ms_count = self.project_sync.milestones.len();
+                    kit::section(
+                        ui,
+                        "sync-milestones",
+                        "ECO Milestones (Rev A / B / C)",
+                        false,
+                        Some(ms_count),
+                        |ui| {
+                            if self.project_sync.milestones.is_empty() {
+                                kit::note(ui, "No release milestones tagged yet.");
+                            } else {
+                                for tag in &self.project_sync.milestones {
+                                    let short = &tag.revision.to_string()[..8];
+                                    kit::value_row(
+                                        ui,
+                                        &tag.name,
+                                        &format!("{} · rev {short}", tag.stage.as_str()),
+                                    );
+                                }
+                            }
+                            kit::text_row(
+                                ui,
+                                "Milestone",
+                                &mut self.project_sync.new_milestone_name,
+                            );
+                            let stage_ref = self
+                                .project_sync
+                                .new_milestone_stage
+                                .get_or_insert(MilestoneStage::Proto);
+                            let stage_options = [
+                                (MilestoneStage::Proto, "Proto".to_owned()),
+                                (MilestoneStage::Evt, "EVT".to_owned()),
+                                (MilestoneStage::Dvt, "DVT".to_owned()),
+                                (MilestoneStage::Pvt, "PVT".to_owned()),
+                                (MilestoneStage::Production, "Production".to_owned()),
+                            ];
+                            kit::choice_row(ui, "Stage", stage_ref, &stage_options);
+                            let can_tag =
+                                !busy && !self.project_sync.new_milestone_name.trim().is_empty();
+                            kit::actions(ui, |ui| {
+                                if ui_kit::button(
+                                    ui,
+                                    "Tag milestone",
+                                    Button::Enabled(can_tag),
+                                )
+                                .clicked()
+                                {
+                                    want_create_milestone = true;
+                                }
+                            });
                         },
                     );
                 }
@@ -1479,14 +1660,28 @@ impl App {
             self.start_hub_refresh(ctx);
             return;
         }
+        if want_init_e2ee_key {
+            self.initialize_local_e2ee_key(&registry_url);
+            return;
+        }
+        if let Some((sha, env)) = want_compare_rev
+            && let Some(rec) = self.project_sync.record.clone()
+        {
+            self.compare_with_hub_revision(ctx, rec.project, sha, env);
+            return;
+        }
+        if want_create_milestone && let Some(rec) = self.project_sync.record.clone() {
+            self.start_create_milestone(ctx, rec);
+            return;
+        }
         if want_upload && let Some(path) = current_path.clone() {
             self.start_sync_upload(ctx, path);
         } else if want_refresh && let Some(rec) = self.project_sync.record.clone() {
             self.start_sync_refresh(ctx, rec);
-        } else if let Some(sha) = want_restore
+        } else if let Some((sha, env)) = want_restore
             && let (Some(rec), Some(path)) = (self.project_sync.record.clone(), current_path)
         {
-            self.start_sync_restore(ctx, rec.project, sha, path);
+            self.start_sync_restore(ctx, rec.project, sha, env, path);
         } else if let Some(new_vis) = want_visibility
             && let Some(rec) = self.project_sync.record.clone()
         {
@@ -1568,7 +1763,94 @@ impl App {
         });
     }
 
-    fn is_project_sync_signed_in(&self, registry_url: &str) -> bool {
+    /// Generate a fresh X25519 E2EE keypair, save it strictly in the OS
+    /// keychain, publish its public key to Hub if signed in, and display the
+    /// copy-once Recovery Key modal.
+    pub(super) fn initialize_local_e2ee_key(&mut self, registry_url: &str) {
+        match AccountKeypair::generate() {
+            Ok(kp) => {
+                if let Err(err) = keychain_store_keypair(registry_url, &kp) {
+                    self.project_sync.error =
+                        Some(format!("Could not store E2EE key in OS keychain: {err}"));
+                    return;
+                }
+                let rk = kp.export_recovery_key();
+                let modal = RecoveryKeyModal {
+                    fingerprint: kp.fingerprint(),
+                    phrase_24_words: rk.to_phrase(),
+                    hex_key: rk.to_hex_key(),
+                    copied_note: None,
+                };
+                self.project_sync.show_recovery_modal(modal);
+                // Publish X25519 public key to Hub in background (best effort).
+                let url = registry_url.to_owned();
+                let wire = kp.to_wire_public_keys(None);
+                std::thread::spawn(move || {
+                    if let Some(client) = HubE2eeClient::from_keychain_optional(&url) {
+                        let _ = client.put_account_keys(&wire);
+                    }
+                });
+            }
+            Err(err) => {
+                self.project_sync.error = Some(format!("Could not generate E2EE keypair: {err}"));
+            }
+        }
+    }
+
+    /// Copy-once Recovery Key modal displayed when E2EE keys are initialized.
+    fn e2ee_recovery_key_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.project_sync.recovery_modal.clone() else {
+            return;
+        };
+        let mut keep_open = true;
+        let closed = ui_kit::Window::new(
+            egui::Id::unique("app-e2ee-recovery-key"),
+            "export",
+            "Save Your E2EE Recovery Key (Shown Once)",
+        )
+        .show_body(ctx, |ui| {
+            kit::refusal_wrapped(
+                ui,
+                "Save this Recovery Key offline now. Sparksmith Hub is Zero-Knowledge and cannot recover your private encrypted boards if you lose this key.",
+            );
+            kit::value_row(ui, "Key fingerprint", &modal.fingerprint);
+            kit::section(ui, "e2ee-recovery-phrase", "24-Word Recovery Phrase", true, None, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&modal.phrase_24_words).monospace())
+                        .selectable(true),
+                );
+            });
+            kit::section(ui, "e2ee-recovery-hex", "Checksummed Hex Recovery Key", true, None, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&modal.hex_key).monospace())
+                        .selectable(true),
+                );
+            });
+            if let Some(note) = &modal.copied_note {
+                kit::note(ui, note);
+            }
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Copy 24-word phrase", Button::Normal).clicked() {
+                    ctx.copy_text(modal.phrase_24_words.clone());
+                    modal.copied_note = Some("Copied 24-word recovery phrase to clipboard.".into());
+                }
+                if ui_kit::button(ui, "Copy hex key", Button::Normal).clicked() {
+                    ctx.copy_text(modal.hex_key.clone());
+                    modal.copied_note = Some("Copied hex recovery key to clipboard.".into());
+                }
+                if ui_kit::button(ui, "I saved my Recovery Key", Button::Primary).clicked() {
+                    keep_open = false;
+                }
+            });
+        });
+        if closed || !keep_open {
+            self.project_sync.recovery_modal = None;
+        } else {
+            self.project_sync.recovery_modal = Some(modal);
+        }
+    }
+
+    pub(super) fn is_project_sync_signed_in(&self, registry_url: &str) -> bool {
         #[cfg(test)]
         if let Some(v) = self.project_sync.signed_in_override {
             return v;
@@ -1684,7 +1966,9 @@ impl App {
             let outcome = match default_hub_downloads_dir() {
                 Ok(dir) => match ProjectSyncClient::from_keychain(&registry_url) {
                     Ok(client) => {
-                        match client.download_project_to_dir(&project, sha256, &dir, "hub") {
+                        match client
+                            .download_project_to_dir_decrypted(&project, sha256, None, &dir, "hub")
+                        {
                             Ok(path) => HubJobDone::OpenedProject { label, path },
                             Err(e) => HubJobDone::Failed(e.to_string()),
                         }
@@ -1731,7 +2015,7 @@ impl App {
                                     SyncError::Config("Project has no synced revisions yet.".into())
                                 })?,
                         };
-                        c.download_project_to_dir(&project, sha, &dir, "hub")
+                        c.download_project_to_dir_decrypted(&project, sha, None, &dir, "hub")
                     });
                     match owner_try {
                         Ok(path) => HubJobDone::OpenedProject { label, path },
@@ -1807,10 +2091,27 @@ impl App {
                     Ok(list) => {
                         let share_url = (rec.visibility != SyncVisibility::Private)
                             .then(|| client.share_url(&rec.project));
+                        let e2ee_client = HubE2eeClient::from_keychain_optional(&registry_url);
+                        let e2ee_policy = e2ee_client
+                            .as_ref()
+                            .and_then(|c| c.get_project_policy(&rec.project).ok());
+                        let milestones = e2ee_client
+                            .as_ref()
+                            .and_then(|c| c.list_milestones(&rec.project).ok())
+                            .map(|m| m.milestones)
+                            .unwrap_or_default();
+                        let org_policy =
+                            OrgSlug::parse(rec.project.publisher.as_str()).and_then(|org_slug| {
+                                HubOrgClient::from_keychain_optional(&registry_url)
+                                    .and_then(|oc| oc.get_org_policy(&org_slug).ok())
+                            });
                         JobDone::Refreshed {
                             record: Some(rec),
                             revisions: list.revisions,
                             share_url,
+                            e2ee_policy,
+                            milestones,
+                            org_policy,
                             error: None,
                         }
                     }
@@ -1818,12 +2119,56 @@ impl App {
                         record: Some(rec),
                         revisions: Vec::new(),
                         share_url: None,
+                        e2ee_policy: None,
+                        milestones: Vec::new(),
+                        org_policy: None,
                         error: Some(e.to_string()),
                     },
                 },
                 Err(e) => JobDone::Failed(e.to_string()),
             };
             let _ = tx.send(outcome);
+            wake.request_repaint();
+        });
+    }
+
+    fn start_create_milestone(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
+        let registry_url = self.sources.registry_setting().url;
+        let name = self.project_sync.new_milestone_name.trim().to_owned();
+        let stage = self
+            .project_sync
+            .new_milestone_stage
+            .unwrap_or(MilestoneStage::Proto);
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.error = None;
+        self.project_sync.status = None;
+        self.project_sync.job = Some((format!("Tagging milestone {name}…"), rx));
+        std::thread::spawn(move || {
+            let done = match HubE2eeClient::from_keychain(&registry_url) {
+                Ok(client) => {
+                    let sig = keychain_load_keypair(&registry_url)
+                        .ok()
+                        .flatten()
+                        .map(|kp| format!("x25519:{}", kp.fingerprint()))
+                        .unwrap_or_else(|| "desktop-signed".to_owned());
+                    let tag = HubMilestoneTag {
+                        name,
+                        stage,
+                        revision: rec.last_sha256,
+                        fab_archive_sha256: None,
+                        signoff_ids: Vec::new(),
+                        author_sig: sig,
+                        created_at: 0,
+                    };
+                    match client.create_milestone(&rec.project, &tag) {
+                        Ok(created) => JobDone::MilestoneCreated(created),
+                        Err(e) => JobDone::Failed(e.to_string()),
+                    }
+                }
+                Err(e) => JobDone::Failed(e.to_string()),
+            };
+            let _ = tx.send(done);
             wake.request_repaint();
         });
     }
@@ -1849,6 +2194,9 @@ impl App {
             Some(self.project_sync.licence.trim().to_owned())
         };
         let download = self.project_sync.download;
+        let e2ee_requested = visibility == SyncVisibility::Private
+            && (self.project_sync.e2ee_enabled || self.project_sync.org_require_e2ee);
+        let org_escrow_pubkey = self.project_sync.org_escrow_pubkey_b64.clone();
         let editor_file: EditorFile = self.engine.to_file();
 
         let (tx, rx) = mpsc::channel();
@@ -1857,7 +2205,14 @@ impl App {
         self.project_sync.error = None;
         self.project_sync.status = None;
         self.project_sync.separate_copy = None;
-        self.project_sync.job = Some(("Building 3D preview, renders, and uploading…".into(), rx));
+        self.project_sync.job = Some((
+            if e2ee_requested {
+                "Encrypting locally (AES-256-GCM) and uploading…".into()
+            } else {
+                "Building 3D preview, renders, and uploading…".into()
+            },
+            rx,
+        ));
 
         std::thread::spawn(move || {
             let _scope = standards.as_ref().map(|c| c.enter());
@@ -1871,6 +2226,8 @@ impl App {
                 visibility,
                 licence,
                 download,
+                e2ee_requested,
+                org_escrow_pubkey,
             );
             let _ = tx.send(result);
             wake.request_repaint();
@@ -1882,6 +2239,7 @@ impl App {
         ctx: &egui::Context,
         project: SyncProjectRef,
         sha256: SyncHash,
+        envelope: Option<HubE2eeEnvelope>,
         beside: PathBuf,
     ) {
         let registry_url = self.sources.registry_setting().url;
@@ -1892,12 +2250,16 @@ impl App {
         self.project_sync.job = Some(("Downloading verified revision…".into(), rx));
         std::thread::spawn(move || {
             let done = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => {
-                    match client.download_as_separate_file(&project, sha256, &beside, "restored") {
-                        Ok(path) => JobDone::Restored { path, sha256 },
-                        Err(e) => JobDone::Failed(e.to_string()),
-                    }
-                }
+                Ok(client) => match client.download_as_separate_file_decrypted(
+                    &project,
+                    sha256,
+                    envelope.as_ref(),
+                    &beside,
+                    "restored",
+                ) {
+                    Ok(path) => JobDone::Restored { path, sha256 },
+                    Err(e) => JobDone::Failed(e.to_string()),
+                },
                 Err(e) => JobDone::Failed(e.to_string()),
             };
             let _ = tx.send(done);
@@ -1956,11 +2318,27 @@ impl App {
                     record,
                     revisions,
                     share_url,
+                    e2ee_policy,
+                    milestones,
+                    org_policy,
                     error,
                 } => {
                     if let Some(rec) = record {
                         self.project_sync.record = Some(rec);
                     }
+                    if let Some(org_pol) = org_policy {
+                        self.project_sync.org_require_e2ee = org_pol.require_e2ee;
+                        self.project_sync.org_escrow_pubkey_b64 = org_pol.escrow_pubkey_b64;
+                        if org_pol.require_e2ee {
+                            self.project_sync.e2ee_enabled = true;
+                        }
+                    }
+                    if let Some(pol) = e2ee_policy
+                        && pol.enabled
+                    {
+                        self.project_sync.e2ee_enabled = true;
+                    }
+                    self.project_sync.milestones = milestones;
                     self.project_sync.revisions = revisions;
                     self.project_sync.share_url = share_url;
                     self.project_sync.error = error;
@@ -1969,15 +2347,34 @@ impl App {
                     record,
                     revisions,
                     share_url,
+                    generated_recovery,
                 } => {
                     let short = &record.last_sha256.to_string()[..8];
-                    self.project_sync.status = Some(format!("Synced revision {short}."));
+                    let e2ee_note = if record.e2ee_enabled {
+                        " (End-to-End Encrypted)"
+                    } else {
+                        ""
+                    };
+                    self.project_sync.status = Some(format!("Synced revision {short}{e2ee_note}."));
                     self.project_sync.visibility =
                         Some(VisibilityChoice::from_sync(record.visibility));
+                    self.project_sync.e2ee_enabled =
+                        record.e2ee_enabled || self.project_sync.org_require_e2ee;
                     self.project_sync.record = Some(record);
                     self.project_sync.pending_remix = None;
                     self.project_sync.revisions = revisions;
                     self.project_sync.share_url = share_url;
+                    if let Some(modal) = generated_recovery {
+                        self.project_sync.show_recovery_modal(modal);
+                    }
+                }
+                JobDone::MilestoneCreated(tag) => {
+                    self.project_sync.status = Some(format!(
+                        "Tagged ECO milestone {} ({}).",
+                        tag.name,
+                        tag.stage.as_str()
+                    ));
+                    self.project_sync.milestones.insert(0, tag);
                 }
                 JobDone::Diverged {
                     message,
@@ -2584,6 +2981,8 @@ fn run_upload_job(
     visibility: SyncVisibility,
     licence: Option<String>,
     download: bool,
+    e2ee_requested: bool,
+    mut org_escrow_pubkey: Option<String>,
 ) -> JobDone {
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
@@ -2610,6 +3009,27 @@ fn run_upload_job(
             (SyncProjectRef { publisher, project }, None)
         }
     };
+
+    // Respect Org policy (`GET /v1/orgs/{org}/policy`) when publisher is an org slug.
+    let mut use_e2ee = e2ee_requested && visibility == SyncVisibility::Private;
+    if let Some(org_slug) = OrgSlug::parse(pref.publisher.as_str())
+        && let Some(org_client) = HubOrgClient::from_keychain_optional(registry_url)
+    {
+        let org_policy = org_client.get_org_policy_or_default(&org_slug);
+        if org_policy.require_e2ee {
+            if visibility != SyncVisibility::Private {
+                return JobDone::Failed(
+                    "This organization requires End-to-End Encryption (private visibility only)."
+                        .into(),
+                );
+            }
+            use_e2ee = true;
+        }
+        if org_escrow_pubkey.is_none() {
+            org_escrow_pubkey = org_policy.escrow_pubkey_b64;
+        }
+    }
+
     let file_bytes = match sparksmith_io::encode_container_bytes(editor_file) {
         Ok(b) => b,
         Err(e) => return JobDone::Failed(format!("Could not encode project container: {e}")),
@@ -2635,22 +3055,144 @@ fn run_upload_job(
     } else {
         None
     };
-    let upload = match build_upload_with_remix(
-        UploadInput {
-            parent,
-            visibility,
-            licence: licence.as_deref(),
-            download,
-            file_bytes: &file_bytes,
-            model_glb: &previews.model_glb,
-            top_png: &previews.top_png,
-            bottom_png: &previews.bottom_png,
-            bom,
-        },
-        remix_of,
-    ) {
-        Ok(u) => u,
-        Err(e) => return JobDone::Failed(e.to_string()),
+
+    let mut generated_recovery: Option<RecoveryKeyModal> = None;
+    let upload = if use_e2ee {
+        let e2ee_client = match HubE2eeClient::from_keychain(registry_url) {
+            Ok(c) => c,
+            Err(e) => return JobDone::Failed(e.to_string()),
+        };
+        let keypair = match keychain_load_keypair(registry_url) {
+            Ok(Some(kp)) => kp,
+            Ok(None) => {
+                let kp = match AccountKeypair::generate() {
+                    Ok(k) => k,
+                    Err(e) => return JobDone::Failed(e.to_string()),
+                };
+                if let Err(e) = keychain_store_keypair(registry_url, &kp) {
+                    return JobDone::Failed(e.to_string());
+                }
+                let rk = kp.export_recovery_key();
+                generated_recovery = Some(RecoveryKeyModal {
+                    fingerprint: kp.fingerprint(),
+                    phrase_24_words: rk.to_phrase(),
+                    hex_key: rk.to_hex_key(),
+                    copied_note: None,
+                });
+                kp
+            }
+            Err(e) => return JobDone::Failed(e.to_string()),
+        };
+        let _ = e2ee_client.put_account_keys(&keypair.to_wire_public_keys(None));
+
+        let project_id = project_aad_id(&pref);
+        let existing_policy = e2ee_client.get_project_policy(&pref).unwrap_or_default();
+        let (key_epoch, dek) = if existing_policy.enabled && existing_policy.key_epoch > 0 {
+            let deks = match e2ee_client.get_project_deks(&pref) {
+                Ok(d) => d,
+                Err(e) => return JobDone::Failed(format!("Could not fetch project DEKs: {e}")),
+            };
+            match unwrap_project_dek(&keypair, &deks, &project_id, existing_policy.key_epoch) {
+                Ok(dek) => (existing_policy.key_epoch, dek),
+                Err(e) => {
+                    return JobDone::Failed(format!(
+                        "Could not unwrap existing project DEK (import your Recovery Key under Settings › Libraries): {e}"
+                    ));
+                }
+            }
+        } else {
+            let epoch = existing_policy.key_epoch.max(1);
+            let dek = match ProjectDek::generate() {
+                Ok(d) => d,
+                Err(e) => return JobDone::Failed(e.to_string()),
+            };
+            let mut recipients = vec![DekRecipient {
+                kind: HubRecipientKind::Account,
+                id: pref.publisher.as_str().to_owned(),
+                x25519_pub_b64: keypair.public_key_b64(),
+            }];
+            let escrow = org_escrow_pubkey
+                .clone()
+                .or(existing_policy.org_escrow_pubkey_b64.clone());
+            if let Some(escrow_pub) = &escrow {
+                recipients.push(DekRecipient {
+                    kind: HubRecipientKind::OrgEscrow,
+                    id: pref.publisher.as_str().to_owned(),
+                    x25519_pub_b64: escrow_pub.clone(),
+                });
+            }
+            let wrapped = match wrap_dek_for_recipients(&dek, &project_id, epoch, &recipients) {
+                Ok(w) => w,
+                Err(e) => return JobDone::Failed(format!("Could not wrap project DEK: {e}")),
+            };
+            if let Err(e) = e2ee_client.put_project_deks(&pref, &wrapped) {
+                return JobDone::Failed(format!("Could not store wrapped project DEKs: {e}"));
+            }
+            let new_policy = HubProjectE2eePolicy {
+                enabled: true,
+                allow_browser_preview: false,
+                key_epoch: epoch,
+                org_escrow_pubkey_b64: escrow,
+            };
+            if let Err(e) = e2ee_client.put_project_policy(&pref, &new_policy) {
+                return JobDone::Failed(format!("Could not enable project E2EE policy: {e}"));
+            }
+            (epoch, dek)
+        };
+
+        let bom_json = serde_json::to_vec(&bom).unwrap_or_default();
+        let encrypted = match encrypt_project_bundle(
+            &dek,
+            &project_id,
+            E2EE_REVISION_SCOPE,
+            key_epoch,
+            &file_bytes,
+            &previews.model_glb,
+            &previews.top_png,
+            &previews.bottom_png,
+            &bom_json,
+        ) {
+            Ok(b) => b,
+            Err(e) => return JobDone::Failed(format!("Local E2EE encryption failed: {e}")),
+        };
+        let redacted_bom = sparksmith_assist::project_sync::empty_redacted_bom();
+        match build_upload_with_e2ee(
+            UploadInput {
+                parent,
+                visibility,
+                licence: licence.as_deref(),
+                download: false,
+                file_bytes: &encrypted.project_ciphertext,
+                model_glb: &encrypted.model_glb_ciphertext,
+                top_png: &encrypted.top_png_ciphertext,
+                bottom_png: &encrypted.bottom_png_ciphertext,
+                bom: redacted_bom,
+            },
+            remix_of,
+            Some(encrypted.project_envelope),
+        ) {
+            Ok(u) => u,
+            Err(e) => return JobDone::Failed(e.to_string()),
+        }
+    } else {
+        match build_upload_with_e2ee(
+            UploadInput {
+                parent,
+                visibility,
+                licence: licence.as_deref(),
+                download,
+                file_bytes: &file_bytes,
+                model_glb: &previews.model_glb,
+                top_png: &previews.top_png,
+                bottom_png: &previews.bottom_png,
+                bom,
+            },
+            remix_of,
+            None,
+        ) {
+            Ok(u) => u,
+            Err(e) => return JobDone::Failed(e.to_string()),
+        }
     };
 
     match client.upload_revision(&pref, &upload) {
@@ -2662,6 +3204,7 @@ fn run_upload_job(
                 licence,
                 download,
                 uploaded_at: rev.revision.uploaded_at,
+                e2ee_enabled: use_e2ee,
             };
             if let Ok(sp) = ProjectSyncStore::default_path()
                 && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
@@ -2680,6 +3223,7 @@ fn run_upload_job(
                 record,
                 revisions,
                 share_url,
+                generated_recovery,
             }
         }
         Err(SyncError::Diverged { message }) => {
@@ -2689,7 +3233,13 @@ fn run_upload_job(
                 .unwrap_or_default();
             let account_copy = revisions.first().and_then(|latest| {
                 client
-                    .download_as_separate_file(&pref, latest.revision.sha256, path, "account")
+                    .download_as_separate_file_decrypted(
+                        &pref,
+                        latest.revision.sha256,
+                        latest.revision.e2ee.as_deref(),
+                        path,
+                        "account",
+                    )
                     .ok()
             });
             JobDone::Diverged {
@@ -2957,6 +3507,31 @@ mod tests {
                 y_nm: None,
                 refdes: None,
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn project_sync_e2ee_toggle_locks_on_when_org_requires_e2ee() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.open_project_sync(&ax.ctx);
+        ax.app.project_sync.visibility = Some(VisibilityChoice::Private);
+        ax.app.project_sync.org_require_e2ee = false;
+        ax.app.project_sync.e2ee_enabled = false;
+        ax.settle();
+
+        // When Private and org does not force E2EE, user sees the opt-in checkbox.
+        ax.find(Role::CheckBox, "End-to-End Encrypted (Zero-Knowledge)")?;
+
+        // When org_require_e2ee == true, toggle is automatically forced & locked ON.
+        ax.app.project_sync.org_require_e2ee = true;
+        ax.settle();
+        assert!(ax.app.project_sync.e2ee_enabled);
+        assert!(
+            ax.find(Role::CheckBox, "End-to-End Encrypted (Zero-Knowledge)")
+                .is_err(),
+            "org require_e2ee must lock the toggle ON rather than letting the user uncheck it"
         );
         Ok(())
     }

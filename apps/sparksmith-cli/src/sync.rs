@@ -214,6 +214,7 @@ fn push(args: &[String]) -> Result<()> {
                     licence: lic,
                     download: dl,
                     uploaded_at: rev.revision.uploaded_at,
+                    e2ee_enabled: false,
                 },
             );
             store.save_to(&store_path)?;

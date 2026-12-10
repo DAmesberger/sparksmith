@@ -465,6 +465,10 @@ pub enum AppCommand {
     SaveAs,
     /// Sync the open project with the user's Sparksmith account (P6).
     ProjectSync,
+    /// Open the Desktop 4-Way Visual Hardware Diff panel (`project.compare`).
+    CompareProjects,
+    /// Open the opt-in anonymized stuck-route reproducer modal (`pcb.report-stuck-route`).
+    ReportStuckRoute,
     Export,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
@@ -662,7 +666,8 @@ impl Command {
                 A::New => "entry/project.new",
                 A::Open | A::OpenExample => "entry/project.open",
                 A::Save | A::SaveAs => "entry/project.save",
-                A::ProjectSync => "guide/project-sync",
+                A::ProjectSync | A::CompareProjects => "guide/project-sync",
+                A::ReportStuckRoute => "entry/layout.autoroute",
                 A::Export => "entry/project.export_native",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
                 A::Undo => "entry/project.undo",
@@ -1398,7 +1403,21 @@ fn defaults() -> Vec<Command> {
             .icon("save"),
         app("project.sync", "Sync project…", A::ProjectSync)
             .icon("export")
-            .keywords("sync cloud account revisions history restore share visibility"),
+            .keywords("sync cloud account revisions history restore share visibility e2ee"),
+        app(
+            "project.compare",
+            "Compare / Hardware Diff…",
+            A::CompareProjects,
+        )
+        .icon("layers")
+        .keywords("compare diff schematic placement copper bom revision changes"),
+        app(
+            "pcb.report-stuck-route",
+            "Report Stuck Route…",
+            A::ReportStuckRoute,
+        )
+        .icon("export")
+        .keywords("stuck route reproducer anonymized telemetry diagnostics autoroute"),
         app("file.export", "Export to Solidcraft…", A::Export)
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")

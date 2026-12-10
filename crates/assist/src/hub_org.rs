@@ -8,7 +8,7 @@
 //!   the Org & Program UI stays completely hidden when offline or unsigned-in.
 use crate::hub_review::{HubError, HubTransport};
 use crate::model::keys::Secret;
-use sparksmith_hub_contract::limits::MAX_RESEARCH_DOC_BYTES;
+use sparksmith_hub_contract::limits::{MAX_ACCOUNT_BYTES, MAX_RESEARCH_DOC_BYTES};
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::review::{
     DocSlug, ResearchDoc, ResearchDocReply, UpsertDocRequest, WorkspaceRole,
@@ -17,9 +17,10 @@ use sparksmith_hub_contract::route::Route;
 
 pub use sparksmith_hub_contract::org::{
     AddProgramProjectRequest, BomFormat, CreateOrgRequest, CreateProgramRequest,
-    InviteMemberRequest, MemberReply, MemberRow, OrgDetailReply, OrgReply, OrgSlug, OrgSummary,
-    OrgsReply, ProgramBoard, ProgramBoardReply, ProgramDetail, ProgramHeader, ProgramOrgRef,
-    ProgramReply, ProgramSlug, ProgramSummary, RolledUpBom, RolledUpBomBoard, RolledUpBomLine,
+    InviteMemberRequest, MemberReply, MemberRow, OrgDetailReply, OrgPolicy, OrgReply, OrgSlug,
+    OrgSummary, OrgsReply, ProgramBoard, ProgramBoardReply, ProgramDetail, ProgramHeader,
+    ProgramOrgRef, ProgramReply, ProgramSlug, ProgramSummary, RolledUpBom, RolledUpBomBoard,
+    RolledUpBomLine,
 };
 
 /// Synchronous HTTP client for Phase C `/v1/orgs/...` routes on
@@ -83,6 +84,19 @@ impl HubOrgClient {
     pub fn get_org(&self, org: &OrgSlug) -> Result<OrgDetailReply, HubError> {
         let route = Route::OrgDetail(org.clone());
         self.transport.json(&route, None)
+    }
+
+    /// `GET /v1/orgs/{org}/policy` (contract 1.9: org-level `require_e2ee` &
+    /// optional offline `escrow_pubkey_b64`).
+    pub fn get_org_policy(&self, org: &OrgSlug) -> Result<OrgPolicy, HubError> {
+        let path = format!("/v1/orgs/{org}/policy");
+        self.transport.raw_get_json(&path, MAX_ACCOUNT_BYTES)
+    }
+
+    /// Offline-safe org policy fetch: falls back to `OrgPolicy::default()` when
+    /// offline or if the server does not expose the policy endpoint.
+    pub fn get_org_policy_or_default(&self, org: &OrgSlug) -> OrgPolicy {
+        self.get_org_policy(org).unwrap_or_default()
     }
 
     /// `POST /v1/orgs/{org}/members` (`Admin+`)

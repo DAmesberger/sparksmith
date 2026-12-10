@@ -353,6 +353,8 @@ impl App {
             AppCommand::Save => self.files.request(file_ui::Action::Save),
             AppCommand::SaveAs => self.files.request(file_ui::Action::SaveAs),
             AppCommand::ProjectSync => self.open_project_sync(ctx),
+            AppCommand::CompareProjects => self.open_hardware_diff(),
+            AppCommand::ReportStuckRoute => self.open_stuck_route_reproducer(),
             AppCommand::Export => self.files.request(file_ui::Action::Export),
             AppCommand::ExportSchematicPdf => {
                 self.files.request(file_ui::Action::ExportSchematicPdf)

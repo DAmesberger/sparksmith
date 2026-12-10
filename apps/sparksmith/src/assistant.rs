@@ -149,6 +149,8 @@ pub enum Action {
         card_id: u64,
         proposal_id: Option<sparksmith_core::Id>,
     },
+    /// Open the opt-in anonymized stuck-route reproducer modal.
+    MissionAutorouteReportStuck,
     /// Re-render the visual critique snapshot (`view.render_snapshot`).
     MissionVisualRefresh {
         card_id: u64,
@@ -1425,6 +1427,15 @@ impl Assistant {
                             detail: &c.detail,
                         })
                         .collect();
+                    let stuck_blocked = if self.conversation.locked_sovereign {
+                        Some("Disabled: Hub project is locked to EU Sovereign / NDA mode.")
+                    } else if self.conversation.ai_privacy_mode
+                        == sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                    {
+                        Some("Disabled while EU Sovereign privacy mode is active.")
+                    } else {
+                        None
+                    };
                     let view = mission_cards::AutorouteRepairView {
                         title: &card.title,
                         open_nets: card.open_nets,
@@ -1435,6 +1446,7 @@ impl Assistant {
                         repair_summary: card.repair_summary.as_deref(),
                         can_apply_repair: card.proposal_id.is_some()
                             || card.repair_summary.is_some(),
+                        report_stuck_route_blocked: stuck_blocked,
                         status_note: card.status_note.as_deref(),
                     };
                     match mission_cards::autoroute_repair_card(
@@ -1450,6 +1462,9 @@ impl Assistant {
                                 card_id: card.id,
                                 proposal_id: card.proposal_id,
                             });
+                        }
+                        Some(mission_cards::AutorouteRepairAction::ReportStuckRoute) => {
+                            actions.push(Action::MissionAutorouteReportStuck);
                         }
                         None => {}
                     }
