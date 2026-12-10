@@ -38,6 +38,7 @@ pub mod list;
 pub mod mission_cards;
 mod proj;
 pub mod severity;
+pub mod subagent_cards;
 #[cfg(test)]
 mod test_frame;
 mod tokens;

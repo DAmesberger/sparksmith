@@ -282,6 +282,10 @@ impl<B: ModelBackend + ?Sized> ModelBackend for Box<B> {
         (**self).count_prompt_tokens(request)
     }
 
+    fn set_harness_headers(&mut self, headers: super::HarnessHeaders) {
+        (**self).set_harness_headers(headers);
+    }
+
     fn legacy_tools(&self) -> bool {
         (**self).legacy_tools()
     }
@@ -322,6 +326,10 @@ impl<B: ModelBackend> ModelBackend for Recording<B> {
 
     fn count_prompt_tokens(&mut self, request: &ModelRequest<'_>) -> Result<Option<u64>> {
         self.inner.count_prompt_tokens(request)
+    }
+
+    fn set_harness_headers(&mut self, headers: super::HarnessHeaders) {
+        self.inner.set_harness_headers(headers);
     }
 }
 

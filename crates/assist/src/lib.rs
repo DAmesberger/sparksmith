@@ -51,6 +51,7 @@ pub mod report;
 mod request;
 mod run;
 pub mod settings;
+pub mod subagent;
 pub mod supply;
 pub mod usage;
 pub mod verbs;
@@ -155,6 +156,26 @@ pub enum Event {
     /// Telemetry headers returned by `ai.sparksmith.io` for the last request;
     /// never emitted for BYO / local / offline endpoints.
     RelayTelemetry(crate::model::RelayTelemetry),
+    /// A parallel subagent fan-out (`spawn_agents`) started.
+    SubagentGroupStarted {
+        group_id: String,
+        tasks: Vec<subagent::SubagentTaskInfo>,
+    },
+    /// Live status update for one task inside an active subagent group.
+    SubagentTaskUpdated {
+        group_id: String,
+        task_id: String,
+        status: subagent::SubagentStatus,
+        turns_used: u32,
+        summary: Option<String>,
+        scorecard: Option<subagent::Scorecard>,
+        changeset_id: Option<String>,
+    },
+    /// A parallel subagent fan-out finished with all distilled decisions.
+    SubagentGroupFinished {
+        group_id: String,
+        decisions: Vec<subagent::AgentDecision>,
+    },
 }
 
 /// Where a tool call is.

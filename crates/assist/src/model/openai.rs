@@ -78,7 +78,7 @@ impl<W: Wire> OpenAiBackend<W> {
         if self.profile.provider != super::Provider::SparksmithAccount {
             return Vec::new();
         }
-        let mut headers = Vec::with_capacity(7);
+        let mut headers = Vec::with_capacity(11);
         if let Some(phase) = request.phase.map(str::trim).filter(|s| !s.is_empty()) {
             headers.push(("X-Sparksmith-Phase", phase.to_owned()));
         }
@@ -97,6 +97,20 @@ impl<W: Wire> OpenAiBackend<W> {
         {
             headers.push(("X-Sparksmith-Run-Id", run_id.to_owned()));
         }
+        if let Some(parent_run_id) = self
+            .harness
+            .parent_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Parent-Run-Id", parent_run_id.to_owned()));
+        }
+        let role = self
+            .harness
+            .agent_role
+            .unwrap_or(super::AgentRole::Coordinator);
+        headers.push(("X-Sparksmith-Agent-Role", role.as_header().to_owned()));
         if let Some(turn) = self.harness.turn.filter(|&t| t > 0) {
             headers.push(("X-Sparksmith-Turn", turn.to_string()));
         }
@@ -1490,6 +1504,126 @@ mod tests {
             );
             assert_eq!(out.relay_meta, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn agent_role_and_parent_run_id_headers_strictly_scoped_to_sparksmith_account() -> Result<()> {
+        let req = empty_request();
+
+        // 1. Default role on SparksmithAccount is always "coordinator", and model is always "auto".
+        let wire = ScriptedWire::new(vec![reply(json!({"content": "ok"}), "stop")]);
+        let mut backend = OpenAiBackend::new(ModelProfile::sparksmith_account(""), wire);
+        backend.send(&req)?;
+        let (_, headers, body, _) = &backend.wire.posts[0];
+        assert_eq!(body["model"], "auto");
+        assert!(
+            headers.contains(&("X-Sparksmith-Agent-Role".into(), "coordinator".into())),
+            "{headers:?}"
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(k, _)| k == "X-Sparksmith-Parent-Run-Id"),
+            "coordinator call should not emit parent run id when unset: {headers:?}"
+        );
+
+        // 2. Every AgentRole wire value + X-Sparksmith-Parent-Run-Id emitted for SparksmithAccount.
+        let expected_wire = [
+            (super::super::AgentRole::Coordinator, "coordinator"),
+            (super::super::AgentRole::Research, "research"),
+            (super::super::AgentRole::PartAuthor, "part_author"),
+            (super::super::AgentRole::Review, "review"),
+            (super::super::AgentRole::LayoutSandbox, "layout_sandbox"),
+            (super::super::AgentRole::Summarize, "summarize"),
+        ];
+        for (role, wire_str) in expected_wire {
+            assert_eq!(super::super::AgentRole::parse_header(wire_str), Some(role));
+            let wire = ScriptedWire::new(vec![reply(json!({"content": "ok"}), "stop")]);
+            let mut backend = OpenAiBackend::new(ModelProfile::sparksmith_account("ignored"), wire);
+            backend.set_harness_headers(super::super::HarnessHeaders {
+                run_id: Some("child-run-uuid".into()),
+                parent_run_id: Some("parent-run-uuid".into()),
+                agent_role: Some(role),
+                turn: Some(2),
+                autonomy: Some("guided".into()),
+                outcome: Some("kept".into()),
+                ..super::super::HarnessHeaders::default()
+            });
+            backend.send(&req)?;
+            let (_, headers, body, _) = &backend.wire.posts[0];
+            assert_eq!(body["model"], "auto");
+            assert!(
+                headers.contains(&("X-Sparksmith-Agent-Role".into(), wire_str.into())),
+                "role {role:?}: {headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Run-Id".into(), "child-run-uuid".into())),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&(
+                    "X-Sparksmith-Parent-Run-Id".into(),
+                    "parent-run-uuid".into()
+                )),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Turn".into(), "2".into())),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Autonomy".into(), "guided".into())),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Outcome".into(), "kept".into())),
+                "{headers:?}"
+            );
+        }
+
+        // 3. BYOK OpenAI-compatible & local Ollama endpoints NEVER receive X-Sparksmith-* headers.
+        for byo_profile in [
+            profile(),
+            ModelProfile::openai_compatible("qwen3:32b", 65_536),
+        ] {
+            let wire = ScriptedWire::new(vec![reply(json!({"content": "ok"}), "stop")]);
+            let mut backend = OpenAiBackend::new(byo_profile, wire);
+            backend.set_harness_headers(super::super::HarnessHeaders {
+                run_id: Some("child-run-uuid".into()),
+                parent_run_id: Some("parent-run-uuid".into()),
+                agent_role: Some(super::super::AgentRole::Research),
+                turn: Some(1),
+                ..super::super::HarnessHeaders::default()
+            });
+            backend.send(&req)?;
+            let (_, headers, _, _) = &backend.wire.posts[0];
+            assert!(
+                headers.is_empty(),
+                "BYOK/Ollama must never receive X-Sparksmith-* headers: {headers:?}"
+            );
+        }
+
+        // 4. BYOK Anthropic backend NEVER receives X-Sparksmith-* headers.
+        let mut anth_backend = super::super::anthropic::AnthropicBackend::new(
+            ModelProfile::anthropic("claude-opus-5-5"),
+            ScriptedWire::new(vec![json!({"content": [], "stop_reason": "end_turn"})]),
+        );
+        anth_backend.set_harness_headers(super::super::HarnessHeaders {
+            run_id: Some("child-run-uuid".into()),
+            parent_run_id: Some("parent-run-uuid".into()),
+            agent_role: Some(super::super::AgentRole::Review),
+            turn: Some(1),
+            ..super::super::HarnessHeaders::default()
+        });
+        anth_backend.send(&req)?;
+        let (_, anth_headers, _, _) = &anth_backend.wire.posts[0];
+        assert!(
+            !anth_headers
+                .iter()
+                .any(|(k, _)| k.to_ascii_lowercase().starts_with("x-sparksmith-")),
+            "Anthropic BYOK must never receive X-Sparksmith-* headers: {anth_headers:?}"
+        );
         Ok(())
     }
 }

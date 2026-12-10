@@ -228,6 +228,8 @@ impl App {
                         .is_some_and(|s| s.extended_telemetry);
                 config.harness = sparksmith_assist::model::HarnessHeaders {
                     run_id: Some(run_id.clone()),
+                    parent_run_id: None,
+                    agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
                     turn: Some(0),
                     app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                     outcome: None,
