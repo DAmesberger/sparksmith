@@ -232,12 +232,20 @@ impl RelayTelemetry {
 pub struct HarnessHeaders {
     /// Random UUIDv4 per chat thread or workflow run (`X-Sparksmith-Run-Id`).
     pub run_id: Option<String>,
-    /// 1-based turn index in that run (`X-Sparksmith-Turn`).
+    /// 1-based inner LLM round-trip index in that run (`X-Sparksmith-Turn`).
     pub turn: Option<u32>,
     /// Desktop app version override (`X-Sparksmith-App-Version`; defaults to `CARGO_PKG_VERSION`).
     pub app_version: Option<String>,
     /// Outcome of previous AI edit (`"undone"` if rolled back, else `"kept"`).
     pub outcome: Option<String>,
+    /// Assistant autonomy mode (`"guided"` or `"autonomous"`, `X-Sparksmith-Autonomy`).
+    pub autonomy: Option<String>,
+    /// Opt-in extended beta telemetry (`X-Sparksmith-Extended-Telemetry: 1`).
+    /// Always `false` by default and hard-disabled when NDA / EU Sovereign lock is active.
+    pub extended_telemetry: bool,
+    /// Optional stop reason sent when extended telemetry is opted in
+    /// (`converged | user_stop | user_paused | timeout | max_steps | error`).
+    pub stop_reason: Option<String>,
 }
 
 /// Generate a random RFC 4122 UUIDv4 string for `X-Sparksmith-Run-Id`.

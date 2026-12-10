@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use crate::profile::ReachProfile;
+pub use crate::run::{LoopControl, LoopControlHandle, loop_control};
 pub use context::{Condensed, Policy};
 
 pub mod context;
@@ -309,6 +310,24 @@ pub fn turn(
     events: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Outcome {
+    turn_controlled(
+        config, backend, history, message, tools, events, cancel, None,
+    )
+}
+
+/// Like [`turn`], with cooperative Pause/Resume and mid-run user steering
+/// checked between every inner tool round.
+#[allow(clippy::too_many_arguments)]
+pub fn turn_controlled(
+    config: &ChatConfig,
+    backend: &mut dyn ModelBackend,
+    history: &mut Vec<Message>,
+    message: Vec<Part>,
+    tools: &mut dyn Tools,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+    control: Option<&crate::run::LoopControl>,
+) -> Outcome {
     push_user(history, message);
     let started = Instant::now();
     let mut tally = Tally::default();
@@ -406,7 +425,22 @@ pub fn turn(
     let mut active_phase = config
         .initial_phase
         .unwrap_or_else(|| DesignPhase::infer_from_messages(history));
+    // Increment X-Sparksmith-Turn on every inner tool-loop LLM round-trip.
+    let mut step_turn = config.harness.turn.unwrap_or(0);
     let end = loop {
+        if let Some(ctrl) = control {
+            if !ctrl.wait_if_paused(cancel) {
+                break End::Stopped;
+            }
+            let steers = ctrl.drain_steer();
+            if !steers.is_empty() {
+                let parts: Vec<Part> = steers
+                    .into_iter()
+                    .map(|note| Part::text(format!("[User steering mid-run]: {note}")))
+                    .collect();
+                push_user(history, parts);
+            }
+        }
         let spent = usage(&tally).tokens;
         if spent.saturating_sub(changed_at) > policy.nudge_tokens
             && let Some(last) = history.last_mut()
@@ -453,7 +487,10 @@ pub fn turn(
                 record: None,
             }));
         }
-        backend.set_harness_headers(config.harness.clone());
+        step_turn = step_turn.saturating_add(1);
+        let mut turn_harness = config.harness.clone();
+        turn_harness.turn = Some(step_turn);
+        backend.set_harness_headers(turn_harness);
         let prompt = estimate(history);
         let request = ModelRequest {
             system: &config.system,
@@ -526,6 +563,17 @@ pub fn turn(
             content: reply.content,
         });
         if calls.is_empty() {
+            if !cut && let Some(ctrl) = control {
+                let steers = ctrl.drain_steer();
+                if !steers.is_empty() {
+                    let parts: Vec<Part> = steers
+                        .into_iter()
+                        .map(|note| Part::text(format!("[User steering mid-run]: {note}")))
+                        .collect();
+                    push_user(history, parts);
+                    continue;
+                }
+            }
             break if cut {
                 End::CutOff(format!(
                     "the reply stopped at the output limit of {limit} tokens"

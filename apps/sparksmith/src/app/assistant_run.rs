@@ -150,10 +150,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|job| job.run.as_deref() == Some(run.as_str()))
                     {
-                        self.generators.stop_chat();
-                        self.files.cancel_run_new();
-                        self.files.cancel_run_save();
-                        self.assistant.stop();
+                        self.abort_all_assistant_work();
                     }
                 }
                 // The window carries these out when they are chosen.
@@ -216,15 +213,37 @@ impl App {
                 )?;
                 config.ai_mode = Some(ai_mode);
                 config.hub_project = hub_project.clone();
+                let guided = self.assistant.conversation.mode.is_guided();
+                let extended_telemetry = !self.assistant.conversation.locked_sovereign
+                    && self
+                        .settings_window
+                        .ai
+                        .config_dir()
+                        .and_then(|dir| {
+                            sparksmith_assist::settings::read(
+                                &sparksmith_assist::settings::user_file(&dir),
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|s| s.extended_telemetry);
                 config.harness = sparksmith_assist::model::HarnessHeaders {
                     run_id: Some(run_id.clone()),
                     turn: Some(0),
                     app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                     outcome: None,
+                    autonomy: Some(
+                        self.assistant
+                            .conversation
+                            .mode
+                            .autonomy_header()
+                            .to_owned(),
+                    ),
+                    extended_telemetry,
+                    stop_reason: None,
                 };
-                Ok((grant, config))
+                Ok((grant, config, guided))
             })
-            .and_then(|(grant, config)| {
+            .and_then(|(grant, config, guided)| {
                 let wake = ctx.clone();
                 let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.request_repaint());
                 if loaded.workflow.module.is_some() {
@@ -236,6 +255,7 @@ impl App {
                         inputs,
                         grant,
                         config,
+                        guided,
                     },
                     model.connect,
                     wake,
@@ -324,7 +344,7 @@ impl App {
     }
 
     /// What a plugin run sent.
-    fn plugin_news(&mut self, news: FromPlugin) {
+    fn plugin_news(&mut self, ctx: &egui::Context, news: FromPlugin) {
         let Some(key) = self.plugin_key() else {
             return;
         };
@@ -410,7 +430,7 @@ impl App {
                     block.note(&text);
                 }
             }
-            FromPlugin::Done(result) => self.finish_plugin(key, *result),
+            FromPlugin::Done(result) => self.finish_plugin(ctx, key, *result),
         }
     }
 
@@ -448,7 +468,12 @@ impl App {
 
     /// The plugin run of block `key` ended: the block folds to its summary
     /// with Undo run, and the model is told the summary and the result.
-    fn finish_plugin(&mut self, key: u64, result: Result<PluginOutcome, String>) {
+    fn finish_plugin(
+        &mut self,
+        ctx: &egui::Context,
+        key: u64,
+        result: Result<PluginOutcome, String>,
+    ) {
         let job = self.assistant.run.take();
         self.assistant.held = None;
         self.assistant.new_held = None;
@@ -543,7 +568,14 @@ impl App {
         if !result.is_empty() {
             note.push_str(&format!(" Its result: {result}"));
         }
+        self.assistant.conversation.last_stop_reason = Some(match &outcome.end {
+            End::Ended(ended) if ended.outcome == Outcome::Cancelled => "user_stop".to_owned(),
+            End::Ended(_) => "converged".to_owned(),
+            End::Waiting => "user_paused".to_owned(),
+            End::Failed(_) => "error".to_owned(),
+        });
         self.assistant.notes.push(note);
+        self.refresh_ai_balance(ctx);
     }
 
     /// Esc puts an item open larger back in the chat, as it closes a
@@ -579,13 +611,7 @@ impl App {
                 RunAction::Stop { key } => {
                     if self.plugin_key() == Some(key) {
                         self.part_publish.close_if_block(key);
-                        // A call being made ready is dropped: the run is
-                        // told it was stopped (its answer's sender is gone).
-                        self.preparing = None;
-                        self.generators.stop_chat();
-                        self.files.cancel_run_new();
-                        self.files.cancel_run_save();
-                        self.assistant.stop();
+                        self.abort_all_assistant_work();
                     }
                 }
                 RunAction::UndoRun { key } => self.undo_plugin_run(key),
@@ -610,13 +636,18 @@ impl App {
     }
 
     /// What the run sent since the last frame: its events, its calls, its
-    /// work on the chat's session and its end.
+    /// work on the chat's session and its end. Bounded by a 4 ms wall-clock
+    /// frame budget so UI interaction never freezes.
     pub(super) fn serve_run(&mut self, ctx: &egui::Context) {
         self.serve_preparing(ctx);
+        let started = std::time::Instant::now();
         for _ in 0..PER_FRAME {
             // The run waits for the call being made ready: nothing else
             // comes until it is answered.
-            if self.preparing.is_some() {
+            if self.preparing.is_some()
+                || self.autoroute.is_assistant_running()
+                || self.engine_worker.is_assistant_running()
+            {
                 return;
             }
             if self.assistant.held.is_some()
@@ -628,6 +659,7 @@ impl App {
             let Some(job) = &self.assistant.run else {
                 return;
             };
+            let cancelled = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
             let message = match job.rx.try_recv() {
                 Ok(message) => message,
                 Err(TryRecvError::Empty) => return,
@@ -637,17 +669,48 @@ impl App {
             };
             match message {
                 FromRun::Workflow(event) => self.run_event(&event),
-                FromRun::ModelEvent(event) => self.assistant.conversation.apply(event),
-                FromRun::Tool(request) => self.run_or_prepare(ctx, request, false, 1),
-                FromRun::Work(work, done) => {
-                    let host = self.files.host_file();
-                    let (_, engine, assistant) = self.window_for_assistant(None);
-                    let ((), changes) = assistant.session.lend_file(engine, &host, work);
-                    self.file_changes(changes, true);
-                    let _ = done.send(());
+                FromRun::ModelEvent(event) => {
+                    if !cancelled {
+                        self.assistant.conversation.apply(event);
+                    }
                 }
-                FromRun::Done(result) => self.finish_run(*result),
-                FromRun::Plugin(news) => self.plugin_news(news),
+                FromRun::Tool(request) => {
+                    if cancelled {
+                        let _ = request.reply.send(sparksmith_assist::desk::Called::refused(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "chat.stopped",
+                                    "message": "Not run: the person stopped the run. Nothing was changed."
+                                }
+                            }),
+                        ));
+                    } else {
+                        self.run_or_prepare(ctx, request, false, 1);
+                    }
+                }
+                FromRun::Work(work, done) => {
+                    if cancelled {
+                        let _ = done.send(());
+                    } else {
+                        let host = self.files.host_file();
+                        let (_, engine, assistant) = self.window_for_assistant(None);
+                        let ((), changes) = assistant.session.lend_file(engine, &host, work);
+                        self.file_changes(changes, true);
+                        let _ = done.send(());
+                    }
+                }
+                FromRun::CheckpointWaiting { step, summary } => {
+                    self.assistant.conversation.active_checkpoint = Some((step, summary));
+                    self.assistant.conversation.state = State::Waiting;
+                    self.assistant.follow = true;
+                }
+                FromRun::Done(result) => self.finish_run(ctx, *result),
+                FromRun::Plugin(news) => self.plugin_news(ctx, news),
+            }
+            if started.elapsed() >= crate::engine_worker::FRAME_DRAIN_BUDGET {
+                ctx.request_repaint();
+                return;
             }
         }
         // More are waiting: take them next frame.
@@ -754,13 +817,14 @@ impl App {
 
     /// The run ended: its result card's Undo run is kept, and the model is
     /// told how it ended, with its result.
-    fn finish_run(&mut self, result: Result<WorkflowOutcome, String>) {
+    fn finish_run(&mut self, ctx: &egui::Context, result: Result<WorkflowOutcome, String>) {
         let Some(job) = self.assistant.run.take() else {
             return;
         };
         self.preparing = None;
         self.assistant.held = None;
         self.assistant.new_held = None;
+        self.assistant.conversation.active_checkpoint = None;
         self.files.cancel_run_new();
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -797,7 +861,15 @@ impl App {
         if let Some(result) = outcome.results.get(&job.result_step) {
             note.push_str(&format!(" Its result: {}", cut(result.to_string())));
         }
+        self.assistant.conversation.last_stop_reason = Some(match outcome.end {
+            RunEnd::Done => "converged".to_owned(),
+            RunEnd::Stopped => "user_stop".to_owned(),
+            RunEnd::Limit { .. } => "max_steps".to_owned(),
+            RunEnd::Declined { .. } => "user_stop".to_owned(),
+            RunEnd::Failed { .. } => "error".to_owned(),
+        });
         self.assistant.notes.push(note);
+        self.refresh_ai_balance(ctx);
     }
 
     /// Undo run on a plugin run's block: each of the run's undo steps,

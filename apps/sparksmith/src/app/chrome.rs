@@ -231,34 +231,42 @@ impl App {
                         self.toggle_assistant(&ctx);
                     }
                     ui.add_space(t.space_8);
-                    self.document_tab(ui);
-                    // A save the system holds (a permission prompt, a slow
-                    // disk) shows that it runs, as the 3D view's update does,
-                    // and after a few seconds what it may be waiting for.
-                    if let Some((text, wake)) = self.files.activity() {
-                        kit::status_chip(ui, None, &text);
-                        if let Some(wake) = wake {
-                            ctx.request_repaint_after(wake);
-                        }
-                    }
-                    if let Some(work) = self.stoppable() {
-                        kit::status_chip(ui, None, work);
-                        if ui_kit::button(ui, "Stop", Button::Enabled(true)).clicked() {
-                            self.stop_work(&ctx);
-                        }
-                    }
-                    self.live_indicator(ui);
-                    self.update_pill(ui);
+                    // Allocate right-aligned controls FIRST so Stop, status chips,
+                    // and Hub chip NEVER clip off the right edge on 1280×800 screens,
+                    // then let `document_tab` fill and truncate the remaining middle.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(t.space_4);
                         self.hub_status_chip(ui);
-                        let (_, drag) = ui.allocate_exact_size(
-                            vec2(ui.available_width().max(0.0), APP_BAR_HEIGHT - t.space_8),
-                            egui::Sense::drag(),
-                        );
-                        if drag.drag_started() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        self.update_pill(ui);
+                        self.live_indicator(ui);
+                        if let Some(work) = self.stoppable() {
+                            if ui_kit::button(ui, "Stop", Button::Enabled(true)).clicked() {
+                                self.stop_work(&ctx);
+                            }
+                            kit::status_chip(ui, None, work);
                         }
+                        // A save the system holds (a permission prompt, a slow
+                        // disk) shows that it runs, as the 3D view's update does,
+                        // and after a few seconds what it may be waiting for.
+                        if let Some((text, wake)) = self.files.activity() {
+                            kit::status_chip(ui, None, &text);
+                            if let Some(wake) = wake {
+                                ctx.request_repaint_after(wake);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.document_tab(ui);
+                            let drag_w = ui.available_width().max(0.0);
+                            if drag_w > 4.0 {
+                                let (_, drag) = ui.allocate_exact_size(
+                                    vec2(drag_w, APP_BAR_HEIGHT - t.space_8),
+                                    egui::Sense::drag(),
+                                );
+                                if drag.drag_started() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                }
+                            }
+                        });
                     });
                 });
             });
@@ -423,63 +431,82 @@ impl App {
                     && !self.project_sync.is_open()
                 {
                     let has_example = super::welcome::example_board_path().is_some();
+                    let balance_label = self.assistant.account_ai.as_ref().map(|ai| {
+                        sparksmith_assist::model::account::format_eur(ai.available_neur)
+                    });
                     let account = super::welcome::AccountState {
                         signed_in_handle: self.signed_in_handle(),
+                        balance_label,
+                        recent: self.recent_items(),
                     };
+                    let mode = self.assistant.conversation.mode;
                     if let Some(choice) =
-                        super::welcome::show(&ctx, layout.canvas, has_example, &account)
+                        super::welcome::show(&ctx, layout.canvas, has_example, &account, mode)
                     {
-                        self.welcome = None;
-                        match choice {
-                            super::welcome::Choice::BuildBoardWithAi => {
-                                self.assistant.open = true;
-                                self.assistant.folded = false;
-                                if let Err(why) = self.workflow_cards.offer(
-                                    "build-board",
-                                    serde_json::Map::new(),
-                                    "",
-                                ) {
-                                    self.messages.push(
-                                        crate::kit::severity::Level::Error,
-                                        &why,
-                                        self.now,
-                                    );
-                                }
-                                if self.signed_in_handle().is_none()
-                                    && self.assistant.model.is_none()
-                                    && !matches!(
-                                        self.assistant.conversation.state,
-                                        crate::assistant::State::NotSetUp(_)
-                                    )
-                                {
-                                    self.assistant.conversation.state =
-                                        crate::assistant::State::NotSetUp(
-                                            "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
-                                                .to_owned(),
+                        if let super::welcome::Choice::SetMode(next_mode) = choice {
+                            self.assistant.conversation.mode = next_mode;
+                        } else {
+                            self.welcome = None;
+                            match choice {
+                                super::welcome::Choice::BuildBoardWithAi { prompt } => {
+                                    self.assistant.open = true;
+                                    self.assistant.folded = false;
+                                    let mut inputs = serde_json::Map::new();
+                                    if !prompt.is_empty() {
+                                        inputs.insert(
+                                            "brief".to_owned(),
+                                            serde_json::Value::String(prompt),
                                         );
+                                    }
+                                    if let Err(why) =
+                                        self.workflow_cards.offer("build-board", inputs, "")
+                                    {
+                                        self.messages.push(
+                                            crate::kit::severity::Level::Error,
+                                            &why,
+                                            self.now,
+                                        );
+                                    }
+                                    if self.signed_in_handle().is_none()
+                                        && self.assistant.model.is_none()
+                                        && !matches!(
+                                            self.assistant.conversation.state,
+                                            crate::assistant::State::NotSetUp(_)
+                                        )
+                                    {
+                                        self.assistant.conversation.state =
+                                            crate::assistant::State::NotSetUp(
+                                                "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
+                                                    .to_owned(),
+                                            );
+                                    }
                                 }
-                            }
-                            super::welcome::Choice::OpenExample => self.open_example_board(),
-                            super::welcome::Choice::FirstBoardGuide => {
-                                self.window().show_workspace(Workspace::Schematic);
-                                self.help.open_topic("guide/first-board");
-                            }
-                            super::welcome::Choice::OpenProject => {
-                                self.files.request(crate::file_ui::Action::Open);
-                            }
-                            super::welcome::Choice::SignInAccount => {
-                                self.open_sign_in_flow();
-                            }
-                            super::welcome::Choice::BrowseHub => {
-                                self.open_hub_browser(&ctx);
-                            }
-                            super::welcome::Choice::ConnectAi => {
-                                self.settings_window.ai.focus_connection();
-                                if !self.settings_window.is_open() {
-                                    self.settings_window.toggle();
+                                super::welcome::Choice::OpenExample => self.open_example_board(),
+                                super::welcome::Choice::FirstBoardGuide => {
+                                    self.window().show_workspace(Workspace::Schematic);
+                                    self.help.open_topic("guide/first-board");
                                 }
+                                super::welcome::Choice::OpenProject => {
+                                    self.files.request(crate::file_ui::Action::Open);
+                                }
+                                super::welcome::Choice::OpenRecent(path) => {
+                                    self.files.request(crate::file_ui::Action::OpenPath(path));
+                                }
+                                super::welcome::Choice::SignInAccount => {
+                                    self.open_sign_in_flow();
+                                }
+                                super::welcome::Choice::BrowseHub => {
+                                    self.open_hub_browser(&ctx);
+                                }
+                                super::welcome::Choice::ConnectAi => {
+                                    self.settings_window.ai.focus_connection();
+                                    if !self.settings_window.is_open() {
+                                        self.settings_window.toggle();
+                                    }
+                                }
+                                super::welcome::Choice::SetMode(_)
+                                | super::welcome::Choice::Dismiss => {}
                             }
-                            super::welcome::Choice::Dismiss => {}
                         }
                     }
                 }
@@ -1165,13 +1192,16 @@ fn bar_text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn tab(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
     let t = Tokens::get();
-    let room = (ui.available_width() - TAB_DRAG_ROOM).max(TAB_MIN_WIDTH);
+    let avail = ui.available_width();
+    let room = (avail - TAB_DRAG_ROOM)
+        .min(avail)
+        .max(TAB_MIN_WIDTH.min(avail.max(24.0)));
     let galley = kit::text::one_line(
         ui,
         label,
         type_face::semibold(t.font_label),
         t.app_bar_text,
-        room - 2.0 * t.space_12,
+        (room - 2.0 * t.space_12).max(16.0),
     );
     let cut = galley.elided;
     let size = vec2(

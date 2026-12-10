@@ -288,7 +288,19 @@ fn stop_ends_a_turn_waiting_on_the_person_and_the_next_message_runs() -> Fallibl
     send(&mut ax, "Save it")?;
     ax.until("the Ask card", |ax| ax.has(Role::Button, "Stop"))?;
     ax.until("the Ask card", |ax| ax.has(Role::Button, "Deny"))?;
-    ax.button("Stop")?;
+    let mut stops: Vec<egui::Pos2> = ax
+        .all(Role::Button, "Stop")
+        .iter()
+        .map(|n| n.center())
+        .collect();
+    stops.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert!(
+        stops.len() >= 2,
+        "both the top bar and the assistant composer should offer Stop"
+    );
+    if let Some(&composer_stop) = stops.last() {
+        ax.click_at(composer_stop);
+    }
     ax.until("the turn's end", idle)?;
     assert_eq!(ax.app.assistant.conversation.state, State::Stopped);
     assert!(

@@ -117,6 +117,27 @@ impl<W: Wire> OpenAiBackend<W> {
         {
             headers.push(("X-Sparksmith-Outcome", outcome.to_owned()));
         }
+        if let Some(autonomy) = self
+            .harness
+            .autonomy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Autonomy", autonomy.to_owned()));
+        }
+        if self.harness.extended_telemetry {
+            headers.push(("X-Sparksmith-Extended-Telemetry", "1".to_owned()));
+            if let Some(stop_reason) = self
+                .harness
+                .stop_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                headers.push(("X-Sparksmith-Stop-Reason", stop_reason.to_owned()));
+            }
+        }
         headers
     }
 

@@ -4,7 +4,7 @@
 //! an [`Operation`], which [`App::apply`] sends through the engine, the same
 //! path the CLI and MCP use. Long work (3D builds, file I/O, recovery) runs on
 //! background threads and reports back with the input it was made from.
-mod assistant_host;
+pub(crate) mod assistant_host;
 mod assistant_run;
 mod browser;
 mod browser_catalog;
@@ -30,7 +30,7 @@ mod shortcut_sheet;
 mod system_windows;
 mod update_host;
 mod welcome;
-mod window_host;
+pub(crate) mod window_host;
 pub(crate) mod window_state;
 mod workflow_host;
 
@@ -112,6 +112,8 @@ pub struct App {
     fills: crate::fill_worker::FillWorker,
     /// SparkRoute autorouting runs off the UI thread so the viewport stays responsive.
     autoroute: crate::autoroute_worker::AutorouteWorker,
+    /// Heavy assistant/workflow/Live MCP ops run off the UI thread with cancel tokens.
+    engine_worker: crate::engine_worker::EngineWorker,
     /// A plugin run's call whose request is being made ready off the UI
     /// thread ([`run_calls`]).
     preparing: Option<run_calls::Preparing>,
@@ -139,6 +141,12 @@ pub struct App {
     updater: crate::updater::Updater,
     /// The assistant chat: its column and its one conversation.
     assistant: crate::assistant::Assistant,
+    /// In-flight background `GET /v1/account/ai` balance fetch for the assistant header.
+    ai_balance_rx: Option<
+        std::sync::mpsc::Receiver<Result<sparksmith_assist::model::account::AccountAi, String>>,
+    >,
+    /// Signed-in account handle for which `ai_balance` has already been auto-fetched.
+    ai_balance_loaded_for: Option<String>,
     /// The system's fallback fonts (CJK and others) are installed.
     system_fonts: bool,
     /// The Issues card, canvas badge and pill, and their cached answers.
@@ -422,6 +430,7 @@ impl App {
             scene: SceneController::new(ctx.clone(), viewport),
             fills: crate::fill_worker::FillWorker::start(ctx.clone()),
             autoroute: crate::autoroute_worker::AutorouteWorker::default(),
+            engine_worker: crate::engine_worker::EngineWorker::default(),
             preparing: None,
             #[cfg(test)]
             hold_prepare: None,
@@ -442,6 +451,8 @@ impl App {
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
+            ai_balance_rx: None,
+            ai_balance_loaded_for: None,
             system_fonts: false,
             issues: crate::issues::Surface::with_reports(reports),
             undo_revision: None,
@@ -980,7 +991,17 @@ impl App {
                 }
             }
             crate::autoroute_worker::AutorouteOrigin::Assistant { request, allowed } => {
-                if self.engine.opening() != done.opening {
+                let cancelled = self
+                    .assistant
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::Relaxed))
+                    || self
+                        .assistant
+                        .run
+                        .as_ref()
+                        .is_some_and(|r| r.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                if cancelled || self.engine.opening() != done.opening {
                     return;
                 }
                 match done.outcome {
@@ -1676,6 +1697,7 @@ impl App {
             engine,
             opening,
             autoroute,
+            engine_worker,
             part,
             schematic,
             pcb,
@@ -1706,6 +1728,8 @@ impl App {
             history_toast: _,
             // The conversation: `document_replaced`.
             assistant: _,
+            ai_balance_rx: _,
+            ai_balance_loaded_for: _,
             workflow_cards: _,
             workflow_pick: _,
             project_pick: _,
@@ -1745,6 +1769,7 @@ impl App {
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
+        engine_worker.cancel_all();
         *welcome = None;
         sources.forget_project();
         part.document_opened();
@@ -2357,6 +2382,8 @@ impl eframe::App for App {
         self.file_effects(&ctx);
         self.refill_fills(&ctx);
         self.poll_autoroute(&ctx);
+        self.poll_engine_worker(&ctx);
+        self.poll_ai_balance(&ctx);
         self.serve_run_new();
         self.serve_run_save();
         self.recent_projects(&ctx);

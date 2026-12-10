@@ -90,6 +90,7 @@ pub fn card<R>(ui: &mut Ui, title: &str, aside: &str, body: impl FnOnce(&mut Ui)
     let width = dimension(ui.available_width() - 2.0 * t.space_8 - 2.0);
     Container::show_backing(ui, frame, |ui| {
         ui.set_width(width);
+        ui.set_max_width(width);
         scope(ui, |ui| {
             ui.spacing_mut().item_spacing.y = t.space_6;
             header(ui, title, aside);
@@ -989,7 +990,7 @@ pub fn run_block(ui: &mut Ui, view: &Run<'_>) -> bool {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(mark).size(t.font_label).color(ink)));
                 let title_ink = if step.state == StepState::Waiting { t.form_dim } else { t.form_ink };
-                ui.add(egui::Label::new(RichText::new(step.title).size(t.font_label).color(title_ink)));
+                ui.add(egui::Label::new(RichText::new(step.title).size(t.font_label).color(title_ink)).truncate());
                 if !step.summary.is_empty() {
                     ui.add(egui::Label::new(RichText::new(step.summary).size(t.font_small).color(t.form_dim)).truncate());
                 }

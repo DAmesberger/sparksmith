@@ -3,6 +3,8 @@
 //! has no way to reach a file, a log or a recording by accident.
 use super::Endpoint;
 use crate::{Error, Result};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 /// The keychain service every Sparksmith model key is stored under; the entry
 /// is the connection's base URL, so a key is only ever used for its endpoint.
@@ -96,15 +98,80 @@ pub(crate) trait Store: Send + Sync {
     fn delete(&self, service: &str, account: &str) -> Result<bool>;
 }
 
-/// The system keychain.
-pub(crate) struct Keychain;
+type KeychainCache = RwLock<HashMap<(String, String), Option<Secret>>>;
+
+/// Process-wide in-memory cache for OS keychain lookups so macOS never prompts
+/// repeatedly for the same `(service, account)` entry during a session.
+/// Invalidated cleanly on `set()`, `delete()`, or explicit `clear_keychain_cache()`.
+static KEYCHAIN_CACHE: OnceLock<KeychainCache> = OnceLock::new();
+
+fn cache() -> &'static KeychainCache {
+    KEYCHAIN_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Clear every cached OS keychain entry in this process (e.g., on sign-out).
+pub fn clear_keychain_cache() {
+    if let Ok(mut guard) = cache().write() {
+        guard.clear();
+    }
+}
+
+/// Drop one cached `(service, account)` entry so the next read queries the OS keychain.
+pub fn invalidate_keychain_cache(service: &str, account: &str) {
+    if let Ok(mut guard) = cache().write() {
+        guard.remove(&(service.to_owned(), account.to_owned()));
+    }
+}
+
+/// A caching [`Store`] wrapper that hits the inner store at most once per
+/// `(service, account)` until invalidated by [`Store::set`] or [`Store::delete`].
+struct CachedStore<'a, S: Store> {
+    inner: &'a S,
+    cache: &'a KeychainCache,
+}
+
+impl<S: Store> Store for CachedStore<'_, S> {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+        let key = (service.to_owned(), account.to_owned());
+        if let Ok(guard) = self.cache.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.as_ref().map(|s| s.expose().to_owned()));
+        }
+        let fetched = self.inner.get(service, account)?;
+        let secret = fetched.as_deref().and_then(Secret::new);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(key, secret);
+        }
+        Ok(fetched)
+    }
+
+    fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+        self.inner.set(service, account, text)?;
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert((service.to_owned(), account.to_owned()), Secret::new(text));
+        }
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<bool> {
+        let res = self.inner.delete(service, account);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.remove(&(service.to_owned(), account.to_owned()));
+        }
+        res
+    }
+}
+
+/// The raw system keychain without caching.
+struct OsKeychain;
 
 fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(service, account)
         .map_err(|e| Error::Config(format!("the system keychain: {e}")))
 }
 
-impl Store for Keychain {
+impl Store for OsKeychain {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
         let from_keyring = match entry(service, account).and_then(|e| match e.get_password() {
             Ok(text) => Ok(Some(text)),
@@ -138,6 +205,35 @@ impl Store for Keychain {
             Err(keyring::Error::NoEntry) => Ok(false),
             Err(e) => Err(Error::Config(format!("the system keychain: {e}"))),
         }
+    }
+}
+
+/// The system keychain, backed by a process-wide in-memory cache.
+pub(crate) struct Keychain;
+
+impl Store for Keychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+        CachedStore {
+            inner: &OsKeychain,
+            cache: cache(),
+        }
+        .get(service, account)
+    }
+
+    fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+        CachedStore {
+            inner: &OsKeychain,
+            cache: cache(),
+        }
+        .set(service, account, text)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<bool> {
+        CachedStore {
+            inner: &OsKeychain,
+            cache: cache(),
+        }
+        .delete(service, account)
     }
 }
 
@@ -292,6 +388,64 @@ mod tests {
         let near = Endpoint::parse("http://localhost:1/v1")?;
         let e = KeySource::Env("SPARKSMITH_NO_SUCH_VAR".into()).resolve(&near);
         assert!(e.is_err_and(|e| e.to_string().contains("SPARKSMITH_NO_SUCH_VAR")));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_store_hits_underlying_keychain_at_most_once_and_invalidates_on_write_and_delete()
+    -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: Memory,
+            gets: AtomicUsize,
+        }
+
+        impl Store for CountingStore {
+            fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get(service, account)
+            }
+            fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+                self.inner.set(service, account, text)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<bool> {
+                self.inner.delete(service, account)
+            }
+        }
+
+        let backing = CountingStore {
+            inner: Memory::default(),
+            gets: AtomicUsize::new(0),
+        };
+        backing.inner.set("svc", "acct", "tok-1")?;
+        let local_cache: RwLock<HashMap<(String, String), Option<Secret>>> =
+            RwLock::new(HashMap::new());
+        let cached = CachedStore {
+            inner: &backing,
+            cache: &local_cache,
+        };
+
+        // Repeated reads hit backing store only once.
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-1"));
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-1"));
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-1"));
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 1);
+
+        // Missing entry is also cached as None after 1 lookup.
+        assert!(cached.get("svc", "missing")?.is_none());
+        assert!(cached.get("svc", "missing")?.is_none());
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 2);
+
+        // set() updates the cache immediately without another backing get.
+        cached.set("svc", "acct", "tok-2")?;
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-2"));
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 2);
+
+        // delete() invalidates the cache so the next get sees None from backing.
+        assert!(cached.delete("svc", "acct")?);
+        assert!(cached.get("svc", "acct")?.is_none());
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 3);
         Ok(())
     }
 }

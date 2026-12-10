@@ -253,6 +253,8 @@ pub fn start_plugin_run(
     let (answers, _) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
+    let (control, _worker_control) = sparksmith_assist::chat::loop_control();
+    let guided = Arc::new(AtomicBool::new(true));
     std::thread::Builder::new()
         .name("assistant-plugin-run".into())
         .spawn(sparksmith_core::library::standards::carried(move || {
@@ -329,6 +331,7 @@ pub fn start_plugin_run(
                     backend.as_mut(),
                     &mut WindowDesk {
                         tx: &tx,
+                        cancel: &flag,
                         wake: wake.as_ref(),
                     },
                     &mut person,
@@ -343,6 +346,8 @@ pub fn start_plugin_run(
         rx,
         answers,
         cancel,
+        control,
+        guided,
         run: None,
         result_step: String::new(),
         waited: Some(waits),

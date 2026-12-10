@@ -13,6 +13,7 @@ mod collab_ui;
 mod commands;
 mod context_menu;
 mod document_version;
+mod engine_worker;
 mod fab_suggestions;
 mod file_ui;
 mod fill_worker;

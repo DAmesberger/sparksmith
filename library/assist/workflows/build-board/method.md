@@ -5,6 +5,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 ## Ground rules
 
 - **Verify every claim against engine state.** Never assume a net is connected, a part is placed, or a check passes without calling `project.issues`, `plan.notes`, `layout.route_report`, or `fabrication.preflight`.
+- **Batch edits in multi-op `apply` calls.** Combine independent edits (locks, floorplan areas, corridors, power rails, net labels, symbol placements) into ONE `apply` call with multiple `operations` instead of issuing 10–15 sequential single-op turns.
+- **Avoid redundant `describe` calls.** Use the stage verb cheatsheets below directly; never call `describe` repeatedly for the same verb.
 - **Ask once in one grouped card.** Use `assist.ask` only when a genuine design decision is missing from the brief or project (board outline, layer count, connector edge, rail current, or fab profile).
 - **Respect locked geometry.** Never move a part locked with `layout.placement_lock` or an edge locked with `plan.edge_lock` unless the person explicitly unlocks it.
 - **Keep terminology generic.** Refer to any external mechanical context as a **linked design** through an assembly link.
@@ -13,6 +15,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 ## Stage 1: Requirements and Parts
 
 *Design phase: `qa` / `part_design`*
+
+**Core verbs:** `query library.search {"query":"...","limit":10}`, `apply` with `rules.edit` / `net_class.edit`, `show assist.ask {"why":"...","questions":[...]}`.
 
 1. **Confirm requirements.** Summarize board outline, layer stackup, power rails, key interfaces, mechanical constraints (connectors, mounting holes, linked design keepouts), and target fab profile. Ask one grouped `assist.ask` card only for missing decisions that affect architecture.
 2. **Select and verify parts.** Search existing library parts before drafting new ones; ensure every component has verified pins, package footprint, and electrical characteristics.
@@ -23,6 +27,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 *Design phase: `schematic`*
 
+**Core verbs:** batch `schematic.place_symbol` + `schematic.connect_net_label` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
+
 1. **Place symbols and power rails cleanly.** Group by functional block (power, MCU/logic, analog/sensors, interfaces/connectors) with clean left-to-right signal flow.
 2. **Wire with net labels and buses.** Prefer `schematic.connect_net_label` and structured buses for multi-signal interfaces (SPI, I2C, UART, USB, RMII/RGMII) to avoid tangled cross-sheet wires. Include required decoupling, pull-ups, ESD protection, and star-ground net ties.
 3. **Run ERC and resolve blocking issues.** Inspect `project.issues` (schematic scope) and resolve unconnected inputs, missing power flags, or pin-direction conflicts before leaving the schematic.
@@ -31,6 +37,13 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 ## Stage 3: Floorplan and Anchor Lock
 
 *Design phase: `floorplan`*
+
+**Core verbs (batch in 1–2 `apply` calls):**
+- `layout.placement_lock`: `{"instance": <id>, "locked": true}`
+- `plan.edge_lock`: `{"layer": "Top", "edges": [<edge_id>, ...], "locked": true}`
+- `plan.area_add`: `{"layer": "Top", "name": "...", "function": "power|mcu|digital|analog|io|rf", "uses": ["Place"|"Pour"|"KeepClear"], "polygon": [ [x_mm, y_mm], ... ]}`
+- `plan.corridor_add`: `{"layer": "Top", "name": "...", "nets": [<net_id>, ...], "width_mm": 2.0, "path": [ [x_mm, y_mm], ... ]}`
+- `plan.power_set` / `plan.intent_set`, then `query plan.notes {}`
 
 1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones.
 2. **Group functional blocks and lock fixed anchors.** Use `block.add` to group functional subcircuits (power converter, USB+ESD interface, MCU core + decoupling, user interface) before global placement, then present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
@@ -42,6 +55,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 *Design phase: `placement`*
 
+**Core verbs:** `apply` `block.arrange` (optional per block), `query plan.sample_placements {}`, then `apply` `plan.apply_option` (or `plan.place` with `poses` / `{"dry_run": false, "relocate_unlocked": true}`).
+
 1. **Arrange functional blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` to pack critical subcircuit passives (decoupling caps `<= 1.5 mm` from target VCC/GND pins, inline ESD diodes & series resistors on diff-pair axes, compact switching loops) around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents.
 2. **Compare objective scores.** Report each candidate's HPWL (mm), airwire crossings, `L4` routability %, `plan.notes` short count, and concise engineering rationale (e.g. compact power loop vs. thermal separation vs. single-sided assembly).
 3. **Commit the chosen option atomically.** Once the person picks an option (or confirms the recommended option), commit the exact verified poses from that option atomically via `plan.apply_option` (or `plan.place` with `poses`).
@@ -50,6 +65,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 ## Stage 5: Autoroute Gloss and Repair
 
 *Design phase: `routing` / `repair`*
+
+**Core verbs:** `act layout.autoroute {"prefer_floorplan": true, "profile": "default"}`, `query layout.route_report {}`, `query project.issues {"scope":{"kind":"all"}}`, `apply` `plan.suggest {}` / `plan.decide {"proposal": <id>, "outcome": "accepted", "by": "assistant", "note": "..."}`, `layout.tune_pairs`, `layout.fanout`.
 
 1. **Autoroute with floorplan guidance.** Run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper and differential-pair rules.
 2. **Inspect `RouteDiagnostics` & `A9` conflict cores.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`) for open nets, portal overflows, return-path breaks, DRC findings, and minimal UNSAT conflict cores.
@@ -63,6 +80,8 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 ## Stage 6: Visual Critique and Fab Export
 
 *Design phase: `visual_critique` / `fabrication`*
+
+**Core verbs:** `show view.render_snapshot {"workspace":"pcb","mode":"3d","camera":"iso"}`, `query fab.panel_suggest {}`, `query fabrication.preflight {}`, `act fabrication.generate {}`.
 
 1. **Render visual snapshots.** Call `view.render_snapshot` (top, bottom, and 3D views) to inspect component clearance, silkscreen legibility, polarity/pin-1 markers, thermal relief, and mechanical fit.
 2. **Structured self-critique.** Record each visual inspection item as **Pass**, **Warn**, or **Fixable** and fix any actionable silkscreen, marking, or clearance defects before export.

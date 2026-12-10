@@ -642,6 +642,10 @@ pub struct AssistSettings {
     /// Plugins); a plugin not here runs under [`PluginLimits::default`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, PluginLimits>,
+    /// Opt-in extended beta telemetry for `ai.sparksmith.io` harness & SparkRoute
+    /// iteration (OFF by default; always suppressed under EU Sovereign lock).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extended_telemetry: bool,
 }
 
 impl Default for AssistSettings {
@@ -655,6 +659,7 @@ impl Default for AssistSettings {
             limits: None,
             network: None,
             plugins: BTreeMap::new(),
+            extended_telemetry: false,
         }
     }
 }

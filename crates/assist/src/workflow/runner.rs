@@ -71,6 +71,42 @@ pub trait Person {
     /// notify card's Change. `None`: no answer, which goes on past a
     /// notify card and ends the run at any other.
     fn answer(&mut self, step: &str, cards: &[ControlCard]) -> Option<ControlAnswer>;
+    /// Optional shared [`crate::run::LoopControl`] for live Pause/Resume &
+    /// mid-run steering inside model tool loops without blocking event streaming.
+    fn loop_control(&self) -> Option<std::sync::Arc<crate::run::LoopControl>> {
+        None
+    }
+    /// Wait while the run is paused. Returns `false` if cancelled while paused.
+    fn wait_if_paused(&mut self) -> bool {
+        true
+    }
+    /// Drain any mid-run user steering messages queued while running.
+    fn drain_steer(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether this run pauses at interactive engineering checkpoints (`Guided` mode).
+    fn guided_checkpoints(&self) -> bool {
+        false
+    }
+    /// Block at an interactive checkpoint in `Guided` mode after `step` finishes,
+    /// returning the person's decision (`Resume`, `CheckpointDecision`, `Steer`, or `Stop`).
+    fn wait_checkpoint(&mut self, _step: &str, _summary: &str) -> Option<ControlAnswer> {
+        None
+    }
+}
+
+/// Steps in `build-board` / `plan-and-route` that act as interactive engineering
+/// checkpoints in `Guided` mode (Requirements & Blocks, Mechanical Anchor &
+/// Floorplan Lock, Placement Picker, and Routing Review).
+pub fn is_guided_checkpoint_step(step_id: &str) -> bool {
+    matches!(
+        step_id,
+        "requirements_and_parts"
+            | "floorplan_anchor_lock"
+            | "anchor_lock"
+            | "placement_picker"
+            | "autoroute_repair"
+    )
 }
 
 /// A workflow run to start.
@@ -407,8 +443,19 @@ impl Runner<'_, '_> {
         let mut notes: HashMap<usize, String> = HashMap::new();
         let mut k = 0;
         while let Some(step) = steps.get(k) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || !person.wait_if_paused() {
                 return RunEnd::Stopped;
+            }
+            let pending_steers = person.drain_steer();
+            if !pending_steers.is_empty() {
+                let steer_note = pending_steers.join("\n");
+                notes
+                    .entry(k)
+                    .and_modify(|existing| {
+                        existing.push('\n');
+                        existing.push_str(&steer_note);
+                    })
+                    .or_insert(steer_note);
             }
             person.event(&WorkflowEvent::Step {
                 run: self.run_id.clone(),
@@ -444,10 +491,39 @@ impl Runner<'_, '_> {
                     person.event(&WorkflowEvent::StepDone {
                         run: self.run_id.clone(),
                         step: step.id.clone(),
-                        summary,
+                        summary: summary.clone(),
                     });
                     if step.kind == StepKind::Result {
                         return RunEnd::Done;
+                    }
+                    // In Guided mode, block at key engineering checkpoint gates so
+                    // the engineer can inspect, drag parts on canvas, lock anchors,
+                    // pick placement options, or steer before the next stage runs.
+                    if is_guided_checkpoint_step(&step.id) && person.guided_checkpoints() {
+                        match person.wait_checkpoint(&step.id, &summary) {
+                            Some(ControlAnswer::Stop) => return RunEnd::Stopped,
+                            Some(ControlAnswer::Decline) => {
+                                return RunEnd::Declined {
+                                    step: step.id.clone(),
+                                };
+                            }
+                            Some(ControlAnswer::Steer { message }) => {
+                                let trimmed = message.trim();
+                                if !trimmed.is_empty() {
+                                    notes.insert(
+                                        k,
+                                        format!("User steering at checkpoint: {trimmed}"),
+                                    );
+                                    continue;
+                                }
+                            }
+                            Some(ControlAnswer::CheckpointDecision { decision }) => {
+                                self.results
+                                    .insert(format!("{}_checkpoint", step.id), decision);
+                            }
+                            Some(ControlAnswer::Resume) | None => {}
+                            _ => {}
+                        }
                     }
                     k += 1;
                 }
@@ -988,8 +1064,9 @@ impl Runner<'_, '_> {
             reasoning: None,
             phase: Some(phase),
         };
+        let loop_ctrl = person.loop_control();
         let mut events = |event: Event| person.model_event(&event);
-        let (stop, finished) = run::converse(
+        let (stop, finished) = run::converse_controlled(
             &mut Driver {
                 config: self.config,
                 backend,
@@ -1001,6 +1078,7 @@ impl Runner<'_, '_> {
                 cancel,
             },
             conversation,
+            loop_ctrl.as_deref(),
         );
         desk::with(self.context.desk, |session| {
             session.open_step(None);

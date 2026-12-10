@@ -23,7 +23,115 @@ use serde_json::{Value, json};
 use sparksmith_automation::Grant;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// Cooperative Pause/Resume + mid-run steering handle held by the UI thread
+/// while a chat turn or workflow run executes off-thread.
+#[derive(Clone)]
+pub struct LoopControlHandle {
+    paused: Arc<AtomicBool>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    steer_tx: mpsc::Sender<String>,
+}
+
+impl LoopControlHandle {
+    /// Pause or resume the loop at its next tool/step boundary.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        if let Ok(mut guard) = self.gate.0.lock() {
+            *guard = paused;
+            self.gate.1.notify_all();
+        }
+    }
+
+    /// Whether the loop is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Wake any thread blocked in [`LoopControl::wait_if_paused`] so cancel
+    /// completes immediately.
+    pub fn wake_for_cancel(&self) {
+        self.set_paused(false);
+    }
+
+    /// Queue a mid-run steering message and wake the loop if paused.
+    pub fn steer(&self, message: String) -> bool {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let sent = self.steer_tx.send(trimmed.to_owned()).is_ok();
+        if sent && self.is_paused() {
+            self.set_paused(false);
+        }
+        sent
+    }
+}
+
+/// Worker-side receiver paired with [`LoopControlHandle`].
+pub struct LoopControl {
+    paused: Arc<AtomicBool>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    steer_rx: Mutex<mpsc::Receiver<String>>,
+}
+
+impl LoopControl {
+    /// Wait while paused, polling `cancel` every 50 ms. Returns `false` if
+    /// `cancel` became true while paused.
+    pub fn wait_if_paused(&self, cancel: &AtomicBool) -> bool {
+        if !self.paused.load(Ordering::Relaxed) {
+            return !cancel.load(Ordering::Relaxed);
+        }
+        let Ok(mut guard) = self.gate.0.lock() else {
+            return !cancel.load(Ordering::Relaxed);
+        };
+        while *guard && self.paused.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let Ok((next, _)) = self.gate.1.wait_timeout(guard, Duration::from_millis(50)) else {
+                return !cancel.load(Ordering::Relaxed);
+            };
+            guard = next;
+        }
+        !cancel.load(Ordering::Relaxed)
+    }
+
+    /// Drain all queued mid-run user steering messages without blocking.
+    pub fn drain_steer(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Ok(rx) = self.steer_rx.lock() {
+            while let Ok(msg) = rx.try_recv() {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    notes.push(trimmed.to_owned());
+                }
+            }
+        }
+        notes
+    }
+}
+
+/// Create a paired UI-side [`LoopControlHandle`] and worker-side [`LoopControl`].
+pub fn loop_control() -> (LoopControlHandle, Arc<LoopControl>) {
+    let paused = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (steer_tx, steer_rx) = mpsc::channel();
+    (
+        LoopControlHandle {
+            paused: Arc::clone(&paused),
+            gate: Arc::clone(&gate),
+            steer_tx,
+        },
+        Arc::new(LoopControl {
+            paused,
+            gate,
+            steer_rx: Mutex::new(steer_rx),
+        }),
+    )
+}
 
 /// Model text answers before a nudge to submit stops being sent.
 const MAX_NUDGES: u32 = 2;
@@ -477,6 +585,16 @@ pub(crate) fn converse(
     driver: &mut Driver<'_, '_>,
     conversation: Conversation<'_>,
 ) -> (Stop, Option<Finished>) {
+    converse_controlled(driver, conversation, None)
+}
+
+/// Like [`converse`], with cooperative Pause/Resume and mid-run user steering
+/// checked between every inner tool round.
+pub(crate) fn converse_controlled(
+    driver: &mut Driver<'_, '_>,
+    conversation: Conversation<'_>,
+    control: Option<&LoopControl>,
+) -> (Stop, Option<Finished>) {
     let config = driver.config;
     let profile = &config.profile;
     let budget = &config.budget;
@@ -516,7 +634,33 @@ pub(crate) fn converse(
     let mut repeated: Option<String> = None;
     // The last round's answering call was refused for its form.
     let mut answer_refused = false;
+    // Track 1-based inner LLM round-trip index (`X-Sparksmith-Turn`) across
+    // rounds instead of resetting to 1 on every iteration.
+    let mut step_turn = config.harness.turn.unwrap_or(0);
     let stop = loop {
+        if let Some(ctrl) = control {
+            if !ctrl.wait_if_paused(cancel) {
+                break Stop::Cancelled;
+            }
+            let steers = ctrl.drain_steer();
+            if !steers.is_empty() {
+                let text = steers
+                    .into_iter()
+                    .map(|note| format!("[User steering mid-run]: {note}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                appended += text.len() as u64;
+                match messages.last_mut() {
+                    Some(last) if last.role == Role::User => {
+                        last.content.push(Part::text(text));
+                    }
+                    _ => messages.push(Message {
+                        role: Role::User,
+                        content: vec![Part::text(text)],
+                    }),
+                }
+            }
+        }
         if answer_refused && retry_refused_answer > 0 {
             retry_refused_answer -= 1;
             request_budget.max_requests =
@@ -580,8 +724,9 @@ pub(crate) fn converse(
                 condensed_now = true;
             }
         }
+        step_turn = step_turn.saturating_add(1);
         let mut step_harness = config.harness.clone();
-        step_harness.turn = Some(step_harness.turn.unwrap_or(0).saturating_add(1));
+        step_harness.turn = Some(step_turn);
         backend.set_harness_headers(step_harness);
         let mut request = ModelRequest {
             system,
@@ -913,4 +1058,44 @@ fn check_prompt(
             "Request {n}: the server counted {prompt} prompt tokens, less than this conversation holds (last request {last_prompt}, datasheets about {document_tokens}). It may have dropped part of it to fit its context, and a result from a truncated prompt can't be trusted. Check the context size the server gives this model."
         )
     })
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn loop_control_pause_resume_cancel_and_steer_delivery() {
+        let (handle, worker) = loop_control();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(!handle.is_paused());
+        assert!(worker.wait_if_paused(&cancel));
+
+        // Pause blocks worker until resumed or steered.
+        handle.set_paused(true);
+        assert!(handle.is_paused());
+        let handle_bg = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            handle_bg.steer("  move J1 to west edge  ".into());
+        });
+        assert!(worker.wait_if_paused(&cancel));
+        assert!(!handle.is_paused());
+        assert_eq!(
+            worker.drain_steer(),
+            vec!["move J1 to west edge".to_owned()]
+        );
+        assert!(worker.drain_steer().is_empty());
+
+        // Cancel wakes paused worker immediately and returns false.
+        handle.set_paused(true);
+        let cancel_bg = Arc::clone(&cancel);
+        let handle_cancel = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            cancel_bg.store(true, Ordering::Relaxed);
+            handle_cancel.wake_for_cancel();
+        });
+        assert!(!worker.wait_if_paused(&cancel));
+    }
 }

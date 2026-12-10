@@ -12,6 +12,38 @@ pub const MAX_DETAIL_CHARS: usize = 4_000;
 /// Items one conversation keeps; the oldest go first.
 pub const MAX_ITEMS: usize = 2_000;
 
+/// Assistant autonomy mode: `Guided` (default — pauses at engineering
+/// checkpoints to inspect, drag parts, lock anchors, or steer) vs `FullAuto`
+/// (flows end-to-end unless paused or steered mid-run).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssistantMode {
+    #[default]
+    Guided,
+    FullAuto,
+}
+
+impl AssistantMode {
+    pub const ALL: [Self; 2] = [Self::Guided, Self::FullAuto];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Guided => "Guided",
+            Self::FullAuto => "Full Auto",
+        }
+    }
+
+    pub const fn autonomy_header(self) -> &'static str {
+        match self {
+            Self::Guided => "guided",
+            Self::FullAuto => "autonomous",
+        }
+    }
+
+    pub const fn is_guided(self) -> bool {
+        matches!(self, Self::Guided)
+    }
+}
+
 /// Where the conversation is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -20,7 +52,11 @@ pub enum State {
     Idle,
     /// A turn runs.
     Running,
-    /// A turn waits for the person's Allow or Deny.
+    /// The active turn or workflow is paused by the user.
+    Paused,
+    /// Stop was clicked; worker is tearing down cleanly.
+    Stopping,
+    /// A turn waits for the person's Allow or Deny, or a Guided checkpoint.
     Waiting,
     /// A plugin run waits for the window, which asks the person a question
     /// (or opens or saves a file); it goes on by itself once answered.
@@ -38,6 +74,8 @@ impl State {
             Self::NotSetUp(_) => "Not connected",
             Self::Idle => "Ready",
             Self::Running => "Working…",
+            Self::Paused => "Paused",
+            Self::Stopping => "Stopping…",
             Self::Waiting => "Waiting for you",
             Self::Window => "Waiting for you to answer the window's question",
             Self::Stopped => "Stopped",
@@ -46,7 +84,10 @@ impl State {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Running | Self::Waiting | Self::Window)
+        matches!(
+            self,
+            Self::Running | Self::Paused | Self::Stopping | Self::Waiting | Self::Window
+        )
     }
 }
 
@@ -380,6 +421,13 @@ pub struct Conversation {
     pub last_ai_revision: Option<u64>,
     /// True if the previous AI turn was explicitly undone via Undo turn or Ctrl+Z.
     pub last_turn_undone: bool,
+    /// Assistant execution mode (`Guided` default vs `FullAuto`).
+    pub mode: AssistantMode,
+    /// Active Guided-mode checkpoint waiting for user confirmation/steering:
+    /// `(step_id, step_summary)`.
+    pub active_checkpoint: Option<(String, String)>,
+    /// Stop reason recorded on the previous turn for opt-in extended telemetry.
+    pub last_stop_reason: Option<String>,
     /// The reply and reasoning items the current request's deltas grow.
     reply_at: Option<usize>,
     reasoning_at: Option<usize>,
@@ -411,6 +459,9 @@ impl Default for Conversation {
             harness_turn: 0,
             last_ai_revision: None,
             last_turn_undone: false,
+            mode: AssistantMode::Guided,
+            active_checkpoint: None,
+            last_stop_reason: None,
             reply_at: None,
             reasoning_at: None,
             next_id: 1,

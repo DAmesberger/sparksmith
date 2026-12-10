@@ -264,9 +264,11 @@ impl App {
     }
 
     /// Answer the requests that arrived since the last frame, before the
-    /// editors draw, so this frame shows what they did.
+    /// editors draw, so this frame shows what they did. Bounded by a 4 ms
+    /// wall-clock budget so UI interaction never freezes.
     pub(super) fn serve_live(&mut self, ctx: &egui::Context) {
         self.live.drop_cancelled();
+        let started = std::time::Instant::now();
         for _ in 0..PER_FRAME {
             let Some(request) = self.live.endpoint.as_ref().and_then(Endpoint::next) else {
                 return;
@@ -289,7 +291,7 @@ impl App {
                 Verdict::Reply(reply) => {
                     let _ = request.reply.send(reply);
                 }
-                Verdict::Run(admitted) => self.run_live(request, admitted, busy, false),
+                Verdict::Run(admitted) => self.run_live(ctx, request, admitted, busy, false),
                 Verdict::Ask(admitted, question) => {
                     let preflight = admitted.native_export().map(|review| {
                         export_review::Preflight::start(std::sync::Arc::clone(review), ctx)
@@ -302,6 +304,10 @@ impl App {
                     });
                 }
             }
+            if started.elapsed() >= crate::engine_worker::FRAME_DRAIN_BUDGET {
+                ctx.request_repaint();
+                return;
+            }
         }
         // More are waiting: answer them next frame.
         ctx.request_repaint();
@@ -313,19 +319,38 @@ impl App {
     /// and a Messages line. One that meets a running generator waits for it.
     pub(super) fn run_live(
         &mut self,
-        request: ControlRequest,
-        admitted: Admitted,
+        ctx: &egui::Context,
+        mut request: ControlRequest,
+        mut admitted: Admitted,
         busy: Option<String>,
         asked: bool,
     ) {
         let before = self.engine.revision();
+        let host = self.files.host_file();
+        if busy.is_none() && crate::engine_worker::is_heavy_live_call(&admitted, &request.params) {
+            match self.engine_worker.start_live(
+                ctx.clone(),
+                self.engine.opening(),
+                before,
+                self.engine.fork(),
+                host.clone(),
+                request,
+                admitted,
+            ) {
+                Ok(()) => return,
+                Err(back) => {
+                    let (req, adm) = *back;
+                    request = req;
+                    admitted = adm;
+                }
+            }
+        }
         // An undo or redo says the step it took, as the person's own does.
         let history = match admitted.subject() {
             "project.undo" => Some(("AI assistant undid", self.engine.undo_step())),
             "project.redo" => Some(("AI assistant redid", self.engine.redo_step())),
             _ => None,
         };
-        let host = self.files.host_file();
         let _ = self.generators.take_met();
         let (mut window, engine, live_mcp) = self.window_for_live(busy);
         let (reply, changes) = live_mcp
@@ -350,17 +375,22 @@ impl App {
                 self.say_step(done, step);
             }
         } else if now != before {
-            let subject = spoken(admitted.subject());
-            self.live.edits.push_back(now);
-            while self.live.edits.len() > REMEMBERED {
-                self.live.edits.pop_front();
-            }
-            self.say_with(
-                Level::Info,
-                format!("AI assistant edit: {subject}"),
-                vec![ToastAction::Undo],
-            );
+            self.finish_live_edit_toast(admitted.subject());
         }
+    }
+
+    pub(super) fn finish_live_edit_toast(&mut self, subject_name: &'static str) {
+        let now = self.engine.revision();
+        let subject = spoken(subject_name);
+        self.live.edits.push_back(now);
+        while self.live.edits.len() > REMEMBERED {
+            self.live.edits.pop_front();
+        }
+        self.say_with(
+            Level::Info,
+            format!("AI assistant edit: {subject}"),
+            vec![ToastAction::Undo],
+        );
     }
 
     /// Whether an undo now takes back an assistant edit.
@@ -516,7 +546,8 @@ impl App {
             return;
         };
         if allow {
-            self.run_live(held.request, held.admitted, None, true);
+            let ctx = self.ctx.clone();
+            self.run_live(&ctx, held.request, held.admitted, None, true);
         } else {
             let _ = held
                 .request

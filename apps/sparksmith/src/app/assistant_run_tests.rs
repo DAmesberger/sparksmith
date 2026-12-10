@@ -282,14 +282,15 @@ fn stop_mid_run_leaves_the_document_unchanged() -> Fallible {
         let before = (drafts(&ax), undo_line(&ax));
         drop_datasheet(&mut ax)?;
         start(&mut ax)?;
-        // The run block's Stop first, the composer's below it.
-        let stops: Vec<egui::Pos2> = ax
+        // Top-bar Stop (0), the run block's Stop (1), and the composer's Stop (2) below it.
+        let mut stops: Vec<egui::Pos2> = ax
             .all(Role::Button, "Stop")
             .iter()
             .map(|n| n.center())
             .collect();
-        assert_eq!(stops.len(), 2);
-        ax.click_at(stops[which]);
+        stops.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(stops.len(), 3);
+        ax.click_at(stops[which + 1]);
         wait(&mut ax, "the run's end", |ax| {
             ax.app.assistant.run.is_none()
         })?;
