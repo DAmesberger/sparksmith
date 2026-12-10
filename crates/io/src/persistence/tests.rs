@@ -110,12 +110,23 @@ fn invalid_files_are_refused_without_side_effects() -> Result<()> {
         std::fs::write(&path, bytes)?;
         assert!(read_project(&path).is_err());
     }
-    // A container whose document is of a newer version.
+    // A container whose manifest is of a newer version.
+    let tree = format::encode_tree(&before)?;
+    let newer_manifest = std::str::from_utf8(
+        tree.get(format::MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("manifest".into()))?
+            .as_slice(),
+    )
+    .map_err(|e| Error::Invalid(e.to_string()))?
+    .replace(
+        &format!("\"version\":{}", format::FILE_VERSION),
+        "\"version\":999",
+    );
     container::tests::raw_zip(
         &path,
         &[(
-            format::CONTAINER_DOCUMENT,
-            &serde_json::to_vec(&newer)?,
+            format::MANIFEST_PATH,
+            newer_manifest.as_bytes(),
             zip::CompressionMethod::Deflated,
         )],
     )?;
@@ -515,44 +526,17 @@ fn with_tracks(count: usize) -> Result<format::EditorFile> {
     Ok(file)
 }
 
-/// A container whose document is written compact, as another writer (or
-/// an older build) may leave it: smaller than what this build writes.
-fn write_compact(path: &Path, file: &format::EditorFile) -> Result<()> {
-    use zip::write::SimpleFileOptions;
-    let zipped = |e: zip::result::ZipError| Error::Invalid(e.to_string());
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
-    let mut stripped = file.clone();
-    for asset in &mut stripped.project.library.assets {
-        asset.data = Default::default();
-    }
-    zip.start_file(format::CONTAINER_DOCUMENT, SimpleFileOptions::default())
-        .map_err(zipped)?;
-    zip.write_all(&serde_json::to_vec(&stripped)?)?;
-    for asset in &file.project.library.assets {
-        zip.start_file(
-            container::asset_name(asset.hash),
-            SimpleFileOptions::default(),
-        )
-        .map_err(zipped)?;
-        zip.write_all(&asset.data[..])?;
-    }
-    zip.finish().map_err(zipped)?;
-    Ok(())
-}
-
-/// Read path of finding 11: a project that opens from a compact document
-/// under the old cap, whose indented form is past it, saves, keeps a
-/// recovery snapshot and reopens unchanged.
+/// Read path of finding 11: a large project whose old indented JSON exceeds
+/// the old 16 MiB cap saves in the F3 tree container, keeps a recovery
+/// snapshot and reopens unchanged.
 #[test]
 fn a_project_that_opens_from_a_compact_file_saves_and_recovers() -> Result<()> {
     let file = with_tracks(70_000)?;
-    let compact = serde_json::to_vec(&file)?.len();
     let indented = format::container_document_len(&file, usize::MAX)?;
-    assert!(compact < OLD_SAVE_CAP, "compact {compact}");
     assert!(indented > OLD_SAVE_CAP, "indented {indented}");
     let dir = tempfile::tempdir()?;
     let opened = dir.path().join("compact.sparksmith");
-    write_compact(&opened, &file)?;
+    write_project(&opened, &file)?;
     let read = read_project(&opened)?;
     let saved = dir.path().join("saved.sparksmith");
     write_project(&saved, &read)?;
@@ -921,4 +905,238 @@ fn a_path_is_named_as_a_person_reads_it() {
         super::shown(Path::new("/home/me/board.sparksmith")),
         PathBuf::from("/home/me/board.sparksmith")
     );
+}
+
+// ---------------------------------------------------------------------------
+// F4 Folder Store tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn folder_project_round_trips_and_matches_zip_tree_digest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("board-folder.sparksmith");
+    let zip_path = dir.path().join("board-zip.sparksmith");
+
+    let mut file = Engine::showcase()?.to_file();
+    for fill in file.project.fills.iter_mut() {
+        fill.computed = None;
+    }
+
+    let folder_id = write_project_folder(&folder_path, &file)?;
+    assert!(folder_path.is_dir());
+    assert!(folder_path.join(".gitattributes").is_file());
+    assert!(folder_path.join(format::MANIFEST_PATH).is_file());
+    assert!(folder_path.join("board/tracks.jsonl").is_file());
+
+    // open_project and read_project auto-detect folder vs ZIP.
+    let (reopened_folder, opened_id) = open_project(&folder_path)?;
+    assert_eq!(opened_id, folder_id);
+    assert_eq!(reopened_folder, file);
+
+    // Save the same project as ZIP and verify Folder <-> ZIP produce the
+    // exact same FileSet::digest().
+    write_project(&zip_path, &file)?;
+    assert!(zip_path.is_file());
+    let reopened_zip = read_project(&zip_path)?;
+    assert_eq!(reopened_zip, reopened_folder);
+    let zip_tree_digest = format::encode_tree(&reopened_zip)?.digest();
+    assert_eq!(folder_id.0.to_string(), zip_tree_digest);
+
+    // Re-saving unchanged ZIP produces identical bytes and SHA-256.
+    let zip_bytes_1 = std::fs::read(&zip_path)?;
+    write_project(&zip_path, &reopened_zip)?;
+    assert_eq!(std::fs::read(&zip_path)?, zip_bytes_1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_save_writes_only_changed_files_and_skips_unchanged_saves() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("delta.sparksmith");
+    let mut file = Engine::showcase()?.to_file();
+    for fill in file.project.fills.iter_mut() {
+        fill.computed = None;
+    }
+
+    let id1 = write_project_folder(&folder_path, &file)?;
+    let manifest_ino = std::fs::metadata(folder_path.join(format::MANIFEST_PATH))?.ino();
+    let tracks_ino = std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino();
+    let nets_ino = std::fs::metadata(folder_path.join("circuit/nets.jsonl"))?.ino();
+
+    // Unchanged save through save_project auto-detects folder and writes zero files.
+    let id2 = save_project(&folder_path, &file, Some(id1))?;
+    assert_eq!(id2, id1);
+    assert_eq!(
+        std::fs::metadata(folder_path.join(format::MANIFEST_PATH))?.ino(),
+        manifest_ino
+    );
+    assert_eq!(
+        std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino(),
+        tracks_ino
+    );
+
+    // Edit ONE track: ONLY board/tracks.jsonl gets replaced.
+    if let Some(track) = file.project.tracks.first_mut() {
+        track.locked = !track.locked;
+    }
+    let id3 = save_project(&folder_path, &file, Some(id2))?;
+    assert_ne!(id3, id2);
+    assert_ne!(
+        std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino(),
+        tracks_ino,
+        "changed board/tracks.jsonl must be replaced atomically"
+    );
+    assert_eq!(
+        std::fs::metadata(folder_path.join(format::MANIFEST_PATH))?.ino(),
+        manifest_ino,
+        "unchanged manifest must not be rewritten"
+    );
+    assert_eq!(
+        std::fs::metadata(folder_path.join("circuit/nets.jsonl"))?.ino(),
+        nets_ino,
+        "unchanged nets must not be rewritten"
+    );
+    assert_eq!(read_project(&folder_path)?, file);
+    Ok(())
+}
+
+#[test]
+fn folder_ignores_git_and_ds_store_but_refuses_unknown_files_and_legacy_project_json() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("strict.sparksmith");
+    let file = Engine::demo()?.to_file();
+    write_project_folder(&folder_path, &file)?;
+
+    // Allowed ignored entries: .git/, .gitignore, .DS_Store (root and nested).
+    std::fs::create_dir(folder_path.join(".git"))?;
+    std::fs::write(folder_path.join(".git/HEAD"), b"ref: refs/heads/main\n")?;
+    std::fs::write(folder_path.join(".gitignore"), b"*.bak\n")?;
+    std::fs::write(folder_path.join(".DS_Store"), b"mac")?;
+    std::fs::write(folder_path.join("board/.DS_Store"), b"mac")?;
+    assert_eq!(read_project(&folder_path)?, file);
+
+    // Unknown file is refused by name.
+    let rogue = folder_path.join("notes.txt");
+    std::fs::write(&rogue, b"rogue")?;
+    let err = read_project(&folder_path)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("notes.txt"), "{err}");
+    std::fs::remove_file(&rogue)?;
+
+    // Legacy project.json inside folder is refused cleanly.
+    let legacy = folder_path.join(format::CONTAINER_DOCUMENT);
+    std::fs::write(&legacy, b"{}")?;
+    let err = read_project(&folder_path)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("legacy project.json"), "{err}");
+    std::fs::remove_file(&legacy)?;
+
+    // Empty unknown directory is refused by name.
+    let empty_dir = folder_path.join("scratch");
+    std::fs::create_dir(&empty_dir)?;
+    let err = read_project(&folder_path)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("scratch"), "{err}");
+    std::fs::remove_dir(&empty_dir)?;
+
+    assert_eq!(read_project(&folder_path)?, file);
+    Ok(())
+}
+
+#[test]
+fn folder_detects_external_changes_and_keeps_conflict_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("shared-folder.sparksmith");
+    let original = Engine::demo()?.to_file();
+    let id1 = write_project_folder(&folder_path, &original)?;
+
+    // Writer A saves an edit.
+    let mut edit_a = original.clone();
+    edit_a.project.name = "Writer A".into();
+    save_project(&folder_path, &edit_a, Some(id1))?;
+
+    // Writer B tries to save against stale id1 -> Conflict with kept folder.
+    let mut edit_b = original.clone();
+    edit_b.project.name = "Writer B".into();
+    let Err(Error::Conflict(conflict)) = save_project(&folder_path, &edit_b, Some(id1)) else {
+        return Err(Error::Invalid("expected folder conflict".into()));
+    };
+    assert!(conflict.kept.is_dir());
+    assert_eq!(read_project(&folder_path)?, edit_a);
+    assert_eq!(read_project(&conflict.kept)?, edit_b);
+    Ok(())
+}
+
+#[test]
+fn folder_replays_interrupted_save_journal_on_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("journaled.sparksmith");
+    let original = Engine::demo()?.to_file();
+    write_project_folder(&folder_path, &original)?;
+
+    let mut updated = original.clone();
+    updated.project.name = "Recovered From Journal".into();
+    let updated_tree = format::encode_tree(&updated)?;
+    let new_manifest = updated_tree
+        .get(format::MANIFEST_PATH)
+        .ok_or_else(|| Error::Invalid("manifest".into()))?
+        .as_slice();
+    let sha = sparksmith_core::library::bundle::asset_hash(new_manifest).to_string();
+
+    // Simulate a crash right after writing `.sparksmith-journal.json` before
+    // renaming the staged manifest into place.
+    let stage = folder_path.join(".sparksmith-stage");
+    std::fs::create_dir(&stage)?;
+    std::fs::write(stage.join("f000000"), new_manifest)?;
+    let journal = serde_json::json!({
+        "version": 1,
+        "writes": [{
+            "path": format::MANIFEST_PATH,
+            "staged": "f000000",
+            "sha256": sha,
+        }],
+        "deletes": [],
+    });
+    std::fs::write(
+        folder_path.join(folder::JOURNAL_FILE),
+        serde_json::to_vec(&journal)?,
+    )?;
+
+    // Opening finishes the journal and reads the updated project.
+    let reopened = read_project(&folder_path)?;
+    assert_eq!(reopened, updated);
+    assert!(!folder_path.join(folder::JOURNAL_FILE).exists());
+    assert!(!stage.exists());
+    Ok(())
+}
+
+#[test]
+fn folder_reports_git_lfs_pointer_with_pull_guidance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("lfs.sparksmith");
+    let asset = container::tests::packed(b"binary solid model".to_vec(), "model/step");
+    let file = container::tests::with_assets(vec![asset.clone()])?;
+    write_project_folder(&folder_path, &file)?;
+
+    // Replace the asset file with a Git LFS pointer.
+    let asset_path = folder_path.join(container::asset_name(asset.hash));
+    std::fs::write(
+        &asset_path,
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 18\n",
+    )?;
+    let err = read_project(&folder_path)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("git lfs pull"), "{err}");
+    Ok(())
 }

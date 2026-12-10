@@ -325,23 +325,31 @@ fn a_changed_stored_part_is_refused_naming_both_hashes() -> TestResult {
         .first()
         .and_then(|g| g.expansion.get(3).copied())
         .ok_or("no generated footprint")?;
+    let target = format!(
+        "library/footprints/{}/r{:04}.json",
+        footprint.id.0, footprint.revision.0
+    );
     rewrite(&path, |name, bytes| {
-        if name != "project.json" {
+        if name != target {
             return Ok(bytes);
         }
-        let mut document: Value = serde_json::from_slice(&bytes)?;
-        let footprints = document["project"]["library"]["footprints"]
-            .as_array_mut()
-            .ok_or("no footprints")?;
-        let stored = footprints
-            .iter_mut()
-            .find(|f| f["id"] == json!(footprint.id) && f["revision"] == json!(footprint.revision))
-            .ok_or("generated footprint not stored")?;
+        let mut stored: sparksmith_core::library::Published<
+            sparksmith_core::library::FootprintDefinition,
+        > = sparksmith_core::format::layout::read_document(
+            &target,
+            &bytes,
+            &sparksmith_core::format::records::LIBRARY_REVISION,
+            sparksmith_core::format::FILE_VERSION,
+        )?;
         // Move pad 1 by 10 µm: still a valid footprint, no longer the
         // generator's.
-        let x = &mut stored["definition"]["pads"][0]["position"]["x_nm"];
-        *x = json!(x.as_i64().ok_or("no pad position")? - 10_000);
-        Ok(serde_json::to_vec(&document)?)
+        let pad = stored.definition.pads.first_mut().ok_or("no pad")?;
+        pad.position.x_nm = sparksmith_core::units::Nm::new(pad.position.x_nm.get() - 10_000)?;
+        Ok(sparksmith_core::format::layout::write_document(
+            &sparksmith_core::format::records::LIBRARY_REVISION,
+            sparksmith_core::format::FILE_VERSION,
+            &stored,
+        )?)
     })?;
     let message = open_refused(&temp.path().join("library"), &path)?;
     assert!(

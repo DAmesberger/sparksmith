@@ -15,6 +15,7 @@ use std::{
 #[cfg(any(windows, test))]
 mod blocked;
 pub mod container;
+pub mod folder;
 mod unsaved;
 #[cfg(windows)]
 mod windows;
@@ -71,15 +72,44 @@ pub struct Conflict {
     pub identity: DiskIdentity,
 }
 
-/// [`read_project`], with the identity of the bytes it read. The hash and
-/// the container are read through one open file: a writer replaces the
-/// file by renaming a new one over it, so both see the same bytes.
+/// [`read_project`], with the identity of the project on disk:
+/// - for an F4 folder project, the [`sparksmith_core::format::files::FileSet::digest`];
+/// - for an F3 ZIP container, the SHA-256 of the ZIP file's bytes, read through
+///   one open handle so both see the same bytes.
 pub fn open_project(path: &Path) -> Result<(EditorFile, DiskIdentity)> {
     check_project_path(path)?;
+    if folder::is_folder(path) {
+        return folder::open_folder(path);
+    }
     let mut file = File::open(path)?;
     let identity = identity_of(&mut file)?;
     let read = container::read_open(file)?;
     Ok((read, identity))
+}
+
+/// Write `file` as an F4 folder project at `path` (creating it if absent, or
+/// updating only changed files through the save journal if it already exists).
+pub fn write_project_folder(path: &Path, file: &EditorFile) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::save_folder(path, file, None)
+}
+
+/// Save `file` to an F4 folder project at `path` with optional external-change
+/// detection via `expected`.
+pub fn save_project_folder(
+    path: &Path,
+    file: &EditorFile,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::save_folder(path, file, expected)
+}
+
+/// Create a brand-new F4 folder project at `path` without replacing an
+/// existing file or folder.
+pub fn create_project_folder(path: &Path, file: &EditorFile) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::create_folder(path, file)
 }
 
 /// Whether `a` and `b` name one file: the same path, or two spellings that
@@ -252,6 +282,9 @@ fn save_project_over(
         Err(error) => return Err(error.into()),
     };
     let _allowed = allow(&[&target], protected)?;
+    if folder::is_folder(&target) {
+        return folder::save_folder(&target, file, expected);
+    }
     container::save_container(&target, file, expected)
 }
 

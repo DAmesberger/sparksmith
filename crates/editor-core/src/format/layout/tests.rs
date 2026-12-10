@@ -323,6 +323,17 @@ fn the_declared_orders_are_pinned() {
             ("blocks", &["id"]),
             ("dimensions", &["id"]),
             ("waivers", &["key"]),
+            ("occurrence_parts", &["id"]),
+            ("sheet_uses", &["path"]),
+            ("sheet_locals", &["id"]),
+            ("harnesses", &["name"]),
+            ("board_texts", &["id"]),
+            ("model_traces", &["index"]),
+            ("interface", &["slot"]),
+            ("origins", &["local", "origin"]),
+            ("assets", &["hash"]),
+            ("generated", &["root"]),
+            ("reviews", &["component"]),
         ]
     );
 }
@@ -387,6 +398,15 @@ fn declarations_cover_every_stored_field() -> Fallible {
     check::<Label>(&records::SHEET, Some("label"), &["sheet"])?;
     check::<SheetSymbol>(&records::SHEET, Some("sheet_symbol"), &["sheet"])?;
     check::<SheetDrawing>(&records::SHEET, Some("drawing"), &["sheet"])?;
+    check::<crate::model::Bus>(&records::SHEET, Some("bus"), &["sheet"])?;
+    check::<crate::model::BusEntry>(&records::SHEET, Some("bus_entry"), &["sheet"])?;
+    check::<crate::model::BoardText>(&records::BOARD_TEXTS, None, &[])?;
+    check::<crate::model::HarnessDefinition>(&records::HARNESSES, None, &[])?;
+    check::<crate::model::sheet::SheetUse>(&records::SHEET_USES, None, &[])?;
+    check::<ComponentInstance>(&records::SHEET_LOCALS, None, &[])?;
+    check::<crate::model::interface::InterfaceDatum>(&records::INTERFACE_DATUMS, None, &[])?;
+    check::<crate::library::generated::GeneratedPart>(&records::LIBRARY_GENERATED, None, &[])?;
+    check::<crate::library::pinout::PublishedReview>(&records::LIBRARY_REVIEWS, None, &[])?;
     // Paths and format names are unique, and every path follows the
     // tree's rules.
     let mut paths: Vec<&str> = COLLECTIONS.iter().map(|c| c.path).collect();
@@ -396,7 +416,12 @@ fn declarations_cover_every_stored_field() -> Fallible {
     paths.dedup();
     assert_eq!(paths.len(), count);
     for path in paths {
-        crate::format::files::file_kind(&path.replace("{sheet}", "1"))?;
+        let concrete = path
+            .replace("{sheet}", "1")
+            .replace("{kind}", "components")
+            .replace("{id}", "1")
+            .replace("{rev}", "0001");
+        crate::format::files::file_kind(&concrete)?;
     }
     Ok(())
 }

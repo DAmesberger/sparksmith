@@ -261,7 +261,17 @@ const MAP: &[(&str, &[&str])] = &[
     ("commands", BELOW_COMMANDS),
     (
         "format",
-        &["product", "diagnostics", "model", "library", "validate"],
+        &[
+            "product",
+            "diagnostics",
+            "ids",
+            "units",
+            "shared",
+            "rules",
+            "model",
+            "library",
+            "validate",
+        ],
     ),
     (
         "collab",

@@ -1,0 +1,635 @@
+//! F4 folder-store project persistence (`docs/file-format.md` §1.1, §4.6).
+//!
+//! A folder project `<name>.sparksmith/` holds the exact same tree as a ZIP
+//! container, so both forms compute the identical [`FileSet::digest`].
+//!
+//! Saves are journaled and touch **only changed files**:
+//! 1. Stage every changed or added file inside `.sparksmith-stage/` and sync it.
+//! 2. Atomically write `.sparksmith-journal.json` naming all writes and deletes
+//!    (the commit point).
+//! 3. Rename staged files into place, delete removed files, prune empty folders,
+//!    and remove the stage folder and journal.
+//!
+//! Opening a folder with a committed `.sparksmith-journal.json` finishes
+//! replaying the journal before reading. Only the closed allowlist (`.git*` at
+//! root, `.DS_Store`, the save journal and `.sparksmith.lock`) is ignored;
+//! every other unknown file, folder or symlink is refused by name.
+use super::container::{self, Load};
+use super::{Conflict, DiskIdentity, HELD, InUse, parent_of, sync_directory};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sparksmith_core::format::files::{
+    ASSET_FOLDER, FileBytes, FileKind, FileSet, MAX_COLLECTION_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_PATH_DEPTH, MAX_TREE_BYTES, MAX_TREE_FILES, file_kind,
+};
+use sparksmith_core::format::{
+    self, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES, CONTAINER_MAX_BYTES,
+    CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, LoadMode, MANIFEST_PATH,
+};
+use sparksmith_core::ids::ContentHash;
+use sparksmith_core::library::bundle::AssetBytes;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Advisory lock file held exclusively during folder saves.
+pub const LOCK_FILE: &str = ".sparksmith.lock";
+/// Committed save journal replayed if a previous save was interrupted.
+pub const JOURNAL_FILE: &str = ".sparksmith-journal.json";
+const JOURNAL_TMP: &str = ".sparksmith-journal.tmp";
+const STAGE_DIR: &str = ".sparksmith-stage";
+const GITATTRIBUTES: &str = ".gitattributes";
+const GITATTRIBUTES_CONTENT: &str = "\
+* -text
+assets/sha256/* binary
+# To store large assets in Git LFS, uncomment:
+# assets/sha256/* filter=lfs diff=lfs merge=lfs -text
+";
+const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+const JOURNAL_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveJournal {
+    version: u32,
+    writes: Vec<JournalWrite>,
+    deletes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalWrite {
+    path: String,
+    staged: String,
+    sha256: String,
+}
+
+/// Whether `path` currently exists as a directory (F4 folder project).
+pub fn is_folder(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Open and validate a folder project, returning the document and its
+/// tree-digest [`DiskIdentity`].
+pub fn open_folder(path: &Path) -> Result<(EditorFile, DiskIdentity)> {
+    read_folder(path, Load::Everything)
+}
+
+/// Read a folder project without re-running embedded part generators
+/// ([`Load::Unverified`]).
+pub(crate) fn read_unverified(path: &Path) -> Result<EditorFile> {
+    Ok(read_folder(path, Load::Unverified)?.0)
+}
+
+/// Create a brand-new folder project without replacing an existing file or
+/// directory.
+pub fn create_folder(path: &Path, file: &EditorFile) -> Result<DiskIdentity> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::from(ErrorKind::AlreadyExists).into());
+    }
+    let tree = format::encode_tree(file)?;
+    let identity = digest_identity(&tree)?;
+    let parent = parent_of(path);
+    let staging = tempfile::Builder::new()
+        .prefix(".sparksmith-new-")
+        .tempdir_in(parent)?;
+    write_fresh_tree(staging.path(), &tree)?;
+    let staged_path = staging.keep();
+    if let Err(err) = fs::rename(&staged_path, path) {
+        let _ = fs::remove_dir_all(&staged_path);
+        return Err(err.into());
+    }
+    sync_directory(parent)?;
+    Ok(identity)
+}
+
+/// Save `file` to a folder project at `path` (creating the folder if it does
+/// not exist yet), writing only changed files through the save journal.
+///
+/// When `expected` is `Some`, an existing folder whose current tree digest
+/// differs is left untouched and `file` is written to a conflict folder beside
+/// it ([`Error::Conflict`]).
+pub fn save_folder(
+    path: &Path,
+    file: &EditorFile,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    let tree = format::encode_tree(file)?;
+    let new_identity = digest_identity(&tree)?;
+
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return create_folder(path, file);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::Invalid(format!(
+                "{} exists and is not a folder",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+
+    let _lock = acquire_exclusive_lock(path)?;
+    if path.join(JOURNAL_FILE).exists() {
+        replay_journal(path)?;
+    }
+    cleanup_uncommitted(path);
+
+    let (current_files, current_identity) = scan_hashes(path)?;
+    if let Some(expected) = expected
+        && current_identity != expected
+    {
+        return Err(keep_conflict_folder(path, &tree, new_identity));
+    }
+
+    let mut to_write: Vec<(&str, &FileBytes, String)> = Vec::new();
+    for (rel, bytes) in tree.iter() {
+        let hash = sha256_hex(bytes.as_slice());
+        if current_files.get(rel).map(String::as_str) != Some(hash.as_str()) {
+            to_write.push((rel, bytes, hash));
+        }
+    }
+    let to_delete: Vec<String> = current_files
+        .keys()
+        .filter(|rel| tree.get(rel).is_none())
+        .cloned()
+        .collect();
+
+    // Unchanged save: touch zero files on disk.
+    if to_write.is_empty() && to_delete.is_empty() {
+        return Ok(new_identity);
+    }
+
+    // Stage every changed or added file inside `.sparksmith-stage/`.
+    let stage_dir = path.join(STAGE_DIR);
+    if stage_dir.exists() {
+        fs::remove_dir_all(&stage_dir)?;
+    }
+    fs::create_dir(&stage_dir)?;
+
+    let mut journal_writes = Vec::with_capacity(to_write.len());
+    for (idx, (rel, bytes, hash)) in to_write.into_iter().enumerate() {
+        let staged_name = format!("f{idx:06}");
+        let staged_path = stage_dir.join(&staged_name);
+        let mut f = File::create(&staged_path)?;
+        f.write_all(bytes.as_slice())?;
+        f.sync_all()?;
+        journal_writes.push(JournalWrite {
+            path: rel.to_owned(),
+            staged: staged_name,
+            sha256: hash,
+        });
+    }
+    sync_directory(&stage_dir)?;
+
+    // Commit point: write and sync the journal, then atomically rename it in.
+    let journal = SaveJournal {
+        version: JOURNAL_VERSION,
+        writes: journal_writes,
+        deletes: to_delete,
+    };
+    let journal_bytes = serde_json::to_vec(&journal)?;
+    let tmp_path = path.join(JOURNAL_TMP);
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&journal_bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path.join(JOURNAL_FILE))?;
+    sync_directory(path)?;
+
+    // Apply the committed journal.
+    replay_journal(path)?;
+    Ok(new_identity)
+}
+
+fn read_folder(path: &Path, load: Load) -> Result<(EditorFile, DiskIdentity)> {
+    // If an interrupted save left a committed journal, finish replaying it
+    // under the exclusive lock before reading.
+    if path.join(JOURNAL_FILE).exists() {
+        let _lock = acquire_exclusive_lock(path)?;
+        if path.join(JOURNAL_FILE).exists() {
+            replay_journal(path)?;
+        }
+    }
+
+    let _shared = try_shared_lock(path)?;
+    let (tree, mismatch) = read_fileset(path)?;
+    if tree.get(MANIFEST_PATH).is_none() {
+        return Err(Error::Invalid(format!(
+            "container.entry: the folder project has no {MANIFEST_PATH}"
+        )));
+    }
+    let identity = digest_identity(&tree)?;
+
+    if let Some((name, recorded, actual)) = mismatch {
+        let summary = format::decode_tree(&tree, LoadMode::Summary).ok();
+        return Err(container::changed_asset(
+            summary.as_ref(),
+            &name,
+            recorded,
+            actual,
+        ));
+    }
+
+    let file = format::decode_tree(&tree, LoadMode::Full)?;
+    if load == Load::Everything {
+        crate::generated::verify(&file)?;
+    }
+    container::admit(&file, CONTAINER_MAX_DOCUMENT_BYTES)?;
+    Ok((file, identity))
+}
+
+fn write_fresh_tree(root: &Path, tree: &FileSet) -> Result<()> {
+    let gitattr = root.join(GITATTRIBUTES);
+    let mut f = File::create(&gitattr)?;
+    f.write_all(GITATTRIBUTES_CONTENT.as_bytes())?;
+    f.sync_all()?;
+
+    for (rel, bytes) in tree.iter() {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = File::create(&target)?;
+        f.write_all(bytes.as_slice())?;
+        f.sync_all()?;
+    }
+    sync_directory(root)?;
+    Ok(())
+}
+
+fn acquire_exclusive_lock(root: &Path) -> Result<File> {
+    let lock_path = root.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(InUse::refused(root, HELD)),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+fn try_shared_lock(root: &Path) -> Result<Option<File>> {
+    let lock_path = root.join(LOCK_FILE);
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(InUse::refused(root, HELD)),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+fn cleanup_uncommitted(root: &Path) {
+    let _ = fs::remove_file(root.join(JOURNAL_TMP));
+    let _ = fs::remove_dir_all(root.join(STAGE_DIR));
+}
+
+/// Replay a committed `.sparksmith-journal.json` to completion.
+pub(crate) fn replay_journal(root: &Path) -> Result<()> {
+    let journal_path = root.join(JOURNAL_FILE);
+    let bytes = fs::read(&journal_path)?;
+    let journal: SaveJournal = serde_json::from_slice(&bytes)?;
+    if journal.version != JOURNAL_VERSION {
+        return Err(Error::Invalid(format!(
+            "{JOURNAL_FILE}: unsupported journal version {}",
+            journal.version
+        )));
+    }
+    let stage_dir = root.join(STAGE_DIR);
+    for write in &journal.writes {
+        file_kind(&write.path)?;
+        if write.staged.is_empty()
+            || write.staged.contains('/')
+            || write.staged.contains('\\')
+            || write.staged.starts_with('.')
+        {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: invalid staged file name {:?}",
+                write.staged
+            )));
+        }
+        let target = root.join(&write.path);
+        let staged = stage_dir.join(&write.staged);
+        if staged.exists() {
+            let parent = parent_of(&target);
+            fs::create_dir_all(parent)?;
+            fs::rename(&staged, &target)?;
+            sync_directory(parent)?;
+        } else if target.exists() {
+            let actual = hash_file(&target)?;
+            if actual != write.sha256 {
+                return Err(Error::Invalid(format!(
+                    "{JOURNAL_FILE}: staged file for {} is missing and target hash does not match",
+                    write.path
+                )));
+            }
+        } else {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: staged file for {} is missing",
+                write.path
+            )));
+        }
+    }
+    for rel in &journal.deletes {
+        file_kind(rel)?;
+        let target = root.join(rel);
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        prune_empty_ancestors(root, parent_of(&target));
+    }
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    match fs::remove_file(&journal_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    sync_directory(root)?;
+    Ok(())
+}
+
+fn prune_empty_ancestors(root: &Path, mut dir: &Path) {
+    while dir != root && dir.starts_with(root) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
+}
+
+fn keep_conflict_folder(path: &Path, tree: &FileSet, identity: DiskIdentity) -> Error {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format::EXTENSION.to_owned());
+    let parent = parent_of(path);
+    for n in 1..=99 {
+        let kept = parent.join(format!("{stem} (conflict {n}).{extension}"));
+        if fs::symlink_metadata(&kept).is_ok() {
+            continue;
+        }
+        let Ok(staging) = tempfile::Builder::new()
+            .prefix(".sparksmith-conflict-")
+            .tempdir_in(parent)
+        else {
+            break;
+        };
+        if write_fresh_tree(staging.path(), tree).is_err() {
+            break;
+        }
+        let staged = staging.keep();
+        match fs::rename(&staged, &kept) {
+            Ok(()) => {
+                let _ = sync_directory(parent);
+                return Error::Conflict(Box::new(Conflict {
+                    path: path.to_path_buf(),
+                    kept,
+                    identity,
+                }));
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staged);
+            }
+        }
+    }
+    Error::Invalid(format!(
+        "{} was not replaced, and no free name was found beside it to keep this version; use Save As",
+        path.display()
+    ))
+}
+
+/// Whether a directory entry at `depth` (0 = project root) is on the closed
+/// ignored list (docs/file-format.md §1.1).
+fn is_ignored(depth: usize, name: &str) -> bool {
+    if name == ".DS_Store" {
+        return true;
+    }
+    if depth == 0 {
+        return name.starts_with(".git")
+            || name == LOCK_FILE
+            || name == JOURNAL_FILE
+            || name == JOURNAL_TMP
+            || name == STAGE_DIR;
+    }
+    false
+}
+
+/// Walk the folder tree collecting every non-ignored regular file's relative
+/// path (with `/` separators) and enforcing path, symlink and empty-dir rules.
+fn walk_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    walk_dir(root, root, String::new(), 0, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    prefix: String,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    if depth >= MAX_PATH_DEPTH {
+        return Err(Error::Invalid(format!(
+            "{prefix}: folder nests deeper than {MAX_PATH_DEPTH} levels"
+        )));
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            return Err(Error::Invalid(format!(
+                "{}: file name is not valid UTF-8",
+                entry.path().display()
+            )));
+        };
+        if is_ignored(depth, name) {
+            continue;
+        }
+        entries.push((name.to_owned(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if depth > 0 && entries.is_empty() {
+        return Err(Error::Invalid(format!(
+            "container.entry: folder entry {prefix:?} is an empty directory not part of the project format"
+        )));
+    }
+    for (name, full) in entries {
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let meta = fs::symlink_metadata(&full)?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Invalid(format!(
+                "container.entry: folder entry {rel:?} is a symlink"
+            )));
+        }
+        if meta.is_dir() {
+            walk_dir(root, &full, rel, depth + 1, out)?;
+        } else if meta.is_file() {
+            if rel == CONTAINER_DOCUMENT {
+                return Err(Error::Invalid(format!(
+                    "container.format: legacy {CONTAINER_DOCUMENT} is not supported; Sparksmith uses the version {} project tree ({MANIFEST_PATH})",
+                    format::FILE_VERSION
+                )));
+            }
+            if out.len() >= MAX_TREE_FILES {
+                return Err(Error::TooLarge(format!(
+                    "folder project holds more than {MAX_TREE_FILES} files"
+                )));
+            }
+            file_kind(&rel).map_err(|_| {
+                Error::Invalid(format!(
+                    "container.entry: folder entry {rel:?} is not part of the project format"
+                ))
+            })?;
+            out.push((rel, full));
+        } else {
+            return Err(Error::Invalid(format!(
+                "container.entry: folder entry {rel:?} is not a regular file"
+            )));
+        }
+    }
+    let _ = root;
+    Ok(())
+}
+
+type AssetMismatch = (String, ContentHash, ContentHash);
+
+fn read_fileset(root: &Path) -> Result<(FileSet, Option<AssetMismatch>)> {
+    let entries = walk_files(root)?;
+    let mut tree = FileSet::new();
+    let mut total: u64 = 0;
+    let mut mismatch: Option<AssetMismatch> = None;
+
+    for (rel, full) in entries {
+        let kind = file_kind(&rel)?;
+        let limit = match kind {
+            FileKind::Collection => MAX_COLLECTION_BYTES as u64,
+            FileKind::Document => MAX_DOCUMENT_BYTES as u64,
+            FileKind::Asset => CONTAINER_MAX_ASSET_BYTES,
+        };
+        let bytes = read_file_bounded(&full, limit, &rel)?;
+        total = total
+            .checked_add(bytes.len() as u64)
+            .filter(|t| *t <= MAX_TREE_BYTES)
+            .ok_or_else(|| {
+                Error::TooLarge(format!(
+                    "folder project exceeds {} MiB",
+                    CONTAINER_MAX_BYTES / (1024 * 1024)
+                ))
+            })?;
+        match kind {
+            FileKind::Asset => {
+                let Some(expected) = rel.strip_prefix(ASSET_FOLDER).and_then(ContentHash::parse)
+                else {
+                    return Err(Error::Invalid(format!(
+                        "container.asset: invalid asset path {rel:?}"
+                    )));
+                };
+                let asset = AssetBytes::new(bytes);
+                if asset.hash() != expected {
+                    if asset.as_slice().starts_with(LFS_POINTER_PREFIX) {
+                        return Err(Error::Invalid(format!(
+                            "container.asset: {rel} is a Git LFS pointer, not the asset bytes; run `git lfs pull` and reopen"
+                        )));
+                    }
+                    mismatch.get_or_insert((rel, expected, asset.hash()));
+                    continue;
+                }
+                tree.insert(&rel, FileBytes::Asset(asset))?;
+            }
+            FileKind::Collection | FileKind::Document => {
+                tree.insert_text(&rel, bytes)?;
+            }
+        }
+    }
+    Ok((tree, mismatch))
+}
+
+fn scan_hashes(root: &Path) -> Result<(BTreeMap<String, String>, DiskIdentity)> {
+    let entries = walk_files(root)?;
+    let mut map = BTreeMap::new();
+    let mut listing = Vec::new();
+    for (rel, full) in entries {
+        let hex = hash_file(&full)?;
+        listing.extend_from_slice(hex.as_bytes());
+        listing.push(b' ');
+        listing.extend_from_slice(rel.as_bytes());
+        listing.push(b'\n');
+        map.insert(rel, hex);
+    }
+    let digest = ContentHash(Sha256::digest(&listing).into());
+    Ok((map, DiskIdentity(digest)))
+}
+
+fn read_file_bounded(path: &Path, limit: u64, rel: &str) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(Error::TooLarge(format!(
+            "folder entry {rel} exceeds {limit} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::TooLarge(format!(
+            "folder entry {rel} exceeds {limit} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(ContentHash(hasher.finalize().into()).to_string())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ContentHash(Sha256::digest(bytes).into()).to_string()
+}
+
+pub(crate) fn digest_identity(tree: &FileSet) -> Result<DiskIdentity> {
+    let hex = tree.digest();
+    let hash = ContentHash::parse(&hex)
+        .ok_or_else(|| Error::Invalid(format!("invalid tree digest {hex:?}")))?;
+    Ok(DiskIdentity(hash))
+}
