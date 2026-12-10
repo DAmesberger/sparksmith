@@ -2057,6 +2057,9 @@ fn endpoint_form(
             .iter()
             .find(|p| p.endpoint.provider == d.provider)
             .and_then(|p| p.endpoint.reasoning.clone());
+        if d.provider == Wire::SparksmithAccount {
+            d.model = sparksmith_assist::model::account::SPARKSMITH_AI_MODEL.to_owned();
+        }
     }
     let parsed = d.endpoint();
     let url = kit::checked_text_row(
@@ -2078,7 +2081,17 @@ fn endpoint_form(
             );
         }
     }
-    kit::text_row(ui, "Model", &mut d.model).on_hover_text("The model id as the server knows it");
+    if d.provider == Wire::SparksmithAccount {
+        d.model = sparksmith_assist::model::account::SPARKSMITH_AI_MODEL.to_owned();
+        kit::value_row(
+            ui,
+            "Model",
+            "Auto (managed by your Sparksmith AI privacy mode)",
+        );
+    } else {
+        kit::text_row(ui, "Model", &mut d.model)
+            .on_hover_text("The model id as the server knows it");
+    }
     let mut harness = d.harness_profile.clone().unwrap_or_default();
     if kit::text_row(ui, "Harness profile", &mut harness)
         .on_hover_text("Leave empty to use the workflow or model's harness profile")

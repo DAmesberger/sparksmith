@@ -169,19 +169,15 @@ impl ModelProfile {
         }
     }
 
-    /// Built-in Sparksmith account relay profile: GLM 5.3 via the relay with
-    /// `reasoning_effort: low`, prompt caching, and tool calling enabled.
-    pub fn sparksmith_account(model: &str) -> Self {
-        let model = model.trim();
-        let model = if model.is_empty() {
-            super::account::SPARKSMITH_AI_MODEL
-        } else {
-            model
-        };
+    /// Built-in Sparksmith account relay profile: always routes via `model = "auto"`
+    /// so the private relay harness owns model selection per privacy mode
+    /// (`eu-sovereign` / `eu-hybrid` / `frontier`), with unconditional vision,
+    /// prompt caching, and tool calling enabled.
+    pub fn sparksmith_account(_model: &str) -> Self {
         Self {
             harness_profile: None,
             provider: Provider::SparksmithAccount,
-            model: model.to_owned(),
+            model: super::account::SPARKSMITH_AI_MODEL.to_owned(),
             capabilities: Capabilities {
                 tool_calling: true,
                 vision: true,
@@ -313,5 +309,18 @@ mod tests {
                 .check()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn sparksmith_account_always_routes_auto_with_vision() {
+        for legacy in ["", "auto", "zai-org/GLM-5.3", "claude-sonnet-4-5"] {
+            let p = ModelProfile::sparksmith_account(legacy);
+            assert_eq!(p.provider, Provider::SparksmithAccount);
+            assert_eq!(p.model, "auto");
+            assert!(p.capabilities.vision);
+            assert!(p.capabilities.tool_calling);
+            assert!(p.capabilities.caching);
+            assert!(p.check().is_ok());
+        }
     }
 }
