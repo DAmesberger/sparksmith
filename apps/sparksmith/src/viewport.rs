@@ -366,6 +366,26 @@ impl Viewport {
         self.camera
     }
 
+    /// Whether a 3D model is currently loaded into the viewport.
+    pub(crate) fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// Whether a background layer repack is still running.
+    pub(crate) fn is_repacking(&self) -> bool {
+        self.repack.is_some()
+    }
+
+    /// The bounds of the currently loaded 3D scene.
+    pub(crate) fn scene_bounds(&self) -> Aabb3 {
+        self.bounds
+    }
+
+    /// The loaded PCB stackup, if a 3D model is present.
+    pub(crate) fn stack(&self) -> Option<&sparksmith_solidcraft::stack::Stack> {
+        self.model.as_ref().map(|m| &m.stack)
+    }
+
     /// Show the view from `camera` (a framing kept from earlier).
     pub fn set_camera(&mut self, camera: Camera) {
         self.camera = camera;

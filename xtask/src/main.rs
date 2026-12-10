@@ -15,6 +15,7 @@ mod licences;
 mod no_builtin_data;
 mod package;
 mod raw_keys;
+mod record_website;
 mod release;
 mod route_space;
 mod test_frames;
@@ -122,6 +123,11 @@ fn run() -> Result<()> {
         && command == "package"
     {
         return package::run(rest);
+    }
+    if let Some((command, rest)) = args.split_first()
+        && command == "record-website"
+    {
+        return record_website::run(rest);
     }
     if let Some((command, rest)) = args.split_first()
         && command == "release-version"
@@ -238,7 +244,7 @@ fn run() -> Result<()> {
         _ => Err(
             "usage: cargo xtask agent-bench ARGS | route-dataset [--boards N] [--out PATH] [--seed S] [--threads T] [--real-board PATH]... | route-bench [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
-             | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
+             | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH] | record-website [--shot <slug|view-toggle|all>] [--out <dir>] [--contact-sheet-only] [--list]"
                 .into(),
         ),
     }

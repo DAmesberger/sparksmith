@@ -196,6 +196,22 @@ pub(super) fn verdict(json: &str) -> Result<(String, std::result::Result<(), Str
     }
 }
 
+/// Enrich a `codesign` failure message with an actionable hint when macOS
+/// headless `launchd` sessions return `errSecInternalComponent`.
+pub(super) fn diagnose_codesign_error(message: &str) -> String {
+    if message.contains("errSecInternalComponent") {
+        format!(
+            "{message}\n\
+             hint: macOS codesign returned errSecInternalComponent — on a self-hosted \
+             runner (e.g. zeus / nix-darwin), ensure the runner's launchd plist sets \
+             `<key>SessionCreate</key><true/>` (nix-darwin: `serviceConfig.SessionCreate = true;`) \
+             and that the signing keychain is unlocked in the user search list (docs/releasing.md)."
+        )
+    } else {
+        message.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +339,15 @@ mod tests {
         assert!(verdict("not json").is_err());
         assert!(verdict("{}").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn codesign_internal_component_error_surfaces_session_create_hint() {
+        let enriched = diagnose_codesign_error("Sparksmith.app: errSecInternalComponent");
+        assert!(enriched.contains("SessionCreate"));
+        assert!(enriched.contains("errSecInternalComponent"));
+
+        let plain = diagnose_codesign_error("no identity found");
+        assert_eq!(plain, "no identity found");
     }
 }

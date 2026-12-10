@@ -8,6 +8,7 @@ pub(crate) mod assistant_host;
 mod assistant_run;
 mod browser;
 mod browser_catalog;
+pub(crate) mod capture;
 mod chrome;
 mod command_dispatch;
 mod command_palette;
@@ -242,6 +243,8 @@ pub struct App {
     /// First-launch welcome card over the empty canvas, carrying the engine
     /// revision it was shown for so any edit dismisses it.
     welcome: Option<u64>,
+    /// Deterministic website media capture driver (`SPARKSMITH_CAPTURE_SPEC`).
+    capture: Option<capture::CaptureDriver>,
 }
 
 impl App {
@@ -502,6 +505,7 @@ impl App {
             recent_seen: None,
             updating: None,
             welcome: None,
+            capture: capture::CaptureDriver::from_env(),
         }
     }
 
@@ -1789,6 +1793,7 @@ impl App {
             steps: _,
             recent: _,
             recent_seen: _,
+            capture: _,
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
@@ -2481,6 +2486,7 @@ impl eframe::App for App {
         self.feedback(&ctx);
         self.unclaimed_refusals(&ctx);
         self.request_model(&ctx);
+        self.step_capture(&ctx);
         if self.open_timing.pending() {
             ctx.request_repaint();
         }
@@ -2508,6 +2514,11 @@ impl eframe::App for App {
             }
         }
         self.steps.next(raw, ctx.text_edit_focused());
+        if self.capture.is_some() {
+            raw.events
+                .retain(|event| !matches!(event, egui::Event::PointerMoved(_)));
+            raw.events.push(egui::Event::PointerGone);
+        }
     }
 
     /// The app ends without asking only when something other than a quit

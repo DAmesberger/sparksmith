@@ -1959,6 +1959,16 @@ impl PcbEditor {
         self.update.is_open()
     }
 
+    /// Open the Production dialog for scripted website capture.
+    pub(crate) fn open_production_for_capture(&mut self) {
+        self.open_production();
+    }
+
+    /// Close the Production dialog for scripted website capture.
+    pub(crate) fn close_production_for_capture(&mut self) {
+        self.production = None;
+    }
+
     /// Return the layout view to its fitted scale, zoomed out to show every
     /// part as well when some lie off the board (staged beside it).
     pub fn fit(&mut self, engine: &Engine) {

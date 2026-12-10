@@ -76,4 +76,17 @@ To set them up (owner, once; the certificate and the key never leave the owner's
 6. **Keep offline backups** of the `.p12` (with its password) and the `.p8`, then delete the copies on the machine.
 7. **Try it.** Run the Packages workflow by hand with `["mac-build"]` and **signed** ticked. Its smoke test checks the signature (`codesign --verify --deep --strict`), Gatekeeper (`spctl --assess`) and both stapled tickets (`stapler validate`), on the disk image and on the updater's zip.
 
+### Self-hosted macOS runner (`mac-build` / `zeus`)
+
+`packaging/macos-keychain.sh` builds an ephemeral keychain in `~/Library/Keychains/`, imports the `.p12` and Apple's Developer ID G2 intermediate, unlocks it, runs a 2-second preflight `codesign` check before building, and restores the keychain search list and default keychain on exit.
+
+On macOS, `codesign` talks to `securityd` and `trustd` through the process's Mach security audit session. If the self-hosted GitHub Actions runner service runs without `<key>SessionCreate</key><true/>`, `security find-identity -v` reports `0 valid identities found` and `codesign` fails with `errSecInternalComponent` even though the certificate is valid. Ensure the runner's `launchd` service enables `SessionCreate`:
+
+- **nix-darwin:** set `serviceConfig.SessionCreate = true;` on the runner's `launchd` service and run `sudo darwin-rebuild switch`.
+- **LaunchAgent / LaunchDaemon plist:**
+  ```sh
+  sudo plutil -replace SessionCreate -bool true /Library/LaunchDaemons/org.nixos.github-runner-*.plist && sudo launchctl kickstart -k system/org.nixos.github-runner-*
+  ```
+  (Or for a user LaunchAgent under `~/Library/LaunchAgents/`: `plutil -replace SessionCreate -bool true ~/Library/LaunchAgents/actions.runner.*.plist && launchctl kickstart -k gui/$(id -u)/actions.runner.*`.)
+
 A Developer ID certificate is valid for five years. Before it expires, create a new one (steps 2, 3 and 5). Packages signed and stapled before it expired keep opening. If the `.p12` or the API key leaks, revoke it at once on developer.apple.com (certificate) or App Store Connect (key), create a new one and set its secrets again.
