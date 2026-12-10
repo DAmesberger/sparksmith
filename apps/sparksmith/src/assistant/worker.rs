@@ -69,11 +69,21 @@ pub enum FromTurn {
 pub struct Job {
     pub rx: Receiver<FromTurn>,
     pub cancel: Arc<AtomicBool>,
+    pub control: sparksmith_assist::chat::LoopControlHandle,
 }
 
 impl Job {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.control.wake_for_cancel();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.control.set_paused(paused);
+    }
+
+    pub fn steer(&self, message: String) -> bool {
+        self.control.steer(message)
     }
 }
 
@@ -125,6 +135,7 @@ pub fn start(
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
+    let (control, worker_control) = sparksmith_assist::chat::loop_control();
     std::thread::Builder::new()
         .name("assistant-turn".into())
         .spawn(sparksmith_core::library::standards::carried(move || {
@@ -139,7 +150,7 @@ pub fn start(
                         cancel: &flag,
                         wake: wake.as_ref(),
                     };
-                    chat::turn(
+                    chat::turn_controlled(
                         &config,
                         backend.as_mut(),
                         &mut history,
@@ -150,6 +161,7 @@ pub fn start(
                             waker();
                         },
                         &flag,
+                        Some(worker_control.as_ref()),
                     )
                 }
                 Err(why) => Outcome {
@@ -161,7 +173,11 @@ pub fn start(
             wake();
         }))
         .map_err(|e| format!("could not start the turn: {e}"))?;
-    Ok(Job { rx, cancel })
+    Ok(Job {
+        rx,
+        cancel,
+        control,
+    })
 }
 
 /// What a workflow run's thread tells the window.
@@ -171,6 +187,12 @@ pub enum FromRun {
     Tool(ToolRequest),
     /// Work on the chat's session; `done` once it ran.
     Work(Work, Sender<()>),
+    /// A Guided-mode checkpoint is actively blocking the runner until the user
+    /// confirms, applies a card action, steers, or switches to Full Auto.
+    CheckpointWaiting {
+        step: String,
+        summary: String,
+    },
     /// The run ended, or was refused before anything ran.
     Done(Box<Result<WorkflowOutcome, String>>),
     /// A plugin run's news (`super::plugin_worker`).
@@ -183,6 +205,8 @@ pub struct RunJob {
     /// The person's answers, by step.
     pub answers: Sender<(String, ControlAnswer)>,
     pub cancel: Arc<AtomicBool>,
+    pub control: sparksmith_assist::chat::LoopControlHandle,
+    pub guided: Arc<AtomicBool>,
     /// The run's id, once it started.
     pub run: Option<String>,
     /// The workflow's result step, whose result the model is told.
@@ -198,18 +222,52 @@ pub struct RunJob {
 impl RunJob {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.control.wake_for_cancel();
+        let _ = self.answers.send((String::new(), ControlAnswer::Stop));
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.control.set_paused(paused);
+    }
+
+    pub fn steer(&self, message: String) -> bool {
+        let trimmed = message.trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Send both to the loop steer queue AND to `answers` in case the
+        // workflow is currently blocked at a Guided checkpoint.
+        let _ = self.answers.send((
+            String::new(),
+            ControlAnswer::Steer {
+                message: trimmed.clone(),
+            },
+        ));
+        self.control.steer(trimmed)
+    }
+
+    pub fn set_guided(&self, guided: bool) {
+        self.guided.store(guided, Ordering::Relaxed);
+        if !guided {
+            let _ = self.answers.send((String::new(), ControlAnswer::Resume));
+        }
     }
 }
 
 /// The window's session, as a run's desk: each call and each piece of work
-/// is sent to the window and waited for.
+/// is sent to the window and waited for, polling `cancel` every 50 ms so Stop
+/// never deadlocks a workflow thread.
 pub(super) struct WindowDesk<'a> {
     pub(super) tx: &'a Sender<FromRun>,
+    pub(super) cancel: &'a AtomicBool,
     pub(super) wake: &'a (dyn Fn() + Send + Sync),
 }
 
 impl WindowDesk<'_> {
     fn ask(&mut self, run: RunCall, verb: &str, input: Value) -> Called {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Called::refused(gone());
+        }
         let (reply, answer) = channel();
         let request = ToolRequest {
             verb: verb.to_owned(),
@@ -221,7 +279,13 @@ impl WindowDesk<'_> {
             return Called::refused(gone());
         }
         (self.wake)();
-        answer.recv().unwrap_or_else(|_| Called::refused(gone()))
+        loop {
+            match answer.recv_timeout(POLL) {
+                Ok(called) => return called,
+                Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return Called::refused(gone()),
+            }
+        }
     }
 }
 
@@ -257,10 +321,19 @@ impl Desk for WindowDesk<'_> {
     }
 
     fn session(&mut self, work: Work) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let (done, wait) = channel();
         if self.tx.send(FromRun::Work(work, done)).is_ok() {
             (self.wake)();
-            let _ = wait.recv();
+            loop {
+                match wait.recv_timeout(POLL) {
+                    Ok(()) => break,
+                    Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::Relaxed) => {}
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -276,6 +349,8 @@ struct ChatPerson<'a> {
     tx: &'a Sender<FromRun>,
     answers: &'a Receiver<(String, ControlAnswer)>,
     cancel: &'a AtomicBool,
+    control: Arc<sparksmith_assist::chat::LoopControl>,
+    guided: Arc<AtomicBool>,
     wake: &'a (dyn Fn() + Send + Sync),
 }
 
@@ -290,9 +365,67 @@ impl Person for ChatPerson<'_> {
         (self.wake)();
     }
 
+    fn loop_control(&self) -> Option<Arc<sparksmith_assist::chat::LoopControl>> {
+        Some(Arc::clone(&self.control))
+    }
+
+    fn wait_if_paused(&mut self) -> bool {
+        self.control.wait_if_paused(self.cancel)
+    }
+
+    fn drain_steer(&mut self) -> Vec<String> {
+        self.control.drain_steer()
+    }
+
+    fn guided_checkpoints(&self) -> bool {
+        self.guided.load(Ordering::Relaxed)
+    }
+
+    fn wait_checkpoint(&mut self, step: &str, summary: &str) -> Option<ControlAnswer> {
+        if !self.guided.load(Ordering::Relaxed) {
+            return Some(ControlAnswer::Resume);
+        }
+        let _ = self.tx.send(FromRun::CheckpointWaiting {
+            step: step.to_owned(),
+            summary: summary.to_owned(),
+        });
+        (self.wake)();
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Some(ControlAnswer::Stop);
+            }
+            if !self.guided.load(Ordering::Relaxed) {
+                return Some(ControlAnswer::Resume);
+            }
+            let steers = self.control.drain_steer();
+            if !steers.is_empty() {
+                return Some(ControlAnswer::Steer {
+                    message: steers.join("\n"),
+                });
+            }
+            match self.answers.recv_timeout(POLL) {
+                Ok((_, ControlAnswer::Stop)) => return Some(ControlAnswer::Stop),
+                Ok((_, ControlAnswer::Resume)) => return Some(ControlAnswer::Resume),
+                Ok((_, ControlAnswer::Steer { message })) => {
+                    return Some(ControlAnswer::Steer { message });
+                }
+                Ok((at, answer @ ControlAnswer::CheckpointDecision { .. }))
+                    if at.is_empty() || at == step =>
+                {
+                    return Some(answer);
+                }
+                Ok((at, answer)) if at == step => return Some(answer),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Some(ControlAnswer::Stop),
+            }
+        }
+    }
+
     fn answer(&mut self, step: &str, _cards: &[ControlCard]) -> Option<ControlAnswer> {
         loop {
             match self.answers.recv_timeout(POLL) {
+                Ok((_, ControlAnswer::Stop)) => return Some(ControlAnswer::Stop),
                 Ok((at, answer)) if at == step => return Some(answer),
                 // An answer to a card the run is past.
                 Ok(_) => {}
@@ -314,6 +447,8 @@ pub struct RunStart {
     pub inputs: Map<String, Value>,
     pub grant: Grant,
     pub config: RunConfig,
+    /// Whether Guided checkpoints pause the run (`true` for Guided, `false` for Full Auto).
+    pub guided: bool,
 }
 
 /// Run a workflow on the model `connect` reaches, on a thread of its own:
@@ -328,6 +463,9 @@ pub fn start_run(
     let (answers, answered) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
+    let (control, worker_control) = sparksmith_assist::chat::loop_control();
+    let guided = Arc::new(AtomicBool::new(start.guided));
+    let guided_worker = Arc::clone(&guided);
     let result_step = start
         .loaded
         .workflow
@@ -352,12 +490,15 @@ pub fn start_run(
                         backend.as_mut(),
                         &mut WindowDesk {
                             tx: &tx,
+                            cancel: &flag,
                             wake: wake.as_ref(),
                         },
                         &mut ChatPerson {
                             tx: &tx,
                             answers: &answered,
                             cancel: &flag,
+                            control: worker_control,
+                            guided: guided_worker,
                             wake: wake.as_ref(),
                         },
                         &flag,
@@ -373,10 +514,67 @@ pub fn start_run(
         rx,
         answers,
         cancel,
+        control,
+        guided,
         run: None,
         result_step,
         waited: None,
         started_opening: 0,
         started_undo_len: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn window_desk_exits_promptly_on_cancel_without_deadlock() {
+        let (tx, _rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let wake = Arc::new(|| {});
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let mut desk = WindowDesk {
+            tx: &tx,
+            cancel: &cancel,
+            wake: wake.as_ref(),
+        };
+        let reply = desk.call(&Grant::default(), None, "project.issues", json!({}));
+        assert_eq!(reply["ok"], false);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "WindowDesk::ask should exit promptly when cancelled, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn window_desk_session_exits_promptly_on_cancel_without_deadlock() {
+        let (tx, _rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let wake = Arc::new(|| {});
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let mut desk = WindowDesk {
+            tx: &tx,
+            cancel: &cancel,
+            wake: wake.as_ref(),
+        };
+        desk.session(Box::new(|_| {}));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "WindowDesk::session should exit promptly when cancelled, took {:?}",
+            started.elapsed()
+        );
+    }
 }

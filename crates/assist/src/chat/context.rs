@@ -485,9 +485,29 @@ fn json_string_bytes(text: &str) -> usize {
     })
 }
 
-/// Replace earlier duplicate `describe` replies when the exact same static
-/// schema query appears again later in `history`, avoiding double-paying
-/// prompt tokens for repeated schema reads.
+/// Canonical key for a `describe` tool input so identical schema requests match
+/// regardless of JSON object key order.
+fn canonical_describe_key(input: &Value) -> String {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut pairs: Vec<(&String, &Value)> = map.iter().collect();
+                pairs.sort_by_key(|(a, _)| *a);
+                let mut out = Map::new();
+                for (k, v) in pairs {
+                    out.insert(k.clone(), canonical(v));
+                }
+                Value::Object(out)
+            }
+            Value::Array(list) => Value::Array(list.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    canonical(input).to_string()
+}
+
+/// Replace earlier duplicate `describe` replies when the same canonical schema
+/// query appears again later in `history`, regardless of JSON key order.
 fn dedup_repeated_describes(history: &mut [Message]) -> usize {
     let mut describe_keys: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -500,7 +520,7 @@ fn dedup_repeated_describes(history: &mut [Message]) -> usize {
             } = part
                 && name == "describe"
             {
-                let key = input.to_string();
+                let key = canonical_describe_key(input);
                 describe_keys.insert(id.clone(), key.clone());
                 last_for_key.insert(key, id.clone());
             }
@@ -1027,3 +1047,68 @@ pub fn summarise(
 #[cfg(test)]
 #[path = "context_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dedup_describes_preserves_first_prefix_reply_and_stubs_later_duplicates() {
+        let mut history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![Part::ToolCall {
+                    id: "c1".into(),
+                    name: "describe".into(),
+                    input: json!({"name": "plan.area_add", "detail": "full"}),
+                    replay: None,
+                    malformed: None,
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![Part::ToolResult {
+                    call_id: "c1".into(),
+                    text: "{\"schema\":\"first-full-schema\"}".into(),
+                    error: false,
+                    images: Vec::new(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![Part::ToolCall {
+                    id: "c2".into(),
+                    name: "describe".into(),
+                    // Same fields in different key order
+                    input: json!({"detail": "full", "name": "plan.area_add"}),
+                    replay: None,
+                    malformed: None,
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![Part::ToolResult {
+                    call_id: "c2".into(),
+                    text: "{\"schema\":\"second-duplicate-schema\"}".into(),
+                    error: false,
+                    images: Vec::new(),
+                }],
+            },
+        ];
+        let cleared = dedup_repeated_describes(&mut history);
+        assert_eq!(cleared, 1);
+        // Earlier duplicate with different JSON key order is cleared.
+        let Part::ToolResult { text: first, .. } = &history[1].content[0] else {
+            assert_eq!("tool result", "other");
+            return;
+        };
+        assert!(first.starts_with(STUB), "expected stub, got {first}");
+        // Latest reply stays verbatim.
+        let Part::ToolResult { text: second, .. } = &history[3].content[0] else {
+            assert_eq!("tool result", "other");
+            return;
+        };
+        assert_eq!(second, "{\"schema\":\"second-duplicate-schema\"}");
+    }
+}

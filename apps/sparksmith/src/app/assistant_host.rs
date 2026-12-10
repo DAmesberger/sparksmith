@@ -433,6 +433,163 @@ impl App {
             .map(std::path::Path::to_path_buf)
     }
 
+    /// Unified, instant Stop handler called by `Action::Stop`, `CardAction::Stop`,
+    /// `RunAction::Stop`, and top-bar `stop_work()`. Cancels every active LLM turn,
+    /// workflow run, SparkRoute worker, EngineWorker job, generator wait, and
+    /// held dialog request, transitioning the UI immediately to `State::Stopping`.
+    pub(super) fn abort_all_assistant_work(&mut self) {
+        self.autoroute.cancel();
+        self.engine_worker.cancel_assistant();
+        self.preparing = None;
+        self.generators.stop_chat();
+        self.files.cancel_run_new();
+        self.files.cancel_run_save();
+        self.assistant.stop();
+        self.assistant.conversation.active_checkpoint = None;
+        self.assistant.conversation.last_stop_reason = Some("user_stop".to_owned());
+        if self.assistant.job.is_some() || self.assistant.run.is_some() {
+            self.assistant.conversation.state = State::Stopping;
+        } else {
+            self.assistant.conversation.state = State::Stopped;
+        }
+    }
+
+    /// Trigger an asynchronous `GET /v1/account/ai` balance refresh off the UI
+    /// thread whenever signed into a Sparksmith account.
+    pub(super) fn refresh_ai_balance(&mut self, ctx: &egui::Context) {
+        if self.signed_in_handle().is_none() || self.ai_balance_rx.is_some() {
+            return;
+        }
+        let registry_url = self.sources.registry_setting().url;
+        let fetcher = self.settings_window.ai.account_fetcher();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name("assistant-balance".into())
+            .spawn(move || {
+                let res = fetcher(&registry_url, sparksmith_assist::http::Silence::default());
+                let _ = tx.send(res);
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.ai_balance_rx = Some(rx);
+            self.assistant.balance_loading = true;
+            self.assistant.balance_error = None;
+        }
+    }
+
+    /// Poll background `GET /v1/account/ai` refreshes and keep the assistant's
+    /// active provider & balance header state synchronized without hitting the
+    /// OS keychain on every frame.
+    pub(super) fn poll_ai_balance(&mut self, ctx: &egui::Context) {
+        let handle = self.signed_in_handle();
+        let signed_in = handle.is_some();
+        let sign_in_changed = self.assistant.signed_in != signed_in;
+        self.assistant.signed_in = signed_in;
+        if sign_in_changed {
+            self.assistant.setup_checked = false;
+            if !signed_in {
+                self.ai_balance_rx = None;
+                self.ai_balance_loaded_for = None;
+                self.assistant.account_ai = None;
+                self.assistant.balance_loading = false;
+                self.assistant.balance_error = None;
+                sparksmith_assist::model::keys::clear_keychain_cache();
+            }
+        }
+        if let Some(h) = handle.as_ref()
+            && self.ai_balance_loaded_for.as_deref() != Some(h.as_str())
+            && self.ai_balance_rx.is_none()
+        {
+            self.ai_balance_loaded_for = Some(h.clone());
+            self.refresh_ai_balance(ctx);
+        }
+        if let Some(rx) = &self.ai_balance_rx {
+            match rx.try_recv() {
+                Ok(Ok(ai)) => {
+                    self.assistant.account_ai = Some(ai);
+                    self.assistant.balance_loading = false;
+                    self.assistant.balance_error = None;
+                    self.ai_balance_rx = None;
+                }
+                Ok(Err(why)) => {
+                    self.assistant.balance_loading = false;
+                    self.assistant.balance_error = Some(why);
+                    self.ai_balance_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.assistant.balance_loading = false;
+                    self.ai_balance_rx = None;
+                }
+            }
+        }
+    }
+
+    /// Explicitly switch the user's configured AI connection to Sparksmith AI.
+    fn switch_to_sparksmith_ai(&mut self, ctx: &egui::Context) {
+        let switched = ai_settings(self.settings_window.ai.config_dir()).and_then(
+            |(settings, shipped, path)| {
+                let next = super::settings_ai::select_sparksmith_account_in(&settings, &shipped)
+                    .ok_or_else(|| "Sparksmith AI preset not found".to_owned())?;
+                ai::write(&path, &next).map_err(|e| e.to_string())
+            },
+        );
+        match switched {
+            Ok(()) => {
+                self.assistant.active_is_sparksmith = true;
+                self.assistant.active_provider_label = Some("Sparksmith AI".to_owned());
+                self.assistant.conversation.provider = Some(Provider::SparksmithAccount);
+                self.assistant.setup_checked = false;
+                self.refresh_ai_balance(ctx);
+                self.say(Level::Ok, "Switched active AI provider to Sparksmith AI");
+            }
+            Err(why) => {
+                self.say(
+                    Level::Warning,
+                    format!("Could not switch to Sparksmith AI: {why}"),
+                );
+            }
+        }
+    }
+
+    /// Update active provider labels on [`Assistant`] when setup is checked.
+    fn sync_active_provider_badge(&mut self) {
+        if let Some(model) = &self.assistant.model {
+            let is_ss = model.profile.provider == Provider::SparksmithAccount;
+            self.assistant.active_is_sparksmith = is_ss;
+            self.assistant.active_provider_label = Some(if is_ss {
+                "Sparksmith AI".to_owned()
+            } else {
+                model.profile.provider.label().to_owned()
+            });
+            return;
+        }
+        let page = &self.settings_window.ai;
+        let registry_url = self.sources.registry_setting().url;
+        if let Ok((settings, ..)) = ai_settings(page.config_dir())
+            && let Some(setting) =
+                super::settings_ai::effective_run_endpoint(&settings, page.keyring(), &registry_url)
+        {
+            let is_ss = setting.provider == sparksmith_assist::settings::Wire::SparksmithAccount;
+            self.assistant.active_is_sparksmith = is_ss;
+            self.assistant.active_provider_label = Some(if is_ss {
+                "Sparksmith AI".to_owned()
+            } else if setting.endpoint().is_ok_and(|e| e.is_loopback()) {
+                format!("Local · {}", setting.name)
+            } else {
+                setting.name.clone()
+            });
+            if is_ss {
+                self.assistant.conversation.provider = Some(Provider::SparksmithAccount);
+            }
+        } else {
+            self.assistant.active_is_sparksmith = false;
+            self.assistant.active_provider_label = None;
+        }
+    }
+
     /// Whether a model is connected, looked at once when the chat opens and
     /// again when Settings › AI saves a connection: the chat says "No model
     /// connected" with Connect a model… before a message is typed, and is
@@ -446,10 +603,14 @@ impl App {
         {
             self.assistant.setup_checked = false;
         }
-        if self.assistant.setup_checked || self.assistant.model.is_some() {
+        if self.assistant.setup_checked {
             return;
         }
         self.assistant.setup_checked = true;
+        self.sync_active_provider_badge();
+        if self.assistant.model.is_some() {
+            return;
+        }
         let state = &mut self.assistant.conversation.state;
         if !matches!(state, State::Idle | State::NotSetUp(_)) {
             return;
@@ -477,12 +638,56 @@ impl App {
     fn assistant_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Send => self.assistant_send(ctx),
-            Action::Stop => {
-                self.autoroute.cancel();
-                self.generators.stop_chat();
-                self.files.cancel_run_new();
-                self.files.cancel_run_save();
-                self.assistant.stop();
+            Action::Stop => self.abort_all_assistant_work(),
+            Action::Pause => {
+                if let Some(job) = &self.assistant.job {
+                    job.set_paused(true);
+                    self.assistant.conversation.state = State::Paused;
+                    self.assistant.conversation.last_stop_reason = Some("user_paused".to_owned());
+                } else if let Some(run) = &self.assistant.run {
+                    run.set_paused(true);
+                    self.assistant.conversation.state = State::Paused;
+                    self.assistant.conversation.last_stop_reason = Some("user_paused".to_owned());
+                }
+            }
+            Action::Resume => {
+                if let Some(job) = &self.assistant.job {
+                    job.set_paused(false);
+                    self.assistant.conversation.state = State::Running;
+                } else if let Some(run) = &self.assistant.run {
+                    run.set_paused(false);
+                    if self.assistant.conversation.active_checkpoint.is_none() {
+                        self.assistant.conversation.state = State::Running;
+                    }
+                }
+            }
+            Action::Steer => self.assistant_steer(),
+            Action::SetMode(mode) => {
+                self.assistant.conversation.mode = mode;
+                if let Some(run) = &self.assistant.run {
+                    run.set_guided(mode.is_guided());
+                    if !mode.is_guided()
+                        && self
+                            .assistant
+                            .conversation
+                            .active_checkpoint
+                            .take()
+                            .is_some()
+                    {
+                        self.assistant.conversation.state = State::Running;
+                    }
+                }
+            }
+            Action::ContinueCheckpoint => {
+                self.continue_active_checkpoint(None);
+            }
+            Action::SwitchToSparksmithAi => self.switch_to_sparksmith_ai(ctx),
+            Action::RefreshBalance => self.refresh_ai_balance(ctx),
+            Action::OpenAccountTopUp => {
+                self.settings_window.ai.focus_connection();
+                if !self.settings_window.is_open() {
+                    self.settings_window.toggle();
+                }
             }
             Action::Answer { id, allow } => self.assistant_answer(ctx, id, allow),
             Action::Show(id) => self.assistant_show(id),
@@ -680,6 +885,7 @@ impl App {
                 "The person skipped the mechanical anchor lock checkpoint; continue to placement."
                     .into(),
             );
+            self.continue_active_checkpoint(Some(json!({"action": "skip_anchor_lock"})));
             return;
         }
         let mut ops = Vec::new();
@@ -719,6 +925,10 @@ impl App {
                 self.assistant.notes.push(format!(
                     "Anchor lock checkpoint completed ({status}). Proceed to placement."
                 ));
+                self.continue_active_checkpoint(Some(json!({
+                    "action": "anchor_lock",
+                    "locked_count": locked_count,
+                })));
             }
             Err(why) => {
                 self.say(Level::Warning, format!("Anchor lock refused: {why}"));
@@ -765,7 +975,7 @@ impl App {
                         verb.to_owned(),
                         json!({
                             "instance": part.instance,
-                            "position": {"x": x_mm, "y": y_mm},
+                            "position": [x_mm, y_mm],
                             "rotation_deg": part.rotation.to_degrees_f64(),
                             "layer": part.side,
                         }),
@@ -791,6 +1001,10 @@ impl App {
                 self.assistant.notes.push(format!(
                     "The person applied placement {label} ({status}). Proceed to autorouting."
                 ));
+                self.continue_active_checkpoint(Some(json!({
+                    "action": "placement_apply",
+                    "option": label,
+                })));
             }
             Err(why) => {
                 self.say(Level::Warning, format!("Placement {label} refused: {why}"));
@@ -882,6 +1096,7 @@ impl App {
                     "The person applied the staged routing repair via plan.decide; re-route affected nets and verify."
                         .into(),
                 );
+                self.continue_active_checkpoint(Some(json!({"action": "repair_applied"})));
             }
             Err(why) => {
                 self.say(Level::Warning, format!("Apply repair refused: {why}"));
@@ -891,34 +1106,24 @@ impl App {
 
     fn mission_visual_refresh(&mut self, ctx: &egui::Context, card_id: u64) {
         if sparksmith_automation::session::metadata::find("view.render_snapshot").is_some() {
-            match self.run_mission_front_door(
-                "Render visual critique snapshot",
-                vec![(
-                    "view.render_snapshot".to_owned(),
-                    json!({"workspace": "pcb", "mode": "3d"}),
-                )],
+            let params = sparksmith_automation::view::SnapshotParams {
+                workspace: sparksmith_automation::view::SnapshotWorkspace::Pcb,
+                mode: Some(sparksmith_automation::view::SnapshotMode::ThreeD),
+                camera: None,
+                width_px: None,
+                height_px: None,
+            };
+            if self.engine_worker.start_snapshot(
+                ctx.clone(),
+                self.engine.opening(),
+                card_id,
+                self.engine.project().clone(),
+                params,
             ) {
-                Ok(replies) => {
-                    let snapshot = replies
-                        .first()
-                        .and_then(|res| decode_snapshot_texture(ctx, card_id, res));
-                    if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id)
-                    {
-                        if snapshot.is_some() {
-                            card.snapshot = snapshot;
-                        }
-                        card.snapshot_caption = "Snapshot refreshed (3D PCB view).".into();
-                    }
-                    self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
-                    self.assistant.notes.push(
-                        "Visual critique snapshot refreshed via view.render_snapshot.".into(),
-                    );
-                    return;
+                if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
+                    card.snapshot_caption = "Rendering 3D PCB snapshot\u{2026}".into();
                 }
-                Err(why) => {
-                    self.say(Level::Warning, format!("Snapshot render refused: {why}"));
-                    return;
-                }
+                return;
             }
         }
         self.assistant
@@ -1128,7 +1333,12 @@ impl App {
                         } else {
                             format!("{short_notes} short note(s)")
                         };
-                        let placements = opt["plan"]["placements"].clone();
+                        let placements = opt["plan"]
+                            .get("placed")
+                            .filter(|v| !v.is_null())
+                            .or_else(|| opt["plan"].get("placements"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
                         crate::assistant::PlacementOption {
                             label,
                             title,
@@ -1342,6 +1552,52 @@ impl App {
         self.assistant.conversation.state = State::Running;
     }
 
+    /// Deliver a mid-run steering message from the composer into the active
+    /// chat turn or workflow run without aborting it.
+    fn assistant_steer(&mut self) {
+        let text = self.assistant.composer.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let delivered = if let Some(job) = &self.assistant.job {
+            job.steer(text.clone())
+        } else if let Some(run) = &self.assistant.run {
+            self.assistant.conversation.active_checkpoint = None;
+            run.steer(text.clone())
+        } else {
+            false
+        };
+        if delivered {
+            self.assistant.composer.clear();
+            self.assistant.conversation.push(Item::You {
+                text,
+                context: "Steered mid-run".to_owned(),
+                attachments: Vec::new(),
+            });
+            self.assistant.conversation.state = State::Running;
+            self.assistant.follow = true;
+        }
+    }
+
+    /// Unblock an active Guided-mode checkpoint gate with an optional structured decision.
+    fn continue_active_checkpoint(&mut self, decision: Option<Value>) {
+        let Some((step, _)) = self.assistant.conversation.active_checkpoint.take() else {
+            return;
+        };
+        if let Some(run) = &self.assistant.run {
+            let answer = match decision {
+                Some(val) => {
+                    sparksmith_assist::workflow::control::ControlAnswer::CheckpointDecision {
+                        decision: val,
+                    }
+                }
+                None => sparksmith_assist::workflow::control::ControlAnswer::Resume,
+            };
+            let _ = run.answers.send((step, answer));
+            self.assistant.conversation.state = State::Running;
+        }
+    }
+
     /// Send the composer's message: read what the window shows, open the
     /// message's turn and start the model on it. While a question card
     /// waits, the message answers it in the person's own words instead.
@@ -1485,11 +1741,24 @@ impl App {
         self.assistant.conversation.harness_turn =
             self.assistant.conversation.harness_turn.saturating_add(1);
         self.assistant.conversation.last_turn_undone = false;
+        let extended_telemetry = !self.assistant.conversation.locked_sovereign
+            && ai_settings(self.settings_window.ai.config_dir())
+                .is_ok_and(|(s, ..)| s.extended_telemetry);
+        let prev_stop_reason = self.assistant.conversation.last_stop_reason.take();
         config.harness = sparksmith_assist::model::HarnessHeaders {
             run_id: Some(self.assistant.conversation.harness_run_id.clone()),
             turn: Some(self.assistant.conversation.harness_turn),
             app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             outcome: prev_outcome,
+            autonomy: Some(
+                self.assistant
+                    .conversation
+                    .mode
+                    .autonomy_header()
+                    .to_owned(),
+            ),
+            extended_telemetry,
+            stop_reason: extended_telemetry.then_some(prev_stop_reason).flatten(),
         };
         self.assistant.turn = Some(OpenTurn::new(turn, label, &self.engine));
         // The message's files: attached to the conversation (a workflow's
@@ -1530,6 +1799,7 @@ impl App {
         ) {
             Ok(job) => self.assistant.job = Some(job),
             Err(why) => self.finish_turn(
+                ctx,
                 Outcome {
                     end: End::Failed(why),
                     usage: Default::default(),
@@ -1540,15 +1810,21 @@ impl App {
     }
 
     /// What the turn running sent since the last frame: its events, its
-    /// tool calls and its end.
+    /// tool calls and its end. Bounded by a 4 ms wall-clock frame budget so
+    /// panning, panel dragging, and Stop clicks stay responsive at 60 FPS.
     pub(super) fn serve_assistant(&mut self, ctx: &egui::Context) {
+        let started = std::time::Instant::now();
         for _ in 0..PER_FRAME {
-            if self.assistant.held.is_some() || self.autoroute.is_assistant_running() {
+            if self.assistant.held.is_some()
+                || self.autoroute.is_assistant_running()
+                || self.engine_worker.is_assistant_running()
+            {
                 return;
             }
             let Some(job) = &self.assistant.job else {
                 return;
             };
+            let cancelled = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
             let message = match job.rx.try_recv() {
                 Ok(message) => message,
                 Err(TryRecvError::Empty) => return,
@@ -1561,9 +1837,29 @@ impl App {
                 },
             };
             match message {
-                FromTurn::Event(event) => self.assistant.conversation.apply(event),
-                FromTurn::Tool(request) => self.run_chat_call(ctx, request, false),
-                FromTurn::Done { outcome, history } => self.finish_turn(outcome, history),
+                FromTurn::Event(event) => {
+                    if !cancelled {
+                        self.assistant.conversation.apply(event);
+                    }
+                }
+                FromTurn::Tool(request) => {
+                    if cancelled {
+                        let _ = request.reply.send(Called::refused(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "chat.stopped",
+                                "message": "Not run: the person stopped the turn. Nothing was changed."
+                            }
+                        })));
+                    } else {
+                        self.run_chat_call(ctx, request, false);
+                    }
+                }
+                FromTurn::Done { outcome, history } => self.finish_turn(ctx, outcome, history),
+            }
+            if started.elapsed() >= crate::engine_worker::FRAME_DRAIN_BUDGET {
+                ctx.request_repaint();
+                return;
             }
         }
         // More are waiting: answer them next frame.
@@ -1577,7 +1873,7 @@ impl App {
     pub(super) fn run_chat_call(
         &mut self,
         ctx: &egui::Context,
-        request: ToolRequest,
+        mut request: ToolRequest,
         allowed: bool,
     ) {
         let (chat_grant, reach) = match self.chat_grant() {
@@ -1656,7 +1952,7 @@ impl App {
         unasked.extend(self.assistant.allowed_session.iter().cloned());
         let mut asker = ChatAsker {
             allowed,
-            unasked,
+            unasked: unasked.clone(),
             permissions,
             question: None,
         };
@@ -1706,8 +2002,72 @@ impl App {
             }
         }
         self.mirror_sources();
-        if request.run.is_none() {
-            self.sync_chat_documents(&shown);
+        if request.run.is_none()
+            && let Some((pdfs, caps)) = self.unprepared_chat_documents(&shown)
+        {
+            match self
+                .engine_worker
+                .start_prepare_docs(ctx.clone(), pdfs, caps, request, allowed)
+            {
+                Ok(()) => return,
+                Err(req) => request = *req,
+            }
+        }
+        // Offload heavy assistant/workflow operations onto the background
+        // `EngineWorker` thread whenever no interactive permission Ask is
+        // pending, keeping the UI frame budget strictly under 4 ms.
+        let heavy = crate::engine_worker::is_heavy_tool_request(&request);
+        let heavy_allowed_without_ask = if heavy {
+            let entries = crate::engine_worker::request_entries(&request);
+            let all_unasked =
+                !entries.is_empty() && entries.iter().all(|e| unasked.iter().any(|u| u == e));
+            let has_ask_class = entries.iter().any(|e| {
+                sparksmith_automation::session::metadata::find(e)
+                    .is_some_and(|m| m.class == sparksmith_core::Class::Ask)
+            });
+            let has_edit_class = entries.iter().any(|e| {
+                sparksmith_automation::session::metadata::find(e)
+                    .is_some_and(|m| m.class == sparksmith_core::Class::Edit)
+            });
+            let has_show_class = entries.iter().any(|e| {
+                sparksmith_automation::session::metadata::find(e)
+                    .is_some_and(|m| m.class == sparksmith_core::Class::Show)
+            });
+            allowed
+                || all_unasked
+                || ((!has_ask_class || permissions.files == Rule::Always)
+                    && (!has_edit_class || permissions.edits == Rule::Always)
+                    && (!has_show_class || permissions.view == Rule::Always))
+        } else {
+            false
+        };
+        if heavy
+            && heavy_allowed_without_ask
+            && !self.engine_worker.is_assistant_running()
+            && !self.assistant.session.has_staged_autoroute(rev_now)
+        {
+            let turn_label = if request.run.is_none() {
+                self.assistant.turn.as_ref().map(|t| t.label.clone())
+            } else {
+                None
+            };
+            let spec = crate::engine_worker::ToolJobSpec {
+                opening: self.engine.opening(),
+                base_revision: rev_now,
+                base_document: self.engine.document().clone(),
+                fork: self.engine.fork(),
+                host: host.clone(),
+                grant: grant.clone(),
+                turn_label,
+                unasked: unasked.clone(),
+                always_edits: permissions.edits == Rule::Always,
+                always_files: permissions.files == Rule::Always,
+                always_view: permissions.view == Rule::Always,
+                request,
+                allowed,
+            };
+            let _ = self.engine_worker.start_tool(ctx.clone(), spec);
+            return;
         }
         let from = (self.engine.revision(), self.engine.document().clone());
         let _ = self.generators.take_met();
@@ -1808,7 +2168,8 @@ impl App {
         // Surface interactive Mission-Control cards automatically from key
         // build-board / plan-and-route tool replies.
         if reply.envelope["ok"] == true {
-            self.surface_mission_card(ctx, &request.verb, &reply.envelope["result"]);
+            let entry_name = crate::engine_worker::primary_entry(&request);
+            self.surface_mission_card(ctx, entry_name, &reply.envelope["result"]);
         }
         // Auto-follow the workspace the assistant is actively editing when
         // moving the person's view is allowed without asking (default), so
@@ -1859,12 +2220,18 @@ impl App {
         }
     }
 
-    /// Prepare PDF files attached in the conversation on the chat session
-    /// lazily when main chat reads a datasheet (`assist.document_text` or
-    /// `assist.document_page`), so `@file.pdf` works directly in chat.
-    fn sync_chat_documents(&mut self, entry: &str) {
+    /// Returns attached PDFs and capabilities when chat is about to read a
+    /// datasheet that has not yet been prepared on the session (so `EngineWorker`
+    /// can prepare them off the UI thread).
+    fn unprepared_chat_documents(
+        &self,
+        entry: &str,
+    ) -> Option<(
+        Vec<std::path::PathBuf>,
+        sparksmith_assist::model::Capabilities,
+    )> {
         if entry != "assist.document_text" && entry != "assist.document_page" {
-            return;
+            return None;
         }
         let pdfs: Vec<std::path::PathBuf> = self
             .workflow_cards
@@ -1878,17 +2245,9 @@ impl App {
             })
             .cloned()
             .collect();
-        if pdfs.is_empty() {
-            return;
+        if pdfs.is_empty() || self.assistant.attached_docs == pdfs {
+            return None;
         }
-        if self.assistant.attached_docs == pdfs {
-            return;
-        }
-        let sheets: Vec<sparksmith_assist::Datasheet> = pdfs
-            .iter()
-            .cloned()
-            .map(sparksmith_assist::Datasheet::File)
-            .collect();
         let caps =
             self.assistant
                 .capabilities
@@ -1901,11 +2260,234 @@ impl App {
                     server_fallback: false,
                     context_tokens: 128_000,
                 });
-        if let Ok(prepared) = sparksmith_assist::documents::prepare(&sheets, &caps) {
-            self.assistant
-                .session
-                .attach_documents(Some(Box::new(prepared.pages)));
-            self.assistant.attached_docs = pdfs;
+        Some((pdfs, caps))
+    }
+
+    /// Poll all completed background [`crate::engine_worker::EngineWorker`]
+    /// jobs and commit / deliver replies on the UI thread without stalling.
+    pub(super) fn poll_engine_worker(&mut self, ctx: &egui::Context) {
+        if let Some(docs) = self.engine_worker.poll_docs() {
+            if docs.cancelled {
+                let _ = docs.request.reply.send(Called::refused(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "chat.stopped",
+                        "message": "Not run: the person stopped the turn. Nothing was changed."
+                    }
+                })));
+            } else {
+                if let Ok(prepared) = docs.prepared {
+                    self.assistant
+                        .session
+                        .attach_documents(Some(Box::new(prepared.pages)));
+                    self.assistant.attached_docs = docs.pdfs;
+                }
+                self.run_chat_call(ctx, docs.request, docs.allowed);
+            }
+        }
+
+        if let Some(done) = self.engine_worker.poll_tool() {
+            let cancelled = done.cancelled
+                || self
+                    .assistant
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| j.cancel.load(std::sync::atomic::Ordering::Relaxed))
+                || self
+                    .assistant
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            if cancelled || self.engine.opening() != done.opening {
+                let _ = done.request.reply.send(Called::refused(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "chat.stopped",
+                        "message": "Not run: the person stopped the turn. Nothing was changed."
+                    }
+                })));
+            } else if let Some(built) = done.built {
+                let rev_now = self.engine.revision();
+                if rev_now != done.base_revision {
+                    let _ = done.request.reply.send(Called {
+                        envelope: crate::engine_worker::stale_envelope(
+                            &done.entry,
+                            done.base_revision,
+                            rev_now,
+                        ),
+                        before: rev_now,
+                        after: rev_now,
+                    });
+                } else {
+                    let from = (done.base_revision, done.base_document);
+                    let grouped = done
+                        .turn_label
+                        .as_deref()
+                        .is_some_and(|label| self.engine.begin_group(label).is_ok());
+                    let adopted = self
+                        .engine
+                        .adopt_built(done.base_revision, built, done.title);
+                    if grouped {
+                        let _ = self.engine.end_group();
+                    }
+                    match adopted {
+                        Ok(()) => {
+                            let after = self.engine.revision();
+                            // Surface newly recorded floorplan proposals inline.
+                            let before_ids: std::collections::BTreeSet<sparksmith_core::Id> = from
+                                .1
+                                .project
+                                .floorplan
+                                .proposals
+                                .iter()
+                                .map(|p| p.id)
+                                .collect();
+                            let new_ids: Vec<sparksmith_core::Id> = self
+                                .engine
+                                .project()
+                                .floorplan
+                                .proposals
+                                .iter()
+                                .filter(|p| !before_ids.contains(&p.id))
+                                .map(|p| p.id)
+                                .collect();
+                            for id in new_ids {
+                                self.assistant.conversation.push(Item::Proposal(id));
+                                self.assistant.follow = true;
+                            }
+                            if done.called.envelope["ok"] == true {
+                                self.surface_mission_card(
+                                    ctx,
+                                    &done.entry,
+                                    &done.called.envelope["result"],
+                                );
+                            }
+                            let auto_follow = self
+                                .assistant
+                                .permissions
+                                .is_none_or(|p| p.view == Rule::Always);
+                            if auto_follow {
+                                self.follow_assistant_edit(&from.1.project);
+                            }
+                            if done.request.run.is_none()
+                                && let Some(turn) = self.assistant.turn.as_mut()
+                            {
+                                turn.called(from, &self.engine);
+                            }
+                            self.file_changes(done.file_changes, true);
+                            let _ = done.request.reply.send(Called {
+                                envelope: done.called.envelope,
+                                before: done.base_revision,
+                                after,
+                            });
+                        }
+                        Err(err) => {
+                            let rev = self.engine.revision();
+                            let _ = done.request.reply.send(Called::refused(json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "engine.commit_failed",
+                                    "message": err.to_string(),
+                                }
+                            })));
+                            let _ = rev;
+                        }
+                    }
+                }
+            } else {
+                if done.called.envelope["ok"] == true {
+                    self.surface_mission_card(ctx, &done.entry, &done.called.envelope["result"]);
+                }
+                self.file_changes(done.file_changes, true);
+                let _ = done.request.reply.send(done.called);
+            }
+        }
+
+        if let Some(live_done) = self.engine_worker.poll_live()
+            && !live_done.cancelled
+            && self.engine.opening() == live_done.opening
+        {
+            if let Some(built) = live_done.built {
+                let rev_now = self.engine.revision();
+                if rev_now != live_done.base_revision {
+                    let _ = live_done
+                        .request
+                        .reply
+                        .send(crate::engine_worker::stale_envelope(
+                            live_done.subject,
+                            live_done.base_revision,
+                            rev_now,
+                        ));
+                } else if self
+                    .engine
+                    .adopt_built(live_done.base_revision, built, "AI assistant edit")
+                    .is_ok()
+                {
+                    self.file_changes(live_done.file_changes, false);
+                    let _ = live_done.request.reply.send(live_done.reply);
+                    self.finish_live_edit_toast(live_done.subject);
+                } else {
+                    let _ = live_done.request.reply.send(live_done.reply);
+                }
+            } else {
+                self.file_changes(live_done.file_changes, false);
+                let _ = live_done.request.reply.send(live_done.reply);
+            }
+        }
+
+        for diff in self.engine_worker.poll_turn_diffs() {
+            if diff.opening != self.engine.opening() {
+                continue;
+            }
+            let mut card = summary_card_from_parts(
+                diff.summary_id,
+                diff.turn_label,
+                diff.before,
+                diff.after,
+                diff.steps,
+                &diff.own_diff,
+                &diff.outcome,
+                &self.engine,
+            );
+            card.others = change_lines(&diff.others_diff, &self.engine).0;
+            self.assistant.conversation.last_ai_revision =
+                (card.after != card.before).then_some(card.after);
+            self.assistant.conversation.ended(card, &diff.outcome.end);
+        }
+
+        if let Some(snap) = self.engine_worker.poll_snapshot()
+            && snap.opening == self.engine.opening()
+        {
+            match snap.outcome {
+                Ok(reply) => {
+                    let value = serde_json::to_value(&reply).unwrap_or_default();
+                    let texture = decode_snapshot_texture(ctx, snap.card_id, &value);
+                    if let Some(card) = self
+                        .assistant
+                        .conversation
+                        .visual_critique_fab_mut(snap.card_id)
+                    {
+                        if texture.is_some() {
+                            card.snapshot = texture;
+                        }
+                        card.snapshot_caption = "Snapshot refreshed (3D PCB view).".into();
+                    }
+                    self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
+                    self.assistant.notes.push(
+                        "Visual critique snapshot refreshed via view.render_snapshot.".into(),
+                    );
+                }
+                Err(why) => {
+                    if let Some(card) = self
+                        .assistant
+                        .conversation
+                        .visual_critique_fab_mut(snap.card_id)
+                    {
+                        card.snapshot_caption = format!("Snapshot failed: {why}");
+                    }
+                    self.say(Level::Warning, format!("Snapshot render refused: {why}"));
+                }
+            }
         }
     }
 
@@ -2087,8 +2669,9 @@ impl App {
         }
     }
 
-    /// The turn ended: close it, and add its summary card.
-    fn finish_turn(&mut self, outcome: Outcome, history: Vec<Message>) {
+    /// The turn ended: close it, and add its summary card (computing heavy
+    /// document diffs off the UI thread so ending or stopping never stalls).
+    fn finish_turn(&mut self, ctx: &egui::Context, outcome: Outcome, history: Vec<Message>) {
         self.assistant.job = None;
         self.assistant.held = None;
         if let Some(asking) = self.assistant.asking.take()
@@ -2118,19 +2701,58 @@ impl App {
         // The turn's own calls' changes, and others' made meanwhile apart
         // from them, each stretch compared on its own.
         turn.caught_up(self.engine.revision(), self.engine.document());
-        let settings = *self.engine.check_settings();
-        let delta = |spans: &[(sparksmith_core::Document, sparksmith_core::Document)]| {
-            aggregate(spans.iter().filter_map(|(before, after)| {
-                sparksmith_automation::session::difference(before, after, &settings).ok()
-            }))
-        };
-        let (own, others) = (delta(&turn.own), delta(&turn.others));
+        self.assistant.conversation.last_stop_reason = Some(match &outcome.end {
+            End::Answered => "converged".to_owned(),
+            End::Stopped => "user_stop".to_owned(),
+            End::Limit { hit, .. } => match hit {
+                sparksmith_assist::chat::Hit::Time | sparksmith_assist::chat::Hit::Silence => {
+                    "timeout".to_owned()
+                }
+                _ => "max_steps".to_owned(),
+            },
+            End::CutOff(_) | End::Declined(_) | End::Failed(_) => "error".to_owned(),
+        });
         let id = self.assistant.conversation.next_id();
-        let mut card = summary_card(id, &turn, &own, &outcome, &self.engine);
-        card.others = change_lines(&others, &self.engine).0;
-        self.assistant.conversation.last_ai_revision =
-            (card.after != card.before).then_some(card.after);
-        self.assistant.conversation.ended(card, &outcome.end);
+        if turn.own.is_empty() && turn.others.is_empty() {
+            let card = summary_card_from_parts(
+                id,
+                turn.label,
+                turn.revision,
+                self.engine.revision(),
+                0,
+                &Value::Null,
+                &outcome,
+                &self.engine,
+            );
+            self.assistant.conversation.last_ai_revision = None;
+            self.assistant.conversation.ended(card, &outcome.end);
+        } else {
+            // Immediately settle visible conversation state while diff runs off-thread.
+            self.assistant.conversation.state = match &outcome.end {
+                End::Answered => State::Idle,
+                End::Stopped => State::Stopped,
+                End::Limit { .. } => State::Idle,
+                other => State::Error(other.to_string()),
+            };
+            let settings = *self.engine.check_settings();
+            let after = self.engine.revision();
+            if !self.engine_worker.start_turn_diff(
+                ctx.clone(),
+                self.engine.opening(),
+                id,
+                turn.own,
+                turn.others,
+                settings,
+                turn.label,
+                turn.revision,
+                after,
+                outcome,
+            ) {
+                self.assistant.conversation.state = State::Idle;
+            }
+        }
+        // Refresh Sparksmith AI balance after every completed turn when signed in.
+        self.refresh_ai_balance(ctx);
     }
 
     /// Select what the turn of summary `id` changed, as the person.
@@ -2162,11 +2784,15 @@ impl App {
     }
 }
 
-/// The summary card of `turn`, which ended with `outcome`, from what
-/// `difference` found its own calls changed.
-fn summary_card(
+/// The summary card of a completed turn, from what `difference` found its own
+/// calls changed.
+#[allow(clippy::too_many_arguments)]
+fn summary_card_from_parts(
     id: u64,
-    turn: &OpenTurn,
+    label: String,
+    before: u64,
+    after: u64,
+    steps: usize,
     difference: &Value,
     outcome: &Outcome,
     engine: &sparksmith_core::Engine,
@@ -2186,7 +2812,7 @@ fn summary_card(
     };
     TurnSummary {
         id,
-        label: turn.label.clone(),
+        label,
         changes: lines,
         others: Vec::new(),
         issues_new,
@@ -2196,9 +2822,9 @@ fn summary_card(
             NAMED_ISSUES,
         ),
         usage: outcome.usage,
-        before: turn.revision,
-        after: engine.revision(),
-        steps: turn.own.len(),
+        before,
+        after,
+        steps,
         show,
         end,
         spend: Vec::new(),
@@ -2251,7 +2877,7 @@ fn change_lines(difference: &Value, engine: &sparksmith_core::Engine) -> (Vec<St
 /// One difference from several in order (stretches of a turn): an object
 /// added then changed is added, added then removed is gone, removed then
 /// added is changed; names, fields and findings add up.
-fn aggregate(differences: impl Iterator<Item = Value>) -> Value {
+pub(crate) fn aggregate_differences(differences: impl Iterator<Item = Value>) -> Value {
     #[derive(Clone, Copy, PartialEq)]
     enum Was {
         Added,

@@ -290,6 +290,7 @@ pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, se
                 for anchor in view.anchors {
                     let mut checked = selected.iter().any(|s| s == anchor.id);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_6;
                         let title = if anchor.already_locked { format!("{} (locked)", anchor.label) } else { anchor.label.to_owned() };
                         if checkbox(ui, &title, &mut checked).changed() {
                             if checked {
@@ -300,15 +301,28 @@ pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, se
                                 selected.retain(|s| s != anchor.id);
                             }
                         }
-                        pill(ui, anchor.kind.label(), t.input_fill(), t.form_dim, Some(t.border));
+                        let kind_tag = match anchor.kind {
+                            AnchorKind::Connector => "Connector",
+                            AnchorKind::MountingHole => "Mounting hole",
+                            AnchorKind::BoardEdge => "Edge",
+                            AnchorKind::Keepout => "Keepout",
+                        };
+                        let detail = anchor.detail.trim();
+                        let suffix = if detail.is_empty()
+                            || detail.eq_ignore_ascii_case(kind_tag)
+                            || detail.eq_ignore_ascii_case("board connector")
+                            || detail.eq_ignore_ascii_case("floorplan outline edge")
+                        {
+                            format!("·  {kind_tag}")
+                        } else {
+                            format!("{detail}  ·  {kind_tag}")
+                        };
+                        ui.add(egui::Label::new(RichText::new(suffix).size(t.font_small).color(t.form_dim)).truncate());
                     });
-                    if !anchor.detail.is_empty() {
-                        chat_cards::note(ui, anchor.detail);
-                    }
                 }
             };
             if view.anchors.len() > max_rows {
-                let height = max_rows as f32 * (t.form_checkbox_height + t.space_12);
+                let height = max_rows as f32 * (t.form_checkbox_height + t.space_4);
                 egui::ScrollArea::vertical().id_salt(id.with("anchors")).max_height(height).auto_shrink([false, true]).show(ui, draw_rows);
             } else {
                 draw_rows(ui);

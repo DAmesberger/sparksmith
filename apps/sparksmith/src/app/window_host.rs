@@ -271,58 +271,62 @@ impl WindowHost for Window<'_> {
         engine: &Engine,
         params: &view::SnapshotParams,
     ) -> Result<view::SnapshotReply, Box<Error>> {
-        use base64::Engine as _;
-        let (width_px, height_px) = params.clamped_dimensions();
-        let view_mode = match (params.workspace, params.mode) {
-            (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Layout)) => {
-                crate::viewport::SnapshotViewMode::TopCopper3d
-            }
-            (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
-                crate::viewport::SnapshotViewMode::XRay3d
-            }
-            _ => crate::viewport::SnapshotViewMode::Realistic3d,
-        };
-        let camera = match params.camera {
-            Some(view::SnapshotCamera::Top) => crate::viewport::SnapshotCameraPreset::Top,
-            Some(view::SnapshotCamera::Bottom) => crate::viewport::SnapshotCameraPreset::Bottom,
-            Some(view::SnapshotCamera::Iso) => crate::viewport::SnapshotCameraPreset::Iso,
-            Some(view::SnapshotCamera::Current) | None => match params.mode {
-                Some(view::SnapshotMode::Layout | view::SnapshotMode::Floorplan) => {
-                    crate::viewport::SnapshotCameraPreset::Top
-                }
-                _ => crate::viewport::SnapshotCameraPreset::Iso,
-            },
-        };
-        let png = crate::viewport::capture_snapshot_png(
-            engine.project(),
-            view_mode,
-            camera,
-            width_px,
-            height_px,
-        )
-        .map_err(|why| {
-            Box::new(sparksmith_automation::gate::refusal(
-                "host.unavailable",
-                "view.render_snapshot",
-                &format!("offscreen snapshot render unavailable: {why}"),
-                "Ensure a GPU or software Vulkan adapter is available and retry.",
-            ))
-        })?;
-        let view_label = match (params.workspace, params.mode) {
-            (view::SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
-            (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
-                "pcb:floorplan".to_owned()
-            }
-            (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
-            (view::SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
-        };
-        Ok(view::SnapshotReply {
-            png_base64: base64::engine::general_purpose::STANDARD.encode(png),
-            width_px,
-            height_px,
-            view: view_label,
-        })
+        render_snapshot_offscreen(engine.project(), params)
     }
+}
+
+/// Shared offscreen snapshot renderer called by both [`Window::render_snapshot`]
+/// and the background [`crate::engine_worker::EngineWorker`].
+pub(crate) fn render_snapshot_offscreen(
+    project: &sparksmith_core::Project,
+    params: &view::SnapshotParams,
+) -> Result<view::SnapshotReply, Box<Error>> {
+    use base64::Engine as _;
+    let (width_px, height_px) = params.clamped_dimensions();
+    let view_mode = match (params.workspace, params.mode) {
+        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Layout)) => {
+            crate::viewport::SnapshotViewMode::TopCopper3d
+        }
+        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
+            crate::viewport::SnapshotViewMode::XRay3d
+        }
+        _ => crate::viewport::SnapshotViewMode::Realistic3d,
+    };
+    let camera = match params.camera {
+        Some(view::SnapshotCamera::Top) => crate::viewport::SnapshotCameraPreset::Top,
+        Some(view::SnapshotCamera::Bottom) => crate::viewport::SnapshotCameraPreset::Bottom,
+        Some(view::SnapshotCamera::Iso) => crate::viewport::SnapshotCameraPreset::Iso,
+        Some(view::SnapshotCamera::Current) | None => match params.mode {
+            Some(view::SnapshotMode::Layout | view::SnapshotMode::Floorplan) => {
+                crate::viewport::SnapshotCameraPreset::Top
+            }
+            _ => crate::viewport::SnapshotCameraPreset::Iso,
+        },
+    };
+    let png =
+        crate::viewport::capture_snapshot_png(project, view_mode, camera, width_px, height_px)
+            .map_err(|why| {
+                Box::new(sparksmith_automation::gate::refusal(
+                    "host.unavailable",
+                    "view.render_snapshot",
+                    &format!("offscreen snapshot render unavailable: {why}"),
+                    "Ensure a GPU or software Vulkan adapter is available and retry.",
+                ))
+            })?;
+    let view_label = match (params.workspace, params.mode) {
+        (view::SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
+        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
+            "pcb:floorplan".to_owned()
+        }
+        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
+        (view::SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
+    };
+    Ok(view::SnapshotReply {
+        png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+        width_px,
+        height_px,
+        view: view_label,
+    })
 }
 
 /// Where `assist.ask` leaves the question card it shows: the chat's host

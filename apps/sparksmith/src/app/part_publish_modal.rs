@@ -782,10 +782,13 @@ mod tests {
         let (_from_tx, from_rx) = mpsc::channel();
         let (answers_tx, _answers_rx) = mpsc::channel();
         let (waited_tx, waited_rx) = mpsc::channel();
+        let (control, _worker_control) = sparksmith_assist::chat::loop_control();
         ax.app.assistant.run = Some(crate::assistant::worker::RunJob {
             rx: from_rx,
             answers: answers_tx,
             cancel: Arc::new(AtomicBool::new(false)),
+            control,
+            guided: Arc::new(AtomicBool::new(true)),
             run: Some(format!("plugin:{key}")),
             result_step: String::new(),
             waited: Some(waited_tx),

@@ -170,7 +170,7 @@ impl App {
                     asked,
                 } => {
                     let busy = if asked { None } else { self.live_busy(ctx) };
-                    self.run_live(request, *admitted, busy, asked);
+                    self.run_live(ctx, request, *admitted, busy, asked);
                 }
                 Waiting::Chat { request, allowed } => self.run_chat_call(ctx, request, allowed),
                 Waiting::Part { entry, params } => self.run_part_call((entry, params)),
@@ -238,6 +238,16 @@ impl App {
     pub(super) fn stoppable(&self) -> Option<&'static str> {
         if self.autoroute.is_running() {
             Some("SparkRoute routing\u{2026}")
+        } else if let Some(label) = self.engine_worker.active_label() {
+            Some(label)
+        } else if self.assistant.job.is_some() || self.assistant.run.is_some() {
+            if self.assistant.conversation.state == crate::assistant::State::Stopping {
+                Some("Stopping assistant\u{2026}")
+            } else if self.assistant.conversation.state == crate::assistant::State::Paused {
+                Some("Assistant paused")
+            } else {
+                Some("Assistant working\u{2026}")
+            }
         } else if self.generators.is_waiting() && self.generators.online.waiting() > 0 {
             Some("Waiting for the online library\u{2026}")
         } else if self.generators.is_waiting() {
@@ -253,10 +263,7 @@ impl App {
 
     /// Stop on it.
     pub(super) fn stop_work(&mut self, ctx: &egui::Context) {
-        let stopped_assistant_route = self.autoroute.is_assistant_running();
-        if self.autoroute.cancel() && stopped_assistant_route {
-            self.assistant.stop();
-        }
+        self.abort_all_assistant_work();
         for origin in self.generators.stop() {
             let stopped = "generator.cancelled: stopped; nothing was changed";
             self.refuse(ctx, origin, Error::Invalid(stopped.into()), None);

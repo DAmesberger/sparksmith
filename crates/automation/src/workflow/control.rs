@@ -686,4 +686,12 @@ pub enum ControlAnswer {
     Stop,
     /// The result card's Undo run.
     UndoRun,
+    /// Pause the running workflow before its next step or tool round.
+    Pause,
+    /// Resume a paused workflow or continue past a guided checkpoint.
+    Resume,
+    /// Mid-run user steering note injected without aborting the workflow.
+    Steer { message: String },
+    /// Structured decision from an interactive guided checkpoint card.
+    CheckpointDecision { decision: Value },
 }
