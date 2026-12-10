@@ -267,7 +267,7 @@ pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
             let (badge_fg, tinted, border) = match stage.status {
                 MissionStepStatus::Done => (t.form_success, true, t.border),
                 MissionStepStatus::Active => (t.accent, true, t.form_primary),
-                MissionStepStatus::Warning => (t.form_warning, true, t.form_warning),
+                MissionStepStatus::Warning => (t.warning, true, t.warning),
                 MissionStepStatus::Pending => (t.form_dim, false, t.border),
             };
             let frame = egui::Frame::NONE
@@ -281,7 +281,9 @@ pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
                 ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_8;
-                    ui.add(egui::Label::new(RichText::new(stage.index).font(type_face::mono(t.font_small)).color(t.form_dim)).selectable(false));
+                    ui.add(
+                        egui::Label::new(RichText::new(stage.index).font(egui::FontId::monospace(t.font_small)).color(t.form_dim)).selectable(false),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !stage.badge.is_empty() {
                             soft_status_pill(ui, stage.badge, badge_fg, tinted);

@@ -2287,6 +2287,9 @@ mod tests {
             name: "LocalBlock".into(),
             members: vec![b1, b2],
             locked: false,
+            kind: None,
+            roles: Vec::new(),
+            room: None,
         });
 
         // Floorplan:
