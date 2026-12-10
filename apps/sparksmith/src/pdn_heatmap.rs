@@ -564,12 +564,7 @@ fn solve_rail_overlay(
     }
 
     // 3. Copper foil thickness from stackup.
-    let foil_mm = project
-        .stackup
-        .copper_span(target_layer)
-        .map(|(a, b)| (b - a).abs())
-        .filter(|t| t.is_finite() && *t > 1e-4)
-        .unwrap_or(DEFAULT_FOIL_MM);
+    let foil_mm = stackup_foil_thickness_mm(project, target_layer);
 
     // 4. Resolve source & sink contacts and total current.
     let (sources, sinks, current_a, is_reference_current) =
@@ -614,6 +609,16 @@ fn solve_rail_overlay(
         layer_name: target_layer.name(),
     };
     Ok((overlay, legend))
+}
+
+fn stackup_foil_thickness_mm(project: &Project, layer: CopperLayer) -> f64 {
+    const MIN_FOIL_THICKNESS_MM: f64 = 0.005;
+    project
+        .stackup
+        .copper_span(layer)
+        .map(|(a, b)| (b - a).abs())
+        .filter(|t| t.is_finite() && *t >= MIN_FOIL_THICKNESS_MM)
+        .unwrap_or(DEFAULT_FOIL_MM)
 }
 
 fn pick_rail_layer(
