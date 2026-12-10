@@ -12,6 +12,7 @@ pub(crate) mod capture;
 mod chrome;
 mod command_dispatch;
 mod command_palette;
+pub(crate) mod firmware_export;
 mod generator_wait;
 pub(crate) mod help_sheet;
 mod hub2_windows;
@@ -21,6 +22,7 @@ mod key_reveal;
 mod list_prefs;
 mod live_mcp;
 mod open_timing;
+pub(crate) mod part_publish;
 pub(crate) mod part_publish_modal;
 mod project_sync;
 pub(crate) use project_sync::deep_link;
@@ -137,8 +139,9 @@ pub struct App {
     messages_open: bool,
     /// Messages, Keyboard shortcuts, Settings, Connect AI assistants,
     /// library sources, project sync, part publish preview, Updates,
-    /// Hardware Diff, and Stuck-Route Reproducer open last frame (`system_windows`).
-    system_windows: [bool; 10],
+    /// Hardware Diff, Stuck-Route Reproducer, Firmware Export, and Publish Part to Hub
+    /// open last frame (`system_windows`).
+    system_windows: [bool; 12],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -213,6 +216,8 @@ pub struct App {
         String,
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
     )>,
+    /// File › Import KiCad Project… picker answer.
+    kicad_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// ⌘ commands pressed over a focused field, run once it committed.
     after_commit: command_dispatch::AfterCommit,
     help: help_sheet::HelpSheet,
@@ -221,6 +226,8 @@ pub struct App {
     part_publish: part_publish_modal::PartPublishModal,
     hardware_diff: hub2_windows::HardwareDiffHost,
     reproducer: hub2_windows::ReproducerHost,
+    firmware_export: firmware_export::FirmwareExportWindow,
+    hub_part_publish: part_publish::HubPartPublishWindow,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -458,7 +465,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 10],
+            system_windows: [false; 12],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -489,6 +496,7 @@ impl App {
             asks: Default::default(),
             workflow_pick: None,
             project_pick: None,
+            kicad_pick: None,
             after_commit: Default::default(),
             help: Default::default(),
             settings_window: Default::default(),
@@ -496,6 +504,8 @@ impl App {
             part_publish: Default::default(),
             hardware_diff: Default::default(),
             reproducer: Default::default(),
+            firmware_export: Default::default(),
+            hub_part_publish: Default::default(),
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -1766,6 +1776,7 @@ impl App {
             workflow_cards: _,
             workflow_pick: _,
             project_pick: _,
+            kicad_pick: _,
             asks: _,
             // The window's and the person's.
             workspace: _,
@@ -1794,6 +1805,8 @@ impl App {
             part_publish,
             hardware_diff: _,
             reproducer: _,
+            firmware_export,
+            hub_part_publish,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -1818,6 +1831,8 @@ impl App {
         issues.document_opened();
         live.document_opened();
         part_publish.reset();
+        firmware_export.reset();
+        hub_part_publish.reset();
         // A sheet being expanded for the old document is cancelled.
         *sheet_work = None;
         // A call made ready for the old document is not this one's.
@@ -2245,6 +2260,8 @@ impl App {
             || self.settings_window.is_open()
             || self.project_sync.is_open()
             || self.part_publish.is_open()
+            || self.firmware_export.is_open()
+            || self.hub_part_publish.is_open()
             || self.help.open
             || ctx.any_popup_open()
             || ctx.egui_wants_keyboard_input()
@@ -2468,6 +2485,12 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.production_folder();
+        if self.pcb.take_firmware_export_requested() {
+            self.open_firmware_export();
+        }
+        if std::mem::take(&mut self.part.publish_hub_requested) {
+            self.open_hub_part_publish();
+        }
         // Draft edits commit once their gesture ends, as one undo step.
         self.part_requests();
         self.library_requests(&ctx);
@@ -2489,6 +2512,8 @@ impl eframe::App for App {
         self.part_publish_window(&ctx);
         self.hardware_diff_window(&ctx);
         self.reproducer_window(&ctx);
+        self.firmware_export_window(&ctx);
+        self.hub_part_publish_window(&ctx);
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

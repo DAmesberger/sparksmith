@@ -105,6 +105,20 @@ impl App {
                 );
             }
         }
+        if let Some(receiver) = &self.kicad_pick {
+            match receiver.try_recv() {
+                Ok(Some(path)) => {
+                    self.kicad_pick = None;
+                    self.import_kicad_path(path);
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.kicad_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
         let mut surfaced = false;
         for key in self.workflow_cards.take_new() {
             self.assistant
@@ -117,6 +131,75 @@ impl App {
             surfaced = true;
         }
         if surfaced {
+            self.assistant.follow_end();
+        }
+        if std::mem::take(&mut self.workflow_cards.open_requested) {
+            self.assistant.open = true;
+            self.assistant.folded = false;
+        }
+    }
+
+    /// Open the native file picker for `File › Import KiCad Project…`
+    /// (`.kicad_pro`, `.kicad_pcb`, `.kicad_sch`).
+    pub(super) fn start_import_kicad(&mut self) {
+        if self.kicad_pick.is_none() {
+            self.kicad_pick = Some(self.files.pick_kicad());
+        }
+    }
+
+    /// Hand a chosen KiCad project, board, or schematic file to the existing
+    /// KiCad import pipeline (`kicad-import` workflow card in the assistant).
+    pub(crate) fn import_kicad_path(&mut self, path: std::path::PathBuf) {
+        let resolved = resolve_kicad_import_path(path);
+        let refused = self.workflow_cards.drop_files(vec![resolved.clone()]);
+        if !refused.is_empty() {
+            let has_kicad_workflow = self
+                .workflow_cards
+                .listed()
+                .iter()
+                .any(|l| l.id == "kicad-import" && l.loaded.is_some());
+            if has_kicad_workflow {
+                let mut inputs = serde_json::Map::new();
+                inputs.insert(
+                    "project".into(),
+                    serde_json::Value::Array(vec![serde_json::Value::String(
+                        resolved.display().to_string(),
+                    )]),
+                );
+                let name = resolved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| resolved.display().to_string());
+                if let Err(why) =
+                    self.workflow_cards
+                        .offer("kicad-import", inputs, &format!("You chose {name}."))
+                {
+                    self.messages.push(Level::Error, &why, self.now);
+                    self.toast(
+                        Level::Error,
+                        crate::refusal::clip(&why, crate::refusal::MAX_SHOWN),
+                        Vec::new(),
+                    );
+                }
+            } else {
+                for line in refused {
+                    self.messages.push(Level::Info, &line, self.now);
+                    self.toast(
+                        Level::Info,
+                        crate::refusal::clip(&line, crate::refusal::MAX_SHOWN),
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        for key in self.workflow_cards.take_new() {
+            self.assistant
+                .conversation
+                .push(crate::assistant::Item::Workflow(key));
+            self.assistant.follow_end();
+        }
+        for key in self.workflow_cards.take_updated() {
+            self.assistant.conversation.move_workflow_to_end(key);
             self.assistant.follow_end();
         }
         if std::mem::take(&mut self.workflow_cards.open_requested) {
@@ -202,3 +285,40 @@ impl App {
 #[cfg(test)]
 #[path = "workflow_host_tests.rs"]
 mod tests;
+
+/// Normalize a user-picked KiCad file (`.kicad_pro`, `.kicad_pcb`, or `.kicad_sch`)
+/// to its sibling `.kicad_pro` when present so the `kicad-import` workflow picks
+/// up the full project (board, schematic, rules).
+pub(crate) fn resolve_kicad_import_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("kicad_pcb" | "kicad_sch")) {
+        let sibling = path.with_extension("kicad_pro");
+        if sibling.is_file() {
+            return sibling;
+        }
+        if let Some(parent) = path.parent()
+            && let Ok(entries) = std::fs::read_dir(parent)
+        {
+            let mut pros = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pro"))
+                {
+                    pros.push(p);
+                }
+            }
+            if pros.len() == 1
+                && let Some(only) = pros.into_iter().next()
+            {
+                return only;
+            }
+        }
+    }
+    path
+}

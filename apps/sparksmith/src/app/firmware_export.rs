@@ -1,0 +1,541 @@
+//! Firmware Pin-Map Export modal (`file.export-firmware`, and the
+//! `Firmware pinmap…` button in Production files).
+//!
+//! Lets the person pick a device on the board and an output format
+//! (**C header `.h`**, **Rust `.rs`**, or **Zephyr `.dtsi`**), preview the
+//! generated pin-configuration code live via `sparksmith-firmware`, copy it,
+//! or write it atomically off-thread to a chosen file path.
+use super::App;
+use crate::kit::{self, severity::Level, toast};
+use egui::{RichText, ScrollArea, Ui};
+use sparksmith_core::ids::Id;
+use sparksmith_core::model::Project;
+use sparksmith_firmware::{Emitted, Emitter};
+use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::{self, Button};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+/// Target format offered in the Firmware Pin-Map Export dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FirmwareFormat {
+    #[default]
+    CHeader,
+    Rust,
+    ZephyrDtsi,
+}
+
+impl FirmwareFormat {
+    pub(crate) const ALL: [Self; 3] = [Self::CHeader, Self::Rust, Self::ZephyrDtsi];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CHeader => "C header (.h)",
+            Self::Rust => "Rust (.rs)",
+            Self::ZephyrDtsi => "Zephyr (.dtsi)",
+        }
+    }
+
+    pub(crate) fn emitter(self) -> Emitter {
+        match self {
+            Self::CHeader => Emitter::CHeader,
+            Self::Rust => Emitter::RustConsts,
+            Self::ZephyrDtsi => Emitter::ZephyrOverlay,
+        }
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::CHeader => "h",
+            Self::Rust => "rs",
+            Self::ZephyrDtsi => "dtsi",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            Self::CHeader => "C header",
+            Self::Rust => "Rust source",
+            Self::ZephyrDtsi => "Zephyr Devicetree",
+        }
+    }
+
+    pub(crate) fn suggested_file_name(self, designator: &str) -> String {
+        let stem: String = designator
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = stem.trim_matches('_');
+        match self {
+            Self::CHeader if !stem.is_empty() => format!("{stem}_pins.h"),
+            Self::CHeader => "pins.h".into(),
+            Self::Rust => "pins.rs".into(),
+            Self::ZephyrDtsi if !stem.is_empty() => format!("{stem}_pins.dtsi"),
+            Self::ZephyrDtsi => "pins.dtsi".into(),
+        }
+    }
+}
+
+/// One placed instance in the project that can be inspected for firmware pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirmwareDeviceOption {
+    pub id: Id,
+    pub designator: String,
+    pub label: String,
+    pub configurable_pins: usize,
+    pub assigned_pins: usize,
+    pub peripherals: usize,
+}
+
+/// Discover placed instances in `project` suitable for firmware pinmap export.
+/// Devices with configurable pins appear first, sorted by designator.
+pub(crate) fn discover_devices(project: &Project) -> Vec<FirmwareDeviceOption> {
+    let mut devices = Vec::new();
+    for instance in &project.instances {
+        let Ok(report) = sparksmith_core::firmware::pin_config(project, instance.id) else {
+            continue;
+        };
+        let configurable_pins = report.pins.len();
+        let assigned_pins = report.pins.iter().filter(|p| p.assigned).count();
+        let peripherals = report.peripherals.len();
+        let part_label = report
+            .device
+            .mpn
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&report.device.component_name);
+        let label = if configurable_pins > 0 {
+            format!(
+                "{} · {} ({} pins)",
+                report.device.designator, part_label, configurable_pins
+            )
+        } else {
+            format!("{} · {}", report.device.designator, part_label)
+        };
+        devices.push(FirmwareDeviceOption {
+            id: instance.id,
+            designator: report.device.designator,
+            label,
+            configurable_pins,
+            assigned_pins,
+            peripherals,
+        });
+    }
+    devices.sort_by(|a, b| {
+        (b.configurable_pins > 0)
+            .cmp(&(a.configurable_pins > 0))
+            .then_with(|| b.configurable_pins.cmp(&a.configurable_pins))
+            .then_with(|| a.designator.cmp(&b.designator))
+    });
+    devices
+}
+
+/// Generate a live firmware pinmap preview for `instance` in `format`.
+pub(crate) fn preview_pinmap(
+    project: &Project,
+    instance: Id,
+    format: FirmwareFormat,
+) -> Result<Emitted, String> {
+    let report = sparksmith_core::firmware::pin_config(project, instance)
+        .map_err(|e| crate::refusal::shown_error(&e))?;
+    let mut emitted = sparksmith_firmware::emit(&report, &format.emitter(), None)
+        .map_err(|e| crate::refusal::shown_error(&e))?;
+    if format == FirmwareFormat::ZephyrDtsi {
+        emitted.file_name = format.suggested_file_name(&report.device.designator);
+    }
+    Ok(emitted)
+}
+
+/// Persistent state of the Firmware Pin-Map Export modal.
+#[derive(Default)]
+pub(super) struct FirmwareExportWindow {
+    open: bool,
+    pub(crate) format: FirmwareFormat,
+    pub(crate) selected_instance: Option<Id>,
+    export_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
+    status: Option<(Level, String)>,
+}
+
+impl FirmwareExportWindow {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn open(&mut self, project: &Project) {
+        self.open = true;
+        self.status = None;
+        self.ensure_selection(project);
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.open = false;
+        self.selected_instance = None;
+        self.export_rx = None;
+        self.status = None;
+    }
+
+    fn ensure_selection(&mut self, project: &Project) {
+        let devices = discover_devices(project);
+        let valid = self
+            .selected_instance
+            .is_some_and(|id| devices.iter().any(|d| d.id == id));
+        if !valid {
+            self.selected_instance = devices.first().map(|d| d.id);
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.export_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(Ok(path))) => {
+                self.export_rx = None;
+                let msg = format!("Exported firmware pinmap to {}", path.display());
+                self.status = Some((Level::Ok, msg.clone()));
+                toast::post(ctx, Level::Ok, msg, Vec::new());
+            }
+            Ok(Some(Err(err))) => {
+                self.export_rx = None;
+                self.status = Some((Level::Error, format!("Firmware export failed: {err}")));
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => {
+                self.export_rx = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, text: String, designator: &str) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let format = self.format;
+        let suggested = format.suggested_file_name(designator);
+        let filter_name = format.filter_name();
+        let ext = format.extension();
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Export firmware pinmap")
+            .set_file_name(&suggested)
+            .add_filter(filter_name, &[ext]);
+        let future = dialog.save_file();
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.export_rx = Some(rx);
+        self.status = None;
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let picked = pollster::block_on(future).map(|h| h.path().to_path_buf());
+            let result = picked.map(|path| {
+                sparksmith_io::persistence::atomic_write(&path, text.as_bytes())
+                    .map(|()| path)
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(result);
+            wake.request_repaint();
+        }));
+    }
+}
+
+impl App {
+    /// Open the Firmware Pin-Map Export modal (`file.export-firmware`).
+    pub(super) fn open_firmware_export(&mut self) {
+        self.firmware_export.open(self.engine.project());
+    }
+
+    /// Draw the Firmware Pin-Map Export modal while open.
+    pub(super) fn firmware_export_window(&mut self, ctx: &egui::Context) {
+        self.firmware_export.poll_export(ctx);
+        if !self.firmware_export.is_open() {
+            return;
+        }
+        let project = self.engine.project();
+        self.firmware_export.ensure_selection(project);
+        let devices = discover_devices(project);
+        let mut close_clicked = false;
+        let mut copy_text: Option<String> = None;
+        let mut export_request: Option<(String, String)> = None;
+
+        let closed = ui_kit::Window::new(
+            egui::Id::unique("firmware-export"),
+            "export",
+            "Export Firmware Pinmap",
+        )
+        .cards(2.0)
+        .show_body(ctx, |ui| {
+            kit::form(ui, |ui| {
+                if devices.is_empty() {
+                    kit::note(
+                        ui,
+                        "No placed components found in this project. Place an MCU or programmable device on the schematic first.",
+                    );
+                } else {
+                    let selected_id = self
+                        .firmware_export
+                        .selected_instance
+                        .unwrap_or(devices[0].id);
+                    let mut picked = selected_id;
+                    let options: Vec<(Id, String)> =
+                        devices.iter().map(|d| (d.id, d.label.clone())).collect();
+                    if kit::choice_row(ui, "Device", &mut picked, &options) {
+                        self.firmware_export.selected_instance = Some(picked);
+                        self.firmware_export.status = None;
+                    }
+                    let mut format = self.firmware_export.format;
+                    let format_options: Vec<(FirmwareFormat, String)> = FirmwareFormat::ALL
+                        .iter()
+                        .map(|&f| (f, f.label().to_owned()))
+                        .collect();
+                    if kit::choice_row(ui, "Format", &mut format, &format_options) {
+                        self.firmware_export.format = format;
+                        self.firmware_export.status = None;
+                    }
+                    if let Some(dev) = devices.iter().find(|d| d.id == picked) {
+                        kit::value_row(
+                            ui,
+                            "Summary",
+                            &format!(
+                                "{} assigned · {} configurable pins · {} peripherals",
+                                dev.assigned_pins, dev.configurable_pins, dev.peripherals
+                            ),
+                        );
+                        let preview = preview_pinmap(project, picked, self.firmware_export.format);
+                        match &preview {
+                            Ok(emitted) => {
+                                kit::value_row(ui, "File", &emitted.file_name);
+                                render_code_preview(ui, &emitted.text);
+                                let exporting = self.firmware_export.export_rx.is_some();
+                                if let Some((level, msg)) = &self.firmware_export.status {
+                                    match level {
+                                        Level::Error => {
+                                            kit::refusal_wrapped(ui, msg);
+                                        }
+                                        _ => {
+                                            kit::note(ui, msg);
+                                        }
+                                    }
+                                }
+                                kit::actions(ui, |ui| {
+                                    if kit::primary(ui, "Export…", !exporting).clicked() {
+                                        export_request =
+                                            Some((emitted.text.clone(), dev.designator.clone()));
+                                    }
+                                    if ui_kit::button(ui, "Copy", Button::Normal).clicked() {
+                                        copy_text = Some(emitted.text.clone());
+                                    }
+                                    if ui_kit::button(ui, "Close", Button::Normal).clicked() {
+                                        close_clicked = true;
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                kit::refusal_wrapped(ui, err);
+                                kit::actions(ui, |ui| {
+                                    let _ = kit::primary(ui, "Export…", false);
+                                    if ui_kit::button(ui, "Close", Button::Normal).clicked() {
+                                        close_clicked = true;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                if devices.is_empty() {
+                    kit::actions(ui, |ui| {
+                        let _ = kit::primary(ui, "Export…", false);
+                        if ui_kit::button(ui, "Close", Button::Normal).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                }
+            });
+        });
+
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+            toast::post(
+                ctx,
+                Level::Ok,
+                "Copied firmware pinmap to clipboard",
+                Vec::new(),
+            );
+        }
+        if let Some((text, designator)) = export_request {
+            self.firmware_export.start_export(ctx, text, &designator);
+        }
+        if closed || close_clicked {
+            self.firmware_export.close();
+        }
+    }
+}
+
+fn render_code_preview(ui: &mut Ui, text: &str) {
+    let t = Tokens::get();
+    egui::Frame::NONE
+        .fill(t.control_fill)
+        .stroke(t.control_border_stroke(t.control_border))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::same(t.space_8 as i8))
+        .show(ui, |ui| {
+            ScrollArea::both()
+                .id_salt("firmware-pinmap-preview")
+                .max_height(280.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(t.font_small)
+                                .color(t.text),
+                        )
+                        .selectable(true),
+                    );
+                });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ax_harness::{Ax, Fallible};
+    use crate::shell::Workspace;
+    use egui::{Key, Role};
+    use sparksmith_core::Engine;
+    use sparksmith_core::functions::{
+        Direction, Drive, Function, GpioRef, MuxCode, Resource, ResourceRole, Role as FnRole,
+        SignalKind, TerminalFunctions,
+    };
+    use sparksmith_core::ids::{FunctionId, ResourceId, RoleId};
+    use sparksmith_core::library::TerminalClass;
+
+    fn project_with_mcu() -> Fallible<(Project, Id)> {
+        let mut project = Engine::demo()?.project().clone();
+        let instance = project.instances.first().ok_or("demo has an instance")?;
+        let (inst_id, comp_ref) = (instance.id, instance.component);
+        let published = project
+            .library
+            .components
+            .iter_mut()
+            .find(|c| c.id == comp_ref.id && c.revision == comp_ref.revision)
+            .ok_or("component in demo library")?;
+        published.definition.resources = vec![Resource {
+            id: ResourceId(1),
+            label: "USART1".into(),
+            kind: Some("uart".into()),
+            interface: None,
+            roles: vec![FnRole {
+                id: RoleId(1),
+                label: "TX".into(),
+                capacity: 1,
+                required_when_used: false,
+                signal: Some("TX".into()),
+                interface_role: None,
+            }],
+        }];
+        if let Some(term) = published.definition.terminals.first_mut() {
+            term.name = "PA9".into();
+            term.class = TerminalClass::Electrical(TerminalFunctions {
+                functions: vec![Function {
+                    id: FunctionId(1),
+                    label: "USART1_TX".into(),
+                    direction: Direction::Output,
+                    signal: SignalKind::Digital,
+                    drive: Drive::PushPull,
+                    resource_role: Some(ResourceRole {
+                        resource: ResourceId(1),
+                        role: RoleId(1),
+                    }),
+                    mux: Some(MuxCode("AF7".into())),
+                    mux_table: None,
+                    source: None,
+                    electrical: None,
+                }],
+                design_default: None,
+                gpio: Some(GpioRef {
+                    port: "A".into(),
+                    index: 9,
+                }),
+                options: Vec::new(),
+            });
+            let tid = term.id;
+            if let Some(inst) = project.instances.first_mut() {
+                inst.functions.insert(tid, FunctionId(1));
+            }
+        }
+        Ok((project, inst_id))
+    }
+
+    #[test]
+    fn firmware_export_preview_generates_c_rust_and_zephyr_pinmaps() -> Fallible {
+        let (project, inst_id) = project_with_mcu()?;
+        let devices = discover_devices(&project);
+        assert!(
+            devices
+                .iter()
+                .any(|d| d.id == inst_id && d.configurable_pins >= 1),
+            "MCU instance with configurable pin should be discovered: {devices:?}"
+        );
+
+        let c_out = preview_pinmap(&project, inst_id, FirmwareFormat::CHeader)?;
+        assert!(c_out.file_name.ends_with(".h"), "{}", c_out.file_name);
+        assert!(
+            c_out.text.contains("#define") && c_out.text.contains("AF7"),
+            "C header missing expected defines:\n{}",
+            c_out.text
+        );
+
+        let rust_out = preview_pinmap(&project, inst_id, FirmwareFormat::Rust)?;
+        assert_eq!(rust_out.file_name, "pins.rs");
+        assert!(
+            rust_out.text.contains("pub const") && rust_out.text.contains("AF7"),
+            "Rust pinmap missing expected consts:\n{}",
+            rust_out.text
+        );
+
+        let zephyr_out = preview_pinmap(&project, inst_id, FirmwareFormat::ZephyrDtsi)?;
+        assert!(
+            zephyr_out.file_name.ends_with(".dtsi"),
+            "{}",
+            zephyr_out.file_name
+        );
+        assert!(
+            zephyr_out.text.contains("/*") && zephyr_out.text.contains("USART1"),
+            "Zephyr devicetree missing expected content:\n{}",
+            zephyr_out.text
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn firmware_export_modal_renders_and_closes_on_escape() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.open_firmware_export();
+        ax.settle();
+        assert!(ax.app.firmware_export.is_open());
+        ax.find(Role::Button, "Export…")?;
+        assert!(
+            !ax.all(Role::Button, "Close").is_empty(),
+            "Close button missing"
+        );
+
+        ax.key(Key::Escape);
+        ax.settle();
+        assert!(
+            !ax.app.firmware_export.is_open(),
+            "Escape closes Firmware Export modal cleanly"
+        );
+        Ok(())
+    }
+}

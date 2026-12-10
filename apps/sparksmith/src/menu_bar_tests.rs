@@ -553,3 +553,48 @@ fn open_recent_follows_open_in_both_file_menus() -> TestResult {
     );
     Ok(())
 }
+
+/// Beta 2 UI-wire Track 1: File menu (macOS menu bar and in-window File menu)
+/// and Command Palette include `file.import-kicad`, `file.save-as-folder`,
+/// `file.share-zip`, `file.export-firmware`, and `part.publish-hub`.
+#[test]
+fn file_menu_and_command_palette_include_fab_files_and_publish_commands() -> TestResult {
+    let registry = Registry::standard();
+    let active = active_contexts(Context::PcbLayout);
+    let menu_ids = [
+        "file.import-kicad",
+        "file.save-as-folder",
+        "file.share-zip",
+        "file.export-firmware",
+    ];
+    for id in menu_ids {
+        assert!(
+            FILE.iter()
+                .any(|e| matches!(e, Entry::Command(i, _) if *i == id)),
+            "{id} missing from FILE menu"
+        );
+        assert!(
+            IN_WINDOW_FILE
+                .iter()
+                .any(|e| matches!(e, Entry::Command(i, _) if *i == id)),
+            "{id} missing from IN_WINDOW_FILE menu"
+        );
+        let cmd = registry
+            .get(id)
+            .ok_or_else(|| format!("{id} missing from registry"))?;
+        let found = registry.search(&cmd.title, &[], &active);
+        assert!(
+            found.iter().any(|c| c.id == id),
+            "{id} not discoverable in Command Palette search"
+        );
+    }
+    let publish = registry
+        .get("part.publish-hub")
+        .ok_or("part.publish-hub missing from registry")?;
+    let found = registry.search("Publish part to Hub", &[], &active);
+    assert!(
+        found.iter().any(|c| c.id == publish.id),
+        "part.publish-hub not discoverable in Command Palette search"
+    );
+    Ok(())
+}

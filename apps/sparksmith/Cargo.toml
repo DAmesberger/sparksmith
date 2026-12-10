@@ -35,6 +35,8 @@ sparksmith-update.workspace = true
 sparksmith-solidcraft.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-assist.workspace = true
+sparksmith-firmware.workspace = true
+sparksmith-hub-contract.workspace = true
 sparksmith-generator-abi = { workspace = true, features = ["step"] }
 sparksmith-items.workspace = true
 sparksmith-ui.workspace = true

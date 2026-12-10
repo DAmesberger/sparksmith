@@ -429,6 +429,8 @@ impl App {
                     && !self.palette.is_open()
                     && !self.settings_window.is_open()
                     && !self.project_sync.is_open()
+                    && !self.firmware_export.is_open()
+                    && !self.hub_part_publish.is_open()
                 {
                     let has_example = super::welcome::example_board_path().is_some();
                     let balance_label = self.assistant.account_ai.as_ref().map(|ai| {

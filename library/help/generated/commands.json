@@ -392,6 +392,30 @@
     ]
   },
   {
+    "id": "command/file.export-firmware",
+    "title": "Export firmware pinmap…",
+    "summary": "Write a firmware pin-configuration export to a new file.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/firmware.export"
+    },
+    "keywords": [
+      "firmware",
+      "pinmap",
+      "gpio",
+      "c",
+      "header",
+      "rust",
+      "zephyr",
+      "dtsi",
+      "overlay",
+      "pins"
+    ]
+  },
+  {
     "id": "command/file.export-schematic-pdf",
     "title": "Export schematic PDF…",
     "summary": "Print the schematic as a vector PDF, one page per sheet.",
@@ -409,6 +433,27 @@
       "schematic",
       "title",
       "block"
+    ]
+  },
+  {
+    "id": "command/file.import-kicad",
+    "title": "Import KiCad project…",
+    "summary": "Import KiCad project from any workspace.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "workflow/kicad-import"
+    },
+    "keywords": [
+      "kicad",
+      "import",
+      "kicad_pro",
+      "kicad_pcb",
+      "kicad_sch",
+      "migrate",
+      "convert"
     ]
   },
   {
@@ -478,6 +523,52 @@
       "default_key": "Ctrl+Shift+S",
       "reaches": "entry/project.save"
     }
+  },
+  {
+    "id": "command/file.save-as-folder",
+    "title": "Save folder project (Git)…",
+    "summary": "Save the project atomically to a .sparksmith file, by default its current path.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/project.save"
+    },
+    "keywords": [
+      "save",
+      "as",
+      "folder",
+      "git",
+      "jsonl",
+      "tree",
+      "version",
+      "control",
+      "directory",
+      "f4"
+    ]
+  },
+  {
+    "id": "command/file.share-zip",
+    "title": "Share as single file (.sparksmith)…",
+    "summary": "Save the project atomically to a .sparksmith file, by default its current path.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/project.save"
+    },
+    "keywords": [
+      "share",
+      "zip",
+      "single",
+      "file",
+      "archive",
+      "bundle",
+      "copy",
+      "export"
+    ]
   },
   {
     "id": "command/fill.arc",
@@ -1311,6 +1402,29 @@
       "default_key": "Up",
       "reaches": "panel/keyboard-shortcuts"
     }
+  },
+  {
+    "id": "command/part.publish-hub",
+    "title": "Publish part to Hub…",
+    "summary": "Publish a published project revision and its closure to the online library, public or private; the person confirms.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/library.publish_to_registry"
+    },
+    "keywords": [
+      "publish",
+      "hub",
+      "registry",
+      "share",
+      "upload",
+      "component",
+      "part",
+      "online",
+      "library"
+    ]
   },
   {
     "id": "command/pcb.3d",
@@ -3585,6 +3699,27 @@
     ]
   },
   {
+    "id": "command/pcb.report-stuck-route",
+    "title": "Report Stuck Route…",
+    "summary": "Autoroute open connections on the board in one undo step using negotiated topological routing and push-and-shove realization.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/layout.autoroute"
+    },
+    "keywords": [
+      "stuck",
+      "route",
+      "reproducer",
+      "anonymized",
+      "telemetry",
+      "diagnostics",
+      "autoroute"
+    ]
+  },
+  {
     "id": "command/pcb.rotate",
     "title": "Rotate the selected part or block 90°",
     "summary": "PCB › Layout: Rotate the selected part or block 90°.",
@@ -3790,6 +3925,28 @@
     ]
   },
   {
+    "id": "command/project.compare",
+    "title": "Compare / Hardware Diff…",
+    "summary": "Compare / Hardware Diff from any workspace.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "guide/project-sync"
+    },
+    "keywords": [
+      "compare",
+      "diff",
+      "schematic",
+      "placement",
+      "copper",
+      "bom",
+      "revision",
+      "changes"
+    ]
+  },
+  {
     "id": "command/project.sync",
     "title": "Sync project…",
     "summary": "Sync project from any workspace.",
@@ -3808,7 +3965,8 @@
       "history",
       "restore",
       "share",
-      "visibility"
+      "visibility",
+      "e2ee"
     ]
   },
   {

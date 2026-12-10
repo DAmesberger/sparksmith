@@ -30,18 +30,22 @@ use crate::kit::{
 };
 use crate::refusal::{self, Origin};
 use egui::Ui;
+use sparksmith_core::fabrication::panel_suggest::{self, DepanelPreference, PanelSuggestRequest};
 use sparksmith_core::fabrication::{
     self, BottomRotation, FabricationCommand, FabricationOptions, PlacementOrigin, PreflightItem,
     PreflightReport, ProfileChoice,
 };
 use sparksmith_core::issues::Severity;
 use sparksmith_core::model::Document;
+use sparksmith_core::model::panel::{DepanelMethod, MAX_PANEL_DIM, PanelLayout, PanelSpec};
 use sparksmith_core::model::production::waiver_words;
 use sparksmith_core::rules::RuleProfile;
+use sparksmith_core::units::Nm;
 use sparksmith_core::{Engine, Operation, ReportKey};
 use sparksmith_io::fabrication::{ExportReport, ExportRequest, Progress};
 use sparksmith_io::rule_profiles::ProfileLibrary;
 use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -110,6 +114,143 @@ enum ExportMessage {
     Done(Result<ExportReport, String>),
 }
 
+/// Breakaway style choice in the Panelization section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PanelDepanelChoice {
+    #[default]
+    VScore,
+    MouseBite,
+    Hybrid,
+}
+
+impl PanelDepanelChoice {
+    fn from_method(method: &DepanelMethod) -> Self {
+        match method {
+            DepanelMethod::VScore => Self::VScore,
+            DepanelMethod::MouseBite { .. } => Self::MouseBite,
+            DepanelMethod::Hybrid => Self::Hybrid,
+        }
+    }
+
+    fn preference(self) -> DepanelPreference {
+        match self {
+            Self::VScore => DepanelPreference::VScore,
+            Self::MouseBite => DepanelPreference::MouseBite,
+            Self::Hybrid => DepanelPreference::Hybrid,
+        }
+    }
+}
+
+/// Editable panelization draft state inside [`ProductionDialog`].
+#[derive(Clone, Debug)]
+pub(super) struct PanelDraft {
+    pub(super) cols: String,
+    pub(super) rows: String,
+    pub(super) depanel: PanelDepanelChoice,
+    pub(super) rail_mm: String,
+    synced: Option<PanelSpec>,
+    pub(super) error: Option<String>,
+}
+
+impl Default for PanelDraft {
+    fn default() -> Self {
+        Self {
+            cols: "2".into(),
+            rows: "2".into(),
+            depanel: PanelDepanelChoice::VScore,
+            rail_mm: "5.0".into(),
+            synced: None,
+            error: None,
+        }
+    }
+}
+
+impl PanelDraft {
+    /// Sync the editable fields when the project's persisted `PanelSpec` changes
+    /// (on open, after Suggest/Apply/Clear, or after Undo/Redo).
+    fn sync_from(&mut self, panel: Option<&PanelSpec>) {
+        if self.synced.as_ref() == panel {
+            return;
+        }
+        self.synced = panel.cloned();
+        if let Some(spec) = panel {
+            if let PanelLayout::Grid { cols, rows, .. } = spec.layout {
+                self.cols = cols.to_string();
+                self.rows = rows.to_string();
+            }
+            self.depanel = PanelDepanelChoice::from_method(&spec.depanel);
+            let rail_nm = spec
+                .rails
+                .top_nm
+                .get()
+                .max(spec.rails.bottom_nm.get())
+                .max(spec.rails.left_nm.get())
+                .max(spec.rails.right_nm.get());
+            self.rail_mm = format!("{:.1}", rail_nm as f64 / 1_000_000.0);
+        }
+        self.error = None;
+    }
+}
+
+/// Human-readable one-line summary of the active panelization state.
+pub fn panel_summary(panel: Option<&PanelSpec>) -> String {
+    let Some(spec) = panel else {
+        return "Single board".into();
+    };
+    let style = match spec.depanel {
+        DepanelMethod::VScore => "V-score",
+        DepanelMethod::MouseBite { .. } => "Mouse-bite tabs",
+        DepanelMethod::Hybrid => "Hybrid (V-score + tabs)",
+    };
+    match &spec.layout {
+        PanelLayout::Grid { cols, rows, .. } => format!("{cols} × {rows} panel · {style}"),
+        PanelLayout::Mixed { slots } => format!("{} boards panel · {style}", slots.len()),
+    }
+}
+
+/// Build a validated [`PanelSpec`] from user inputs using the core panel
+/// optimizer (`fabrication::panel_suggest::suggest`).
+pub(super) fn build_panel_spec(
+    project: &sparksmith_core::Project,
+    cols_text: &str,
+    rows_text: &str,
+    depanel: PanelDepanelChoice,
+    rail_mm_text: &str,
+) -> Result<PanelSpec, String> {
+    let cols: u32 = cols_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Columns must be a whole number from 1 to {MAX_PANEL_DIM}"))?;
+    if cols == 0 || cols > MAX_PANEL_DIM {
+        return Err(format!("Columns must be between 1 and {MAX_PANEL_DIM}"));
+    }
+    let rows: u32 = rows_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Rows must be a whole number from 1 to {MAX_PANEL_DIM}"))?;
+    if rows == 0 || rows > MAX_PANEL_DIM {
+        return Err(format!("Rows must be between 1 and {MAX_PANEL_DIM}"));
+    }
+    let rail_mm: f64 = rail_mm_text
+        .trim()
+        .parse()
+        .map_err(|_| "Rail width must be a non-negative number in mm".to_owned())?;
+    if !rail_mm.is_finite() || !(0.0..=100.0).contains(&rail_mm) {
+        return Err("Rail width must be between 0 and 100 mm".into());
+    }
+    let rail_nm = Nm::from_mm_f64_rounded(rail_mm).map_err(|e| refusal::shown_error(&e))?;
+    let request = PanelSuggestRequest {
+        cols: Some(cols),
+        rows: Some(rows),
+        rail_width_nm: Some(rail_nm),
+        prefer_method: depanel.preference(),
+        ..Default::default()
+    };
+    panel_suggest::suggest(project, &request)
+        .map(|s| s.spec)
+        .map_err(|e| refusal::shown_error(&e))
+}
+
 /// The Production files dialog's state while it is open.
 pub(super) struct ProductionDialog {
     /// The user's fab profile library, read again before an export.
@@ -123,6 +264,10 @@ pub(super) struct ProductionDialog {
     /// The folder chosen to hold the output folder, or the ZIP file.
     pub(super) location: Option<PathBuf>,
     pub(super) options: FabricationOptions,
+    /// Editable panelization fields synced to `project.production.panel`.
+    pub(super) panel: PanelDraft,
+    /// Set when the person clicks "Firmware pinmap…".
+    firmware_requested: bool,
     /// The current report and what it was computed for.
     pub(super) report: Option<Checked>,
     checking: Option<(Wanted, Receiver<Checked>)>,
@@ -172,6 +317,8 @@ impl ProductionDialog {
             format: Format::Folder,
             location: folder.filter(|f| f.is_dir()),
             options: FabricationOptions::default(),
+            panel: PanelDraft::default(),
+            firmware_requested: false,
             report: None,
             checking: None,
             suggested: None,
@@ -846,6 +993,11 @@ impl PcbEditor {
         self.chosen_production_folder.take()
     }
 
+    /// Whether the Production dialog asked to open the Firmware Pinmap Export modal.
+    pub fn take_firmware_export_requested(&mut self) -> bool {
+        std::mem::take(&mut self.firmware_export_requested)
+    }
+
     pub(super) fn production_subject(&self) -> Option<Subject> {
         self.production.as_ref().map(|_| Subject::Dialog)
     }
@@ -930,6 +1082,10 @@ impl PcbEditor {
                 }
             }
             None => {}
+        }
+        if dialog.firmware_requested {
+            dialog.firmware_requested = false;
+            self.firmware_export_requested = true;
         }
         if op.is_some() {
             refusal::mark(&ctx, Origin::Dialog(dialog_id()));
@@ -1098,6 +1254,25 @@ fn body(
             kit::hint(ui, "Angles turn counter-clockwise from 0° as drawn", "");
         },
     );
+    if let Some(panel_op) = panelization_section(dialog, ui, engine) {
+        op = Some(panel_op);
+    }
+    kit::section(
+        ui,
+        "pcb-production-firmware",
+        "Firmware",
+        true,
+        None,
+        |ui| {
+            if kit::action_row(
+                ui,
+                "Firmware pinmap…",
+                "Preview and export C header, Rust, or Zephyr Devicetree pin configuration",
+            ) {
+                dialog.firmware_requested = true;
+            }
+        },
+    );
     if let Some(written) = &dialog.written {
         let output = PathBuf::from(&written.output);
         kit::section(
@@ -1126,6 +1301,96 @@ fn body(
             },
         );
     }
+    op
+}
+
+/// Collapsible Panelization section inside the Production files dialog.
+fn panelization_section(
+    dialog: &mut ProductionDialog,
+    ui: &mut Ui,
+    engine: &Engine,
+) -> Option<Operation> {
+    let project = engine.project();
+    let current_panel = project.production.panel.as_ref();
+    dialog.panel.sync_from(current_panel);
+    let mut op = None;
+    kit::section(
+        ui,
+        "pcb-production-panelization",
+        "Panelization",
+        true,
+        None,
+        |ui| {
+            kit::value_row(ui, "Panel", &panel_summary(current_panel));
+            kit::text_row(ui, "Columns", &mut dialog.panel.cols);
+            kit::text_row(ui, "Rows", &mut dialog.panel.rows);
+            let styles = [
+                (PanelDepanelChoice::VScore, "V-score".to_owned()),
+                (PanelDepanelChoice::MouseBite, "Mouse-bite tabs".to_owned()),
+                (
+                    PanelDepanelChoice::Hybrid,
+                    "Hybrid (V-score + tabs)".to_owned(),
+                ),
+            ];
+            kit::choice_row(ui, "Breakaway style", &mut dialog.panel.depanel, &styles);
+            kit::text_row(ui, "Rail width (mm)", &mut dialog.panel.rail_mm);
+            if let Some(error) = &dialog.panel.error {
+                kit::refusal_wrapped(ui, error);
+            }
+            let has_panel = current_panel.is_some();
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Suggest panel", Button::Normal)
+                    .on_hover_text("Automatically suggest a manufacturable panel for this board")
+                    .clicked()
+                {
+                    match panel_suggest::suggest(project, &PanelSuggestRequest::default()) {
+                        Ok(suggestion) => {
+                            dialog.panel.error = None;
+                            dialog.panel.sync_from(Some(&suggestion.spec));
+                            op = Some(Operation::Fabrication(FabricationCommand::PanelSet {
+                                panel: suggestion.spec,
+                            }));
+                        }
+                        Err(err) => {
+                            dialog.panel.error = Some(refusal::shown_error(&err));
+                        }
+                    }
+                }
+                if kit::primary(ui, "Apply panel", true)
+                    .on_hover_text("Apply the panel grid, breakaway style, and rail width")
+                    .clicked()
+                {
+                    match build_panel_spec(
+                        project,
+                        &dialog.panel.cols,
+                        &dialog.panel.rows,
+                        dialog.panel.depanel,
+                        &dialog.panel.rail_mm,
+                    ) {
+                        Ok(spec) => {
+                            dialog.panel.error = None;
+                            dialog.panel.sync_from(Some(&spec));
+                            op = Some(Operation::Fabrication(FabricationCommand::PanelSet {
+                                panel: spec,
+                            }));
+                        }
+                        Err(err) => {
+                            dialog.panel.error = Some(err);
+                        }
+                    }
+                }
+                ui.add_enabled_ui(has_panel, |ui| {
+                    if ui_kit::button(ui, "Clear panel", Button::Normal)
+                        .on_hover_text("Return to single-board fabrication output")
+                        .clicked()
+                    {
+                        dialog.panel.error = None;
+                        op = Some(Operation::Fabrication(FabricationCommand::PanelClear {}));
+                    }
+                });
+            });
+        },
+    );
     op
 }
 

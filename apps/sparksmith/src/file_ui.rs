@@ -80,6 +80,8 @@ enum Transition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Save,
+    SaveAsFolder,
+    ShareZip,
     Open,
     Export,
     /// Print every schematic sheet to a PDF.
@@ -207,7 +209,16 @@ impl Controller {
         path: PathBuf,
         identity: DiskIdentity,
     ) -> Option<(bool, Option<Transition>)> {
-        let flight = self.take_flight(ticket, Kind::Save)?;
+        self.saved_as(ticket, Kind::Save, path, identity)
+    }
+    fn saved_as(
+        &mut self,
+        ticket: &Ticket,
+        kind: Kind,
+        path: PathBuf,
+        identity: DiskIdentity,
+    ) -> Option<(bool, Option<Transition>)> {
+        let flight = self.take_flight(ticket, kind)?;
         if ticket.stamp.epoch != self.current.epoch {
             return None;
         }
@@ -274,6 +285,8 @@ pub enum Action {
     OpenCopy(PathBuf),
     Save,
     SaveAs,
+    SaveAsFolder,
+    ShareZip,
     Export,
     ExportSchematicPdf,
     Close,
@@ -317,6 +330,8 @@ enum Job {
         Option<UnsavedCopy>,
         WriteProtected,
     ),
+    WriteFolder(Ticket, PathBuf, Document),
+    ShareZip(Ticket, PathBuf, Document),
     SchematicPdf(Ticket, PathBuf, Arc<Project>, WriteProtected),
     Recover(Ticket, Document, Option<PathBuf>),
     ClearRecovery(Ticket, bool),
@@ -335,6 +350,8 @@ enum Event {
         Outcome<(Box<EditorFile>, DiskIdentity)>,
     ),
     Written(Ticket, PathBuf, Outcome<Wrote>),
+    FolderWritten(Ticket, PathBuf, Outcome<Box<SavedDocument>>),
+    ZipShared(Ticket, PathBuf, Outcome<()>),
     PdfExported(Ticket, PathBuf, Arc<Project>, Outcome<Printed>),
     Recovered(Ticket, bool, bool, Outcome<()>),
     /// The record, its snapshot and the file it was saved from, read
@@ -531,6 +548,40 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                         Err(error) => Err(error.to_string()),
                     };
                     Event::Written(ticket, path, result)
+                }
+                Job::WriteFolder(ticket, path, document) => {
+                    let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
+                    let mut written = document;
+                    let first = sparksmith_core::first_save(&mut written, &path, &nonce);
+                    let result = if path.exists() && !path.is_dir() {
+                        Err(
+                            "Choose a new .sparksmith folder path (a file already exists there)"
+                                .into(),
+                        )
+                    } else {
+                        sparksmith_io::write_project_folder(
+                            &path,
+                            &EditorFile::from_document(&written),
+                        )
+                        .map(|identity| {
+                            Box::new(SavedDocument {
+                                identity,
+                                document: written,
+                                first,
+                            })
+                        })
+                        .map_err(|e| e.to_string())
+                    };
+                    Event::FolderWritten(ticket, path, result)
+                }
+                Job::ShareZip(ticket, path, document) => {
+                    let result = if path.is_dir() {
+                        Err("Choose a .sparksmith file path (cannot overwrite a folder with a single file)".into())
+                    } else {
+                        sparksmith_io::write_project(&path, &EditorFile::from_document(&document))
+                            .map_err(|e| e.to_string())
+                    };
+                    Event::ZipShared(ticket, path, result)
                 }
                 Job::SchematicPdf(ticket, path, project, protected) => {
                     let result = match sparksmith_io::schematic_pdf::export_schematic_pdf(
@@ -885,10 +936,9 @@ impl FileUi {
     /// A save is writing its file: from the request (or the save panel's
     /// answer) until the write ends, however long the system holds it.
     pub fn saving(&self) -> bool {
-        self.controller
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.kind == Kind::Save && Some(f.ticket.id) == self.writing)
+        self.controller.flight.as_ref().is_some_and(|f| {
+            matches!(f.kind, Kind::Save | Kind::SaveAsFolder) && Some(f.ticket.id) == self.writing
+        })
     }
     /// The app bar's text for a running save, and when it next
     /// changes. One the system holds past [`HELD_ACCESS`] (a permission
@@ -1055,7 +1105,7 @@ impl FileUi {
         Ok(true)
     }
     fn send(&mut self, job: Job) {
-        if let Job::Write(ticket, path, ..) = &job {
+        if let Job::Write(ticket, path, ..) | Job::WriteFolder(ticket, path, ..) = &job {
             self.writing = Some(ticket.id);
             self.access = (self.now, path.clone());
         }
@@ -1099,6 +1149,16 @@ impl FileUi {
         match action {
             Action::Save => self.save(false, None),
             Action::SaveAs => self.save(true, None),
+            Action::SaveAsFolder => {
+                if let Some(ticket) = self.begin(Kind::SaveAsFolder, None) {
+                    self.pick(ticket, Kind::SaveAsFolder);
+                }
+            }
+            Action::ShareZip => {
+                if let Some(ticket) = self.begin(Kind::ShareZip, None) {
+                    self.pick(ticket, Kind::ShareZip);
+                }
+            }
             Action::Export => self.model_export.open(),
             Action::ExportSchematicPdf => {
                 if let Some(ticket) = self.begin(Kind::SchematicPdf, None) {
@@ -1310,6 +1370,22 @@ impl FileUi {
                 .set_title("Export schematic PDF")
                 .set_file_name("schematic.pdf")
                 .add_filter("PDF document", &["pdf"])
+        } else if kind == Kind::SaveAsFolder {
+            dialog
+                .set_title("Save project as folder (Git)")
+                .set_file_name(&filename)
+                .add_filter(
+                    concat!(sparksmith_core::product_name!(), " folder project"),
+                    &["sparksmith", "SPARKSMITH"],
+                )
+        } else if kind == Kind::ShareZip {
+            dialog
+                .set_title("Share project as single file (.sparksmith)")
+                .set_file_name(&filename)
+                .add_filter(
+                    concat!(sparksmith_core::product_name!(), " project"),
+                    &["sparksmith", "SPARKSMITH"],
+                )
         } else {
             dialog
                 .set_title(if kind == Kind::Open {
@@ -1337,6 +1413,57 @@ impl FileUi {
             let picked = pollster::block_on(future).map(|handle| handle.path().to_path_buf());
             let _ = events.send(Event::Picked(ticket, kind, picked));
         }));
+    }
+    /// Pick a KiCad project, board, or schematic file to import
+    /// (`.kicad_pro`, `.kicad_pcb`, `.kicad_sch`).
+    pub fn pick_kicad(&self) -> Receiver<Option<PathBuf>> {
+        let dialog = self
+            .picker
+            .clone()
+            .set_directory(&self.folder)
+            .set_title("Import KiCad project")
+            .add_filter(
+                "KiCad project",
+                &[
+                    "kicad_pro",
+                    "kicad_pcb",
+                    "kicad_sch",
+                    "KICAD_PRO",
+                    "KICAD_PCB",
+                    "KICAD_SCH",
+                ],
+            );
+        let future = dialog.pick_file();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let picked = pollster::block_on(future).map(|handle| handle.path().to_path_buf());
+            let _ = sender.send(picked);
+        }));
+        receiver
+    }
+    /// Save as an F4 git-friendly folder project directly to `path` (used by tests).
+    #[cfg(test)]
+    pub(crate) fn save_as_folder_to(&mut self, path: PathBuf) {
+        if self.busy() || self.prompting() {
+            return;
+        }
+        if let Some(ticket) = self.begin(Kind::SaveAsFolder, None)
+            && let Some(document) = self.captured.clone()
+        {
+            self.send(Job::WriteFolder(ticket, path, document));
+        }
+    }
+    /// Share a single-file deterministic `.sparksmith` ZIP copy directly to `path` (used by tests).
+    #[cfg(test)]
+    pub(crate) fn share_zip_to(&mut self, path: PathBuf) {
+        if self.busy() || self.prompting() {
+            return;
+        }
+        if let Some(ticket) = self.begin(Kind::ShareZip, None)
+            && let Some(document) = self.captured.clone()
+        {
+            self.send(Job::ShareZip(ticket, path, document));
+        }
     }
     /// Pick an SVG drawing to import, with the same parented native picker.
     /// The answer (None when cancelled) arrives on the returned channel;
@@ -1510,7 +1637,16 @@ impl FileUi {
                     return;
                 };
                 let path = match absolute_path(path) {
-                    Ok(path) if matches!(kind, Kind::Save | Kind::Export | Kind::SchematicPdf) => {
+                    Ok(path)
+                        if matches!(
+                            kind,
+                            Kind::Save
+                                | Kind::SaveAsFolder
+                                | Kind::ShareZip
+                                | Kind::Export
+                                | Kind::SchematicPdf
+                        ) =>
+                    {
                         chosen(path)
                     }
                     Ok(path) => path,
@@ -1531,6 +1667,16 @@ impl FileUi {
                     Kind::Save => {
                         let expected = self.expected_at(&path);
                         self.write(ticket, path, expected, WriteProtected::Refuse);
+                    }
+                    Kind::SaveAsFolder => {
+                        if let Some(document) = self.captured.clone() {
+                            self.send(Job::WriteFolder(ticket, path, document));
+                        }
+                    }
+                    Kind::ShareZip => {
+                        if let Some(document) = self.captured.clone() {
+                            self.send(Job::ShareZip(ticket, path, document));
+                        }
                     }
                     Kind::Open if ticket.stamp == self.controller.current => {
                         self.send(Job::Read(ticket, path, false))
@@ -1662,6 +1808,61 @@ impl FileUi {
                     self.status = Some((Level::Error, format!("Save failed: {error}")));
                 }
             },
+            Event::FolderWritten(ticket, path, result) => match result {
+                Ok(saved) => {
+                    if let Some((current, continuation)) = self.controller.saved_as(
+                        &ticket,
+                        Kind::SaveAsFolder,
+                        path.clone(),
+                        saved.identity,
+                    ) {
+                        self.captured = None;
+                        self.saved_document = Some(saved.document);
+                        self.status = Some(if current {
+                            (Level::Ok, format!("Saved folder {}", path.display()))
+                        } else {
+                            (
+                                Level::Ok,
+                                format!(
+                                    "Saved captured folder to {}; newer edits remain unsaved",
+                                    path.display()
+                                ),
+                            )
+                        });
+                        if current {
+                            self.clear_recovery(false);
+                        }
+                        if !saved.first.is_empty() {
+                            self.effects.push(Effect::FirstSave {
+                                given: saved.first,
+                                saved: current,
+                            });
+                        }
+                        if let Some(transition) = continuation {
+                            self.proceed(transition);
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.controller.cancel(&ticket, Kind::SaveAsFolder);
+                    self.captured = None;
+                    self.status = Some((Level::Error, format!("Save as folder failed: {error}")));
+                }
+            },
+            Event::ZipShared(ticket, path, result) => {
+                let _ = self.controller.take_flight(&ticket, Kind::ShareZip);
+                self.captured = None;
+                self.status = Some(match result {
+                    Ok(()) => (
+                        Level::Ok,
+                        format!("Shared single-file copy to {}", path.display()),
+                    ),
+                    Err(error) => (
+                        Level::Error,
+                        format!("Share as single file failed: {error}"),
+                    ),
+                });
+            }
             Event::Read(ticket, path, as_copy, result) => {
                 if !self.controller.accept(&ticket, Kind::Open) {
                     self.status = Some((

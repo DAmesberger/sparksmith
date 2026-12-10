@@ -691,7 +691,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 10] {
+    pub(super) fn open_system_windows(&self) -> [bool; 12] {
         [
             self.messages_open,
             self.help.open,
@@ -703,6 +703,8 @@ impl super::App {
             self.updater.is_open(),
             self.hardware_diff.is_open(),
             self.reproducer.is_open(),
+            self.firmware_export.is_open(),
+            self.hub_part_publish.is_open(),
         ]
     }
 
@@ -727,6 +729,8 @@ impl super::App {
             updates,
             hardware_diff,
             reproducer,
+            firmware_export,
+            hub_part_publish,
         ] = super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -757,6 +761,12 @@ impl super::App {
         if !reproducer {
             self.reproducer.close();
         }
+        if !firmware_export {
+            self.firmware_export.close();
+        }
+        if !hub_part_publish {
+            self.hub_part_publish.close();
+        }
         self.system_windows = [
             messages,
             shortcuts,
@@ -768,6 +778,8 @@ impl super::App {
             updates,
             hardware_diff,
             reproducer,
+            firmware_export,
+            hub_part_publish,
         ];
     }
 

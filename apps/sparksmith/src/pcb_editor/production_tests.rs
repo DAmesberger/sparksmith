@@ -1604,3 +1604,139 @@ fn the_reason_export_is_off_is_shown_whole_at_any_width() -> TestResult {
     }
     Ok(())
 }
+
+/// Panelization section in Production files: shows "Single board" initially,
+/// "Suggest panel" computes & applies `fab.panel_set` in 1 undo step,
+/// "Apply panel" applies custom columns/rows/breakaway style/rail width,
+/// "Clear panel" emits `fab.panel_clear`, and "Firmware pinmap…" requests the modal.
+#[test]
+fn panelization_section_suggests_applies_clears_and_requests_firmware_export() -> TestResult {
+    let mut engine = Engine::profiled()?;
+    let mut editor = open(&engine)?;
+    let ctx = context();
+
+    // 1. Initial state renders Panelization section with "Single board".
+    frame(&mut editor, &engine, &ctx, vec![]);
+    let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
+    let shown = texts(&output);
+    assert!(
+        shown.iter().any(|t| t == "PANELIZATION"),
+        "Panelization section missing: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Single board"),
+        "Single board summary missing: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Suggest panel"),
+        "Suggest panel button missing: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Apply panel"),
+        "Apply panel button missing: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Clear panel"),
+        "Clear panel button missing: {shown:?}"
+    );
+
+    // 2. Click "Suggest panel": emits PanelSet, applies in 1 undo step.
+    let op = click(&mut editor, &engine, &ctx, "Suggest panel")?
+        .ok_or("Suggest panel must emit Operation::Fabrication(PanelSet)")?;
+    assert!(
+        matches!(
+            &op,
+            Operation::Fabrication(FabricationCommand::PanelSet { .. })
+        ),
+        "unexpected op: {op:?}"
+    );
+    let undo_before = engine.undo_len();
+    engine.apply(engine.revision(), op)?;
+    assert_eq!(
+        engine.undo_len(),
+        undo_before + 1,
+        "Suggest panel must be 1 undo step"
+    );
+    assert!(
+        engine.project().production.panel.is_some(),
+        "panel spec persisted"
+    );
+
+    // Summary now reflects the applied panel (not "Single board").
+    let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
+    let shown = texts(&output);
+    assert!(
+        !shown.iter().any(|t| t == "Single board"),
+        "summary should reflect active panel: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t.contains("panel ·")),
+        "expected '<cols> × <rows> panel · <style>', got {shown:?}"
+    );
+
+    // 3. Edit fields and click "Apply panel" (2x3 Mouse-bite tabs, 6.0 mm rail).
+    {
+        let d = dialog(&mut editor)?;
+        d.panel.cols = "2".into();
+        d.panel.rows = "3".into();
+        d.panel.depanel = PanelDepanelChoice::MouseBite;
+        d.panel.rail_mm = "6.0".into();
+    }
+    let op = click(&mut editor, &engine, &ctx, "Apply panel")?
+        .ok_or("Apply panel must emit PanelSet")?;
+    engine.apply(engine.revision(), op)?;
+    let spec = engine
+        .project()
+        .production
+        .panel
+        .as_ref()
+        .ok_or("applied panel missing")?;
+    assert!(
+        matches!(
+            spec.layout,
+            sparksmith_core::model::panel::PanelLayout::Grid {
+                cols: 2,
+                rows: 3,
+                ..
+            }
+        ),
+        "unexpected layout: {:?}",
+        spec.layout
+    );
+    assert!(
+        matches!(
+            spec.depanel,
+            sparksmith_core::model::panel::DepanelMethod::MouseBite { .. }
+        ),
+        "expected MouseBite depanel, got {:?}",
+        spec.depanel
+    );
+
+    // 4. Click "Clear panel": emits PanelClear and returns to "Single board".
+    let op = click(&mut editor, &engine, &ctx, "Clear panel")?
+        .ok_or("Clear panel must emit PanelClear")?;
+    assert!(
+        matches!(
+            &op,
+            Operation::Fabrication(FabricationCommand::PanelClear {})
+        ),
+        "unexpected op: {op:?}"
+    );
+    engine.apply(engine.revision(), op)?;
+    assert!(engine.project().production.panel.is_none());
+
+    let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
+    assert!(
+        texts(&output).iter().any(|t| t == "Single board"),
+        "expected Single board after Clear panel"
+    );
+
+    // 5. Click "Firmware pinmap…": sets firmware_export_requested flag.
+    let _ = click(&mut editor, &engine, &ctx, "Firmware pinmap…")?;
+    assert!(
+        editor.take_firmware_export_requested(),
+        "clicking Firmware pinmap… must request the Firmware Export modal"
+    );
+    assert!(!editor.take_firmware_export_requested(), "flag taken once");
+    Ok(())
+}
