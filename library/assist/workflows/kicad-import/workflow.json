@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "kicad-import",
-  "version": "0.13",
+  "version": "0.14",
   "title": "KiCad import",
   "summary": "Bring a KiCad project in as real parts and a board: each part made by a generator and held to the file's copper, the open ones listed.",
   "intents": [
@@ -11,11 +11,11 @@
   ],
   "offer_when": [{"extension": "kicad_pro"}],
   "needs": [
-    {"module": "project", "major": 13, "minor": 0},
-    {"module": "files", "major": 3, "minor": 4},
+    {"module": "project", "major": 14, "minor": 0},
+    {"module": "files", "major": 4, "minor": 0},
     {"module": "kicad", "major": 1, "minor": 4},
-    {"module": "library", "major": 8, "minor": 0},
-    {"module": "generators", "major": 6, "minor": 0},
+    {"module": "library", "major": 9, "minor": 0},
+    {"module": "generators", "major": 7, "minor": 0},
     {"module": "assist", "major": 2, "minor": 5}
   ],
   "reach": {"project": "read", "files": "ask", "kicad": "ask", "library": "ask", "generators": "edit", "assist": "read"},

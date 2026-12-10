@@ -11,7 +11,6 @@ use sparksmith_core::geometry::point_valid;
 use sparksmith_core::ids::Id;
 use sparksmith_core::layout::blocks::{ArrangedBlockPart, BlockArrangeRequest, arrange_block};
 use sparksmith_core::layout::{LayoutCommand, board_placeable, placement_overlap_conflict};
-use sparksmith_core::model::block::BlockMemberRole;
 use sparksmith_core::model::floorplan::{
     AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, OrientedEdge,
     PlacementIntent, PlanDecision, PlanEdgeKind, PlanProposal, PowerRailPlan, Rationale,
@@ -319,15 +318,12 @@ pub struct PlanApplyOptionParams {
 pub struct BlockArrangeParams {
     /// The document revision this request was prepared against.
     pub expected_revision: u64,
-    /// Target functional block ID.
+    /// Target block ID.
     pub block: Id,
-    /// Optional anchor instance override (defaults to the block's `Anchor` role
-    /// or its largest member).
+    /// Optional anchor instance override (defaults to the block's blueprint
+    /// anchor or its largest member).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Id>,
-    /// Optional functional role overrides for members of this block.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub roles: Vec<BlockMemberRole>,
     /// When true, computes tight relative poses without modifying the board.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
@@ -731,7 +727,6 @@ impl Session {
                 &BlockArrangeRequest {
                     block: params.block,
                     anchor: params.anchor,
-                    roles: params.roles,
                     dry_run: params.dry_run,
                 },
             )?

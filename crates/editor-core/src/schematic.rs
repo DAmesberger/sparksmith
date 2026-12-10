@@ -39,6 +39,7 @@ pub const MAX_CORNERS: usize = 256;
 
 pub mod annotate;
 pub mod arrange;
+pub mod blocks;
 pub mod bus;
 pub mod clipboard;
 pub mod hierarchy;

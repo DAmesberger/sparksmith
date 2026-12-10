@@ -781,12 +781,6 @@ fn gate_1a_esp32_placement_block_arrange_and_pose_legality() -> Fallible {
             "expected_revision": rev,
             "block": block_id,
             "anchor": u2,
-            "roles": [
-                {"instance": u2, "role": "anchor"},
-                {"instance": c1, "role": "decoupling"},
-                {"instance": c2, "role": "decoupling"},
-                {"instance": c3, "role": "decoupling"}
-            ],
             "dry_run": false
         }
     }));
@@ -1237,8 +1231,8 @@ fn gate_2a_sparkroute_2_0_esp32_routing_quality_corridor_thermal_pad_and_detour(
         .count();
     let coupling = layout::length::coupling(project, &dp);
     // Assert skew meets both the board's net-class ceiling (`<= 0.15 mm`) AND
-    // the tight Beta 2 skew target (`<= 0.10 mm` after `tune_pairs`).
-    let skew_limit = class_max_skew.unwrap_or(0.15).min(0.15);
+    // the tight Beta 2 skew target (`<= 0.10 mm`).
+    let skew_limit = class_max_skew.unwrap_or(0.10).min(0.10);
     assert!(
         skew_mm <= skew_limit,
         "USB_D diff-pair skew {skew_mm:.4} mm exceeded {skew_limit:.2} mm ceiling (pos={lp:.3}, neg={ln:.3}, raw_skew={raw_skew_mm:.4})"

@@ -145,9 +145,10 @@ fn a_block_is_made_named_changed_and_deleted_in_one_step_each() -> Fallible {
             name: "Block 1".into(),
             members: vec![r1.min(r2), r1.max(r2)],
             locked: false,
-            kind: None,
-            roles: Vec::new(),
-            room: None,
+            sheet_region: None,
+            outline: Vec::new(),
+            template: None,
+            blueprint: None,
         }
     );
     assert_eq!(engine.project().placements, start.placements);
@@ -732,128 +733,495 @@ fn a_flip_names_what_it_leaves_as_the_checks_count_it() -> Fallible {
     Ok(())
 }
 
-/// Functional block metadata (`BlockKind`, `BlockMemberRole`, `RectNm`) round-trips
-/// cleanly through the file format while legacy blocks omit those optional fields,
-/// and invalid role/room definitions are refused on load.
+/// Complex L-shaped `outline` polygon round-trips through `board/blocks.jsonl`,
+/// is preserved verbatim by `borders` (concave shape, NOT convex-hulled),
+/// transforms under `block.board_move` (translate/rotate/flip), and rejects
+/// self-intersecting or degenerate outlines.
 #[test]
-fn functional_block_metadata_round_trips_and_validates() -> Fallible {
-    use crate::model::block::{BlockKind, BlockMemberRole, MemberRole, RectNm};
+fn complex_outline_round_trips_and_transforms_under_board_move() -> Fallible {
     use crate::units::PointNm;
 
     let (mut engine, r1, r2) = pair()?;
-    let id = block(&mut engine, &[r1, r2], Some("Buck5V"))?;
+    let id = block(&mut engine, &[r1, r2], Some("LBlock"))?;
 
-    let mut proj = engine.project().clone();
-    crate::instances::blocks::set_metadata(
-        &mut proj,
-        id,
-        Some(Some(BlockKind::PowerConverter)),
-        Some(vec![
-            BlockMemberRole {
-                instance: r1,
-                role: MemberRole::Anchor,
-            },
-            BlockMemberRole {
-                instance: r2,
-                role: MemberRole::Decoupling,
-            },
-        ]),
-        Some(Some(RectNm {
-            min: PointNm::from_mm_f64_rounded([5.0, 5.0])?,
-            max: PointNm::from_mm_f64_rounded([30.0, 20.0])?,
-        })),
+    // L-shaped concave polygon (6 vertices).
+    let l_shape = vec![
+        PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+        PointNm::from_mm_f64_rounded([30.0, 10.0])?,
+        PointNm::from_mm_f64_rounded([30.0, 18.0])?,
+        PointNm::from_mm_f64_rounded([20.0, 18.0])?,
+        PointNm::from_mm_f64_rounded([20.0, 26.0])?,
+        PointNm::from_mm_f64_rounded([10.0, 26.0])?,
+    ];
+    run(
+        &mut engine,
+        Operation::Block(B::SetOutline {
+            id,
+            outline: l_shape.clone(),
+        }),
     )?;
-    let mut file = engine.to_file();
-    file.project = proj;
-    let engine = Engine::from_file(file)?;
 
+    // `borders()` preserves all 6 concave vertices verbatim.
+    let brd = borders(engine.project());
+    assert_eq!(brd.len(), 1);
+    assert_eq!(brd[0].1.len(), 6);
+    assert!((brd[0].1[3][0] - 20.0).abs() < 1e-6);
+    assert!((brd[0].1[3][1] - 18.0).abs() < 1e-6);
+
+    // Round-trip through file format preserves exact integer-nm vertices.
     let bytes = format::encode(&engine.to_file())?;
     let reopened = Engine::from_file(format::decode(&bytes)?)?;
     assert_eq!(reopened.project().blocks, engine.project().blocks);
-    let blk = reopened.project().block(id).ok_or("block missing")?;
-    assert_eq!(blk.kind, Some(BlockKind::PowerConverter));
-    assert_eq!(blk.anchor(), Some(r1));
-    assert_eq!(blk.role_of(r2), Some(MemberRole::Decoupling));
-    assert!(blk.room.is_some());
 
-    // BlockRow exposes functional metadata and roles.
-    let list = rows(reopened.project());
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].kind, Some(BlockKind::PowerConverter));
+    // `block.board_move` translates & rotates 90° CCW & flips the L-shaped outline!
+    let before_outline = engine.project().block(id).ok_or("missing")?.outline.clone();
+    run(
+        &mut engine,
+        Operation::Block(B::BoardMove {
+            id,
+            by: [5.0, -2.0],
+            turn_deg: 90.0,
+            flip: false,
+        }),
+    )?;
+    let after_outline = &engine.project().block(id).ok_or("missing")?.outline;
+    assert_eq!(after_outline.len(), 6);
+    assert_ne!(after_outline, &before_outline);
+    // Bounding box center of L-shape was (20, 18); after +[5, -2] it must be (25, 16).
+    let after_mm: Vec<Point> = after_outline.iter().map(|p| p.to_mm_f64()).collect();
+    let b = crate::geometry::Bounds::of(after_mm).ok_or("empty bounds")?;
+    assert!((b.center()[0] - 25.0).abs() < 1e-3, "cx={}", b.center()[0]);
+    assert!((b.center()[1] - 16.0).abs() < 1e-3, "cy={}", b.center()[1]);
+
+    // Clearing outline with empty Vec reverts to derived courtyard hull.
+    run(
+        &mut engine,
+        Operation::Block(B::SetOutline {
+            id,
+            outline: Vec::new(),
+        }),
+    )?;
     assert!(
-        list[0]
-            .parts
-            .iter()
-            .any(|p| p.instance == r1 && p.role == Some(MemberRole::Anchor))
+        engine
+            .project()
+            .block(id)
+            .ok_or("missing")?
+            .outline
+            .is_empty()
+    );
+
+    // Self-intersecting bowtie polygon and < 3 vertices must be refused.
+    let bowtie = vec![
+        PointNm::from_mm_f64_rounded([0.0, 0.0])?,
+        PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+        PointNm::from_mm_f64_rounded([10.0, 0.0])?,
+        PointNm::from_mm_f64_rounded([0.0, 10.0])?,
+    ];
+    assert!(
+        run(
+            &mut engine,
+            Operation::Block(B::SetOutline {
+                id,
+                outline: bowtie,
+            }),
+        )
+        .is_err()
     );
     assert!(
-        list[0]
-            .parts
-            .iter()
-            .any(|p| p.instance == r2 && p.role == Some(MemberRole::Decoupling))
+        run(
+            &mut engine,
+            Operation::Block(B::SetOutline {
+                id,
+                outline: vec![
+                    PointNm::from_mm_f64_rounded([0.0, 0.0])?,
+                    PointNm::from_mm_f64_rounded([5.0, 0.0])?,
+                ],
+            }),
+        )
+        .is_err()
     );
-
-    // Inverted room bounds or non-member role must be refused on load.
-    let mut bad_room = reopened.to_file();
-    bad_room.project.blocks[0].room = Some(RectNm {
-        min: PointNm::from_mm_f64_rounded([30.0, 20.0])?,
-        max: PointNm::from_mm_f64_rounded([5.0, 5.0])?,
-    });
-    assert!(Engine::from_file(bad_room).is_err());
-
-    let mut bad_role = reopened.to_file();
-    bad_role.project.blocks[0].roles.push(BlockMemberRole {
-        instance: 99_999,
-        role: MemberRole::Support,
-    });
-    assert!(Engine::from_file(bad_role).is_err());
     Ok(())
 }
 
-/// `block.arrange` packs decoupling, ESD, and support passives tightly around
-/// the block's anchor with zero courtyard or SMD-pad overlaps.
+/// Strictly internal-only capture: `block.capture_blueprint` captures internal
+/// tracks and vias inside the block boundary, and STRICTLY EXCLUDES tracks
+/// exiting the block boundary to external components.
+#[test]
+fn capture_blueprint_captures_internal_copper_and_excludes_external_tracks() -> Fallible {
+    use crate::layout::{LayoutCommand, RouteRequest, ViaRequest};
+    use crate::units::PointNm;
+
+    let (mut engine, r1, r2) = pair()?;
+    // Start with bare copper so we control every internal vs exiting track explicitly.
+    let mut bare = engine.to_file();
+    bare.project.tracks.clear();
+    bare.project.vias.clear();
+    engine = Engine::from_file(bare)?;
+    let r3 = third(&mut engine)?;
+    // Place R1 & R2 close together inside block [5..25, 10..26], R3 outside at (45, 18).
+    run(&mut engine, mv(r1, [12.0, 18.0]))?;
+    run(&mut engine, mv(r2, [18.0, 18.0]))?;
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Place {
+            instance: r3,
+            position: [45.0, 18.0],
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }),
+    )?;
+
+    let id = block(&mut engine, &[r1, r2], Some("Stage1"))?;
+    let outline = vec![
+        PointNm::from_mm_f64_rounded([5.0, 10.0])?,
+        PointNm::from_mm_f64_rounded([25.0, 10.0])?,
+        PointNm::from_mm_f64_rounded([25.0, 26.0])?,
+        PointNm::from_mm_f64_rounded([5.0, 26.0])?,
+    ];
+    run(&mut engine, Operation::Block(B::SetOutline { id, outline }))?;
+
+    // Find the internal net connecting BOTH R1 and R2 (net 2 in Engine::demo).
+    let partition = classify_block_nets(engine.project(), engine.project().block(id).ok_or("blk")?);
+    let internal_net = engine
+        .project()
+        .nets
+        .iter()
+        .find(|n| {
+            partition.internal_nets.contains(&n.id)
+                && n.terminals.iter().any(|e| e.instance == r1)
+                && n.terminals.iter().any(|e| e.instance == r2)
+        })
+        .map(|n| n.id)
+        .ok_or("expected an internal net connecting R1 and R2")?;
+
+    // Add an internal track & via strictly inside the block, AND an external
+    // track leaving the block boundary to (45, 18).
+    let r1_pad = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r1
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(internal_net)
+        })
+        .ok_or("r1 pad")?;
+    let r2_pad = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r2
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(internal_net)
+        })
+        .ok_or("r2 pad")?;
+    let p_a = r1_pad.outline().bounds(0.0).center();
+    let p_b = r2_pad.outline().bounds(0.0).center();
+    let mid = [0.5 * (p_a[0] + p_b[0]), 0.5 * (p_a[1] + p_b[1])];
+
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: internal_net,
+                start: p_a,
+                end: p_b,
+                width: 0.35,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: internal_net,
+                position: mid,
+                drill: 0.3,
+                diameter: 0.6,
+                span: crate::model::ViaSpan::Through,
+                tented: false,
+                fill: crate::model::ViaFill::None,
+            },
+        }),
+    )?;
+    // External exiting track leaving the block boundary upward (y=18 -> y=34, clearing R2 pad 2).
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: internal_net,
+                start: p_b,
+                end: [p_b[0], 34.0],
+                width: 0.25,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+
+    run(
+        &mut engine,
+        Operation::Block(B::CaptureBlueprint {
+            id,
+            source: Some("pre-routed".into()),
+            sync_instances: false,
+        }),
+    )?;
+
+    let bp = engine
+        .project()
+        .block(id)
+        .ok_or("blk")?
+        .blueprint
+        .as_ref()
+        .ok_or("blueprint missing")?;
+    assert_eq!(bp.placements.len(), 2);
+    assert_eq!(
+        bp.routes.len(),
+        1,
+        "expected ONLY the 1 internal track captured (exiting track excluded), got {:?}",
+        bp.routes
+    );
+    assert_eq!(bp.routes[0].width_nm.get(), 350_000);
+    assert_eq!(bp.vias.len(), 1);
+    Ok(())
+}
+
+/// `block.instance_schematic` + pre-routing Instance 1 +
+/// `block.capture_blueprint(sync_instances: true)` automatically copies relative
+/// placements & internal copper/vias to a rotated 90° and flipped-to-Bottom
+/// Instance 2 with remapped net IDs, while keeping external tracks independent.
+#[test]
+fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_instance() -> Fallible
+{
+    use crate::layout::{LayoutCommand, RouteRequest, ViaRequest};
+    use crate::units::PointNm;
+
+    let (mut engine, r1, r2) = pair()?;
+    let mut bare = engine.to_file();
+    bare.project.tracks.clear();
+    bare.project.vias.clear();
+    engine = Engine::from_file(bare)?;
+    run(&mut engine, mv(r1, [12.0, 16.0]))?;
+    run(&mut engine, mv(r2, [18.0, 16.0]))?;
+    let sheet = engine.project().sheets.first();
+    let src_block = block(&mut engine, &[r1, r2], Some("SubBlock"))?;
+
+    // Instance the block on the schematic (1 atomic undo step!).
+    let outcome = run(
+        &mut engine,
+        Operation::Block(B::InstanceSchematic {
+            source_block: src_block,
+            sheet,
+            offset_nm: PointNm::from_mm_f64_rounded([30.0, 0.0])?,
+            name: Some("SubBlock 2".into()),
+        }),
+    )?;
+    let inst_block = match outcome {
+        Outcome::BlockAdded { block } => block,
+        other => return Err(format!("expected BlockAdded, got {other:?}").into()),
+    };
+
+    let inst_blk = engine.project().block(inst_block).ok_or("inst block")?;
+    let link = inst_blk.template.as_ref().ok_or("template link missing")?;
+    assert_eq!(link.template_block, src_block);
+    assert!(link.auto_sync);
+    let r1_copy = *link.member_map.get(&r1).ok_or("r1 copy missing")?;
+    let r2_copy = *link.member_map.get(&r2).ok_or("r2 copy missing")?;
+
+    // Verify Instance 2's internal net connecting (r1_copy, r2_copy) is distinct
+    // from Instance 1's internal net connecting (r1, r2).
+    let part1 = classify_block_nets(
+        engine.project(),
+        engine.project().block(src_block).ok_or("b1")?,
+    );
+    let part2 = classify_block_nets(
+        engine.project(),
+        engine.project().block(inst_block).ok_or("b2")?,
+    );
+    let net1 = engine
+        .project()
+        .nets
+        .iter()
+        .find(|n| {
+            part1.internal_nets.contains(&n.id)
+                && n.terminals.iter().any(|e| e.instance == r1)
+                && n.terminals.iter().any(|e| e.instance == r2)
+        })
+        .map(|n| n.id)
+        .ok_or("net1")?;
+    let net2 = engine
+        .project()
+        .nets
+        .iter()
+        .find(|n| {
+            part2.internal_nets.contains(&n.id)
+                && n.terminals.iter().any(|e| e.instance == r1_copy)
+                && n.terminals.iter().any(|e| e.instance == r2_copy)
+        })
+        .map(|n| n.id)
+        .ok_or("net2")?;
+    assert_ne!(
+        net1, net2,
+        "instanced block must have its own internal net ID"
+    );
+
+    // Place Instance 2's anchor rotated 90° and flipped to Bottom!
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Place {
+            instance: r1_copy,
+            position: [36.0, 24.0],
+            rotation_deg: 90.0,
+            layer: Layer::Bottom,
+        }),
+    )?;
+
+    // Pre-route Instance 1's internal net on Top with a via, plus an external
+    // exiting track far outside Instance 1.
+    let p_a = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r1
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(net1)
+        })
+        .ok_or("p_a")?
+        .outline()
+        .bounds(0.0)
+        .center();
+    let p_b = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r2
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(net1)
+        })
+        .ok_or("p_b")?
+        .outline()
+        .bounds(0.0)
+        .center();
+    let mid = [0.5 * (p_a[0] + p_b[0]), 0.5 * (p_a[1] + p_b[1])];
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: net1,
+                start: p_a,
+                end: p_b,
+                width: 0.4,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: net1,
+                position: mid,
+                drill: 0.3,
+                diameter: 0.6,
+                span: crate::model::ViaSpan::Through,
+                tented: false,
+                fill: crate::model::ViaFill::None,
+            },
+        }),
+    )?;
+    // Exiting track (leaving Instance 1 downward to y=2, clearing R2 pad 2 -> excluded from blueprint).
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: net1,
+                start: p_b,
+                end: [p_b[0], 2.0],
+                width: 0.2,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+
+    // Capture on Instance 1 with `sync_instances: true` -> auto-syncs Instance 2!
+    run(
+        &mut engine,
+        Operation::Block(B::CaptureBlueprint {
+            id: src_block,
+            source: Some("inst1".into()),
+            sync_instances: true,
+        }),
+    )?;
+
+    // Verify Instance 2's r2_copy was placed on Bottom at 90° CCW relative offset!
+    // In Instance 1, r2 was at (+6, 0) from r1. Rotated 90° CCW around r1_copy=(36, 24)
+    // and mirrored along Y (Bottom): local (+6, 0) -> mirror (+6, 0) -> rot90 (0, +6) -> (36, 30)!
+    let r2_pl = at(&engine, r2_copy)?;
+    assert_eq!(r2_pl.layer, Layer::Bottom);
+    assert!(
+        (r2_pl.position[0] - 36.0).abs() < 0.05,
+        "x={}",
+        r2_pl.position[0]
+    );
+    assert!(
+        (r2_pl.position[1] - 30.0).abs() < 0.05,
+        "y={}",
+        r2_pl.position[1]
+    );
+
+    // Verify Instance 2 got its internal track remapped to `net2` on `CopperLayer::Bottom`
+    // (mirrored!) and its internal via on `net2`, with NO copy of the exiting track!
+    let inst2_tracks: Vec<_> = engine
+        .project()
+        .tracks
+        .iter()
+        .filter(|t| t.net == net2)
+        .collect();
+    assert_eq!(
+        inst2_tracks.len(),
+        1,
+        "expected 1 internal track on net2: {inst2_tracks:?}"
+    );
+    assert_eq!(inst2_tracks[0].layer, CopperLayer::Bottom);
+    assert!((inst2_tracks[0].width - 0.4).abs() < 1e-4);
+
+    let inst2_vias: Vec<_> = engine
+        .project()
+        .vias
+        .iter()
+        .filter(|v| v.net == net2)
+        .collect();
+    assert_eq!(inst2_vias.len(), 1, "expected 1 internal via on net2");
+    Ok(())
+}
+
+/// Generic `block.arrange` packs members tightly around the block's anchor with
+/// zero courtyard or SMD-pad overlaps (and respects `BlueprintProximity` constraints).
 #[test]
 fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
-    use crate::model::block::{BlockKind, BlockMemberRole, MemberRole};
+    use crate::model::block::{BlockBlueprint, BlueprintProximity};
+    use crate::units::Nm;
 
     let (mut engine, r1, r2) = pair()?;
     let r3 = third(&mut engine)?;
     // Place r1 (anchor) at (20, 20); r2 far away at (45, 30); r3 unplaced!
     run(&mut engine, mv(r1, [20.0, 20.0]))?;
     run(&mut engine, mv(r2, [45.0, 30.0]))?;
-    let id = block(&mut engine, &[r1, r2, r3], Some("McuCore"))?;
+    let id = block(&mut engine, &[r1, r2, r3], Some("GenericBlock"))?;
 
-    let mut proj = engine.project().clone();
-    crate::instances::blocks::set_metadata(
-        &mut proj,
-        id,
-        Some(Some(BlockKind::McuCore)),
-        Some(vec![
-            BlockMemberRole {
-                instance: r1,
-                role: MemberRole::Anchor,
-            },
-            BlockMemberRole {
-                instance: r2,
-                role: MemberRole::Decoupling,
-            },
-            BlockMemberRole {
-                instance: r3,
-                role: MemberRole::Support,
-            },
-        ]),
-        None,
+    run(
+        &mut engine,
+        Operation::Block(B::SetBlueprint {
+            id,
+            blueprint: Some(BlockBlueprint {
+                anchor: Some(r1),
+                constraints: vec![BlueprintProximity {
+                    instance: r2,
+                    near_instance: r1,
+                    max_dist_nm: Nm::new(6_000_000)?,
+                }],
+                ..Default::default()
+            }),
+        }),
     )?;
-    let mut file = engine.to_file();
-    file.project = proj;
-    engine = Engine::from_file(file)?;
 
     let plan = arrange_block(
         engine.project(),
         &BlockArrangeRequest {
             block: id,
             anchor: None,
-            roles: Vec::new(),
             dry_run: false,
         },
     )?;
@@ -870,11 +1238,11 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
     let p3 = at(&engine, r3)?.position;
     assert!(
         crate::geometry::distance(p1, p2) < 8.0,
-        "decoupling member should be packed tightly near anchor: p1={p1:?}, p2={p2:?}"
+        "prox-constrained member should be packed tightly near anchor: p1={p1:?}, p2={p2:?}"
     );
     assert!(
         crate::geometry::distance(p1, p3) < 10.0,
-        "support member should be packed tightly near anchor: p1={p1:?}, p3={p3:?}"
+        "member should be packed tightly near anchor: p1={p1:?}, p3={p3:?}"
     );
     let overlaps: Vec<_> = super::super::courtyard::findings(engine.project())
         .into_iter()

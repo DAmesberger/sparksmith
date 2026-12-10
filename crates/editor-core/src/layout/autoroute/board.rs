@@ -20,6 +20,9 @@
 //!   - Stage 5 / 5b: Pour refill + stranded-pad stitching.
 //!   - Stage 6: Per-edit DRC-gated Gloss polish.
 //! - Cooperative cancellation (`AtomicBool`) & live `AutorouteProgress` streaming.
+use super::blueprint::{
+    self, BlueprintBarrier, BlueprintNetGuide, ExactBlueprintCommit, WorldBlueprintPlan,
+};
 use super::connect::{
     RouteConnectRequest, SingleOutcome, connect_pad_pair, connect_pad_pair_cached,
     diff_route_edits, fanout_smd_pads_to_plane, fanout_specific_pads_to_plane, net_constraints,
@@ -326,6 +329,8 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
     // Build RouteSpace + ReferencePlaneIndex + FloorplanGuidance on the
     // plane-stitched board and refresh periodically during detailed realization.
+    let bp_plan = WorldBlueprintPlan::from_project(&work);
+    let has_blueprints = !bp_plan.is_empty();
     let mut space = RouteSpace::of(&work);
     let mut ref_index = ReferencePlaneIndex::of(&work);
     let mut aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
@@ -334,6 +339,9 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     } else {
         FloorplanGuidance::default()
     };
+    if has_blueprints {
+        guidance.merge_blueprint(&space, &[], &bp_plan.barriers);
+    }
     let net_tiers = classify_routing_tiers(&work, &guidance);
 
     // Stage 1b: Unified PathFinder v2 global negotiated topological routing
@@ -494,6 +502,43 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         }
     }
 
+    // Stage 2c Pass 3a & 3b: Blueprint-Aware SparkRoute 2.0.
+    // Pass 3a commits DRC-clean internal blueprint tracks & vias verbatim at
+    // blueprint width/layer; Pass 3b injects high-affinity BlueprintNetGuides
+    // for any obstructed blueprint routes into FloorplanGuidance.
+    let bp_commit = if has_blueprints {
+        hooks.emit(AutorouteProgress {
+            stage: AutorouteStage::LocalBlocks,
+            routed_nets: 0,
+            total_nets: total_nets_count,
+            open_connections: count_total_open(&work, &scope),
+            pass: 1,
+        });
+        blueprint::commit_exact_blueprints(&mut work, &bp_plan, scope.as_ref())
+    } else {
+        ExactBlueprintCommit::default()
+    };
+    let bp_guides = if has_blueprints {
+        blueprint::build_blueprint_guides(&bp_plan, &bp_commit)
+    } else {
+        Vec::new()
+    };
+    let mut space_refreshed = false;
+    if !bp_commit.protected.tracks.is_empty() || !bp_commit.protected.vias.is_empty() {
+        space = RouteSpace::of(&work);
+        ref_index = ReferencePlaneIndex::of(&work);
+        aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
+        space_refreshed = true;
+    }
+    if has_blueprints {
+        guidance = if use_floorplan {
+            FloorplanGuidance::from_project(&work, &space, profile)
+        } else {
+            FloorplanGuidance::default()
+        };
+        guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
+    }
+
     // Stage 2c / 2d / 3: Hierarchical Tiered Detailed Realization strictly in
     // negotiated `global.order` (Tier 0 fast-lanes -> Tier 1 intra-block ->
     // Tier 2 intra-area -> Tier 3 global signals), with corridor-ordered
@@ -502,16 +547,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         net: Id,
         blocker: Option<ObjectRef>,
     }
-    let mut siblings = Some(SiblingOrderTable::from_global_with_floorplan(
-        &space,
-        &global,
-        use_floorplan.then_some(&guidance),
-    ));
-    let mut space_refreshed = false;
+    let mut siblings = if !space_refreshed {
+        Some(SiblingOrderTable::from_global_with_floorplan(
+            &space,
+            &global,
+            (use_floorplan || has_blueprints).then_some(&guidance),
+        ))
+    } else {
+        None
+    };
     let mut committed_since_refresh = 0usize;
     let mut failed_tasks: Vec<FailedTask> = Vec::new();
     let mut any_feedback = false;
-    let mut routed_nets_stage3: BTreeSet<Id> = BTreeSet::new();
+    let mut routed_nets_stage3: BTreeSet<Id> = bp_commit.protected.nets.clone();
     let mut last_stage_emitted: Option<AutorouteStage> = None;
 
     for &tid in &global.order {
@@ -556,7 +604,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         ) else {
             continue;
         };
-        let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+        let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
             let merged = merge_net_prefs(pref, guidance.net_hint(*net), 0, profile.via_cost_mm);
             let pricing = guidance.portal_pricing_for(&[*net]);
             (merged.prefer_layers, merged.corridor, pricing)
@@ -567,10 +615,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 PortalPricing::default(),
             )
         };
+        let eff_width = guidance
+            .net_hint(*net)
+            .and_then(|h| h.preferred_width_mm)
+            .unwrap_or(task.width);
         // Only pass `pre_path` and `siblings` while `space` still matches the
         // triangulation on which `global` was computed; after a fresh CDT
         // refresh, `topo::find_path` routes cleanly on the exact updated CDT!
-        let pre_path = if !space_refreshed {
+        let pre_path = if !space_refreshed && !bp_guides.iter().any(|g| g.net == *net) {
             global.paths.get(&task.id)
         } else {
             None
@@ -584,7 +636,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             siblings.as_ref(),
             profile,
             *net,
-            task.width,
+            eff_width,
             pad_a,
             pad_b,
             &allowed_layers,
@@ -607,8 +659,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     space = RouteSpace::of(&work);
                     ref_index = ReferencePlaneIndex::of(&work);
                     aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
-                    if use_floorplan {
-                        guidance = FloorplanGuidance::from_project(&work, &space, profile);
+                    if use_floorplan || has_blueprints {
+                        guidance = if use_floorplan {
+                            FloorplanGuidance::from_project(&work, &space, profile)
+                        } else {
+                            FloorplanGuidance::default()
+                        };
+                        if has_blueprints {
+                            guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
+                        }
                     }
                     siblings = None;
                     space_refreshed = true;
@@ -651,8 +710,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         space = RouteSpace::of(&work);
         ref_index = ReferencePlaneIndex::of(&work);
         aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
-        if use_floorplan {
-            guidance = FloorplanGuidance::from_project(&work, &space, profile);
+        if use_floorplan || has_blueprints {
+            guidance = if use_floorplan {
+                FloorplanGuidance::from_project(&work, &space, profile)
+            } else {
+                FloorplanGuidance::default()
+            };
+            if has_blueprints {
+                guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
+            }
         }
         let mut reneg_profile = profile.clone();
         reneg_profile.max_negotiation_rounds = reneg_profile.max_negotiation_rounds.min(6);
@@ -712,7 +778,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             ) else {
                 continue;
             };
-            let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+            let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
                 let merged = merge_net_prefs(pref, guidance.net_hint(*net), 0, profile.via_cost_mm);
                 let pricing = guidance.portal_pricing_for(&[*net]);
                 (merged.prefer_layers, merged.corridor, pricing)
@@ -723,6 +789,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     PortalPricing::default(),
                 )
             };
+            let eff_width = guidance
+                .net_hint(*net)
+                .and_then(|h| h.preferred_width_mm)
+                .unwrap_or(task.width);
             let pre_path = reneg.paths.get(&task.id);
             let t_before = work.tracks.len();
             let v_before = work.vias.len();
@@ -733,7 +803,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 Some(&reneg_siblings),
                 profile,
                 *net,
-                task.width,
+                eff_width,
                 pad_a,
                 pad_b,
                 &allowed_layers,
@@ -917,6 +987,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 None,
                 &cut_slice,
                 &pair_nets,
+                &bp_commit.protected.nets,
                 &net_tiers,
                 &l3a_victim_rank,
                 max_victims,
@@ -935,9 +1006,16 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             let pref = brief
                 .net_pref(&trial, dp.positive)
                 .or_else(|| brief.net_pref(&trial, dp.negative));
-            let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+            let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
                 let cur_space = RouteSpace::of(&trial);
-                let cur_guidance = FloorplanGuidance::from_project(&trial, &cur_space, profile);
+                let mut cur_guidance = if use_floorplan {
+                    FloorplanGuidance::from_project(&trial, &cur_space, profile)
+                } else {
+                    FloorplanGuidance::default()
+                };
+                if has_blueprints {
+                    cur_guidance.merge_blueprint(&cur_space, &bp_guides, &bp_plan.barriers);
+                }
                 let fp_hint = cur_guidance.pair_hint([dp.positive, dp.negative]);
                 let merged = merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
                 let mut corr = merged.corridor;
@@ -980,8 +1058,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             if !rep.routed {
                 continue;
             }
-            let new_blockers =
-                reroute_victims(&mut trial, &victim_nets, brief, profile, use_floorplan);
+            let new_blockers = reroute_victims(
+                &mut trial,
+                &victim_nets,
+                brief,
+                profile,
+                use_floorplan,
+                &bp_guides,
+                &bp_plan.barriers,
+            );
             let open_after = count_total_open(&trial, &scope);
             if open_after < open_before {
                 work = trial;
@@ -1040,6 +1125,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 blocker_obj,
                 &cut_slice,
                 &pair_nets,
+                &bp_commit.protected.nets,
                 &net_tiers,
                 &l3a_victim_rank,
                 max_victims,
@@ -1070,24 +1156,37 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             };
             let class = layout::net_class(&trial, net);
             let width = trial.rules.track_width(class).value;
-            let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
-                let cur_space = RouteSpace::of(&trial);
-                let cur_guidance = FloorplanGuidance::from_project(&trial, &cur_space, profile);
-                let merged =
-                    merge_net_prefs(pref, cur_guidance.net_hint(net), 0, profile.via_cost_mm);
-                let pricing = cur_guidance.portal_pricing_for(&[net]);
-                (merged.prefer_layers, merged.corridor, pricing)
-            } else {
-                (
-                    pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
-                    pref.map(|p| p.corridor.clone()).unwrap_or_default(),
-                    PortalPricing::default(),
-                )
-            };
+            let (prefer_layers, corridor, fp_pricing, eff_width) =
+                if use_floorplan || has_blueprints {
+                    let cur_space = RouteSpace::of(&trial);
+                    let mut cur_guidance = if use_floorplan {
+                        FloorplanGuidance::from_project(&trial, &cur_space, profile)
+                    } else {
+                        FloorplanGuidance::default()
+                    };
+                    if has_blueprints {
+                        cur_guidance.merge_blueprint(&cur_space, &bp_guides, &bp_plan.barriers);
+                    }
+                    let merged =
+                        merge_net_prefs(pref, cur_guidance.net_hint(net), 0, profile.via_cost_mm);
+                    let pricing = cur_guidance.portal_pricing_for(&[net]);
+                    let w = cur_guidance
+                        .net_hint(net)
+                        .and_then(|h| h.preferred_width_mm)
+                        .unwrap_or(width);
+                    (merged.prefer_layers, merged.corridor, pricing, w)
+                } else {
+                    (
+                        pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                        pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                        PortalPricing::default(),
+                        width,
+                    )
+                };
             let res = connect_pad_pair(
                 &mut trial,
                 net,
-                width,
+                eff_width,
                 &pa,
                 &pb,
                 &allowed_layers,
@@ -1117,8 +1216,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             }
 
             // Re-route the ripped-up victim net(s), preserving floorplan guidance!
-            let new_blockers =
-                reroute_victims(&mut trial, &victim_nets, brief, profile, use_floorplan);
+            let new_blockers = reroute_victims(
+                &mut trial,
+                &victim_nets,
+                brief,
+                profile,
+                use_floorplan,
+                &bp_guides,
+                &bp_plan.barriers,
+            );
 
             let open_after = count_total_open(&trial, &scope);
             if open_after < open_before {
@@ -1343,6 +1449,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     }
 
     // Stage 6 (Slice A6): Deterministic, per-edit DRC-gated Post-Route Gloss pass.
+    // Protect both differential pairs and exact blueprint copper from destructive smoothing.
     hooks.emit(AutorouteProgress {
         stage: AutorouteStage::Polish,
         routed_nets: total_nets_count,
@@ -1351,8 +1458,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         pass: ripup_rounds + 1,
     });
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-    let _polish_report =
-        polish::gloss_board_cancellable(&mut work, scope.as_ref(), &pair_nets, hooks.cancel);
+    let mut protected_polish_nets = pair_nets.clone();
+    protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
+    let _polish_report = polish::gloss_board_cancellable(
+        &mut work,
+        scope.as_ref(),
+        &protected_polish_nets,
+        hooks.cancel,
+    );
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
     // Compute exact edits relative to the starting `project`:
@@ -1382,6 +1495,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     let mut diag = build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
     if !repair_summary.unsat_cores.is_empty() {
         diag.attach_unsat_cores(repair_summary.unsat_cores);
+    }
+    if has_blueprints {
+        diag.blueprint_adherence =
+            blueprint::compute_blueprint_adherence(&work, &bp_plan, &bp_commit);
     }
     let rep: RouteReport =
         route_report_with_diagnostics(&work, &blockers, &left_corridors, Some(diag.clone()));
@@ -1446,23 +1563,34 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 }
 
 /// Re-route ripped-up victim nets in Stage 4 while preserving floorplan
-/// guidance and plane-rail fanouts.
+/// guidance, blueprint guidance/barriers, and plane-rail fanouts.
 fn reroute_victims(
     trial: &mut Project,
     victim_nets: &[Id],
     brief: &AutorouteBrief,
     profile: &RoutingProfile,
     use_floorplan: bool,
+    bp_guides: &[BlueprintNetGuide],
+    bp_barriers: &[BlueprintBarrier],
 ) -> Vec<(Id, String, Vec<CutReport>)> {
     let mut new_blockers: Vec<(Id, String, Vec<CutReport>)> = Vec::new();
-    let v_space = if use_floorplan {
+    let has_bp = !bp_guides.is_empty() || !bp_barriers.is_empty();
+    let v_space = if use_floorplan || has_bp {
         Some(RouteSpace::of(trial))
     } else {
         None
     };
-    let v_guidance = v_space
-        .as_ref()
-        .map(|sp| FloorplanGuidance::from_project(trial, sp, profile));
+    let v_guidance = v_space.as_ref().map(|sp| {
+        let mut g = if use_floorplan {
+            FloorplanGuidance::from_project(trial, sp, profile)
+        } else {
+            FloorplanGuidance::default()
+        };
+        if has_bp {
+            g.merge_blueprint(sp, bp_guides, bp_barriers);
+        }
+        g
+    });
     for &v_net in victim_nets {
         let v_pref = brief.net_pref(trial, v_net);
         let Ok((v_allowed, v_via_budget)) = net_constraints(
@@ -1494,7 +1622,11 @@ fn reroute_victims(
                 )
             };
         let v_class = layout::net_class(trial, v_net);
-        let v_width = trial.rules.track_width(v_class).value;
+        let v_width = v_guidance
+            .as_ref()
+            .and_then(|vg| vg.net_hint(v_net))
+            .and_then(|h| h.preferred_width_mm)
+            .unwrap_or_else(|| trial.rules.track_width(v_class).value);
         let mut v_own_planes = own_plane_layers(trial, v_net);
         if !v_own_planes.is_empty() {
             if use_floorplan {
@@ -1691,12 +1823,16 @@ fn choose_ripup_victims(
     blocker: Option<ObjectRef>,
     cuts: &[CutReport],
     pair_nets: &BTreeSet<Id>,
+    protected_blueprint_nets: &BTreeSet<Id>,
     net_tiers: &BTreeMap<Id, RoutingTier>,
     l3a_victim_rank: &BTreeMap<Id, i64>,
     max_victims: usize,
 ) -> Vec<Id> {
     let victim_eligible = |candidate: Id| -> bool {
-        if candidate == net || pair_nets.contains(&candidate) {
+        if candidate == net
+            || pair_nets.contains(&candidate)
+            || protected_blueprint_nets.contains(&candidate)
+        {
             return false;
         }
         let cand_tier = net_tiers

@@ -21,7 +21,6 @@ use crate::layout::limits::{BoardRules, mm};
 use crate::layout::{CopperRing, LayoutCommand, board_placeable, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadSide};
-use crate::model::block::MemberRole;
 use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry, flatten};
 use crate::model::fill::KeepoutLayers;
 use crate::model::floorplan::{
@@ -2565,10 +2564,7 @@ pub(crate) fn inline_corridor_target_for(
         return None;
     }
     let fp = footprints.get(&instance)?;
-    let role =
-        crate::instances::blocks::block_of(project, instance).and_then(|b| b.role_of(instance));
     let des = part_label(project, instance).to_ascii_uppercase();
-    let explicit_inline = matches!(role, Some(MemberRole::Esd | MemberRole::SeriesTerm));
 
     for corr in corridors {
         if !corr.member_instances.contains(&instance) || corr.spine_mm.len() < 2 {
@@ -2577,8 +2573,7 @@ pub(crate) fn inline_corridor_target_for(
         // Check if this part is an inline pass-through / protection / termination
         // component on the corridor (not a large endpoint IC or connector).
         let is_small_inline = fp.pad_count <= 8
-            && (explicit_inline
-                || des.starts_with('D')
+            && (des.starts_with('D')
                 || des.starts_with("TVS")
                 || des.starts_with('R')
                 || des.starts_with('L')
@@ -2589,17 +2584,14 @@ pub(crate) fn inline_corridor_target_for(
                 && fp.net_pads.iter().any(|(n, _)| *n == dp.positive)
                 && fp.net_pads.iter().any(|(n, _)| *n == dp.negative)
         });
-        // Need at least 2 other members on the corridor (e.g. J1 and U1) to be inline between them,
-        // unless explicitly tagged Esd/SeriesTerm.
+        // Need at least 2 other members on the corridor (e.g. J1 and U1) to be inline between them.
         let other_members: Vec<Id> = corr
             .member_instances
             .iter()
             .copied()
             .filter(|&m| m != instance)
             .collect();
-        if !explicit_inline
-            && !(is_small_inline && (other_members.len() >= 2 || touches_diff_pair_both))
-        {
+        if !(is_small_inline && (other_members.len() >= 2 || touches_diff_pair_both)) {
             continue;
         }
 
@@ -2639,12 +2631,9 @@ pub(crate) fn inline_corridor_target_for(
             (0.0, total_len)
         };
 
-        let frac = if matches!(role, Some(MemberRole::Esd))
-            || des.starts_with('D')
-            || des.starts_with("TVS")
-        {
+        let frac = if des.starts_with('D') || des.starts_with("TVS") {
             0.35
-        } else if matches!(role, Some(MemberRole::SeriesTerm)) || des.starts_with('R') {
+        } else if des.starts_with('R') {
             0.55
         } else {
             0.50

@@ -2444,12 +2444,15 @@ fn compute_ic_keep_clear_zones(
         .map(|ls| vec![Vec::new(); ls.portals.len()])
         .collect();
 
-    // Collect per-instance pad count, pad-center bounds, and member nets.
+    // Collect per-instance pad count, pad-center bounds, member nets, and pad lands.
     struct InstInfo {
         pad_count: usize,
         pad_bounds: Option<Bounds>,
         member_nets: BTreeSet<Id>,
-        thermal_polys: Vec<(Vec<Point>, Bounds)>,
+        /// Large standalone thermal pads `(net_opt, poly, bounds)`.
+        thermal_polys: Vec<(Option<Id>, Vec<Point>, Bounds)>,
+        /// All pad lands `(net_opt, bounds)` for interior segmented thermal-pad cluster detection.
+        pad_lands: Vec<(Option<Id>, Bounds)>,
     }
     let mut by_inst: BTreeMap<Id, InstInfo> = BTreeMap::new();
     for pp in placed {
@@ -2458,6 +2461,7 @@ fn compute_ic_keep_clear_zones(
             pad_bounds: None,
             member_nets: BTreeSet::new(),
             thermal_polys: Vec::new(),
+            pad_lands: Vec::new(),
         });
         entry.pad_count += 1;
         let b = pp.outline().bounds(0.0);
@@ -2480,6 +2484,10 @@ fn compute_ic_keep_clear_zones(
         let Some(bounds) = land.ring.bounds else {
             continue;
         };
+        let net_opt = land.conductor.net();
+        if let Some(info) = by_inst.get_mut(&instance) {
+            info.pad_lands.push((net_opt, bounds));
+        }
         let dx = bounds.max[0] - bounds.min[0];
         let dy = bounds.max[1] - bounds.min[1];
         if (dx >= 2.0 && dy >= 2.0) || (dx * dy >= 4.0 && dx >= 1.4 && dy >= 1.4) {
@@ -2487,7 +2495,7 @@ fn compute_ic_keep_clear_zones(
             if poly.len() >= 3
                 && let Some(info) = by_inst.get_mut(&instance)
             {
-                info.thermal_polys.push((poly, bounds));
+                info.thermal_polys.push((net_opt, poly, bounds));
             }
         }
     }
@@ -2514,28 +2522,94 @@ fn compute_ic_keep_clear_zones(
             && info
                 .pad_bounds
                 .is_some_and(|b| (b.max[0] - b.min[0]).max(b.max[1] - b.min[1]) >= 4.0);
-        let has_thermal = !info.thermal_polys.is_empty();
-        if !big_ic && !has_thermal {
+
+        // Emit dedicated thermal-pad zones whose `member_nets` contains ONLY the
+        // thermal pad's own net(s) (NOT perimeter GPIO pins!), so perimeter pins
+        // cannot hairpin inward across the thermal pad.
+        if !info.thermal_polys.is_empty() {
+            let mut thermal_nets: BTreeSet<Id> = BTreeSet::new();
+            let mut t_polys: Vec<(Vec<Point>, Bounds)> = Vec::new();
+            for (net_opt, poly, b) in info.thermal_polys {
+                if let Some(n) = net_opt {
+                    thermal_nets.insert(n);
+                }
+                t_polys.push((poly, b));
+            }
+            zones.push(IcKeepClearZone {
+                instance,
+                member_nets: thermal_nets,
+            });
+            zone_polys.push(t_polys);
+        }
+
+        // Detect segmented interior thermal-pad clusters (`>= 2` same-net pads
+        // strictly inside a `big_ic`'s perimeter inset by `>= 1.5 mm`, e.g., a
+        // 3×3 central GND diamond) and emit a dedicated thermal-cluster zone
+        // exempting ONLY that thermal pad's own net(s).
+        if big_ic && let Some(b) = info.pad_bounds {
+            let inset = 1.5_f64;
+            let ix0 = b.min[0] + inset;
+            let iy0 = b.min[1] + inset;
+            let ix1 = b.max[0] - inset;
+            let iy1 = b.max[1] - inset;
+            if ix1 > ix0 && iy1 > iy0 {
+                let mut interior_by_net: BTreeMap<Id, (usize, Bounds)> = BTreeMap::new();
+                for &(net_opt, lb) in &info.pad_lands {
+                    let Some(net_id) = net_opt else {
+                        continue;
+                    };
+                    let c = lb.center();
+                    if c[0] > ix0 && c[0] < ix1 && c[1] > iy0 && c[1] < iy1 {
+                        interior_by_net
+                            .entry(net_id)
+                            .and_modify(|(cnt, acc)| {
+                                *cnt += 1;
+                                *acc = acc.union(lb);
+                            })
+                            .or_insert((1, lb));
+                    }
+                }
+                for (net_id, (count, cluster_bounds)) in interior_by_net {
+                    if count < 2 {
+                        continue;
+                    }
+                    let rb = cluster_bounds.inflated(0.25);
+                    let rect = vec![
+                        [rb.min[0], rb.min[1]],
+                        [rb.max[0], rb.min[1]],
+                        [rb.max[0], rb.max[1]],
+                        [rb.min[0], rb.max[1]],
+                    ];
+                    let mut member_nets = BTreeSet::new();
+                    member_nets.insert(net_id);
+                    zones.push(IcKeepClearZone {
+                        instance,
+                        member_nets,
+                    });
+                    zone_polys.push(vec![(rect, rb)]);
+                }
+            }
+        }
+
+        if !big_ic {
             continue;
         }
-        let mut polys: Vec<(Vec<Point>, Bounds)> = info.thermal_polys;
-        if big_ic {
-            if let Some(cys) = courtyards_by_inst.get(&instance) {
-                polys.extend(cys.iter().cloned());
-            } else if let Some(b) = info.pad_bounds {
-                let inset = 0.35_f64;
-                let x0 = b.min[0] + inset;
-                let y0 = b.min[1] + inset;
-                let x1 = b.max[0] - inset;
-                let y1 = b.max[1] - inset;
-                if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
-                    let rect = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                    let rb = Bounds {
-                        min: [x0, y0],
-                        max: [x1, y1],
-                    };
-                    polys.push((rect, rb));
-                }
+        let mut polys: Vec<(Vec<Point>, Bounds)> = Vec::new();
+        if let Some(cys) = courtyards_by_inst.get(&instance) {
+            polys.extend(cys.iter().cloned());
+        } else if let Some(b) = info.pad_bounds {
+            let inset = 0.35_f64;
+            let x0 = b.min[0] + inset;
+            let y0 = b.min[1] + inset;
+            let x1 = b.max[0] - inset;
+            let y1 = b.max[1] - inset;
+            if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
+                let rect = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                let rb = Bounds {
+                    min: [x0, y0],
+                    max: [x1, y1],
+                };
+                polys.push((rect, rb));
             }
         }
         if polys.is_empty() {

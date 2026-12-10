@@ -5,6 +5,7 @@
 //! Strictly obeys `core-modules`: reads `crate::model::floorplan` and
 //! `crate::layout::*` only (never `crate::plan`). Fully deterministic
 //! (`BTreeMap`/`BTreeSet`, nanometre-quantized tie-breakers, zero wall clocks).
+use super::blueprint::BlockBlueprintAdherence;
 use super::floorplan::{FloorplanGuidance, nets_leaving_floorplan_corridors};
 use super::global::{AutorouteBrief, GlobalPlan, solve_global_with_context};
 use super::profile::RoutingProfile;
@@ -197,6 +198,8 @@ pub struct RouteDiagnostics {
     pub unsat_cores: Vec<UnsatCore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repair_options: Vec<RepairOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blueprint_adherence: Vec<BlockBlueprintAdherence>,
 }
 
 impl RouteDiagnostics {
@@ -208,6 +211,7 @@ impl RouteDiagnostics {
             && self.return_path_breaks.is_empty()
             && self.unsat_cores.is_empty()
             && self.repair_options.is_empty()
+            && self.blueprint_adherence.is_empty()
     }
 
     /// Attach minimal checked UNSAT conflict cores from exact window repair
@@ -478,6 +482,7 @@ pub fn build_diagnostics(
         return_path_breaks,
         unsat_cores: Vec::new(),
         repair_options,
+        blueprint_adherence: Vec::new(),
     }
 }
 
