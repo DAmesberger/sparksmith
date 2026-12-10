@@ -218,6 +218,90 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
     action
 }
 
+/// One numbered stage card (`01`..`06`) rendered by [`mission_stage_stack`] in
+/// the calm, high-signal visual language of `sparksmith.io`.
+#[derive(Clone, Copy, Debug)]
+pub struct MissionStageCard<'a> {
+    /// Two-digit monospace index (`"01"`..`"06"`).
+    pub index: &'a str,
+    /// Stage title (`"Architecture & BOM"`, `"Multilayer Floorplan"`, etc.).
+    pub title: &'a str,
+    /// Crisp 1-line engineering readout (`"34/34 nets routed · 0 DRC"`).
+    pub summary: &'a str,
+    /// Right-aligned soft status pill (`"Approved"`, `"0 ERC"`, `"3 locked"`, etc.).
+    pub badge: &'a str,
+    pub status: MissionStepStatus,
+}
+
+/// Soft translucent status pill (no heavy border) matching the website workflow cards.
+fn soft_status_pill(ui: &mut Ui, text: &str, fg: Color32, tinted: bool) {
+    let t = Tokens::get();
+    let [r, g, b, _] = fg.to_srgba_unmultiplied();
+    let bg = if tinted { Color32::from_rgba_unmultiplied(r, g, b, 34) } else { t.input_fill() };
+    let stroke = if tinted { Stroke::NONE } else { Stroke::new(1.0, t.border) };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(stroke)
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_2 as i8))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).font(type_face::semibold(t.font_small)).color(fg)).selectable(false));
+        });
+}
+
+/// Render the calm, numbered `01..06` stage card stack matching `sparksmith.io`'s
+/// guided board workflow cards: monospace index on the left, bold title + muted
+/// 1-line engineering readout in the middle, soft translucent status pill on the
+/// right, generous inner padding, and zero horizontal clipping.
+pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
+    if stages.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    let outer_w = dimension(ui.available_width());
+    ui.vertical(|ui| {
+        ui.set_width(outer_w);
+        ui.set_max_width(outer_w);
+        ui.spacing_mut().item_spacing.y = t.space_6;
+        for stage in stages {
+            let (badge_fg, tinted, border) = match stage.status {
+                MissionStepStatus::Done => (t.form_success, true, t.border),
+                MissionStepStatus::Active => (t.accent, true, t.form_primary),
+                MissionStepStatus::Warning => (t.form_warning, true, t.form_warning),
+                MissionStepStatus::Pending => (t.form_dim, false, t.border),
+            };
+            let frame = egui::Frame::NONE
+                .fill(t.input_fill())
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(t.radius_md)
+                .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
+            let inner_w = dimension(outer_w - 2.0 * t.space_12 - 2.0);
+            Container::show_backing(ui, frame, |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_8;
+                    ui.add(egui::Label::new(RichText::new(stage.index).font(type_face::mono(t.font_small)).color(t.form_dim)).selectable(false));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !stage.badge.is_empty() {
+                            soft_status_pill(ui, stage.badge, badge_fg, tinted);
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = t.space_2;
+                            ui.add(
+                                egui::Label::new(RichText::new(stage.title).font(type_face::semibold(t.font_button)).color(t.form_ink)).truncate(),
+                            );
+                            if !stage.summary.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(stage.summary).size(t.font_small).color(t.form_dim)).wrap());
+                            }
+                        });
+                    });
+                });
+            });
+        }
+    });
+}
+
 /// Kind of mechanical anchor in [`anchor_lock_card`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
@@ -876,6 +960,43 @@ mod tests {
         h.settle(&mut draw_locked);
         assert!(h.find(Role::Button, "Frontier").disabled);
         assert!(h.find(Role::Button, "EU Hybrid").disabled);
+    }
+
+    #[test]
+    fn mission_stage_stack_renders_numbered_cards_within_column_bounds() {
+        let stages = [
+            MissionStageCard {
+                index: "01",
+                title: "Architecture & BOM",
+                summary: "ESP32-S31 + USB-C · 4-layer stackup",
+                badge: "Approved",
+                status: MissionStepStatus::Done,
+            },
+            MissionStageCard {
+                index: "02",
+                title: "Schematic & Buses",
+                summary: "SPI1 harness, 45° bus entries · 0 ERC",
+                badge: "0 ERC",
+                status: MissionStepStatus::Done,
+            },
+            MissionStageCard {
+                index: "03",
+                title: "Multilayer Floorplan",
+                summary: "USB-C & mounting holes locked",
+                badge: "Active",
+                status: MissionStepStatus::Active,
+            },
+        ];
+        let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+        let mut draw = |ui: &mut Ui| {
+            mission_stage_stack(ui, &stages);
+        };
+        h.settle(&mut draw);
+        assert!(h.nodes.iter().any(|n| n.name == "01"));
+        assert!(h.nodes.iter().any(|n| n.name == "Architecture & BOM"));
+        assert!(h.nodes.iter().any(|n| n.name == "Approved"));
+        assert!(h.nodes.iter().any(|n| n.name == "03"));
+        assert!(h.nodes.iter().any(|n| n.name == "Multilayer Floorplan"));
     }
 
     #[test]

@@ -372,6 +372,8 @@ pub struct Assistant {
     pub balance_error: Option<String>,
     /// Whether the expandable per-category AI usage breakdown drawer is open.
     pub balance_popover_open: bool,
+    /// Whether the numbered `01..06` Mission Stage Card stack is expanded.
+    pub mission_stages_open: bool,
 }
 
 impl Default for Assistant {
@@ -429,6 +431,7 @@ impl Default for Assistant {
             balance_loading: false,
             balance_error: None,
             balance_popover_open: false,
+            mission_stages_open: true,
         }
     }
 }
@@ -1034,7 +1037,7 @@ impl Assistant {
         ui.add_space(t.space_4);
     }
 
-    fn render_mission_header(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn render_mission_header(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let connected_relay = self.conversation.provider == Some(Provider::SparksmithAccount);
         let has_phase = self.conversation.active_phase.is_some();
         let has_steps = !self.conversation.mission_checklist.is_empty();
@@ -1105,6 +1108,58 @@ impl Assistant {
                 mission_cards::PrivacyModeOption::Frontier => AiPrivacyMode::Frontier,
             };
             actions.push(Action::SelectPrivacyMode(mode));
+        }
+        if !self.conversation.mission_checklist.is_empty() {
+            let total = self.conversation.mission_checklist.len();
+            let done = self
+                .conversation
+                .mission_checklist
+                .iter()
+                .filter(|s| s.state == MissionStepState::Done)
+                .count();
+            let toggle_label = if self.mission_stages_open {
+                format!("▾ Stages ({done}/{total})")
+            } else {
+                format!("▸ Stages ({done}/{total})")
+            };
+            ui.add_space(Tokens::get().space_4);
+            if ui_kit::button(ui, &toggle_label, Button::Small).clicked() {
+                self.mission_stages_open = !self.mission_stages_open;
+            }
+            if self.mission_stages_open {
+                ui.add_space(Tokens::get().space_4);
+                let indices: Vec<String> = (1..=total).map(|i| format!("{i:02}")).collect();
+                let badges: Vec<&'static str> = self
+                    .conversation
+                    .mission_checklist
+                    .iter()
+                    .map(|step| match step.state {
+                        MissionStepState::Done => "Done",
+                        MissionStepState::Active => "Running",
+                        MissionStepState::Warning => "Check",
+                        MissionStepState::Pending => "Pending",
+                    })
+                    .collect();
+                let stage_cards: Vec<mission_cards::MissionStageCard<'_>> = self
+                    .conversation
+                    .mission_checklist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, step)| mission_cards::MissionStageCard {
+                        index: &indices[i],
+                        title: &step.title,
+                        summary: "",
+                        badge: badges[i],
+                        status: match step.state {
+                            MissionStepState::Pending => mission_cards::MissionStepStatus::Pending,
+                            MissionStepState::Active => mission_cards::MissionStepStatus::Active,
+                            MissionStepState::Done => mission_cards::MissionStepStatus::Done,
+                            MissionStepState::Warning => mission_cards::MissionStepStatus::Warning,
+                        },
+                    })
+                    .collect();
+                mission_cards::mission_stage_stack(ui, &stage_cards);
+            }
         }
     }
 
@@ -2120,21 +2175,40 @@ pub fn aggregate_usage_by_category(
     let mut total_input_tokens = 0u64;
     let mut cached_input_tokens = 0u64;
 
+    // Always aggregate token cache stats from `recent`.
     for req in &ai.recent {
-        let key = req
-            .purpose
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("assistant")
-            .to_ascii_lowercase();
-        let label = friendly_category_label(&key);
-        let entry = by_key.entry(key).or_insert_with(|| (label, 0, 0));
-        entry.1 = entry.1.saturating_add(req.cost_neur);
-        entry.2 = entry.2.saturating_add(1);
         total_input_tokens = total_input_tokens.saturating_add(req.input_tokens.unwrap_or(0));
         cached_input_tokens =
             cached_input_tokens.saturating_add(req.cached_input_tokens.unwrap_or(0));
+    }
+
+    if !ai.by_category.is_empty() {
+        for row in &ai.by_category {
+            let key = row.category.trim().to_ascii_lowercase();
+            let key = if key.is_empty() {
+                "assistant".to_owned()
+            } else {
+                key
+            };
+            let label = friendly_category_label(&key);
+            let entry = by_key.entry(key).or_insert_with(|| (label, 0, 0));
+            entry.1 = entry.1.saturating_add(row.month_neur);
+            entry.2 = entry.2.saturating_add(row.requests);
+        }
+    } else {
+        for req in &ai.recent {
+            let key = req
+                .purpose
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("assistant")
+                .to_ascii_lowercase();
+            let label = friendly_category_label(&key);
+            let entry = by_key.entry(key).or_insert_with(|| (label, 0, 0));
+            entry.1 = entry.1.saturating_add(req.cost_neur);
+            entry.2 = entry.2.saturating_add(1);
+        }
     }
 
     let mut categories: Vec<UsageCategoryRow> = by_key
