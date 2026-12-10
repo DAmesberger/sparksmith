@@ -226,9 +226,40 @@ pub fn compute_board_scorecard(
     project: &Project,
     check_settings: &CheckSettings,
 ) -> BoardScorecard {
-    let erc_errors = u32::try_from(sparksmith_core::erc::checks(project).len()).unwrap_or(u32::MAX);
-    let drc_errors = u32::try_from(sparksmith_core::layout::checks(project, check_settings).len())
-        .unwrap_or(u32::MAX);
+    let (erc_errors, drc_errors) = match sparksmith_core::issues::report(
+        project,
+        &sparksmith_core::library::Drafts::default(),
+        &sparksmith_core::issues::IssueScope::All,
+        check_settings,
+    ) {
+        Ok(rep) => {
+            let erc = rep
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.severity == sparksmith_core::issues::Severity::Error
+                        && r.area == sparksmith_core::issues::IssueArea::Schematic
+                })
+                .count();
+            let drc = rep
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.severity == sparksmith_core::issues::Severity::Error
+                        && r.area == sparksmith_core::issues::IssueArea::Board
+                })
+                .count();
+            (
+                u32::try_from(erc).unwrap_or(u32::MAX),
+                u32::try_from(drc).unwrap_or(u32::MAX),
+            )
+        }
+        Err(_) => (
+            u32::try_from(sparksmith_core::erc::checks(project).len()).unwrap_or(u32::MAX),
+            u32::try_from(sparksmith_core::layout::checks(project, check_settings).len())
+                .unwrap_or(u32::MAX),
+        ),
+    };
     let airwires = sparksmith_core::layout::airwires(project);
     let open_set: BTreeSet<Id> = airwires.iter().map(|(a, _)| a.net).collect();
 

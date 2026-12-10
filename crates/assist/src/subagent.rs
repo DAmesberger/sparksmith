@@ -151,9 +151,40 @@ pub fn compute_scorecard(
     check_settings: &sparksmith_core::layout::CheckSettings,
     ops_count: u32,
 ) -> Scorecard {
-    let erc_errors = u32::try_from(sparksmith_core::erc::checks(project).len()).unwrap_or(u32::MAX);
-    let drc_errors = u32::try_from(sparksmith_core::layout::checks(project, check_settings).len())
-        .unwrap_or(u32::MAX);
+    let (erc_errors, drc_errors) = match sparksmith_core::issues::report(
+        project,
+        &sparksmith_core::library::Drafts::default(),
+        &sparksmith_core::issues::IssueScope::All,
+        check_settings,
+    ) {
+        Ok(rep) => {
+            let erc = rep
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.severity == sparksmith_core::issues::Severity::Error
+                        && r.area == sparksmith_core::issues::IssueArea::Schematic
+                })
+                .count();
+            let drc = rep
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.severity == sparksmith_core::issues::Severity::Error
+                        && r.area == sparksmith_core::issues::IssueArea::Board
+                })
+                .count();
+            (
+                u32::try_from(erc).unwrap_or(u32::MAX),
+                u32::try_from(drc).unwrap_or(u32::MAX),
+            )
+        }
+        Err(_) => (
+            u32::try_from(sparksmith_core::erc::checks(project).len()).unwrap_or(u32::MAX),
+            u32::try_from(sparksmith_core::layout::checks(project, check_settings).len())
+                .unwrap_or(u32::MAX),
+        ),
+    };
     let airwires = sparksmith_core::layout::airwires(project);
     let unrouted_set: BTreeSet<sparksmith_core::Id> = airwires.iter().map(|(a, _)| a.net).collect();
     let unrouted_nets = u32::try_from(unrouted_set.len()).unwrap_or(u32::MAX);
@@ -1024,7 +1055,7 @@ fn run_single_subagent(
         Isolation::BoardClone => sandbox_grant(base_grant),
     };
     let tools = subagent_tools_for(task.isolation);
-    let system = subagent_system_prompt(task);
+    let system = subagent_system_prompt();
     let mut messages = vec![Message {
         role: Role::User,
         content: vec![Part::text(subagent_user_prompt(task))],
@@ -1064,7 +1095,7 @@ fn run_single_subagent(
         backend.set_harness_headers(child_harness);
 
         let request = ModelRequest {
-            system: &system,
+            system,
             tools: &tools,
             messages: &messages,
             max_output_tokens: parent.profile.output.per_request,
@@ -1318,46 +1349,56 @@ fn cancelled_decision(task: &SubagentTaskSpec, turns_used: u32) -> AgentDecision
     }
 }
 
-fn subagent_system_prompt(task: &SubagentTaskSpec) -> String {
-    let role_guidance = match task.role {
-        AgentRole::Research => {
-            "You are a focused EDA Research specialist. Inspect the project, components, nets, and datasheets to answer the goal accurately."
-        }
-        AgentRole::PartAuthor => {
-            "You are a focused EDA Part Author specialist. Verify pinouts, packages, footprints, and component specifications with precision."
-        }
-        AgentRole::Review => {
-            "You are a focused EDA Design Review specialist. Audit schematic connectivity, ERC/DRC issues, decoupling, and layout integrity."
-        }
-        AgentRole::LayoutSandbox => {
-            "You are a focused PCB Layout Sandbox specialist working on an isolated board clone. Explore placement/routing improvements cleanly."
-        }
-        AgentRole::Summarize => {
-            "You are a focused Engineering Summarization specialist. Distill project facts, findings, and open risks clearly."
-        }
-        AgentRole::Coordinator => "You are a focused EDA specialist.",
-    };
-    let iso_guidance = match task.isolation {
-        Isolation::ReadOnly => {
-            "Isolation: read_only. You may only inspect the design using find, describe, and query. Do not attempt mutations."
-        }
-        Isolation::BoardClone => {
-            "Isolation: board_clone. You are operating on a sandboxed clone of the board; your edits will be scored deterministically for ERC/DRC/routing before the coordinator decides whether to apply them."
-        }
-    };
-    format!(
-        "{role_guidance}\n{iso_guidance}\n\
-         When finished, respond with a JSON object:\n\
-         {{\"summary\": \"...\", \"findings\": [\"...\"], \"recommendations\": [\"...\"]}}"
-    )
+/// Static shared system prompt across all subagent roles & isolation modes so
+/// parallel workers and multi-turn subagent loops share one stable KV-cache prefix.
+/// Per-task role, isolation, goal, and context refs are placed in the first User turn.
+const SUBAGENT_SHARED_SYSTEM_PROMPT: &str = "\
+You are a focused Sparksmith EDA specialist subagent assisting a coordinator.\n\
+Follow the Role, Isolation, and Goal specified in the user message.\n\
+Use concise, scoped tool calls (`find`, `describe`, `query`; plus `apply`/`act` only when Isolation is `board_clone`).\n\
+Never guess parameter keys: use `query library.search {\"query\":\"...\"}` and `query help.topic {\"id\":\"...\"}`.\n\
+When finished, respond with a JSON object:\n\
+{\"summary\": \"...\", \"findings\": [\"...\"], \"recommendations\": [\"...\"]}";
+
+fn subagent_system_prompt() -> &'static str {
+    SUBAGENT_SHARED_SYSTEM_PROMPT
 }
 
 fn subagent_user_prompt(task: &SubagentTaskSpec) -> String {
+    let role_guidance = match task.role {
+        AgentRole::Research => {
+            "Role: research — inspect the project, components, nets, and datasheets to answer the goal accurately."
+        }
+        AgentRole::PartAuthor => {
+            "Role: part_author — verify pinouts, packages, footprints, and component specifications with precision."
+        }
+        AgentRole::Review => {
+            "Role: review — audit schematic connectivity, ERC/DRC issues, decoupling, and layout integrity."
+        }
+        AgentRole::LayoutSandbox => {
+            "Role: layout_sandbox — explore placement/routing improvements cleanly on this isolated board clone."
+        }
+        AgentRole::Summarize => {
+            "Role: summarize — distill project facts, findings, and open risks clearly."
+        }
+        AgentRole::Coordinator => "Role: specialist.",
+    };
+    let iso_guidance = match task.isolation {
+        Isolation::ReadOnly => {
+            "Isolation: read_only — inspect using find, describe, and query only; do not attempt mutations."
+        }
+        Isolation::BoardClone => {
+            "Isolation: board_clone — edits run on a sandboxed board clone and are scored deterministically for ERC/DRC/routing before the coordinator decides whether to apply them."
+        }
+    };
     if task.context_refs.is_empty() {
-        format!("Task ID: {}\nGoal: {}", task.id, task.goal)
+        format!(
+            "{role_guidance}\n{iso_guidance}\nTask ID: {}\nGoal: {}",
+            task.id, task.goal
+        )
     } else {
         format!(
-            "Task ID: {}\nGoal: {}\nContext refs: {}",
+            "{role_guidance}\n{iso_guidance}\nTask ID: {}\nGoal: {}\nContext refs: {}",
             task.id,
             task.goal,
             task.context_refs.join(", ")

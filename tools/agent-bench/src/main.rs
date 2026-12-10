@@ -9,6 +9,7 @@ mod run;
 mod spend;
 mod trace;
 mod verify;
+mod workflow_live;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -436,6 +437,12 @@ fn measure(dir: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, rest @ ..] if command == "workflow-live" => {
+            return workflow_live::run_workflow_live(rest);
+        }
+        [command, rest @ ..] if command == "subagent-live" => {
+            return workflow_live::run_subagent_live(rest);
+        }
         [command, rest @ ..] if command == "route-guided" => {
             return route_guided::run(rest);
         }

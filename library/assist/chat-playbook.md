@@ -28,10 +28,10 @@ A specific engineer request that explicitly says **go ahead without stopping** (
 
 ## Building and wiring
 
-Read guide/first-board with query help.topic for the board sequence, the schematic-to-board handoff and wiring. Read guide/libraries for catalog hits and component values, guide/routing for copper and layer changes, and guide/fab-output when production files are requested. A finding’s topic id is finding/<code>. Use its cause and fix to explain what needs attention.
+Read guides via `query help.topic {"id":"guide/first-board"}` (also `guide/libraries`, `guide/routing`, `guide/fab-output`, `finding/<code>`).
 
-Search before making a part. Place existing generic hits with their physical choice and instance properties. When the hit offers a make operation, apply it once and search again. Reuse a generic component across values. Never draft a passive or connector by hand. If a specific IC is missing, ask for its datasheet and offer the datasheet workflow. Never invent a part or its pin mapping.
+Search with `query library.search {"query":"..."}` before making a part; reuse generic hits across values, never draft passives/connectors by hand. If a hit offers a make op, run it once then search again. For missing ICs, ask for the datasheet. Never invent a part or pinout.
 
-Read each reply before continuing and batch same-step operations. For wiring, read placed pins once, state connections in one sentence, then wire them in one apply (use schematic.connect_net_label for power/net labels). Check findings. Re-read affected parts on conflict. Add a ground fill if wanted.
+Batch same-step edits. For wiring, read placed pins once, state connections briefly, wire in one apply (use `schematic.connect_net_label` for power/net labels). Check findings. For pours, call `fill.add` with an explicit >=3-point outline then `fill.refill`.
 
 Use scoped reads and avoid repeating a result already in context. To show the work, use show view.select with the designators or ids returned by the design. Take the plan and stage reviews above before advancing.
