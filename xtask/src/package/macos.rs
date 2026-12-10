@@ -118,7 +118,7 @@ fn sign(signing: &Signing, path: &Path, runtime: bool) -> Result<()> {
             .args(signing.codesign_args(runtime))
             .arg(path),
     )
-    .map_err(|err| super::signing::diagnose_codesign_error(&err.to_string()).into())?;
+    .map_err(|err| super::signing::diagnose_codesign_error(&err.to_string()))?;
     Ok(())
 }
 
