@@ -396,9 +396,12 @@ impl PcbEditor {
             let Some(first) = points.first().copied() else {
                 continue;
             };
+            let floorplan = self.is_floorplan();
             let selected = self.block_selected(*id);
             let color = if selected {
                 t.body_selected
+            } else if floorplan {
+                t.text
             } else {
                 t.text_dim
             };
@@ -414,7 +417,16 @@ impl PcbEditor {
             points.push(first);
             painter.extend(Shape::dashed_line_with_offset(
                 &points,
-                Stroke::new(if selected { 2.0 } else { 1.5 }, color),
+                Stroke::new(
+                    if selected {
+                        2.0
+                    } else if floorplan {
+                        1.6
+                    } else {
+                        1.5
+                    },
+                    color,
+                ),
                 &DASHES,
                 &GAPS,
                 0.0,
@@ -428,7 +440,7 @@ impl PcbEditor {
             };
             let width = name.size().x + mark;
             // Under the border, in its middle where nothing else is drawn.
-            let at = egui::pos2(
+            let raw_at = egui::pos2(
                 bounds.center().x - width / 2.0,
                 if border {
                     bounds.center().y - name.size().y
@@ -436,6 +448,27 @@ impl PcbEditor {
                     bounds.bottom() + t.space_2
                 },
             );
+            let pad = egui::vec2(5.0, 2.0);
+            let badge_rect = super::floorplan_paint::clamp_label_rect(
+                egui::Rect::from_min_size(
+                    raw_at - pad,
+                    egui::vec2(width, name.size().y) + pad * 2.0,
+                ),
+                painter.clip_rect(),
+                super::floorplan_paint::LABEL_VIEWPORT_MARGIN_PX,
+            );
+            let at = if floorplan {
+                painter.rect_filled(badge_rect, t.radius_sm, t.panel.gamma_multiply(0.88));
+                painter.rect_stroke(
+                    badge_rect,
+                    t.radius_sm,
+                    Stroke::new(1.0, color.gamma_multiply(0.75)),
+                    egui::StrokeKind::Inside,
+                );
+                badge_rect.min + pad
+            } else {
+                raw_at
+            };
             if block.locked {
                 let glyph = egui::pos2(at.x + hold_mark::GLYPH / 2.0, at.y + name.size().y / 2.0);
                 hold_mark::paint_glyph(painter, glyph, hold_mark::GLYPH, Hold::Locked);

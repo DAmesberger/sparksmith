@@ -6,8 +6,9 @@
 //! hiding, or hovering overlays never rebuilds 2D or 3D geometry.
 use super::floorplan_colors::FloorplanColorMode;
 use super::floorplan_paint::{
-    DragPreview, FloorplanHit, FloorplanPaintCtx, ProposalPreview, hit_test_floorplan,
-    paint_floorplan_layer,
+    DragPreview, FloorplanHit, FloorplanPaintCtx, FloorplanRenderStyle, ProposalPreview,
+    hit_test_floorplan, paint_floorplan_layer_labels, paint_floorplan_layer_overlay,
+    paint_floorplan_layer_underlay,
 };
 use super::{BoardView, PcbEditor, PcbMode, snap};
 use crate::kit::card::{CardResponse, Inspector, Region};
@@ -165,13 +166,63 @@ impl FloorplanDrag {
     }
 }
 
+/// Lightweight floorplan reference overlay shown in 2D Layout mode
+/// without obscuring copper or interfering with Layout picking/routing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayoutPlanOverlay {
+    #[default]
+    Off,
+    /// Lightweight dashed area outlines & clamped zone labels (zero fill).
+    Outlines,
+    /// Dashed area outlines + corridor / fast-lane guide ribbons & labels.
+    Corridors,
+}
+
+impl LayoutPlanOverlay {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Outlines, Self::Corridors];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Outlines,
+            Self::Outlines => Self::Corridors,
+            Self::Corridors => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Outlines => "Outlines",
+            Self::Corridors => "Corridors",
+        }
+    }
+
+    pub fn ribbon_label(self) -> &'static str {
+        match self {
+            Self::Off => "Plan: Off",
+            Self::Outlines => "Plan: Outlines",
+            Self::Corridors => "Plan: Corridors",
+        }
+    }
+
+    pub fn options() -> [(Self, String); 3] {
+        Self::ALL.map(|m| (m, m.label().to_owned()))
+    }
+}
+
 /// Display-only and interactive state for Floorplan overlays and mode.
 #[derive(Default)]
 pub(super) struct FloorplanUi {
     /// Per-layer explicit overlay visibility overrides. Layers without an entry
-    /// default to shown in [`PcbMode::Floorplan`] and hidden in Layout / 3D.
+    /// default to shown ONLY for the active copper layer in [`PcbMode::Floorplan`]
+    /// and hidden in Layout / 3D.
     pub(super) overlays: BTreeMap<CopperLayer, bool>,
     pub(super) color_mode: FloorplanColorMode,
+    /// Lightweight Layout-view floorplan reference mode (`Off / Outlines / Corridors`).
+    pub(super) layout_reference: LayoutPlanOverlay,
+    /// Whether power-tree branch arrows & pills are shown on the 2D Floorplan canvas.
+    /// Hidden by default to prevent visual clutter; hovering/selecting a rail still shows it.
+    pub(super) show_power_tree: bool,
     pub(super) selected: Option<FloorplanSelection>,
     pub(super) hovered_canvas: Option<FloorplanHit>,
     pub(super) hovered_card: Option<Id>,
@@ -191,18 +242,32 @@ pub(super) struct FloorplanUi {
 }
 
 impl FloorplanUi {
-    /// Keep user preferences (overlay overrides & colour mode) across document opens.
+    /// Keep user preferences (overlay overrides, colour mode, reference mode) across document opens.
     pub(super) fn kept(&self) -> Self {
         Self {
             overlays: self.overlays.clone(),
             color_mode: self.color_mode,
+            layout_reference: self.layout_reference,
+            show_power_tree: self.show_power_tree,
             ..Self::default()
         }
     }
 
-    pub(super) fn overlay_shown(&self, layer: CopperLayer, mode: PcbMode) -> bool {
-        let default = mode == PcbMode::Floorplan;
+    pub(super) fn overlay_shown(
+        &self,
+        layer: CopperLayer,
+        mode: PcbMode,
+        active_layer: CopperLayer,
+    ) -> bool {
+        let default = mode == PcbMode::Floorplan && layer == active_layer;
         self.overlays.get(&layer).copied().unwrap_or(default)
+    }
+
+    pub(super) fn selected_power_rail(&self) -> Option<Id> {
+        match self.selected {
+            Some(FloorplanSelection::PowerRail { net }) => Some(net),
+            _ => None,
+        }
     }
 
     pub(super) fn effective_hovered_id(&self) -> Option<Id> {
@@ -596,7 +661,18 @@ fn summarize_intent(
 impl PcbEditor {
     /// Whether the floorplan overlay for `layer` is currently shown.
     pub fn floorplan_overlay_shown(&self, layer: CopperLayer) -> bool {
-        self.floorplan.overlay_shown(layer, self.mode)
+        self.floorplan.overlay_shown(layer, self.mode, self.layer)
+    }
+
+    /// Lightweight Layout-view floorplan reference overlay mode (`Off / Outlines / Corridors`).
+    #[cfg(test)]
+    pub fn layout_plan_overlay(&self) -> LayoutPlanOverlay {
+        self.floorplan.layout_reference
+    }
+
+    /// Cycle Layout-view floorplan reference mode: `Off → Outlines → Corridors → Off`.
+    pub fn cycle_layout_plan_overlay(&mut self) {
+        self.floorplan.layout_reference = self.floorplan.layout_reference.next();
     }
 
     /// Explicitly toggle the floorplan overlay for `layer` (display-only; zero geometry rebuild).
@@ -746,8 +822,89 @@ impl PcbEditor {
         order
     }
 
-    /// Paint every visible layer's floorplan overlay onto the 2D board canvas.
-    pub(super) fn paint_floorplan_2d(
+    /// Visible 2D floorplan layers paired with their visual style (bottom-to-top
+    /// order, active layer last so its walls and handles sit on top).
+    ///
+    /// - In `PcbMode::Floorplan`, the active layer uses [`FloorplanRenderStyle::Full`]
+    ///   while any explicitly toggled-on secondary layers render as lightweight
+    ///   [`FloorplanRenderStyle::SecondaryGhost`] outlines/hatches (never stacked solid fills).
+    /// - In `PcbMode::Layout`, when `layout_reference` is `Outlines` or `Corridors`,
+    ///   the active layer (plus any explicitly enabled layers) renders as non-obstructive
+    ///   dashed reference outlines/corridors so copper stays crystal clear.
+    fn floorplan_paint_layers_2d(&self) -> Vec<(CopperLayer, FloorplanRenderStyle)> {
+        match self.mode {
+            PcbMode::Floorplan => self
+                .visible_floorplan_layers()
+                .into_iter()
+                .map(|layer| {
+                    let style = if layer == self.layer {
+                        FloorplanRenderStyle::Full
+                    } else {
+                        FloorplanRenderStyle::SecondaryGhost
+                    };
+                    (layer, style)
+                })
+                .collect(),
+            PcbMode::Layout => {
+                let ref_style = match self.floorplan.layout_reference {
+                    LayoutPlanOverlay::Off => None,
+                    LayoutPlanOverlay::Outlines => Some(FloorplanRenderStyle::ReferenceOutlines),
+                    LayoutPlanOverlay::Corridors => Some(FloorplanRenderStyle::ReferenceCorridors),
+                };
+                if let Some(style) = ref_style {
+                    let mut layers = self.visible_floorplan_layers();
+                    if !layers.contains(&self.layer) {
+                        layers.push(self.layer);
+                    }
+                    layers.into_iter().map(|layer| (layer, style)).collect()
+                } else {
+                    self.visible_floorplan_layers()
+                        .into_iter()
+                        .map(|layer| {
+                            let style = if layer == self.layer {
+                                FloorplanRenderStyle::Full
+                            } else {
+                                FloorplanRenderStyle::SecondaryGhost
+                            };
+                            (layer, style)
+                        })
+                        .collect()
+                }
+            }
+            PcbMode::ThreeD => Vec::new(),
+        }
+    }
+
+    fn build_floorplan_paint_ctx_2d<'a>(
+        &'a self,
+        view: &'a BoardView,
+        painter: &'a egui::Painter,
+        style: FloorplanRenderStyle,
+        canvas_clear: Option<egui::Rect>,
+        drag_preview: Option<&'a DragPreview>,
+        proposal_preview: Option<&'a ProposalPreview>,
+    ) -> FloorplanPaintCtx<'a> {
+        let mut ctx = FloorplanPaintCtx::new(view, painter, 0.0);
+        ctx.color_mode = self.floorplan.color_mode;
+        ctx.render_style = style;
+        ctx.peel_hatch = false;
+        ctx.show_handles = self.mode == PcbMode::Floorplan && style == FloorplanRenderStyle::Full;
+        ctx.show_power_tree = self.floorplan.show_power_tree;
+        ctx.show_rough_parts =
+            self.mode == PcbMode::Floorplan && style == FloorplanRenderStyle::Full;
+        ctx.hovered = self.floorplan.effective_hovered_id();
+        ctx.selected = self.floorplan.selected.map(FloorplanSelection::id);
+        ctx.selected_power_rail = self.floorplan.selected_power_rail();
+        ctx.label_bounds = canvas_clear;
+        ctx.drag_preview = drag_preview;
+        ctx.proposal_preview = proposal_preview;
+        ctx
+    }
+
+    /// **Pass 1 (Underlay):** Paint translucent floorplan fills, `KeepClear` red
+    /// hatches, and corridor lane ribbons RIGHT AFTER the board outline + grid
+    /// and BEFORE pads, copper, silkscreen, courtyards, and placed part bodies.
+    pub(super) fn paint_floorplan_underlay_2d(
         &self,
         painter: &egui::Painter,
         view: BoardView,
@@ -756,27 +913,72 @@ impl PcbEditor {
         if project.floorplan.is_empty() {
             return;
         }
-        let layers = self.visible_floorplan_layers();
+        let layers = self.floorplan_paint_layers_2d();
         if layers.is_empty() {
             return;
         }
         let drag_preview = self.floorplan.drag.as_ref().map(FloorplanDrag::preview);
         let proposal_preview = self.active_proposal_preview(project);
-        let hovered = self.floorplan.effective_hovered_id();
-        let selected = self.floorplan.selected.map(FloorplanSelection::id);
-        let show_handles = self.mode == PcbMode::Floorplan;
-        for layer in layers {
-            let mut ctx = FloorplanPaintCtx::new(&view, painter, 0.0);
-            ctx.color_mode = self.floorplan.color_mode;
-            ctx.peel_hatch = false;
-            ctx.show_handles = show_handles;
-            ctx.show_power_tree = true;
-            ctx.show_rough_parts = true;
-            ctx.hovered = hovered;
-            ctx.selected = selected;
-            ctx.drag_preview = drag_preview.as_ref();
-            ctx.proposal_preview = proposal_preview.as_ref();
-            paint_floorplan_layer(project, layer, &ctx);
+        for (layer, style) in layers {
+            let ctx = self.build_floorplan_paint_ctx_2d(
+                &view,
+                painter,
+                style,
+                None,
+                drag_preview.as_ref(),
+                proposal_preview.as_ref(),
+            );
+            paint_floorplan_layer_underlay(project, layer, &ctx);
+        }
+    }
+
+    /// **Pass 2 (Overlay + Unified Top-Most Labels):** Paint crisp area borders,
+    /// shared walls/handles, unplaced rough part ghosts, active power-tree lines,
+    /// drag/proposal previews, and ONE unified collision-free top-most label pass
+    /// AFTER all placed parts and functional blocks so no fill ever veils a label.
+    pub(super) fn paint_floorplan_overlay_2d(
+        &self,
+        painter: &egui::Painter,
+        view: BoardView,
+        project: &Project,
+        canvas_clear: egui::Rect,
+    ) {
+        if project.floorplan.is_empty() {
+            return;
+        }
+        let layers = self.floorplan_paint_layers_2d();
+        if layers.is_empty() {
+            return;
+        }
+        let drag_preview = self.floorplan.drag.as_ref().map(FloorplanDrag::preview);
+        let proposal_preview = self.active_proposal_preview(project);
+
+        // 2a. Crisp borders, corridors, walls, handles, rough ghosts & previews.
+        for &(layer, style) in &layers {
+            let ctx = self.build_floorplan_paint_ctx_2d(
+                &view,
+                painter,
+                style,
+                Some(canvas_clear),
+                drag_preview.as_ref(),
+                proposal_preview.as_ref(),
+            );
+            paint_floorplan_layer_overlay(project, layer, &ctx);
+        }
+
+        // 2b. Unified top-most label pass: active layer first so its pills win
+        // screen-space collision avoidance over secondary ghost layers.
+        let mut placed_rects = Vec::new();
+        for &(layer, style) in layers.iter().rev() {
+            let ctx = self.build_floorplan_paint_ctx_2d(
+                &view,
+                painter,
+                style,
+                Some(canvas_clear),
+                drag_preview.as_ref(),
+                proposal_preview.as_ref(),
+            );
+            paint_floorplan_layer_labels(project, layer, &ctx, &mut placed_rects);
         }
     }
 
@@ -1208,14 +1410,19 @@ impl PcbEditor {
         // 1. Header & Mode Controls + Quick Actions
         kit::section(ui, "plan-controls", "Plan", true, None, |ui| {
             let color_options = [
-                (FloorplanColorMode::LayerPastel, "Layer pastel".to_owned()),
                 (FloorplanColorMode::Function, "Function".to_owned()),
+                (FloorplanColorMode::LayerPastel, "Layer pastel".to_owned()),
             ];
             kit::choice_row(
                 ui,
                 "Colours",
                 &mut self.floorplan.color_mode,
                 &color_options,
+            );
+            kit::check_row(
+                ui,
+                "Power tree overlay",
+                &mut self.floorplan.show_power_tree,
             );
             ui.horizontal_wrapped(|ui| {
                 let has_unplaced = project
@@ -1456,6 +1663,9 @@ impl PcbEditor {
                         let (resp, _) = kit::item_row(ui, &row, |ui| {
                             kit::note_line(ui, &volt);
                         });
+                        if resp.hovered {
+                            self.floorplan.hovered_card = Some(rail.net);
+                        }
                         if resp.clicked {
                             self.floorplan.selected =
                                 Some(FloorplanSelection::PowerRail { net: rail.net });
@@ -1860,5 +2070,77 @@ fn render_rationale_block(
                 kit::value_row(ui, label, &value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_shown_defaults_to_active_layer_only_in_2d_floorplan() {
+        let mut ui = FloorplanUi::default();
+        let all_layers = [
+            CopperLayer::Top,
+            CopperLayer::Inner(1),
+            CopperLayer::Inner(2),
+            CopperLayer::Bottom,
+        ];
+
+        // In 2D Floorplan with Top active, ONLY Top defaults to visible.
+        for layer in all_layers {
+            assert_eq!(
+                ui.overlay_shown(layer, PcbMode::Floorplan, CopperLayer::Top),
+                layer == CopperLayer::Top,
+                "only active layer Top should default to visible in 2D Floorplan (layer={layer:?})"
+            );
+        }
+
+        // Switching active layer to Inner(1) shows ONLY Inner(1) by default.
+        for layer in all_layers {
+            assert_eq!(
+                ui.overlay_shown(layer, PcbMode::Floorplan, CopperLayer::Inner(1)),
+                layer == CopperLayer::Inner(1),
+                "only active layer Inner(1) should default to visible (layer={layer:?})"
+            );
+        }
+
+        // Layout and 3D peel default to all layers off until explicitly toggled.
+        for mode in [PcbMode::Layout, PcbMode::ThreeD] {
+            for layer in all_layers {
+                assert!(
+                    !ui.overlay_shown(layer, mode, CopperLayer::Top),
+                    "mode={mode:?} should default layer={layer:?} to hidden"
+                );
+            }
+        }
+
+        // Explicit multi-layer toggles still work independently (e.g. for 3D peel or 2D ghosts).
+        ui.overlays.insert(CopperLayer::Bottom, true);
+        assert!(ui.overlay_shown(CopperLayer::Top, PcbMode::Floorplan, CopperLayer::Top));
+        assert!(ui.overlay_shown(CopperLayer::Bottom, PcbMode::Floorplan, CopperLayer::Top));
+        assert!(ui.overlay_shown(CopperLayer::Bottom, PcbMode::ThreeD, CopperLayer::Top));
+        assert!(!ui.overlay_shown(CopperLayer::Inner(1), PcbMode::Floorplan, CopperLayer::Top));
+    }
+
+    #[test]
+    fn floorplan_defaults_to_semantic_function_colors_and_hidden_power_tree() {
+        let ui = FloorplanUi::default();
+        assert_eq!(ui.color_mode, FloorplanColorMode::Function);
+        assert!(!ui.show_power_tree);
+        assert_eq!(ui.layout_reference, LayoutPlanOverlay::Off);
+    }
+
+    #[test]
+    fn layout_plan_overlay_cycles_off_outlines_corridors() {
+        let engine = Engine::default();
+        let mut editor = PcbEditor::default();
+        assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Off);
+        let _ = editor.on_tool("plan-overlay", &engine);
+        assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Outlines);
+        let _ = editor.on_tool("plan-overlay", &engine);
+        assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Corridors);
+        let _ = editor.on_tool("plan-overlay", &engine);
+        assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Off);
     }
 }

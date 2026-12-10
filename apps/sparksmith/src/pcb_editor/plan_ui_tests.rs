@@ -265,13 +265,14 @@ fn floorplan_overlays_and_hover_rebuild_zero_geometry() -> TestResult {
     editor.set_floorplan_overlay(CopperLayer::Top, false);
     assert!(!editor.floorplan_overlay_shown(CopperLayer::Top));
     editor.set_floorplan_overlay(CopperLayer::Top, true);
-    editor.toggle_floorplan_color_mode();
     assert_eq!(editor.floorplan_color_mode(), FloorplanColorMode::Function);
-    editor.set_floorplan_color_mode(FloorplanColorMode::LayerPastel);
+    editor.toggle_floorplan_color_mode();
     assert_eq!(
         editor.floorplan_color_mode(),
         FloorplanColorMode::LayerPastel
     );
+    editor.set_floorplan_color_mode(FloorplanColorMode::Function);
+    assert_eq!(editor.floorplan_color_mode(), FloorplanColorMode::Function);
 
     let area_pos = view.screen([10.0, 12.0]);
     let (_, out, _) = canvas_step(

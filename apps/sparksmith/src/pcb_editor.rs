@@ -1518,6 +1518,22 @@ impl PcbEditor {
                         Button::new("refill", "update", "Refill")
                             .enabled(!engine.project().fills.is_empty())
                             .tip("Compute the copper of every fill from the board as it is now"),
+                        Button::new(
+                            "plan-overlay",
+                            "polygon",
+                            self.floorplan.layout_reference.ribbon_label(),
+                        )
+                        .enabled(!not_layout)
+                        .selected(
+                            !not_layout
+                                && self.floorplan.layout_reference
+                                    != plan_card::LayoutPlanOverlay::Off,
+                        )
+                        .tip(if not_layout {
+                            "Toggle lightweight floorplan reference zones & corridors in Layout view"
+                        } else {
+                            "Cycle lightweight floorplan reference overlay (Off / Outlines / Corridors)"
+                        }),
                     ],
                 },
                 Group {
@@ -1608,6 +1624,9 @@ impl PcbEditor {
                 return Some(Operation::Fill(layout::fill::FillCommand::Refill {
                     target: layout::fill::RefillTarget::All,
                 }));
+            }
+            "plan-overlay" if self.mode == PcbMode::Layout => {
+                self.cycle_layout_plan_overlay();
             }
             _ => {}
         }
@@ -3322,6 +3341,7 @@ impl PcbEditor {
     /// drawings, then its copper, through-hole copper, the near copper,
     /// holes, then the near drawings, airwires, outlines and labels.
     fn paint_board(&self, painter: &egui::Painter, view: BoardView, project: &Project) {
+        let canvas_clear = crate::shell::canvas_clear(painter.ctx(), painter.clip_rect());
         let t = Tokens::get();
         let ink = BoardInk::get();
         let scale = view.view.scale;
@@ -3373,6 +3393,10 @@ impl PcbEditor {
                 Stroke::new(0.5, t.grid),
             );
         }
+        // Pass 1 (Floorplan Underlay): translucent area fills, red KeepClear
+        // hatches, and corridor lane ribbons BEFORE pads, tracks, vias,
+        // silkscreen, courtyards, and part bodies so parts stay legible on top.
+        self.paint_floorplan_underlay_2d(painter, view, project);
         // Far side drawings dimmed underneath; then every copper layer but
         // the active one, farthest first and dimmed by the focus mode; the
         // near assembly drawing, the through-hole pads and the active
@@ -3387,9 +3411,14 @@ impl PcbEditor {
             .filter_map(|l| {
                 self.look(*l, near).map(|look| {
                     let look = if floorplan_mute {
+                        let shade = if *l == self.layer {
+                            look.shade.max(0.85)
+                        } else {
+                            look.shade.min(FAR_SHADE)
+                        };
                         Look {
-                            shade: look.shade.min(FAR_SHADE).min(0.28),
-                            tint: Some(look.tint.unwrap_or(1.0).min(0.25)),
+                            shade,
+                            tint: Some(look.tint.unwrap_or(1.0).min(0.45)),
                         }
                     } else {
                         look
@@ -3478,6 +3507,8 @@ impl PcbEditor {
             };
             let color = if selected {
                 t.body_selected
+            } else if floorplan_mute {
+                t.text
             } else {
                 t.text_dim
             };
@@ -3536,7 +3567,10 @@ impl PcbEditor {
             }
         }
         self.paint_blocks(painter, view, project);
-        self.paint_floorplan_2d(painter, view, project);
+        // Pass 2 (Floorplan Overlay + Unified Top-Most Labels): crisp borders,
+        // shared walls/handles, unplaced rough part ghosts, and collision-free
+        // viewport-clamped labels painted AFTER placed parts and blocks.
+        self.paint_floorplan_overlay_2d(painter, view, project, canvas_clear);
     }
 
     /// The copper of one layer as `look` has it: its fills, tracks and
