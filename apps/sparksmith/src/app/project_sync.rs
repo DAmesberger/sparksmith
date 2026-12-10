@@ -8,12 +8,16 @@
 //! - Community Boards browsing and 1-click Remix work without signing in.
 //! - The top-bar account/sync chip stays silent when offline or signed out.
 use super::App;
+use crate::collab_ui::{self, LiveSessionStatus, TopBarCollabAction};
 use crate::kit;
 use crate::kit::severity::Level;
 use crate::online_library::{AccountAction, AccountView, open_in_browser};
 use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
 use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
+use sparksmith_assist::collab_client::{
+    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabRoomClient, CollabToken,
+};
 use sparksmith_assist::e2ee::{
     AccountKeypair, DekRecipient, E2EE_REVISION_SCOPE, HubE2eeClient, HubE2eeEnvelope,
     HubMilestoneTag, HubProjectE2eePolicy, HubRecipientKind, MilestoneStage, ProjectDek,
@@ -37,12 +41,14 @@ use sparksmith_assist::project_sync::{
     default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
     format_bytes, suggest_project_slug,
 };
+use sparksmith_core::collab::{CollabPresence, CollabRole};
 use sparksmith_core::format::EditorFile;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 /// Standardized `sparksmith://` deep-link parser and arrival queue.
 pub(crate) mod deep_link {
@@ -542,6 +548,214 @@ impl VisibilityChoice {
 
 const MAX_PREVIEW_TEXTURES: usize = 48;
 
+/// Control commands sent from the UI thread to the background Co-op Room worker.
+enum CoopWorkerCmd {
+    Leave,
+}
+
+/// Live events delivered from the background Co-op Room worker back to [`App`].
+enum CoopWorkerEvent {
+    Connected {
+        room_id: String,
+        session_id: String,
+        role: CollabRole,
+        server_seq: u64,
+        peers: Vec<CollabPresence>,
+        invite_url: String,
+    },
+    PeersUpdated {
+        peers: Vec<CollabPresence>,
+        server_seq: u64,
+        pending_ops: usize,
+    },
+    PlanRequired(String),
+    Disconnected(Option<String>),
+}
+
+/// UI actions emitted by the `Co-op Room` section inside `Project Sync…`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CoopSectionAction {
+    #[default]
+    None,
+    JoinRoom,
+    CopyInviteLink,
+    LeaveRoom,
+    DismissNotice,
+}
+
+/// Cooperative live-editing room state owned by [`ProjectSyncWindow`].
+#[derive(Default)]
+pub(super) struct CoopRoomState {
+    pub(super) status: LiveSessionStatus,
+    pub(super) local_session_id: String,
+    pub(super) peers: Vec<CollabPresence>,
+    pub(super) invite_url: Option<String>,
+    pub(super) invite_token: String,
+    pub(super) error: Option<String>,
+    pub(super) note: Option<String>,
+    pub(super) busy: bool,
+    cmd_tx: Option<Sender<CoopWorkerCmd>>,
+    evt_rx: Option<Receiver<CoopWorkerEvent>>,
+}
+
+impl CoopRoomState {
+    fn sync_canvas(&self) {
+        if matches!(self.status, LiveSessionStatus::Connected { .. }) {
+            collab_ui::sync_canvas_presence(self.local_session_id.clone(), self.peers.clone());
+        } else {
+            collab_ui::clear_canvas_presence();
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(CoopWorkerCmd::Leave);
+        }
+        self.evt_rx = None;
+        self.status = LiveSessionStatus::Offline;
+        self.local_session_id.clear();
+        self.peers.clear();
+        self.invite_url = None;
+        self.error = None;
+        self.note = None;
+        self.busy = false;
+        collab_ui::clear_canvas_presence();
+    }
+}
+
+/// Render the `Co-op Room` section inside `Project Sync…`.
+fn show_coop_room_section(
+    ui: &mut egui::Ui,
+    coop: &mut CoopRoomState,
+    signed_in: bool,
+    has_synced_record: bool,
+) -> CoopSectionAction {
+    let mut action = CoopSectionAction::None;
+    let peer_badge = match &coop.status {
+        LiveSessionStatus::Connected { peer_count, .. } => Some((*peer_count).max(1)),
+        _ => None,
+    };
+    kit::section(ui, "sync-coop-room", "Co-op Room", true, peer_badge, |ui| {
+        if let Some(err) = &coop.error {
+            kit::refusal_wrapped(ui, err);
+        }
+        if let Some(note) = &coop.note {
+            kit::note(ui, note);
+        }
+        match &coop.status {
+            LiveSessionStatus::Offline => {
+                kit::note(
+                    ui,
+                    "Work live with teammates: shared peer cursors, selection halos, and role-based room access (Owner / Editor / Viewer). Local offline CAD needs no room.",
+                );
+                kit::text_row(ui, "Invite token", &mut coop.invite_token);
+                let can_join = signed_in && has_synced_record && !coop.busy;
+                if !signed_in {
+                    kit::note(
+                        ui,
+                        "Sign in and sync this project once to start or join a Co-op Room.",
+                    );
+                } else if !has_synced_record {
+                    kit::note(
+                        ui,
+                        "Sync this project to Sparksmith Hub first to start a Co-op Room.",
+                    );
+                }
+                kit::actions(ui, |ui| {
+                    let label = if coop.busy {
+                        "Joining Co-op Room…"
+                    } else {
+                        "Join Co-op Room"
+                    };
+                    if ui_kit::button(ui, label, Button::Enabled(can_join)).clicked() {
+                        action = CoopSectionAction::JoinRoom;
+                    }
+                });
+            }
+            LiveSessionStatus::Connected {
+                room_id,
+                role,
+                peer_count,
+                pending_ops,
+                server_seq,
+            } => {
+                kit::value_row(ui, "Room", room_id);
+                kit::value_row(ui, "Role", collab_ui::role_badge_label(*role));
+                let status_str = if *pending_ops > 0 {
+                    format!(
+                        "Connected · {} peers · seq {server_seq} ({pending_ops} syncing)",
+                        (*peer_count).max(1)
+                    )
+                } else {
+                    format!(
+                        "Connected · {} peers · seq {server_seq}",
+                        (*peer_count).max(1)
+                    )
+                };
+                kit::value_row(ui, "Session", &status_str);
+                if let Some(url) = &coop.invite_url {
+                    kit::value_row(ui, "Invite link", url);
+                }
+                if !coop.peers.is_empty() {
+                    kit::note(ui, "Connected peers");
+                    for peer in &coop.peers {
+                        let is_me = peer.session_id == coop.local_session_id;
+                        let handle = if is_me {
+                            format!("{} (you)", collab_ui::peer_handle(&peer.display_name))
+                        } else {
+                            collab_ui::peer_handle(&peer.display_name)
+                        };
+                        let ws = peer.workspace.as_deref().unwrap_or("active");
+                        kit::value_row(
+                            ui,
+                            &handle,
+                            &format!("{} · {ws}", collab_ui::role_badge_label(peer.role)),
+                        );
+                    }
+                }
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(
+                        ui,
+                        "Copy Invite Link",
+                        Button::Enabled(coop.invite_url.is_some()),
+                    )
+                    .clicked()
+                    {
+                        action = CoopSectionAction::CopyInviteLink;
+                    }
+                    if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
+                        action = CoopSectionAction::LeaveRoom;
+                    }
+                });
+            }
+            LiveSessionStatus::Reconnecting {
+                last_server_seq,
+                pending_ops,
+            } => {
+                kit::value_row(
+                    ui,
+                    "Session",
+                    &format!("Reconnecting from seq {last_server_seq} ({pending_ops} queued)"),
+                );
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
+                        action = CoopSectionAction::LeaveRoom;
+                    }
+                });
+            }
+            LiveSessionStatus::PlanNotice { message } => {
+                kit::note(ui, message);
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(ui, "Dismiss", Button::Normal).clicked() {
+                        action = CoopSectionAction::DismissNotice;
+                    }
+                });
+            }
+        }
+    });
+    action
+}
+
 /// State of the Project Sync & Sparksmith Hub window (`project.sync`).
 #[derive(Default)]
 pub(super) struct ProjectSyncWindow {
@@ -615,6 +829,8 @@ pub(super) struct ProjectSyncWindow {
     new_milestone_name: String,
     /// New ECO milestone lifecycle stage (`None` defaults to `MilestoneStage::Proto`).
     new_milestone_stage: Option<MilestoneStage>,
+    /// Cooperative live editing room state (`collab_ui` + `CollabRoomClient`).
+    pub(super) coop: CoopRoomState,
     #[cfg(test)]
     signed_in_override: Option<bool>,
     #[cfg(test)]
@@ -654,6 +870,21 @@ impl ProjectSyncWindow {
     }
 
     #[cfg(test)]
+    pub(super) fn set_test_coop_session(
+        &mut self,
+        status: LiveSessionStatus,
+        local_session_id: String,
+        peers: Vec<CollabPresence>,
+        invite_url: Option<String>,
+    ) {
+        self.coop.status = status;
+        self.coop.local_session_id = local_session_id;
+        self.coop.peers = peers;
+        self.coop.invite_url = invite_url;
+        self.coop.sync_canvas();
+    }
+
+    #[cfg(test)]
     fn is_test_offline_override(&self) -> bool {
         self.signed_in_override.is_some() || self.handle_override.is_some()
     }
@@ -685,6 +916,7 @@ impl ProjectSyncWindow {
         self.milestones.clear();
         self.new_milestone_name = "Rev A".into();
         self.new_milestone_stage = Some(MilestoneStage::Proto);
+        self.coop.reset();
 
         if let Some(p) = &path
             && let Ok(store_path) = ProjectSyncStore::default_path()
@@ -964,6 +1196,7 @@ impl App {
         let mut switch_to_programs = false;
         let mut review_actions: Vec<ReviewAction> = Vec::new();
         let mut program_actions: Vec<ProgramHubAction> = Vec::new();
+        let mut coop_action = CoopSectionAction::None;
 
         self.project_sync.review_state.signed_in = signed_in;
         self.project_sync.review_state.busy = self.project_sync.review_job.is_some();
@@ -1276,6 +1509,12 @@ impl App {
                         }
                     }
                 });
+                coop_action = show_coop_room_section(
+                    ui,
+                    &mut self.project_sync.coop,
+                    false,
+                    false,
+                );
                 return;
             }
 
@@ -1291,6 +1530,12 @@ impl App {
                         }
                     });
                 });
+                coop_action = show_coop_room_section(
+                    ui,
+                    &mut self.project_sync.coop,
+                    signed_in,
+                    false,
+                );
                 return;
             };
 
@@ -1599,10 +1844,35 @@ impl App {
                     );
                 }
             }
+            coop_action = show_coop_room_section(
+                ui,
+                &mut self.project_sync.coop,
+                signed_in,
+                self.project_sync.record.is_some(),
+            );
         });
 
         if closed {
             self.project_sync.close();
+        }
+        match coop_action {
+            CoopSectionAction::None => {}
+            CoopSectionAction::JoinRoom => {
+                self.start_coop_room(ctx);
+                return;
+            }
+            CoopSectionAction::CopyInviteLink => {
+                self.copy_coop_invite_link(ctx);
+                return;
+            }
+            CoopSectionAction::LeaveRoom => {
+                self.leave_coop_room();
+                return;
+            }
+            CoopSectionAction::DismissNotice => {
+                self.project_sync.coop.reset();
+                return;
+            }
         }
         if want_sign_in {
             self.open_sign_in_flow();
@@ -2545,6 +2815,7 @@ impl App {
         for action in review_pins_ui::drain_canvas_actions() {
             self.dispatch_review_action(ctx, action);
         }
+        self.poll_coop_room();
 
         if let Some(rx) = &self.project_sync.review_job
             && let Ok(done) = rx.try_recv()
@@ -2652,6 +2923,291 @@ impl App {
                 }
                 ProgramJobDone::Failed(why) => {
                     self.project_sync.program_state.error_message = Some(why);
+                }
+            }
+        }
+    }
+
+    /// Top-bar collaborator presence pill bar (silent when offline).
+    pub(super) fn collab_presence_bar(&mut self, ui: &mut egui::Ui) {
+        let action = collab_ui::show_top_bar_presence(
+            ui,
+            &self.project_sync.coop.status,
+            &self.project_sync.coop.peers,
+            &self.project_sync.coop.local_session_id,
+            self.project_sync.coop.invite_url.as_deref(),
+        );
+        match action {
+            TopBarCollabAction::None => {}
+            TopBarCollabAction::CopyInviteLink => {
+                let ctx = ui.ctx().clone();
+                self.copy_coop_invite_link(&ctx);
+            }
+            TopBarCollabAction::LeaveRoom => {
+                self.leave_coop_room();
+            }
+            TopBarCollabAction::OpenRoomPanel => {
+                let ctx = ui.ctx().clone();
+                self.open_project_sync(&ctx);
+            }
+        }
+    }
+
+    /// Copy the active Co-op Room invite link to the clipboard.
+    pub(super) fn copy_coop_invite_link(&mut self, ctx: &egui::Context) {
+        if let Some(url) = self.project_sync.coop.invite_url.clone() {
+            ctx.copy_text(url.clone());
+            self.project_sync.coop.note = Some("Copied invite link to clipboard.".into());
+            self.say(Level::Ok, "Copied Co-op Room invite link");
+        }
+    }
+
+    /// Leave any active Co-op Room cleanly and clear canvas presence overlays.
+    pub(super) fn leave_coop_room(&mut self) {
+        let was_active = !matches!(self.project_sync.coop.status, LiveSessionStatus::Offline);
+        self.project_sync.coop.reset();
+        if was_active {
+            self.say(Level::Info, "Left Co-op Room");
+        }
+    }
+
+    /// Start or join a Co-op Room off the UI thread via `CollabRoomClient`.
+    fn start_coop_room(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        if self.project_sync.coop.busy {
+            return;
+        }
+        let Some(rec) = self.project_sync.record.clone() else {
+            self.project_sync.coop.error =
+                Some("Sync this project once before joining a Co-op Room.".into());
+            return;
+        };
+        let registry_url = self.sources.registry_setting().url;
+        let client_name = self
+            .signed_in_handle()
+            .unwrap_or_else(|| "desktop".to_owned());
+        let invite_token = {
+            let trimmed = self.project_sync.coop.invite_token.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(CollabToken(trimmed.to_owned()))
+            }
+        };
+        let join_req = CollabJoinRequest {
+            base_revision: Some(rec.last_sha256),
+            invite_token,
+            client_name,
+        };
+        let file_snapshot = self.engine.to_file();
+        let dk_snapshot = self.engine.project().stackup.dk_estimates.0.clone();
+        let engine_snapshot =
+            match sparksmith_core::Engine::from_file_with(file_snapshot, &dk_snapshot) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.project_sync.coop.error =
+                        Some(format!("Could not prepare document for Co-op Room: {err}"));
+                    return;
+                }
+            };
+        let (cmd_tx, cmd_rx) = mpsc::channel::<CoopWorkerCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel::<CoopWorkerEvent>();
+        let wake = ctx.clone();
+
+        self.project_sync.coop.reset();
+        self.project_sync.coop.busy = true;
+        self.project_sync.coop.cmd_tx = Some(cmd_tx);
+        self.project_sync.coop.evt_rx = Some(evt_rx);
+
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-collab".into())
+            .spawn(move || {
+                let http = match CollabHttpClient::from_keychain(&registry_url) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
+                        wake.request_repaint();
+                        return;
+                    }
+                };
+                let mut client = match CollabRoomClient::connect(
+                    http,
+                    rec.project.clone(),
+                    engine_snapshot,
+                    join_req,
+                ) {
+                    Ok(c) => c,
+                    Err(CollabError::PlanRequired { message }) => {
+                        let _ = evt_tx.send(CoopWorkerEvent::PlanRequired(message));
+                        wake.request_repaint();
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
+                        wake.request_repaint();
+                        return;
+                    }
+                };
+
+                let room_id = client.session().room_id().to_owned();
+                let session_id = client.session().session_id().to_owned();
+                let role = client.role();
+                let server_seq = client.session().last_server_seq();
+                let peers: Vec<CollabPresence> = client.peers().values().cloned().collect();
+                let invite_url = format!(
+                    "sparksmith://open/project/{}/{}?room={room_id}",
+                    rec.project.publisher.as_str(),
+                    rec.project.project.as_str(),
+                );
+                let _ = evt_tx.send(CoopWorkerEvent::Connected {
+                    room_id,
+                    session_id,
+                    role,
+                    server_seq,
+                    peers,
+                    invite_url,
+                });
+                wake.request_repaint();
+
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(CoopWorkerCmd::Leave) | Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    match client.poll_incoming(Duration::from_millis(40)) {
+                        Ok(events) => {
+                            let mut changed = false;
+                            let mut closed_reason = None;
+                            for event in events {
+                                match event {
+                                    CollabEvent::PresenceUpdated(_) | CollabEvent::OpApplied(_) => {
+                                        changed = true;
+                                    }
+                                    CollabEvent::Closed { reason, .. } => {
+                                        closed_reason = Some(reason);
+                                    }
+                                    CollabEvent::LeaseRenewed(_)
+                                    | CollabEvent::ServerError { .. } => {}
+                                }
+                            }
+                            if let Some(reason) = closed_reason {
+                                let msg = (!reason.is_empty()).then_some(reason);
+                                let _ = evt_tx.send(CoopWorkerEvent::Disconnected(msg));
+                                wake.request_repaint();
+                                break;
+                            }
+                            if changed {
+                                let peers: Vec<CollabPresence> =
+                                    client.peers().values().cloned().collect();
+                                let _ = evt_tx.send(CoopWorkerEvent::PeersUpdated {
+                                    peers,
+                                    server_seq: client.session().last_server_seq(),
+                                    pending_ops: client.session().pending_count(),
+                                });
+                                wake.request_repaint();
+                            }
+                        }
+                        Err(err) => {
+                            let _ =
+                                evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
+                            wake.request_repaint();
+                            break;
+                        }
+                    }
+                }
+            });
+
+        if let Err(err) = spawned {
+            self.project_sync.coop.busy = false;
+            self.project_sync.coop.cmd_tx = None;
+            self.project_sync.coop.evt_rx = None;
+            self.project_sync.coop.error =
+                Some(format!("Could not start Co-op Room worker: {err}"));
+        }
+    }
+
+    /// Poll non-blocking Co-op Room worker events and sync canvas overlays.
+    fn poll_coop_room(&mut self) {
+        let mut drained = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.project_sync.coop.evt_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => drained.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.project_sync.coop.evt_rx = None;
+            self.project_sync.coop.cmd_tx = None;
+            self.project_sync.coop.busy = false;
+        }
+        for ev in drained {
+            match ev {
+                CoopWorkerEvent::Connected {
+                    room_id,
+                    session_id,
+                    role,
+                    server_seq,
+                    peers,
+                    invite_url,
+                } => {
+                    self.project_sync.coop.busy = false;
+                    self.project_sync.coop.error = None;
+                    self.project_sync.coop.local_session_id = session_id;
+                    let peer_count = peers.len().max(1);
+                    self.project_sync.coop.peers = peers;
+                    self.project_sync.coop.invite_url = Some(invite_url);
+                    self.project_sync.coop.status = LiveSessionStatus::Connected {
+                        room_id,
+                        role,
+                        peer_count,
+                        pending_ops: 0,
+                        server_seq,
+                    };
+                    self.project_sync.coop.sync_canvas();
+                    self.say(Level::Ok, "Joined Co-op Room");
+                }
+                CoopWorkerEvent::PeersUpdated {
+                    peers,
+                    server_seq,
+                    pending_ops,
+                } => {
+                    let count = peers.len().max(1);
+                    self.project_sync.coop.peers = peers;
+                    if let LiveSessionStatus::Connected {
+                        peer_count,
+                        pending_ops: p,
+                        server_seq: s,
+                        ..
+                    } = &mut self.project_sync.coop.status
+                    {
+                        *peer_count = count;
+                        *p = pending_ops;
+                        *s = server_seq;
+                    }
+                    self.project_sync.coop.sync_canvas();
+                }
+                CoopWorkerEvent::PlanRequired(message) => {
+                    self.project_sync.coop.busy = false;
+                    self.project_sync.coop.cmd_tx = None;
+                    self.project_sync.coop.evt_rx = None;
+                    self.project_sync.coop.status = LiveSessionStatus::PlanNotice { message };
+                    self.project_sync.coop.sync_canvas();
+                }
+                CoopWorkerEvent::Disconnected(why) => {
+                    self.project_sync.coop.reset();
+                    if let Some(msg) = why {
+                        self.project_sync.coop.error = Some(msg);
+                    }
                 }
             }
         }
@@ -3533,6 +4089,57 @@ mod tests {
                 .is_err(),
             "org require_e2ee must lock the toggle ON rather than letting the user uncheck it"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn project_sync_renders_coop_room_section_and_top_bar_presence_pill() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        ax.app.open_project_sync(&ax.ctx);
+        ax.settle();
+
+        // Offline Co-op Room section renders inside Project Sync…
+        ax.find(Role::Button, "Join Co-op Room")?;
+
+        // Activate a simulated Co-op Room with a remote peer on Layout ->
+        // Project Sync shows Copy Invite Link & Leave Room, and top bar shows Live pill.
+        let peer = CollabPresence {
+            session_id: "sess-bob".into(),
+            display_name: "bob".into(),
+            role: CollabRole::Editor,
+            workspace: Some("layout".into()),
+            cursor_nm: Some([10_000_000, 10_000_000]),
+            selection: vec!["R1".into()],
+            updated_at: 100,
+            e2ee_epoch: None,
+            ciphertext_b64: None,
+        };
+        ax.app.project_sync.set_test_coop_session(
+            LiveSessionStatus::Connected {
+                room_id: "room-demo".into(),
+                role: CollabRole::Owner,
+                peer_count: 2,
+                pending_ops: 0,
+                server_seq: 9,
+            },
+            "sess-alice".into(),
+            vec![peer],
+            Some("sparksmith://open/project/alice/demo?room=room-demo".into()),
+        );
+        ax.settle();
+
+        ax.find(Role::Button, "Copy Invite Link")?;
+        ax.find(Role::Button, "Leave Room")?;
+        ax.find(Role::Button, "Live · Owner · 2")?;
+
+        // Leaving the room resets status to Offline and clears canvas presence.
+        ax.app.leave_coop_room();
+        ax.settle();
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(ax.find(Role::Button, "Live · Owner · 2").is_err());
         Ok(())
     }
 }

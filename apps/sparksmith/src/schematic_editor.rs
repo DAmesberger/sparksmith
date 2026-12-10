@@ -3061,6 +3061,29 @@ impl SchematicEditor {
         crate::review_pins_ui::paint_schematic_review_pins(ui, &painter, rect, |x_nm, y_nm| {
             view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
         });
+        crate::collab_ui::paint_active_workspace_presence(
+            &painter,
+            "schematic",
+            |pos_nm| {
+                Some(view.screen([
+                    pos_nm[0] as f64 / 1_000_000.0,
+                    pos_nm[1] as f64 / 1_000_000.0,
+                ]))
+            },
+            |item_id| {
+                let occ = project.occurrences.iter().find(|o| {
+                    o.sheet == self.sheet
+                        && project.instance(o.instance).is_some_and(|inst| {
+                            inst.designator == item_id || format!("inst:{}", inst.id) == item_id
+                        })
+                })?;
+                let unit = unit_of(project, occ)?;
+                let b = symbol_bounds(unit, schematic::occurrence_transform(occ));
+                let p0 = view.screen([f64::from(b.min.x), f64::from(b.min.y)]);
+                let p1 = view.screen([f64::from(b.max.x), f64::from(b.max.y)]);
+                Some(Rect::from_two_pos(p0, p1))
+            },
+        );
         if let Some(hint) = canvas_hint(self, project) {
             paint_canvas_hint(&painter, clear, &hint);
         }

@@ -273,14 +273,22 @@ impl LayerView {
     }
 }
 
+/// Interactive 3D PDN heatmap controls embedded inside the 3D Layers popover.
+pub struct PdnPopoverControls<'a> {
+    pub mode: &'a mut crate::pdn_heatmap::PdnOverlayMode,
+    pub selected_rail: &'a mut Option<sparksmith_core::Id>,
+    pub rails: &'a [(sparksmith_core::Id, String)],
+}
+
 /// The navigation bar's layer button and its popover of toggles for a
 /// board of `stack` and the Board interface entry `interface`, with
 /// the follow-the-net toggle `follow` (labelled
-/// `follow_label`, its shortcut in it) under them. Returns whether `view`
-/// changed. The button is outlined while a layer is hidden or the net is
-/// followed. The popover opens at the left of the 3D view `canvas`, above
-/// its hint line, so the board stays in sight while layers are toggled; it
-/// is never taller than the view and scrolls when it would be.
+/// `follow_label`, its shortcut in it) and optional PDN Heatmap controls under
+/// them. Returns whether `view` changed. The button is outlined while a layer
+/// is hidden, the net is followed, or a PDN heatmap is active. The popover
+/// opens at the left of the 3D view `canvas`, above its hint line, so the board
+/// stays in sight while layers are toggled; it is never taller than the view
+/// and scrolls when it would be.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
     ui: &mut Ui,
@@ -290,6 +298,7 @@ pub fn button(
     plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
     follow: &mut bool,
     follow_label: &str,
+    mut pdn: Option<PdnPopoverControls<'_>>,
     canvas: egui::Rect,
 ) -> bool {
     let t = Tokens::get();
@@ -297,7 +306,10 @@ pub fn button(
     let any_plan = plan_overlays
         .as_ref()
         .is_some_and(|m| m.values().any(|&shown| shown));
-    if view.hides_any() || *follow || any_plan {
+    let pdn_active = pdn
+        .as_ref()
+        .is_some_and(|p| *p.mode != crate::pdn_heatmap::PdnOverlayMode::Off);
+    if view.hides_any() || *follow || any_plan || pdn_active {
         ui.painter().rect_stroke(
             response.rect,
             t.radius_sm,
@@ -323,6 +335,9 @@ pub fn button(
                         ui.set_width(POPOVER_WIDTH);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
                         follow_row(ui, follow, follow_label);
+                        if let Some(pdn_controls) = pdn.as_mut() {
+                            pdn_heatmap_rows(ui, pdn_controls);
+                        }
                     });
                 });
         });
@@ -359,6 +374,48 @@ fn follow_row(ui: &mut Ui, follow: &mut bool, label: &str) -> bool {
     let changed = crate::kit::check(ui, label, follow);
     crate::kit::hint(ui, "The selected net stays solid, the rest see-through", "");
     changed
+}
+
+/// The popover's PDN Heatmap caption, mode selector, and power-rail selector.
+fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
+    use crate::pdn_heatmap::PdnOverlayMode;
+    let t = Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + t.space_4, rect.center().y),
+        Align2::LEFT_CENTER,
+        "PDN Heatmap",
+        FontId::proportional(t.font_caption),
+        t.text_dim,
+    );
+    let mode_options = [
+        (PdnOverlayMode::Off, PdnOverlayMode::Off.label().to_owned()),
+        (
+            PdnOverlayMode::VoltageDrop,
+            PdnOverlayMode::VoltageDrop.label().to_owned(),
+        ),
+        (
+            PdnOverlayMode::CurrentDensity,
+            PdnOverlayMode::CurrentDensity.label().to_owned(),
+        ),
+    ];
+    crate::kit::choice_row(ui, "Mode", pdn.mode, &mode_options);
+    if *pdn.mode != PdnOverlayMode::Off && !pdn.rails.is_empty() {
+        let mut current = pdn
+            .selected_rail
+            .filter(|id| pdn.rails.iter().any(|(r, _)| r == id))
+            .unwrap_or(pdn.rails[0].0);
+        if crate::kit::choice_row(ui, "Power rail", &mut current, pdn.rails)
+            || pdn.selected_rail.is_none()
+        {
+            *pdn.selected_rail = Some(current);
+        }
+    }
+    crate::kit::hint(
+        ui,
+        "Solves planar IR drop and current density off-thread",
+        "",
+    );
 }
 
 /// Most copper rows a layer list shows before it scrolls.
@@ -870,6 +927,7 @@ mod tests {
                     None,
                     &mut follow,
                     "Follow",
+                    None,
                     canvas,
                 );
             })

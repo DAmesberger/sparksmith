@@ -237,6 +237,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(t.space_4);
                         self.hub_status_chip(ui);
+                        self.collab_presence_bar(ui);
                         self.update_pill(ui);
                         self.live_indicator(ui);
                         if let Some(work) = self.stoppable() {
@@ -1057,6 +1058,9 @@ impl App {
             let mut interface = self.pcb.shows_interface();
             let stack_layers = project.stackup.layers();
             let mut plan_overlays = self.pcb.floorplan_overlays_for(&stack_layers);
+            let pdn_rails = crate::pdn_heatmap::discover_power_rails(project);
+            let mut pdn_mode = self.pdn_heatmap.mode();
+            let mut pdn_rail = self.pdn_heatmap.selected_rail();
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
@@ -1065,11 +1069,19 @@ impl App {
                 Some(&mut plan_overlays),
                 &mut follow,
                 &follow_label,
+                Some(crate::layer_view::PdnPopoverControls {
+                    mode: &mut pdn_mode,
+                    selected_rail: &mut pdn_rail,
+                    rails: &pdn_rails,
+                }),
                 canvas,
             ) {
                 self.scene.viewport.set_layers(view.clone());
                 self.pcb.set_layer_view(view);
             }
+            self.pdn_heatmap.set_mode(pdn_mode);
+            self.pdn_heatmap.set_rail(pdn_rail);
+            self.pcb.set_pdn_mode_mirror(self.pdn_heatmap.mode());
             self.pcb.set_shows_interface(interface);
             self.pcb.apply_floorplan_overlays(&plan_overlays);
             if follow != self.scene.viewport.follow_net() {

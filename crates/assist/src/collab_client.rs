@@ -20,7 +20,8 @@ use sparksmith_core::collab::{
     RemoteApplyReport,
 };
 use sparksmith_core::{Engine, Operation, Outcome};
-use sparksmith_hub_contract::collab::{CollabAssetReceipt, CollabJoinReply, CollabJoinRequest};
+pub use sparksmith_hub_contract::account::Token as CollabToken;
+pub use sparksmith_hub_contract::collab::{CollabAssetReceipt, CollabJoinReply, CollabJoinRequest};
 use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::ContentHash;
 use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;

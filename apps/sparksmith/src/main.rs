@@ -8,7 +8,6 @@ mod autoroute_worker;
 mod build_info;
 #[cfg(test)]
 mod bundle_tests;
-#[allow(dead_code)]
 mod collab_ui;
 mod commands;
 mod context_menu;
@@ -50,6 +49,7 @@ mod system_quit;
 mod part_preview;
 mod pcb_editor;
 mod pcb_renderer;
+mod pdn_heatmap;
 mod pin_mux;
 mod place_palette;
 mod program_hub_ui;

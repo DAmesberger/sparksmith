@@ -238,6 +238,10 @@ impl App {
     pub(super) fn stoppable(&self) -> Option<&'static str> {
         if self.autoroute.is_running() {
             Some("SparkRoute routing\u{2026}")
+        } else if let Some(label) = self.routing_tools.active_label() {
+            Some(label)
+        } else if self.pdn_heatmap.is_solving() {
+            Some("Solving PDN heatmap\u{2026}")
         } else if let Some(label) = self.engine_worker.active_label() {
             Some(label)
         } else if self.assistant.job.is_some() || self.assistant.run.is_some() {
@@ -264,6 +268,8 @@ impl App {
     /// Stop on it.
     pub(super) fn stop_work(&mut self, ctx: &egui::Context) {
         self.abort_all_assistant_work();
+        let _ = self.routing_tools.cancel();
+        let _ = self.pdn_heatmap.cancel_in_flight();
         for origin in self.generators.stop() {
             let stopped = "generator.cancelled: stopped; nothing was changed";
             self.refuse(ctx, origin, Error::Invalid(stopped.into()), None);

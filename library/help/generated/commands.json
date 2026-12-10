@@ -1773,6 +1773,28 @@
     ]
   },
   {
+    "id": "command/pcb.fanout",
+    "title": "Fanout",
+    "summary": "Place components on the board before running fanout",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.fanout"
+    },
+    "keywords": [
+      "escape",
+      "bga",
+      "qfn",
+      "smd",
+      "pad",
+      "plane",
+      "via",
+      "fanout"
+    ]
+  },
+  {
     "id": "command/pcb.fill",
     "title": "Fill",
     "summary": "Draw a copper fill outline",
@@ -3612,6 +3634,31 @@
     ]
   },
   {
+    "id": "command/pcb.pdn-heatmap",
+    "title": "PDN heatmap (3D)",
+    "summary": "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB",
+      "default_key": null,
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "pdn",
+      "ir",
+      "drop",
+      "voltage",
+      "current",
+      "density",
+      "heatmap",
+      "thermal",
+      "power",
+      "rail",
+      "3d"
+    ]
+  },
+  {
     "id": "command/pcb.place",
     "title": "Place component",
     "summary": "Place a part without pins (fiducial, mounting hole, logo) on the board",
@@ -3864,6 +3911,52 @@
       "serpentine",
       "trombone",
       "accordion"
+    ]
+  },
+  {
+    "id": "command/pcb.tune-pairs",
+    "title": "Tune pairs",
+    "summary": "Define a differential pair or length group in High speed rules first",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.tune_pairs"
+    },
+    "keywords": [
+      "differential",
+      "pair",
+      "skew",
+      "match",
+      "length",
+      "group",
+      "meander",
+      "tune"
+    ]
+  },
+  {
+    "id": "command/pcb.unroute-board",
+    "title": "Unroute board",
+    "summary": "No unlocked tracks or vias to unroute",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.unroute"
+    },
+    "keywords": [
+      "unroute",
+      "rip",
+      "up",
+      "clear",
+      "remove",
+      "unlocked",
+      "tracks",
+      "vias",
+      "copper",
+      "board"
     ]
   },
   {

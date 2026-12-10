@@ -6,7 +6,9 @@
 //! streaming live [`AutorouteProgress`] updates, and allowing cooperative
 //! cancellation via an `Arc<AtomicBool>` token (`< 50 ms` worker halt).
 use crate::assistant::worker::ToolRequest;
+use sparksmith_core::layout::autoroute::escape::{FanoutPlan, FanoutRequest, plan_fanout};
 use sparksmith_core::layout::autoroute::strategy::plan_autoroute_with_strategy_and_hooks;
+use sparksmith_core::layout::autoroute::tune::{TunePairsPlan, TunePairsRequest, plan_tune_pairs};
 use sparksmith_core::layout::autoroute::{
     AutorouteBrief, AutorouteHooks, AutoroutePlan, AutorouteProgress,
 };
@@ -176,6 +178,147 @@ impl AutorouteWorker {
     }
 }
 
+/// Which manual off-thread routing power-tool job is running.
+#[derive(Clone, Debug)]
+pub enum RoutingToolKind {
+    Fanout(FanoutRequest),
+    TunePairs(TunePairsRequest),
+}
+
+impl RoutingToolKind {
+    pub fn status_label(&self) -> &'static str {
+        match self {
+            Self::Fanout(_) => "Fanout running\u{2026}",
+            Self::TunePairs(_) => "Tuning pairs\u{2026}",
+        }
+    }
+}
+
+/// Result returned by a background [`RoutingToolsWorker`] job.
+pub enum RoutingToolOutcome {
+    Fanout(Result<FanoutPlan, String>),
+    TunePairs(Result<TunePairsPlan, String>),
+}
+
+/// Completed off-thread routing power-tool result delivered to [`crate::app::App`].
+pub struct FinishedRoutingTool {
+    pub opening: u64,
+    pub base_revision: u64,
+    pub elapsed_secs: f32,
+    pub outcome: RoutingToolOutcome,
+}
+
+struct ActiveToolJob {
+    opening: u64,
+    base_revision: u64,
+    started: Instant,
+    label: &'static str,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<RoutingToolOutcome>,
+}
+
+/// Non-blocking background worker for interactive routing power-tools
+/// (`layout.fanout` and `layout.tune_pairs`) so the UI never freezes.
+#[derive(Default)]
+pub struct RoutingToolsWorker {
+    active: Option<ActiveToolJob>,
+}
+
+impl RoutingToolsWorker {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn active_label(&self) -> Option<&'static str> {
+        self.active.as_ref().map(|j| j.label)
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        ctx: egui::Context,
+        opening: u64,
+        base_revision: u64,
+        project: Project,
+        kind: RoutingToolKind,
+    ) -> Result<(), String> {
+        if self.active.is_some() {
+            return Err("Another routing tool is already running".to_owned());
+        }
+        let label = kind.status_label();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-route-tool".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return;
+                }
+                let outcome = match kind {
+                    RoutingToolKind::Fanout(req) => RoutingToolOutcome::Fanout(
+                        plan_fanout(&project, &req).map_err(|e| e.to_string()),
+                    ),
+                    RoutingToolKind::TunePairs(req) => RoutingToolOutcome::TunePairs(
+                        plan_tune_pairs(&project, &req).map_err(|e| e.to_string()),
+                    ),
+                };
+                if !cancel_worker.load(Ordering::Relaxed) {
+                    let _ = tx.send(outcome);
+                    ctx.request_repaint();
+                }
+            }));
+        match spawned {
+            Ok(_) => {
+                self.active = Some(ActiveToolJob {
+                    opening,
+                    base_revision,
+                    started: Instant::now(),
+                    label,
+                    cancel,
+                    rx,
+                });
+                Ok(())
+            }
+            Err(err) => Err(format!("could not start routing tool worker: {err}")),
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<FinishedRoutingTool> {
+        let outcome = match self.active.as_ref()?.rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                let job = self.active.take()?;
+                return Some(FinishedRoutingTool {
+                    opening: job.opening,
+                    base_revision: job.base_revision,
+                    elapsed_secs: job.started.elapsed().as_secs_f32(),
+                    outcome: RoutingToolOutcome::Fanout(Err(
+                        "Routing tool worker exited unexpectedly".into(),
+                    )),
+                });
+            }
+        };
+        let job = self.active.take()?;
+        Some(FinishedRoutingTool {
+            opening: job.opening,
+            base_revision: job.base_revision,
+            elapsed_secs: job.started.elapsed().as_secs_f32(),
+            outcome,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +389,67 @@ mod tests {
         );
         assert!(!worker.is_running());
         assert!(worker.poll().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn routing_tools_worker_runs_fanout_and_tune_pairs_off_thread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let ctx = egui::Context::default();
+        let mut worker = RoutingToolsWorker::default();
+
+        // 1. Fanout off-thread
+        let t0 = Instant::now();
+        worker.start(
+            ctx.clone(),
+            engine.opening(),
+            engine.revision(),
+            engine.project().clone(),
+            RoutingToolKind::Fanout(FanoutRequest::default()),
+        )?;
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert!(worker.is_running());
+        assert_eq!(worker.active_label(), Some("Fanout running\u{2026}"));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let done = loop {
+            if let Some(d) = worker.poll() {
+                break d;
+            }
+            assert!(Instant::now() < deadline, "fanout off-thread timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!worker.is_running());
+        match done.outcome {
+            RoutingToolOutcome::Fanout(Ok(_plan)) => {}
+            RoutingToolOutcome::Fanout(Err(e)) => return Err(e.into()),
+            RoutingToolOutcome::TunePairs(_) => return Err("unexpected TunePairs outcome".into()),
+        }
+
+        // 2. TunePairs off-thread
+        worker.start(
+            ctx,
+            engine.opening(),
+            engine.revision(),
+            engine.project().clone(),
+            RoutingToolKind::TunePairs(TunePairsRequest::default()),
+        )?;
+        assert_eq!(worker.active_label(), Some("Tuning pairs\u{2026}"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let done = loop {
+            if let Some(d) = worker.poll() {
+                break d;
+            }
+            assert!(Instant::now() < deadline, "tune_pairs off-thread timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!worker.is_running());
+        match done.outcome {
+            RoutingToolOutcome::TunePairs(Ok(_plan)) => {}
+            RoutingToolOutcome::TunePairs(Err(e)) => return Err(e.into()),
+            RoutingToolOutcome::Fanout(_) => return Err("unexpected Fanout outcome".into()),
+        }
         Ok(())
     }
 }

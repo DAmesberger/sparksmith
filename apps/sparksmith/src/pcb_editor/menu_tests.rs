@@ -238,8 +238,9 @@ fn a_track_or_via_offers_delete_and_its_net() -> TestResult {
     let rows = editor.menu_rows(&ctx, &engine, Target::Track(track));
     assert_eq!(
         labels(&rows),
-        ["Delete", "—", "Select net", "Highlight net"]
+        ["Delete", "—", "Select net", "Highlight net", "Unroute net"]
     );
+    assert_eq!(enabled(&rows, "Unroute net"), Some(true));
     let delete = rows.iter().flatten().next().ok_or("Delete")?;
     assert_eq!(delete.key, crate::keys::menu_key(&ctx, "pcb.delete"));
     assert!(delete.key.as_ref().is_some_and(|k| !k.contains(", ")));
@@ -342,5 +343,147 @@ fn a_right_click_selects_and_a_row_runs_its_command() -> TestResult {
     assert!(editor.on_tool("route", &engine).is_none());
     click(&mut editor, &engine, &ctx, at, PointerButton::Secondary);
     assert!(!editor.menu.is_open());
+    Ok(())
+}
+
+/// Right-clicking a Track, Via, or Pad offers `Unroute net`, which rips up all
+/// unlocked copper of that net in 1 atomic undo step while preserving locked
+/// copper; `Unroute board` (`pcb.unroute-board`) rips up all unlocked copper
+/// on the board in 1 undo step.
+#[test]
+fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> TestResult {
+    let (mut engine, net, track, via) = routed()?;
+    let ctx = context();
+    let mut editor = PcbEditor::default();
+    frame(&mut editor, &engine, &ctx, vec![]);
+
+    // Add a second locked track on the same net so we prove locked copper stays intact.
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net,
+                start: [9.2, 10.0],
+                end: [14.8, 10.0],
+                width: 0.3,
+                layer: Layer::Top.into(),
+            },
+        }),
+    )?;
+    let locked_track = engine
+        .project()
+        .tracks
+        .iter()
+        .find(|t| t.id != track)
+        .ok_or("second track")?
+        .id;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::SetTrackLock {
+            id: locked_track,
+            locked: true,
+        }),
+    )?;
+
+    // Track, Via, and Pad all expose `Unroute net` enabled.
+    let r1 = engine.project().placements[0].instance;
+    for target in [Target::Track(track), Target::Via(via), Target::Pad(r1, net)] {
+        let rows = editor.menu_rows(&ctx, &engine, target);
+        assert_eq!(
+            enabled(&rows, "Unroute net"),
+            Some(true),
+            "expected Unroute net enabled on {target:?}"
+        );
+    }
+
+    // Running `Act::UnrouteNet(net)` removes the unlocked track + via in 1 atomic undo step,
+    // leaving the locked track intact.
+    let before_tracks = engine.project().tracks.len();
+    let before_vias = engine.project().vias.len();
+    let op = editor
+        .menu_act(&engine, Act::UnrouteNet(net))
+        .ok_or("expected DeleteObjects operation")?;
+    engine.apply(engine.revision(), op)?;
+    assert_eq!(engine.project().tracks.len(), 1);
+    assert_eq!(engine.project().tracks[0].id, locked_track);
+    assert!(engine.project().vias.is_empty());
+
+    // 1 single Undo restores both the track and the via.
+    engine.undo()?;
+    assert_eq!(engine.project().tracks.len(), before_tracks);
+    assert_eq!(engine.project().vias.len(), before_vias);
+
+    // Ribbon `unroute-board` tool is enabled when unlocked copper exists and rips it up in 1 undo step.
+    let ribbon = editor.ribbon(&engine);
+    let unroute_tool = ribbon
+        .groups
+        .iter()
+        .flat_map(|g| &g.tools)
+        .find(|t| t.id == "unroute-board")
+        .ok_or("unroute-board ribbon tool")?;
+    assert!(unroute_tool.enabled);
+    let board_op = editor
+        .on_tool("unroute-board", &engine)
+        .ok_or("unroute-board op")?;
+    engine.apply(engine.revision(), board_op)?;
+    assert_eq!(engine.project().tracks.len(), 1);
+    assert_eq!(engine.project().tracks[0].id, locked_track);
+    assert!(engine.project().vias.is_empty());
+
+    // Now that only locked copper remains, `unroute-board` is disabled.
+    let ribbon_after = editor.ribbon(&engine);
+    let unroute_after = ribbon_after
+        .groups
+        .iter()
+        .flat_map(|g| &g.tools)
+        .find(|t| t.id == "unroute-board")
+        .ok_or("unroute-board ribbon tool")?;
+    assert!(!unroute_after.enabled);
+
+    // 1 Undo restores the board copper cleanly.
+    engine.undo()?;
+    assert_eq!(engine.project().tracks.len(), before_tracks);
+    assert_eq!(engine.project().vias.len(), before_vias);
+    Ok(())
+}
+
+/// Ribbon tools `fanout`, `tune-pairs`, `unroute-board`, and `pdn-heatmap` are
+/// registered in the command registry with appropriate enablement.
+#[test]
+fn routing_power_tools_and_pdn_heatmap_are_registered_and_enabled_appropriately() -> TestResult {
+    let engine = Engine::demo()?;
+    let registry = crate::commands::Registry::standard();
+    for id in [
+        "pcb.fanout",
+        "pcb.tune-pairs",
+        "pcb.unroute-board",
+        "pcb.pdn-heatmap",
+    ] {
+        let cmd = registry.get(id).ok_or_else(|| format!("missing {id}"))?;
+        assert!(cmd.runnable(), "{id} must be runnable from Command Palette");
+    }
+
+    let mut editor = PcbEditor::default();
+    let ribbon = editor.ribbon(&engine);
+    let tool = |id: &str| {
+        ribbon
+            .groups
+            .iter()
+            .flat_map(|g| &g.tools)
+            .find(|t| t.id == id)
+            .map(|t| t.enabled)
+    };
+    assert_eq!(tool("fanout"), Some(true));
+    assert_eq!(
+        tool("tune-pairs"),
+        Some(false),
+        "demo board has no diff pairs yet"
+    );
+    assert_eq!(tool("pdn-heatmap"), Some(true));
+
+    // Clicking `fanout` queues an off-thread FanoutRequest without blocking.
+    assert!(editor.on_tool("fanout", &engine).is_none());
+    assert!(editor.take_pending_fanout().is_some());
+    assert!(editor.take_pending_fanout().is_none());
     Ok(())
 }
