@@ -7,16 +7,20 @@
 //! change edits version 1 in place, and a file of any other version is
 //! refused.
 //!
-//! The project tree that replaces the single document (docs/file-format.md)
-//! is built from [`files`] (the tree in memory), [`layout`] (the two file
-//! layouts), [`records`] (declared field order and sort keys) and
-//! [`table`] (the table reply shape). Nothing saves through them yet.
+//! The project tree format (docs/file-format.md, slices F1–F4) is built from
+//! [`files`] (the tree in memory), [`layout`] (the two file layouts),
+//! [`records`] (declared field order and sort keys), [`tree`] (whole-document
+//! tree codec) and [`table`] (the table reply shape). Legacy `project.json`
+//! containers are refused.
 pub mod files;
 pub mod layout;
 pub mod order;
 pub mod records;
 pub mod room;
 pub mod table;
+pub mod tree;
+
+pub use tree::{LoadMode, MANIFEST_PATH, decode_tree, encode_tree};
 
 use crate::diagnostics::{Error, Result};
 use crate::library::Drafts;
@@ -49,12 +53,8 @@ pub fn is_project_path(path: &std::path::Path) -> bool {
         .is_some_and(is_project_extension)
 }
 
-/// The `.sparksmith` file is a ZIP container (D0, founder decision F5). It
-/// holds [`CONTAINER_DOCUMENT`], the editor file with every packed asset's
-/// bytes left out, and one raw entry per asset at
-/// [`CONTAINER_ASSET_PREFIX`]`<sha256>`. Recovery snapshots use the same
-/// container with one more entry, [`CONTAINER_RECOVERY`]. Nothing else may
-/// appear in a container: an unknown entry is refused, never dropped.
+/// Legacy monolithic container document name: refused cleanly on open
+/// (F3 replaced it with the project tree rooted at [`MANIFEST_PATH`]).
 pub const CONTAINER_DOCUMENT: &str = "project.json";
 pub const CONTAINER_ASSET_PREFIX: &str = "assets/sha256/";
 /// The recovery metadata entry of a recovery snapshot.
@@ -63,42 +63,17 @@ pub const CONTAINER_RECOVERY: &str = "recovery.json";
 pub const CONTAINER_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes of one container, uncompressed (target).
 pub const CONTAINER_MAX_BYTES: u64 = 512 * 1024 * 1024;
-/// Entries one container holds.
-pub const CONTAINER_MAX_ENTRIES: usize = 4096;
+/// Entries one container holds (matches `files::MAX_TREE_FILES`).
+pub const CONTAINER_MAX_ENTRIES: usize = files::MAX_TREE_FILES;
 /// Bytes of the recovery metadata entry.
 pub const CONTAINER_MAX_RECOVERY_BYTES: usize = 64 * 1024;
-/// Bytes of a container's document, [`CONTAINER_DOCUMENT`], as it is read
-/// and as it is written: one bound, so a document the container admits is
-/// one it can write again. It is larger than [`MAX_FILE_BYTES`] because the
-/// saved form is indented and a document read may be compact.
+/// Bytes of a document measured for save-room checks ([`room`]).
 pub const CONTAINER_MAX_DOCUMENT_BYTES: usize = crate::model::DOCUMENT_BYTES;
 const _: () = assert!(CONTAINER_MAX_DOCUMENT_BYTES as u64 <= CONTAINER_MAX_BYTES);
 const _: () = assert!(crate::library::bundle::MAX_ASSETS + 2 <= CONTAINER_MAX_ENTRIES);
 
-/// Validate `file` and encode the container's document: the editor file
-/// with every packed asset's bytes empty, since each asset is an entry of
-/// its own. The document stays bounded by [`CONTAINER_MAX_DOCUMENT_BYTES`].
-pub fn encode_container_document(file: &EditorFile) -> Result<Vec<u8>> {
-    file.validate()?;
-    let bytes = encode_within(
-        &Stored::of(&without_asset_bytes(file)),
-        CONTAINER_MAX_DOCUMENT_BYTES,
-    )?;
-    // A document that would not fit once a first save identifies it is
-    // one reading refuses, so it is not written either: near the limit,
-    // measure it as that save would write it.
-    if file.project.production.project_id.is_none()
-        && bytes.len().saturating_add(room::IDENTITY_SLACK) > CONTAINER_MAX_DOCUMENT_BYTES
-    {
-        room::check_file(file)?;
-    }
-    Ok(bytes)
-}
-
-/// The bytes [`encode_container_document`] would write for an already
-/// validated `file`, counted without keeping them, refused past `limit`.
-/// Reading a container measures the document it admits with this, so a
-/// project that opens is one that saves and that recovery can keep.
+/// The bytes the document holds without its packed asset bytes, counted
+/// without keeping them, refused past `limit` (used by [`room`]).
 pub fn container_document_len(file: &EditorFile, limit: usize) -> Result<usize> {
     struct Counted {
         len: usize,
@@ -143,58 +118,118 @@ struct Stored<'a> {
     occurrence_parts: Vec<PhysicalPart>,
 }
 
+/// Extract derived physical instances of repeated schematic sheets so only
+/// their per-occurrence overrides are stored on disk.
+pub(super) fn extract_occurrence_parts(project: &mut Project) -> Vec<PhysicalPart> {
+    let mut occurrence_parts = Vec::new();
+    let derived: std::collections::BTreeSet<_> = project
+        .sheets
+        .uses
+        .iter()
+        .flat_map(|u| &u.parts)
+        .filter(|(local, id)| local != id)
+        .map(|(_, id)| *id)
+        .collect();
+    if !derived.is_empty() {
+        project.instances.retain(|i| {
+            if !derived.contains(&i.id) {
+                return true;
+            }
+            let crate::model::ComponentInstance {
+                ties,
+                id,
+                designator,
+                marking,
+                text_placements,
+                population,
+                bom_excluded,
+                placement_excluded,
+                // Drawing-shared fields come from the sheet definition's local instance.
+                component: _,
+                properties: _,
+                representation: _,
+                physical: _,
+                unused_units: _,
+                no_connect: _,
+                functions: _,
+                part: _,
+                pin_config: _,
+                board_only: _,
+            } = i;
+            occurrence_parts.push(PhysicalPart {
+                id: *id,
+                designator: designator.clone(),
+                ties: ties.clone(),
+                marking: marking.clone(),
+                text_placements: text_placements.clone(),
+                population: *population,
+                bom_excluded: *bom_excluded,
+                placement_excluded: *placement_excluded,
+            });
+            false
+        });
+    }
+    occurrence_parts
+}
+
+/// Re-expand repeated-sheet derived physical instances from their stored
+/// [`PhysicalPart`] overrides and their drawing-local source instances.
+pub(super) fn unpack_occurrence_parts(
+    project: &mut Project,
+    occurrence_parts: Vec<PhysicalPart>,
+) -> Result<()> {
+    let mut sources: std::collections::BTreeMap<_, _> = project
+        .sheets
+        .uses
+        .iter()
+        .flat_map(|u| &u.parts)
+        .filter(|(local, id)| local != id)
+        .map(|(local, id)| (*id, *local))
+        .collect();
+    if sources.len() != occurrence_parts.len() {
+        return Err(Error::Invalid(
+            "Missing or extra physical parts for the sheet occurrences.".into(),
+        ));
+    }
+    // Charge the shared data before duplicating it in the live board view.
+    let mut bytes = 0usize;
+    let mut sizes = std::collections::BTreeMap::new();
+    for part in occurrence_parts {
+        let local = sources
+            .remove(&part.id)
+            .ok_or_else(|| Error::Invalid("Unknown occurrence part.".into()))?;
+        let source = project
+            .drawing_instance(local)
+            .ok_or_else(|| Error::Invalid("Missing sheet definition component.".into()))?;
+        let size = match sizes.entry(local) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                *entry.insert(serde_json::to_vec(source)?.len())
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+        };
+        bytes = bytes
+            .checked_add(size)
+            .filter(|n| *n <= CONTAINER_MAX_DOCUMENT_BYTES)
+            .ok_or_else(|| {
+                Error::Limit("The expanded sheet components exceed the document size.".into())
+            })?;
+        let mut i = source.duplicate(part.id, part.designator);
+        i.ties = part.ties;
+        i.marking = part.marking;
+        i.text_placements = part.text_placements;
+        i.population = part.population;
+        i.bom_excluded = part.bom_excluded;
+        i.placement_excluded = part.placement_excluded;
+        project.instances.push(i);
+    }
+    Ok(())
+}
+
 impl<'a> Stored<'a> {
     fn of(file: &'a EditorFile) -> Self {
         let mut project = file.project.clone();
         order::sort(&mut project);
-        let mut occurrence_parts = Vec::new();
-        let derived: std::collections::BTreeSet<_> = project
-            .sheets
-            .uses
-            .iter()
-            .flat_map(|u| &u.parts)
-            .filter(|(local, id)| local != id)
-            .map(|(_, id)| *id)
-            .collect();
-        if !derived.is_empty() {
-            project.instances.retain(|i| {
-                if !derived.contains(&i.id) {
-                    return true;
-                }
-                let crate::model::ComponentInstance {
-                    ties,
-                    id,
-                    designator,
-                    marking,
-                    text_placements,
-                    population,
-                    bom_excluded,
-                    placement_excluded,
-                    // Drawing-shared fields come from the sheet definition's local instance.
-                    component: _,
-                    properties: _,
-                    representation: _,
-                    physical: _,
-                    unused_units: _,
-                    no_connect: _,
-                    functions: _,
-                    part: _,
-                    pin_config: _,
-                    board_only: _,
-                } = i;
-                occurrence_parts.push(PhysicalPart {
-                    id: *id,
-                    designator: designator.clone(),
-                    ties: ties.clone(),
-                    marking: marking.clone(),
-                    text_placements: text_placements.clone(),
-                    population: *population,
-                    bom_excluded: *bom_excluded,
-                    placement_excluded: *placement_excluded,
-                });
-                false
-            });
-        }
+        let occurrence_parts = extract_occurrence_parts(&mut project);
         Self {
             version: file.version,
             project,
@@ -204,78 +239,13 @@ impl<'a> Stored<'a> {
     }
 
     fn unpack(mut self) -> Result<EditorFile> {
-        let project = &mut self.project;
-        let mut sources: std::collections::BTreeMap<_, _> = project
-            .sheets
-            .uses
-            .iter()
-            .flat_map(|u| &u.parts)
-            .filter(|(local, id)| local != id)
-            .map(|(local, id)| (*id, *local))
-            .collect();
-        if sources.len() != self.occurrence_parts.len() {
-            return Err(Error::Invalid(
-                "Missing or extra physical parts for the sheet occurrences.".into(),
-            ));
-        }
-        // Charge the shared data before duplicating it in the live board view.
-        let mut bytes = 0usize;
-        let mut sizes = std::collections::BTreeMap::new();
-        for part in self.occurrence_parts {
-            let local = sources
-                .remove(&part.id)
-                .ok_or_else(|| Error::Invalid("Unknown occurrence part.".into()))?;
-            let source = project
-                .drawing_instance(local)
-                .ok_or_else(|| Error::Invalid("Missing sheet definition component.".into()))?;
-            let size = match sizes.entry(local) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    *entry.insert(serde_json::to_vec(source)?.len())
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-            };
-            bytes = bytes
-                .checked_add(size)
-                .filter(|n| *n <= CONTAINER_MAX_DOCUMENT_BYTES)
-                .ok_or_else(|| {
-                    Error::Limit("The expanded sheet components exceed the document size.".into())
-                })?;
-            let mut i = source.duplicate(part.id, part.designator);
-            i.ties = part.ties;
-            i.marking = part.marking;
-            i.text_placements = part.text_placements;
-            i.population = part.population;
-            i.bom_excluded = part.bom_excluded;
-            i.placement_excluded = part.placement_excluded;
-            project.instances.push(i);
-        }
+        unpack_occurrence_parts(&mut self.project, self.occurrence_parts)?;
         Ok(EditorFile {
             version: self.version,
             project: self.project,
             drafts: self.drafts.into_owned(),
         })
     }
-}
-
-/// Parse the container's document, refusing any other format version. It
-/// is not validated: its packed assets have no bytes until the container's
-/// asset entries fill them in, after which the caller validates the whole
-/// file. A document that carries asset bytes inline is refused.
-pub fn decode_container_document(bytes: &[u8]) -> Result<EditorFile> {
-    let file = parse_versioned(bytes, CONTAINER_MAX_DOCUMENT_BYTES)?;
-    if let Some(asset) = file
-        .project
-        .library
-        .assets
-        .iter()
-        .find(|a| !a.data.is_empty())
-    {
-        return Err(Error::Invalid(format!(
-            "{CONTAINER_DOCUMENT} carries the bytes of asset {} inline; asset bytes belong in {CONTAINER_ASSET_PREFIX}{}",
-            asset.hash, asset.hash
-        )));
-    }
-    Ok(file)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]

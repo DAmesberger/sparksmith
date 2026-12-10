@@ -70,7 +70,7 @@ macro_rules! collections {
             (library.parts; 3; lineage; {crate::format::order::revisions}),
             (library.models; 3; lineage; {crate::format::order::revisions}),
             (library.package_rows; 3; lineage; {crate::format::order::revisions}),
-            (library.origins; 3; _; [|r| r.local]),
+            (library.origins; 3; _; [|r| (r.local, r.origin)]),
             // Measured without their bytes, by `format::room`.
             (library.assets; _; _; [|r| r.hash]),
             (library.generated; 3; _; [|r| r.root]),

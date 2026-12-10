@@ -7,14 +7,14 @@ This page is the normative contract for Sparksmith's project and library files. 
 | Part | State |
 |---|---|
 | Version 1, every other version refused | Built. See [file versions](development.md#file-versions). |
-| This contract, both layouts, the tree in memory (`FileSet`), declared field order and sort keys, the table reply type | Built (F1), in `sparksmith_core::format::{files, layout, records, table}`. **Nothing saves through it yet.** |
-| Fills out of the document, collections sorted by key, order audit ([4.1](#41-order-audit)), sketch and waiver keys as real JSON | Built (F2). Applies to today's `project.json` too. |
+| This contract, both layouts, the tree in memory (`FileSet`), declared field order and sort keys, the table reply type | Built (F1), in `sparksmith_core::format::{files, layout, records, table}`. |
+| Fills out of the document, collections sorted by key, order audit ([4.1](#41-order-audit)), sketch and waiver keys as real JSON | Built (F2). |
 | Packages store lead contacts and solder joints; typed forms and generated models gone | Built. |
-| Encoding and decoding the whole document as a tree; a ZIP of the tree replaces today's single `project.json` | F3 |
-| The folder store: journaled saves, changed files only, lock, external-change detection | F4 |
+| Encoding and decoding the whole document as a tree; a ZIP of the tree replaces legacy `project.json` | Built (F3), in `sparksmith_core::format::tree` and `sparksmith_io::persistence::container`. Legacy `project.json` containers are refused. |
+| The folder store: journaled saves, changed files only, lock, external-change detection | Built (F4), in `sparksmith_io::persistence::folder` (auto-detected by `open_project`/`save_project`). |
 | Library folders in this layout, canonical revision hashes | F7 |
 
-Until F3 lands, a `.sparksmith` file is still today's ZIP holding one `project.json` and `assets/sha256/<hash>` (`sparksmith_core::format`, `sparksmith_io::persistence::container`). Everything below describes the tree that replaces it, except where it names F2: the F2 rules (no computed copper, collections sorted by key, nothing nested as a string) already hold for `project.json`.
+A `.sparksmith` project is stored either as an F4 folder tree or as an F3 ZIP archive holding that exact same tree (`sparksmith_core::format::tree`, `sparksmith_io::persistence::{container, folder}`). Both forms produce the identical [tree digest](#7-hashes); ZIP archives write entries in sorted path order with fixed `1980-01-01 00:00:00` timestamps for byte-identical re-saves. Legacy `project.json` containers are refused cleanly.
 
 Words: **must** and **never** are rules a reader enforces by refusing the file. **Target** marks a limit that is not yet measured.
 
@@ -46,11 +46,17 @@ A reader tells the two apart when it opens the path: a folder, or a file startin
     vias.jsonl
     fills.jsonl                  fill definitions only, never computed copper
     keepouts.jsonl
-    blocks.jsonl
-    dimensions.jsonl             part dimensions
+    blocks.jsonl                 functional blocks (id, name, locked, members, kind, roles, room)
+    board-texts.jsonl            free silkscreen text on the board
+    dimensions.jsonl             part dimensions (list order preserved via `dimension_order` in `board.json`)
     model-traces.jsonl           the 3D model faces and edges the dimensions name
-    interface.jsonl              published datums and the append-only slot table
+    floorplan.json               staged floorplan: layers, areas, corridors, power rails, intents, proposals, decisions
+    interface.json               board interface slot table metadata and last publish
+    interface.jsonl              published datums in append-only slot order
     link.json                    the link to a linked design and its snapshot
+    panel.json                   manufacturing panelization specification
+    variants.json                assembly variants in manager order
+    import-review.json           unresolved import net disagreements and refused tracks
   rules/
     rules.json                   overrides and net classes
     profile.json                 the fab profile snapshot
@@ -155,16 +161,17 @@ The declarations are data in `sparksmith_core::format::records`, and the encoder
 | `board/vias.jsonl` | `id`, `net`, `span`, `drill`, `diameter`, `position`, `tented`, `fill` (left out when open), `locked` | `net`, then `id` | allowed |
 | `board/fills.jsonl` | `id`, `net`, `layer`, `name`, `region`, `priority`, `settings`, `outline`, `locked` | `id` | allowed |
 | `board/keepouts.jsonl` | `id`, `name`, `layers`, `forbid`, `outline` | `id` | allowed |
-| `board/blocks.jsonl` | `id`, `name`, `locked`, `members` | `id` | refused |
+| `board/blocks.jsonl` | `id`, `name`, `locked`, `members`, `kind`, `roles`, `room` | `id` | refused |
 | `board/dimensions.jsonl` | `id`, `kind`, `refs`, `value`, `reference` | `id` | allowed |
 | `rules/waivers.jsonl` | `key`, `accepted`, `footprints`, `given_for`, `reason` | `key` | allowed (numbers a check measured, of any unit) |
 
 | Document | Members after `format` and `version`, in order | Tables |
 |---|---|---|
-| `sparksmith-project.json` | `name`, `material_table`, `next` | none |
+| `sparksmith-project.json` | `name`, `project_id`, `material_table`, `next` | none |
 | `properties.json` | `title`, `revision`, `date`, `author`, `company` | none |
-| `schematic/sheets.json` | `sheets` | `sheets` |
-| `board/board.json` | `size`, `shape`, `stackup`, `fabrication` | none |
+| `schematic/sheets.json` | `sheets`, `definitions` | `sheets` |
+| `board/board.json` | `size`, `shape`, `stackup`, `fabrication`, `dimension_order` | none |
+| `board/floorplan.json` | `layers`, `power`, `intents`, `rough_positions`, `proposals`, `decisions` | all six |
 | `sparksmith-library.json` | `library`, `name`, `default_licence` | none |
 
 Notes:

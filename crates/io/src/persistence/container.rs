@@ -1,26 +1,31 @@
-//! The `.sparksmith` ZIP container (slice D0, founder decision F5).
+//! The `.sparksmith` ZIP container (slice F3, `docs/file-format.md`).
 //!
-//! A container holds exactly:
-//! - `project.json`: the editor file, every packed asset's bytes left empty;
-//! - `assets/sha256/<hash>`: the raw bytes of each packed asset;
-//! - in a recovery snapshot only, `recovery.json`: the recovery metadata.
+//! A container holds the exact project tree produced by
+//! [`sparksmith_core::format::encode_tree`]:
+//! - `sparksmith-project.json`, `properties.json`, `circuit/*.jsonl`,
+//!   `schematic/*`, `board/*`, `rules/*`, `library/*`, `drafts/*`
+//! - `assets/sha256/<hash>`: the raw bytes of each packed asset
+//! - in a recovery snapshot only, `recovery.json`: the recovery metadata
 //!
-//! Entries are stored or deflated. Anything else (an unknown, duplicate,
-//! directory, link or encrypted entry, another compression method, a
-//! missing, unreferenced or mismatched asset) refuses the file and names
-//! the entry: nothing is dropped silently. Every read is bounded by the
-//! `sparksmith_core::format::CONTAINER_*` limits, measured on the bytes that
-//! actually decompress rather than on the sizes the archive declares.
-//! Writes go through the atomic path of [`super::atomic_write_with`].
+//! Entries are written in UTF-8 byte-sorted path order with fixed `1980-01-01`
+//! timestamps, `0644` permissions and `Unix` host system so unchanged re-saves
+//! are byte-for-byte deterministic across platforms. Legacy `project.json`
+//! containers and any unknown, duplicate, directory, link or encrypted entries
+//! are refused by name. Every read is bounded by the format limits measured on
+//! actual decompressed bytes.
 use crate::{Error, Result};
+use sha2::{Digest, Sha256};
+use sparksmith_core::format::files::{
+    FileBytes, FileKind, FileSet, MAX_COLLECTION_BYTES, MAX_DOCUMENT_BYTES, file_kind,
+};
 use sparksmith_core::format::{
     self, CONTAINER_ASSET_PREFIX, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES,
-    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, CONTAINER_MAX_ENTRIES, CONTAINER_RECOVERY,
-    EditorFile,
+    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, CONTAINER_MAX_ENTRIES,
+    CONTAINER_MAX_RECOVERY_BYTES, CONTAINER_RECOVERY, EditorFile, LoadMode, MANIFEST_PATH,
 };
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::bundle::AssetBytes;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -46,7 +51,7 @@ pub(crate) fn read_open(file: File) -> Result<EditorFile> {
     Ok(read_file(file, Role::Project, Load::Everything)?.file)
 }
 
-/// Encode `file` (assets as raw entries) and atomically replace `path`.
+/// Encode `file` (tree + assets as raw entries) and atomically replace `path`.
 pub fn write_container(path: &Path, file: &EditorFile) -> Result<()> {
     write(path, file, None, Method::Deflated)
 }
@@ -63,10 +68,10 @@ pub(crate) fn save_container(
 
 /// Encode `file` in a temporary file beside `path`.
 pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTempFile> {
-    let document = format::encode_container_document(file)?;
-    check_total(&document, None, file)?;
+    let tree = format::encode_tree(file)?;
+    check_total(&tree, None)?;
     super::staged_with(path, super::Access::Shared, |target| {
-        fill(target, &document, None, file, Method::Deflated)
+        fill(target, &tree, None, Method::Deflated)
     })
 }
 
@@ -92,13 +97,13 @@ pub(crate) enum Load {
     /// compared: only for [`crate::generated::regenerate`], which makes
     /// them again itself and re-reads what it wrote with the check on.
     Unverified,
-    /// The document and metadata only, for listings: asset entries are
+    /// The text tree and metadata only, for listings: asset entries are
     /// checked by name and declared size but not read, and the document is
     /// parsed but not validated. Its packed assets keep empty bytes.
     Summary,
 }
 
-/// How asset entries are compressed. The document is always deflated.
+/// How asset entries are compressed. Text entries are always deflated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
     Deflated,
@@ -110,8 +115,8 @@ pub(crate) struct Contents {
     pub file: EditorFile,
     /// The `recovery.json` bytes of a recovery snapshot.
     pub recovery: Option<Vec<u8>>,
-    /// A recovery listing sees these exact metadata and document bytes. The
-    /// document names every asset by its content hash.
+    /// A recovery listing sees these exact metadata and text-tree bytes. The
+    /// text tree names every asset by its content hash in `library/assets.jsonl`.
     pub recovery_identity: Option<ContentHash>,
     /// Bytes decompressed while reading.
     pub read_bytes: u64,
@@ -138,7 +143,7 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             concat!(
                 "container.format: not a ",
                 sparksmith_core::product_name!(),
-                " project container (a .sparksmith file is a ZIP archive holding project.json)"
+                " project container (a .sparksmith file is a ZIP archive or folder holding sparksmith-project.json)"
             )
             .into(),
         ));
@@ -155,14 +160,16 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             "container.entry: the container names one entry twice".into(),
         ));
     }
-    let mut document = None;
-    let mut recovery = None;
-    let mut assets: BTreeMap<ContentHash, AssetBytes> = BTreeMap::new();
-    let mut declared: BTreeMap<ContentHash, u64> = BTreeMap::new();
+
+    let mut tree = FileSet::new();
+    let mut recovery: Option<Vec<u8>> = None;
+    let mut declared_assets: BTreeSet<ContentHash> = BTreeSet::new();
     // The first asset whose bytes do not hash to its name: refused once
-    // the document says what it is (a generator module is named as one).
+    // the text tree says what it is (a generator module is named as one).
     let mut mismatch: Option<(String, ContentHash, ContentHash)> = None;
     let mut total: u64 = 0;
+    let mut read_bytes: u64 = 0;
+
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(malformed)?;
         let name = entry.name().map_err(malformed)?.into_owned();
@@ -181,112 +188,147 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
                 "uses a compression method other than stored or deflated",
             ));
         }
-        let kind = if name == CONTAINER_DOCUMENT {
-            Entry::Document
-        } else if name == CONTAINER_RECOVERY && role == Role::Recovery {
-            Entry::Recovery
-        } else if let Some(hash) = asset_entry_hash(&name) {
-            Entry::Asset(hash)
-        } else {
-            return Err(entry_error(&name, "is not part of the project format"));
-        };
+        if name == CONTAINER_DOCUMENT {
+            return Err(Error::Invalid(format!(
+                "container.format: legacy {CONTAINER_DOCUMENT} container is not supported; {} uses the version {} project tree ({MANIFEST_PATH})",
+                sparksmith_core::product::NAME,
+                format::FILE_VERSION
+            )));
+        }
+        if name == CONTAINER_RECOVERY {
+            if role != Role::Recovery {
+                return Err(entry_error(&name, "is not part of the project format"));
+            }
+            let limit = CONTAINER_MAX_RECOVERY_BYTES as u64;
+            if entry.size() > limit {
+                return Err(Error::TooLarge(format!(
+                    "container entry {name} exceeds {limit} bytes"
+                )));
+            }
+            let bytes = read_bounded(&mut entry, limit, &name)?;
+            total = add_total(total, bytes.len() as u64)?;
+            read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+            recovery = Some(bytes);
+            continue;
+        }
+        let kind = file_kind(&name)
+            .map_err(|_| entry_error(&name, "is not part of the project format"))?;
         let limit = match kind {
-            Entry::Document => CONTAINER_MAX_DOCUMENT_BYTES as u64,
-            Entry::Recovery => format::CONTAINER_MAX_RECOVERY_BYTES as u64,
-            Entry::Asset(_) => CONTAINER_MAX_ASSET_BYTES,
+            FileKind::Collection => MAX_COLLECTION_BYTES as u64,
+            FileKind::Document => MAX_DOCUMENT_BYTES as u64,
+            FileKind::Asset => CONTAINER_MAX_ASSET_BYTES,
         };
         if entry.size() > limit {
             return Err(Error::TooLarge(format!(
                 "container entry {name} exceeds {limit} bytes"
             )));
         }
-        if let Entry::Asset(hash) = kind
-            && load == Load::Summary
-        {
-            total = add_total(total, entry.size())?;
-            declared.insert(hash, entry.size());
-            continue;
-        }
-        let bytes = read_bounded(&mut entry, limit, &name)?;
-        total = add_total(total, bytes.len() as u64)?;
-        match kind {
-            Entry::Document => document = Some(bytes),
-            Entry::Recovery => recovery = Some(bytes),
-            Entry::Asset(hash) => {
-                // Hashed once here; the shared bytes remember it, so the
-                // file's validation does not hash them again.
-                let bytes = AssetBytes::new(bytes);
-                if bytes.hash() != hash {
-                    mismatch.get_or_insert((name.clone(), hash, bytes.hash()));
-                    continue;
-                }
-                declared.insert(hash, bytes.len() as u64);
-                assets.insert(hash, bytes);
+        if kind == FileKind::Asset {
+            let Some(hash) = asset_entry_hash(&name) else {
+                return Err(entry_error(&name, "is not part of the project format"));
+            };
+            if load == Load::Summary {
+                total = add_total(total, entry.size())?;
+                declared_assets.insert(hash);
+                continue;
             }
+            let bytes = read_bounded(&mut entry, limit, &name)?;
+            total = add_total(total, bytes.len() as u64)?;
+            read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+            // Hashed once here; the shared bytes remember it, so the
+            // file's validation does not hash them again.
+            let asset = AssetBytes::new(bytes);
+            if asset.hash() != hash {
+                mismatch.get_or_insert((name, hash, asset.hash()));
+                continue;
+            }
+            declared_assets.insert(hash);
+            tree.insert(&name, FileBytes::Asset(asset))?;
+        } else {
+            let bytes = read_bounded(&mut entry, limit, &name)?;
+            total = add_total(total, bytes.len() as u64)?;
+            read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+            tree.insert_text(&name, bytes)?;
         }
     }
-    let document = document.ok_or_else(|| {
-        Error::Invalid(format!(
-            "container.entry: the container has no {CONTAINER_DOCUMENT}"
-        ))
-    })?;
+
+    if tree.get(MANIFEST_PATH).is_none() {
+        return Err(Error::Invalid(format!(
+            "container.entry: the container has no {MANIFEST_PATH}"
+        )));
+    }
     if role == Role::Recovery && recovery.is_none() {
         return Err(Error::Invalid(format!(
             "container.entry: the recovery snapshot has no {CONTAINER_RECOVERY}"
         )));
     }
-    let read_bytes = (document.len() as u64)
-        .saturating_add(recovery.as_ref().map_or(0, |r| r.len() as u64))
-        .saturating_add(assets.values().map(|a| a.len() as u64).sum());
-    let decoded = format::decode_container_document(&document);
+
     if let Some((name, recorded, actual)) = mismatch {
-        return Err(changed_asset(
-            decoded.ok().as_ref(),
-            &name,
-            recorded,
-            actual,
-        ));
+        let decoded = format::decode_tree(&tree, LoadMode::Summary).ok();
+        return Err(changed_asset(decoded.as_ref(), &name, recorded, actual));
     }
-    let mut file = decoded?;
-    for asset in &mut file.project.library.assets {
-        if declared.remove(&asset.hash).is_none() {
-            return Err(Error::Invalid(format!(
-                "container.asset_missing: asset {} is missing from the container (expected entry {})",
-                asset.hash,
-                asset_name(asset.hash)
-            )));
+
+    let mode = if load == Load::Summary {
+        LoadMode::Summary
+    } else {
+        LoadMode::Full
+    };
+    let file = format::decode_tree(&tree, mode)?;
+
+    if load == Load::Summary {
+        for asset in &file.project.library.assets {
+            if !declared_assets.remove(&asset.hash) {
+                return Err(Error::Invalid(format!(
+                    "container.asset_missing: asset {} is missing from the container (expected entry {})",
+                    asset.hash,
+                    asset_name(asset.hash)
+                )));
+            }
         }
-        if let Some(bytes) = assets.remove(&asset.hash) {
-            asset.data = bytes;
+        if let Some(extra) = declared_assets.iter().next() {
+            return Err(entry_error(
+                &asset_name(*extra),
+                "is not an asset the project packs",
+            ));
         }
-    }
-    if let Some(hash) = declared.keys().next() {
-        return Err(entry_error(
-            &asset_name(*hash),
-            "is not an asset the project packs",
-        ));
-    }
-    if load != Load::Summary {
-        file.validate()?;
+    } else {
         if load == Load::Everything {
             crate::generated::verify(&file)?;
         }
         admit(&file, CONTAINER_MAX_DOCUMENT_BYTES)?;
     }
+
     let recovery_identity = recovery.as_deref().map(|metadata| {
-        use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update((metadata.len() as u64).to_le_bytes());
         hash.update(metadata);
-        hash.update(&document);
+        hash.update(text_tree_digest(&tree).as_bytes());
         ContentHash(hash.finalize().into())
     });
+
     Ok(Contents {
         file,
         recovery_identity,
         recovery,
         read_bytes,
     })
+}
+
+/// Digest of only the text entries (`.json` and `.jsonl`) in `tree`, so
+/// `Load::Summary` (which skips binary assets) and `Load::Everything` compute
+/// the exact same recovery identity.
+fn text_tree_digest(tree: &FileSet) -> String {
+    let mut listing = Vec::new();
+    for (path, bytes) in tree.iter() {
+        if let FileBytes::Text(slice) = bytes {
+            let hex = ContentHash(Sha256::digest(slice).into()).to_string();
+            listing.extend_from_slice(hex.as_bytes());
+            listing.push(b' ');
+            listing.extend_from_slice(path.as_bytes());
+            listing.push(b'\n');
+        }
+    }
+    ContentHash(Sha256::digest(&listing).into()).to_string()
 }
 
 /// Refuse a project this build could not write again: its saved document
@@ -322,8 +364,8 @@ fn write_with_mode(
     assets: Method,
     replace: bool,
 ) -> Result<()> {
-    let document = format::encode_container_document(file)?;
-    check_total(&document, recovery, file)?;
+    let tree = format::encode_tree(file)?;
+    check_total(&tree, recovery)?;
     // Only a recovery snapshot carries a recovery entry; it stays owner-only.
     let access = if recovery.is_some() {
         super::Access::Private
@@ -331,67 +373,75 @@ fn write_with_mode(
         super::Access::Shared
     };
     super::write_with(path, replace, access, |target| {
-        fill(target, &document, recovery, file, assets)
+        fill(target, &tree, recovery, assets)
     })
 }
 
-/// The container's size bounds, checked before anything is written.
-fn check_total(document: &[u8], recovery: Option<&[u8]>, file: &EditorFile) -> Result<()> {
-    if recovery.is_some_and(|r| r.len() > format::CONTAINER_MAX_RECOVERY_BYTES) {
+/// The container's size and entry-count bounds, checked before anything is written.
+fn check_total(tree: &FileSet, recovery: Option<&[u8]>) -> Result<()> {
+    if recovery.is_some_and(|r| r.len() > CONTAINER_MAX_RECOVERY_BYTES) {
         return Err(Error::TooLarge(
             "recovery metadata exceeds its entry limit".into(),
         ));
     }
-    let mut total = add_total(0, document.len() as u64)?;
-    total = add_total(total, recovery.map_or(0, |r| r.len() as u64))?;
-    for asset in &file.project.library.assets {
-        if asset.data.len() as u64 > CONTAINER_MAX_ASSET_BYTES {
-            return Err(Error::TooLarge(format!(
-                "asset {} exceeds {CONTAINER_MAX_ASSET_BYTES} bytes",
-                asset.hash
-            )));
-        }
-        total = add_total(total, asset.data.len() as u64)?;
+    let entries = tree.len().saturating_add(usize::from(recovery.is_some()));
+    if entries > CONTAINER_MAX_ENTRIES {
+        return Err(Error::TooLarge(format!(
+            "project container would hold more than {CONTAINER_MAX_ENTRIES} entries"
+        )));
     }
+    let total = add_total(tree.total_bytes(), recovery.map_or(0, |r| r.len() as u64))?;
+    let _ = total;
     Ok(())
 }
 
 /// Encode `file` into its deterministic `.sparksmith` ZIP container bytes in
 /// memory (identical byte-for-byte to [`write`]).
 pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {
-    let document = format::encode_container_document(file)?;
-    check_total(&document, None, file)?;
+    let tree = format::encode_tree(file)?;
+    check_total(&tree, None)?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    fill(&mut cursor, &document, None, file, Method::Deflated)?;
+    fill(&mut cursor, &tree, None, Method::Deflated)?;
     Ok(cursor.into_inner())
 }
 
-/// Write the container's entries to `target`.
+/// Write the container's entries to `target` in strict UTF-8 byte-sorted path
+/// order with fixed timestamps (`1980-01-01 00:00:00`).
 fn fill<W: Write + Seek>(
     target: &mut W,
-    document: &[u8],
+    tree: &FileSet,
     recovery: Option<&[u8]>,
-    file: &EditorFile,
     assets: Method,
 ) -> Result<()> {
     let mut zip = ZipWriter::new(target);
     let deflated = options(CompressionMethod::Deflated);
-    zip.start_file(CONTAINER_DOCUMENT, deflated)
-        .map_err(malformed)?;
-    zip.write_all(document)?;
-    if let Some(recovery) = recovery {
-        zip.start_file(CONTAINER_RECOVERY, deflated)
-            .map_err(malformed)?;
-        zip.write_all(recovery)?;
-    }
-    let method = match assets {
+    let asset_method = match assets {
         Method::Deflated => CompressionMethod::Deflated,
         Method::Stored => CompressionMethod::Stored,
     };
-    for asset in &file.project.library.assets {
-        zip.start_file(asset_name(asset.hash), options(method))
+    let asset_opts = options(asset_method);
+
+    let mut recovery_written = recovery.is_none();
+    for (path, bytes) in tree.iter() {
+        if !recovery_written && path > CONTAINER_RECOVERY {
+            if let Some(meta) = recovery {
+                zip.start_file(CONTAINER_RECOVERY, deflated)
+                    .map_err(malformed)?;
+                zip.write_all(meta)?;
+            }
+            recovery_written = true;
+        }
+        let opts = match bytes {
+            FileBytes::Text(_) => deflated,
+            FileBytes::Asset(_) => asset_opts,
+        };
+        zip.start_file(path, opts).map_err(malformed)?;
+        zip.write_all(bytes.as_slice())?;
+    }
+    if !recovery_written && let Some(meta) = recovery {
+        zip.start_file(CONTAINER_RECOVERY, deflated)
             .map_err(malformed)?;
-        zip.write_all(&asset.data[..])?;
+        zip.write_all(meta)?;
     }
     zip.finish().map_err(malformed)?;
     Ok(())
@@ -409,15 +459,9 @@ pub fn asset_entry_hash(name: &str) -> Option<ContentHash> {
         .and_then(ContentHash::parse)
 }
 
-enum Entry {
-    Document,
-    Recovery,
-    Asset(ContentHash),
-}
-
-/// Reproducible entries: a fixed timestamp, ordinary file permissions and
-/// a fixed host system (the zip crate otherwise records DOS on Windows), so
-/// every platform writes the same bytes.
+/// Reproducible entries: a fixed timestamp (`1980-01-01 00:00:00`), ordinary
+/// file permissions and a fixed host system (the zip crate otherwise records
+/// DOS on Windows), so every platform writes the same bytes.
 fn options(method: CompressionMethod) -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(method)
@@ -457,7 +501,7 @@ fn add_total(total: u64, bytes: u64) -> Result<u64> {
 /// The refusal of an asset entry whose bytes hash to `actual`, not to the
 /// `recorded` hash its name carries: in the words of a generator module
 /// when the document records one under that hash, else as an entry.
-fn changed_asset(
+pub(crate) fn changed_asset(
     file: Option<&EditorFile>,
     name: &str,
     recorded: ContentHash,

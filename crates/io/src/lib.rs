@@ -34,7 +34,8 @@ pub mod supply_cache;
 pub use persistence::container::encode_container_bytes;
 pub use persistence::{
     Conflict, DiskIdentity, InUse, SavedDocument, UnsavedCopy, WriteProtected, create_project,
-    open_project, read_project, same_file, save_document, save_project, write_project,
+    create_project_folder, open_project, read_project, same_file, save_document, save_project,
+    save_project_folder, write_project, write_project_folder,
 };
 
 #[derive(Debug, thiserror::Error)]

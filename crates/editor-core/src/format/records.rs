@@ -136,6 +136,14 @@ pub const SHEET: Collection = Collection {
     sort: &["type", "id"],
     records: &[
         RecordOrder {
+            kind: Some("bus"),
+            fields: &["id", "type", "kind", "label", "points"],
+        },
+        RecordOrder {
+            kind: Some("bus_entry"),
+            fields: &["id", "type", "bus", "member", "at", "delta"],
+        },
+        RecordOrder {
             kind: Some("drawing"),
             fields: &["id", "type", "item"],
         },
@@ -268,16 +276,169 @@ pub const WAIVERS: Collection = Collection {
     numbers: Numbers::FloatsAllowed,
 };
 
+/// Per-occurrence physical overrides for repeated schematic sheets.
+pub const OCCURRENCE_PARTS: Collection = Collection {
+    name: "occurrence_parts",
+    path: "circuit/occurrence-parts.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["id"],
+    records: records!(&[
+        "id",
+        "designator",
+        "marking",
+        "text_placements",
+        "population",
+        "bom_excluded",
+        "placement_excluded",
+        "ties",
+    ]),
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Repeated-sheet bindings (sheet path -> child sheet definition & part map).
+pub const SHEET_USES: Collection = Collection {
+    name: "sheet_uses",
+    path: "schematic/uses.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["path"],
+    records: records!(&["path", "definition", "parts"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Drawing-local component instances whose original physical occurrence has gone.
+pub const SHEET_LOCALS: Collection = Collection {
+    name: "sheet_locals",
+    path: "schematic/locals.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["id"],
+    records: INSTANCES.records,
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Named schematic harness definitions.
+pub const HARNESSES: Collection = Collection {
+    name: "harnesses",
+    path: "schematic/harnesses.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["name"],
+    records: records!(&["name", "members"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Free silkscreen text on the board.
+pub const BOARD_TEXTS: Collection = Collection {
+    name: "board_texts",
+    path: "board/board-texts.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["id"],
+    records: records!(&["id", "side", "position", "height_nm", "rotation", "text"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// 3D model traces referenced by part dimensions, in dimension-reference order.
+pub const MODEL_TRACES: Collection = Collection {
+    name: "model_traces",
+    path: "board/model-traces.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["index"],
+    records: records!(&[
+        "index", "feature", "package", "design", "status", "geometry", "note",
+    ]),
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Published board interface datums in append-only slot order.
+pub const INTERFACE_DATUMS: Collection = Collection {
+    name: "interface",
+    path: "board/interface.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["slot"],
+    records: records!(&["slot", "id", "key", "source", "feature", "name"]),
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Library revision import/promote origin records.
+pub const LIBRARY_ORIGINS: Collection = Collection {
+    name: "origins",
+    path: "library/origins.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["local", "origin"],
+    records: records!(&["local", "origin", "direction"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Packed binary asset index (bytes live in `assets/sha256/<hash>`).
+pub const LIBRARY_ASSETS: Collection = Collection {
+    name: "assets",
+    path: "library/assets.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["hash"],
+    records: records!(&["hash", "media_type"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Generated parts recorded in the project library snapshot.
+pub const LIBRARY_GENERATED: Collection = Collection {
+    name: "generated",
+    path: "library/generated.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["root"],
+    records: records!(&["root", "expansion", "from"]),
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Import review status carried beside published component revisions.
+pub const LIBRARY_REVIEWS: Collection = Collection {
+    name: "reviews",
+    path: "library/reviews.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["component"],
+    records: records!(&["component", "review"]),
+    numbers: Numbers::IntegersOnly,
+};
+
 /// Every collection declared so far.
 pub const COLLECTIONS: &[Collection] = &[
-    INSTANCES, NETS, SHEET, PLACEMENTS, TRACKS, VIAS, FILLS, KEEPOUTS, BLOCKS, DIMENSIONS, WAIVERS,
+    INSTANCES,
+    NETS,
+    SHEET,
+    PLACEMENTS,
+    TRACKS,
+    VIAS,
+    FILLS,
+    KEEPOUTS,
+    BLOCKS,
+    DIMENSIONS,
+    WAIVERS,
+    OCCURRENCE_PARTS,
+    SHEET_USES,
+    SHEET_LOCALS,
+    HARNESSES,
+    BOARD_TEXTS,
+    MODEL_TRACES,
+    INTERFACE_DATUMS,
+    LIBRARY_ORIGINS,
+    LIBRARY_ASSETS,
+    LIBRARY_GENERATED,
+    LIBRARY_REVIEWS,
 ];
 
 /// The project manifest; `next` holds the id counters.
 pub const PROJECT_MANIFEST: DocumentLayout = DocumentLayout {
     name: "project",
     path: "sparksmith-project.json",
-    fields: &["name", "material_table", "next"],
+    fields: &["name", "project_id", "material_table", "next"],
     tables: &[],
     numbers: Numbers::IntegersOnly,
 };
@@ -295,7 +456,7 @@ pub const PROPERTIES: DocumentLayout = DocumentLayout {
 pub const SHEETS: DocumentLayout = DocumentLayout {
     name: "sheets",
     path: "schematic/sheets.json",
-    fields: &["sheets"],
+    fields: &["sheets", "definitions"],
     tables: &["sheets"],
     numbers: Numbers::IntegersOnly,
 };
@@ -303,7 +464,197 @@ pub const SHEETS: DocumentLayout = DocumentLayout {
 pub const BOARD: DocumentLayout = DocumentLayout {
     name: "board",
     path: "board/board.json",
-    fields: &["size", "shape", "stackup", "fabrication"],
+    fields: &["size", "shape", "stackup", "fabrication", "dimension_order"],
+    tables: &[],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Staged floorplan: areas, shared edges, corridors, power rails, intents,
+/// rough positions, proposals and decisions (integers only).
+pub const FLOORPLAN: DocumentLayout = DocumentLayout {
+    name: "floorplan",
+    path: "board/floorplan.json",
+    fields: &[
+        "layers",
+        "power",
+        "intents",
+        "rough_positions",
+        "proposals",
+        "decisions",
+    ],
+    tables: &[
+        "layers",
+        "power",
+        "intents",
+        "rough_positions",
+        "proposals",
+        "decisions",
+    ],
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Board interface slot table metadata (datums live in `board/interface.jsonl`).
+pub const INTERFACE_META: DocumentLayout = DocumentLayout {
+    name: "interface_meta",
+    path: "board/interface.json",
+    fields: &[
+        "source_id",
+        "next_slot",
+        "next_datum",
+        "retired",
+        "rules_off",
+        "published",
+    ],
+    tables: &[],
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Assembly link and snapshot to a linked mechanical design.
+pub const ASSEMBLY_LINK: DocumentLayout = DocumentLayout {
+    name: "link",
+    path: "board/link.json",
+    fields: &[
+        "assembly_hint",
+        "design_hint",
+        "component",
+        "file_sha256",
+        "board_revision",
+        "board_sha256",
+        "next_ref",
+        "references",
+        "bindings",
+        "consumers",
+        "unexported",
+        "cycles",
+        "agreed",
+        "clearance",
+    ],
+    tables: &[
+        "references",
+        "bindings",
+        "consumers",
+        "unexported",
+        "cycles",
+        "agreed",
+    ],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Manufacturing panelization specification (integers only).
+pub const PANEL: DocumentLayout = DocumentLayout {
+    name: "panel",
+    path: "board/panel.json",
+    fields: &[
+        "layout",
+        "depanel",
+        "rails",
+        "tooling_holes",
+        "fiducials",
+        "hybrid_mouse_bite",
+        "hybrid_vscore_horizontal",
+        "hybrid_vscore_vertical",
+        "rationale",
+    ],
+    tables: &["tooling_holes", "fiducials"],
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Assembly variants in user-kept order.
+pub const VARIANTS: DocumentLayout = DocumentLayout {
+    name: "variants",
+    path: "board/variants.json",
+    fields: &["active", "list"],
+    tables: &["list"],
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Unresolved import review findings (net disagreements and refused tracks).
+pub const IMPORT_REVIEW: DocumentLayout = DocumentLayout {
+    name: "import_review",
+    path: "board/import-review.json",
+    fields: &["net_disagreements", "refused_import_tracks"],
+    tables: &["net_disagreements", "refused_import_tracks"],
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Design rule overrides, net classes, diff pairs, length groups and profiles.
+pub const RULES: DocumentLayout = DocumentLayout {
+    name: "rules",
+    path: "rules/rules.json",
+    fields: &[
+        "current",
+        "source",
+        "next_class",
+        "next_pair",
+        "next_group",
+        "overrides",
+        "net_classes",
+        "assignments",
+        "patterns",
+        "class_clearances",
+        "diff_pairs",
+        "length_groups",
+        "net_profiles",
+    ],
+    tables: &[
+        "overrides",
+        "net_classes",
+        "assignments",
+        "patterns",
+        "class_clearances",
+        "diff_pairs",
+        "length_groups",
+        "net_profiles",
+    ],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Embedded fab profile snapshot.
+pub const RULE_PROFILE: DocumentLayout = DocumentLayout {
+    name: "profile",
+    path: "rules/profile.json",
+    fields: &[
+        "id",
+        "name",
+        "fabricator",
+        "source",
+        "drill_files",
+        "boards",
+        "panel",
+        "current_table",
+        "drill_rules",
+        "charges",
+        "options",
+        "chosen",
+        "rules",
+    ],
+    tables: &["drill_rules", "charges", "options"],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// One immutable published library revision inside `library/<kind>/<id>/r<NNNN>.json`.
+pub const LIBRARY_REVISION: DocumentLayout = DocumentLayout {
+    name: "revision",
+    path: "library/{kind}/{id}/r{rev}.json",
+    fields: &["id", "revision", "meta", "definition"],
+    tables: &[],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// Draft authoring settings and open-draft order.
+pub const DRAFTS_SETTINGS: DocumentLayout = DocumentLayout {
+    name: "drafts",
+    path: "drafts/drafts.json",
+    fields: &["grid", "symbols", "order"],
+    tables: &[],
+    numbers: Numbers::FloatsAllowed,
+};
+
+/// One unfinished draft definition inside `drafts/<kind>/<id>.json`.
+pub const DRAFT_ITEM: DocumentLayout = DocumentLayout {
+    name: "draft",
+    path: "drafts/{kind}/{id}.json",
+    fields: &["id", "base", "meta", "definition"],
     tables: &[],
     numbers: Numbers::FloatsAllowed,
 };
@@ -323,5 +674,16 @@ pub const DOCUMENTS: &[DocumentLayout] = &[
     PROPERTIES,
     SHEETS,
     BOARD,
+    FLOORPLAN,
+    INTERFACE_META,
+    ASSEMBLY_LINK,
+    PANEL,
+    VARIANTS,
+    IMPORT_REVIEW,
+    RULES,
+    RULE_PROFILE,
+    LIBRARY_REVISION,
+    DRAFTS_SETTINGS,
+    DRAFT_ITEM,
     LIBRARY_MANIFEST,
 ];

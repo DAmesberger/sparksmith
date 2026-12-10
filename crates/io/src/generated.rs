@@ -61,7 +61,11 @@ pub fn verify(file: &EditorFile) -> Result<()> {
 /// writer, so a format the writer now spells otherwise is refreshed too.
 /// Returns the parts rewritten, in words.
 pub fn regenerate(path: &std::path::Path) -> Result<Vec<String>> {
-    let read = crate::persistence::container::read_unverified(path)?;
+    let read = if crate::persistence::folder::is_folder(path) {
+        crate::persistence::folder::read_unverified(path)?
+    } else {
+        crate::persistence::container::read_unverified(path)?
+    };
     let mut file = read.clone();
     let mut rewritten = Vec::new();
     let mut changed = Vec::new();
