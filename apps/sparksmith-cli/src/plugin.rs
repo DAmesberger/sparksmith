@@ -42,7 +42,11 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         [command, name] if command == "approve" => {
-            let bundle = ShippedLibrary::locate()?.generator(name)?;
+            let shipped = ShippedLibrary::locate()?;
+            let hub_dirs = sparksmith_io::generator_bundle::default_hub_generator_dirs();
+            let bundle = sparksmith_io::generator_bundle::GeneratorBundle::load_named_merged(
+                name, &shipped, &hub_dirs,
+            )?;
             let description = sparksmith_automation::session::generators::session_runtime()
                 .describe(&bundle.module)
                 .map_err(|f| f.to_string())?;

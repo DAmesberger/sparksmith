@@ -1072,6 +1072,8 @@ fn golden_catalog() -> Result<Index> {
             takes: Vec::new(),
             recipe: None,
             fits: Vec::new(),
+            reference_blocks: Vec::new(),
+            advisory: None,
         }
     };
 

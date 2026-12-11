@@ -160,10 +160,29 @@ pub fn fetch_account_ai(registry_url: &str, token: &Secret, silence: Silence) ->
 }
 
 /// Account-level AI privacy mode (`GET/PUT /v1/account/ai/preferences`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountAiPreferences {
     #[serde(default)]
     pub ai_mode: AiPrivacyMode,
+    /// True when the account's plan locks AI routing to EU Sovereign only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_locked_sovereign: bool,
+    /// Explicit allow-list of mode slugs permitted by the account's plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_modes: Vec<String>,
+}
+
+impl AccountAiPreferences {
+    /// Whether `mode` is permitted under this account's plan lock and allow-list.
+    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
+        if self.plan_locked_sovereign && mode != AiPrivacyMode::EuSovereign {
+            return false;
+        }
+        if !self.allowed_modes.is_empty() {
+            return self.allowed_modes.iter().any(|m| m == mode.as_header());
+        }
+        true
+    }
 }
 
 /// Project-level AI privacy mode (`GET /v1/projects/{publisher}/{project}/ai/preferences`).
@@ -222,7 +241,11 @@ pub fn update_ai_preferences(
     let agents = Agents::new(endpoint.is_loopback());
     let bearer = format!("Bearer {}", token.expose());
     let token_clean = token.clone();
-    let payload = AccountAiPreferences { ai_mode };
+    let payload = AccountAiPreferences {
+        ai_mode,
+        plan_locked_sovereign: false,
+        allowed_modes: Vec::new(),
+    };
     let running = agents
         .start(move |agent, said| {
             let reply = put_json(agent, &url, &bearer, &token_clean, &payload, silence);

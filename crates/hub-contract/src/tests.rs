@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 9));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -897,7 +897,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 9));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1197,5 +1197,235 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     assert!(Route::parse("GET", "/v1/telemetry/turn-metrics").is_err());
     assert!(Route::parse("DELETE", "/v1/account/e2ee/keys").is_err());
     assert!(Route::parse("POST", "/v1/projects/acme/flight-ctrl/e2ee/policy").is_err());
+    Ok(())
+}
+
+#[test]
+fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
+    use crate::ai::{AccountAiPreferences, AiPrivacyMode};
+    use crate::documents::{GeneratorBundleReply, ShardEntry};
+    use crate::issues::{CreatePartIssueRequest, PartIssueCategory, PartIssueList, PartIssueSummary};
+    use crate::limits::{
+        MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_LIST_BYTES, MAX_PART_ISSUE_DESCRIPTION,
+        MAX_PART_ISSUE_TITLE, MAX_REPORT_BYTES,
+    };
+    use crate::publish::{
+        AdvisorySeverity, EntryId, EntryKind, EntryRef, EntryVersion, Page, PartRow,
+        RevisionAdvisory,
+    };
+    use crate::route::{Auth, Caching, Method};
+    use std::collections::BTreeMap;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
+
+    // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
+    assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
+    assert_eq!(serde_json::from_str::<EntryKind>("\"block\"")?, EntryKind::Block);
+    assert_eq!(serde_json::from_str::<EntryKind>("\"part\"")?, EntryKind::Part);
+    assert_eq!(serde_json::from_str::<EntryKind>("\"package\"")?, EntryKind::Package);
+    assert_eq!(serde_json::from_str::<EntryKind>("\"generator\"")?, EntryKind::Generator);
+
+    // 2. RevisionAdvisory & AdvisorySeverity round-trip and validation.
+    let adv = RevisionAdvisory {
+        severity: AdvisorySeverity::Error,
+        yanked: true,
+        message: "Swapped VIN and GND pads in rev 1.0.0; do not fabricate.".into(),
+        fixed_in: Some(EntryVersion {
+            major: 1,
+            minor: 1,
+            patch: 0,
+        }),
+    };
+    adv.check()?;
+    assert!(adv.is_yanked_or_error());
+    let adv_json = serde_json::to_string(&adv)?;
+    assert_eq!(serde_json::from_str::<RevisionAdvisory>(&adv_json)?, adv);
+
+    let warn_adv: RevisionAdvisory =
+        serde_json::from_str(r#"{"severity":"warning","message":"Thermal pad paste aperture updated."}"#)?;
+    assert!(!warn_adv.yanked);
+    assert!(!warn_adv.is_yanked_or_error());
+    assert_eq!(warn_adv.fixed_in, None);
+
+    let empty_adv = RevisionAdvisory {
+        severity: AdvisorySeverity::Warning,
+        yanked: false,
+        message: "   ".into(),
+        fixed_in: None,
+    };
+    assert!(matches!(empty_adv.check(), Err(Error::Invalid(_))));
+
+    // 3. ShardEntry & PartRow backward compatibility + round-trip of reference_blocks & advisory.
+    let legacy_entry: ShardEntry = serde_json::from_str(
+        r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ap63203","review":"reviewed"}"#,
+    )?;
+    assert!(legacy_entry.reference_blocks.is_empty());
+    assert_eq!(legacy_entry.advisory, None);
+
+    let block_ref = EntryRef {
+        id: EntryId::parse("sparksmith/ap63203-buck-layout-ref").ok_or("block id")?,
+        version: EntryVersion {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        },
+    };
+    let mut rich_entry = legacy_entry;
+    rich_entry.reference_blocks = vec![block_ref.clone()];
+    rich_entry.advisory = Some(adv.clone());
+    let rich_back: ShardEntry = serde_json::from_slice(&serde_json::to_vec(&rich_entry)?)?;
+    assert_eq!(rich_back, rich_entry);
+
+    let legacy_row: PartRow = serde_json::from_str(
+        r#"{"id":"maker/ap63203","version":"1.0.0","digest":"24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93","title":"AP63203","visibility":"public","gate":"passed","submitted_at":1700000000}"#,
+    )?;
+    assert!(legacy_row.reference_blocks.is_empty());
+    assert_eq!(legacy_row.advisory, None);
+    let mut rich_row = legacy_row;
+    rich_row.reference_blocks = vec![block_ref];
+    rich_row.advisory = Some(adv);
+    let rich_row_back: PartRow = serde_json::from_slice(&serde_json::to_vec(&rich_row)?)?;
+    assert_eq!(rich_row_back, rich_row);
+
+    // 4. Part issue reporting types & bounded validation.
+    for cat in PartIssueCategory::ALL {
+        let s = serde_json::to_string(&cat)?;
+        assert_eq!(serde_json::from_str::<PartIssueCategory>(&s)?, cat);
+        assert!(!cat.display_label().is_empty());
+    }
+    let issue_req = CreatePartIssueRequest {
+        category: PartIssueCategory::PinoutError,
+        title: "Pin 3 and Pin 4 swapped against datasheet rev C".into(),
+        description: "Datasheet Table 4 lists pin 3 as SW and pin 4 as GND.".into(),
+        revision: Some(EntryVersion {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        }),
+    };
+    issue_req.check()?;
+    let req_back: CreatePartIssueRequest =
+        serde_json::from_slice(&serde_json::to_vec(&issue_req)?)?;
+    assert_eq!(req_back, issue_req);
+
+    // Optional revision omitted on wire stays valid.
+    let minimal_req: CreatePartIssueRequest = serde_json::from_str(
+        r#"{"category":"footprint_error","title":"Pad width narrow","description":"IPC heel fillet too short."}"#,
+    )?;
+    minimal_req.check()?;
+    assert_eq!(minimal_req.revision, None);
+
+    // Bounds enforced: empty and oversized title/description refused.
+    let mut bad = issue_req.clone();
+    bad.title = "   ".into();
+    assert!(matches!(bad.check(), Err(Error::Invalid(_))));
+    bad.title = "x".repeat(MAX_PART_ISSUE_TITLE + 1);
+    assert!(matches!(bad.check(), Err(Error::TooLarge(_))));
+    bad.title = "ok".into();
+    bad.description = "   ".into();
+    assert!(matches!(bad.check(), Err(Error::Invalid(_))));
+    bad.description = "y".repeat(MAX_PART_ISSUE_DESCRIPTION + 1);
+    assert!(matches!(bad.check(), Err(Error::TooLarge(_))));
+
+    let summary = PartIssueSummary {
+        id: "iss_01abc".into(),
+        entry_id: EntryId::parse("sparksmith/ap63203").ok_or("id")?,
+        category: PartIssueCategory::PinoutError,
+        title: issue_req.title.clone(),
+        status: "open".into(),
+        created_at: "2026-12-11T16:00:00Z".into(),
+    };
+    let list = PartIssueList {
+        total: 1,
+        issues: vec![summary.clone()],
+    };
+    list.check()?;
+    assert_eq!(
+        serde_json::from_slice::<PartIssueList>(&serde_json::to_vec(&list)?)?,
+        list
+    );
+
+    // 5. AccountAiPreferences backward compatibility + plan_locked_sovereign / allowed_modes.
+    let legacy_prefs: AccountAiPreferences = serde_json::from_str(r#"{"ai_mode":"eu-hybrid"}"#)?;
+    assert!(!legacy_prefs.plan_locked_sovereign);
+    assert!(legacy_prefs.allowed_modes.is_empty());
+    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::EuSovereign));
+    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::EuHybrid));
+    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::Frontier));
+
+    let locked_prefs: AccountAiPreferences = serde_json::from_str(
+        r#"{"ai_mode":"eu-sovereign","plan_locked_sovereign":true,"allowed_modes":["eu-sovereign"]}"#,
+    )?;
+    assert!(locked_prefs.plan_locked_sovereign);
+    assert!(locked_prefs.is_mode_allowed(AiPrivacyMode::EuSovereign));
+    assert!(!locked_prefs.is_mode_allowed(AiPrivacyMode::EuHybrid));
+    assert!(!locked_prefs.is_mode_allowed(AiPrivacyMode::Frontier));
+    assert_eq!(
+        serde_json::from_slice::<AccountAiPreferences>(&serde_json::to_vec(&locked_prefs)?)?,
+        locked_prefs
+    );
+
+    // 6. GeneratorBundleReply round-trips.
+    let gen_reply = GeneratorBundleReply {
+        format: crate::version::FORMAT,
+        manifest_json: r#"{"format":1,"name":"usb-c-receptacle"}"#.into(),
+        manifest_sha256: ContentHash::parse(
+            "24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93",
+        )
+        .ok_or("hash")?,
+        module_b64: "AGFzbQE=".into(),
+        parts_b64: BTreeMap::from([("parts/shell.solidcraft".into(), "e30=".into())]),
+    };
+    assert_eq!(
+        serde_json::from_slice::<GeneratorBundleReply>(&serde_json::to_vec(&gen_reply)?)?,
+        gen_reply
+    );
+
+    // 7. New 1.10 routes parse and round-trip.
+    let entry_id = EntryId::parse("sparksmith/ap63203").ok_or("entry id")?;
+    let entry_ref = EntryRef {
+        id: EntryId::parse("sparksmith/usb-c-receptacle").ok_or("gen id")?,
+        version: EntryVersion {
+            major: 1,
+            minor: 2,
+            patch: 0,
+        },
+    };
+    let create_issue = Route::CreateEntryIssue(entry_id.clone());
+    assert_eq!(create_issue.method(), Method::Post);
+    assert_eq!(create_issue.target(), "/v1/entries/sparksmith/ap63203/issues");
+    assert_eq!(create_issue.auth(), Auth::Required);
+    assert_eq!(create_issue.caching(), Caching::Never);
+    assert_eq!(create_issue.max_request(), MAX_REPORT_BYTES);
+    assert_eq!(create_issue.max_reply(), MAX_ACCOUNT_BYTES);
+    assert_eq!(
+        Route::parse("POST", "/v1/entries/sparksmith/ap63203/issues")
+            .map_err(|e| format!("{e:?}"))?,
+        create_issue
+    );
+
+    let list_issues = Route::EntryIssues(entry_id, Page::default());
+    assert_eq!(list_issues.method(), Method::Get);
+    assert_eq!(list_issues.auth(), Auth::WhenSignedIn);
+    assert_eq!(list_issues.caching(), Caching::Revalidate);
+    assert_eq!(list_issues.max_reply(), MAX_LIST_BYTES);
+    assert_eq!(
+        Route::parse("GET", &list_issues.target()).map_err(|e| format!("{e:?}"))?,
+        list_issues
+    );
+
+    let gen_route = Route::GeneratorBundle(entry_ref);
+    assert_eq!(gen_route.method(), Method::Get);
+    assert_eq!(
+        gen_route.target(),
+        "/v1/entries/sparksmith/usb-c-receptacle/1.2.0/generator"
+    );
+    assert_eq!(gen_route.auth(), Auth::WhenSignedIn);
+    assert_eq!(gen_route.caching(), Caching::Immutable);
+    assert_eq!(gen_route.max_reply(), MAX_BUNDLE_BYTES);
+    assert_eq!(
+        Route::parse("GET", &gen_route.target()).map_err(|e| format!("{e:?}"))?,
+        gen_route
+    );
     Ok(())
 }

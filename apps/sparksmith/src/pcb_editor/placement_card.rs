@@ -17,6 +17,7 @@ use sparksmith_core::layout::dimensions::{self, DimensionCommand};
 use sparksmith_core::{Engine, Id, Operation, Placement, Point, Project};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
+use std::sync::Arc;
 
 /// Bound on typed placement coordinates (mm). The engine bounds a part's
 /// datum to its working area, a smaller square, and says so when refusing.
@@ -36,6 +37,16 @@ pub(super) struct Connection {
 }
 
 impl PcbEditor {
+    /// Update the ready library updates & faulty-part advisories shown in the PCB Part Inspector.
+    pub fn set_updates(&mut self, updates: Arc<Vec<sparksmith_core::catalog::UpdateAvailable>>) {
+        self.updates = updates;
+    }
+
+    /// Claim a one-click `"Update project copy"` triggered from a PCB Part Inspector advisory.
+    pub fn take_library_update(&mut self) -> Option<(Id, crate::library_sources::FolderPick)> {
+        self.library_update.take()
+    }
+
     /// A selected instance without a placement: the header reads "Not
     /// placed", and the body offers the update that places it.
     pub(super) fn unplaced_section(&mut self, ui: &mut Ui, engine: &Engine) {
@@ -93,6 +104,22 @@ impl PcbEditor {
             }
         };
         kit::section(ui, "pcb-placement", "Placement", true, None, |ui| {
+            // Faulty-part advisory banner right at the top of the PCB Part Inspector.
+            if let Some(inst) = project.instance(placement.instance)
+                && let Some(u) = self
+                    .updates
+                    .iter()
+                    .find(|u| u.local.id == inst.component.id && u.advisory.is_some())
+                    .cloned()
+            {
+                let comp_name = project
+                    .library
+                    .component(inst.component)
+                    .map_or_else(String::new, |c| c.meta.name.clone());
+                if let Some(pick) = crate::issues::render_advisory_banner(ui, &u, &comp_name) {
+                    self.library_update = Some((placement.instance, pick));
+                }
+            }
             // The state first, so the card says at once whether the part
             // is free, held by dimensions or locked, and offers the way to
             // change it (docs/e2e-ui-run.md findings 8 and 10).

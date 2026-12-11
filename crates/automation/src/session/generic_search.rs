@@ -178,11 +178,14 @@ impl Session {
             let Ok(shipped) = self.shipped() else {
                 return Ok(Vec::new());
             };
-            let names = shipped.generators().unwrap_or_default();
+            let hub_dirs = self.hub_generator_dirs();
+            let merged = sparksmith_io::generator_bundle::GeneratorBundle::load_merged(
+                &shipped, &hub_dirs,
+            )
+            .unwrap_or_default();
             descriptions_from(
-                names
-                    .iter()
-                    .filter_map(|name| shipped.generator(name).ok())
+                merged
+                    .values()
                     .map(|bundle| self.describe(&bundle.module)),
             )
         })

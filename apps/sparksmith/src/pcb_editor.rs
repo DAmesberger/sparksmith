@@ -523,6 +523,10 @@ pub struct PcbEditor {
     /// Placed parts the active assembly variant does not fit, per
     /// revision: drawn crossed out.
     not_fitted: BTreeSet<Id>,
+    /// Library updates & faulty-part advisories for the PCB Part Inspector.
+    updates: Arc<Vec<sparksmith_core::catalog::UpdateAvailable>>,
+    /// One-click `"Update project copy"` triggered from a PCB Part Inspector advisory.
+    library_update: Option<(Id, crate::library_sources::FolderPick)>,
     layers: Layers,
     /// PCB 3D's layer toggles; its outer copper and silkscreen entries are
     /// `layers`' ([`PcbEditor::layer_view`]).
@@ -753,6 +757,8 @@ impl Default for PcbEditor {
             outlined: BTreeSet::new(),
             labelled: BTreeSet::new(),
             not_fitted: BTreeSet::new(),
+            updates: Arc::default(),
+            library_update: None,
             layers: Layers::default(),
             view_layers: Default::default(),
             interface_shown: false,

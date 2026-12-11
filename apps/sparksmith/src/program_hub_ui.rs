@@ -63,6 +63,11 @@ pub struct ProgramHubState {
     pub bom_filter: BomFitFilter,
     pub bom_search: String,
     pub account_ai_mode: AiPrivacyMode,
+    /// True when the account's plan locks AI routing to EU Sovereign only.
+    pub plan_locked_sovereign: bool,
+    /// Optional explicit allow-list of mode slugs (`"eu-sovereign"`,
+    /// `"eu-hybrid"`, `"frontier"`) permitted by the account's plan.
+    pub allowed_ai_modes: Vec<String>,
     pub project_ai_prefs: Option<ProjectAiPreferences>,
     pub active_project_label: Option<String>,
     pub busy: bool,
@@ -75,9 +80,13 @@ impl ProgramHubState {
         !self.signed_in
     }
 
-    /// Effective AI privacy mode respecting a project's `locked_sovereign` lock.
+    /// Effective AI privacy mode respecting a project's `locked_sovereign` lock
+    /// and the account's `plan_locked_sovereign` lock.
     #[allow(dead_code)]
     pub fn effective_ai_mode(&self) -> AiPrivacyMode {
+        if self.plan_locked_sovereign {
+            return AiPrivacyMode::EuSovereign;
+        }
         if let Some(proj) = self.project_ai_prefs {
             if proj.locked_sovereign {
                 AiPrivacyMode::EuSovereign
@@ -87,6 +96,28 @@ impl ProgramHubState {
         } else {
             self.account_ai_mode
         }
+    }
+
+    /// Whether `mode` is allowed under both project and plan locks.
+    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
+        if (self.is_project_sovereign_locked() || self.plan_locked_sovereign)
+            && mode != AiPrivacyMode::EuSovereign
+        {
+            return false;
+        }
+        if !self.allowed_ai_modes.is_empty() {
+            return self.allowed_ai_modes.iter().any(|m| m == mode.as_str());
+        }
+        true
+    }
+
+    /// Whether any AI mode is locked by the account's plan.
+    pub fn has_plan_mode_restriction(&self) -> bool {
+        self.plan_locked_sovereign
+            || (!self.allowed_ai_modes.is_empty()
+                && AiPrivacyMode::ALL
+                    .iter()
+                    .any(|&m| !self.allowed_ai_modes.iter().any(|a| a == m.as_str())))
     }
 
     /// Whether the currently open Hub-linked project enforces EU Sovereign lock.
@@ -183,29 +214,48 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
             }
 
             let locked = state.is_project_sovereign_locked();
+            let plan_restricted = state.has_plan_mode_restriction();
             let current = state.account_ai_mode;
             ui.horizontal_wrapped(|ui| {
                 for mode in AiPrivacyMode::ALL {
-                    let active = if locked {
+                    let allowed = state.is_mode_allowed(mode);
+                    let active = if locked || state.plan_locked_sovereign {
                         mode == AiPrivacyMode::EuSovereign
                     } else {
                         current == mode
                     };
-                    let enabled = !state.busy && (!locked || mode == AiPrivacyMode::EuSovereign);
+                    let enabled = !state.busy && allowed;
                     let style = if active {
                         Button::Primary
                     } else {
                         Button::Enabled(enabled)
                     };
-                    if ui_kit::button(ui, mode.display_label(), style).clicked()
-                        && enabled
-                        && mode != state.account_ai_mode
-                    {
+                    let mut resp = ui_kit::button(ui, mode.display_label(), style);
+                    if !allowed && !locked {
+                        resp = resp.on_disabled_hover_text(
+                            "Requires Personal or Team — manage on hub.sparksmith.io",
+                        );
+                    }
+                    if resp.clicked() && enabled && mode != state.account_ai_mode {
                         state.account_ai_mode = mode;
                         actions.push(ProgramHubAction::SetAccountAiMode(mode));
                     }
                 }
             });
+            if plan_restricted {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Requires Personal or Team — manage on")
+                            .small()
+                            .weak(),
+                    );
+                    ui.hyperlink_to(
+                        egui::RichText::new("hub.sparksmith.io").small(),
+                        "https://hub.sparksmith.io/account",
+                    );
+                });
+            }
 
             if let Some(prefs) = state.project_ai_prefs
                 && prefs.can_edit

@@ -55,6 +55,7 @@ fn manifest(bundle: &Bundle) -> std::result::Result<Manifest, Box<dyn std::error
                 .collect(),
         },
         generators: Vec::new(),
+        reference_blocks: Vec::new(),
         licence: Spdx::parse("MIT OR Apache-2.0").ok_or("spdx")?,
         derived: None,
         review: None,

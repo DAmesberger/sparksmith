@@ -445,7 +445,7 @@ enum ReviewJobDone {
 enum ProgramJobDone {
     LoadedOrgs {
         orgs: Vec<OrgSummary>,
-        account_ai_mode: Option<AiPrivacyMode>,
+        account_ai_prefs: Option<sparksmith_assist::hub_review::AccountAiPreferences>,
         project_ai_prefs: Option<ProjectAiPreferences>,
     },
     LoadedOrgDetail(OrgDetailReply),
@@ -455,7 +455,7 @@ enum ProgramJobDone {
     },
     LoadedBom(RolledUpBom),
     ExportedBomCsv(PathBuf),
-    UpdatedAccountAiMode(AiPrivacyMode),
+    UpdatedAccountAiPrefs(sparksmith_assist::hub_review::AccountAiPreferences),
     UpdatedProjectAiPrefs(ProjectAiPreferences),
     Failed(String),
 }
@@ -856,6 +856,10 @@ impl ProjectSyncWindow {
 
     pub(super) fn effective_privacy_mode(&self) -> AiPrivacyMode {
         self.program_state.effective_ai_mode()
+    }
+
+    pub(super) fn is_signed_in(&self) -> bool {
+        self.program_state.signed_in
     }
 
     pub(super) fn show_recovery_modal(&mut self, modal: RecoveryKeyModal) {
@@ -2058,7 +2062,7 @@ impl App {
         });
     }
 
-    fn dispatch_program_action(&mut self, ctx: &egui::Context, action: ProgramHubAction) {
+    pub(super) fn dispatch_program_action(&mut self, ctx: &egui::Context, action: ProgramHubAction) {
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
             return;
@@ -2988,12 +2992,40 @@ impl App {
             match done {
                 ProgramJobDone::LoadedOrgs {
                     orgs,
-                    account_ai_mode,
+                    account_ai_prefs,
                     project_ai_prefs,
                 } => {
                     self.project_sync.program_state.orgs = orgs;
-                    if let Some(mode) = account_ai_mode {
-                        self.project_sync.program_state.account_ai_mode = mode;
+                    if let Some(prefs) = account_ai_prefs {
+                        self.project_sync.program_state.account_ai_mode = prefs.ai_mode;
+                        self.project_sync.program_state.plan_locked_sovereign =
+                            prefs.plan_locked_sovereign;
+                        self.project_sync.program_state.allowed_ai_modes =
+                            prefs.allowed_modes.clone();
+                        self.assistant.conversation.plan_locked_sovereign =
+                            prefs.plan_locked_sovereign;
+                        self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
+                        if prefs.plan_locked_sovereign {
+                            self.assistant.conversation.ai_privacy_mode =
+                                sparksmith_assist::model::AiPrivacyMode::EuSovereign;
+                        }
+                        self.settings_window.ai.set_ai_preferences(Some(
+                            sparksmith_assist::model::account::AccountAiPreferences {
+                                ai_mode: match prefs.ai_mode {
+                                    AiPrivacyMode::EuSovereign => {
+                                        sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                                    }
+                                    AiPrivacyMode::EuHybrid => {
+                                        sparksmith_assist::model::AiPrivacyMode::EuHybrid
+                                    }
+                                    AiPrivacyMode::Frontier => {
+                                        sparksmith_assist::model::AiPrivacyMode::Frontier
+                                    }
+                                },
+                                plan_locked_sovereign: prefs.plan_locked_sovereign,
+                                allowed_modes: prefs.allowed_modes,
+                            },
+                        ));
                     }
                     self.project_sync.program_state.project_ai_prefs = project_ai_prefs;
                 }
@@ -3011,10 +3043,34 @@ impl App {
                     self.project_sync.program_state.status_message =
                         Some(format!("Exported rolled-up BOM CSV to {}.", path.display()));
                 }
-                ProgramJobDone::UpdatedAccountAiMode(mode) => {
-                    self.project_sync.program_state.account_ai_mode = mode;
-                    self.project_sync.program_state.status_message =
-                        Some(format!("AI privacy mode set to {}.", mode.display_label()));
+                ProgramJobDone::UpdatedAccountAiPrefs(prefs) => {
+                    self.project_sync.program_state.account_ai_mode = prefs.ai_mode;
+                    self.project_sync.program_state.plan_locked_sovereign =
+                        prefs.plan_locked_sovereign;
+                    self.project_sync.program_state.allowed_ai_modes = prefs.allowed_modes.clone();
+                    self.assistant.conversation.plan_locked_sovereign = prefs.plan_locked_sovereign;
+                    self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
+                    self.settings_window.ai.set_ai_preferences(Some(
+                        sparksmith_assist::model::account::AccountAiPreferences {
+                            ai_mode: match prefs.ai_mode {
+                                AiPrivacyMode::EuSovereign => {
+                                    sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                                }
+                                AiPrivacyMode::EuHybrid => {
+                                    sparksmith_assist::model::AiPrivacyMode::EuHybrid
+                                }
+                                AiPrivacyMode::Frontier => {
+                                    sparksmith_assist::model::AiPrivacyMode::Frontier
+                                }
+                            },
+                            plan_locked_sovereign: prefs.plan_locked_sovereign,
+                            allowed_modes: prefs.allowed_modes,
+                        },
+                    ));
+                    self.project_sync.program_state.status_message = Some(format!(
+                        "AI privacy mode set to {}.",
+                        prefs.ai_mode.display_label()
+                    ));
                 }
                 ProgramJobDone::UpdatedProjectAiPrefs(prefs) => {
                     self.project_sync.program_state.project_ai_prefs = Some(prefs);
@@ -3517,10 +3573,9 @@ fn run_program_action_job(
     match action {
         ProgramHubAction::RefreshOrgs => {
             let orgs = org_client.list_orgs_or_empty();
-            let account_ai_mode = review_client
+            let account_ai_prefs = review_client
                 .as_ref()
-                .and_then(|c| c.fetch_account_ai_preferences_or_offline())
-                .map(|p| p.ai_mode);
+                .and_then(|c| c.fetch_account_ai_preferences_or_offline());
             let project_ai_prefs = active_project.as_ref().and_then(|proj| {
                 review_client
                     .as_ref()
@@ -3528,7 +3583,7 @@ fn run_program_action_job(
             });
             ProgramJobDone::LoadedOrgs {
                 orgs,
-                account_ai_mode,
+                account_ai_prefs,
                 project_ai_prefs,
             }
         }
@@ -3599,7 +3654,7 @@ fn run_program_action_job(
                 return ProgramJobDone::Failed("Not signed in to Sparksmith Hub.".into());
             };
             match client.update_account_ai_preferences(mode) {
-                Ok(prefs) => ProgramJobDone::UpdatedAccountAiMode(prefs.ai_mode),
+                Ok(prefs) => ProgramJobDone::UpdatedAccountAiPrefs(prefs),
                 Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
         }

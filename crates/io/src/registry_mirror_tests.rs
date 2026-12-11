@@ -242,3 +242,75 @@ fn a_registry_library_follows_its_host() -> Result<()> {
     assert!(registry_library("ftp://parts.example").is_err());
     Ok(())
 }
+
+/// Hub-fetched WASM generator bundles are verified against the expected
+/// manifest SHA-256 and every module/part SHA-256 before being mirrored under
+/// `<cache>/registry/origins/<origin-digest>/generators/<name>/`.
+#[test]
+fn hub_generator_bundles_are_verified_by_sha256_and_mirrored() -> Result<()> {
+    use crate::generator_bundle::{FORMAT, Manifest, ManifestFile, ManifestPart};
+    use sparksmith_hub_contract::documents::GeneratorBundleReply;
+    use sparksmith_hub_contract::hash::base64_encode;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir()?;
+    let mirror = Mirror::open(dir.path(), "https://hub.sparksmith.io")?;
+    let module_bytes = b"\0asm\x01\x00\x00\x00";
+    let part_bytes = br#"{"solidcraft":1}"#;
+    let manifest = Manifest {
+        format: FORMAT,
+        name: "usb-c-receptacle".into(),
+        version: Some("1.0.0".into()),
+        module: ManifestFile {
+            file: "usb-c-receptacle.wasm".into(),
+            sha256: asset_hash(module_bytes),
+        },
+        parts: vec![ManifestPart {
+            file: "parts/shell.solidcraft".into(),
+            sha256: asset_hash(part_bytes),
+            title: "USB-C Shell".into(),
+            licence: "MIT".into(),
+            provenance: "Original.".into(),
+        }],
+    };
+    let manifest_json = serde_json::to_string(&manifest)?;
+    let manifest_sha = asset_hash(manifest_json.as_bytes());
+    let reply = GeneratorBundleReply {
+        format: sparksmith_hub_contract::version::FORMAT,
+        manifest_json: manifest_json.clone(),
+        manifest_sha256: manifest_sha,
+        module_b64: base64_encode(module_bytes),
+        parts_b64: BTreeMap::from([("parts/shell.solidcraft".into(), base64_encode(part_bytes))]),
+    };
+
+    // Valid bundle stores and reads back cleanly.
+    let stored = mirror.store_generator_bundle_reply(&reply)?;
+    assert_eq!(stored.hash, manifest_sha);
+    assert_eq!(stored.module, module_bytes);
+    assert_eq!(mirror.generator_bundles()?, vec!["usb-c-receptacle".to_string()]);
+    assert_eq!(mirror.generator_bundle("usb-c-receptacle")?, stored);
+
+    // Tampered manifest SHA-256 is refused and nothing is written.
+    let mut bad_sha = reply.clone();
+    bad_sha.manifest_sha256 = asset_hash(b"wrong");
+    assert!(mirror.store_generator_bundle_reply(&bad_sha).is_err());
+
+    // Tampered module bytes are refused.
+    let mut bad_mod = reply.clone();
+    bad_mod.module_b64 = base64_encode(b"\0asm-tampered");
+    assert!(mirror.store_generator_bundle_reply(&bad_mod).is_err());
+
+    // Path traversal inside manifest is refused.
+    let mut bad_manifest = manifest;
+    bad_manifest.module.file = "../escape.wasm".into();
+    let bad_manifest_json = serde_json::to_string(&bad_manifest)?;
+    let bad_path = GeneratorBundleReply {
+        format: sparksmith_hub_contract::version::FORMAT,
+        manifest_sha256: asset_hash(bad_manifest_json.as_bytes()),
+        manifest_json: bad_manifest_json,
+        module_b64: base64_encode(module_bytes),
+        parts_b64: BTreeMap::from([("parts/shell.solidcraft".into(), base64_encode(part_bytes))]),
+    };
+    assert!(mirror.store_generator_bundle_reply(&bad_path).is_err());
+    Ok(())
+}

@@ -150,6 +150,17 @@ impl Item {
 pub enum Action {
     Open(Item),
     Place(Item),
+    /// Instantiate a part's datasheet reference layout block (`block.instantiate_from_library`)
+    /// or fall back cleanly to placing the standalone part when uncached offline.
+    PlaceWithReferenceLayout {
+        item: Item,
+        blocks: Vec<sparksmith_hub_contract::publish::EntryRef>,
+    },
+    /// Open the registered-user "Report part issue…" modal for an online Hub part.
+    ReportIssue {
+        entry_id: String,
+        label: String,
+    },
     Favourite(EntryKey),
     ManageSources,
 }
@@ -544,12 +555,16 @@ fn entries(
 /// The open item's strip under the tree: what it is, and Place in
 /// schematic and Favourite.
 fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Option<Action> {
-    let (title, lines, item) = match &feed.folder {
+    let (title, lines, item, matched_entry) = match &feed.folder {
         Some(folder) => {
             let key = EntryKey::Library {
                 library: folder.pick.library,
                 lineage: folder.pick.lineage,
             };
+            let matched = found.entries.iter().find(|e| {
+                e.source.library() == Some(folder.pick.library)
+                    && e.source_lineage == Some(folder.pick.lineage)
+            });
             let source = feed
                 .sources
                 .iter()
@@ -564,7 +579,7 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
                 pick: folder.pick.clone(),
                 key,
             };
-            (folder.pick.name.clone(), lines, Some(item))
+            (folder.pick.name.clone(), lines, Some(item), matched)
         }
         None => {
             let lineage = feed.open?;
@@ -586,7 +601,7 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
                 Some(r) => format!("This project · {r}"),
                 None => "This project · never published".into(),
             }];
-            (name, lines, entry.and_then(Item::of))
+            (name, lines, entry.and_then(Item::of), entry)
         }
     };
     let mut action = None;
@@ -594,11 +609,29 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
     ui.separator();
     // One line each, cut with an ellipsis (full text on hover), so a long
     // name never wraps the strip or widens the Browser.
-    ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
+    ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate());
     for line in lines {
         ui.add(egui::Label::new(egui::RichText::new(line).small().weak()).truncate());
     }
     let item = item?;
+    let ref_blocks: Vec<sparksmith_hub_contract::publish::EntryRef> = matched_entry
+        .map(|e| e.reference_blocks.clone())
+        .unwrap_or_default();
+    let is_online = matched_entry.is_some_and(|e| matches!(e.source, Source::Online(_)));
+    let issue_entry_id = is_online.then(|| {
+        let slug = title
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned();
+        if slug.contains('/') {
+            slug
+        } else {
+            format!("sparksmith/{slug}")
+        }
+    });
     kit::actions(ui, |ui| {
         if ui
             .add_enabled_ui(item.placeable(), |ui| {
@@ -610,6 +643,18 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
             .clicked()
         {
             action = Some(Action::Place(item.clone()));
+        }
+        if !ref_blocks.is_empty()
+            && ui_kit::button(ui, "Place with Reference Layout", Button::Normal)
+                .on_hover_text(
+                    "Instantiate this part with its datasheet reference sub-circuit and PCB layout blueprint",
+                )
+                .clicked()
+        {
+            action = Some(Action::PlaceWithReferenceLayout {
+                item: item.clone(),
+                blocks: ref_blocks.clone(),
+            });
         }
         let favourite = feed.context.favourites.contains(&item.key());
         let label = if favourite {
@@ -626,6 +671,16 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
             .clicked()
         {
             action = Some(Action::Favourite(item.key()));
+        }
+        if let Some(entry_id) = issue_entry_id
+            && ui_kit::button(ui, "Report issue…", Button::Normal)
+                .on_hover_text("Report a pinout, footprint, 3D model, or datasheet issue on Hub")
+                .clicked()
+        {
+            action = Some(Action::ReportIssue {
+                entry_id,
+                label: title.clone(),
+            });
         }
     });
     action
@@ -748,10 +803,120 @@ impl App {
                     BundlePurpose::Place(sparksmith_core::library::import::OtherRevision::default()),
                 );
             }
+            Action::PlaceWithReferenceLayout { item, blocks } => {
+                if self.files.busy() {
+                    self.say(Level::Info, "Wait for the file operation to finish");
+                    return;
+                }
+                if let Some(block_path) = resolve_cached_reference_block(&blocks) {
+                    match sparksmith_io::read_project(&block_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|file| {
+                            let label = block_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("reference block");
+                            sparksmith_core::schematic::blocks::extract_library_block(
+                                &file.project,
+                                label,
+                                None,
+                            )
+                            .map_err(|e| e.to_string())
+                        }) {
+                        Ok(snapshot) => {
+                            let sheet = self.engine.project().sheets.first();
+                            let pt = self.schematic.place_point();
+                            let offset_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(pt)
+                                .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
+                            let rev = self.engine.revision();
+                            let op = sparksmith_core::Operation::Block(
+                                sparksmith_core::instances::blocks::BlockCommand::InstantiateSnapshot {
+                                    snapshot: Box::new(snapshot),
+                                    sheet,
+                                    offset_nm,
+                                    board_offset_nm: None,
+                                    name: None,
+                                },
+                            );
+                            match self.engine.apply(rev, op) {
+                                Ok(_) => {
+                                    self.sources.used(item.key());
+                                    self.workspace = Workspace::Schematic;
+                                    self.say_with(
+                                        Level::Ok,
+                                        "Placed with datasheet reference layout",
+                                        vec![ToastAction::Undo],
+                                    );
+                                    return;
+                                }
+                                Err(err) => {
+                                    self.say(
+                                        Level::Error,
+                                        format!("Could not instantiate reference layout: {err}"),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Fall back cleanly to standalone placement below.
+                        }
+                    }
+                }
+                self.say(
+                    Level::Info,
+                    "Reference layout not cached offline — placing standalone part",
+                );
+                self.catalog_action(Action::Place(item));
+            }
+            Action::ReportIssue { entry_id, label } => {
+                self.part_issue_modal.open_for(entry_id, label);
+            }
             Action::Favourite(key) => self.sources.toggle_favourite(key),
             Action::ManageSources => self.sources.open_card(),
         }
     }
+}
+
+/// Locate a cached or shipped `.sparksmith` reference-layout block project for
+/// any of `blocks`. Returns `None` when uncached offline so callers fall back
+/// cleanly to standalone placement.
+fn resolve_cached_reference_block(
+    blocks: &[sparksmith_hub_contract::publish::EntryRef],
+) -> Option<std::path::PathBuf> {
+    for entry in blocks {
+        let slug = entry.id.name.as_str();
+        let pub_slug = entry.id.publisher.as_str();
+        let ver = entry.version.to_string();
+        if let Ok(shipped) = sparksmith_io::shipped::ShippedLibrary::locate() {
+            let dir = shipped.root().join("blocks");
+            for candidate in [
+                dir.join(format!("{slug}.sparksmith")),
+                dir.join(format!("{pub_slug}-{slug}.sparksmith")),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Ok(dirs) = sparksmith_io::settings::UserDirs::from_env() {
+            let origins = dirs.cache.join("registry").join("origins");
+            if let Ok(read) = std::fs::read_dir(origins) {
+                for origin in read.flatten() {
+                    let candidate = origin
+                        .path()
+                        .join("blocks")
+                        .join(pub_slug)
+                        .join(slug)
+                        .join(format!("{ver}.sparksmith"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

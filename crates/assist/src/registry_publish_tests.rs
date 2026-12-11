@@ -92,6 +92,8 @@ impl Registry {
                 aml: Vec::new(),
                 completeness: None,
                 key_map: std::collections::BTreeMap::new(),
+                reference_blocks: Vec::new(),
+                advisory: None,
             })
             .collect();
         match source_catalog(first.library, "Fixture registry (private)", &records) {
@@ -208,6 +210,8 @@ impl Registry {
                     aml: Vec::new(),
                     completeness: None,
                     key_map: std::collections::BTreeMap::new(),
+                    reference_blocks: Vec::new(),
+                    advisory: None,
                 };
                 uploads
                     .parts
@@ -358,6 +362,7 @@ fn publication(
                 .collect(),
         },
         generators: Vec::new(),
+        reference_blocks: Vec::new(),
         licence: Spdx::parse("MIT OR Apache-2.0").ok_or("spdx")?,
         derived: None,
         review: None,

@@ -725,6 +725,80 @@ pub struct Surface {
     menu: crate::context_menu::State<String>,
     /// The installed fab profiles that allow what rows need, per state.
     pub(crate) suggestions: crate::fab_suggestions::Cache,
+    /// Library updates & faulty-part advisories from ready sources.
+    library_updates: Arc<Vec<sparksmith_core::catalog::UpdateAvailable>>,
+    /// One-click "Update project copy" triggered from an advisory banner.
+    library_update: Option<crate::library_sources::FolderPick>,
+}
+
+/// Shared faulty-part advisory banner for Issues panel and Schematic/PCB Part
+/// Inspectors: red Error badge (`Yanked`) for `library.yanked` or amber Warning
+/// badge (`Advisory`) for `library.advisory`, with advisory message, `Fixed in`
+/// hint, and one-click `"Update project copy"` button when a newer revision exists.
+pub fn render_advisory_banner(
+    ui: &mut Ui,
+    update: &sparksmith_core::catalog::UpdateAvailable,
+    part_name: &str,
+) -> Option<crate::library_sources::FolderPick> {
+    let advisory = update.advisory.as_ref()?;
+    let yanked_or_error = advisory.is_yanked_or_error();
+    let (badge_text, badge_fill) = if yanked_or_error {
+        (
+            if advisory.yanked { "Yanked" } else { "Error" },
+            egui::Color32::from_rgb(185, 28, 28),
+        )
+    } else {
+        ("Advisory", egui::Color32::from_rgb(180, 83, 9))
+    };
+    let mut picked = None;
+    let t = Tokens::get();
+    egui::Frame::NONE
+        .fill(if yanked_or_error {
+            egui::Color32::from_rgba_unmultiplied(185, 28, 28, 24)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(180, 83, 9, 24)
+        })
+        .stroke(egui::Stroke::new(1.0, badge_fill))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::Frame::NONE
+                    .fill(badge_fill)
+                    .corner_radius(egui::CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(badge_text)
+                                .small()
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                    });
+                if !part_name.is_empty() {
+                    ui.label(egui::RichText::new(part_name).small().strong());
+                }
+            });
+            let fixed = advisory
+                .fixed_in
+                .map(|v| format!(" Fixed in {v}."))
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new(format!("{}{fixed}", advisory.message.trim()))
+                    .size(t.font_small),
+            );
+            if update.latest > update.origin.revision
+                && ui_kit::button(ui, "Update project copy", ui_kit::Button::Normal).clicked()
+            {
+                picked = Some(crate::library_sources::FolderPick {
+                    library: update.origin.library,
+                    lineage: update.origin.lineage,
+                    revision: update.latest,
+                    name: part_name.to_owned(),
+                });
+            }
+        });
+    picked
 }
 
 /// An issue row menu's actions: the row's own Locate and Fix.
@@ -801,6 +875,16 @@ impl Surface {
 
     pub fn expanded(&self) -> bool {
         self.expanded
+    }
+
+    /// Update the ready library sources' updates & faulty-part advisories.
+    pub fn set_updates(&mut self, updates: Arc<Vec<sparksmith_core::catalog::UpdateAvailable>>) {
+        self.library_updates = updates;
+    }
+
+    /// Claim a one-click `"Update project copy"` requested from an advisory banner.
+    pub fn take_library_update(&mut self) -> Option<crate::library_sources::FolderPick> {
+        self.library_update.take()
     }
 
     /// Expand or collapse the card (the bar, the ribbon toggle, the badge).
@@ -925,12 +1009,23 @@ impl Surface {
         let top = ui.max_rect().top();
         let summary = self.summary(engine, workspace);
         let zero = IssueCounts::default();
-        let (counts, elsewhere, tip) = match &summary {
+        let (base_counts, elsewhere, tip) = match &summary {
             Summary::Counted {
                 counts, elsewhere, ..
             } => (counts, elsewhere.as_deref(), None),
             Summary::NotCounted(why) => (&zero, Some(NOT_COUNTED), Some(why.as_str())),
         };
+        let mut counts_with_advisories = *base_counts;
+        for u in self.library_updates.iter() {
+            if let Some(adv) = &u.advisory {
+                if adv.is_yanked_or_error() {
+                    counts_with_advisories.error += 1;
+                } else {
+                    counts_with_advisories.warning += 1;
+                }
+            }
+        }
+        let counts = &counts_with_advisories;
         let checking = summary.checking_changes().then(|| {
             elsewhere.map_or_else(
                 || CHECKING_CHANGES.to_owned(),
@@ -955,6 +1050,25 @@ impl Surface {
         let pad = egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8);
         egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
             self.toolbar(ui, workspace);
+            let advisories: Vec<_> = self
+                .library_updates
+                .iter()
+                .filter(|u| u.advisory.is_some())
+                .cloned()
+                .collect();
+            if !advisories.is_empty() {
+                ui.add_space(t.space_4);
+                for u in &advisories {
+                    let name = engine
+                        .project()
+                        .library
+                        .describe_lineage(u.local.kind, u.local.id);
+                    if let Some(pick) = render_advisory_banner(ui, u, &name) {
+                        self.library_update = Some(pick);
+                    }
+                    ui.add_space(t.space_4);
+                }
+            }
         });
         let answer = self.listed(engine, workspace, selection);
         let empty = EmptyText {

@@ -895,6 +895,24 @@ impl super::App {
             self.check_updates();
         }
         let ai_account_action = self.settings_window.ai.take_account_action();
+        if let Some(chosen) = self.settings_window.ai.take_ai_mode_change() {
+            self.assistant.conversation.ai_privacy_mode = chosen;
+            let hub_mode = match chosen {
+                sparksmith_assist::model::AiPrivacyMode::EuSovereign => {
+                    sparksmith_assist::hub_review::AiPrivacyMode::EuSovereign
+                }
+                sparksmith_assist::model::AiPrivacyMode::EuHybrid => {
+                    sparksmith_assist::hub_review::AiPrivacyMode::EuHybrid
+                }
+                sparksmith_assist::model::AiPrivacyMode::Frontier => {
+                    sparksmith_assist::hub_review::AiPrivacyMode::Frontier
+                }
+            };
+            self.dispatch_program_action(
+                ctx,
+                crate::program_hub_ui::ProgramHubAction::SetAccountAiMode(hub_mode),
+            );
+        }
         let libraries = &mut self.settings_window.libraries;
         let pending_action = libraries.account_action.take().or(ai_account_action);
         match pending_action {

@@ -345,6 +345,18 @@ pub enum Route {
     /// `POST /v1/telemetry/turn-metrics`:
     /// [`crate::sparkroute_repro::TurnMetrics`] (1.9).
     TelemetryTurnMetrics,
+
+    // Reference blocks, out-of-sync WASM generators & part issue reporting (1.10).
+    /// `GET /v1/entries/{publisher}/{name}/{version}/generator`:
+    /// [`crate::documents::GeneratorBundleReply`] (1.10).
+    GeneratorBundle(EntryRef),
+    /// `POST /v1/entries/{publisher}/{name}/issues`:
+    /// [`crate::issues::CreatePartIssueRequest`], replies
+    /// [`crate::issues::PartIssueSummary`] (1.10).
+    CreateEntryIssue(EntryId),
+    /// `GET /v1/entries/{publisher}/{name}/issues?limit=&offset=`:
+    /// [`crate::issues::PartIssueList`] (1.10).
+    EntryIssues(EntryId, Page),
 }
 
 /// Why a request is no route of the contract.
@@ -391,7 +403,8 @@ impl Route {
             | Self::InviteProgramMember(..)
             | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
-            | Self::TelemetryTurnMetrics => Method::Post,
+            | Self::TelemetryTurnMetrics
+            | Self::CreateEntryIssue(_) => Method::Post,
             Self::CollabAssetPut(..)
             | Self::UpsertProjectDoc(..)
             | Self::UpsertProgramDoc(..)
@@ -445,7 +458,9 @@ impl Route {
             | Self::AccountE2eeKeys
             | Self::ProjectE2eePolicy(_)
             | Self::ProjectWrappedDeks(_)
-            | Self::ProjectMilestones(_) => Method::Get,
+            | Self::ProjectMilestones(_)
+            | Self::GeneratorBundle(_)
+            | Self::EntryIssues(..) => Method::Get,
         }
     }
 
@@ -575,6 +590,13 @@ impl Route {
             }
             Self::SparkrouteReproducers => "/v1/telemetry/sparkroute-reproducer".into(),
             Self::TelemetryTurnMetrics => "/v1/telemetry/turn-metrics".into(),
+            Self::GeneratorBundle(e) => format!(
+                "/v1/entries/{}/{}/{}/generator",
+                e.id.publisher, e.id.name, e.version
+            ),
+            Self::CreateEntryIssue(id) | Self::EntryIssues(id, _) => {
+                format!("/v1/entries/{}/{}/issues", id.publisher, id.name)
+            }
         }
     }
 
@@ -599,7 +621,8 @@ impl Route {
             Self::MyParts(p)
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
-            | Self::Revisions(_, p) => page(self.path(), p),
+            | Self::Revisions(_, p)
+            | Self::EntryIssues(_, p) => page(self.path(), p),
             Self::ProjectNotes(_, Some(status)) => {
                 format!("{}?status={}", self.path(), status.as_str())
             }
@@ -610,7 +633,10 @@ impl Route {
 
     pub fn auth(&self) -> Auth {
         match self {
-            Self::Bundle(_) | Self::Manifest(_) => Auth::WhenSignedIn,
+            Self::Bundle(_)
+            | Self::Manifest(_)
+            | Self::GeneratorBundle(_)
+            | Self::EntryIssues(..) => Auth::WhenSignedIn,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -692,7 +718,8 @@ impl Route {
             | Self::ProjectMilestones(_)
             | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
-            | Self::TelemetryTurnMetrics => Auth::Required,
+            | Self::TelemetryTurnMetrics
+            | Self::CreateEntryIssue(_) => Auth::Required,
         }
     }
 
@@ -713,7 +740,7 @@ impl Route {
             Self::Index => MAX_INDEX_BYTES,
             Self::Shard(_) | Self::AccountShard => MAX_SHARD_BYTES,
             Self::Search(_) | Self::SearchNl => MAX_SEARCH_BYTES,
-            Self::Bundle(_) => MAX_BUNDLE_BYTES,
+            Self::Bundle(_) | Self::GeneratorBundle(_) => MAX_BUNDLE_BYTES,
             Self::MyParts(_)
             | Self::ReviewQueue(_)
             | Self::PublicProjects(_)
@@ -731,7 +758,8 @@ impl Route {
             | Self::UpsertProgramDoc(..)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
-            | Self::ProjectMilestones(_) => MAX_LIST_BYTES,
+            | Self::ProjectMilestones(_)
+            | Self::EntryIssues(..) => MAX_LIST_BYTES,
             Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
             Self::CollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
             Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
@@ -791,7 +819,8 @@ impl Route {
             | Self::UpdateProjectE2eePolicy(_)
             | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
-            | Self::TelemetryTurnMetrics => MAX_ACCOUNT_BYTES,
+            | Self::TelemetryTurnMetrics
+            | Self::CreateEntryIssue(_) => MAX_ACCOUNT_BYTES,
         }
     }
 
@@ -805,7 +834,7 @@ impl Route {
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
             Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
             Self::SparkrouteReproducers => MAX_REPRO_BYTES,
-            Self::Notice | Self::DataReport => MAX_REPORT_BYTES,
+            Self::Notice | Self::DataReport | Self::CreateEntryIssue(_) => MAX_REPORT_BYTES,
             _ => match self.method() {
                 Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
                 Method::Get | Method::Delete => 0,
@@ -820,8 +849,9 @@ impl Route {
             | Self::PublicProjects(_)
             | Self::Share(_)
             | Self::ShareFile(..)
-            | Self::Manifest(_) => Caching::Revalidate,
-            Self::Shard(_) => Caching::Immutable,
+            | Self::Manifest(_)
+            | Self::EntryIssues(..) => Caching::Revalidate,
+            Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
             Self::Bundle(_) | Self::ProjectFile(..) | Self::CollabAssetGet(..) => {
                 Caching::ImmutablePrivate
             }
@@ -929,6 +959,12 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["shards", hash] => ContentHash::parse(hash).map(Route::Shard),
         ["publisher", "keys", key, "revoke"] => Ed25519Key::parse(key).map(Route::RevokeKey),
         ["entries", p, n, v, "manifest"] => version(entry(p, n), v).map(Route::Manifest),
+        ["entries", p, n, v, "generator"] => version(entry(p, n), v).map(Route::GeneratorBundle),
+        ["entries", p, n, "issues"] => match entry(p, n) {
+            Some(id) if method == Method::Post.as_str() => Some(Route::CreateEntryIssue(id)),
+            Some(id) => Some(Route::EntryIssues(id, page(query)?)),
+            None => None,
+        },
         ["bundles", lineage, revision] => (|| {
             Some(Route::Bundle(SourceRevision {
                 lineage: SourceLineageId::parse(lineage)?,

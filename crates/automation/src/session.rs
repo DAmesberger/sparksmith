@@ -318,6 +318,30 @@ pub struct ImportFromProjectParams {
     pub root: DefinitionRef,
 }
 
+/// Instantiate a saved datasheet reference-layout block project into the open project.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstantiateBlockFromLibraryParams {
+    pub expected_revision: u64,
+    /// Path to a `.sparksmith` reference-block project file (or a name under shipped `blocks/`).
+    pub path: FilePath,
+    /// Optional block name (or numeric ID) inside the source file when it holds several blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// Target schematic sheet (defaults to the project's first sheet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<sparksmith_core::SheetId>,
+    /// Schematic offset in integer nanometres.
+    #[serde(default)]
+    pub offset_nm: sparksmith_core::units::PointNm,
+    /// Optional PCB board outline offset in integer nanometres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_offset_nm: Option<sparksmith_core::units::PointNm>,
+    /// Optional override for the created block name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Write the production files of the open project.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -466,6 +490,11 @@ pub enum Request {
     /// revision and its closure: one undo step.
     #[serde(rename = "library.import_from_project")]
     ImportFromProject(ImportFromProjectParams),
+    /// Instantiate a saved datasheet reference-layout block project (member
+    /// definitions, de-duplicated instances, internal schematic wiring,
+    /// `SheetBlockRegion`, PCB `outline`, and `BlockBlueprint`) in one undo step.
+    #[serde(rename = "block.instantiate_from_library")]
+    InstantiateBlockFromLibrary(InstantiateBlockFromLibraryParams),
     /// Read an SVG file and add its drawing to a draft through
     /// `library.edit_graphics`: one atomic undo step.
     #[serde(rename = "library.import_svg")]
@@ -739,6 +768,7 @@ declare_requests! {
     SetPartVisibility "library.set_part_visibility" Ask "Make your part public" [in library, short, reach(Network), since(6, 10)],
     WithdrawPart "library.withdraw_part" Ask "Withdraw your part" [in library, short, reach(Network), since(6, 10)],
     ImportFromProject "library.import_from_project" Ask "Import from another project" [in library, returns(imported)],
+    InstantiateBlockFromLibrary "block.instantiate_from_library" Edit "Instantiate a reference layout block" [in project, reach(Files), since(14, 1), returns(block_added)],
     ImportSvg "library.import_svg" Ask "Import SVG artwork" [in library, returns(graphics_edited)],
     OpenPreview "library.open_preview" Read "Preview a folder entry" [in library, link, reach(Files)],
     PinoutSchema "library.pinout_schema" Read "Pinout document schema" [in library, link],
@@ -1088,6 +1118,11 @@ impl Request {
                 ImportFromProject,
                 "Copy one published revision and its closure from another .sparksmith file into this project.",
                 "Copy one published revision of another .sparksmith file (never changed; root: its kind, id and revision there) and its full closure, packed assets included, into this project as one library.import at expected_revision: one undo step, nothing placed. Each copy records its origin (exact source revision, content hash); every pin keeps naming the exact revision it names there; copies are numbered in import order. Ids derive from the file's content, so replays are reproducible and importing again reuses the copies (no undo step); a newer revision of a copied lineage becomes its next project revision. A draft in that file cannot be imported: publish it there first. An unknown root lists what the file holds. Refused without changes on a stale revision, a dangling reference, a model that may not be redistributed, or a revision that differs from the copy already held (library.source_modified).",
+            ),
+            entry!(
+                InstantiateBlockFromLibrary,
+                "Instantiate a saved datasheet reference-layout block into the open project in one undo step.",
+                "Read a saved datasheet reference-layout block .sparksmith project file (or a name under the shipped library blocks/ shelf), import all member component/part definitions, place de-duplicated instances and strictly internal schematic wiring onto sheet shifted by offset_nm, and preserve SheetBlockRegion, PCB outline, and remapped BlockBlueprint in one atomic undo step.",
             ),
             entry!(
                 PlaceFrom,
@@ -1603,6 +1638,9 @@ pub struct Session {
     help_search: std::sync::OnceLock<std::result::Result<sparksmith_help_search::Search, String>>,
     /// The shipped library, when the host gives it (else located).
     shipped: Option<sparksmith_io::shipped::ShippedLibrary>,
+    /// Optional explicit Hub generator mirror directories (else discovered
+    /// under `<cache>/registry/origins/*/generators/`).
+    hub_generator_dirs: Option<Vec<PathBuf>>,
     /// Attached documents and working pinout documents (`assist.*`).
     assist: assist::Assist,
     /// Attached KiCad projects and what was read of them (`kicad.*`).
@@ -1685,6 +1723,7 @@ impl Session {
             help_index: Default::default(),
             help_search: Default::default(),
             shipped: None,
+            hub_generator_dirs: None,
             assist: assist::Assist::default(),
             kicad: kicad::Kicad::default(),
             turns: turns::Turns::default(),
@@ -2334,6 +2373,9 @@ impl Session {
                 return Ok(reply);
             }
             Request::ImportFromProject(params) => return self.import_from_project(params),
+            Request::InstantiateBlockFromLibrary(params) => {
+                return self.instantiate_block_from_library(params);
+            }
             Request::Publish(params) => return self.publish(params),
             Request::PublishToRegistry(params) => return self.publish_to_registry(params),
             Request::MyParts(_) => return self.my_parts(),
@@ -2673,6 +2715,58 @@ impl Session {
         let operation = Operation::Library(LibraryCommand::Import {
             bundle: Box::new(bundle),
         });
+        self.apply(params.expected_revision, operation)
+    }
+
+    /// `block.instantiate_from_library`: read a saved reference-layout block
+    /// `.sparksmith` file, extract its self-contained [`LibraryBlockSnapshot`],
+    /// and apply `block.instantiate_snapshot` in one atomic undo step.
+    fn instantiate_block_from_library(
+        &mut self,
+        params: InstantiateBlockFromLibraryParams,
+    ) -> Result<Value> {
+        let raw = Path::new(&params.path);
+        let resolved = if raw.is_file() {
+            raw.to_path_buf()
+        } else if let Ok(shipped) = self.shipped() {
+            let blocks_dir = shipped.root().join("blocks");
+            let direct = blocks_dir.join(raw);
+            if direct.is_file() {
+                direct
+            } else {
+                let with_ext = blocks_dir.join(format!("{}.sparksmith", params.path));
+                if with_ext.is_file() {
+                    with_ext
+                } else {
+                    raw.to_path_buf()
+                }
+            }
+        } else {
+            raw.to_path_buf()
+        };
+        let file = sparksmith_io::read_project(&resolved)?;
+        let source_name = resolved
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| stem.len() <= sparksmith_core::ids::MAX_LABEL)
+            .unwrap_or("library block");
+        let snapshot = sparksmith_core::schematic::blocks::extract_library_block(
+            &file.project,
+            source_name,
+            params.block.as_deref(),
+        )?;
+        let sheet = params
+            .sheet
+            .unwrap_or_else(|| self.engine.project().sheets.first());
+        let operation = Operation::Block(
+            sparksmith_core::instances::blocks::BlockCommand::InstantiateSnapshot {
+                snapshot: Box::new(snapshot),
+                sheet,
+                offset_nm: params.offset_nm,
+                board_offset_nm: params.board_offset_nm,
+                name: params.name,
+            },
+        );
         self.apply(params.expected_revision, operation)
     }
 

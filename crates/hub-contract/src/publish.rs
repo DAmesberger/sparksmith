@@ -246,6 +246,53 @@ pub enum EntryKind {
     Part,
     Package,
     Generator,
+    /// First-class datasheet reference layout block (1.10).
+    Block,
+}
+
+/// Severity of an advisory attached to a published entry revision (1.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorySeverity {
+    Warning,
+    Error,
+}
+
+/// Faulty-part advisory or yank notice attached to a specific revision (1.10).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RevisionAdvisory {
+    pub severity: AdvisorySeverity,
+    #[serde(default)]
+    pub yanked: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<EntryVersion>,
+}
+
+impl RevisionAdvisory {
+    /// Enforce non-empty, bounded advisory message.
+    pub fn check(&self) -> crate::Result<()> {
+        if self.message.trim().is_empty() {
+            return Err(crate::Error::Invalid(
+                "advisory message must not be empty".into(),
+            ));
+        }
+        if self.message.len() > crate::limits::MAX_ADVISORY_MESSAGE {
+            return Err(crate::Error::TooLarge(format!(
+                "advisory message exceeds {} bytes",
+                crate::limits::MAX_ADVISORY_MESSAGE
+            )));
+        }
+        Ok(())
+    }
+
+    /// True when this advisory requires an Error-severity alert (either
+    /// explicitly yanked or marked `AdvisorySeverity::Error`).
+    pub fn is_yanked_or_error(&self) -> bool {
+        self.yanked || self.severity == AdvisorySeverity::Error
+    }
 }
 
 /// An SPDX licence expression (SPDX 2.3, annex D), bounded and in its
@@ -497,6 +544,12 @@ pub struct PartRow {
     /// Generator key-to-canonical-slug mapping (1.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub key_map: BTreeMap<String, String>,
+    /// Optional datasheet reference layout block entries linked to this part (1.10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_blocks: Vec<EntryRef>,
+    /// Optional revision advisory or yank notice for this version (1.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<RevisionAdvisory>,
 }
 
 /// `GET /v1/account/parts` and `GET /v1/admin/review`: one page of rows,

@@ -420,6 +420,34 @@
     }
   },
   {
+    "id": "entry/block.instantiate_from_library",
+    "title": "Instantiate a reference layout block",
+    "summary": "Instantiate a saved datasheet reference-layout block into the open project in one undo step.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "action",
+      "schema_digest": "8e0d28a974b9ab23",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.instantiate_snapshot",
+    "title": "Instantiate a reference block snapshot",
+    "summary": "Instantiate a saved reference-layout block snapshot (member definitions, de-duplicated instances, strictly internal schematic wiring, `Sheet…",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6abddcc53bce6b73",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.list",
     "title": "List the blocks",
     "summary": "The blocks: name, parts, and what each is on the board.",
@@ -4006,7 +4034,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "054f65a076f7313d",
+      "schema_digest": "607a2aee0b57846c",
       "examples": []
     }
   },
@@ -4020,7 +4048,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "81711675666870e1",
+      "schema_digest": "49e5acc4b888d6a8",
       "examples": []
     }
   },

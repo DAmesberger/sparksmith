@@ -7,7 +7,9 @@ use crate::ids::{ContentHash, LibraryId, SourceLineageId};
 use crate::limits::{
     MAX_BUNDLE_BYTES, MAX_INDEX_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARDS,
 };
-pub use crate::publish::{AmlEntry, PartClass, PartCompleteness};
+pub use crate::publish::{
+    AdvisorySeverity, AmlEntry, EntryRef, PartClass, PartCompleteness, RevisionAdvisory,
+};
 use crate::version::FORMAT;
 use crate::{Error, Result, decode, lenient};
 use serde::de::DeserializeOwned;
@@ -75,6 +77,12 @@ pub struct ShardEntry {
     /// Generator key-to-canonical-slug mapping (1.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub key_map: BTreeMap<String, String>,
+    /// Optional datasheet reference layout block entries linked to this part (1.10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_blocks: Vec<EntryRef>,
+    /// Optional revision advisory or yank notice on this entry (1.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<RevisionAdvisory>,
 }
 
 /// What a review word says.
@@ -158,6 +166,24 @@ pub struct SearchRow<H> {
 pub struct BundleReply<B> {
     pub format: u32,
     pub bundle: B,
+}
+
+/// `GET /v1/entries/{publisher}/{name}/{version}/generator`: an out-of-sync
+/// WASM generator bundle fetched from Hub (`generator.json` + `.wasm` +
+/// optional `parts/*.solidcraft` encoded as base64, verified by SHA-256 on
+/// unpack, contract 1.10).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeneratorBundleReply {
+    pub format: u32,
+    /// Exact bytes of `generator.json` (UTF-8 JSON); its SHA-256 is the bundle hash.
+    pub manifest_json: String,
+    /// Expected SHA-256 of `manifest_json` as listed in the signed registry index.
+    pub manifest_sha256: ContentHash,
+    /// Base64-encoded bytes of the WASM module named by `generator.json`.
+    pub module_b64: String,
+    /// Map of relative file path (e.g. `"parts/body.solidcraft"`) -> base64 bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts_b64: BTreeMap<String, String>,
 }
 
 /// Decode an index, refusing another format and too many shards.

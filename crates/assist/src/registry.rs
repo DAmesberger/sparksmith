@@ -35,10 +35,11 @@ use sparksmith_core::model::{NewBoard, Project};
 use sparksmith_hub_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
 use sparksmith_hub_contract::ai::decode_search_nl;
 pub use sparksmith_hub_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
-use sparksmith_hub_contract::documents::{self as wire, Index as RegistryIndex};
+use sparksmith_hub_contract::documents::{self as wire, GeneratorBundleReply, Index as RegistryIndex};
+use sparksmith_hub_contract::issues::{CreatePartIssueRequest, PartIssueSummary};
 use sparksmith_hub_contract::limits::MAX_CATALOG_BYTES;
 use sparksmith_hub_contract::project::{PublicProjectsQuery, PublicProjectsReply};
-use sparksmith_hub_contract::publish::PublisherSlug;
+use sparksmith_hub_contract::publish::{EntryId, EntryRef, PublisherSlug};
 use sparksmith_hub_contract::route::{Route, SearchQuery};
 use sparksmith_hub_contract::status::{self, ErrorBody};
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
@@ -839,6 +840,68 @@ impl RegistryClient {
         self.checked_bundle(root, &shard.catalog, self.mirror.as_ref())
     }
 
+    /// Submit a part issue against `POST /v1/entries/{publisher}/{name}/issues`
+    /// (registered users only).
+    pub fn report_part_issue(
+        &self,
+        entry_id: &EntryId,
+        request: &CreatePartIssueRequest,
+    ) -> Result<PartIssueSummary, String> {
+        request.check().map_err(|e| e.to_string())?;
+        let Some(token) = self.token() else {
+            return Err("Sign in on hub.sparksmith.io to report a part issue.".to_owned());
+        };
+        let route = Route::CreateEntryIssue(entry_id.clone());
+        let body = serde_json::to_value(request).map_err(|e| e.to_string())?;
+        let reply = self
+            .send(
+                Request::Write(&token, Some(&body)),
+                &route,
+                self.silence(|n| n.search),
+            )
+            .map_err(String::from)?;
+        if reply.status == 401 {
+            self.token_refused();
+            return Err("Sign in on hub.sparksmith.io to report a part issue.".to_owned());
+        }
+        if reply.status >= 300 {
+            return Err(self.refusal(&reply));
+        }
+        sparksmith_hub_contract::decode_reply(&route, &reply.bytes).map_err(|e| e.to_string())
+    }
+
+    /// Fetch an out-of-sync WASM generator bundle from
+    /// `GET /v1/entries/{publisher}/{name}/{version}/generator`, verify its
+    /// `generator.json` SHA-256 (against `expected_manifest_sha256` when given)
+    /// and every module/part SHA-256, and store it into the origin mirror.
+    pub fn fetch_and_mirror_generator_bundle(
+        &self,
+        entry: &EntryRef,
+        expected_manifest_sha256: Option<sparksmith_core::ids::ContentHash>,
+    ) -> Result<sparksmith_io::generator_bundle::GeneratorBundle, String> {
+        let route = Route::GeneratorBundle(entry.clone());
+        let bytes = self
+            .download(&route, self.silence(|n| n.download))
+            .map_err(String::from)?;
+        let reply: GeneratorBundleReply =
+            sparksmith_hub_contract::decode_reply(&route, &bytes).map_err(|e| e.to_string())?;
+        if let Some(expected) = expected_manifest_sha256
+            && reply.manifest_sha256 != expected
+        {
+            return Err(format!(
+                "generator {}@{} manifest sha256 {} does not match signed index {}",
+                entry.id, entry.version, reply.manifest_sha256, expected
+            ));
+        }
+        let mirror = self
+            .mirror
+            .as_ref()
+            .ok_or_else(|| "no local registry mirror is configured".to_owned())?;
+        mirror
+            .store_generator_bundle_reply(&reply)
+            .map_err(|e| e.to_string())
+    }
+
     /// The bundle of `root`: `mirror`'s when it holds it, else fetched,
     /// checked against `catalog` and mirrored there.
     fn checked_bundle(
@@ -1588,6 +1651,8 @@ mod hub_nl_cache_tests {
                 aml: Vec::new(),
                 completeness: None,
                 key_map: std::collections::BTreeMap::new(),
+                reference_blocks: Vec::new(),
+                advisory: None,
             })
             .collect();
         let shard = Arc::new(Shard {

@@ -3450,6 +3450,21 @@
     }
   },
   {
+    "id": "finding/library.advisory",
+    "title": "Library advisories",
+    "summary": "Library advisories",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Library advisories",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/library.source_modified",
     "title": "Library sources changed",
     "summary": "Library sources changed",
@@ -3474,6 +3489,21 @@
       "severity": "info",
       "blocks": null,
       "group": "Library updates",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/library.yanked",
+    "title": "Yanked library parts",
+    "summary": "Yanked library parts",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Yanked library parts",
       "fix": "",
       "fixed_by": [],
       "checks": null

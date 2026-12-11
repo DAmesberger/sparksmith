@@ -36,6 +36,7 @@ pub mod documents;
 pub mod e2ee;
 pub mod hash;
 pub mod ids;
+pub mod issues;
 pub mod legal;
 pub mod library;
 pub mod limits;

@@ -353,6 +353,7 @@ impl Session {
                     .collect(),
             },
             generators: self.generator_pins(bundle)?,
+            reference_blocks: Vec::new(),
             licence,
             derived: None,
             review: None,

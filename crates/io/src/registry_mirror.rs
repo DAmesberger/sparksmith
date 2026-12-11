@@ -15,6 +15,10 @@
 //!
 //! The wire types and their bounds are the parts contract's
 //! (`sparksmith_hub_contract`). Run off the UI thread.
+use crate::generator_bundle::{
+    self, GeneratorBundle, MANIFEST as GENERATOR_MANIFEST, Manifest as GeneratorManifest,
+    check_bundle_rel_path, valid_name as valid_generator_name,
+};
 use crate::persistence::atomic_write_with;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -24,8 +28,10 @@ use sparksmith_core::library::bundle::{
     AssetBytes, Bundle, PackedAsset, RevisionRecord, SourceRevision, asset_hash, content_hash,
     validate_bundle,
 };
-use sparksmith_hub_contract::documents::{self, Index};
+use sparksmith_hub_contract::documents::{self, GeneratorBundleReply, Index};
+use sparksmith_hub_contract::hash::base64_decode;
 use sparksmith_hub_contract::limits::{MAX_INDEX_BYTES, MAX_SHARD_BYTES};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -188,8 +194,47 @@ pub fn decode_shard(bytes: &[u8], expected: ContentHash) -> Result<Shard> {
 
 fn online(mut shard: Shard) -> Shard {
     let library = shard.catalog.library;
+    // Propagate Hub shard metadata (`reference_blocks`, `advisory`) onto
+    // matching catalog entries and revision records cleanly.
+    let meta_by_lineage: BTreeMap<
+        SourceLineageId,
+        (
+            Vec<sparksmith_hub_contract::publish::EntryRef>,
+            Option<sparksmith_hub_contract::publish::RevisionAdvisory>,
+        ),
+    > = shard
+        .entries
+        .iter()
+        .filter(|e| !e.reference_blocks.is_empty() || e.advisory.is_some())
+        .map(|e| (e.lineage, (e.reference_blocks.clone(), e.advisory.clone())))
+        .collect();
     for entry in &mut shard.catalog.entries {
         entry.source = Source::Online(library);
+        if let Some(lineage) = entry.source_lineage
+            && let Some((blocks, advisory)) = meta_by_lineage.get(&lineage)
+        {
+            if entry.reference_blocks.is_empty() && !blocks.is_empty() {
+                entry.reference_blocks = blocks.clone();
+            }
+            if entry.advisory.is_none() && advisory.is_some() {
+                entry.advisory = advisory.clone();
+            }
+        }
+    }
+    for (lineage, (_, advisory)) in &meta_by_lineage {
+        let Some(advisory) = advisory else {
+            continue;
+        };
+        if let Some(latest_rev) = shard
+            .catalog
+            .revisions
+            .iter_mut()
+            .filter(|r| r.lineage == *lineage)
+            .max_by_key(|r| r.revision)
+            && latest_rev.advisory.is_none()
+        {
+            latest_rev.advisory = Some(advisory.clone());
+        }
     }
     shard
 }
@@ -453,6 +498,157 @@ impl Mirror {
         };
         verify_bundle(&bundle, root, catalog)?;
         Ok(Some(bundle))
+    }
+
+    /// Directory holding Hub-synced WASM generator bundles for this origin:
+    /// `<cache>/registry/origins/<origin-digest>/generators/`.
+    pub fn generators_dir(&self) -> PathBuf {
+        self.root.join("generators")
+    }
+
+    /// Names of mirrored Hub generator bundles under [`Self::generators_dir`].
+    pub fn generator_bundles(&self) -> Result<Vec<String>> {
+        GeneratorBundle::list_dir(&self.generators_dir())
+    }
+
+    /// Load and SHA-256-verify a mirrored Hub generator bundle by name.
+    pub fn generator_bundle(&self, name: &str) -> Result<GeneratorBundle> {
+        GeneratorBundle::load_from_dir(&self.generators_dir(), name)
+    }
+
+    /// Verify and atomically store a Hub-fetched generator bundle under
+    /// `<mirror>/generators/<name>/`.
+    ///
+    /// Checks `manifest_bytes` against `expected_manifest_sha256` (matching
+    /// the signed registry index), validates `generator.json`, checks every
+    /// relative file path against traversal, and verifies SHA-256 of the WASM
+    /// module and every bundled part file before writing any bytes.
+    pub fn store_generator_bundle(
+        &self,
+        name: &str,
+        manifest_bytes: &[u8],
+        expected_manifest_sha256: ContentHash,
+        module_bytes: &[u8],
+        parts: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<GeneratorBundle> {
+        if !valid_generator_name(name) {
+            return Err(Error::Invalid(format!(
+                "{name:?} is not a valid generator name"
+            )));
+        }
+        let actual_manifest_hash = asset_hash(manifest_bytes);
+        if actual_manifest_hash != expected_manifest_sha256 {
+            return Err(Error::Invalid(format!(
+                "generator {name} manifest sha256 {actual_manifest_hash} does not match expected {expected_manifest_sha256}"
+            )));
+        }
+        let manifest: GeneratorManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+            Error::Invalid(format!("generator {name} manifest is invalid JSON: {e}"))
+        })?;
+        if manifest.format != generator_bundle::FORMAT {
+            return Err(Error::Invalid(format!(
+                "generator {name} format {} is not supported ({} is)",
+                manifest.format,
+                generator_bundle::FORMAT
+            )));
+        }
+        if manifest.name != name || manifest.parts.len() > generator_bundle::MAX_PARTS {
+            return Err(Error::Invalid(format!(
+                "generator {name} manifest names another generator or exceeds {} part files",
+                generator_bundle::MAX_PARTS
+            )));
+        }
+        let max_mod = sparksmith_core::library::generated::MAX_MODULE_BYTES;
+        if module_bytes.len() > max_mod {
+            return Err(Error::TooLarge(format!(
+                "generator {name} module exceeds {max_mod} bytes"
+            )));
+        }
+        let module_rel = check_bundle_rel_path(&manifest.module.file)?;
+        let actual_module_hash = asset_hash(module_bytes);
+        if actual_module_hash != manifest.module.sha256 {
+            return Err(Error::Invalid(format!(
+                "generator {name} module {} sha256 {actual_module_hash} does not match manifest {}",
+                manifest.module.file, manifest.module.sha256
+            )));
+        }
+        let mut total_bytes: u64 = module_bytes.len() as u64;
+        let max_total = sparksmith_core::library::bundle::MAX_PACKED_BYTES as u64;
+        let mut verified_parts: Vec<(&Path, &[u8])> = Vec::with_capacity(manifest.parts.len());
+        for part in &manifest.parts {
+            let rel = check_bundle_rel_path(&part.file)?;
+            let data = parts.get(&part.file).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "generator {name} bundle lacks part file {}",
+                    part.file
+                ))
+            })?;
+            if data.len() as u64 > MAX_ASSET_BYTES {
+                return Err(Error::TooLarge(format!(
+                    "generator {name} part {} exceeds {MAX_ASSET_BYTES} bytes",
+                    part.file
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(data.len() as u64);
+            if total_bytes > max_total {
+                return Err(Error::TooLarge(format!(
+                    "generator {name} payload budget exceeded"
+                )));
+            }
+            let actual = asset_hash(data);
+            if actual != part.sha256 {
+                return Err(Error::Invalid(format!(
+                    "generator {name} part {} sha256 {actual} does not match manifest {}",
+                    part.file, part.sha256
+                )));
+            }
+            verified_parts.push((rel, data.as_slice()));
+        }
+
+        // Write module and part files first, then commit generator.json last atomically.
+        let bundle_dir = self.generators_dir().join(name);
+        write_verified(&bundle_dir.join(module_rel), module_bytes)?;
+        for (rel, data) in verified_parts {
+            write_verified(&bundle_dir.join(rel), data)?;
+        }
+        write_verified(&bundle_dir.join(GENERATOR_MANIFEST), manifest_bytes)?;
+        self.generator_bundle(name)
+    }
+
+    /// Decode, SHA-256-verify, and mirror a Hub [`GeneratorBundleReply`]
+    /// (`GET /v1/entries/{publisher}/{name}/{version}/generator`).
+    pub fn store_generator_bundle_reply(
+        &self,
+        reply: &GeneratorBundleReply,
+    ) -> Result<GeneratorBundle> {
+        if reply.format != sparksmith_hub_contract::version::FORMAT {
+            return Err(Error::Invalid(format!(
+                "generator bundle reply format {} is not supported",
+                reply.format
+            )));
+        }
+        let manifest_bytes = reply.manifest_json.as_bytes();
+        let manifest: GeneratorManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+            Error::Invalid(format!("generator bundle reply manifest is invalid: {e}"))
+        })?;
+        let module_bytes = base64_decode(&reply.module_b64)
+            .ok_or_else(|| Error::Invalid("generator bundle module_b64 is not valid base64".into()))?;
+        let mut parts = BTreeMap::new();
+        for (rel, b64) in &reply.parts_b64 {
+            let decoded = base64_decode(b64).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "generator bundle part {rel} is not valid base64"
+                ))
+            })?;
+            parts.insert(rel.clone(), decoded);
+        }
+        self.store_generator_bundle(
+            &manifest.name,
+            manifest_bytes,
+            reply.manifest_sha256,
+            &module_bytes,
+            &parts,
+        )
     }
 }
 

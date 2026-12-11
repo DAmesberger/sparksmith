@@ -1145,6 +1145,8 @@ impl Assistant {
             connected_relay,
             privacy_mode,
             locked_sovereign: self.conversation.locked_sovereign,
+            plan_locked_sovereign: self.conversation.plan_locked_sovereign,
+            allowed_modes: &self.conversation.allowed_ai_modes,
         };
         ui.add_space(Tokens::get().space_4);
         if let Some(mission_cards::MissionHeaderAction::SelectPrivacyMode(chosen)) =

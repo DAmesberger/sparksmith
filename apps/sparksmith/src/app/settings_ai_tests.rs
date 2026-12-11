@@ -1243,3 +1243,59 @@ fn sparksmith_account_provider_shows_balance_and_gates_zero_credit() -> Fallible
     test_keyring::set_account_ai(None);
     Ok(())
 }
+
+/// Minimal Desktop AI-mode lock: when `plan_locked_sovereign` is true (or
+/// `allowed_modes` restricts modes), EU Hybrid and Frontier buttons are
+/// disabled with a subtle link to `hub.sparksmith.io`, while unlocked accounts
+/// can freely switch modes.
+#[test]
+fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible {
+    use sparksmith_assist::model::AiPrivacyMode;
+    use sparksmith_assist::model::account::AccountAiPreferences;
+
+    let mut ax = settings_at(LARGE)?;
+    ax.app
+        .settings_window
+        .ai
+        .set_ai_preferences(Some(AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuSovereign,
+            plan_locked_sovereign: true,
+            allowed_modes: vec!["eu-sovereign".into()],
+        }));
+    unfold(&mut ax, "Privacy & AI Diagnostics")?;
+    scroll_to(&mut ax, Role::Button, "EU Sovereign")?;
+    assert!(
+        ax.find(Role::Button, "EU Hybrid")?.disabled,
+        "EU Hybrid must be disabled when plan_locked_sovereign is true"
+    );
+    assert!(
+        ax.find(Role::Button, "Frontier")?.disabled,
+        "Frontier must be disabled when plan_locked_sovereign is true"
+    );
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("Requires Personal or Team")),
+        "expected upgrade hint: {:?}",
+        ax.texts
+    );
+
+    // Unlocked account enables all three modes and hides the lock hint.
+    ax.app
+        .settings_window
+        .ai
+        .set_ai_preferences(Some(AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: Vec::new(),
+        }));
+    ax.settle();
+    assert!(!ax.find(Role::Button, "EU Sovereign")?.disabled);
+    assert!(!ax.find(Role::Button, "Frontier")?.disabled);
+    assert!(
+        !ax.texts
+            .iter()
+            .any(|t| t.contains("Requires Personal or Team"))
+    );
+    Ok(())
+}
