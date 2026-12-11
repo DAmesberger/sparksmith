@@ -40,6 +40,30 @@ const MAX_MICRO_JOG_EDITS: usize = 2048;
 const MAX_PAD_EXIT_EDITS: usize = 1024;
 const MAX_CENTER_RELAX_EDITS: usize = 512;
 const MAX_GLOSS_OUTER_ROUNDS: usize = 4;
+/// Exact full-board candidate checks (connectivity + `layout::checks`) cost
+/// time proportional to the board's object count, so one gloss run may spend
+/// `POLISH_CHECK_WORK / objects` of them, clamped to
+/// `[MIN_POLISH_EXACT_CHECKS, MAX_POLISH_EXACT_CHECKS]`. This keeps gloss to
+/// seconds on dense boards; edits are ordered so the most valuable ones (via
+/// removal, shortcuts) come first.
+const POLISH_CHECK_WORK: usize = 120_000;
+const MIN_POLISH_EXACT_CHECKS: usize = 48;
+const MAX_POLISH_EXACT_CHECKS: usize = 400;
+const MAX_ACUTE_EDITS: usize = 1024;
+const MAX_ACUTE_ATTEMPTS: usize = 4096;
+/// Largest distance between matching positive/negative kink vertices of a
+/// differential pair.
+const PAIR_KINK_SPAN_MM: f64 = 2.0;
+/// Vertices on each side of an acute bend a chain-window rewrite may replace.
+const ACUTE_WINDOW: usize = 3;
+/// Longest window (segments) a sawtooth slide may replace.
+const SAWTOOTH_MAX_SPAN: usize = 8;
+/// Lateral offset step and step count tried when sliding a segment.
+const SAWTOOTH_OFFSET_STEP_MM: f64 = 0.05;
+const SAWTOOTH_OFFSET_STEPS: usize = 30;
+/// Exact-DRC commits tried per chain and per board by the sawtooth pass.
+const SAWTOOTH_COMMITS_PER_CHAIN: usize = 3;
+const MAX_SAWTOOTH_ATTEMPTS: usize = 768;
 const MAX_CHAIN_FIXED_POINT_ITERS: usize = 12;
 
 /// Summary of gloss improvements applied by [`gloss_board`].
@@ -50,6 +74,12 @@ pub struct PolishReport {
     pub neckdowns_widened: usize,
     pub stairsteps_cleaned: usize,
     pub micro_jogs_collapsed: usize,
+    #[serde(default)]
+    pub acute_bends_flattened: usize,
+    /// Fold-backs (a track doubling back over itself) and duplicate
+    /// segments removed.
+    #[serde(default)]
+    pub foldbacks_collapsed: usize,
     pub pad_exits_aligned: usize,
     pub segments_centered: usize,
     pub length_saved_mm: f64,
@@ -86,6 +116,9 @@ pub fn gloss_board_cancellable(
     let baseline_drc = polish_drc_keys(project);
     let open_before = CopperGraph::of(project).airwires().len();
     let mut anchor = drc_defect_counts(project);
+    let objects = (project.tracks.len() + project.vias.len() + layout::pads(project).len()).max(1);
+    anchor.exact_budget =
+        (POLISH_CHECK_WORK / objects).clamp(MIN_POLISH_EXACT_CHECKS, MAX_POLISH_EXACT_CHECKS);
 
     let mut target_nets: Vec<Id> = project
         .tracks
@@ -97,6 +130,21 @@ pub fn gloss_board_cancellable(
         .into_iter()
         .collect();
     target_nets.sort_unstable();
+
+    // Fold-backs and duplicates first: they are pure overlap, so removing
+    // them changes no copper outline and never needs the exact DRC budget.
+    let fold_nets: Vec<Id> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.locked)
+        .map(|t| t.net)
+        .filter(|n| scope.is_none_or(|s| s.contains(n)))
+        .collect::<BTreeSet<Id>>()
+        .into_iter()
+        .collect();
+    if !is_cancelled() {
+        report.foldbacks_collapsed += collapse_foldbacks(project, &fold_nets, open_before);
+    }
 
     // Every single edit inside each sub-pass is individually gated against BOTH
     // fast local DRC (`LocalDrcAnchor`) AND exact `polish_drc_keys` delta so one
@@ -151,6 +199,19 @@ pub fn gloss_board_cancellable(
             );
         }
 
+        // 2b. Acute-bend flattening (V-notches, hairpins, acute pad entries).
+        let acute_before = report.acute_bends_flattened;
+        if !is_cancelled() {
+            report.acute_bends_flattened += flatten_acute_bends(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
         // 3. Fixed-point stairstep, 45° zigzag, U-turn, full-chain octilinear
         //    visibility shortcut, collinear, vanishing-leg, and loop cleanup.
         if !is_cancelled() {
@@ -176,7 +237,20 @@ pub fn gloss_board_cancellable(
             );
         }
 
+        // 4a. Sawtooth / bump flattening by lateral segment sliding.
+        if !is_cancelled() {
+            report.stairsteps_cleaned += flatten_sawtooth(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
         if report.vias_removed == vias_before
+            && report.acute_bends_flattened == acute_before
             && report.neckdowns_widened == widen_before
             && report.stairsteps_cleaned == clean_before
             && report.micro_jogs_collapsed == jogs_before
@@ -215,6 +289,44 @@ pub fn gloss_board_cancellable(
         if centered == 0 {
             break;
         }
+    }
+
+    // 7. Final acute-bend sweep: pad-exit alignment and centering may leave
+    //    new acute joins.
+    if !is_cancelled() {
+        report.acute_bends_flattened += flatten_acute_bends(
+            project,
+            &target_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
+
+    // 7b. Fold-backs the later passes may have left behind.
+    if !is_cancelled() {
+        report.foldbacks_collapsed += collapse_foldbacks(project, &fold_nets, open_before);
+    }
+
+    // 8. Differential pairs (protected from single-net gloss) are pulled
+    //    taut as a unit.
+    let pair_list: Vec<[Id; 2]> = project
+        .rules
+        .diff_pairs
+        .iter()
+        .filter(|dp| scope.is_none_or(|s| s.contains(&dp.positive) || s.contains(&dp.negative)))
+        .map(|dp| [dp.positive, dp.negative])
+        .collect();
+    if !pair_list.is_empty() && !is_cancelled() {
+        report.acute_bends_flattened += flatten_pair_kinks(
+            project,
+            &pair_list,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
     }
 
     let length_after = total_track_length(project);
@@ -1537,6 +1649,620 @@ fn eliminate_micro_jogs(
 }
 
 // ---------------------------------------------------------------------------
+// Sub-pass 3a: Sawtooth / bump flattening by lateral segment sliding
+// ---------------------------------------------------------------------------
+
+/// Replace a window `pts[i..=j]` (bumps around a point obstacle, sawtooth
+/// teeth, staircases) with ONE segment along the window's octilinear overall
+/// direction, slid sideways by the smallest offset that clears obstacles and
+/// re-joined onto the lines of the segments entering and leaving the window.
+/// Returns the first obstacle-clear candidate polylines, smallest offset first.
+fn sawtooth_slides(
+    pts: &[Point],
+    obstacles: &Obstacles,
+    rules: &BoardRules<'_>,
+    chain: &TrackChain,
+) -> Vec<Vec<Point>> {
+    let n = pts.len();
+    let mut out = Vec::new();
+    if n < 5 {
+        return out;
+    }
+    let old_len = poly_len(pts);
+    let old_acute = acute_vertices(pts);
+    for span in (2..=SAWTOOTH_MAX_SPAN.min(n - 3)).rev() {
+        for i in 1..(n - 1 - span) {
+            let j = i + span;
+            let (Some(d), Some(u_prev), Some(u_next)) = (
+                unit(pts[i], pts[j]),
+                unit(pts[i - 1], pts[i]),
+                unit(pts[j], pts[j + 1]),
+            ) else {
+                continue;
+            };
+            if !is_octilinear_dir(d) || cross(d, u_prev).abs() < 0.2 || cross(d, u_next).abs() < 0.2
+            {
+                continue;
+            }
+            let normal = [-d[1], d[0]];
+            for k in 0..=SAWTOOTH_OFFSET_STEPS {
+                let mut found = false;
+                for sign in [1.0, -1.0] {
+                    if k == 0 && sign < 0.0 {
+                        continue;
+                    }
+                    let off = sign * (k as f64) * SAWTOOTH_OFFSET_STEP_MM;
+                    let base = [pts[i][0] + normal[0] * off, pts[i][1] + normal[1] * off];
+                    let far = [base[0] + d[0], base[1] + d[1]];
+                    let (Some(p), Some(q)) = (
+                        line_intersection(pts[i - 1], pts[i], base, far),
+                        line_intersection(pts[j], pts[j + 1], base, far),
+                    ) else {
+                        continue;
+                    };
+                    let along_prev = dot([p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]], u_prev);
+                    let along_next = dot([pts[j + 1][0] - q[0], pts[j + 1][1] - q[1]], u_next);
+                    if along_prev < MIN_SEGMENT_MM
+                        || along_next < MIN_SEGMENT_MM
+                        || dot([q[0] - p[0], q[1] - p[1]], d) < MIN_SEGMENT_MM
+                    {
+                        continue;
+                    }
+                    let mut cand = pts[..i].to_vec();
+                    cand.push(p);
+                    cand.push(q);
+                    cand.extend_from_slice(&pts[(j + 1)..]);
+                    let cand = simplify_polyline(&cand);
+                    if cand.len() >= n
+                        || acute_vertices(&cand) > old_acute
+                        || poly_len(&cand) > old_len + 0.1
+                    {
+                        continue;
+                    }
+                    let bridge = [pts[i - 1], p, q, pts[j + 1]];
+                    if bridge_obstacles_clear(obstacles, rules, chain, &bridge) {
+                        out.push(cand);
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn flatten_sawtooth(
+    project: &mut Project,
+    nets: &[Id],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let mut fixed = 0usize;
+    let mut commits_tried = 0usize;
+    let mut obstacles = Obstacles::of(project);
+    for &net in nets {
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
+            if commits_tried >= MAX_SAWTOOTH_ATTEMPTS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return fixed;
+            }
+            let mut changed = false;
+            'chains: for chain in extract_chains(project, net) {
+                let pts = simplify_polyline(&chain.points);
+                let cands = {
+                    let rules = BoardRules::of(project);
+                    sawtooth_slides(&pts, &obstacles, &rules, &chain)
+                };
+                for cand in cands.into_iter().take(SAWTOOTH_COMMITS_PER_CHAIN) {
+                    commits_tried += 1;
+                    if try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc) {
+                        fixed += 1;
+                        changed = true;
+                        obstacles = Obstacles::of(project);
+                        break 'chains;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+// ---------------------------------------------------------------------------
+// Sub-pass 3b: Acute-bend flattening (V-notches, hairpins, acute pad entries)
+// ---------------------------------------------------------------------------
+
+/// Outgoing unit directions of `net`'s tracks at every `(layer, vertex)`.
+fn net_vertex_tracks(
+    project: &Project,
+    net: Id,
+) -> BTreeMap<(CopperLayer, (i64, i64)), Vec<usize>> {
+    let mut out: BTreeMap<(CopperLayer, (i64, i64)), Vec<usize>> = BTreeMap::new();
+    for (i, t) in project.tracks.iter().enumerate() {
+        if t.net != net || distance(t.start, t.end) < 1e-6 {
+            continue;
+        }
+        out.entry((t.layer, quant_pt(t.start))).or_default().push(i);
+        out.entry((t.layer, quant_pt(t.end))).or_default().push(i);
+    }
+    out
+}
+
+/// Unit direction of track `t` leaving the vertex `q`.
+fn outgoing_dir(t: &Track, q: (i64, i64)) -> Option<(Point, Point)> {
+    if quant_pt(t.start) == q {
+        unit(t.start, t.end).map(|u| (u, t.end))
+    } else {
+        unit(t.end, t.start).map(|u| (u, t.start))
+    }
+}
+
+/// Dot product above which two tracks leaving one vertex form an acute
+/// (< 89°) angle.
+const ACUTE_DOT: f64 = 0.0175;
+
+/// Number of acute track pairs of `net` (every pair at a shared vertex,
+/// including T/Y junctions and pad centers).
+fn net_acute_count(project: &Project, net: Id) -> usize {
+    let mut n = 0usize;
+    for (&(_, q), idxs) in &net_vertex_tracks(project, net) {
+        let dirs: Vec<Point> = idxs
+            .iter()
+            .filter_map(|&i| {
+                project
+                    .tracks
+                    .get(i)
+                    .and_then(|t| outgoing_dir(t, q))
+                    .map(|d| d.0)
+            })
+            .collect();
+        for i in 0..dirs.len() {
+            for j in (i + 1)..dirs.len() {
+                if dot(dirs[i], dirs[j]) > ACUTE_DOT {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// One acute-bend rewrite: track ids to remove and `(start, end, width)`
+/// segments to add.
+type AcuteRewrite = (Vec<Id>, Vec<(Point, Point, f64)>);
+
+/// Candidate rewrites for one acute pair `(ta, tb)` at vertex `v`, where `ta`
+/// is the longer leg. Each candidate is `(remove ids, added segments)`.
+fn acute_rewrites(ta: &Track, tb: &Track, v: Point, simple_vertex: bool) -> Vec<AcuteRewrite> {
+    let mut out = Vec::new();
+    let q = quant_pt(v);
+    let (Some((ua, a)), Some((_, b))) = (outgoing_dir(ta, q), outgoing_dir(tb, q)) else {
+        return out;
+    };
+    let len_a = distance(v, a);
+    let t = dot([b[0] - v[0], b[1] - v[1]], ua);
+    let p = [v[0] + ua[0] * t, v[1] + ua[1] * t];
+    let pb_len = distance(p, b);
+    // Foot of the short leg's far end on the long leg: replaces the acute
+    // notch with a right-angle branch.
+    if t >= MIN_SEGMENT_MM && pb_len >= MIN_SEGMENT_MM {
+        if t + MIN_SEGMENT_MM < len_a {
+            if simple_vertex {
+                out.push((vec![ta.id, tb.id], vec![(a, p, ta.width), (p, b, tb.width)]));
+            } else {
+                out.push((
+                    vec![ta.id, tb.id],
+                    vec![(v, p, ta.width), (p, a, ta.width), (p, b, tb.width)],
+                ));
+            }
+        } else if (t - len_a).abs() <= MIN_SEGMENT_MM && simple_vertex {
+            out.push((vec![ta.id, tb.id], vec![(a, b, tb.width.min(ta.width))]));
+        }
+    }
+    // Direct octilinear bridge between the two far ends.
+    let w = ta.width.min(tb.width);
+    for bridge in [octilinear_bridge(a, b), octilinear_bridge_alt(a, b)] {
+        let segs: Vec<(Point, Point, f64)> = bridge.windows(2).map(|s| (s[0], s[1], w)).collect();
+        if simple_vertex {
+            out.push((vec![ta.id, tb.id], segs));
+        } else {
+            out.push((vec![tb.id], segs));
+        }
+    }
+    out
+}
+
+/// Interior vertices of `pts` where the polyline turns by more than 91°.
+fn acute_vertices(pts: &[Point]) -> usize {
+    pts.windows(3)
+        .filter(|w| {
+            matches!((unit(w[1], w[0]), unit(w[1], w[2])), (Some(a), Some(b)) if dot(a, b) > ACUTE_DOT)
+        })
+        .count()
+}
+
+/// One acute-bend rewrite: the vertex it fixes and the edit that fixes it.
+struct AcuteFix {
+    vertex: Point,
+    edits: RouteEditSet,
+}
+
+/// Obstacle-prefiltered rewrites for every acute pair of `net`'s unlocked
+/// tracks, in deterministic vertex order.
+fn acute_fixes(project: &Project, net: Id, obstacles: &Obstacles) -> Vec<AcuteFix> {
+    let stack = project.stackup.layers();
+    let mut anchors: BTreeSet<(CopperLayer, (i64, i64))> = BTreeSet::new();
+    for p in layout::pads(project) {
+        if p.net == net {
+            for &l in &stack {
+                if p.on(l) {
+                    anchors.insert((l, quant_pt(p.position)));
+                }
+            }
+        }
+    }
+    for v in project.vias.iter().filter(|v| v.net == net) {
+        for &l in &stack {
+            if v.on(l, &stack) {
+                anchors.insert((l, quant_pt(v.position)));
+            }
+        }
+    }
+    let rules = BoardRules::of(project);
+    let mut out = Vec::new();
+    // Chain windows: replace the vertices around an acute interior bend
+    // (spikes, V-notches, sawtooth teeth) with one octilinear bridge.
+    for chain in extract_chains(project, net) {
+        let pts = &chain.points;
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        for k in 1..(n - 1) {
+            let (Some(u0), Some(u1)) = (unit(pts[k], pts[k - 1]), unit(pts[k], pts[k + 1])) else {
+                continue;
+            };
+            if dot(u0, u1) <= ACUTE_DOT {
+                continue;
+            }
+            for back in 1..=ACUTE_WINDOW.min(k) {
+                for fwd in 1..=ACUTE_WINDOW.min(n - 1 - k) {
+                    let (i, j) = (k - back, k + fwd);
+                    for bridge in [
+                        octilinear_bridge(pts[i], pts[j]),
+                        octilinear_bridge_alt(pts[i], pts[j]),
+                    ] {
+                        let mut cand = pts[..i].to_vec();
+                        cand.extend(bridge.iter().copied());
+                        cand.extend_from_slice(&pts[(j + 1)..]);
+                        let cand = simplify_polyline(&cand);
+                        if cand.len() < 2
+                            || acute_vertices(&cand) >= acute_vertices(pts)
+                            || poly_len(&cand) > poly_len(pts) + 0.05
+                            || !bridge_obstacles_clear(obstacles, &rules, &chain, &bridge)
+                        {
+                            continue;
+                        }
+                        let mut edits = RouteEditSet::default();
+                        edits.remove.extend(chain.track_ids.iter().copied());
+                        for w in cand.windows(2) {
+                            if distance(w[0], w[1]) >= MIN_SEGMENT_MM {
+                                edits.add.push(RouteRequest {
+                                    net,
+                                    start: w[0],
+                                    end: w[1],
+                                    width: chain.width,
+                                    layer: chain.layer,
+                                });
+                            }
+                        }
+                        out.push(AcuteFix {
+                            vertex: pts[k],
+                            edits,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for ((layer, q), idxs) in net_vertex_tracks(project, net) {
+        for i in 0..idxs.len() {
+            for j in (i + 1)..idxs.len() {
+                let (Some(t0), Some(t1)) =
+                    (project.tracks.get(idxs[i]), project.tracks.get(idxs[j]))
+                else {
+                    continue;
+                };
+                if t0.locked || t1.locked {
+                    continue;
+                }
+                let (Some((d0, _)), Some((d1, _))) = (outgoing_dir(t0, q), outgoing_dir(t1, q))
+                else {
+                    continue;
+                };
+                if dot(d0, d1) <= ACUTE_DOT {
+                    continue;
+                }
+                let (ta, tb) = if distance(t0.start, t0.end) >= distance(t1.start, t1.end) {
+                    (t0, t1)
+                } else {
+                    (t1, t0)
+                };
+                let v = if quant_pt(ta.start) == q {
+                    ta.start
+                } else {
+                    ta.end
+                };
+                let simple = idxs.len() == 2 && !anchors.contains(&(layer, q));
+                for (remove, segs) in acute_rewrites(ta, tb, v, simple) {
+                    if segs
+                        .iter()
+                        .any(|&(s, e, _)| distance(s, e) < MIN_SEGMENT_MM)
+                    {
+                        continue;
+                    }
+                    if !segs
+                        .iter()
+                        .all(|&(s, e, w)| obstacles.conflict(&rules, net, layer, s, e, w).is_none())
+                    {
+                        continue;
+                    }
+                    let mut edits = RouteEditSet::default();
+                    edits.remove.extend(remove);
+                    for (s, e, w) in segs {
+                        edits.add.push(RouteRequest {
+                            net,
+                            start: s,
+                            end: e,
+                            width: w,
+                            layer,
+                        });
+                    }
+                    out.push(AcuteFix { vertex: v, edits });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Flatten acute bends: for every acute pair of tracks sharing a vertex
+/// (V-notches, hairpins, triangular pad entries, acute T-junctions), try a
+/// right-angle branch or octilinear bridge. Each edit must strictly reduce
+/// the net's acute count, keep connectivity and add no DRC finding.
+fn flatten_acute_bends(
+    project: &mut Project,
+    nets: &[Id],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let mut fixed = 0usize;
+    let mut attempts = 0usize;
+    let mut obstacles = Obstacles::of(project);
+    for &net in nets {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
+            if fixed >= MAX_ACUTE_EDITS || attempts >= MAX_ACUTE_ATTEMPTS {
+                return fixed;
+            }
+            let before = net_acute_count(project, net);
+            if before == 0 {
+                break;
+            }
+            let mut changed = false;
+            for fix in acute_fixes(project, net, &obstacles) {
+                attempts += 1;
+                if attempts > MAX_ACUTE_ATTEMPTS {
+                    break;
+                }
+                let mut trial = project.clone();
+                if apply_routes(&mut trial, fix.edits).is_err()
+                    || net_acute_count(&trial, net) >= before
+                {
+                    continue;
+                }
+                if candidate_valid(&trial, open_before, anchor, baseline_drc) {
+                    *project = trial;
+                    anchor.sync_copper(project);
+                    obstacles = Obstacles::of(project);
+                    fixed += 1;
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+/// Edits applied by [`collapse_foldbacks`] per board, a bound on the pass.
+const MAX_FOLDBACK_EDITS: usize = 1024;
+/// Direction dot product above which two tracks leaving one vertex overlap
+/// (the second doubles back along the first).
+const FOLDBACK_DOT: f64 = 0.9999;
+
+/// Edits removing each fold-back of `net`, in deterministic vertex order.
+fn foldback_edits(project: &Project, net: Id) -> Vec<RouteEditSet> {
+    let mut out = Vec::new();
+    let stack = project.stackup.layers();
+    let vias: BTreeSet<(i64, i64)> = project
+        .vias
+        .iter()
+        .filter(|v| v.net == net)
+        .map(|v| quant_pt(v.position))
+        .collect();
+    let pads: BTreeSet<(CopperLayer, (i64, i64))> = layout::pads(project)
+        .into_iter()
+        .filter(|p| p.net == net)
+        .flat_map(|p| {
+            stack
+                .iter()
+                .filter(|&&l| p.on(l))
+                .map(|&l| (l, quant_pt(p.position)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for ((layer, q), idxs) in net_vertex_tracks(project, net) {
+        for i in 0..idxs.len() {
+            for j in (i + 1)..idxs.len() {
+                let (Some(t0), Some(t1)) =
+                    (project.tracks.get(idxs[i]), project.tracks.get(idxs[j]))
+                else {
+                    continue;
+                };
+                if t0.locked || t1.locked {
+                    continue;
+                }
+                let (Some((d0, f0)), Some((d1, f1))) = (outgoing_dir(t0, q), outgoing_dir(t1, q))
+                else {
+                    continue;
+                };
+                if dot(d0, d1) <= FOLDBACK_DOT {
+                    continue;
+                }
+                let (long, short, far_long, far_short) =
+                    if distance(t0.start, t0.end) >= distance(t1.start, t1.end) {
+                        (t0, t1, f0, f1)
+                    } else {
+                        (t1, t0, f1, f0)
+                    };
+                if short.width > long.width + 1e-9 {
+                    continue;
+                }
+                let mut edits = RouteEditSet::default();
+                edits.remove.push(short.id);
+                // A bare dead end (only these two tracks, no pad or via) is
+                // trimmed back to the short track's far end; otherwise only
+                // the covered track goes, which leaves the outline unchanged.
+                let bare = idxs.len() == 2 && !vias.contains(&q) && !pads.contains(&(layer, q));
+                if bare {
+                    edits.remove.push(long.id);
+                    if distance(far_short, far_long) >= MIN_SEGMENT_MM {
+                        edits.add.push(RouteRequest {
+                            net,
+                            start: far_short,
+                            end: far_long,
+                            width: long.width,
+                            layer,
+                        });
+                    }
+                }
+                out.push(edits);
+            }
+        }
+    }
+    out
+}
+
+/// Remove fold-backs: a track that doubles back over another track of the
+/// same net at a shared vertex (a 0° "acute angle") or an exact duplicate.
+/// The covered track is deleted; a bare dead-end overlap is trimmed. Each edit
+/// only removes copper that another track of the net already covers or a
+/// dead-end stub, so it is checked for connectivity only.
+fn collapse_foldbacks(project: &mut Project, nets: &[Id], open_before: usize) -> usize {
+    let mut fixed = 0usize;
+    for &net in nets {
+        let mut rejected = 0usize;
+        while fixed < MAX_FOLDBACK_EDITS {
+            // Each edit removes at least one track, so the net shrinks every
+            // round; `rejected` skips edits already found to disconnect.
+            let Some(edits) = foldback_edits(project, net).into_iter().nth(rejected) else {
+                break;
+            };
+            let mut trial = project.clone();
+            if apply_routes(&mut trial, edits).is_err()
+                || CopperGraph::of(&trial).airwires().len() > open_before
+            {
+                rejected += 1;
+                continue;
+            }
+            *project = trial;
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
+/// Pull differential pairs taut: fix an acute kink on the positive net
+/// together with the matching kink on the negative net (vertices within
+/// `pair_span` of each other) in one edit, so coupling and gap checks see the
+/// pair move as a unit.
+fn flatten_pair_kinks(
+    project: &mut Project,
+    pairs: &[[Id; 2]],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let mut fixed = 0usize;
+    let mut attempts = 0usize;
+    for &[pos, neg] in pairs {
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || attempts >= MAX_ACUTE_ATTEMPTS {
+                return fixed;
+            }
+            let before = net_acute_count(project, pos) + net_acute_count(project, neg);
+            if before == 0 {
+                break;
+            }
+            let obstacles = Obstacles::of(project);
+            let fixes_p = acute_fixes(project, pos, &obstacles);
+            let fixes_n = acute_fixes(project, neg, &obstacles);
+            let mut changed = false;
+            'search: for fp in &fixes_p {
+                for fnn in &fixes_n {
+                    if distance(fp.vertex, fnn.vertex) > PAIR_KINK_SPAN_MM {
+                        continue;
+                    }
+                    attempts += 1;
+                    if attempts > MAX_ACUTE_ATTEMPTS {
+                        break 'search;
+                    }
+                    let mut edits = fp.edits.clone();
+                    edits.remove.extend(fnn.edits.remove.iter().copied());
+                    edits.add.extend(fnn.edits.add.iter().cloned());
+                    let mut trial = project.clone();
+                    if apply_routes(&mut trial, edits).is_err()
+                        || net_acute_count(&trial, pos) + net_acute_count(&trial, neg) >= before
+                    {
+                        continue;
+                    }
+                    if candidate_valid(&trial, open_before, anchor, baseline_drc) {
+                        *project = trial;
+                        anchor.sync_copper(project);
+                        fixed += 1;
+                        changed = true;
+                        break 'search;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+// ---------------------------------------------------------------------------
 // Sub-pass 4: Centerline SMD pad-exit alignment
 // ---------------------------------------------------------------------------
 
@@ -2038,9 +2764,10 @@ fn candidate_valid(
     anchor: &LocalDrcAnchor,
     baseline_drc: &BTreeMap<String, String>,
 ) -> bool {
-    if adds_drc_defect(anchor, trial) {
+    if anchor.exact_checks.get() >= anchor.exact_budget || adds_drc_defect(anchor, trial) {
         return false;
     }
+    anchor.exact_checks.set(anchor.exact_checks.get() + 1);
     let g = CopperGraph::of(trial);
     if g.airwires().len() > open_before {
         return false;
@@ -2048,13 +2775,52 @@ fn candidate_valid(
     // Exact per-edit DRC gate (checks clearance, dangling stubs, vias, etc.)
     // so a failing candidate rolls back ONLY itself and never discards other
     // clean edits in the sub-pass!
-    let after = polish_drc_keys(trial);
+    let after = polish_drc_keys_with(trial, &g);
     after.keys().all(|k| baseline_drc.contains_key(k))
 }
 
 fn polish_drc_keys(project: &Project) -> BTreeMap<String, String> {
+    polish_drc_keys_with(project, &CopperGraph::of(project))
+}
+
+/// Board check families a track or via edit cannot change (placement,
+/// mechanical and fabrication-profile families): gloss skips them in its
+/// exact gate. Baseline and candidates skip the same families.
+fn gloss_skips(check: layout::BoardCheck) -> bool {
+    use layout::BoardCheck as C;
+    matches!(
+        check,
+        C::Unplaced
+            | C::Courtyards
+            | C::Outline
+            | C::Dimensions
+            | C::Bodies
+            | C::MaskColour
+            | C::ProfileFit
+            | C::Fiducials
+            | C::MaskWeb
+            | C::ViaFills
+    )
+}
+
+/// [`polish_drc_keys`] reusing `graph`, the copper graph of `project`.
+fn polish_drc_keys_with(project: &Project, graph: &CopperGraph) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for f in layout::checks(project, &Default::default()) {
+    let copper = layout::BoardCopper::of(project);
+    let source = layout::GraphSource::given(graph);
+    let (families, _) = layout::check_families(
+        project,
+        &copper,
+        &source,
+        &Default::default(),
+        &mut |check| gloss_skips(check).then(Vec::new),
+    );
+    for f in families.into_iter().flat_map(|(_, f)| f) {
+        // Pour copper is recomputed from the final tracks after gloss, so a
+        // stale pour's overlap with a moved track is not a gloss defect.
+        if f.code.as_str().starts_with("fill.") {
+            continue;
+        }
         if f.blocks.is_some()
             || matches!(
                 f.code.as_str(),

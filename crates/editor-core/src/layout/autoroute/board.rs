@@ -17,15 +17,20 @@
 //!   - Stage 4: Adaptive escalating rip-up & reroute (up to 6 victims, controlled
 //!     sideways moves, Tier 0/1 protection, and diff-pair recovery).
 //!   - Stage 4b: Exact window repair on a fresh `RouteSpace` (multi-pin MST safe).
+//!   - Stage 4c: Last-resort routing on inner reference planes (only for
+//!     connections every outer/signal layer failed).
+//!   - Stage 4d: Targeted rip-up of short two-pad hairpin detours.
+//!   - Stage 6: Per-edit DRC-gated Gloss polish (before the refill, so pour
+//!     staleness never masks connectivity).
 //!   - Stage 5 / 5b: Pour refill + stranded-pad stitching.
-//!   - Stage 6: Per-edit DRC-gated Gloss polish.
 //! - Cooperative cancellation (`AtomicBool`) & live `AutorouteProgress` streaming.
 use super::blueprint::{
     self, BlueprintBarrier, BlueprintNetGuide, ExactBlueprintCommit, WorldBlueprintPlan,
 };
 use super::connect::{
     RouteConnectRequest, SingleOutcome, connect_pad_pair, connect_pad_pair_cached,
-    diff_route_edits, fanout_smd_pads_to_plane, fanout_specific_pads_to_plane, net_constraints,
+    diff_route_edits, fanout_smd_pads_to_plane, fanout_specific_pads_to_plane,
+    inner_reference_planes_for, net_constraints, net_constraints_with_inner_planes,
     open_pair_instance_edges, own_plane_layers, route_pair_connect_with_context,
 };
 use super::diagnostics::{RouteDiagnostics, build_diagnostics};
@@ -85,6 +90,30 @@ pub struct AutorouteProgress {
     pub total_nets: usize,
     pub open_connections: usize,
     pub pass: usize,
+}
+
+/// Detour ratio (routed length over straight pad distance) above which a
+/// short two-pad connection counts as a hairpin worth a targeted rip-up.
+const HAIRPIN_DETOUR_RATIO: f64 = 2.2;
+/// Rip-up-and-reroute trials (each re-routes the blocked net plus up to six
+/// victims) across all Stage 4 rounds. Bounds dense boards where every round
+/// retries every open net.
+const MAX_RIPUP_TRIALS: usize = 16;
+/// Consecutive rip-up rounds that close nothing before stage 4 gives up and
+/// hands the remaining opens to window repair. One stall is normal (the
+/// victim budget escalates and the next round often succeeds); a second in a
+/// row means wider rip-up is not converging, and on dense boards each round
+/// costs tens of seconds.
+const MAX_STALLED_RIPUP_ROUNDS: usize = 2;
+/// Hairpin repairs attempted per board (worst first).
+const MAX_HAIRPIN_REPAIRS: usize = 8;
+
+/// Whether `after` has a copper finding that `before` lacks.
+fn adds_finding(before: &Project, after: &Project) -> bool {
+    let b = copper_finding_keys(before);
+    copper_finding_keys(after)
+        .keys()
+        .any(|k| !b.contains_key(k))
 }
 
 /// Optional cooperative cancellation flag and live progress callback passed
@@ -936,7 +965,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     let mut victim_budget = 2usize;
     const MAX_SIDEWAYS_MOVES: usize = 2;
 
+    let mut ripup_trials = 0usize;
+    let mut stalled_rounds = 0usize;
     for round in 0..profile.max_ripup_rounds {
+        if ripup_trials >= MAX_RIPUP_TRIALS || stalled_rounds >= MAX_STALLED_RIPUP_ROUNDS {
+            break;
+        }
         let open_pairs_now = remaining_open_diff_pairs(&work, &scope);
         let open_single_now = remaining_open_connections(&work, &scope, &pair_nets);
         if open_pairs_now.is_empty() && open_single_now.is_empty() {
@@ -998,9 +1032,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 &l3a_victim_rank,
                 max_victims,
             );
-            if victim_nets.is_empty() {
+            if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
                 continue;
             }
+            ripup_trials += 1;
             let mut trial = work.clone();
             let _ = unroute::apply(
                 &mut trial,
@@ -1136,9 +1171,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 &l3a_victim_rank,
                 max_victims,
             );
-            if victim_nets.is_empty() {
+            if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
                 continue;
             }
+            ripup_trials += 1;
 
             let mut trial = work.clone();
             let _ = unroute::apply(
@@ -1262,6 +1298,11 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 }
             }
         }
+        if improved {
+            stalled_rounds = 0;
+        } else {
+            stalled_rounds += 1;
+        }
         if !improved {
             if let Some(SidewaysCandidate {
                 trial,
@@ -1320,6 +1361,228 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     } else {
         repair::BoardRepairSummary::default()
     };
+    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+
+    // Stage 4c: Last-resort inner reference-plane fallback. Normal routing
+    // keeps signals off foreign inner GND/power planes (`net_constraints`);
+    // only connections that every outer/signal layer failed to complete may
+    // cut a plane here.
+    let open_after_repair = remaining_open_connections(&work, &scope, &pair_nets);
+    if !open_after_repair.is_empty() {
+        hooks.emit(AutorouteProgress {
+            stage: AutorouteStage::RipupReroute,
+            routed_nets: total_nets_count.saturating_sub(open_after_repair.len()),
+            total_nets: total_nets_count,
+            open_connections: open_after_repair.len(),
+            pass: ripup_rounds + 2,
+        });
+    }
+    for (net, pa, pb) in open_after_repair {
+        check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+        if inner_reference_planes_for(&work, &[net]).is_empty() {
+            continue;
+        }
+        if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
+            continue;
+        }
+        let pref = brief.net_pref(&work, net);
+        let Ok((allowed_layers, via_budget)) = net_constraints_with_inner_planes(
+            &work,
+            net,
+            pref.and_then(|p| p.max_vias)
+                .or(brief.max_vias)
+                .or(Some(profile.default_max_vias)),
+        ) else {
+            continue;
+        };
+        let class = layout::net_class(&work, net);
+        let width = work.rules.track_width(class).value;
+        if let SingleOutcome::Routed { .. } = connect_pad_pair(
+            &mut work,
+            net,
+            width,
+            &pa,
+            &pb,
+            &allowed_layers,
+            &[],
+            &[],
+            via_budget,
+            brief.max_detour,
+            brief.mode,
+            &PortalPricing::default(),
+            None,
+        ) {
+            blockers.remove(&net);
+        }
+    }
+
+    // Stage 4d: Short-connection hairpin repair. A two-pad net whose pads are
+    // close (< 10 mm) but whose copper runs more than 2.2x the straight
+    // distance was walled off by earlier nets: rip up the nets nearest the
+    // straight line, route the hairpin net first, re-route the victims, and
+    // keep the result only when nothing opens, vias do not grow and the
+    // hairpin shortens.
+    let mut hairpins: Vec<(f64, Id, WorldPad, WorldPad)> = Vec::new();
+    {
+        let g_now = CopperGraph::of(&work);
+        let mut pads_by_net: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
+        for p in g_now.pads() {
+            pads_by_net.entry(p.net).or_default().push(p.clone());
+        }
+        for (net, pads) in pads_by_net {
+            if pads.len() != 2
+                || !in_scope(net)
+                || pair_nets.contains(&net)
+                || bp_commit.protected.nets.contains(&net)
+                || !own_plane_layers(&work, net).is_empty()
+                || !pads_joined(&g_now, &pads[0], &pads[1])
+            {
+                continue;
+            }
+            let d = crate::geometry::distance(pads[0].position, pads[1].position);
+            if !(0.5..10.0).contains(&d) {
+                continue;
+            }
+            let len: f64 = work
+                .tracks
+                .iter()
+                .filter(|t| t.net == net)
+                .map(|t| crate::geometry::distance(t.start, t.end))
+                .sum();
+            let ratio = len / d.max(1.0);
+            if ratio > HAIRPIN_DETOUR_RATIO {
+                hairpins.push((ratio, net, pads[0].clone(), pads[1].clone()));
+            }
+        }
+    }
+    hairpins.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    hairpins.truncate(MAX_HAIRPIN_REPAIRS);
+    if !hairpins.is_empty() {
+        hooks.emit(AutorouteProgress {
+            stage: AutorouteStage::RipupReroute,
+            routed_nets: total_nets_count,
+            total_nets: total_nets_count,
+            open_connections: count_total_open(&work, &scope),
+            pass: ripup_rounds + 3,
+        });
+    }
+    for (ratio, net, pa, pb) in hairpins {
+        check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+        let open_now = count_total_open(&work, &scope);
+        let target_tier = net_tiers
+            .get(&net)
+            .copied()
+            .unwrap_or(RoutingTier::GlobalSignal);
+        let victims = choose_ripup_victims(
+            &work,
+            net,
+            target_tier,
+            pa.position,
+            pb.position,
+            None,
+            &[],
+            &pair_nets,
+            &bp_commit.protected.nets,
+            &net_tiers,
+            &l3a_victim_rank,
+            2,
+        );
+        if victims.is_empty() {
+            continue;
+        }
+        let mut ripped = victims.clone();
+        ripped.push(net);
+        let vias_before: usize = work.vias.iter().filter(|v| ripped.contains(&v.net)).count();
+        let mut trial = work.clone();
+        let _ = unroute::apply(
+            &mut trial,
+            &UnrouteRequest {
+                nets: ripped.clone(),
+                ..Default::default()
+            },
+        );
+        let pref = brief.net_pref(&trial, net);
+        let Ok((allowed_layers, via_budget)) = net_constraints(
+            &trial,
+            net,
+            pref.and_then(|p| p.max_vias)
+                .or(brief.max_vias)
+                .or(Some(profile.default_max_vias)),
+        ) else {
+            continue;
+        };
+        let class = layout::net_class(&trial, net);
+        let width = trial.rules.track_width(class).value;
+        let res = connect_pad_pair(
+            &mut trial,
+            net,
+            width,
+            &pa,
+            &pb,
+            &allowed_layers,
+            &[],
+            &[],
+            via_budget,
+            brief.max_detour,
+            brief.mode,
+            &PortalPricing::default(),
+            None,
+        );
+        if !matches!(res, SingleOutcome::Routed { .. }) {
+            continue;
+        }
+        let _ = reroute_victims(
+            &mut trial,
+            &victims,
+            brief,
+            profile,
+            use_floorplan,
+            &bp_guides,
+            &bp_plan.barriers,
+        );
+        let d = crate::geometry::distance(pa.position, pb.position).max(1.0);
+        let new_len: f64 = trial
+            .tracks
+            .iter()
+            .filter(|t| t.net == net)
+            .map(|t| crate::geometry::distance(t.start, t.end))
+            .sum();
+        let vias_after: usize = trial
+            .vias
+            .iter()
+            .filter(|v| ripped.contains(&v.net))
+            .count();
+        if count_total_open(&trial, &scope) <= open_now
+            && vias_after <= vias_before
+            && new_len / d + 0.25 < ratio
+            && !adds_finding(&work, &trial)
+        {
+            work = trial;
+        }
+    }
+
+    // Stage 6 (Slice A6): Deterministic, per-edit DRC-gated Post-Route Gloss pass.
+    // It runs before the pour refill: any copper edit makes refilled pours
+    // stale, and stale pours join nothing, so after a refill every gloss edit
+    // would look like it opened plane connections and be refused. The refill
+    // and stranded-pad stitching below then see the final geometry.
+    // Protect both differential pairs and exact blueprint copper from destructive smoothing.
+    hooks.emit(AutorouteProgress {
+        stage: AutorouteStage::Polish,
+        routed_nets: total_nets_count,
+        total_nets: total_nets_count,
+        open_connections: count_total_open(&work, &scope),
+        pass: ripup_rounds + 1,
+    });
+    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+    let mut protected_polish_nets = pair_nets.clone();
+    protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
+    let _polish_report = polish::gloss_board_cancellable(
+        &mut work,
+        scope.as_ref(),
+        &protected_polish_nets,
+        hooks.cancel,
+    );
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
     // Stage 5: Optional pour refill on the candidate so connectivity and
@@ -1453,26 +1716,6 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             refill_stale_pours_in_place(&mut work);
         }
     }
-
-    // Stage 6 (Slice A6): Deterministic, per-edit DRC-gated Post-Route Gloss pass.
-    // Protect both differential pairs and exact blueprint copper from destructive smoothing.
-    hooks.emit(AutorouteProgress {
-        stage: AutorouteStage::Polish,
-        routed_nets: total_nets_count,
-        total_nets: total_nets_count,
-        open_connections: count_total_open(&work, &scope),
-        pass: ripup_rounds + 1,
-    });
-    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-    let mut protected_polish_nets = pair_nets.clone();
-    protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
-    let _polish_report = polish::gloss_board_cancellable(
-        &mut work,
-        scope.as_ref(),
-        &protected_polish_nets,
-        hooks.cancel,
-    );
-    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
     // Compute exact edits relative to the starting `project`:
     let after_via_ids: BTreeSet<Id> = work.vias.iter().map(|v| v.id).collect();

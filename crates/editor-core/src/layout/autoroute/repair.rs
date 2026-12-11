@@ -40,6 +40,18 @@ pub const MAX_WINDOW_NETS: usize = 12;
 pub const WINDOW_HOP_RADIUS: usize = 3;
 /// Number of diverse top-K topological corridors generated per window net.
 pub const TOP_K_CORRIDORS: usize = 4;
+/// Detailed realizations (each re-routes every window net with exact DRC)
+/// tried per window by the PBS/CBS stage; conflict-free nodes beyond this
+/// rarely succeed where the first ones failed, and each costs seconds on
+/// dense boards.
+const MAX_PBS_REALIZATIONS: usize = 4;
+/// Local windows attempted per board.
+const MAX_WINDOWS_PER_BOARD: usize = 2;
+/// Realization-nogood retries per window in the exact CP stage. Each retry
+/// learns a nogood from the previous failed realization, and later retries
+/// are the ones that close the last connection on dense boards, so this
+/// stays at the original depth; it stops at the first success.
+const MAX_CP_REALIZATIONS: usize = 8;
 
 /// One bottleneck portal proven to be over-subscribed in a minimal UNSAT core.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -178,8 +190,9 @@ pub fn repair_unresolved_windows_cancellable(
     let mut summary = BoardRepairSummary::default();
     let mut attempted_seeds: BTreeSet<Id> = BTreeSet::new();
 
-    // Up to 4 disjoint local windows per board to keep budget tightly bounded.
-    for _ in 0..4 {
+    // Up to `MAX_WINDOWS_PER_BOARD` disjoint local windows per board to keep
+    // budget tightly bounded.
+    for _ in 0..MAX_WINDOWS_PER_BOARD {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
@@ -798,8 +811,12 @@ fn run_pbs_cbs_stage(
     let _ = root_conflict;
 
     let mut explored = 0usize;
+    let mut realizations = 0usize;
     while let Some(Reverse((_, _, node_idx))) = heap.pop() {
-        if explored >= node_budget || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if explored >= node_budget
+            || realizations >= MAX_PBS_REALIZATIONS
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             break;
         }
         explored += 1;
@@ -845,6 +862,7 @@ fn run_pbs_cbs_stage(
             // Zero topological conflicts! Realize in topological order of `node.edges`
             // and verify exact DRC!
             let order = topo_order(n, &node.edges);
+            realizations += 1;
             if let Some(solved) = realize_window_assignment(
                 base_project,
                 base_space,
@@ -1188,8 +1206,8 @@ fn run_exact_cp_stage(
     let mut nogoods: Vec<Nogood> = Vec::new();
     let mut total_nodes = 0usize;
 
-    // Conflict-directed nogood refinement loop (up to 8 realization-nogood retries).
-    for _ in 0..8 {
+    // Conflict-directed nogood refinement loop (bounded realization-nogood retries).
+    for _ in 0..MAX_CP_REALIZATIONS {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return WindowRepairOutcome::BudgetExhausted {
                 nodes_explored: total_nodes,

@@ -9,7 +9,9 @@
 //! shortest augmenting paths (Johnson potentials, nanometre integer costs,
 //! lexicographic tie-breaking), realized strictly through `router::plan`, and
 //! verified via exact DRC.
-use super::connect::{diff_route_edits, own_plane_layers, plane_layers_for};
+use super::connect::{
+    diff_route_edits, inner_reference_planes_for, own_plane_layers, plane_layers_for,
+};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, distance};
 use crate::ids::{Id, PadId};
@@ -660,7 +662,7 @@ fn fanout_bga_mcf(
     let pad_layer = CopperLayer::from(pads[0].layer);
     let stack_layers = work.stackup.layers();
     let escape_layers: Vec<CopperLayer> = if request.layers.is_empty() {
-        stack_layers.clone()
+        default_escape_layers(work, &stack_layers)
     } else {
         request
             .layers
@@ -1116,7 +1118,7 @@ fn fanout_perimeter_mcf(
     let pad_layer = CopperLayer::from(pads[0].layer);
     let stack_layers = work.stackup.layers();
     let escape_layers: Vec<CopperLayer> = if request.layers.is_empty() {
-        stack_layers.clone()
+        default_escape_layers(work, &stack_layers)
     } else {
         request
             .layers
@@ -1630,6 +1632,23 @@ fn fanout_drc_keys(project: &Project) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// Default signal escape layers: the stackup minus inner reference planes
+/// (signals never escape into a GND/power plane by default), or the whole
+/// stackup when nothing else is left.
+fn default_escape_layers(work: &Project, stack_layers: &[CopperLayer]) -> Vec<CopperLayer> {
+    let planes = inner_reference_planes_for(work, &[]);
+    let kept: Vec<CopperLayer> = stack_layers
+        .iter()
+        .copied()
+        .filter(|l| !planes.contains(l))
+        .collect();
+    if kept.is_empty() {
+        stack_layers.to_vec()
+    } else {
+        kept
+    }
 }
 
 #[cfg(test)]
