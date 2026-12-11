@@ -111,6 +111,75 @@ pub fn net_constraints(
     net: Id,
     max_vias_override: Option<u32>,
 ) -> Result<(Vec<CopperLayer>, u32)> {
+    let (layers, budget) = net_constraints_with_inner_planes(project, net, max_vias_override)?;
+    Ok((signal_routing_layers(project, net, layers), budget))
+}
+
+/// Drop foreign inner reference-plane layers from `layers` while at least one
+/// other layer remains. Signals stay off In1/In2 GND/power planes in normal
+/// routing; only an explicit emergency pass may use them.
+pub(crate) fn signal_routing_layers(
+    project: &Project,
+    net: Id,
+    layers: Vec<CopperLayer>,
+) -> Vec<CopperLayer> {
+    let planes = inner_reference_planes_for(project, &[net]);
+    if planes.is_empty() {
+        return layers;
+    }
+    let kept: Vec<CopperLayer> = layers
+        .iter()
+        .copied()
+        .filter(|l| !planes.contains(l))
+        .collect();
+    if kept.is_empty() { layers } else { kept }
+}
+
+/// Inner copper layers that act as reference planes for signals of
+/// `own_nets`: inner layers marked `plane` in the stackup, or carrying a plane
+/// fill of another net. Inner layers where one of `own_nets` owns a plane fill
+/// are not reference planes for those nets.
+pub fn inner_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
+    let mut planes = BTreeSet::new();
+    let layers = project.stackup.layers();
+    for (i, &l) in layers.iter().enumerate() {
+        if matches!(l, CopperLayer::Inner(_))
+            && project.stackup.copper.get(i).is_some_and(|c| c.plane)
+        {
+            planes.insert(l);
+        }
+    }
+    let mut foreign = BTreeSet::new();
+    for fill in &project.fills {
+        if matches!(fill.layer, CopperLayer::Inner(_))
+            && is_plane_fill(fill)
+            && fill.net.is_some_and(|n| !own_nets.contains(&n))
+        {
+            foreign.insert(fill.layer);
+        }
+    }
+    // A net may route over its own plane, but not across a split plane: a
+    // layer that also carries another net's plane fill stays a reference
+    // plane for everyone, since a track there would cut the neighbour's area.
+    for fill in &project.fills {
+        if fill.net.is_some_and(|n| own_nets.contains(&n))
+            && is_plane_fill(fill)
+            && !foreign.contains(&fill.layer)
+        {
+            planes.remove(&fill.layer);
+        }
+    }
+    planes.extend(foreign);
+    planes
+}
+
+/// [`net_constraints`] without the inner reference-plane exclusion: the
+/// last-resort layer set used only after normal routing left a net open.
+pub fn net_constraints_with_inner_planes(
+    project: &Project,
+    net: Id,
+    max_vias_override: Option<u32>,
+) -> Result<(Vec<CopperLayer>, u32)> {
     let stack = project.stackup.layers();
     let class = layout::net_class(project, net).and_then(|c| project.rules.class(c));
     let allowed_layers: Vec<CopperLayer> = match class.and_then(|c| c.layers.as_ref()) {
@@ -199,10 +268,23 @@ pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLa
             planes.insert(l);
         }
     }
+    let mut outer_pours: BTreeSet<CopperLayer> = BTreeSet::new();
     for fill in &project.fills {
         if is_plane_fill(fill) && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
-            planes.insert(fill.layer);
+            if matches!(fill.layer, CopperLayer::Inner(_)) {
+                planes.insert(fill.layer);
+            } else {
+                outer_pours.insert(fill.layer);
+            }
         }
+    }
+    // A pour on one outer layer biases signals to the other. When both outer
+    // layers carry pours the penalty applies equally and only distorts layer
+    // choice against inner layers, so it is dropped.
+    let both_outer =
+        outer_pours.contains(&CopperLayer::Top) && outer_pours.contains(&CopperLayer::Bottom);
+    if !both_outer {
+        planes.extend(outer_pours);
     }
     planes
 }
@@ -1570,6 +1652,18 @@ fn try_direct_octilinear_fast_path(
 
     for layer in candidate_layers {
         let layer_idx = space.layers.iter().position(|l| l.layer == layer);
+        // Homotopy guard: when PathFinder negotiated a corridor for this
+        // connection, a zero-shove straight cut may only replace it on the
+        // same single layer and inside the same triangle strip. Cutting
+        // across other portals takes channel capacity negotiated for other
+        // nets and walls them off.
+        let planned_portals: Option<BTreeSet<u32>> = match precomputed_path {
+            Some(gp) if gp.vias.is_empty() && gp.legs.len() == 1 && gp.legs[0].layer == layer => {
+                Some(gp.legs[0].portals.iter().copied().collect())
+            }
+            Some(_) => continue,
+            None => None,
+        };
         struct FastPathCandidate {
             edits: layout::RouteEditSet,
             len: f64,
@@ -1661,7 +1755,14 @@ fn try_direct_octilinear_fast_path(
             }
             if let Some(li) = layer_idx
                 && !fast_path_segments_respect_space(
-                    space, aux, li, net, params, pricing, &edits.add,
+                    space,
+                    aux,
+                    li,
+                    net,
+                    params,
+                    pricing,
+                    planned_portals.as_ref(),
+                    &edits.add,
                 )
             {
                 continue;
@@ -1730,6 +1831,7 @@ fn symmetric_octilinear_z_points(a: Point, b: Point) -> Option<[Point; 4]> {
 /// forbidden portal, foreign IC keep-clear zone, non-member quiet/keep-clear
 /// floorplan area, required unbroken reference-plane split/gap, or heavily
 /// congested PathFinder portal.
+#[allow(clippy::too_many_arguments)]
 fn fast_path_segments_respect_space(
     space: &RouteSpace,
     aux: &SpaceGraphAux,
@@ -1737,6 +1839,7 @@ fn fast_path_segments_respect_space(
     net: Id,
     params: &TopoParams,
     pricing: &PortalPricing,
+    planned_portals: Option<&BTreeSet<u32>>,
     segments: &[layout::RouteRequest],
 ) -> bool {
     let Some(ls) = space.layers.get(layer_idx) else {
@@ -1761,7 +1864,9 @@ fn fast_path_segments_respect_space(
             if !crate::geometry::segments_cross(seg.start, seg.end, p.a, p.b) {
                 continue;
             }
-            if pricing.is_forbidden(ls.layer, p.id) {
+            if pricing.is_forbidden(ls.layer, p.id)
+                || planned_portals.is_some_and(|planned| !planned.contains(&p.id))
+            {
                 return false;
             }
             if space.ic_keep_clear_multiplier(layer_idx, p.id, net, params.pair_nets) > 1.0 {
@@ -5672,6 +5777,10 @@ pub(crate) struct LocalDrcAnchor {
     edges: Arc<BoardEdges>,
     /// All placed pad holes and mounting holes (`(ring, hole_copper_object)`).
     holes: Arc<Vec<(CopperRing, CopperObject)>>,
+    /// Exact full-board checks spent by gloss candidates against this anchor.
+    pub(crate) exact_checks: std::cell::Cell<usize>,
+    /// Most exact checks gloss may spend (`usize::MAX` outside gloss).
+    pub(crate) exact_budget: usize,
 }
 
 impl LocalDrcAnchor {
@@ -5714,6 +5823,8 @@ pub(crate) fn drc_defect_counts(project: &Project) -> LocalDrcAnchor {
         vias,
         edges: Arc::new(BoardEdges::of(project)),
         holes: Arc::new(holes),
+        exact_checks: std::cell::Cell::new(0),
+        exact_budget: usize::MAX,
     }
 }
 
@@ -6124,7 +6235,10 @@ fn try_fine_pitch_escape(
             [-s, c]
         };
         let mut space_builds = 0usize;
-        const MAX_SIDE_SPACE_BUILDS: usize = 6;
+        // Each escape candidate rebuilds a full CDT `RouteSpace`; this
+        // fallback fires on every failed connection (including each rip-up
+        // retry), so keep it to the best few escapes per side.
+        const MAX_SIDE_SPACE_BUILDS: usize = 3;
         // Collect existing same-net vias already outside the tight pin field
         // belonging to `other_pad`'s copper component (so a second fine-pitch
         // power pad can cleanly join the first pad's breakout via/trunk rather

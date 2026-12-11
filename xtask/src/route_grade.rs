@@ -26,7 +26,7 @@ use sparksmith_core::format::{EditorFile, FILE_VERSION};
 use sparksmith_core::geometry::{Bounds, Point, Shape, polygon_contains, segment_distance};
 use sparksmith_core::ids::Id;
 use sparksmith_core::issues::{self, IssueArea, IssueReport, IssueScope};
-use sparksmith_core::layout::autoroute::board::plan_autoroute;
+use sparksmith_core::layout::autoroute::board::{AutorouteHooks, plan_autoroute_with_hooks};
 use sparksmith_core::layout::autoroute::global::AutorouteBrief;
 use sparksmith_core::layout::autoroute::profile::RoutingProfile;
 use sparksmith_core::layout::autoroute::synth::apply_plan_to_clone;
@@ -369,7 +369,35 @@ fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> 
 
     let profile = load_routing_profile()?;
     let brief = AutorouteBrief::default();
-    let plan = plan_autoroute(&stripped, &brief, &profile)?;
+    // Print elapsed time at every stage transition so slow stages on dense
+    // boards are visible in the benchmark log.
+    let started = std::time::Instant::now();
+    let last_stage = std::cell::RefCell::new(String::new());
+    let on_progress = |p: sparksmith_core::layout::autoroute::board::AutorouteProgress| {
+        let stage = format!("{:?}#{}", p.stage, p.pass);
+        let mut last = last_stage.borrow_mut();
+        if *last != stage {
+            eprintln!(
+                "  [stage {:>8} ms] {stage} (open={})",
+                started.elapsed().as_millis(),
+                p.open_connections
+            );
+            *last = stage;
+        }
+    };
+    let hooks = AutorouteHooks {
+        cancel: None,
+        progress: Some(&on_progress),
+    };
+    let plan = plan_autoroute_with_hooks(&stripped, &brief, &profile, &hooks)?;
+    for row in plan.report.nets.iter().filter(|r| r.open_connections > 0) {
+        eprintln!(
+            "  [open] {} ({} open): {}",
+            row.name,
+            row.open_connections,
+            row.blocked.as_deref().unwrap_or("-")
+        );
+    }
     let mut routed = apply_plan_to_clone(&stripped, &plan);
     recompute_stale_fills(&mut routed);
 

@@ -582,6 +582,48 @@ enum ParentEdge {
     Via { prev: NodeKey, via_idx: usize },
 }
 
+/// Single-layer run (mm) below which a second via right after a first one
+/// counts as a pointless layer hop.
+const SHORT_EXCURSION_MM: f64 = 4.0;
+
+/// Extra cost for leaving `cur`'s layer by a via at `via_pt` when `cur` was
+/// itself entered by a via less than [`SHORT_EXCURSION_MM`] of copper ago:
+/// a back-to-back via pair or short single-layer excursion. Ramps linearly
+/// from one full `via_cost` (vias touching) to zero at the threshold.
+fn short_excursion_penalty(
+    parent: &BTreeMap<NodeKey, (ParentEdge, Point)>,
+    cur: NodeKey,
+    via_pt: Point,
+    via_cost: f64,
+) -> f64 {
+    if cur.vias == 0 || !via_cost.is_finite() || via_cost <= 0.0 {
+        return 0.0;
+    }
+    let mut key = cur;
+    let mut pt = via_pt;
+    let mut run = 0.0;
+    for _ in 0..64 {
+        let Some((edge, entry)) = parent.get(&key) else {
+            return 0.0;
+        };
+        run += euclid(pt, *entry);
+        if run >= SHORT_EXCURSION_MM {
+            return 0.0;
+        }
+        match edge {
+            ParentEdge::Start => return 0.0,
+            ParentEdge::Via { .. } => {
+                return via_cost * (1.0 - run / SHORT_EXCURSION_MM);
+            }
+            ParentEdge::Portal { prev, .. } => {
+                pt = *entry;
+                key = *prev;
+            }
+        }
+    }
+    0.0
+}
+
 /// Quantise a non-negative f64 cost (mm) into a deterministic integer key
 /// (nanometre resolution) for `BinaryHeap` ordering without float NaN issues.
 fn cost_key(mm: f64) -> u64 {
@@ -652,6 +694,32 @@ fn portal_feasible_segment(
     (
         [portal.a[0] + ux * ia, portal.a[1] + uy * ia],
         [portal.b[0] - ux * ib, portal.b[1] - uy * ib],
+    )
+}
+
+/// Shrink the feasible portal interval `[sa, sb]` by `slack` at each end
+/// (collapsing to its midpoint when shorter than `2 * slack`).
+///
+/// Pricing a crossing at the very end of the feasible interval assumes the
+/// wire hugs the obstacle corner with zero spare room: A* then favours
+/// corridors squeezed against pin corners and board edges that detailed
+/// realization cannot build, and leaves no channel for later nets. Keeping one
+/// track pitch of slack prices narrow portals at their centre while wide
+/// open-space portals still price an almost straight line.
+fn pitch_inset_interval(sa: Point, sb: Point, slack: f64) -> (Point, Point) {
+    let len = euclid(sa, sb);
+    if len < 1e-9 || slack <= 0.0 {
+        return (sa, sb);
+    }
+    if 2.0 * slack >= len {
+        let m = [0.5 * (sa[0] + sb[0]), 0.5 * (sa[1] + sb[1])];
+        return (m, m);
+    }
+    let ux = (sb[0] - sa[0]) / len;
+    let uy = (sb[1] - sa[1]) / len;
+    (
+        [sa[0] + ux * slack, sa[1] + uy * slack],
+        [sb[0] - ux * slack, sb[1] - uy * slack],
     )
 }
 
@@ -756,6 +824,16 @@ pub fn find_path(
     } else {
         0.0
     };
+
+    // One track pitch of slack kept at each end of a portal's feasible
+    // interval when pricing its crossing (`pitch_inset_interval`).
+    let pitch_slack = params.width
+        + rules.clearance(
+            crate::rules::CopperObject::Track,
+            Some(params.net),
+            crate::rules::CopperObject::Track,
+            None,
+        );
 
     // Seed start states and goal region sets.
     let mut start_nodes: Vec<(NodeKey, Point)> = Vec::new();
@@ -931,6 +1009,7 @@ pub fn find_path(
                 continue;
             }
             let (sa, sb) = portal_feasible_segment(ls, portal, rules, start, end, params);
+            let (sa, sb) = pitch_inset_interval(sa, sb, pitch_slack);
             let cross_pt = portal_crossing_point(cur_pt, end, sa, sb);
             let step_dist = euclid(cur_pt, cross_pt).max(1e-3);
             let corr = if params.corridor_portals.contains(&(ls.layer, pid)) {
@@ -1032,7 +1111,8 @@ pub fn find_path(
                     continue;
                 }
                 let step_to_via = euclid(cur_pt, site.position) * l_factor;
-                let via_congestion = pricing.via_pricing.penalty(vi);
+                let via_congestion = pricing.via_pricing.penalty(vi)
+                    + short_excursion_penalty(&parent, cur, site.position, params.via_cost);
                 for (&target_layer, &target_region) in &site.region_by_layer {
                     let Some(&target_li) = layer_indices.get(&target_layer) else {
                         continue;
