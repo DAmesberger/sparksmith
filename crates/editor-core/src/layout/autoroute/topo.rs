@@ -598,6 +598,112 @@ fn euclid(a: Point, b: Point) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Clearance-shrunk feasible interval `[sa, sb]` along `portal` for `params`
+/// on a connection between `start` and `end`.
+fn portal_feasible_segment(
+    ls: &LayerSpace,
+    portal: &SpacePortal,
+    rules: &BoardRules<'_>,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+) -> (Point, Point) {
+    let len = euclid(portal.a, portal.b);
+    if len < 1e-9 {
+        return (portal.a, portal.b);
+    }
+    let (eff_w, _) = portal_effective_width(ls, portal, rules, start, end, params);
+    let half_w = eff_w * 0.5;
+    let inset_for = |obs_idx: u32, vertex: Point| -> f64 {
+        let Some(obs) = ls.obstacles.get(obs_idx as usize) else {
+            return half_w;
+        };
+        if params.own_net(obs.net) && !obs.is_keepout {
+            return 0.0;
+        }
+        let clr = obs.clearance_to_track(rules, Some(params.net)) + obs.ring.slack;
+        let body_r = match obs.ring.spine {
+            Some((a, b, r)) if euclid(a, b) < 1e-9 && euclid(vertex, a) < 0.05 => r,
+            _ => {
+                if let Some(b) = obs.ring.bounds {
+                    let c = b.center();
+                    if euclid(vertex, c) < 0.05 && !obs.is_board_edge && !obs.is_keepout {
+                        0.5 * (b.max[0] - b.min[0]).max(b.max[1] - b.min[1])
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            }
+        };
+        body_r + clr + half_w
+    };
+    let ia = inset_for(portal.obs_a, portal.a);
+    let ib = inset_for(portal.obs_b, portal.b);
+    let ux = (portal.b[0] - portal.a[0]) / len;
+    let uy = (portal.b[1] - portal.a[1]) / len;
+    if ia + ib >= len {
+        let denom = (ia + ib).max(1e-9);
+        let t = (ia / denom).clamp(0.0, 1.0);
+        let safe = [portal.a[0] + ux * len * t, portal.a[1] + uy * len * t];
+        return (safe, safe);
+    }
+    (
+        [portal.a[0] + ux * ia, portal.a[1] + uy * ia],
+        [portal.b[0] - ux * ib, portal.b[1] - uy * ib],
+    )
+}
+
+/// Exact closed-form Heron shortest-path point `q` on segment `[sa, sb]`
+/// minimizing `euclid(cur_pt, q) + euclid(q, goal)` (zero transcendentals).
+/// Eliminates raw CDT triangle-midpoint zigzagging across open space while
+/// preserving A* heuristic admissibility.
+fn portal_crossing_point(cur_pt: Point, goal: Point, sa: Point, sb: Point) -> Point {
+    let dx = sb[0] - sa[0];
+    let dy = sb[1] - sa[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return sa;
+    }
+    let nx = -dy;
+    let ny = dx;
+    let s1 = (cur_pt[0] - sa[0]) * nx + (cur_pt[1] - sa[1]) * ny;
+    let s2 = (goal[0] - sa[0]) * nx + (goal[1] - sa[1]) * ny;
+    let x = if s1 * s2 <= 0.0 {
+        let denom = s1 - s2;
+        if denom.abs() > 1e-12 {
+            let u = s1 / denom;
+            [
+                cur_pt[0] + u * (goal[0] - cur_pt[0]),
+                cur_pt[1] + u * (goal[1] - cur_pt[1]),
+            ]
+        } else {
+            // Both points lie on the portal's infinite line: take the point
+            // on `[sa, sb]` nearest to `cur_pt` (or between `cur_pt` and `goal`).
+            cur_pt
+        }
+    } else {
+        // Same side of the portal line: reflect `goal` across `(sa, sb)` and
+        // intersect `cur_pt -> goal_refl` with `(sa, sb)`.
+        let k = (2.0 * s2) / len2;
+        let gx = goal[0] - k * nx;
+        let gy = goal[1] - k * ny;
+        let denom = s1 + s2;
+        if denom.abs() > 1e-12 {
+            let u = s1 / denom;
+            [
+                cur_pt[0] + u * (gx - cur_pt[0]),
+                cur_pt[1] + u * (gy - cur_pt[1]),
+            ]
+        } else {
+            cur_pt
+        }
+    };
+    let t = (((x[0] - sa[0]) * dx + (x[1] - sa[1]) * dy) / len2).clamp(0.0, 1.0);
+    [sa[0] + t * dx, sa[1] + t * dy]
+}
+
 /// Run deterministic topological A* from `start` (on `start_layers`) to `end`
 /// (on `end_layers`) over `space`.
 #[allow(clippy::too_many_arguments)]
@@ -625,6 +731,31 @@ pub fn find_path(
         .iter()
         .filter_map(|l| layer_indices.get(l).copied())
         .collect();
+
+    // Assign H/V preferred-axis parity strictly over non-plane allowed signal
+    // layers (never counting reference planes, and disabled entirely when fewer
+    // than 2 non-plane signal layers are available). Cap the open-space
+    // cross-axis bias so total cross-axis penalty along any unblocked straight
+    // run stays strictly below `0.35 * via_cost` and can never force gratuitous
+    // vias on open layers.
+    let signal_layer_order: BTreeMap<usize, usize> = allowed
+        .iter()
+        .copied()
+        .filter(|&li| {
+            space
+                .layers
+                .get(li)
+                .is_some_and(|ls| !params.plane_layers.contains(&ls.layer))
+        })
+        .enumerate()
+        .map(|(ord, li)| (li, ord))
+        .collect();
+    let straight_len = euclid(start, end);
+    let axis_bias = if signal_layer_order.len() >= 2 && params.via_cost.is_finite() {
+        0.08_f64.min((0.35 * params.via_cost.max(0.0)) / straight_len.max(1.0))
+    } else {
+        0.0
+    };
 
     // Seed start states and goal region sets.
     let mut start_nodes: Vec<(NodeKey, Point)> = Vec::new();
@@ -692,7 +823,7 @@ pub fn find_path(
         .iter()
         .map(|l| vec![Vec::new(); l.regions.len()])
         .collect();
-    let mut parent: BTreeMap<NodeKey, (ParentEdge, Point, Option<Point>)> = BTreeMap::new();
+    let mut parent: BTreeMap<NodeKey, (ParentEdge, Point)> = BTreeMap::new();
     let mut heap: BinaryHeap<Reverse<(u64, u64, NodeKey)>> = BinaryHeap::new();
 
     for &(key, pt) in &start_nodes {
@@ -715,7 +846,7 @@ pub fn find_path(
             entries.retain(|&(v, old)| !(v >= key.vias && old >= g - 1e-9));
             entries.push((key.vias, g));
         }
-        parent.insert(key, (ParentEdge::Start, pt, None));
+        parent.insert(key, (ParentEdge::Start, pt));
         heap.push(Reverse((cost_key(g + h), cost_key(g), key)));
     }
 
@@ -739,7 +870,7 @@ pub fn find_path(
             continue;
         }
         if goal_regions.contains(&(cur.layer_idx, cur.region)) {
-            let cur_pt = parent.get(&cur).map_or(start, |(_, p, _)| *p);
+            let cur_pt = parent.get(&cur).map_or(start, |(_, p)| *p);
             let final_g = cur_g + euclid(cur_pt, end);
             goal_reached = Some((cur, final_g));
             break;
@@ -754,10 +885,9 @@ pub fn find_path(
         let Some(reg) = ls.regions.get(cur.region as usize) else {
             continue;
         };
-        let (cur_pt, cur_in_dir) = parent
-            .get(&cur)
-            .map_or((reg.centroid, None), |(_, p, d)| (*p, *d));
+        let cur_pt = parent.get(&cur).map_or(reg.centroid, |(_, p)| *p);
         let l_factor = params.layer_factor(ls.layer);
+        let sig_ord = signal_layer_order.get(&cur.layer_idx).copied();
 
         // 1. Same-layer portal transitions.
         for &pid in &reg.portals {
@@ -800,8 +930,9 @@ pub fn find_path(
             if params.needs_unbroken_reference && (crosses_split || over_gap) {
                 continue;
             }
-            let mid = portal.midpoint();
-            let step_dist = euclid(cur_pt, mid).max(0.01);
+            let (sa, sb) = portal_feasible_segment(ls, portal, rules, start, end, params);
+            let cross_pt = portal_crossing_point(cur_pt, end, sa, sb);
+            let step_dist = euclid(cur_pt, cross_pt).max(1e-3);
             let corr = if params.corridor_portals.contains(&(ls.layer, pid)) {
                 params.corridor_discount
             } else {
@@ -821,31 +952,23 @@ pub fn find_path(
             } else {
                 base_portal_scale.max(ic_mult)
             };
-            // Preferred H/V direction bias per layer (even=Horizontal, odd=Vertical:
-            // 1.0x along preferred axis, 1.28x cross-axis; disabled inside explicit corridors).
-            let dx = mid[0] - cur_pt[0];
-            let dy = mid[1] - cur_pt[1];
+            // Gentle, bounded H/V preferred-axis tie-breaker over paired non-plane
+            // signal layers (disabled inside explicit corridors and never large
+            // enough to force gratuitous vias on an open layer).
+            let dx = cross_pt[0] - cur_pt[0];
+            let dy = cross_pt[1] - cur_pt[1];
             let d2 = dx * dx + dy * dy;
-            let axis_factor = if portal_scale < 1.0 || d2 <= 1e-9 {
+            let axis_factor = if portal_scale < 1.0 || d2 <= 1e-9 || axis_bias <= 0.0 {
                 1.0
-            } else {
-                let cross_ratio = if cur.layer_idx.is_multiple_of(2) {
+            } else if let Some(ord) = sig_ord {
+                let cross_ratio = if ord.is_multiple_of(2) {
                     (dy * dy) / d2
                 } else {
                     (dx * dx) / d2
                 };
-                1.0 + 0.28 * cross_ratio
-            };
-            // Per-bend turn penalty (0.6 mm for turns > ~32 deg) to promote crisp straight runs.
-            let out_dir = if d2 > 1e-9 {
-                let inv = 1.0 / d2.sqrt();
-                Some([dx * inv, dy * inv])
+                1.0 + axis_bias * cross_ratio
             } else {
-                cur_in_dir
-            };
-            let bend_pen = match (cur_in_dir, out_dir) {
-                (Some(in_d), Some(od)) if in_d[0] * od[0] + in_d[1] * od[1] < 0.85 => 0.6,
-                _ => 0.0,
+                1.0
             };
             let split_pen = if crosses_split && params.plane_split_penalty.is_finite() {
                 params.plane_split_penalty.max(0.0)
@@ -857,7 +980,7 @@ pub fn find_path(
             } else {
                 0.0
             };
-            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen + bend_pen + neck_pen;
+            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen + neck_pen;
             let next_g = cur_g + step_dist * l_factor * portal_scale * axis_factor + congestion;
             let next_key = NodeKey {
                 layer_idx: cur.layer_idx,
@@ -883,11 +1006,10 @@ pub fn find_path(
                             prev: cur,
                             portal: pid,
                         },
-                        mid,
-                        out_dir,
+                        cross_pt,
                     ),
                 );
-                let h = euclid(mid, end) * h_scale;
+                let h = euclid(cross_pt, end) * h_scale;
                 heap.push(Reverse((cost_key(next_g + h), cost_key(next_g), next_key)));
             }
         }
@@ -950,7 +1072,6 @@ pub fn find_path(
                                     via_idx: vi,
                                 },
                                 site.position,
-                                None,
                             ),
                         );
                         let h = euclid(site.position, end) * h_scale;
@@ -978,7 +1099,7 @@ pub fn find_path(
     // Reconstruct path in forward order.
     let mut chain: Vec<(NodeKey, ParentEdge)> = Vec::new();
     let mut cursor = end_key;
-    while let Some(&(edge, _, _)) = parent.get(&cursor) {
+    while let Some(&(edge, _)) = parent.get(&cursor) {
         chain.push((cursor, edge));
         match edge {
             ParentEdge::Start => break,
@@ -1172,4 +1293,106 @@ fn diagnose_cuts(
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     candidates.into_iter().take(6).map(|(_, _, c)| c).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn heron_portal_crossing_eliminates_midpoint_zigzag() {
+        // Skewed portal whose midpoint `(5.0, 2.0)` sits far off the straight
+        // chord `(0, 0) -> (10, 0)`: Heron crossing must hit `(4.0, 0.0)`
+        // directly on the chord, giving exact straight distance `10.0`.
+        let sa = [3.0, -5.0];
+        let sb = [7.0, 9.0];
+        let q = portal_crossing_point([0.0, 0.0], [10.0, 0.0], sa, sb);
+        let straight_dist = euclid([0.0, 0.0], q) + euclid(q, [10.0, 0.0]);
+        assert!(
+            (straight_dist - 10.0).abs() < 1e-6,
+            "expected collinear crossing with total distance 10.0, got {straight_dist} at {q:?}"
+        );
+
+        // When the straight line misses the portal interval, Heron crossing
+        // clamps cleanly to the nearer feasible endpoint.
+        let q_clamp = portal_crossing_point([0.0, 0.0], [10.0, 0.0], [5.0, 2.0], [5.0, 10.0]);
+        assert!(
+            euclid(q_clamp, [5.0, 2.0]) < 1e-6,
+            "expected clamped endpoint [5.0, 2.0], got {q_clamp:?}"
+        );
+
+        // Same-side reflection: both points at y = 0, portal along y = 4 from x = 0..10.
+        let q_refl = portal_crossing_point([0.0, 0.0], [10.0, 0.0], [0.0, 4.0], [10.0, 4.0]);
+        assert!(
+            euclid(q_refl, [5.0, 4.0]) < 1e-6,
+            "expected Heron reflection point [5.0, 4.0], got {q_refl:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_axis_factor_never_forces_gratuitous_via_on_open_vertical_run()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+        let space = RouteSpace::of(&p);
+        let aux = SpaceGraphAux::of(&space);
+        let rules = BoardRules::of(&p);
+        let params = TopoParams {
+            net: 99,
+            pair_nets: None,
+            width: 0.25,
+            neck_width: None,
+            neck_radius_mm: 0.0,
+            via_diameter: 0.6,
+            allowed_layers: vec![CopperLayer::Top, CopperLayer::Bottom],
+            prefer_layers: Vec::new(),
+            plane_layers: BTreeSet::new(),
+            max_vias: 4,
+            via_cost: 4.5,
+            plane_layer_factor: 3.5,
+            non_preferred_factor: 1.6,
+            corridor_portals: BTreeSet::new(),
+            corridor_discount: 0.7,
+            banned_portals: BTreeSet::new(),
+            banned_vias: BTreeSet::new(),
+            max_expansions: 12_000,
+            allow_non_through_vias: false,
+            needs_unbroken_reference: false,
+            plane_split_penalty: 40.0,
+        };
+        // Long vertical run on open Top (even signal layer, H-preferred) toward
+        // a target reachable on both Top and Bottom (e.g. TH pad): must stay on
+        // Top with 0 vias instead of hopping to Bottom for cross-axis bias.
+        let outcome = find_path(
+            &space,
+            &aux,
+            &rules,
+            [25.0, 4.0],
+            &[CopperLayer::Top],
+            None,
+            [25.0, 32.0],
+            &[CopperLayer::Top, CopperLayer::Bottom],
+            None,
+            &params,
+            &PortalPricing::default(),
+        );
+        match outcome {
+            TopoOutcome::Found(path) => {
+                assert!(
+                    path.vias.is_empty(),
+                    "open vertical run must not drop gratuitous via: {path:?}"
+                );
+                assert_eq!(path.legs.len(), 1);
+                assert_eq!(path.legs[0].layer, CopperLayer::Top);
+            }
+            TopoOutcome::Blocked { cuts } => {
+                return Err(format!("unexpected block on open board: {cuts:?}").into());
+            }
+        }
+        Ok(())
+    }
 }
