@@ -598,6 +598,11 @@ pub struct MarkingInputs {
     pub area_mm: [f64; 2],
     /// The chart the area lies in (flat, or round a cylinder).
     pub chart: Chart,
+    /// Which corner (`[sx, sy]`, each `±1.0`) of the layout chart sits nearest
+    /// Pin 1. Derived from the package's Pin-1 lead contact projected onto the
+    /// marking surface; defaults to `[-1.0, -1.0]` (`-x, -y`, matching
+    /// JEDEC/IPC leaded packages such as SOT-23, SOIC, QFP, QFN, DIP).
+    pub pin1_corner: Option<[f64; 2]>,
 }
 
 /// The spec that applies: instance `replace`, then Part, then component.
@@ -707,6 +712,156 @@ pub fn layout_with(
         out.decals.push(laid);
     }
     Ok(out)
+}
+
+/// Lay out `spec` and its decals on `package`, resolving each decal's surface
+/// region and Pin-1 corner quadrant from `package`'s lead contacts.
+pub fn layout_on_package(
+    library: &super::Library,
+    package: Option<&super::PackageDefinition>,
+    spec: &MarkingSpec,
+    inputs: &MarkingInputs,
+) -> Result<MarkingLayout> {
+    let one = |s: &MarkingSpec| -> Result<MarkingLayout> {
+        let mut inputs = inputs.clone();
+        let (area, chart) = surface_region(library, package, s.area, &s.placement)
+            .unwrap_or(([0.0, 0.0], Chart::Flat));
+        inputs.area_mm = s.placement.layout_area(area);
+        inputs.chart = match chart {
+            Chart::Wrap {
+                radius_mm,
+                centre,
+                span,
+                along_u,
+            } if s.placement.rotation_mdeg == crate::units::Angle::ZERO && !s.placement.mirror => {
+                Chart::Wrap {
+                    radius_mm: radius_mm / s.placement.scale.max(1e-9),
+                    centre,
+                    span,
+                    along_u,
+                }
+            }
+            _ => Chart::Flat,
+        };
+        if inputs.pin1_corner.is_none() {
+            inputs.pin1_corner =
+                package.and_then(|p| package_pin1_corner(library, p, s.area, &s.placement));
+        }
+        let mut laid = layout::run(s, &inputs)?;
+        laid.placement = s.placement.clone();
+        Ok(laid)
+    };
+    let mut out = one(spec)?;
+    for decal in spec.decals.iter().take(MAX_DECALS) {
+        let mut laid = one(decal)?;
+        out.findings.append(&mut laid.findings);
+        out.decals.push(laid);
+    }
+    Ok(out)
+}
+
+/// The planar marking surface (in package model coordinates) for `placement`
+/// on `package`, if the surface is planar.
+pub fn surface_plane(
+    library: &super::Library,
+    package: &super::PackageDefinition,
+    area: AreaChoice,
+    placement: &Placement,
+) -> Option<super::model3d::MarkingArea> {
+    use super::model3d::MarkingArea;
+    use super::package_model::PackageModel;
+    match &placement.on {
+        SurfaceRef::Anchor { name } => match surface::package_anchor(package, name)?.geometry {
+            SurfaceGeometry::Plane(a) => Some(a),
+            SurfaceGeometry::Cylinder(_) => None,
+        },
+        SurfaceRef::Face { face } => face.of_box(package.envelope()).ok(),
+        SurfaceRef::Model => match area {
+            AreaChoice::Explicit { centre, size_nm } => {
+                let [cx, cy] = centre.to_mm_f64();
+                let [_, _, h] = package.envelope();
+                MarkingArea::from_mm(
+                    [cx, cy, h],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    size_nm.map(Nm::to_mm_f64),
+                )
+                .ok()
+            }
+            AreaChoice::FromModel => match &package.model {
+                PackageModel::PartFile(part) => {
+                    part.derived.surfaces.iter().find_map(|a| match a.geometry {
+                        SurfaceGeometry::Plane(plane) => Some(plane),
+                        SurfaceGeometry::Cylinder(_) => None,
+                    })
+                }
+                PackageModel::Library(model) => library
+                    .model(model.model)
+                    .and_then(|m| m.definition.marking_area),
+                PackageModel::Envelope { .. } => {
+                    let [l, w, h] = package.envelope();
+                    MarkingArea::from_mm([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [l, w])
+                        .ok()
+                }
+                PackageModel::NoBody => None,
+            },
+        },
+    }
+}
+
+/// Which corner (`[sx, sy]`, each `±1.0`) of `placement`'s layout chart sits
+/// nearest `package`'s Pin-1 lead contact. Returns `None` when `package` has
+/// no lead contacts or the marking surface is non-planar.
+pub fn package_pin1_corner(
+    library: &super::Library,
+    package: &super::PackageDefinition,
+    area: AreaChoice,
+    placement: &Placement,
+) -> Option<[f64; 2]> {
+    let lead = package
+        .leads
+        .iter()
+        .find(|l| {
+            package
+                .terminal(l.terminal)
+                .is_some_and(|t| t.designation == "1" || t.designation.eq_ignore_ascii_case("A1"))
+        })
+        .or_else(|| package.leads.first())?;
+    let plane = surface_plane(library, package, area, placement)?;
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm3 = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let l = dot3(v, v).sqrt();
+        (l.is_finite() && l > 1e-9).then_some([v[0] / l, v[1] / l, v[2] / l])
+    };
+    let n = norm3(plane.normal)?;
+    let u_proj = [
+        plane.u_axis[0] - n[0] * dot3(plane.u_axis, n),
+        plane.u_axis[1] - n[1] * dot3(plane.u_axis, n),
+        plane.u_axis[2] - n[2] * dot3(plane.u_axis, n),
+    ];
+    let u = norm3(u_proj)?;
+    let v = cross3(n, u);
+    let [px, py] = lead.contact.to_mm_f64();
+    let origin = plane.origin();
+    let d = [px - origin[0], py - origin[1], -origin[2]];
+    let offset = placement.offset_mm();
+    let du = dot3(d, u) - offset[0];
+    let dv = dot3(d, v) - offset[1];
+    let (s, c) = (-placement.rotation_deg()).to_radians().sin_cos();
+    let rx = c * du - s * dv;
+    let ry = s * du + c * dv;
+    let lu = if placement.mirror { -rx } else { rx };
+    let lv = ry;
+    let sx = if lu > 1e-6 { 1.0 } else { -1.0 };
+    let sy = if lv > 1e-6 { 1.0 } else { -1.0 };
+    Some([sx, sy])
 }
 
 /// The region and chart of `placement`'s surface on `package`: the model

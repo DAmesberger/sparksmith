@@ -977,12 +977,13 @@ pub fn capture_internal_blueprint(
     }
 
     // 2. Compute block boundary polygon and net partition.
-    let (boundary_mm, boundary_tol) = block_boundary_mm(project, block);
+    let (mut boundary_mm, boundary_tol) = block_boundary_mm(project, block);
     // When no explicit `outline` is authored, allow a slightly looser margin
     // around the tight courtyard hull for strictly internal nets (whose pads
     // are all inside the block) so short local routing detours are captured,
     // while explicit `outline` polygons enforce strict `ENDPOINT_TOL_MM`.
-    let internal_tol = if block.outline.len() >= 3 {
+    let has_explicit_outline = block.outline.len() >= 3;
+    let internal_tol = if has_explicit_outline {
         boundary_tol
     } else {
         2.5
@@ -1026,6 +1027,108 @@ pub fn capture_internal_blueprint(
     {
         if let Some(term) = net_to_blueprint_terminal(project, block, nid) {
             net_anchors.insert(nid, term);
+        }
+    }
+
+    // 2b. When no explicit `block.outline` is authored, expand the derived
+    // capture boundary beyond the tight courtyard hull to include:
+    // - drawn copper pours on internal nets or touching member power/ground pads
+    //   within a local capture margin (without covering external pads), and
+    // - internal-net vias and local stitching vias belonging to those pours or
+    //   placed adjacent to member pads (strictly closer to a member pad than to
+    //   any external pad on the same net).
+    if !has_explicit_outline && boundary_mm.len() >= 3 {
+        const DEFAULT_LOCAL_POUR_MARGIN_MM: f64 = 6.0;
+        const DEFAULT_LOCAL_VIA_MARGIN_MM: f64 = 2.5;
+        let mut expanded_pts = boundary_mm.clone();
+        let mut captured_pour_rings: Vec<(Id, Vec<Point>)> = Vec::new();
+
+        for fill in &*project.fills {
+            if fill.region != FillRegion::Drawn {
+                continue;
+            }
+            let Some(net_id) = fill.net else {
+                continue;
+            };
+            if !net_anchors.contains_key(&net_id) {
+                continue;
+            }
+            let ring = flatten(&fill.outline, 0.05);
+            if ring.len() < 3 {
+                continue;
+            }
+            let covers_external = external_pad_pts.get(&net_id).is_some_and(|ext| {
+                ext.iter()
+                    .any(|&(c, r)| point_in_or_on_boundary(&ring, c, r))
+            });
+            if covers_external {
+                continue;
+            }
+            let covers_member = member_pad_pts.get(&net_id).is_some_and(|mem| {
+                mem.iter()
+                    .any(|&(c, r)| point_in_or_on_boundary(&ring, c, r))
+            });
+            let qualifies = if partition.internal_nets.contains(&net_id) {
+                covers_member
+                    || ring.iter().any(|&pt| {
+                        point_in_or_on_boundary(&boundary_mm, pt, DEFAULT_LOCAL_POUR_MARGIN_MM)
+                    })
+            } else {
+                covers_member
+                    && ring.iter().all(|&pt| {
+                        point_in_or_on_boundary(&boundary_mm, pt, DEFAULT_LOCAL_POUR_MARGIN_MM)
+                    })
+            };
+            if qualifies {
+                expanded_pts.extend_from_slice(&ring);
+                captured_pour_rings.push((net_id, ring));
+            }
+        }
+
+        for v in &*project.vias {
+            if !net_anchors.contains_key(&v.net) {
+                continue;
+            }
+            if partition.internal_nets.contains(&v.net) {
+                let in_pour = captured_pour_rings.iter().any(|(nid, ring)| {
+                    *nid == v.net && point_in_or_on_boundary(ring, v.position, ENDPOINT_TOL_MM)
+                });
+                if in_pour || point_in_or_on_boundary(&boundary_mm, v.position, internal_tol) {
+                    expanded_pts.push(v.position);
+                }
+            } else if partition.external_port_nets.contains(&v.net)
+                && !touches_pad_set(v.position, v.net, &external_pad_pts)
+            {
+                let in_pour = captured_pour_rings.iter().any(|(nid, ring)| {
+                    *nid == v.net && point_in_or_on_boundary(ring, v.position, ENDPOINT_TOL_MM)
+                });
+                let near_member_pad = member_pad_pts
+                    .get(&v.net)
+                    .and_then(|mem| {
+                        mem.iter()
+                            .map(|&(c, r)| (distance(v.position, c) - r).max(0.0))
+                            .reduce(f64::min)
+                    })
+                    .is_some_and(|mem_d| {
+                        let ext_d = external_pad_pts
+                            .get(&v.net)
+                            .and_then(|ext| {
+                                ext.iter()
+                                    .map(|&(c, r)| (distance(v.position, c) - r).max(0.0))
+                                    .reduce(f64::min)
+                            })
+                            .unwrap_or(f64::INFINITY);
+                        mem_d <= DEFAULT_LOCAL_VIA_MARGIN_MM && mem_d + ENDPOINT_TOL_MM < ext_d
+                    });
+                if in_pour || near_member_pad {
+                    expanded_pts.push(v.position);
+                }
+            }
+        }
+
+        let expanded = hull(expanded_pts);
+        if expanded.len() >= 3 {
+            boundary_mm = expanded;
         }
     }
 
@@ -1161,6 +1264,14 @@ pub fn capture_internal_blueprint(
         };
         let ring = flatten(&fill.outline, 0.05);
         if ring.len() < 3 {
+            continue;
+        }
+        if !has_explicit_outline
+            && external_pad_pts.get(&net_id).is_some_and(|ext| {
+                ext.iter()
+                    .any(|&(c, r)| point_in_or_on_boundary(&ring, c, r))
+            })
+        {
             continue;
         }
         if ring

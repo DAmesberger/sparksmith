@@ -146,11 +146,9 @@ pub fn layout(project: &Project, instance: Id) -> Result<Option<MarkingLayout>> 
         codes: Default::default(),
         area_mm: [0.0, 0.0],
         chart: marking::Chart::Flat,
+        pin1_corner: None,
     };
-    let region = |s: &marking::MarkingSpec| {
-        marking::surface_region(library, package.as_ref(), s.area, &s.placement)
-    };
-    let mut laid = marking::layout_with(spec, &inputs, &region)?;
+    let mut laid = marking::layout_on_package(library, package.as_ref(), spec, &inputs)?;
     marking::bind_artwork(&mut laid, spec, &inputs, &|hash| {
         library
             .assets

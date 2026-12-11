@@ -185,7 +185,18 @@ impl Session {
     /// the refusal. `verbose: true`, beside `command` or inside `params`,
     /// answers as [`Session::dispatch`] does.
     pub fn respond(&mut self, caller: Caller<'_>, request: Value) -> Value {
-        self.answer(caller, request, false)
+        self.answer(caller, None, request, false)
+    }
+
+    /// Like [`Session::respond`], with an optional [`crate::view::WindowHost`]
+    /// (for example a headless offscreen snapshot renderer in `sparksmith stdio`).
+    pub fn respond_with_window(
+        &mut self,
+        caller: Caller<'_>,
+        window: Option<&mut dyn crate::view::WindowHost>,
+        request: Value,
+    ) -> Value {
+        self.answer(caller, window, request, false)
     }
 
     /// A dry run of one document edit for `caller`: what [`Session::respond`]
@@ -195,12 +206,18 @@ impl Session {
     /// a person runs, since nothing is kept. Only requests that change the
     /// engine and nothing else can be tried.
     pub fn rehearse(&mut self, caller: Caller<'_>, request: Value) -> Value {
-        self.answer(caller, request, true)
+        self.answer(caller, None, request, true)
     }
 
     /// [`Session::respond`] and [`Session::rehearse`]: the request as a
     /// call through the front door.
-    fn answer(&mut self, caller: Caller<'_>, request: Value, dry_run: bool) -> Value {
+    fn answer(
+        &mut self,
+        caller: Caller<'_>,
+        window: Option<&mut dyn crate::view::WindowHost>,
+        request: Value,
+        dry_run: bool,
+    ) -> Value {
         let (who, allowed) = caller.principal();
         let result = from_request(request).and_then(|(mut call, verbose)| {
             call.dry_run = dry_run;
@@ -211,7 +228,7 @@ impl Session {
                 who,
                 asker,
                 verbose,
-                window: None,
+                window: window.map(|w| &mut *w as &mut dyn crate::view::WindowHost),
             };
             self.call(cx, call)
         });

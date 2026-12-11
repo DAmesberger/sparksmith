@@ -1421,3 +1421,224 @@ fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fa
     assert_eq!(blk2.name, "BuckRef 2");
     Ok(())
 }
+
+/// Reproduces an AP63200-style buck converter captured with NO explicit
+/// `block.outline` (`len < 3`): wide Top pours (`SW` internal net + `GND`
+/// external port net) extending 2–3 mm outside the tight component courtyard
+/// hull AND GND stitching vias inside the GND pour / adjacent to member pads
+/// must ALL be captured cleanly, while distant external pours & vias stay excluded.
+#[test]
+fn capture_blueprint_without_outline_captures_wide_pours_and_stitching_vias() -> Fallible {
+    use crate::layout::fill::FillCommand;
+    use crate::layout::{LayoutCommand, ViaRequest};
+    use crate::model::CopperLayer;
+    use crate::model::block::BlueprintRouteKind;
+    use crate::model::fill::{FillRegion, FillSettings, FillSpec};
+
+    let (mut engine, r1, r2) = pair()?;
+    let mut bare = engine.to_file();
+    bare.project.tracks.clear();
+    bare.project.vias.clear();
+    bare.project.fills.clear();
+
+    // Place R1 & R2 tightly at (15, 20) and (20, 20) inside the buck block;
+    // leave no explicit block.outline (empty Vec).
+    engine = Engine::from_file(bare)?;
+    let r3 = third(&mut engine)?;
+    run(&mut engine, mv(r1, [15.0, 20.0]))?;
+    run(&mut engine, mv(r2, [20.0, 20.0]))?;
+    run(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Place {
+            instance: r3,
+            position: [50.0, 20.0],
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }),
+    )?;
+
+    // Connect R2 pin 2 to R3 pin 1 via schematic wire so that net is a true
+    // external_port_net (like GND), while R1<->R2 stays strictly internal (like SW).
+    run(
+        &mut engine,
+        Operation::Schematic(SchematicCommand::Connect {
+            from: crate::Endpoint {
+                instance: r2,
+                terminal: crate::TerminalId(2),
+            }
+            .into(),
+            to: crate::Endpoint {
+                instance: r3,
+                terminal: crate::TerminalId(1),
+            }
+            .into(),
+        }),
+    )?;
+
+    let id = block(&mut engine, &[r1, r2], Some("Buck_AP63200"))?;
+    let gnd_net = engine
+        .project()
+        .net_of(crate::Endpoint {
+            instance: r2,
+            terminal: crate::TerminalId(2),
+        })
+        .map(|n| n.id)
+        .ok_or("missing r2 pin 2 net")?;
+    let sw_net = engine
+        .project()
+        .net_of(crate::Endpoint {
+            instance: r1,
+            terminal: crate::TerminalId(2),
+        })
+        .map(|n| n.id)
+        .ok_or("missing sw internal net")?;
+
+    let part = classify_block_nets(engine.project(), engine.project().block(id).ok_or("blk")?);
+    assert!(part.internal_nets.contains(&sw_net), "SW must be internal");
+    assert!(
+        part.external_port_nets.contains(&gnd_net),
+        "GND must be external port"
+    );
+
+    let r1_sw = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r1
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(sw_net)
+        })
+        .ok_or("r1 sw pad")?
+        .outline()
+        .bounds(0.0)
+        .center();
+    let r2_gnd = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r2
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(gnd_net)
+        })
+        .ok_or("r2 gnd pad")?
+        .outline()
+        .bounds(0.0)
+        .center();
+    let r3_gnd = placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            p.instance == r3
+                && pad_to_net_id(engine.project(), p.instance, &p.pad.number) == Some(gnd_net)
+        })
+        .ok_or("r3 gnd pad")?
+        .outline()
+        .bounds(0.0)
+        .center();
+
+    // Add:
+    // 1. Wide Top SW pour extending 3.0 mm below the courtyard hull (y down to 16.0).
+    // 2. Wide Top GND pour covering R2's GND pad and extending 3.0 mm above/right
+    //    (x up to 24.5, y up to 24.0) — well outside the tight courtyard hull!
+    // 3. External GND pour around R3 (must NOT be captured!).
+    let rect_outline = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        outline_from_points(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    };
+    for (name, net, outline) in [
+        (
+            "SW_POUR",
+            sw_net,
+            rect_outline(r1_sw[0] - 0.8, 16.0, 20.5, r1_sw[1] + 0.8),
+        ),
+        (
+            "GND_LOCAL",
+            gnd_net,
+            rect_outline(r2_gnd[0] - 0.8, r2_gnd[1] - 0.8, 24.5, 24.0),
+        ),
+        (
+            "GND_EXT",
+            gnd_net,
+            rect_outline(
+                r3_gnd[0] - 2.0,
+                r3_gnd[1] - 2.0,
+                r3_gnd[0] + 2.0,
+                r3_gnd[1] + 2.0,
+            ),
+        ),
+    ] {
+        run(
+            &mut engine,
+            Operation::Fill(FillCommand::Add {
+                fill: Box::new(FillSpec {
+                    name: name.into(),
+                    net: Some(net),
+                    layer: CopperLayer::Top,
+                    outline,
+                    region: FillRegion::Drawn,
+                    settings: FillSettings::default(),
+                    priority: 0,
+                }),
+            }),
+        )?;
+    }
+
+    // Add 3 stitching vias belonging to the buck block:
+    // - 2 GND stitching vias inside the wide Top GND pour (at (23.5, 23.0) and (24.0, 21.5),
+    //   both well outside the tight courtyard hull!)
+    // - 1 GND stitching via just outside R2's GND pad (at (r2_gnd.x, r2_gnd.y - 1.5))
+    // Plus 1 distant external GND via near R3 (at (48.0, 20.0)) that MUST be excluded.
+    for pos in [
+        [23.5, 23.0],
+        [24.0, 21.5],
+        [r2_gnd[0], r2_gnd[1] - 1.5],
+        [48.0, 20.0],
+    ] {
+        run(
+            &mut engine,
+            Operation::Layout(LayoutCommand::AddVia {
+                via: ViaRequest {
+                    net: gnd_net,
+                    position: pos,
+                    drill: 0.3,
+                    diameter: 0.6,
+                    span: crate::model::ViaSpan::Through,
+                    tented: false,
+                    fill: crate::model::ViaFill::None,
+                },
+            }),
+        )?;
+    }
+
+    // Confirm block.outline is empty before capture.
+    assert!(engine.project().block(id).ok_or("blk")?.outline.is_empty());
+
+    run(
+        &mut engine,
+        Operation::Block(B::CaptureBlueprint {
+            id,
+            source: Some("ap63200-default-outline".into()),
+            sync_instances: false,
+        }),
+    )?;
+
+    let bp = engine
+        .project()
+        .block(id)
+        .ok_or("blk")?
+        .blueprint
+        .as_ref()
+        .ok_or("blueprint missing")?;
+    let pours: Vec<_> = bp
+        .routes
+        .iter()
+        .filter(|r| r.kind == BlueprintRouteKind::Pour)
+        .collect();
+    assert_eq!(
+        pours.len(),
+        2,
+        "expected BOTH wide Top pours (SW + local GND) captured without manual outline, and external R3 pour excluded; got {:?}",
+        pours
+    );
+    assert_eq!(
+        bp.vias.len(),
+        3,
+        "expected ALL 3 local GND stitching vias captured (and distant external via excluded); got {:?}",
+        bp.vias
+    );
+    Ok(())
+}

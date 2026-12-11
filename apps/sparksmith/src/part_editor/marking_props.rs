@@ -365,9 +365,7 @@ pub(super) fn laid_out(
     library: &Library,
     package: &sparksmith_core::library::PackageDefinition,
 ) -> sparksmith_core::Result<marking::MarkingLayout> {
-    let region =
-        |s: &MarkingSpec| marking::surface_region(library, Some(package), s.area, &s.placement);
-    marking::layout_with(spec, inputs, &region)
+    marking::layout_on_package(library, Some(package), spec, inputs)
 }
 
 /// SVG artwork text by content hash.

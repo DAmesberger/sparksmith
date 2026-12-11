@@ -6,6 +6,7 @@ mod connectivity;
 mod copper_source;
 mod core_modules;
 mod f64_lengths;
+mod feature_audit;
 mod generators;
 mod generic_terms;
 mod help;
@@ -127,6 +128,11 @@ fn run() -> Result<()> {
         return package::run(rest);
     }
     if let Some((command, rest)) = args.split_first()
+        && command == "feature-audit"
+    {
+        return feature_audit::run(rest);
+    }
+    if let Some((command, rest)) = args.split_first()
         && command == "record-website"
     {
         return record_website::run(rest);
@@ -185,6 +191,7 @@ fn run() -> Result<()> {
             route_space::check()?;
             copper_source::check()?;
             f64_lengths::check()?;
+            feature_audit::check()?;
             licences::check()?;
             brand_crates::check()?;
             clean_room::check()?;

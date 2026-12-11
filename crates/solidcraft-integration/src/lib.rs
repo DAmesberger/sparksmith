@@ -21,6 +21,7 @@ pub mod project;
 pub mod project_preview;
 pub mod scene;
 pub mod silkscreen;
+pub mod snapshot;
 pub mod stack;
 pub mod stackup_edge;
 pub mod svg;

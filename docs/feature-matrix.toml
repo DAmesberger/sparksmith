@@ -1,0 +1,1020 @@
+# Sparksmith Master Feature Matrix — generated and verified by `cargo xtask feature-audit`.
+# Every UI command, docked panel, shipped WASM generator, FindingCode domain, and automation
+# family in the codebase is mapped to a `[[feature]]` entry below (0 orphans enforced in CI).
+
+[meta]
+schema_version = 1
+walked_ui_commands = 212
+walked_panels = 16
+walked_core_operations = 15
+walked_core_queries = 52
+walked_automation_verbs = 98
+walked_generators = 20
+walked_finding_domains = 39
+walked_guides = 36
+walked_media_shots = 17
+
+[[feature]]
+id = "welcome-and-project-files"
+title = "Welcome, Project Files, Git Folders & Crash Recovery"
+workspace = "global"
+unique_differentiator = false
+commands = [
+    "app.quit",
+    "file.clear-recent",
+    "file.new",
+    "file.open",
+    "file.open-example",
+    "file.save",
+    "file.save-as",
+    "file.save-as-folder",
+    "file.share-zip",
+    "window.close",
+]
+panels = ["files"]
+generators = []
+finding_domains = []
+automation_families = ["project"]
+guide_topic = "guides/save-recover"
+help_context_id = "panel/files"
+media_shot = "TODO:welcome-project-files"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch8-hub-coop-ai"
+
+[[feature]]
+id = "workspaces-and-navigation"
+title = "Workspaces, Project Browser, Canvas Navigation & Lists"
+workspace = "global"
+unique_differentiator = false
+commands = [
+    "list.activate",
+    "list.cursor-down",
+    "list.cursor-up",
+    "list.delete",
+    "list.down",
+    "list.end",
+    "list.escape",
+    "list.extend-down",
+    "list.extend-end",
+    "list.extend-home",
+    "list.extend-up",
+    "list.filter",
+    "list.fold",
+    "list.home",
+    "list.move-down",
+    "list.move-up",
+    "list.page-down",
+    "list.page-up",
+    "list.select-all",
+    "list.toggle",
+    "list.unfold",
+    "list.up",
+    "view.browser",
+    "view.fit",
+    "view.messages",
+    "workspace.component",
+    "workspace.pcb",
+    "workspace.schematic",
+]
+panels = [
+    "browser",
+    "messages",
+    "properties",
+]
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/moving-around"
+help_context_id = "panel/browser"
+media_shot = "view-2d"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch1-cold-open"
+
+[[feature]]
+id = "command-palette-and-shortcuts"
+title = "Command Palette & Rebindable Keyboard Shortcuts"
+workspace = "global"
+unique_differentiator = false
+commands = [
+    "app.palette",
+    "app.palette-alt",
+    "app.shortcuts",
+]
+panels = [
+    "keyboard-shortcuts",
+    "palette",
+]
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/keyboard"
+help_context_id = "panel/palette"
+media_shot = "TODO:command-palette"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = ""
+
+[[feature]]
+id = "undo-redo-and-clipboard"
+title = "Atomic Undo/Redo & Multi-Object Clipboard"
+workspace = "global"
+unique_differentiator = false
+commands = [
+    "edit.copy",
+    "edit.cut",
+    "edit.paste",
+    "edit.redo",
+    "edit.select-all",
+    "edit.undo",
+]
+panels = ["ribbon"]
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/undo"
+help_context_id = "panel/ribbon"
+media_shot = "TODO:undo-clipboard"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = ""
+
+[[feature]]
+id = "schematic-capture-and-wiring"
+title = "Schematic Capture, Wiring, Labels & Sheet Drawing"
+workspace = "schematic"
+unique_differentiator = false
+commands = [
+    "schematic.arc-corner",
+    "schematic.cancel",
+    "schematic.delete",
+    "schematic.junction",
+    "schematic.label",
+    "schematic.line",
+    "schematic.mirror",
+    "schematic.no-connect",
+    "schematic.note",
+    "schematic.place",
+    "schematic.power",
+    "schematic.rect",
+    "schematic.rotate",
+    "schematic.select",
+    "schematic.split-wire",
+    "schematic.wire",
+    "wire.arc",
+    "wire.back",
+    "wire.click",
+    "wire.end",
+    "wire.finish",
+    "wire.flip",
+]
+panels = ["schematic"]
+generators = []
+finding_domains = []
+automation_families = ["schematic"]
+guide_topic = "guides/wiring"
+help_context_id = "panel/schematic"
+media_shot = "TODO:schematic-capture"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch2-schematic-pinmux"
+
+[[feature]]
+id = "schematic-buses-and-harnesses"
+title = "Buses, Harnesses & Multi-Sheet Hierarchy"
+workspace = "schematic"
+unique_differentiator = true
+commands = [
+    "schematic.add-sheet",
+    "schematic.global-label",
+    "schematic.hierarchical-label",
+    "schematic.sheet-symbol",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/sheets"
+help_context_id = "guides/sheets"
+media_shot = "schematic-buses"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch2-schematic-pinmux"
+
+[[feature]]
+id = "schematic-annotation-and-erc"
+title = "Designator Annotation, Net Ties & Live ERC"
+workspace = "schematic"
+unique_differentiator = false
+commands = ["schematic.annotate"]
+panels = []
+generators = []
+finding_domains = [
+    "erc",
+    "instance",
+    "tie",
+]
+automation_families = []
+guide_topic = "guides/issues"
+help_context_id = "guides/issues"
+media_shot = "TODO:schematic-erc"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch2-schematic-pinmux"
+
+[[feature]]
+id = "schematic-pdf-printing"
+title = "Vector Schematic PDF Printing & Title Blocks"
+workspace = "schematic"
+unique_differentiator = false
+commands = ["file.export-schematic-pdf"]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/schematic-pdf"
+help_context_id = "guides/schematic-pdf"
+media_shot = "TODO:schematic-pdf"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = ""
+
+[[feature]]
+id = "pin-mux-and-rhai-rules"
+title = "CubeMX-Style Pin-Mux Solver & Rhai Pin Rules"
+workspace = "schematic"
+unique_differentiator = true
+commands = []
+panels = []
+generators = []
+finding_domains = [
+    "config",
+    "function",
+    "resource",
+    "rule",
+]
+automation_families = []
+guide_topic = "TODO:guides/pin-mux"
+help_context_id = "panel/pin-mux"
+media_shot = "TODO:pin-mux-solver"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch2-schematic-pinmux"
+
+[[feature]]
+id = "issues-panel-and-waivers"
+title = "Live Issues Panel, Fix Cards & Audited Waivers"
+workspace = "global"
+unique_differentiator = true
+commands = ["view.issues"]
+panels = ["issues"]
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/waivers"
+help_context_id = "panel/issues"
+media_shot = "TODO:issues-waivers"
+qa_shard = "shard-1"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "part-editor-symbol-and-properties"
+title = "Component Editor: Symbol Drawing, Fields & Part Resolution"
+workspace = "component"
+unique_differentiator = true
+commands = [
+    "component.back",
+    "component.forward",
+    "component.new",
+    "component.open",
+    "component.publish",
+    "schematic.resolve",
+    "symbol.cancel",
+    "symbol.finish",
+    "symbol.repeat",
+]
+panels = ["component"]
+generators = []
+finding_domains = [
+    "asset",
+    "component",
+    "definition",
+    "field",
+    "graphic",
+    "part",
+    "symbol",
+]
+automation_families = ["library"]
+guide_topic = "guides/own-part"
+help_context_id = "panel/component"
+media_shot = "datasheet-to-part"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "part-editor-footprint-and-sketch"
+title = "Component Editor: Parametric Footprint Sketch & Pad Layout"
+workspace = "component"
+unique_differentiator = true
+commands = [
+    "footprint.cancel",
+    "footprint.delete",
+    "footprint.layer",
+    "footprint.repeat",
+    "footprint.turn",
+]
+panels = []
+generators = []
+finding_domains = [
+    "footprint",
+    "part_file",
+]
+automation_families = []
+guide_topic = "guides/parameters"
+help_context_id = "guides/parameters"
+media_shot = "TODO:footprint-sketch"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "part-editor-pinout-and-mapping"
+title = "Component Editor: Pinout Tables, Terminal Binding & Peripherals"
+workspace = "component"
+unique_differentiator = true
+commands = []
+panels = []
+generators = []
+finding_domains = [
+    "binding",
+    "package_row",
+    "pinout",
+]
+automation_families = []
+guide_topic = "TODO:guides/pinout-editor"
+help_context_id = "panel/component"
+media_shot = "datasheet-to-part"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "generators-ic-and-discrete"
+title = "Sandboxed WASM Generators: ICs, Passives & Power Packages"
+workspace = "component"
+unique_differentiator = true
+commands = []
+panels = []
+generators = [
+    "chip",
+    "electrolytic",
+    "grid",
+    "gull-wing",
+    "module",
+    "molded",
+    "no-lead",
+    "power-inductor",
+    "tabbed",
+    "tht",
+]
+finding_domains = []
+automation_families = []
+guide_topic = "TODO:guides/generators-ic"
+help_context_id = "panel/component"
+media_shot = "TODO:generators-ic-showcase"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "generators-connectors-and-hardware"
+title = "Sandboxed WASM Generators: Connectors, Switches & Board Hardware"
+workspace = "component"
+unique_differentiator = true
+commands = []
+panels = []
+generators = [
+    "board-to-board",
+    "buzzer",
+    "fiducial",
+    "header",
+    "microsd",
+    "reed",
+    "standoff",
+    "tactile",
+    "tie",
+    "wire-to-board",
+]
+finding_domains = []
+automation_families = []
+guide_topic = "TODO:guides/generators-connectors"
+help_context_id = "panel/component"
+media_shot = "TODO:generators-connectors-showcase"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "marking-3d-and-body-checks"
+title = "Photorealistic 3D Top/Cylindrical Markings, QR/SVG & check-bodies"
+workspace = "component"
+unique_differentiator = true
+commands = []
+panels = []
+generators = []
+finding_domains = [
+    "marking",
+    "model",
+    "package",
+]
+automation_families = []
+guide_topic = "TODO:guides/markings-3d"
+help_context_id = "panel/model-3d"
+media_shot = "visual-3d-review"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch6-parts-generators-markings"
+
+[[feature]]
+id = "library-sources-and-catalog"
+title = "Local Library Sources, Catalog Search & Versioned Updates"
+workspace = "global"
+unique_differentiator = false
+commands = ["library.sources"]
+panels = ["libraries"]
+generators = []
+finding_domains = ["library"]
+automation_families = []
+guide_topic = "guides/libraries"
+help_context_id = "panel/libraries"
+media_shot = "TODO:library-sources"
+qa_shard = "shard-2"
+qa_status = "pending"
+youtube_chapter = "ch8-hub-coop-ai"
+
+[[feature]]
+id = "update-pcb-and-placement"
+title = "Update PCB from Schematic, Placement & Parts/Vias Table"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "pcb.cancel",
+    "pcb.delete",
+    "pcb.layout",
+    "pcb.place",
+    "pcb.rotate",
+    "pcb.select",
+    "pcb.update",
+    "view.parts",
+]
+panels = ["layout"]
+generators = []
+finding_domains = []
+automation_families = ["layout"]
+guide_topic = "guides/update-pcb"
+help_context_id = "panel/layout"
+media_shot = "gpu-placement"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = "ch4-board-sketch-floorplan"
+
+[[feature]]
+id = "pcb-arrange-and-alignment"
+title = "Align, Distribute & Precision Board Arrangement"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "pcb.align-bottom",
+    "pcb.align-centres-x",
+    "pcb.align-centres-y",
+    "pcb.align-left",
+    "pcb.align-right",
+    "pcb.align-top",
+    "pcb.distribute-x",
+    "pcb.distribute-y",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/arrange"
+help_context_id = "guides/arrange"
+media_shot = "TODO:pcb-arrange"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = ""
+
+[[feature]]
+id = "layout-blocks-and-blueprints"
+title = "Smart Parametric Blueprints & Reusable Layout Blocks"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.block-detail",
+    "pcb.make-block",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = ["block"]
+guide_topic = "guides/blocks"
+help_context_id = "guides/blocks"
+media_shot = "TODO:smart-blueprints"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = "ch3-blueprints-rhai"
+
+[[feature]]
+id = "floorplan-zones-and-corridors"
+title = "Live Floorplan Zones, Corridors & Color Modes"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.floorplan",
+    "pcb.floorplan-color-mode",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = ["plan"]
+guide_topic = "TODO:guides/floorplan"
+help_context_id = "panel/layout"
+media_shot = "floorplan-live"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = "ch4-board-sketch-floorplan"
+
+[[feature]]
+id = "parametric-board-shape-sketch"
+title = "Parametric SolidCraft Board Shape Sketch & Cutouts"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.board-shape",
+    "shape.cancel",
+    "shape.construction",
+    "shape.delete",
+    "shape.finish",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/board-shape"
+help_context_id = "guides/board-shape"
+media_shot = "parametric-pcb"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = "ch4-board-sketch-floorplan"
+
+[[feature]]
+id = "board-dimensions-and-3d-parts"
+title = "Live Parametric 2D/3D Dimensions & 3D Mechanical Parts"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.dimension",
+    "pcb.dimension-cancel",
+    "pcb.dimension-delete",
+    "pcb.place-part",
+]
+panels = []
+generators = []
+finding_domains = [
+    "layout",
+    "reference",
+]
+automation_families = []
+guide_topic = "guides/dimensions"
+help_context_id = "guides/dimensions"
+media_shot = "dimension-3d"
+qa_shard = "shard-3"
+qa_status = "pending"
+youtube_chapter = "ch4-board-sketch-floorplan"
+
+[[feature]]
+id = "manual-routing-and-shove"
+title = "Manual 45° Push-and-Shove Routing & Track Widths"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.route",
+    "route.back",
+    "route.click",
+    "route.end",
+    "route.finish",
+    "route.flip",
+    "route.pair",
+    "route.posture",
+    "route.router-mode-next",
+    "route.router-mode-previous",
+    "route.via-next",
+    "route.via-previous",
+    "route.via-size-next",
+    "route.via-size-previous",
+    "route.width-next",
+    "route.width-previous",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/routing"
+help_context_id = "guides/routing"
+media_shot = "sparkroute-shove"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "vias-and-fanout"
+title = "Via Placement, Via Types & Automatic SMD/BGA Fanout"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "pcb.fanout",
+    "pcb.via",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/via-types"
+help_context_id = "guides/via-types"
+media_shot = "ten-k-vias-3d"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "high-speed-pairs-and-tuning"
+title = "Differential Pairs, Controlled Impedance & Length Tuning"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.high-speed",
+    "pcb.tune",
+    "pcb.tune-pairs",
+    "tune.amplitude-down",
+    "tune.amplitude-up",
+    "tune.click",
+    "tune.flip",
+    "tune.spacing-narrower",
+    "tune.spacing-wider",
+    "tune.style",
+]
+panels = []
+generators = []
+finding_domains = [
+    "impedance",
+    "length",
+    "pair",
+    "reference_plane",
+]
+automation_families = []
+guide_topic = "guides/pairs"
+help_context_id = "guides/pairs"
+media_shot = "TODO:diff-pair-tuning"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "autorouter-and-stuck-route"
+title = "Strict DRC-Clean Autorouter & Stuck-Route Diagnostics"
+workspace = "pcb"
+unique_differentiator = true
+commands = [
+    "pcb.autoroute",
+    "pcb.report-stuck-route",
+    "pcb.unroute-board",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "TODO:guides/autorouter"
+help_context_id = "panel/layout"
+media_shot = "guided-build"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "copper-fills-and-keepouts"
+title = "Copper Fills/Pours, Thermal Reliefs & Keepout Zones"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "fill.arc",
+    "fill.back",
+    "fill.close",
+    "fill.drop",
+    "pcb.fill",
+    "pcb.keepout",
+    "pcb.refill",
+]
+panels = []
+generators = []
+finding_domains = [
+    "fill",
+    "keepout",
+]
+automation_families = []
+guide_topic = "guides/fills"
+help_context_id = "guides/fills"
+media_shot = "TODO:copper-fills"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "board-silkscreen-and-text"
+title = "Board Silkscreen, Legend & TrueType Board Text"
+workspace = "pcb"
+unique_differentiator = false
+commands = ["pcb.text"]
+panels = []
+generators = []
+finding_domains = ["text"]
+automation_families = []
+guide_topic = "guides/board-text"
+help_context_id = "guides/board-text"
+media_shot = "TODO:board-text"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = ""
+
+[[feature]]
+id = "pcb-layer-view-and-focus"
+title = "Copper Layer Switching, Layer Focus & Net Highlighting"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "pcb.airwires",
+    "pcb.from-bottom",
+    "pcb.highlight-net",
+    "pcb.layer-1",
+    "pcb.layer-10",
+    "pcb.layer-2",
+    "pcb.layer-3",
+    "pcb.layer-4",
+    "pcb.layer-5",
+    "pcb.layer-6",
+    "pcb.layer-7",
+    "pcb.layer-8",
+    "pcb.layer-9",
+    "pcb.layer-focus",
+    "pcb.layer.assembly",
+    "pcb.layer.components",
+    "pcb.layer.copper-*",
+    "pcb.layer.courtyard",
+    "pcb.layer.holes",
+    "pcb.layer.silk-bottom",
+    "pcb.layer.silk-top",
+    "pcb.layer.vias",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/layer-view"
+help_context_id = "guides/layer-view"
+media_shot = "view-2d"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "design-rules-and-net-classes"
+title = "Design Rules, Fab Profiles, Stackups & Net Classes"
+workspace = "pcb"
+unique_differentiator = false
+commands = [
+    "pcb.net-classes",
+    "pcb.rules",
+    "pcb.stackup",
+]
+panels = []
+generators = []
+finding_domains = ["board"]
+automation_families = ["rules"]
+guide_topic = "guides/stackups"
+help_context_id = "guides/fab-profiles"
+media_shot = "TODO:rules-and-stackup"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch5-routing-autorouter"
+
+[[feature]]
+id = "pcb-3d-viewport-and-peel"
+title = "Photorealistic 3D Viewport, Layer Peel & Follow-Net X-Ray"
+workspace = "pcb-3d"
+unique_differentiator = true
+commands = [
+    "pcb.3d",
+    "pcb.toggle-3d",
+    "view.back",
+    "view.bottom",
+    "view.follow-net",
+    "view.front",
+    "view.iso",
+    "view.left",
+    "view.look",
+    "view.right",
+    "view.selection",
+    "view.top",
+]
+panels = ["model-3d"]
+generators = []
+finding_domains = []
+automation_families = ["view"]
+guide_topic = "guides/view-3d"
+help_context_id = "panel/model-3d"
+media_shot = "view-peel"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch1-cold-open"
+
+[[feature]]
+id = "pdn-3d-heatmap"
+title = "Live 3D Power Distribution Network (PDN) IR-Drop Heatmap"
+workspace = "pcb-3d"
+unique_differentiator = true
+commands = ["pcb.pdn-heatmap"]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "TODO:guides/pdn-heatmap"
+help_context_id = "panel/model-3d"
+media_shot = "TODO:pdn-heatmap-3d"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch1-cold-open"
+
+[[feature]]
+id = "assembly-variants-and-bom"
+title = "Assembly Variants (DNP/Substitutes) & Supply-Chain BOM"
+workspace = "pcb"
+unique_differentiator = true
+commands = ["pcb.variants"]
+panels = []
+generators = []
+finding_domains = [
+    "purchasing",
+    "variant",
+]
+automation_families = ["bom"]
+guide_topic = "guides/variants"
+help_context_id = "guides/variants"
+media_shot = "TODO:assembly-variants"
+qa_shard = "shard-4"
+qa_status = "pending"
+youtube_chapter = "ch7-manufacturing-variants"
+
+[[feature]]
+id = "production-odb-and-gerbers"
+title = "Production Files: ODB++ v8.1, Gerbers, Drill & Fab PDFs"
+workspace = "pcb"
+unique_differentiator = true
+commands = ["pcb.production"]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/fab-output"
+help_context_id = "guides/fab-output"
+media_shot = "production-odb"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch7-manufacturing-variants"
+
+[[feature]]
+id = "solidcraft-3d-export-and-assembly"
+title = "Native Parametric SolidCraft 3D Export & Linked Assemblies"
+workspace = "pcb-3d"
+unique_differentiator = true
+commands = ["file.export"]
+panels = []
+generators = []
+finding_domains = [
+    "assembly",
+    "interface",
+]
+automation_families = [
+    "assembly",
+    "interface",
+]
+guide_topic = "guides/export-disabled"
+help_context_id = "guides/export-disabled"
+media_shot = "view-3d"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch7-manufacturing-variants"
+
+[[feature]]
+id = "firmware-pinmap-export"
+title = "Firmware Pinmap Export (C Header, Rust Consts, Zephyr DTSI)"
+workspace = "global"
+unique_differentiator = true
+commands = ["file.export-firmware"]
+panels = []
+generators = []
+finding_domains = []
+automation_families = ["firmware"]
+guide_topic = "TODO:guides/firmware-export"
+help_context_id = "guides/automation"
+media_shot = "TODO:firmware-pinmap"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch7-manufacturing-variants"
+
+[[feature]]
+id = "kicad-import-and-hardware-diff"
+title = "KiCad Project Import & Visual Hardware Diff"
+workspace = "global"
+unique_differentiator = true
+commands = [
+    "file.import-kicad",
+    "project.compare",
+]
+panels = []
+generators = []
+finding_domains = ["import"]
+automation_families = ["kicad"]
+guide_topic = "TODO:guides/kicad-import"
+help_context_id = "panel/files"
+media_shot = "kicad-import"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch8-hub-coop-ai"
+
+[[feature]]
+id = "hub-sync-and-part-publishing"
+title = "Optional Hub 2.0: E2EE Project Sync, Co-op & Part Publishing"
+workspace = "global"
+unique_differentiator = true
+commands = [
+    "part.publish-hub",
+    "project.sync",
+]
+panels = []
+generators = []
+finding_domains = []
+automation_families = []
+guide_topic = "guides/project-sync"
+help_context_id = "guides/project-sync"
+media_shot = "hub-coop-programs"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch8-hub-coop-ai"
+
+[[feature]]
+id = "ai-assistant-and-mcp"
+title = "Optional Local/BYOK/EU-Sovereign AI Assistant & Live MCP"
+workspace = "global"
+unique_differentiator = true
+commands = [
+    "app.connect-assistants",
+    "assistant.toggle",
+]
+panels = ["assistant"]
+generators = []
+finding_domains = []
+automation_families = ["assist"]
+guide_topic = "guides/ai-setup"
+help_context_id = "panel/assistant"
+media_shot = "TODO:ai-assistant-mcp"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch8-hub-coop-ai"
+
+[[feature]]
+id = "settings-units-and-updates"
+title = "Settings, Units, Offline Help (F1) & Signed Auto-Updates"
+workspace = "global"
+unique_differentiator = false
+commands = [
+    "app.check-updates",
+    "app.help",
+    "app.settings",
+    "help.back",
+    "help.forward",
+]
+panels = [
+    "help",
+    "settings",
+]
+generators = []
+finding_domains = ["quantity_kind"]
+automation_families = ["help"]
+guide_topic = "guides/units"
+help_context_id = "panel/settings"
+media_shot = "TODO:settings-and-help"
+qa_shard = "shard-5"
+qa_status = "pending"
+youtube_chapter = "ch9-outro"
