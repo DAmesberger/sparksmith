@@ -11056,6 +11056,7 @@ dependencies = [
  "sparksmith-update",
  "syn 2.0.119",
  "tempfile",
+ "tiny-skia",
  "zip",
 ]
 

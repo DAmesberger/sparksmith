@@ -1,0 +1,3252 @@
+//! `cargo xtask route-grade`: deterministic two-tier PCB routing craftsmanship
+//! grader and 6-panel forensic copper PNG renderer.
+//!
+//! Usage:
+//! ```text
+//! cargo xtask route-grade <board.sparksmith|board.kicad_pcb>
+//!     [--out-dir <dir>]
+//!     [--json <path>]
+//!     [--reroute]
+//!     [--save-import <path.sparksmith>]
+//!     [--save-rerouted <path.sparksmith>]
+//!     [--profile <id>]
+//!     [--strict-exit]
+//! ```
+//!
+//! Tier 1 computes zero-overfitting geometric and electrical craftsmanship
+//! metrics against strict DRC (`issues::report_on` with `IssueArea::Board`) and
+//! `CopperGraph`. Tier 2 renders a crisp 6-panel forensic copper PNG matching
+//! `sparkroute-learn/grading/rubric.md` v2 so visual flaws (via spam, plane
+//! cuts, micro-jogs, split diff pairs, detours, DRC hotspots) jump out
+//! immediately.
+use crate::{Result, root};
+use serde::Serialize;
+use sparksmith_core::diagnostics::{FindingCode, ObjectRef, Severity};
+use sparksmith_core::format::{EditorFile, FILE_VERSION};
+use sparksmith_core::geometry::{Bounds, Point, Shape, polygon_contains, segment_distance};
+use sparksmith_core::ids::Id;
+use sparksmith_core::issues::{self, IssueArea, IssueReport, IssueScope};
+use sparksmith_core::layout::autoroute::board::plan_autoroute;
+use sparksmith_core::layout::autoroute::global::AutorouteBrief;
+use sparksmith_core::layout::autoroute::profile::RoutingProfile;
+use sparksmith_core::layout::autoroute::synth::apply_plan_to_clone;
+use sparksmith_core::layout::connectivity::CopperGraph;
+use sparksmith_core::layout::fill::{FILL_CHORD_MM, FillCache, compute_stale};
+use sparksmith_core::layout::{
+    BoardDrawing, CheckSettings, PlacedGraphic, PlacedItem, PlacedPad, WorldPad, placed_graphics,
+    placed_pads,
+};
+use sparksmith_core::library::Drafts;
+use sparksmith_core::model::fill::FillRegion;
+use sparksmith_core::model::{CopperLayer, Project, Track, Via};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
+    Transform,
+};
+
+// ---------------------------------------------------------------------------
+// Public CLI entry point
+// ---------------------------------------------------------------------------
+
+struct CliOptions {
+    input: PathBuf,
+    out_dir: Option<PathBuf>,
+    json_path: Option<PathBuf>,
+    reroute: bool,
+    save_import: Option<PathBuf>,
+    save_rerouted: Option<PathBuf>,
+    profile: Option<String>,
+    strict_exit: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<CliOptions> {
+    let mut input: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut json_path: Option<PathBuf> = None;
+    let mut reroute = false;
+    let mut save_import: Option<PathBuf> = None;
+    let mut save_rerouted: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut strict_exit = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out-dir" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--out-dir requires a directory path")?,
+                ));
+            }
+            "--json" => {
+                i += 1;
+                json_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--json requires a file path")?,
+                ));
+            }
+            "--reroute" => {
+                reroute = true;
+            }
+            "--save-import" => {
+                i += 1;
+                save_import = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--save-import requires a .sparksmith path")?,
+                ));
+            }
+            "--save-rerouted" => {
+                i += 1;
+                save_rerouted = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--save-rerouted requires a .sparksmith path")?,
+                ));
+            }
+            "--profile" => {
+                i += 1;
+                profile = Some(
+                    args.get(i)
+                        .ok_or("--profile requires a profile id")?
+                        .clone(),
+                );
+            }
+            "--strict-exit" => {
+                strict_exit = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown route-grade flag '{other}'; usage: cargo xtask route-grade \
+                     <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] \
+                     [--reroute] [--save-import PATH] [--save-rerouted PATH] \
+                     [--profile ID] [--strict-exit]"
+                )
+                .into());
+            }
+            pos => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra argument '{pos}'").into());
+                }
+                input = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or(
+        "usage: cargo xtask route-grade <board.sparksmith|board.kicad_pcb> \
+         [--out-dir DIR] [--json PATH] [--reroute] [--save-import PATH] \
+         [--save-rerouted PATH] [--profile ID] [--strict-exit]",
+    )?;
+
+    Ok(CliOptions {
+        input,
+        out_dir,
+        json_path,
+        reroute,
+        save_import,
+        save_rerouted,
+        profile,
+        strict_exit,
+    })
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let opts = parse_args(args)?;
+    let board_name = opts
+        .input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("board")
+        .to_owned();
+
+    let (mut original_project, import_note) = load_board(&opts.input, opts.profile.as_deref())?;
+    recompute_stale_fills(&mut original_project);
+
+    if let Some(ref save_path) = opts.save_import {
+        save_project_file(save_path, &original_project)?;
+    }
+
+    let original_eval = evaluate_board(&original_project, &board_name);
+
+    if let Some(ref dir) = opts.out_dir {
+        std::fs::create_dir_all(dir)?;
+        let png_name = if opts.reroute {
+            "original-forensic-6panel.png"
+        } else {
+            "forensic-6panel.png"
+        };
+        let png_path = dir.join(png_name);
+        render_forensic_6panel(&original_project, &original_eval, &png_path)?;
+    }
+
+    if !opts.reroute {
+        print_report(&original_eval.report, import_note.as_deref());
+        if let Some(ref json_path) = opts.json_path {
+            write_json(json_path, &original_eval.report)?;
+        }
+        if opts.strict_exit && !original_eval.report.pass {
+            return Err(format!(
+                "route-grade hard gate failed: {}",
+                original_eval.report.fail_reasons.join("; ")
+            )
+            .into());
+        }
+        return Ok(());
+    }
+
+    // --reroute mode: strip copper on a copy, run SparkRoute headless, refill
+    // stale pours, and grade side-by-side.
+    let t0 = Instant::now();
+    let (rerouted_project, route_summary) = strip_and_reroute(&original_project)?;
+    let reroute_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(ref save_path) = opts.save_rerouted {
+        save_project_file(save_path, &rerouted_project)?;
+    }
+
+    let rerouted_name = format!("{board_name} [rerouted]");
+    let rerouted_eval = evaluate_board(&rerouted_project, &rerouted_name);
+
+    if let Some(ref dir) = opts.out_dir {
+        let png_path = dir.join("rerouted-forensic-6panel.png");
+        render_forensic_6panel(&rerouted_project, &rerouted_eval, &png_path)?;
+    }
+
+    let comparison = ComparisonReport {
+        board: board_name,
+        import_note: import_note.clone(),
+        reroute_ms: round2(reroute_ms),
+        autoroute_summary: route_summary,
+        original: original_eval.report.clone(),
+        rerouted: rerouted_eval.report.clone(),
+    };
+
+    print_comparison(&comparison);
+    if let Some(ref json_path) = opts.json_path {
+        write_json(json_path, &comparison)?;
+    }
+
+    if opts.strict_exit && !comparison.rerouted.pass {
+        return Err(format!(
+            "route-grade rerouted hard gate failed: {}",
+            comparison.rerouted.fail_reasons.join("; ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Project loading, KiCad import & headless rerouting
+// ---------------------------------------------------------------------------
+
+fn load_board(path: &Path, profile_override: Option<&str>) -> Result<(Project, Option<String>)> {
+    let is_kicad = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb"));
+    if !is_kicad {
+        let file = sparksmith_io::read_project(path)?;
+        return Ok((file.project, None));
+    }
+
+    let bytes = std::fs::read(path)?;
+    let mut probe_report = sparksmith_kicad::Report::default();
+    let probe = sparksmith_kicad::board::read(&bytes, &mut probe_report)?;
+    let copper_count = probe.copper.len();
+
+    let profile_id = profile_override.unwrap_or(if copper_count <= 2 {
+        "jlcpcb-2-layer"
+    } else {
+        "jlcpcb-4-layer"
+    });
+    let defaults = sparksmith_io::new_project::shipped()?;
+    let profile = sparksmith_io::rule_profiles::for_new_board_from_env(Some(profile_id))?;
+
+    let kicad_pro = path.with_extension("kicad_pro");
+    let pro_bytes = kicad_pro
+        .is_file()
+        .then(|| std::fs::read(&kicad_pro))
+        .transpose()?;
+    let schematic = sparksmith_io::kicad_files::schematic_files(path)?;
+
+    let imported = sparksmith_kicad::import(
+        &bytes,
+        &sparksmith_kicad::Setup {
+            board: &defaults.board,
+            presets: &defaults.presets,
+            profile: Some(&profile),
+            evaluators: kicad_evaluators(),
+            project_file: pro_bytes.as_deref(),
+            schematic: schematic.as_ref().map(|(root_s, files)| {
+                sparksmith_kicad::schematic::SchematicFiles {
+                    root: root_s,
+                    files,
+                }
+            }),
+        },
+    )?;
+
+    let c = &imported.report.counts;
+    let note = format!(
+        "kicad import ({profile_id}): {} layers, {} footprints, {} tracks, {} vias, {} fills",
+        c.copper_layers, c.footprints, c.tracks, c.vias, c.fills
+    );
+    Ok((imported.engine.project().clone(), Some(note)))
+}
+
+#[cfg(feature = "sketch")]
+fn kicad_evaluators() -> sparksmith_core::Evaluators<'static> {
+    sparksmith_core::Evaluators {
+        footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+        board: Some(&sparksmith_solidcraft::board::SketchBoardEvaluator),
+    }
+}
+
+#[cfg(not(feature = "sketch"))]
+fn kicad_evaluators() -> sparksmith_core::Evaluators<'static> {
+    sparksmith_core::Evaluators::default()
+}
+
+fn save_project_file(path: &Path, project: &Project) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = EditorFile {
+        version: FILE_VERSION,
+        project: project.clone(),
+        drafts: Drafts::default(),
+    };
+    sparksmith_io::write_project(path, &file)?;
+    Ok(())
+}
+
+fn recompute_stale_fills(project: &mut Project) {
+    if project.fills.is_empty() {
+        return;
+    }
+    let mut cache = FillCache::default();
+    if let Ok(computed) = compute_stale(project, &mut cache) {
+        for (fill_id, copper) in computed {
+            if let Some(fill) = project.fills.iter_mut().find(|f| f.id == fill_id) {
+                fill.computed = Some(copper);
+            }
+        }
+    }
+}
+
+fn load_routing_profile() -> Result<RoutingProfile> {
+    let path = root()?.join("library/routing/default.json");
+    if path.is_file() {
+        let raw = std::fs::read_to_string(&path)?;
+        Ok(serde_json::from_str(&raw)?)
+    } else {
+        Ok(RoutingProfile::default())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AutorouteSummary {
+    pub nets_routed: usize,
+    pub nets_total: usize,
+    pub tracks_added: usize,
+    pub vias_added: usize,
+    pub open_connections: usize,
+    pub status: String,
+}
+
+fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> {
+    let mut stripped = original.clone();
+    stripped.tracks.clear();
+    stripped.vias.clear();
+    for fill in &mut stripped.fills {
+        fill.computed = None;
+    }
+
+    let profile = load_routing_profile()?;
+    let brief = AutorouteBrief::default();
+    let plan = plan_autoroute(&stripped, &brief, &profile)?;
+    let mut routed = apply_plan_to_clone(&stripped, &plan);
+    recompute_stale_fills(&mut routed);
+
+    let summary = AutorouteSummary {
+        nets_routed: plan.report.nets_routed,
+        nets_total: plan.report.nets_total,
+        tracks_added: plan.edits.add.len(),
+        vias_added: plan.edits.vias.len(),
+        open_connections: plan.report.open_connections,
+        status: if plan.report.clean_pass {
+            "clean_pass".into()
+        } else {
+            format!(
+                "open={} drc_new={}",
+                plan.report.open_connections,
+                plan.report.findings_new.len()
+            )
+        },
+    };
+    Ok((routed, summary))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(value)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1: Deterministic Craftsmanship Metrics
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetOffender {
+    pub net_id: u64,
+    pub net_name: String,
+    pub detour_ratio: f64,
+    pub routed_mm: f64,
+    pub manhattan_mst_mm: f64,
+    pub vias: usize,
+    pub segments: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RouteGradeReport {
+    pub board: String,
+    pub verdict: String,
+    pub pass: bool,
+    pub fail_reasons: Vec<String>,
+    pub copper_layers: usize,
+    pub board_width_mm: f64,
+    pub board_height_mm: f64,
+    pub components: usize,
+    pub pads_total: usize,
+
+    // Strict DRC & Connectivity
+    pub drc_errors: usize,
+    pub drc_error_rows: usize,
+    pub drc_warnings: usize,
+    pub drc_errors_by_code: BTreeMap<String, usize>,
+    pub open_nets: usize,
+    pub open_connections: usize,
+    pub total_multi_pad_nets: usize,
+    pub routed_net_pct: f64,
+
+    // Vias & Layer Discipline
+    pub vias_total: usize,
+    pub vias_per_net: f64,
+    pub unnecessary_via_pairs: usize,
+
+    // Path Directness & Geometry Craftsmanship
+    pub detour_ratio_p50: f64,
+    pub detour_ratio_p95: f64,
+    pub detour_ratio_max: f64,
+    pub segments_total: usize,
+    pub segments_per_connection: f64,
+    pub micro_jog_count: usize,
+    pub micro_jog_pct: f64,
+    pub bends_total: usize,
+    pub bends_per_net: f64,
+    pub non_45_segments: usize,
+    pub acute_angles: usize,
+    pub dangling_stubs: usize,
+
+    // High-Speed / Diff-Pair Discipline
+    pub diff_pair_count: usize,
+    pub diff_pair_uncoupled_violations: usize,
+    pub diff_pair_skew_violations: usize,
+    pub diff_pair_gap_violations: usize,
+
+    // Power & Plane Integrity
+    pub plane_net_pads: usize,
+    pub power_plane_short_stitch_pct: f64,
+    pub plane_signal_cut_segments: usize,
+    pub plane_signal_cut_mm: f64,
+
+    // Worst offenders (used by Tier 2 zoom panels & diagnostics)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_detour_net: Option<NetOffender>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_via_net: Option<NetOffender>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ComparisonReport {
+    pub board: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_note: Option<String>,
+    pub reroute_ms: f64,
+    pub autoroute_summary: AutorouteSummary,
+    pub original: RouteGradeReport,
+    pub rerouted: RouteGradeReport,
+}
+
+/// Internal evaluation bundle keeping spatial hotspots for the Tier 2 renderer.
+pub struct EvaluatedBoard {
+    pub report: RouteGradeReport,
+    pub drc_hotspots: Vec<Point>,
+    pub worst_offender_net_id: Option<Id>,
+    pub diff_pair_net_ids: BTreeSet<Id>,
+}
+
+/// Public deterministic evaluator callable from unit tests.
+#[cfg(test)]
+pub fn grade_project(project: &Project, board_name: &str) -> RouteGradeReport {
+    evaluate_board(project, board_name).report
+}
+
+type SnappedPt = (i64, i64);
+type LayerAdj = BTreeMap<(CopperLayer, SnappedPt), Vec<(SnappedPt, f64)>>;
+type TrackAdj = BTreeMap<SnappedPt, Vec<(SnappedPt, f64, f64)>>;
+
+pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
+    let graph = CopperGraph::of(project);
+    let pads = graph.pads();
+    let layers = project.stackup.layers();
+    let board_bounds = board_outer_bounds(project);
+    let board_width_mm = (board_bounds.max[0] - board_bounds.min[0]).max(0.0);
+    let board_height_mm = (board_bounds.max[1] - board_bounds.min[1]).max(0.0);
+    let board_area_mm2 = (board_width_mm * board_height_mm).max(1.0);
+
+    // 1. Strict DRC via issues::report_on (Board area) — never downgrades errors.
+    let issue_report = issues::report_on(
+        project,
+        &Drafts::default(),
+        &IssueScope::Area {
+            area: IssueArea::Board,
+        },
+        &graph,
+        &CheckSettings::default(),
+    )
+    .unwrap_or_default();
+
+    let (
+        drc_errors,
+        drc_error_rows,
+        drc_warnings,
+        drc_errors_by_code,
+        diff_pair_uncoupled_violations,
+        diff_pair_skew_violations,
+        diff_pair_gap_violations,
+        drc_acute_count,
+        drc_hotspots,
+    ) = summarize_drc(project, pads, &issue_report);
+
+    // 2. Connectivity & Open Nets
+    let airwires = graph.airwires();
+    let open_connections = airwires.len();
+    let mut open_net_ids: BTreeSet<Id> = BTreeSet::new();
+    for (a, _) in &airwires {
+        open_net_ids.insert(a.net);
+    }
+    let open_nets = open_net_ids.len();
+
+    let mut pads_by_net: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+    for p in pads {
+        pads_by_net.entry(p.net).or_default().push(p);
+    }
+    let multi_pad_nets: BTreeSet<Id> = pads_by_net
+        .iter()
+        .filter(|(_, ps)| ps.len() >= 2)
+        .map(|(&id, _)| id)
+        .collect();
+    let total_multi_pad_nets = multi_pad_nets.len();
+    let routed_nets = total_multi_pad_nets.saturating_sub(open_nets);
+    let routed_net_pct = if total_multi_pad_nets == 0 {
+        100.0
+    } else {
+        100.0 * (routed_nets as f64) / (total_multi_pad_nets as f64)
+    };
+    let total_connections: usize = pads_by_net
+        .values()
+        .map(|ps| ps.len().saturating_sub(1))
+        .sum();
+
+    // 3. Identify Plane Fills & Plane Nets
+    let plane_fills = collect_plane_fills(project, board_area_mm2);
+    let plane_nets: BTreeSet<Id> = plane_fills.iter().map(|pf| pf.net).collect();
+
+    // 4. Signal tracks cutting through inner reference planes
+    let (plane_signal_cut_segments, plane_signal_cut_mm) =
+        compute_plane_signal_cuts(project, &plane_fills);
+
+    // 5. Power/plane short-stitch percentage
+    let (plane_net_pads, power_plane_short_stitch_pct) =
+        compute_plane_short_stitch_pct(project, pads, &plane_fills, &layers);
+
+    // 6. Track geometry craftsmanship: micro-jogs, bends, non-45°, acute angles
+    let (micro_jog_count, bends_total, non_45_segments, geom_acute_angles) =
+        compute_track_geometry_metrics(project, pads);
+    let acute_angles = geom_acute_angles.max(drc_acute_count);
+
+    let segments_total = project.tracks.len();
+    let micro_jog_pct = if segments_total == 0 {
+        0.0
+    } else {
+        100.0 * (micro_jog_count as f64) / (segments_total as f64)
+    };
+    let routed_multi_denom = routed_nets.max(1) as f64;
+    let bends_per_net = bends_total as f64 / routed_multi_denom;
+    let segments_per_connection = segments_total as f64 / total_connections.max(1) as f64;
+
+    // 7. Vias & Unnecessary Via Pairs
+    let vias_total = project.vias.len();
+    let vias_per_net = vias_total as f64 / total_multi_pad_nets.max(1) as f64;
+    let unnecessary_via_pairs = compute_unnecessary_via_pairs(project, pads, &plane_nets, &layers);
+
+    // 8. Dangling stubs from CopperGraph
+    let dangling_stubs = graph.stubs().len();
+
+    // 9. Detour ratios across routed signal (non-plane) nets
+    let (detour_ratio_p50, detour_ratio_p95, detour_ratio_max, worst_detour_net, worst_via_net) =
+        compute_detour_metrics(project, &pads_by_net, &plane_nets);
+
+    // 10. Hard-fail gate
+    let mut fail_reasons = Vec::new();
+    if drc_errors > 0 {
+        fail_reasons.push(format!("drc_errors={drc_errors}"));
+    }
+    if open_nets > 0 {
+        fail_reasons.push(format!(
+            "open_nets={open_nets} ({open_connections} airwires)"
+        ));
+    }
+    let pass = fail_reasons.is_empty();
+    let verdict = if pass { "PASS" } else { "FAIL" }.to_owned();
+
+    // Choose primary worst offender net for Panel 5: highest detour (>=1.35) or
+    // worst via-count non-plane net.
+    let worst_offender_net_id = match (&worst_detour_net, &worst_via_net) {
+        (Some(d), Some(v)) => {
+            if d.detour_ratio >= 1.5 || v.vias < 4 {
+                Some(d.net_id)
+            } else {
+                Some(v.net_id)
+            }
+        }
+        (Some(d), None) => Some(d.net_id),
+        (None, Some(v)) => Some(v.net_id),
+        (None, None) => None,
+    };
+
+    let mut diff_pair_net_ids = BTreeSet::new();
+    for dp in &project.rules.diff_pairs {
+        diff_pair_net_ids.insert(dp.positive);
+        diff_pair_net_ids.insert(dp.negative);
+    }
+
+    let report = RouteGradeReport {
+        board: board_name.to_owned(),
+        verdict,
+        pass,
+        fail_reasons,
+        copper_layers: layers.len(),
+        board_width_mm: round2(board_width_mm),
+        board_height_mm: round2(board_height_mm),
+        components: project.placements.len(),
+        pads_total: pads.len(),
+        drc_errors,
+        drc_error_rows,
+        drc_warnings,
+        drc_errors_by_code,
+        open_nets,
+        open_connections,
+        total_multi_pad_nets,
+        routed_net_pct: round2(routed_net_pct),
+        vias_total,
+        vias_per_net: round2(vias_per_net),
+        unnecessary_via_pairs,
+        detour_ratio_p50: round3(detour_ratio_p50),
+        detour_ratio_p95: round3(detour_ratio_p95),
+        detour_ratio_max: round3(detour_ratio_max),
+        segments_total,
+        segments_per_connection: round2(segments_per_connection),
+        micro_jog_count,
+        micro_jog_pct: round2(micro_jog_pct),
+        bends_total,
+        bends_per_net: round2(bends_per_net),
+        non_45_segments,
+        acute_angles,
+        dangling_stubs,
+        diff_pair_count: project.rules.diff_pairs.len(),
+        diff_pair_uncoupled_violations,
+        diff_pair_skew_violations,
+        diff_pair_gap_violations,
+        plane_net_pads,
+        power_plane_short_stitch_pct: round2(power_plane_short_stitch_pct),
+        plane_signal_cut_segments,
+        plane_signal_cut_mm: round2(plane_signal_cut_mm),
+        worst_detour_net,
+        worst_via_net,
+    };
+
+    EvaluatedBoard {
+        report,
+        drc_hotspots,
+        worst_offender_net_id,
+        diff_pair_net_ids,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn summarize_drc(
+    project: &Project,
+    pads: &[WorldPad],
+    issue_report: &IssueReport,
+) -> (
+    usize,
+    usize,
+    usize,
+    BTreeMap<String, usize>,
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<Point>,
+) {
+    let mut drc_errors = 0usize;
+    let mut drc_error_rows = 0usize;
+    let mut drc_warnings = 0usize;
+    let mut by_code: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dp_uncoupled = 0usize;
+    let mut dp_skew = 0usize;
+    let mut dp_gap = 0usize;
+    let mut drc_acute = 0usize;
+    let mut hotspots = Vec::new();
+
+    for row in &issue_report.rows {
+        let count = row.findings();
+        match row.severity {
+            Severity::Error => {
+                drc_error_rows += 1;
+                drc_errors += count;
+                *by_code.entry(row.group.code.clone()).or_default() += count;
+                for f in std::iter::once(&row.finding).chain(&row.also) {
+                    match f.code {
+                        FindingCode::PairUncoupled => dp_uncoupled += 1,
+                        FindingCode::PairSkew => dp_skew += 1,
+                        FindingCode::PairGap => dp_gap += 1,
+                        FindingCode::BoardAcuteCopper => drc_acute += 1,
+                        _ => {}
+                    }
+                    if let Some(pt) = locate_objects(project, pads, &f.objects) {
+                        hotspots.push(pt);
+                    }
+                }
+            }
+            Severity::Warning => {
+                drc_warnings += count;
+            }
+            Severity::ToDo | Severity::Info => {}
+        }
+    }
+
+    (
+        drc_errors,
+        drc_error_rows,
+        drc_warnings,
+        by_code,
+        dp_uncoupled,
+        dp_skew,
+        dp_gap,
+        drc_acute,
+        hotspots,
+    )
+}
+
+fn locate_objects(project: &Project, pads: &[WorldPad], objects: &[ObjectRef]) -> Option<Point> {
+    for obj in objects {
+        match *obj {
+            ObjectRef::Track { id } => {
+                if let Some(t) = project.tracks.iter().find(|t| t.id == id) {
+                    return Some([0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])]);
+                }
+            }
+            ObjectRef::Via { id } => {
+                if let Some(v) = project.vias.iter().find(|v| v.id == id) {
+                    return Some(v.position);
+                }
+            }
+            ObjectRef::Pad { instance, pad } => {
+                if let Some(p) = pads.iter().find(|p| p.instance == instance && p.pad == pad) {
+                    return Some(p.position);
+                }
+            }
+            ObjectRef::Instance { id } => {
+                if let Some(pl) = project.placements.iter().find(|pl| pl.instance == id) {
+                    return Some(pl.position);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+struct PlaneFillInfo {
+    net: Id,
+    layer: CopperLayer,
+    is_inner: bool,
+    ring: Vec<Point>,
+}
+
+fn collect_plane_fills(project: &Project, board_area_mm2: f64) -> Vec<PlaneFillInfo> {
+    let board = project.board();
+    let mut out = Vec::new();
+    for fill in &project.fills {
+        let Some(net) = fill.net else {
+            continue;
+        };
+        let outline = match fill.region {
+            FillRegion::Board => &board.outer,
+            FillRegion::Drawn => &fill.outline,
+        };
+        let ring = outline.flatten(FILL_CHORD_MM);
+        if ring.len() < 3 {
+            continue;
+        }
+        let area = polygon_area(&ring);
+        let is_inner = matches!(fill.layer, CopperLayer::Inner(_));
+        // Any inner-layer copper pour with a net, or any outer pour covering
+        // at least 15% of the board (or following the board outline), is treated
+        // as a power/ground plane fill.
+        if is_inner || fill.region == FillRegion::Board || area >= 0.15 * board_area_mm2 {
+            out.push(PlaneFillInfo {
+                net,
+                layer: fill.layer,
+                is_inner,
+                ring,
+            });
+        }
+    }
+    out
+}
+
+fn compute_plane_signal_cuts(project: &Project, plane_fills: &[PlaneFillInfo]) -> (usize, f64) {
+    let inner_planes: Vec<&PlaneFillInfo> = plane_fills.iter().filter(|pf| pf.is_inner).collect();
+    if inner_planes.is_empty() {
+        return (0, 0.0);
+    }
+    let mut cut_segments = 0usize;
+    let mut cut_mm = 0.0;
+    for t in &project.tracks {
+        if !matches!(t.layer, CopperLayer::Inner(_)) {
+            continue;
+        }
+        let mid = [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])];
+        let cuts_foreign_plane = inner_planes.iter().any(|pf| {
+            pf.layer == t.layer
+                && pf.net != t.net
+                && (polygon_contains(&pf.ring, mid)
+                    || polygon_contains(&pf.ring, t.start)
+                    || polygon_contains(&pf.ring, t.end))
+        });
+        if cuts_foreign_plane {
+            cut_segments += 1;
+            cut_mm += seg_len(t.start, t.end);
+        }
+    }
+    (cut_segments, cut_mm)
+}
+
+fn compute_plane_short_stitch_pct(
+    project: &Project,
+    pads: &[WorldPad],
+    plane_fills: &[PlaneFillInfo],
+    layers: &[CopperLayer],
+) -> (usize, f64) {
+    if plane_fills.is_empty() {
+        return (0, 100.0);
+    }
+
+    // Group plane fills by net.
+    let mut fills_by_net: BTreeMap<Id, Vec<&PlaneFillInfo>> = BTreeMap::new();
+    for pf in plane_fills {
+        fills_by_net.entry(pf.net).or_default().push(pf);
+    }
+
+    // Index tracks and vias by net for short-stitch BFS.
+    let mut tracks_by_net: BTreeMap<Id, Vec<&Track>> = BTreeMap::new();
+    for t in &project.tracks {
+        if fills_by_net.contains_key(&t.net) {
+            tracks_by_net.entry(t.net).or_default().push(t);
+        }
+    }
+    let mut vias_by_net: BTreeMap<Id, Vec<&Via>> = BTreeMap::new();
+    for v in &project.vias {
+        if fills_by_net.contains_key(&v.net) {
+            vias_by_net.entry(v.net).or_default().push(v);
+        }
+    }
+
+    // Maximum track length from pad to plane-entering via/pour to count as a
+    // short stitch rather than a meandered power trace.
+    const SHORT_STITCH_MAX_MM: f64 = 3.5;
+
+    let mut total_plane_pads = 0usize;
+    let mut short_stitched = 0usize;
+
+    for (&net, net_fills) in &fills_by_net {
+        let net_pads: Vec<&WorldPad> = pads.iter().filter(|p| p.net == net).collect();
+        if net_pads.is_empty() {
+            continue;
+        }
+        let net_tracks = tracks_by_net.get(&net).map(Vec::as_slice).unwrap_or(&[]);
+        let net_vias = vias_by_net.get(&net).map(Vec::as_slice).unwrap_or(&[]);
+
+        // Identify vias that land inside one of this net's plane fills.
+        let plane_vias: Vec<&Via> = net_vias
+            .iter()
+            .copied()
+            .filter(|v| {
+                net_fills
+                    .iter()
+                    .any(|pf| v.on(pf.layer, layers) && polygon_contains(&pf.ring, v.position))
+            })
+            .collect();
+
+        // Build adjacency on quantized endpoints per layer for this net.
+        let mut adj: LayerAdj = BTreeMap::new();
+        for t in net_tracks {
+            let a = snap_pt(t.start);
+            let b = snap_pt(t.end);
+            let l = seg_len(t.start, t.end);
+            adj.entry((t.layer, a)).or_default().push((b, l));
+            adj.entry((t.layer, b)).or_default().push((a, l));
+        }
+
+        for pad in net_pads {
+            total_plane_pads += 1;
+
+            // Case 1: Pad itself lies directly on one of the net's plane layers
+            // inside the fill outline (SMD on pour layer, or PTH piercing plane).
+            let direct_plane = net_fills
+                .iter()
+                .any(|pf| pad.on(pf.layer) && polygon_contains(&pf.ring, pad.position));
+            if direct_plane {
+                short_stitched += 1;
+                continue;
+            }
+
+            // Case 2: Via-in-pad or immediately adjacent plane via.
+            let pad_tol = (0.5 * pad.size[0].max(pad.size[1]) + 0.35).max(0.5);
+            let immediate_via = plane_vias
+                .iter()
+                .any(|v| seg_len(v.position, pad.position) <= pad_tol);
+            if immediate_via {
+                short_stitched += 1;
+                continue;
+            }
+
+            // Case 3: Short track stitch (<= SHORT_STITCH_MAX_MM) along tracks
+            // on the pad's layer to a plane-entering via or plane fill.
+            let pad_layer = CopperLayer::from(pad.layer);
+            let mut seeds: Vec<((i64, i64), f64)> = Vec::new();
+            for t in net_tracks {
+                if t.layer != pad_layer {
+                    continue;
+                }
+                let ds = seg_len(t.start, pad.position);
+                if ds <= pad_tol {
+                    seeds.push((snap_pt(t.start), 0.0));
+                }
+                let de = seg_len(t.end, pad.position);
+                if de <= pad_tol {
+                    seeds.push((snap_pt(t.end), 0.0));
+                }
+            }
+            if reachable_plane_within(
+                &adj,
+                pad_layer,
+                &seeds,
+                &plane_vias,
+                net_fills,
+                SHORT_STITCH_MAX_MM,
+            ) {
+                short_stitched += 1;
+            }
+        }
+    }
+
+    let pct = if total_plane_pads == 0 {
+        100.0
+    } else {
+        100.0 * (short_stitched as f64) / (total_plane_pads as f64)
+    };
+    (total_plane_pads, pct)
+}
+
+fn reachable_plane_within(
+    adj: &LayerAdj,
+    layer: CopperLayer,
+    seeds: &[(SnappedPt, f64)],
+    plane_vias: &[&Via],
+    net_fills: &[&PlaneFillInfo],
+    max_dist: f64,
+) -> bool {
+    let mut dist: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+    let mut queue: VecDeque<((i64, i64), f64)> = VecDeque::new();
+    for &(pt, d) in seeds {
+        if dist.get(&pt).is_none_or(|&prev| d < prev) {
+            dist.insert(pt, d);
+            queue.push_back((pt, d));
+        }
+    }
+
+    while let Some((cur, cur_d)) = queue.pop_front() {
+        if cur_d > max_dist {
+            continue;
+        }
+        let world = unsnap_pt(cur);
+        // Check if this vertex reaches a plane via or a same-layer fill.
+        if plane_vias
+            .iter()
+            .any(|v| seg_len(v.position, world) <= (0.5 * v.diameter).max(0.25))
+        {
+            return true;
+        }
+        if net_fills
+            .iter()
+            .any(|pf| pf.layer == layer && polygon_contains(&pf.ring, world))
+        {
+            return true;
+        }
+        if let Some(neighbors) = adj.get(&(layer, cur)) {
+            for &(next, edge_len) in neighbors {
+                let nd = cur_d + edge_len;
+                if nd <= max_dist && dist.get(&next).is_none_or(|&prev| nd < prev) {
+                    dist.insert(next, nd);
+                    queue.push_back((next, nd));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn compute_track_geometry_metrics(
+    project: &Project,
+    pads: &[WorldPad],
+) -> (usize, usize, usize, usize) {
+    // Group pad positions & radii by net for pad-entry stub detection.
+    let mut pad_anchors_by_net: BTreeMap<Id, Vec<(Point, f64, CopperLayer, bool)>> =
+        BTreeMap::new();
+    for p in pads {
+        let half_diag = 0.5 * (p.size[0].hypot(p.size[1]));
+        let entry_tol = (half_diag + 0.35).max(0.5);
+        pad_anchors_by_net.entry(p.net).or_default().push((
+            p.position,
+            entry_tol,
+            CopperLayer::from(p.layer),
+            p.through,
+        ));
+    }
+
+    let is_pad_entry = |net: Id, layer: CopperLayer, pt: Point| -> bool {
+        pad_anchors_by_net.get(&net).is_some_and(|list| {
+            list.iter().any(|&(pos, tol, p_layer, through)| {
+                (through || p_layer == layer) && seg_len(pos, pt) <= tol
+            })
+        })
+    };
+
+    type VertexKey = (Id, CopperLayer, (i64, i64));
+    let mut vertex_dirs: BTreeMap<VertexKey, Vec<[f64; 2]>> = BTreeMap::new();
+    let mut micro_jog_count = 0usize;
+    let mut non_45_segments = 0usize;
+
+    for t in &project.tracks {
+        let dx = t.end[0] - t.start[0];
+        let dy = t.end[1] - t.start[1];
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        vertex_dirs
+            .entry((t.net, t.layer, snap_pt(t.start)))
+            .or_default()
+            .push([ux, uy]);
+        vertex_dirs
+            .entry((t.net, t.layer, snap_pt(t.end)))
+            .or_default()
+            .push([-ux, -uy]);
+
+        let start_at_pad = is_pad_entry(t.net, t.layer, t.start);
+        let end_at_pad = is_pad_entry(t.net, t.layer, t.end);
+
+        // Micro-jog: segment < 0.8 mm that is NOT a pad-entry stub.
+        if len < 0.8 && !start_at_pad && !end_at_pad {
+            micro_jog_count += 1;
+        }
+
+        // Non-45° segment: direction deviates > 1.5° from multiples of 45°,
+        // ignoring tiny (< 0.35 mm) pad-centering alignment stubs.
+        if len >= 0.05 && !(len < 0.35 && (start_at_pad || end_at_pad)) {
+            let deg = dy.atan2(dx).to_degrees().rem_euclid(45.0);
+            let off_45 = deg.min(45.0 - deg);
+            if off_45 > 1.5 {
+                non_45_segments += 1;
+            }
+        }
+    }
+
+    let mut bends_total = 0usize;
+    let mut acute_angles = 0usize;
+
+    for dirs in vertex_dirs.values() {
+        if dirs.len() == 2 {
+            // Outgoing unit vectors from the shared vertex:
+            //   180° (collinear) => dot = -1.0
+            //   135° (45° miter) => dot = -0.7071
+            //    90° (right)     => dot =  0.0
+            //   <89° (acute)     => dot >  0.01745
+            let dot = dirs[0][0] * dirs[1][0] + dirs[0][1] * dirs[1][1];
+            if dot > -0.999 {
+                bends_total += 1;
+            }
+            if dot > 0.0175 {
+                acute_angles += 1;
+            }
+        } else if dirs.len() > 2 {
+            bends_total += dirs.len() - 2;
+            // Check pairwise interior angles at T/Y junctions for acute traps.
+            for i in 0..dirs.len() {
+                for j in (i + 1)..dirs.len() {
+                    let dot = dirs[i][0] * dirs[j][0] + dirs[i][1] * dirs[j][1];
+                    if dot > 0.0175 {
+                        acute_angles += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (micro_jog_count, bends_total, non_45_segments, acute_angles)
+}
+
+/// Detect unnecessary via-down -> via-up pairs on non-plane signal nets.
+///
+/// A pair of vias `(v1, v2)` on the same non-plane net is counted when:
+/// 1. They are connected by a simple chain of tracks on an alternate layer
+///    `L_alt` with NO pads of that net on `L_alt` along the chain, AND
+/// 2. Both `v1` and `v2` connect to tracks on the SAME primary layer `L_main`
+///    (`L_main != L_alt`), AND
+/// 3. Either the straight chord `(v1, v2)` on `L_main` has NO foreign copper
+///    obstacle crossing it (the hop didn't even cross anything!), OR the `L_alt`
+///    excursion is a tiny redundant stub (`<= 2.0 mm`) with no pads on `L_alt`.
+///
+/// Plane-stitching, thermal, and BGA fanout vias are never penalized.
+fn compute_unnecessary_via_pairs(
+    project: &Project,
+    pads: &[WorldPad],
+    plane_nets: &BTreeSet<Id>,
+    layers: &[CopperLayer],
+) -> usize {
+    // Group vias & tracks by non-plane net.
+    let mut vias_by_net: BTreeMap<Id, Vec<&Via>> = BTreeMap::new();
+    for v in &project.vias {
+        if !plane_nets.contains(&v.net) {
+            vias_by_net.entry(v.net).or_default().push(v);
+        }
+    }
+    if vias_by_net.is_empty() {
+        return 0;
+    }
+
+    let mut tracks_by_net: BTreeMap<Id, Vec<&Track>> = BTreeMap::new();
+    for t in &project.tracks {
+        if vias_by_net.contains_key(&t.net) {
+            tracks_by_net.entry(t.net).or_default().push(t);
+        }
+    }
+    let mut pads_by_net: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+    for p in pads {
+        if vias_by_net.contains_key(&p.net) {
+            pads_by_net.entry(p.net).or_default().push(p);
+        }
+    }
+
+    let mut unnecessary_pairs = 0usize;
+
+    for (&net, net_vias) in &vias_by_net {
+        if net_vias.len() < 2 {
+            continue;
+        }
+        let net_tracks = tracks_by_net.get(&net).map(Vec::as_slice).unwrap_or(&[]);
+        let net_pads = pads_by_net.get(&net).map(Vec::as_slice).unwrap_or(&[]);
+
+        // Determine which layers each via actually has incident tracks on.
+        let mut via_active_layers: Vec<BTreeSet<CopperLayer>> =
+            vec![BTreeSet::new(); net_vias.len()];
+        for (vi, v) in net_vias.iter().enumerate() {
+            let vtol = (0.5 * v.diameter + 0.05).max(0.2);
+            for t in net_tracks {
+                if !v.on(t.layer, layers) {
+                    continue;
+                }
+                if seg_len(t.start, v.position) <= vtol || seg_len(t.end, v.position) <= vtol {
+                    via_active_layers[vi].insert(t.layer);
+                }
+            }
+        }
+
+        // For every layer, build connected track components and see which pairs
+        // of vias are bridged on that layer with no pads touched.
+        let mut counted_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+        for &alt_layer in layers {
+            let layer_tracks: Vec<&Track> = net_tracks
+                .iter()
+                .copied()
+                .filter(|t| t.layer == alt_layer)
+                .collect();
+            if layer_tracks.is_empty() {
+                continue;
+            }
+
+            // Build undirected adjacency among snapped points on `alt_layer`.
+            let mut adj: TrackAdj = BTreeMap::new();
+            for t in &layer_tracks {
+                let a = snap_pt(t.start);
+                let b = snap_pt(t.end);
+                let l = seg_len(t.start, t.end);
+                adj.entry(a).or_default().push((b, l, t.width));
+                adj.entry(b).or_default().push((a, l, t.width));
+            }
+
+            // Map each via touching `alt_layer` to its nearest snapped node.
+            let mut via_nodes: Vec<(usize, (i64, i64))> = Vec::new();
+            for (vi, v) in net_vias.iter().enumerate() {
+                if !via_active_layers[vi].contains(&alt_layer) {
+                    continue;
+                }
+                let vtol = (0.5 * v.diameter + 0.05).max(0.2);
+                if let Some((&node, _)) = adj
+                    .keys()
+                    .map(|k| (k, seg_len(unsnap_pt(*k), v.position)))
+                    .filter(|(_, d)| *d <= vtol)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    via_nodes.push((vi, node));
+                }
+            }
+            if via_nodes.len() < 2 {
+                continue;
+            }
+
+            // Flood-fill components on `alt_layer`.
+            let mut visited: BTreeSet<(i64, i64)> = BTreeSet::new();
+            for &(start_vi, start_node) in &via_nodes {
+                if visited.contains(&start_node) {
+                    continue;
+                }
+                let mut comp_nodes: BTreeSet<(i64, i64)> = BTreeSet::new();
+                let mut comp_len = 0.0;
+                let mut max_w = 0.2_f64;
+                let mut queue = VecDeque::new();
+                queue.push_back(start_node);
+                visited.insert(start_node);
+                comp_nodes.insert(start_node);
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(nbrs) = adj.get(&cur) {
+                        for &(nxt, l, w) in nbrs {
+                            comp_len += 0.5 * l;
+                            max_w = max_w.max(w);
+                            if visited.insert(nxt) {
+                                comp_nodes.insert(nxt);
+                                queue.push_back(nxt);
+                            }
+                        }
+                    }
+                }
+
+                let comp_vias: Vec<usize> = via_nodes
+                    .iter()
+                    .filter(|(_, n)| comp_nodes.contains(n))
+                    .map(|&(vi, _)| vi)
+                    .collect();
+                if comp_vias.len() != 2 {
+                    let _ = start_vi;
+                    continue;
+                }
+                let (v1, v2) = (
+                    comp_vias[0].min(comp_vias[1]),
+                    comp_vias[0].max(comp_vias[1]),
+                );
+                if counted_pairs.contains(&(v1, v2)) {
+                    continue;
+                }
+
+                // If any pad of this net on `alt_layer` touches this component,
+                // the excursion was actually needed to reach that pad!
+                let touches_pad = net_pads.iter().any(|p| {
+                    p.on(alt_layer) && {
+                        let ptol = (0.5 * p.size[0].max(p.size[1]) + 0.25).max(0.4);
+                        comp_nodes
+                            .iter()
+                            .any(|&n| seg_len(unsnap_pt(n), p.position) <= ptol)
+                    }
+                });
+                if touches_pad {
+                    continue;
+                }
+
+                // Check if both vias share a common primary layer `L_main != alt_layer`.
+                let common_main = via_active_layers[v1]
+                    .intersection(&via_active_layers[v2])
+                    .copied()
+                    .find(|&l| l != alt_layer);
+                let Some(main_layer) = common_main else {
+                    continue;
+                };
+
+                let p1 = net_vias[v1].position;
+                let p2 = net_vias[v2].position;
+                let clear_on_main =
+                    !chord_blocked_on_layer(project, pads, net, main_layer, p1, p2, max_w + 0.15);
+                if clear_on_main || comp_len <= 2.0 {
+                    counted_pairs.insert((v1, v2));
+                    unnecessary_pairs += 1;
+                }
+            }
+        }
+    }
+
+    unnecessary_pairs
+}
+
+fn chord_blocked_on_layer(
+    project: &Project,
+    pads: &[WorldPad],
+    net: Id,
+    layer: CopperLayer,
+    a: Point,
+    b: Point,
+    margin: f64,
+) -> bool {
+    let min_x = a[0].min(b[0]) - margin - 2.0;
+    let max_x = a[0].max(b[0]) + margin + 2.0;
+    let min_y = a[1].min(b[1]) - margin - 2.0;
+    let max_y = a[1].max(b[1]) + margin + 2.0;
+
+    for t in &project.tracks {
+        if t.net == net || t.layer != layer {
+            continue;
+        }
+        if t.start[0].max(t.end[0]) < min_x
+            || t.start[0].min(t.end[0]) > max_x
+            || t.start[1].max(t.end[1]) < min_y
+            || t.start[1].min(t.end[1]) > max_y
+        {
+            continue;
+        }
+        let d = seg_to_seg_dist(a, b, t.start, t.end);
+        if d < margin + 0.5 * t.width {
+            return true;
+        }
+    }
+
+    for p in pads {
+        if p.net == net || !p.on(layer) {
+            continue;
+        }
+        if p.position[0] < min_x
+            || p.position[0] > max_x
+            || p.position[1] < min_y
+            || p.position[1] > max_y
+        {
+            continue;
+        }
+        let pad_r = 0.5 * p.size[0].max(p.size[1]);
+        if segment_distance(p.position, a, b) < margin + pad_r {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_detour_metrics(
+    project: &Project,
+    pads_by_net: &BTreeMap<Id, Vec<&WorldPad>>,
+    plane_nets: &BTreeSet<Id>,
+) -> (f64, f64, f64, Option<NetOffender>, Option<NetOffender>) {
+    let mut track_len_by_net: BTreeMap<Id, f64> = BTreeMap::new();
+    let mut track_cnt_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+    for t in &project.tracks {
+        *track_len_by_net.entry(t.net).or_default() += seg_len(t.start, t.end);
+        *track_cnt_by_net.entry(t.net).or_default() += 1;
+    }
+    let mut via_cnt_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+    for v in &project.vias {
+        *via_cnt_by_net.entry(v.net).or_default() += 1;
+    }
+
+    let net_name_of = |net_id: Id| -> String {
+        project
+            .nets
+            .iter()
+            .find(|n| n.id == net_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("net_{net_id}"))
+    };
+
+    let mut ratios: Vec<f64> = Vec::new();
+    let mut worst_detour: Option<NetOffender> = None;
+    let mut worst_via: Option<NetOffender> = None;
+
+    for (&net_id, net_pads) in pads_by_net {
+        if net_pads.len() < 2 || plane_nets.contains(&net_id) {
+            continue;
+        }
+        let routed_mm = track_len_by_net.get(&net_id).copied().unwrap_or(0.0);
+        if routed_mm <= 1e-6 {
+            continue;
+        }
+        let mst_mm = manhattan_mst_length(net_pads);
+        if mst_mm < 0.5 {
+            continue;
+        }
+        let ratio = routed_mm / mst_mm;
+        ratios.push(ratio);
+
+        let offender = NetOffender {
+            net_id,
+            net_name: net_name_of(net_id),
+            detour_ratio: round3(ratio),
+            routed_mm: round2(routed_mm),
+            manhattan_mst_mm: round2(mst_mm),
+            vias: via_cnt_by_net.get(&net_id).copied().unwrap_or(0),
+            segments: track_cnt_by_net.get(&net_id).copied().unwrap_or(0),
+        };
+
+        if worst_detour
+            .as_ref()
+            .is_none_or(|w| offender.detour_ratio > w.detour_ratio)
+        {
+            worst_detour = Some(offender.clone());
+        }
+        if offender.vias > 0
+            && worst_via
+                .as_ref()
+                .is_none_or(|w| (offender.vias, offender.segments) > (w.vias, w.segments))
+        {
+            worst_via = Some(offender);
+        }
+    }
+
+    if ratios.is_empty() {
+        return (1.0, 1.0, 1.0, worst_detour, worst_via);
+    }
+    ratios.sort_by(f64::total_cmp);
+    let p50 = percentile(&ratios, 0.50);
+    let p95 = percentile(&ratios, 0.95);
+    let max = ratios.last().copied().unwrap_or(1.0);
+    (p50, p95, max, worst_detour, worst_via)
+}
+
+fn manhattan_mst_length(pads: &[&WorldPad]) -> f64 {
+    let n = pads.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut in_tree = vec![false; n];
+    let mut best = vec![f64::INFINITY; n];
+    best[0] = 0.0;
+    let mut total = 0.0;
+
+    for _ in 0..n {
+        let mut pick = None;
+        let mut pick_d = f64::INFINITY;
+        for i in 0..n {
+            if !in_tree[i] && best[i] < pick_d {
+                pick_d = best[i];
+                pick = Some(i);
+            }
+        }
+        let Some(u) = pick else {
+            break;
+        };
+        in_tree[u] = true;
+        total += pick_d;
+        let pu = pads[u].position;
+        for v in 0..n {
+            if !in_tree[v] {
+                let pv = pads[v].position;
+                let d = (pu[0] - pv[0]).abs() + (pu[1] - pv[1]).abs();
+                if d < best[v] {
+                    best[v] = d;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = q.clamp(0.0, 1.0) * (sorted.len().saturating_sub(1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len().saturating_sub(1));
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2: 6-Panel Forensic Copper PNG Renderer
+// ---------------------------------------------------------------------------
+
+const PANEL_W: u32 = 900;
+const PANEL_H: u32 = 680;
+const PANEL_TITLE_H: u32 = 28;
+const PANEL_TOTAL_H: u32 = PANEL_H + PANEL_TITLE_H;
+const HEADER_H: u32 = 46;
+const GAP: u32 = 12;
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    min_x: f64,
+    min_y: f64,
+    scale: f64,
+    off_x: f64,
+    off_y: f64,
+    height_px: f32,
+}
+
+impl Viewport {
+    fn fit(bounds: Bounds, width_px: u32, height_px: u32, pad_frac: f64) -> Self {
+        let bw = (bounds.max[0] - bounds.min[0]).max(1.0);
+        let bh = (bounds.max[1] - bounds.min[1]).max(1.0);
+        let avail_w = (width_px as f64) * (1.0 - 2.0 * pad_frac);
+        let avail_h = (height_px as f64) * (1.0 - 2.0 * pad_frac);
+        let scale = (avail_w / bw).min(avail_h / bh).max(0.01);
+        let draw_w = bw * scale;
+        let draw_h = bh * scale;
+        let off_x = 0.5 * ((width_px as f64) - draw_w);
+        let off_y = 0.5 * ((height_px as f64) - draw_h);
+        Self {
+            min_x: bounds.min[0],
+            min_y: bounds.min[1],
+            scale,
+            off_x,
+            off_y,
+            height_px: height_px as f32,
+        }
+    }
+
+    fn pt(&self, p: Point) -> (f32, f32) {
+        let x = (self.off_x + (p[0] - self.min_x) * self.scale) as f32;
+        let y = self.height_px - (self.off_y + (p[1] - self.min_y) * self.scale) as f32;
+        (x, y)
+    }
+
+    fn px(&self, mm: f64) -> f32 {
+        (mm * self.scale) as f32
+    }
+}
+
+fn layer_rgb(layer: CopperLayer) -> (u8, u8, u8) {
+    match layer {
+        CopperLayer::Top => (235, 62, 52),       // vivid red
+        CopperLayer::Bottom => (62, 118, 248),   // vivid blue
+        CopperLayer::Inner(1) => (238, 202, 42), // bright yellow
+        CopperLayer::Inner(2) => (56, 206, 94),  // bright green
+        CopperLayer::Inner(3) => (50, 210, 225), // cyan
+        CopperLayer::Inner(_) => (215, 90, 230), // magenta
+    }
+}
+
+/// Render the 6-panel forensic copper PNG for `project` + `eval` to `out_path`.
+pub fn render_forensic_6panel(
+    project: &Project,
+    eval: &EvaluatedBoard,
+    out_path: &Path,
+) -> Result<()> {
+    let layers = project.stackup.layers();
+    let board = project.board();
+    let outer_ring = board.outer.flatten(0.15);
+    let cutout_rings: Vec<Vec<Point>> = board
+        .cutouts
+        .iter()
+        .map(|c| c.outline.flatten(0.15))
+        .collect();
+    let full_bounds = board_outer_bounds(project);
+    let pads = placed_pads(project);
+    let graphics = placed_graphics(project);
+
+    // Choose Zoom 1 (worst offender net: detour/via spam, else densest region)
+    let (zoom1_bounds, zoom1_label, zoom1_highlight_net) = choose_zoom1(project, eval, full_bounds);
+
+    // Choose Zoom 2 (DRC hotspot if any, else diff-pair region, else densest IC breakout)
+    let (zoom2_bounds, zoom2_label, zoom2_mode) = choose_zoom2(project, eval, &pads, full_bounds);
+
+    // Render all 6 panels
+    let p1 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        full_bounds,
+        PanelMode::Overview {
+            zoom1: zoom1_bounds,
+            zoom2: zoom2_bounds,
+        },
+        &eval.drc_hotspots,
+    )?;
+    let p2 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        full_bounds,
+        PanelMode::SingleLayer(CopperLayer::Top),
+        &[],
+    )?;
+    let p3 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        full_bounds,
+        PanelMode::SingleLayer(CopperLayer::Bottom),
+        &[],
+    )?;
+    let p4 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        full_bounds,
+        PanelMode::InnerAndVias,
+        &[],
+    )?;
+    let p5 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        zoom1_bounds,
+        PanelMode::ZoomHighlightNet {
+            highlight_net: zoom1_highlight_net,
+        },
+        &[],
+    )?;
+    let p6 = render_panel(
+        project,
+        &layers,
+        &outer_ring,
+        &cutout_rings,
+        &pads,
+        &graphics,
+        zoom2_bounds,
+        zoom2_mode,
+        &eval.drc_hotspots,
+    )?;
+
+    // Composite 3×2 grid + top header banner
+    let total_w = 3 * PANEL_W + 4 * GAP;
+    let total_h = HEADER_H + 2 * PANEL_TOTAL_H + 3 * GAP;
+    let mut canvas =
+        Pixmap::new(total_w, total_h).ok_or("failed to allocate forensic composite pixmap")?;
+    canvas.fill(Color::from_rgba8(12, 13, 16, 255));
+
+    // Top summary header banner
+    let r = &eval.report;
+    let badge_color = if r.pass {
+        Color::from_rgba8(32, 155, 72, 255)
+    } else {
+        Color::from_rgba8(205, 42, 42, 255)
+    };
+    fill_rect(
+        &mut canvas,
+        0.0,
+        0.0,
+        total_w as f32,
+        HEADER_H as f32,
+        Color::from_rgba8(22, 24, 30, 255),
+    );
+    fill_rect(
+        &mut canvas,
+        GAP as f32,
+        7.0,
+        82.0,
+        (HEADER_H - 14) as f32,
+        badge_color,
+    );
+    draw_text(
+        &mut canvas,
+        (GAP + 14) as i32,
+        15,
+        &r.verdict,
+        2,
+        (255, 255, 255),
+    );
+
+    let header_line1 = format!(
+        "{} | {:.1}x{:.1}mm {}L | DRC:{} OPEN:{}/{} ({:.0}%) | VIAS:{} (UNNEC:{}) | DETOUR p50:{:.2} p95:{:.2} max:{:.2} | JOG:{:.1}% ACUTE:{} STUB:{}",
+        truncate_str(&r.board, 28),
+        r.board_width_mm,
+        r.board_height_mm,
+        r.copper_layers,
+        r.drc_errors,
+        r.open_nets,
+        r.total_multi_pad_nets,
+        r.routed_net_pct,
+        r.vias_total,
+        r.unnecessary_via_pairs,
+        r.detour_ratio_p50,
+        r.detour_ratio_p95,
+        r.detour_ratio_max,
+        r.micro_jog_pct,
+        r.acute_angles,
+        r.dangling_stubs,
+    );
+    draw_text(
+        &mut canvas,
+        (GAP + 96) as i32,
+        8,
+        &header_line1,
+        2,
+        (232, 236, 242),
+    );
+
+    let header_line2 = format!(
+        "LEGEND: TOP=RED  BOT=BLUE  IN1=YELLOW  IN2=GREEN  DRILL=WHITE | NON45:{} BENDS/NET:{:.1} STITCH:{:.0}% PLANE-CUTS:{} ({:.1}mm) DP-UNCOUP:{} DP-SKEW:{}",
+        r.non_45_segments,
+        r.bends_per_net,
+        r.power_plane_short_stitch_pct,
+        r.plane_signal_cut_segments,
+        r.plane_signal_cut_mm,
+        r.diff_pair_uncoupled_violations,
+        r.diff_pair_skew_violations,
+    );
+    draw_text(
+        &mut canvas,
+        (GAP + 96) as i32,
+        28,
+        &header_line2,
+        1,
+        (165, 174, 188),
+    );
+
+    let panels: [(&Pixmap, String); 6] = [
+        (&p1, "1. OVERVIEW (ALL COPPER + SILK + ZOOM BOXES)".into()),
+        (&p2, "2. TOP COPPER (F.Cu)".into()),
+        (&p3, "3. BOTTOM COPPER (B.Cu)".into()),
+        (
+            &p4,
+            if layers.len() > 2 {
+                format!(
+                    "4. INNER COPPER + VIAS RINGED ({} VIAS, {} UNNEC PAIRS)",
+                    r.vias_total, r.unnecessary_via_pairs
+                )
+            } else {
+                format!(
+                    "4. VIAS RINGED ON GHOSTED 2L ({} VIAS, {} UNNEC PAIRS)",
+                    r.vias_total, r.unnecessary_via_pairs
+                )
+            },
+        ),
+        (&p5, format!("5. ZOOM 1: {zoom1_label}")),
+        (&p6, format!("6. ZOOM 2: {zoom2_label}")),
+    ];
+
+    for (idx, (pix, title)) in panels.iter().enumerate() {
+        let col = (idx % 3) as u32;
+        let row = (idx / 3) as u32;
+        let x0 = GAP + col * (PANEL_W + GAP);
+        let y0 = HEADER_H + GAP + row * (PANEL_TOTAL_H + GAP);
+
+        // Panel title bar
+        fill_rect(
+            &mut canvas,
+            x0 as f32,
+            y0 as f32,
+            PANEL_W as f32,
+            PANEL_TITLE_H as f32,
+            Color::from_rgba8(28, 31, 38, 255),
+        );
+        draw_text(
+            &mut canvas,
+            (x0 + 8) as i32,
+            (y0 + 7) as i32,
+            &truncate_str(title, 72),
+            2,
+            (225, 230, 238),
+        );
+
+        // Blit panel body
+        canvas.draw_pixmap(
+            x0 as i32,
+            (y0 + PANEL_TITLE_H) as i32,
+            pix.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    canvas.save_png(out_path)?;
+    Ok(())
+}
+
+#[derive(Clone)]
+enum PanelMode {
+    Overview {
+        zoom1: Bounds,
+        zoom2: Bounds,
+    },
+    SingleLayer(CopperLayer),
+    InnerAndVias,
+    ZoomHighlightNet {
+        highlight_net: Option<Id>,
+    },
+    ZoomDiffPairOrHotspot {
+        highlight_nets: BTreeSet<Id>,
+        draw_drc: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_panel(
+    project: &Project,
+    layers: &[CopperLayer],
+    outer_ring: &[Point],
+    cutout_rings: &[Vec<Point>],
+    pads: &[PlacedPad],
+    graphics: &[PlacedGraphic],
+    bounds: Bounds,
+    mode: PanelMode,
+    drc_hotspots: &[Point],
+) -> Result<Pixmap> {
+    let mut pix = Pixmap::new(PANEL_W, PANEL_H).ok_or("failed to allocate panel pixmap")?;
+    pix.fill(Color::from_rgba8(18, 19, 23, 255));
+    let vp = Viewport::fit(bounds, PANEL_W, PANEL_H, 0.04);
+
+    // 1. Board substrate (dark green) + cutouts
+    fill_polygon_with_holes(
+        &mut pix,
+        &vp,
+        outer_ring,
+        cutout_rings,
+        Color::from_rgba8(30, 38, 32, 255),
+    );
+    stroke_closed_ring(
+        &mut pix,
+        &vp,
+        outer_ring,
+        Color::from_rgba8(95, 115, 98, 255),
+        1.5,
+    );
+
+    // Determine draw order (bottom -> inner -> top so top reads clearly)
+    let mut ordered_layers: Vec<CopperLayer> = layers.to_vec();
+    ordered_layers.sort_by_key(|l| match l {
+        CopperLayer::Bottom => 0usize,
+        CopperLayer::Inner(n) => (*n as usize).saturating_add(1),
+        CopperLayer::Top => 1000,
+    });
+
+    match &mode {
+        PanelMode::Overview { zoom1, zoom2 } => {
+            for &layer in &ordered_layers {
+                draw_fills_on_layer(&mut pix, &vp, project, layer, 58);
+            }
+            for &layer in &ordered_layers {
+                draw_copper_on_layer(&mut pix, &vp, project, pads, layer, 205);
+            }
+            draw_silkscreen(&mut pix, &vp, graphics, 110);
+            draw_drills(&mut pix, &vp, project, pads);
+            // Zoom callout boxes: Zoom 1 in bright yellow, Zoom 2 in bright cyan.
+            draw_bounds_box(
+                &mut pix,
+                &vp,
+                *zoom1,
+                Color::from_rgba8(255, 230, 40, 235),
+                2.5,
+            );
+            draw_bounds_box(
+                &mut pix,
+                &vp,
+                *zoom2,
+                Color::from_rgba8(60, 235, 255, 235),
+                2.5,
+            );
+            // Subtle red dots on DRC errors in overview
+            for &pt in drc_hotspots.iter().take(64) {
+                let (x, y) = vp.pt(pt);
+                stroke_circle(
+                    &mut pix,
+                    x,
+                    y,
+                    5.5,
+                    Color::from_rgba8(255, 50, 140, 210),
+                    1.5,
+                );
+            }
+        }
+        PanelMode::SingleLayer(layer) => {
+            draw_fills_on_layer(&mut pix, &vp, project, *layer, 82);
+            draw_copper_on_layer(&mut pix, &vp, project, pads, *layer, 245);
+            draw_drills(&mut pix, &vp, project, pads);
+        }
+        PanelMode::InnerAndVias => {
+            let inner_layers: Vec<CopperLayer> = ordered_layers
+                .iter()
+                .copied()
+                .filter(|l| matches!(l, CopperLayer::Inner(_)))
+                .collect();
+            if inner_layers.is_empty() {
+                // 2-layer board: ghost top/bottom copper softly, then prominently ring all vias!
+                for &layer in &ordered_layers {
+                    draw_fills_on_layer(&mut pix, &vp, project, layer, 28);
+                    draw_copper_on_layer(&mut pix, &vp, project, pads, layer, 72);
+                }
+            } else {
+                for &layer in &inner_layers {
+                    draw_fills_on_layer(&mut pix, &vp, project, layer, 78);
+                }
+                for &layer in &inner_layers {
+                    draw_copper_on_layer(&mut pix, &vp, project, pads, layer, 240);
+                }
+            }
+            // Ring every single via prominently so via-spam jumps out immediately!
+            for v in &project.vias {
+                let (vx, vy) = vp.pt(v.position);
+                let r_pad = vp.px(0.5 * v.diameter).max(2.5);
+                let r_ring = (r_pad + 4.5).max(6.5);
+                fill_circle(
+                    &mut pix,
+                    vx,
+                    vy,
+                    r_pad,
+                    Color::from_rgba8(255, 225, 70, 235),
+                );
+                stroke_circle(
+                    &mut pix,
+                    vx,
+                    vy,
+                    r_ring,
+                    Color::from_rgba8(255, 70, 210, 235),
+                    1.8,
+                );
+                let r_drill = vp.px(0.5 * v.drill).max(1.4);
+                fill_circle(
+                    &mut pix,
+                    vx,
+                    vy,
+                    r_drill,
+                    Color::from_rgba8(245, 245, 245, 255),
+                );
+            }
+        }
+        PanelMode::ZoomHighlightNet { highlight_net } => {
+            for &layer in &ordered_layers {
+                draw_fills_on_layer(&mut pix, &vp, project, layer, 42);
+            }
+            for &layer in &ordered_layers {
+                draw_copper_on_layer(&mut pix, &vp, project, pads, layer, 150);
+            }
+            if let Some(net_id) = highlight_net {
+                draw_highlighted_net(&mut pix, &vp, project, pads, *net_id, (255, 240, 55));
+            }
+            draw_drills(&mut pix, &vp, project, pads);
+        }
+        PanelMode::ZoomDiffPairOrHotspot {
+            highlight_nets,
+            draw_drc,
+        } => {
+            for &layer in &ordered_layers {
+                draw_fills_on_layer(&mut pix, &vp, project, layer, 45);
+            }
+            for &layer in &ordered_layers {
+                draw_copper_on_layer(&mut pix, &vp, project, pads, layer, 175);
+            }
+            for &net_id in highlight_nets {
+                draw_highlighted_net(&mut pix, &vp, project, pads, net_id, (60, 245, 255));
+            }
+            draw_drills(&mut pix, &vp, project, pads);
+            if *draw_drc {
+                for &pt in drc_hotspots {
+                    let (x, y) = vp.pt(pt);
+                    stroke_circle(
+                        &mut pix,
+                        x,
+                        y,
+                        12.0,
+                        Color::from_rgba8(255, 45, 120, 245),
+                        2.4,
+                    );
+                    stroke_line(
+                        &mut pix,
+                        x - 16.0,
+                        y,
+                        x + 16.0,
+                        y,
+                        Color::from_rgba8(255, 45, 120, 220),
+                        1.4,
+                    );
+                    stroke_line(
+                        &mut pix,
+                        x,
+                        y - 16.0,
+                        x,
+                        y + 16.0,
+                        Color::from_rgba8(255, 45, 120, 220),
+                        1.4,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(pix)
+}
+
+fn draw_fills_on_layer(
+    pix: &mut Pixmap,
+    vp: &Viewport,
+    project: &Project,
+    layer: CopperLayer,
+    alpha: u8,
+) {
+    let (r, g, b) = layer_rgb(layer);
+    let col = Color::from_rgba8(r, g, b, alpha);
+    for fill in &project.fills {
+        if fill.layer != layer {
+            continue;
+        }
+        if let Some(ref computed) = fill.computed {
+            for region in &computed.regions {
+                fill_polygon_with_holes(pix, vp, &region.outer, &region.holes, col);
+            }
+        } else {
+            // Uncomputed fill fallback: draw outline very softly.
+            let outline = match fill.region {
+                FillRegion::Board => project.board().outer.flatten(0.25),
+                FillRegion::Drawn => fill.outline.flatten(0.25),
+            };
+            stroke_closed_ring(
+                pix,
+                vp,
+                &outline,
+                Color::from_rgba8(r, g, b, alpha / 2),
+                1.0,
+            );
+        }
+    }
+}
+
+fn draw_copper_on_layer(
+    pix: &mut Pixmap,
+    vp: &Viewport,
+    project: &Project,
+    pads: &[PlacedPad],
+    layer: CopperLayer,
+    alpha: u8,
+) {
+    let (r, g, b) = layer_rgb(layer);
+    let col = Color::from_rgba8(r, g, b, alpha);
+    let layers = project.stackup.layers();
+
+    // Pads on this layer
+    for p in pads {
+        if !p.on_copper(layer) {
+            continue;
+        }
+        let ring = p.outline().flatten(0.05);
+        if ring.len() >= 3 {
+            fill_polygon_with_holes(pix, vp, &ring, &[], col);
+        }
+    }
+
+    // Tracks on this layer
+    let mut paint = Paint::default();
+    paint.set_color(col);
+    paint.anti_alias = true;
+
+    for t in &project.tracks {
+        if t.layer != layer {
+            continue;
+        }
+        let (x0, y0) = vp.pt(t.start);
+        let (x1, y1) = vp.pt(t.end);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke {
+                width: vp.px(t.width).max(1.2),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    // Via annular pads on this layer
+    let via_col = Color::from_rgba8(
+        r.saturating_add(20),
+        g.saturating_add(20),
+        b.saturating_add(20),
+        alpha,
+    );
+    for v in &project.vias {
+        if !v.on(layer, &layers) {
+            continue;
+        }
+        let (vx, vy) = vp.pt(v.position);
+        let rad = vp.px(0.5 * v.diameter).max(1.6);
+        fill_circle(pix, vx, vy, rad, via_col);
+    }
+}
+
+fn draw_highlighted_net(
+    pix: &mut Pixmap,
+    vp: &Viewport,
+    project: &Project,
+    pads: &[PlacedPad],
+    net_id: Id,
+    rgb: (u8, u8, u8),
+) {
+    let halo = Color::from_rgba8(rgb.0, rgb.1, rgb.2, 235);
+    let mut paint = Paint::default();
+    paint.set_color(halo);
+    paint.anti_alias = true;
+
+    for t in &project.tracks {
+        if t.net != net_id {
+            continue;
+        }
+        let (x0, y0) = vp.pt(t.start);
+        let (x1, y1) = vp.pt(t.end);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke {
+                width: (vp.px(t.width) + 3.0).max(3.6),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        // Re-stroke core track in its layer color so layer transitions stay legible!
+        let (lr, lg, lb) = layer_rgb(t.layer);
+        let mut inner_paint = Paint::default();
+        inner_paint.set_color(Color::from_rgba8(lr, lg, lb, 255));
+        inner_paint.anti_alias = true;
+        let mut pb2 = PathBuilder::new();
+        pb2.move_to(x0, y0);
+        pb2.line_to(x1, y1);
+        if let Some(path2) = pb2.finish() {
+            let stroke2 = Stroke {
+                width: vp.px(t.width).max(1.5),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pix.stroke_path(&path2, &inner_paint, &stroke2, Transform::identity(), None);
+        }
+    }
+
+    for p in pads {
+        if p.net != Some(net_id) {
+            continue;
+        }
+        let ring = p.outline().flatten(0.05);
+        if ring.len() >= 3 {
+            stroke_closed_ring(pix, vp, &ring, halo, 2.2);
+        }
+    }
+
+    for v in &project.vias {
+        if v.net != net_id {
+            continue;
+        }
+        let (vx, vy) = vp.pt(v.position);
+        let rad = (vp.px(0.5 * v.diameter) + 3.5).max(5.5);
+        stroke_circle(pix, vx, vy, rad, halo, 2.2);
+    }
+}
+
+fn draw_silkscreen(pix: &mut Pixmap, vp: &Viewport, graphics: &[PlacedGraphic], alpha: u8) {
+    let col = Color::from_rgba8(195, 202, 195, alpha);
+    let mut paint = Paint::default();
+    paint.set_color(col);
+    paint.anti_alias = true;
+
+    for g in graphics {
+        if !matches!(g.layer, BoardDrawing::Silkscreen(_)) {
+            continue;
+        }
+        let PlacedItem::Shape { shape, width, .. } = &g.item else {
+            continue;
+        };
+        let pts = shape.flatten(0.15);
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = vp.pt(pts[0]);
+        pb.move_to(x0, y0);
+        for &p in pts.iter().skip(1) {
+            let (x, y) = vp.pt(p);
+            pb.line_to(x, y);
+        }
+        if matches!(
+            shape,
+            Shape::Rect { .. } | Shape::Circle { .. } | Shape::Polygon { .. }
+        ) {
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke {
+                width: vp.px(*width).clamp(0.7, 1.8),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_drills(pix: &mut Pixmap, vp: &Viewport, project: &Project, pads: &[PlacedPad]) {
+    let drill_col = Color::from_rgba8(242, 242, 242, 255);
+    for v in &project.vias {
+        let (vx, vy) = vp.pt(v.position);
+        let rad = vp.px(0.5 * v.drill).max(1.0);
+        fill_circle(pix, vx, vy, rad, drill_col);
+    }
+    for p in pads {
+        for hole in p.holes() {
+            let ring = hole.shape.flatten(0.05);
+            if ring.len() >= 3 {
+                fill_polygon_with_holes(pix, vp, &ring, &[], drill_col);
+            }
+        }
+    }
+    for mh in &project.board().holes {
+        let (hx, hy) = vp.pt(mh.at);
+        let rad = vp.px(0.5 * mh.drill).max(1.5);
+        fill_circle(pix, hx, hy, rad, drill_col);
+    }
+}
+
+fn choose_zoom1(
+    project: &Project,
+    eval: &EvaluatedBoard,
+    full_bounds: Bounds,
+) -> (Bounds, String, Option<Id>) {
+    if let Some(net_id) = eval.worst_offender_net_id {
+        let mut pts = Vec::new();
+        for t in &project.tracks {
+            if t.net == net_id {
+                pts.push(t.start);
+                pts.push(t.end);
+            }
+        }
+        for v in &project.vias {
+            if v.net == net_id {
+                pts.push(v.position);
+            }
+        }
+        if let Some(b) = bounds_of_points(&pts) {
+            let zoomed = expand_and_clamp_zoom(b, full_bounds, 2.5, 8.0);
+            let label = if let Some(ref w) = eval.report.worst_detour_net
+                && w.net_id == net_id
+            {
+                format!(
+                    "WORST DETOUR {} ({:.2}x, {}v)",
+                    w.net_name, w.detour_ratio, w.vias
+                )
+            } else if let Some(ref w) = eval.report.worst_via_net
+                && w.net_id == net_id
+            {
+                format!(
+                    "VIA HOTSPOT {} ({}v, {:.2}x)",
+                    w.net_name, w.vias, w.detour_ratio
+                )
+            } else {
+                format!("OFFENDER NET {net_id}")
+            };
+            return (zoomed, label, Some(net_id));
+        }
+    }
+    let dense = densest_third_bounds(project, full_bounds);
+    (dense, "DENSEST REGION (3X)".into(), None)
+}
+
+fn choose_zoom2(
+    project: &Project,
+    eval: &EvaluatedBoard,
+    pads: &[PlacedPad],
+    full_bounds: Bounds,
+) -> (Bounds, String, PanelMode) {
+    // Priority 1: DRC error hotspot cluster
+    if !eval.drc_hotspots.is_empty() {
+        let center = densest_point_cluster(&eval.drc_hotspots);
+        let bw = (full_bounds.max[0] - full_bounds.min[0]).max(10.0);
+        let bh = (full_bounds.max[1] - full_bounds.min[1]).max(10.0);
+        let half_w = (bw / 6.0).clamp(4.0, 18.0);
+        let half_h = (bh / 6.0).clamp(4.0, 14.0);
+        let b = clamp_bounds(
+            Bounds {
+                min: [center[0] - half_w, center[1] - half_h],
+                max: [center[0] + half_w, center[1] + half_h],
+            },
+            full_bounds,
+        );
+        return (
+            b,
+            format!("DRC ERROR HOTSPOT ({} ERR)", eval.report.drc_errors),
+            PanelMode::ZoomDiffPairOrHotspot {
+                highlight_nets: eval.diff_pair_net_ids.clone(),
+                draw_drc: true,
+            },
+        );
+    }
+
+    // Priority 2: Diff-pair corridor zoom
+    if !eval.diff_pair_net_ids.is_empty() {
+        let mut pts = Vec::new();
+        for t in &project.tracks {
+            if eval.diff_pair_net_ids.contains(&t.net) {
+                pts.push(t.start);
+                pts.push(t.end);
+            }
+        }
+        if let Some(b) = bounds_of_points(&pts) {
+            let zoomed = expand_and_clamp_zoom(b, full_bounds, 2.0, 8.0);
+            return (
+                zoomed,
+                format!("DIFF PAIRS ({} PAIRS)", eval.report.diff_pair_count),
+                PanelMode::ZoomDiffPairOrHotspot {
+                    highlight_nets: eval.diff_pair_net_ids.clone(),
+                    draw_drc: false,
+                },
+            );
+        }
+    }
+
+    // Priority 3: Densest IC breakout (component with the most pads)
+    let mut pads_per_inst: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+    for p in pads {
+        pads_per_inst
+            .entry(p.instance)
+            .or_default()
+            .push(p.center());
+    }
+    if let Some((&inst_id, pts)) = pads_per_inst
+        .iter()
+        .max_by_key(|(_, pts)| pts.len())
+        .filter(|(_, pts)| pts.len() >= 6)
+        && let Some(b) = bounds_of_points(pts)
+    {
+        let des = project
+            .instance(inst_id)
+            .map(|i| i.designator.clone())
+            .unwrap_or_else(|| format!("U{inst_id}"));
+        let zoomed = expand_and_clamp_zoom(b, full_bounds, 3.0, 10.0);
+        return (
+            zoomed,
+            format!("DENSEST IC BREAKOUT {des} ({} PADS)", pts.len()),
+            PanelMode::ZoomDiffPairOrHotspot {
+                highlight_nets: BTreeSet::new(),
+                draw_drc: false,
+            },
+        );
+    }
+
+    // Fallback: densest third of copper
+    let dense = densest_third_bounds(project, full_bounds);
+    (
+        dense,
+        "DENSEST COPPER BREAKOUT (3X)".into(),
+        PanelMode::ZoomDiffPairOrHotspot {
+            highlight_nets: BTreeSet::new(),
+            draw_drc: false,
+        },
+    )
+}
+
+fn densest_point_cluster(points: &[Point]) -> Point {
+    let mut best_pt = points[0];
+    let mut best_score = 0usize;
+    for &p in points {
+        let score = points.iter().filter(|&&q| seg_len(p, q) <= 10.0).count();
+        if score > best_score {
+            best_score = score;
+            best_pt = p;
+        }
+    }
+    best_pt
+}
+
+fn densest_third_bounds(project: &Project, full: Bounds) -> Bounds {
+    let bw = (full.max[0] - full.min[0]).max(1.0);
+    let bh = (full.max[1] - full.min[1]).max(1.0);
+    const GRID: usize = 18;
+    let mut cells = [[0u32; GRID]; GRID];
+    let mut bump = |p: Point, w: u32| {
+        let gx = (((p[0] - full.min[0]) / bw) * (GRID as f64))
+            .floor()
+            .clamp(0.0, (GRID - 1) as f64) as usize;
+        let gy = (((p[1] - full.min[1]) / bh) * (GRID as f64))
+            .floor()
+            .clamp(0.0, (GRID - 1) as f64) as usize;
+        cells[gy][gx] = cells[gy][gx].saturating_add(w);
+    };
+    for t in &project.tracks {
+        bump(t.start, 1);
+        bump(t.end, 1);
+        bump(
+            [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])],
+            1,
+        );
+    }
+    for v in &project.vias {
+        bump(v.position, 3);
+    }
+    let win = GRID / 3;
+    let mut best = (0usize, 0usize, 0u32);
+    for r0 in 0..=(GRID - win) {
+        for c0 in 0..=(GRID - win) {
+            let mut sum = 0u32;
+            for row in &cells[r0..(r0 + win)] {
+                for &val in &row[c0..(c0 + win)] {
+                    sum = sum.saturating_add(val);
+                }
+            }
+            if sum > best.2 {
+                best = (c0, r0, sum);
+            }
+        }
+    }
+    let cell_w = bw / (GRID as f64);
+    let cell_h = bh / (GRID as f64);
+    Bounds {
+        min: [
+            full.min[0] + (best.0 as f64) * cell_w,
+            full.min[1] + (best.1 as f64) * cell_h,
+        ],
+        max: [
+            full.min[0] + ((best.0 + win) as f64) * cell_w,
+            full.min[1] + ((best.1 + win) as f64) * cell_h,
+        ],
+    }
+}
+
+fn expand_and_clamp_zoom(b: Bounds, full: Bounds, pad: f64, min_span: f64) -> Bounds {
+    let cx = 0.5 * (b.min[0] + b.max[0]);
+    let cy = 0.5 * (b.min[1] + b.max[1]);
+    let half_w = (0.5 * (b.max[0] - b.min[0]) + pad).max(0.5 * min_span);
+    let half_h = (0.5 * (b.max[1] - b.min[1]) + pad).max(0.5 * min_span);
+    clamp_bounds(
+        Bounds {
+            min: [cx - half_w, cy - half_h],
+            max: [cx + half_w, cy + half_h],
+        },
+        full,
+    )
+}
+
+fn clamp_bounds(b: Bounds, full: Bounds) -> Bounds {
+    let fw = full.max[0] - full.min[0];
+    let fh = full.max[1] - full.min[1];
+    let w = (b.max[0] - b.min[0]).min(fw);
+    let h = (b.max[1] - b.min[1]).min(fh);
+    let min_x = b.min[0].clamp(full.min[0], (full.max[0] - w).max(full.min[0]));
+    let min_y = b.min[1].clamp(full.min[1], (full.max[1] - h).max(full.min[1]));
+    Bounds {
+        min: [min_x, min_y],
+        max: [min_x + w, min_y + h],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level tiny-skia drawing helpers + built-in 5×7 bitmap ASCII font
+// ---------------------------------------------------------------------------
+
+fn fill_polygon_with_holes(
+    pix: &mut Pixmap,
+    vp: &Viewport,
+    outer: &[Point],
+    holes: &[Vec<Point>],
+    color: Color,
+) {
+    if outer.len() < 3 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    let (x0, y0) = vp.pt(outer[0]);
+    pb.move_to(x0, y0);
+    for &p in outer.iter().skip(1) {
+        let (x, y) = vp.pt(p);
+        pb.line_to(x, y);
+    }
+    pb.close();
+
+    for hole in holes {
+        if hole.len() < 3 {
+            continue;
+        }
+        let (hx0, hy0) = vp.pt(hole[0]);
+        pb.move_to(hx0, hy0);
+        for &p in hole.iter().skip(1) {
+            let (hx, hy) = vp.pt(p);
+            pb.line_to(hx, hy);
+        }
+        pb.close();
+    }
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pix.fill_path(
+            &path,
+            &paint,
+            FillRule::EvenOdd,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn stroke_closed_ring(pix: &mut Pixmap, vp: &Viewport, ring: &[Point], color: Color, width: f32) {
+    if ring.len() < 3 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    let (x0, y0) = vp.pt(ring[0]);
+    pb.move_to(x0, y0);
+    for &p in ring.iter().skip(1) {
+        let (x, y) = vp.pt(p);
+        pb.line_to(x, y);
+    }
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_bounds_box(pix: &mut Pixmap, vp: &Viewport, b: Bounds, color: Color, width: f32) {
+    let ring = [
+        [b.min[0], b.min[1]],
+        [b.max[0], b.min[1]],
+        [b.max[0], b.max[1]],
+        [b.min[0], b.max[1]],
+    ];
+    stroke_closed_ring(pix, vp, &ring, color, width);
+}
+
+fn fill_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r.max(0.5)) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pix.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn stroke_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r.max(0.5)) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn stroke_line(pix: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, width: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn fill_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        pix.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+}
+
+/// Crisp 5×7 pixel bitmap text renderer (zero external font files).
+fn draw_text(pix: &mut Pixmap, x0: i32, y0: i32, text: &str, scale: i32, rgb: (u8, u8, u8)) {
+    let color = Color::from_rgba8(rgb.0, rgb.1, rgb.2, 255);
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    let s = scale.max(1);
+    let mut cursor_x = x0;
+    for ch in text.chars() {
+        let glyph = glyph_5x7(ch.to_ascii_uppercase());
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 != 0 {
+                    let px = cursor_x + col * s;
+                    let py = y0 + (row as i32) * s;
+                    if let Some(r) = Rect::from_xywh(px as f32, py as f32, s as f32, s as f32) {
+                        pix.fill_rect(r, &paint, Transform::identity(), None);
+                    }
+                }
+            }
+        }
+        cursor_x += 6 * s;
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        ':' => [
+            0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
+        _ => [0; 7],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Console formatting & geometry math helpers
+// ---------------------------------------------------------------------------
+
+fn print_report(r: &RouteGradeReport, import_note: Option<&str>) {
+    println!("=== route-grade: {} ===", r.board);
+    if let Some(note) = import_note {
+        println!("  {note}");
+    }
+    if r.pass {
+        println!("  VERDICT: PASS (0 DRC errors, 0 open nets)");
+    } else {
+        println!("  VERDICT: FAIL ({})", r.fail_reasons.join(", "));
+    }
+    println!(
+        "  Board: {:.1}x{:.1} mm | {}L | {} parts | {} pads | {} multi-pad nets",
+        r.board_width_mm,
+        r.board_height_mm,
+        r.copper_layers,
+        r.components,
+        r.pads_total,
+        r.total_multi_pad_nets
+    );
+    println!(
+        "  Strict DRC: {} errors ({} rows), {} warnings | Open nets: {} ({} airwires, {:.1}% routed)",
+        r.drc_errors,
+        r.drc_error_rows,
+        r.drc_warnings,
+        r.open_nets,
+        r.open_connections,
+        r.routed_net_pct
+    );
+    if !r.drc_errors_by_code.is_empty() {
+        let codes: Vec<String> = r
+            .drc_errors_by_code
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  DRC breakdown: {}", codes.join(", "));
+    }
+    println!(
+        "  Vias: {} total ({:.2}/net) | unnecessary_via_pairs={}",
+        r.vias_total, r.vias_per_net, r.unnecessary_via_pairs
+    );
+    println!(
+        "  Detour ratio (vs Manhattan MST): p50={:.3} p95={:.3} max={:.3}",
+        r.detour_ratio_p50, r.detour_ratio_p95, r.detour_ratio_max
+    );
+    println!(
+        "  Geometry: {} segs ({:.2}/conn) | micro_jog={} ({:.1}%) | bends/net={:.2} | non_45={} | acute={} | stubs={}",
+        r.segments_total,
+        r.segments_per_connection,
+        r.micro_jog_count,
+        r.micro_jog_pct,
+        r.bends_per_net,
+        r.non_45_segments,
+        r.acute_angles,
+        r.dangling_stubs
+    );
+    println!(
+        "  High-speed/Planes: diff_pairs={} (uncoupled={}, skew={}, gap={}) | plane_stitch={:.1}% ({} pads) | inner_plane_cuts={} ({:.1} mm)",
+        r.diff_pair_count,
+        r.diff_pair_uncoupled_violations,
+        r.diff_pair_skew_violations,
+        r.diff_pair_gap_violations,
+        r.power_plane_short_stitch_pct,
+        r.plane_net_pads,
+        r.plane_signal_cut_segments,
+        r.plane_signal_cut_mm
+    );
+}
+
+fn print_comparison(c: &ComparisonReport) {
+    println!("=== route-grade comparison: {} ===", c.board);
+    if let Some(ref note) = c.import_note {
+        println!("  {note}");
+    }
+    println!(
+        "  SparkRoute headless: {:.0} ms | status={} | routed={}/{} | +{} tracks, +{} vias",
+        c.reroute_ms,
+        c.autoroute_summary.status,
+        c.autoroute_summary.nets_routed,
+        c.autoroute_summary.nets_total,
+        c.autoroute_summary.tracks_added,
+        c.autoroute_summary.vias_added
+    );
+    println!();
+    println!("  Metric                          | Original     | Rerouted");
+    println!("  --------------------------------+--------------+-------------");
+    let o = &c.original;
+    let r = &c.rerouted;
+    println!(
+        "  Verdict                         | {:<12} | {}",
+        o.verdict, r.verdict
+    );
+    println!(
+        "  DRC errors (strict)             | {:<12} | {}",
+        o.drc_errors, r.drc_errors
+    );
+    println!(
+        "  Open nets                       | {:<12} | {}",
+        o.open_nets, r.open_nets
+    );
+    println!(
+        "  Routed nets %                   | {:<11.1}% | {:.1}%",
+        o.routed_net_pct, r.routed_net_pct
+    );
+    println!(
+        "  Vias total                      | {:<12} | {}",
+        o.vias_total, r.vias_total
+    );
+    println!(
+        "  Unnecessary via pairs           | {:<12} | {}",
+        o.unnecessary_via_pairs, r.unnecessary_via_pairs
+    );
+    println!(
+        "  Detour p50 / p95 / max          | {:.2}/{:.2}/{:.2} | {:.2}/{:.2}/{:.2}",
+        o.detour_ratio_p50,
+        o.detour_ratio_p95,
+        o.detour_ratio_max,
+        r.detour_ratio_p50,
+        r.detour_ratio_p95,
+        r.detour_ratio_max
+    );
+    println!(
+        "  Micro-jog % (<0.8mm non-pad)    | {:<11.1}% | {:.1}%",
+        o.micro_jog_pct, r.micro_jog_pct
+    );
+    println!(
+        "  Bends / net                     | {:<12.2} | {:.2}",
+        o.bends_per_net, r.bends_per_net
+    );
+    println!(
+        "  Non-45° segments                | {:<12} | {}",
+        o.non_45_segments, r.non_45_segments
+    );
+    println!(
+        "  Acute angles                    | {:<12} | {}",
+        o.acute_angles, r.acute_angles
+    );
+    println!(
+        "  Dangling stubs                  | {:<12} | {}",
+        o.dangling_stubs, r.dangling_stubs
+    );
+    println!(
+        "  Diff-pair uncoupled / skew      | {:<5} / {:<4} | {} / {}",
+        o.diff_pair_uncoupled_violations,
+        o.diff_pair_skew_violations,
+        r.diff_pair_uncoupled_violations,
+        r.diff_pair_skew_violations
+    );
+    println!(
+        "  Power plane short-stitch %      | {:<11.1}% | {:.1}%",
+        o.power_plane_short_stitch_pct, r.power_plane_short_stitch_pct
+    );
+    println!(
+        "  Inner plane signal cuts (mm)    | {:<5} ({:.1}) | {} ({:.1})",
+        o.plane_signal_cut_segments,
+        o.plane_signal_cut_mm,
+        r.plane_signal_cut_segments,
+        r.plane_signal_cut_mm
+    );
+}
+
+fn board_outer_bounds(project: &Project) -> Bounds {
+    let ring = project.board().outer.flatten(0.25);
+    bounds_of_points(&ring).unwrap_or(Bounds {
+        min: [0.0, 0.0],
+        max: [
+            project.board_size[0].max(1.0),
+            project.board_size[1].max(1.0),
+        ],
+    })
+}
+
+fn bounds_of_points(pts: &[Point]) -> Option<Bounds> {
+    let first = *pts.first()?;
+    let mut min = first;
+    let mut max = first;
+    for &p in pts.iter().skip(1) {
+        min[0] = min[0].min(p[0]);
+        min[1] = min[1].min(p[1]);
+        max[0] = max[0].max(p[0]);
+        max[1] = max[1].max(p[1]);
+    }
+    Some(Bounds { min, max })
+}
+
+fn polygon_area(ring: &[Point]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
+}
+
+fn snap_pt(p: Point) -> (i64, i64) {
+    (
+        (p[0] * 1000.0).round() as i64,
+        (p[1] * 1000.0).round() as i64,
+    )
+}
+
+fn unsnap_pt(p: (i64, i64)) -> Point {
+    [(p.0 as f64) * 1e-3, (p.1 as f64) * 1e-3]
+}
+
+fn seg_len(a: Point, b: Point) -> f64 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
+}
+
+fn seg_to_seg_dist(a0: Point, a1: Point, b0: Point, b1: Point) -> f64 {
+    if segments_intersect(a0, a1, b0, b1) {
+        return 0.0;
+    }
+    segment_distance(a0, b0, b1)
+        .min(segment_distance(a1, b0, b1))
+        .min(segment_distance(b0, a0, a1))
+        .min(segment_distance(b1, a0, a1))
+}
+
+fn segments_intersect(a0: Point, a1: Point, b0: Point, b1: Point) -> bool {
+    let orient = |p: Point, q: Point, r: Point| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars && max_chars > 3 {
+        out.truncate(out.len().saturating_sub(3));
+        out.push_str("...");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_core::layout::autoroute::synth::{
+        DifficultyGrade, StackupKind, SynthBoardConfig, generate_synth_board,
+    };
+    use sparksmith_core::model::{Track, Via, ViaFill, ViaSpan};
+
+    fn make_base_board(stackup: StackupKind) -> Result<Project> {
+        let mut p = generate_synth_board(SynthBoardConfig {
+            seed: 42,
+            stackup,
+            difficulty: DifficultyGrade::Easy,
+        })?;
+        p.tracks.clear();
+        p.vias.clear();
+        recompute_stale_fills(&mut p);
+        Ok(p)
+    }
+
+    #[test]
+    fn open_unrouted_board_triggers_hard_fail_gate() -> Result<()> {
+        let project = make_base_board(StackupKind::TwoLayer)?;
+        let report = grade_project(&project, "unrouted-2l");
+        assert!(!report.pass, "unrouted board must fail hard gate");
+        assert_eq!(report.verdict, "FAIL");
+        assert!(report.open_nets > 0);
+        assert!(report.routed_net_pct < 100.0);
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_metrics_catch_micro_jogs_non_45_acute_and_unnecessary_vias() -> Result<()> {
+        let mut project = make_base_board(StackupKind::TwoLayer)?;
+        let graph = CopperGraph::of(&project);
+        // Find a 2-pad signal net (non-GND, non-+3V3).
+        let mut by_net: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+        for p in graph.pads() {
+            by_net.entry(p.net).or_default().push(p);
+        }
+        let (&sig_net, sig_pads) = by_net
+            .iter()
+            .find(|&(&id, ps)| {
+                ps.len() == 2
+                    && project
+                        .nets
+                        .iter()
+                        .find(|n| n.id == id)
+                        .is_some_and(|n| n.name != "GND" && n.name != "+3V3")
+            })
+            .ok_or("expected a 2-pad signal net in synthetic board")?;
+
+        let a = sig_pads[0].position;
+        let b = sig_pads[1].position;
+
+        // Place a clean mid-board synthetic defective chain:
+        // 1. Acute hairpin (< 45° interior angle) + non-45° segment + micro-jog (< 0.8 mm).
+        let mid1 = [a[0] + 5.0, a[1] + 2.0]; // ~21.8° non-45°
+        let mid2 = [mid1[0] + 0.4, mid1[1]]; // 0.4 mm micro-jog away from pads
+        let mid3 = [mid2[0] - 2.0, mid2[1] + 0.3]; // sharp acute bend back (~8.5°)
+
+        fn push_track(
+            project: &mut Project,
+            net: Id,
+            start: Point,
+            end: Point,
+            layer: CopperLayer,
+        ) {
+            let id = project.next_id;
+            project.next_id += 1;
+            project.tracks.push(Track {
+                id,
+                net,
+                start,
+                end,
+                width: 0.2,
+                layer,
+                locked: false,
+            });
+        }
+        fn push_via(project: &mut Project, net: Id, pos: Point) {
+            let id = project.next_id;
+            project.next_id += 1;
+            project.vias.push(Via {
+                id,
+                net,
+                position: pos,
+                drill: 0.3,
+                diameter: 0.6,
+                span: ViaSpan::Through,
+                tented: true,
+                fill: ViaFill::default(),
+                locked: false,
+            });
+        }
+
+        push_track(&mut project, sig_net, a, mid1, CopperLayer::Top);
+        push_track(&mut project, sig_net, mid1, mid2, CopperLayer::Top);
+        push_track(&mut project, sig_net, mid2, mid3, CopperLayer::Top);
+
+        // Add an unnecessary via-down -> 1.5 mm bottom hop -> via-up pair in open space.
+        let v1 = [mid3[0], mid3[1] + 2.0];
+        let v2 = [v1[0] + 1.5, v1[1]];
+        push_track(&mut project, sig_net, mid3, v1, CopperLayer::Top);
+        push_via(&mut project, sig_net, v1);
+        push_track(&mut project, sig_net, v1, v2, CopperLayer::Bottom);
+        push_via(&mut project, sig_net, v2);
+        push_track(&mut project, sig_net, v2, b, CopperLayer::Top);
+
+        // Also add a dangling stub hanging off mid1.
+        push_track(
+            &mut project,
+            sig_net,
+            mid1,
+            [mid1[0], mid1[1] - 2.5],
+            CopperLayer::Top,
+        );
+
+        let report = grade_project(&project, "defective-synthetic");
+        assert!(report.micro_jog_count >= 1, "expected micro-jog detection");
+        assert!(report.non_45_segments >= 1, "expected non-45° detection");
+        assert!(report.acute_angles >= 1, "expected acute angle detection");
+        assert!(
+            report.unnecessary_via_pairs >= 1,
+            "expected unnecessary via pair detection"
+        );
+        assert!(
+            report.dangling_stubs >= 1,
+            "expected dangling stub detection"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inner_plane_signal_cut_and_stitch_metrics_work() -> Result<()> {
+        let mut project = make_base_board(StackupKind::FourLayer)?;
+        // Pick a signal net (not GND/+3V3) and put a track on Inner(1) (GND plane).
+        let sig_net = project
+            .nets
+            .iter()
+            .find(|n| n.name != "GND" && n.name != "+3V3" && n.name != "VIN")
+            .ok_or("expected signal net")?
+            .id;
+        let id = project.next_id;
+        project.next_id += 1;
+        project.tracks.push(Track {
+            id,
+            net: sig_net,
+            start: [10.0, 10.0],
+            end: [25.0, 10.0],
+            width: 0.2,
+            layer: CopperLayer::Inner(1),
+            locked: false,
+        });
+
+        let report = grade_project(&project, "plane-cut-4l");
+        assert_eq!(report.plane_signal_cut_segments, 1);
+        assert!((report.plane_signal_cut_mm - 15.0).abs() < 0.1);
+        assert!(report.plane_net_pads > 0);
+        // Unstitched SMD GND/+3V3 pads on 4L with no vias should show low short-stitch %.
+        assert!(report.power_plane_short_stitch_pct < 50.0);
+        Ok(())
+    }
+
+    #[test]
+    fn forensic_6panel_png_renders_valid_png() -> Result<()> {
+        let project = make_base_board(StackupKind::FourLayer)?;
+        let eval = evaluate_board(&project, "render-smoke");
+        let dir = tempfile::tempdir()?;
+        let png_path = dir.path().join("forensic-6panel.png");
+        render_forensic_6panel(&project, &eval, &png_path)?;
+        let bytes = std::fs::read(&png_path)?;
+        assert!(bytes.len() > 2048, "PNG should be non-trivial");
+        assert_eq!(
+            &bytes[..8],
+            b"\x89PNG\r\n\x1a\n",
+            "output must carry valid PNG signature"
+        );
+        Ok(())
+    }
+}

@@ -17,6 +17,7 @@ mod package;
 mod raw_keys;
 mod record_website;
 mod release;
+mod route_grade;
 mod route_space;
 mod test_frames;
 mod ui_containers;
@@ -151,6 +152,11 @@ fn run() -> Result<()> {
         return bench_route::run_bench(rest);
     }
     if let Some((command, rest)) = args.split_first()
+        && command == "route-grade"
+    {
+        return route_grade::run(rest);
+    }
+    if let Some((command, rest)) = args.split_first()
         && command == "agent-bench"
     {
         let mut call = vec![
@@ -277,7 +283,7 @@ fn run() -> Result<()> {
         "raw-keys" => raw_keys::check(),
         "test-frames" => test_frames::check(),
         _ => Err(
-            "usage: cargo xtask agent-bench ARGS | route-dataset [--boards N] [--out PATH] [--seed S] [--threads T] [--real-board PATH]... | route-bench [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
+            "usage: cargo xtask agent-bench ARGS | route-grade <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] [--reroute] [--save-import PATH] [--save-rerouted PATH] [--profile ID] [--strict-exit] | route-dataset [--boards N] [--out PATH] [--seed S] [--threads T] [--real-board PATH]... | route-bench [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
              | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH] | record-website [--shot <slug|view-toggle|all>] [--out <dir>] [--contact-sheet-only] [--list]"
                 .into(),
