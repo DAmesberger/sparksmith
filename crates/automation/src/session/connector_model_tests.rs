@@ -36,7 +36,13 @@ fn library(dir: &Path) -> TestResult<PathBuf> {
     let root = dir.join("library");
     std::fs::create_dir_all(root.join("generators"))?;
     std::fs::write(root.join(MARKER), "{\"format\":1}\n")?;
-    for name in ["wire-to-board", "board-to-board", "microsd"] {
+    for name in [
+        "wire-to-board",
+        "board-to-board",
+        "microsd",
+        "usb-c-receptacle",
+        "smd-crystal",
+    ] {
         copy_dir(
             &Path::new(SHIPPED).join(name),
             &root.join("generators").join(name),
@@ -102,6 +108,14 @@ fn every_connector_preset_makes_a_part_with_its_model() -> TestResult {
         (
             "microsd",
             include_str!("../../../../generators/microsd/presets.json"),
+        ),
+        (
+            "usb-c-receptacle",
+            include_str!("../../../../generators/usb-c-receptacle/presets.json"),
+        ),
+        (
+            "smd-crystal",
+            include_str!("../../../../generators/smd-crystal/presets.json"),
         ),
     ] {
         let presets = serde_json::from_str::<Vec<Value>>(presets)?;

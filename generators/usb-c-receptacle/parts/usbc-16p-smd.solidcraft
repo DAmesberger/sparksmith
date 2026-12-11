@@ -1,0 +1,3144 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "USB-C receptacle, 16-pin pure SMD",
+  "units": "mm",
+  "params": [
+    {
+      "name": "width",
+      "expr": "8.94 mm",
+      "unit": "mm",
+      "comment": "shell outer width (x)",
+      "model": false
+    },
+    {
+      "name": "depth",
+      "expr": "7.35 mm",
+      "unit": "mm",
+      "comment": "shell depth (y), mating face at -depth/2",
+      "model": false
+    },
+    {
+      "name": "height",
+      "expr": "3.26 mm",
+      "unit": "mm",
+      "comment": "seated height above z = 0",
+      "model": false
+    },
+    {
+      "name": "opening_w",
+      "expr": "8.34 mm",
+      "unit": "mm",
+      "comment": "mating stadium opening width",
+      "model": false
+    },
+    {
+      "name": "opening_h",
+      "expr": "2.56 mm",
+      "unit": "mm",
+      "comment": "mating stadium opening height",
+      "model": false
+    },
+    {
+      "name": "opening_z",
+      "expr": "1.68 mm",
+      "unit": "mm",
+      "comment": "mating opening centre height",
+      "model": false
+    },
+    {
+      "name": "shell_t",
+      "expr": "0.30 mm",
+      "unit": "mm",
+      "comment": "shell stainless sheet thickness",
+      "model": false
+    },
+    {
+      "name": "lip_len",
+      "expr": "0.35 mm",
+      "unit": "mm",
+      "comment": "rolled front entry lip length",
+      "model": false
+    },
+    {
+      "name": "lip_chamfer",
+      "expr": "0.08 mm",
+      "unit": "mm",
+      "comment": "front lip inner lead-in flare",
+      "model": false
+    },
+    {
+      "name": "tongue_w",
+      "expr": "6.69 mm",
+      "unit": "mm",
+      "comment": "recessed LCP tongue width",
+      "model": false
+    },
+    {
+      "name": "tongue_t",
+      "expr": "0.70 mm",
+      "unit": "mm",
+      "comment": "recessed LCP tongue thickness",
+      "model": false
+    },
+    {
+      "name": "tongue_recess",
+      "expr": "0.60 mm",
+      "unit": "mm",
+      "comment": "tongue tip recess behind mating face",
+      "model": false
+    },
+    {
+      "name": "insulator_depth",
+      "expr": "2.1 mm",
+      "unit": "mm",
+      "comment": "rear LCP insulator depth",
+      "model": false
+    },
+    {
+      "name": "opening_u",
+      "expr": "opening_w",
+      "unit": "mm",
+      "comment": "opening datum width",
+      "model": false
+    },
+    {
+      "name": "opening_v",
+      "expr": "opening_h",
+      "unit": "mm",
+      "comment": "opening datum height",
+      "model": false
+    },
+    {
+      "name": "opening_r",
+      "expr": "opening_h / 2",
+      "unit": "mm",
+      "comment": "opening datum corner radius",
+      "model": false
+    },
+    {
+      "name": "opening_depth",
+      "expr": "1.85 mm",
+      "unit": "mm",
+      "comment": "opening datum depth",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "width * 0.55",
+      "unit": "mm",
+      "comment": "marking area along u",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "depth * 0.45",
+      "unit": "mm",
+      "comment": "marking area along v",
+      "model": false
+    },
+    {
+      "name": "pitch",
+      "expr": "0.50 mm",
+      "unit": "mm",
+      "comment": "signal contact pitch",
+      "model": false
+    },
+    {
+      "name": "vbus_x",
+      "expr": "2.40 mm",
+      "unit": "mm",
+      "comment": "VBUS tail centre |x|",
+      "model": false
+    },
+    {
+      "name": "gnd_x",
+      "expr": "3.20 mm",
+      "unit": "mm",
+      "comment": "GND tail centre |x|",
+      "model": false
+    },
+    {
+      "name": "signal_tail_w",
+      "expr": "0.22 mm",
+      "unit": "mm",
+      "comment": "signal tail width",
+      "model": false
+    },
+    {
+      "name": "power_tail_w",
+      "expr": "0.46 mm",
+      "unit": "mm",
+      "comment": "VBUS/GND tail width",
+      "model": false
+    },
+    {
+      "name": "tail_t",
+      "expr": "0.15 mm",
+      "unit": "mm",
+      "comment": "solder tail thickness",
+      "model": false
+    },
+    {
+      "name": "land_y",
+      "expr": "4.03 mm",
+      "unit": "mm",
+      "comment": "SMD tail land centre y",
+      "model": false
+    },
+    {
+      "name": "tail_start",
+      "expr": "3.30 mm",
+      "unit": "mm",
+      "comment": "tail start y under rear insulator",
+      "model": false
+    },
+    {
+      "name": "tail_end",
+      "expr": "4.35 mm",
+      "unit": "mm",
+      "comment": "tail tip y on land",
+      "model": false
+    },
+    {
+      "name": "foot_outer_x",
+      "expr": "5.65 mm",
+      "unit": "mm",
+      "comment": "SMD shield foot outer |x|",
+      "model": false
+    },
+    {
+      "name": "front_y",
+      "expr": "-0.825 mm",
+      "unit": "mm",
+      "comment": "front SMD shield foot centre y",
+      "model": false
+    },
+    {
+      "name": "rear_y",
+      "expr": "3.105 mm",
+      "unit": "mm",
+      "comment": "rear SMD shield foot centre y",
+      "model": false
+    },
+    {
+      "name": "foot_len",
+      "expr": "1.40 mm",
+      "unit": "mm",
+      "comment": "SMD shield foot length along y",
+      "model": false
+    },
+    {
+      "name": "peg_x",
+      "expr": "2.89 mm",
+      "unit": "mm",
+      "comment": "locating peg centre |x|",
+      "model": false
+    },
+    {
+      "name": "peg_y",
+      "expr": "2.605 mm",
+      "unit": "mm",
+      "comment": "locating peg centre y",
+      "model": false
+    },
+    {
+      "name": "peg_d",
+      "expr": "0.50 mm",
+      "unit": "mm",
+      "comment": "locating peg diameter",
+      "model": false
+    },
+    {
+      "name": "d20",
+      "expr": "0.28 mm",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "Shell profile",
+      "suppressed": false,
+      "param_names": [
+        "d1"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-depth / 2 + lip_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "sobl",
+            "pos": [-2.8899999999999997, -3.26],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "sobr",
+            "pos": [2.8899999999999997, -3.26],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "sotr",
+            "pos": [2.8899999999999997, -0.09999999999999987],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "sotl",
+            "pos": [-2.8899999999999997, -0.09999999999999987],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "socr",
+            "pos": [2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "socl",
+            "pos": [-2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "sibl",
+            "pos": [-2.8899999999999997, -2.96],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) - ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "sibr",
+            "pos": [2.8899999999999997, -2.96],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) - ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "sitr",
+            "pos": [2.8899999999999997, -0.3999999999999999],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) + ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "sitl",
+            "pos": [-2.8899999999999997, -0.3999999999999999],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) + ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "sicr",
+            "pos": [2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "sicl",
+            "pos": [-2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 5,
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 6,
+            "a": 4,
+            "b": 1,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 7,
+            "b": 8,
+            "construction": false
+          },
+          {
+            "id": "a3",
+            "type": "arc",
+            "c": 11,
+            "a": 8,
+            "b": 9,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 9,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "a4",
+            "type": "arc",
+            "c": 12,
+            "a": 10,
+            "b": 7,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "a": 4,
+          "l": 4
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Shell",
+      "suppressed": false,
+      "body_names": [
+        "shell"
+      ],
+      "requested_body_names": [
+        "shell"
+      ],
+      "param_names": [
+        "d2"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "l1",
+            "a1",
+            "l2",
+            "a2"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "a1",
+              "side": "inside"
+            },
+            {
+              "curve": "a2",
+              "side": "inside"
+            },
+            {
+              "curve": "l1",
+              "side": "left"
+            },
+            {
+              "curve": "l2",
+              "side": "left"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "depth - lip_len",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 3,
+      "name": "Lip profile",
+      "suppressed": false,
+      "param_names": [
+        "d3"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-depth / 2"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "lobl",
+            "pos": [-2.8899999999999997, -3.26],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "lobr",
+            "pos": [2.8899999999999997, -3.26],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "lotr",
+            "pos": [2.8899999999999997, -0.09999999999999987],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "lotl",
+            "pos": [-2.8899999999999997, -0.09999999999999987],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * shell_t) / 2)"
+            }
+          },
+          {
+            "id": "locr",
+            "pos": [2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "locl",
+            "pos": [-2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * shell_t) / 2 - ((opening_h + 2 * shell_t) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "libl",
+            "pos": [-2.8899999999999997, -3.04],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * lip_chamfer) / 2)"
+            }
+          },
+          {
+            "id": "libr",
+            "pos": [2.8899999999999997, -3.04],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z) - ((opening_h + 2 * lip_chamfer) / 2)"
+            }
+          },
+          {
+            "id": "litr",
+            "pos": [2.8899999999999997, -0.31999999999999984],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * lip_chamfer) / 2)"
+            }
+          },
+          {
+            "id": "litl",
+            "pos": [-2.8899999999999997, -0.31999999999999984],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z) + ((opening_h + 2 * lip_chamfer) / 2)"
+            }
+          },
+          {
+            "id": "licr",
+            "pos": [2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "licl",
+            "pos": [-2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w + 2 * lip_chamfer) / 2 - ((opening_h + 2 * lip_chamfer) / 2))",
+              "y": "(-opening_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 5,
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 6,
+            "a": 4,
+            "b": 1,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 7,
+            "b": 8,
+            "construction": false
+          },
+          {
+            "id": "a3",
+            "type": "arc",
+            "c": 11,
+            "a": 8,
+            "b": 9,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 9,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "a4",
+            "type": "arc",
+            "c": 12,
+            "a": 10,
+            "b": 7,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "a": 4,
+          "l": 4
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Rolled lip",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "type": "extrude",
+      "sketch": 3,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "l1",
+            "a1",
+            "l2",
+            "a2"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "a1",
+              "side": "inside"
+            },
+            {
+              "curve": "a2",
+              "side": "inside"
+            },
+            {
+              "curve": "l1",
+              "side": "left"
+            },
+            {
+              "curve": "l2",
+              "side": "left"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "lip_len",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "shell"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "emi slot l",
+      "suppressed": false,
+      "param_names": [
+        "d5",
+        "d6",
+        "d7"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "-2.4 mm",
+        "-depth / 2 + 1.5 mm",
+        "height - shell_t - 0.1 mm"
+      ],
+      "length": "(-1.3 mm) - (-2.4 mm)",
+      "width": "(-depth / 2 + 2.3 mm) - (-depth / 2 + 1.5 mm)",
+      "height": "(height + 0.2 mm) - (height - shell_t - 0.1 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 6,
+      "name": "emi slot r",
+      "suppressed": false,
+      "param_names": [
+        "d8",
+        "d9",
+        "d10"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "1.3 mm",
+        "-depth / 2 + 1.5 mm",
+        "height - shell_t - 0.1 mm"
+      ],
+      "length": "(2.4 mm) - (1.3 mm)",
+      "width": "(-depth / 2 + 2.3 mm) - (-depth / 2 + 1.5 mm)",
+      "height": "(height + 0.2 mm) - (height - shell_t - 0.1 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 7,
+      "name": "rear flap",
+      "suppressed": false,
+      "param_names": [
+        "d11",
+        "d12",
+        "d13"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "-opening_w / 2 + 0.8 mm",
+        "depth / 2 - shell_t",
+        "opening_z - 0.1 mm"
+      ],
+      "length": "(opening_w / 2 - 0.8 mm) - (-opening_w / 2 + 0.8 mm)",
+      "width": "(depth / 2) - (depth / 2 - shell_t)",
+      "height": "(height - shell_t + 0.05 mm) - (opening_z - 0.1 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 8,
+      "name": "Insulator profile",
+      "suppressed": false,
+      "param_names": [
+        "d14"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "depth / 2 - insulator_depth"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "inbl",
+            "pos": [-2.8899999999999997, -2.96],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) - ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "inbr",
+            "pos": [2.8899999999999997, -2.96],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) - ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "intr",
+            "pos": [2.8899999999999997, -0.3999999999999999],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) + ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "intl",
+            "pos": [-2.8899999999999997, -0.3999999999999999],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z) + ((opening_h) / 2)"
+            }
+          },
+          {
+            "id": "incr",
+            "pos": [2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z)"
+            }
+          },
+          {
+            "id": "incl",
+            "pos": [-2.8899999999999997, -1.68],
+            "fixed": true,
+            "exprs": {
+              "x": "-((opening_w) / 2 - ((opening_h) / 2))",
+              "y": "(-opening_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 5,
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 6,
+            "a": 4,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "a": 2,
+          "l": 2
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Insulator",
+      "suppressed": false,
+      "body_names": [
+        "insulator"
+      ],
+      "requested_body_names": [
+        "insulator"
+      ],
+      "param_names": [
+        "d15"
+      ],
+      "type": "extrude",
+      "sketch": 8,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "insulator_depth - shell_t",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 10,
+      "name": "insulator carrier",
+      "suppressed": false,
+      "param_names": [
+        "d16",
+        "d17",
+        "d18"
+      ],
+      "participants": [
+        "insulator"
+      ],
+      "type": "box",
+      "corner": [
+        "-opening_w / 2 + 0.45 mm",
+        "depth / 2 - insulator_depth",
+        "0.10 mm"
+      ],
+      "length": "(opening_w / 2 - 0.45 mm) - (-opening_w / 2 + 0.45 mm)",
+      "width": "(depth / 2 - shell_t) - (depth / 2 - insulator_depth)",
+      "height": "(opening_z - opening_h / 2 + 0.05 mm) - (0.10 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 11,
+      "name": "Tongue profile",
+      "suppressed": false,
+      "param_names": [
+        "d19"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "opening_z - tongue_t / 2"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "corner1",
+            "pos": [-3.345, -3.0749999999999997],
+            "fixed": true,
+            "exprs": {
+              "x": "-tongue_w / 2",
+              "y": "-depth / 2 + tongue_recess"
+            }
+          },
+          {
+            "id": "corner2",
+            "pos": [3.345, 1.5749999999999997],
+            "fixed": true,
+            "exprs": {
+              "x": "tongue_w / 2",
+              "y": "depth / 2 - insulator_depth"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-3.0650000000000004, -3.0749999999999997],
+            "fixed": false
+          },
+          {
+            "id": "p6",
+            "pos": [-3.345, -2.795],
+            "fixed": false
+          },
+          {
+            "id": "a1.center",
+            "pos": [-3.0650000000000004, -2.795],
+            "fixed": false
+          },
+          {
+            "id": "p7",
+            "pos": [3.065, -3.0749999999999997],
+            "fixed": false
+          },
+          {
+            "id": "p8",
+            "pos": [3.345, -2.7949999999999995],
+            "fixed": false
+          },
+          {
+            "id": "a2.center",
+            "pos": [3.0650000000000004, -2.795],
+            "fixed": false
+          },
+          {
+            "id": "p9",
+            "pos": [3.345, 1.2949999999999997],
+            "fixed": false
+          },
+          {
+            "id": "p10",
+            "pos": [3.0650000000000004, 1.5749999999999997],
+            "fixed": false
+          },
+          {
+            "id": "a3.center",
+            "pos": [3.0650000000000004, 1.2949999999999997],
+            "fixed": false
+          },
+          {
+            "id": "p11",
+            "pos": [-3.065, 1.5749999999999997],
+            "fixed": false
+          },
+          {
+            "id": "p12",
+            "pos": [-3.345, 1.2949999999999995],
+            "fixed": false
+          },
+          {
+            "id": "a4.center",
+            "pos": [-3.0650000000000004, 1.295],
+            "fixed": false
+          },
+          {
+            "id": "p13",
+            "pos": [0.0, -0.7500000000000001],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 3,
+            "b": 6,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 7,
+            "b": 9,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 10,
+            "b": 12,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 13,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 5,
+            "a": 4,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 8,
+            "a": 6,
+            "b": 7,
+            "construction": false
+          },
+          {
+            "id": "a3",
+            "type": "arc",
+            "c": 11,
+            "a": 9,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "a4",
+            "type": "arc",
+            "c": 14,
+            "a": 12,
+            "b": 13,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 11,
+            "construction": true
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "horizontal",
+            "l": 0
+          },
+          {
+            "id": "k2",
+            "type": "horizontal",
+            "l": 2
+          },
+          {
+            "id": "k3",
+            "type": "vertical",
+            "l": 1
+          },
+          {
+            "id": "k4",
+            "type": "vertical",
+            "l": 3
+          },
+          {
+            "id": "k5",
+            "type": "point_on_curve",
+            "p": 1,
+            "c": 0
+          },
+          {
+            "id": "k6",
+            "type": "point_on_curve",
+            "p": 1,
+            "c": 3
+          },
+          {
+            "id": "k7",
+            "type": "tangent",
+            "a": 0,
+            "b": 4
+          },
+          {
+            "id": "k8",
+            "type": "tangent",
+            "a": 3,
+            "b": 4
+          },
+          {
+            "id": "k9",
+            "type": "radius",
+            "c": 4,
+            "value": 0.28,
+            "param": "d20"
+          },
+          {
+            "id": "k10",
+            "type": "tangent",
+            "a": 0,
+            "b": 5
+          },
+          {
+            "id": "k11",
+            "type": "tangent",
+            "a": 1,
+            "b": 5
+          },
+          {
+            "id": "k12",
+            "type": "equal",
+            "a": 4,
+            "b": 5
+          },
+          {
+            "id": "k13",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 1
+          },
+          {
+            "id": "k14",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 2
+          },
+          {
+            "id": "k15",
+            "type": "tangent",
+            "a": 1,
+            "b": 6
+          },
+          {
+            "id": "k16",
+            "type": "tangent",
+            "a": 2,
+            "b": 6
+          },
+          {
+            "id": "k17",
+            "type": "equal",
+            "a": 4,
+            "b": 6
+          },
+          {
+            "id": "k18",
+            "type": "tangent",
+            "a": 2,
+            "b": 7
+          },
+          {
+            "id": "k19",
+            "type": "tangent",
+            "a": 3,
+            "b": 7
+          },
+          {
+            "id": "k20",
+            "type": "equal",
+            "a": 4,
+            "b": 7
+          },
+          {
+            "id": "k21",
+            "type": "midpoint",
+            "p": 15,
+            "l": 8
+          }
+        ],
+        "counters": {
+          "a": 4,
+          "corner": 2,
+          "k": 21,
+          "l": 5,
+          "p": 13
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "Tongue",
+      "suppressed": false,
+      "body_names": [
+        "tongue"
+      ],
+      "requested_body_names": [
+        "tongue"
+      ],
+      "param_names": [
+        "d21"
+      ],
+      "type": "extrude",
+      "sketch": 11,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "tongue_t",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 13,
+      "name": "midplate l",
+      "suppressed": false,
+      "body_names": [
+        "midplate l"
+      ],
+      "requested_body_names": [
+        "midplate l"
+      ],
+      "param_names": [
+        "d22",
+        "d23",
+        "d24"
+      ],
+      "type": "box",
+      "corner": [
+        "-tongue_w / 2 - 0.08 mm",
+        "-depth / 2 + tongue_recess + 0.35 mm",
+        "opening_z - 0.075 mm"
+      ],
+      "length": "(-tongue_w / 2 + 0.02 mm) - (-tongue_w / 2 - 0.08 mm)",
+      "width": "(depth / 2 - insulator_depth) - (-depth / 2 + tongue_recess + 0.35 mm)",
+      "height": "(opening_z + 0.075 mm) - (opening_z - 0.075 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 14,
+      "name": "midplate r",
+      "suppressed": false,
+      "body_names": [
+        "midplate r"
+      ],
+      "requested_body_names": [
+        "midplate r"
+      ],
+      "param_names": [
+        "d25",
+        "d26",
+        "d27"
+      ],
+      "type": "box",
+      "corner": [
+        "tongue_w / 2 - 0.02 mm",
+        "-depth / 2 + tongue_recess + 0.35 mm",
+        "opening_z - 0.075 mm"
+      ],
+      "length": "(tongue_w / 2 + 0.08 mm) - (tongue_w / 2 - 0.02 mm)",
+      "width": "(depth / 2 - insulator_depth) - (-depth / 2 + tongue_recess + 0.35 mm)",
+      "height": "(opening_z + 0.075 mm) - (opening_z - 0.075 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 15,
+      "name": "finger 1 1",
+      "suppressed": false,
+      "body_names": [
+        "contacts top"
+      ],
+      "requested_body_names": [
+        "contacts top"
+      ],
+      "param_names": [
+        "d28",
+        "d29",
+        "d30"
+      ],
+      "type": "box",
+      "corner": [
+        "(0 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((0 - 5.5) * 0.5 mm + 0.12 mm) - ((0 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "new_body"
+    },
+    {
+      "id": 16,
+      "name": "finger 1 2",
+      "suppressed": false,
+      "param_names": [
+        "d31",
+        "d32",
+        "d33"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(1 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((1 - 5.5) * 0.5 mm + 0.12 mm) - ((1 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 17,
+      "name": "finger 1 3",
+      "suppressed": false,
+      "param_names": [
+        "d34",
+        "d35",
+        "d36"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(2 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((2 - 5.5) * 0.5 mm + 0.12 mm) - ((2 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 18,
+      "name": "finger 1 4",
+      "suppressed": false,
+      "param_names": [
+        "d37",
+        "d38",
+        "d39"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(3 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((3 - 5.5) * 0.5 mm + 0.12 mm) - ((3 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 19,
+      "name": "finger 1 5",
+      "suppressed": false,
+      "param_names": [
+        "d40",
+        "d41",
+        "d42"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(4 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((4 - 5.5) * 0.5 mm + 0.12 mm) - ((4 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 20,
+      "name": "finger 1 6",
+      "suppressed": false,
+      "param_names": [
+        "d43",
+        "d44",
+        "d45"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(5 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((5 - 5.5) * 0.5 mm + 0.12 mm) - ((5 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 21,
+      "name": "finger 1 7",
+      "suppressed": false,
+      "param_names": [
+        "d46",
+        "d47",
+        "d48"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(6 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((6 - 5.5) * 0.5 mm + 0.12 mm) - ((6 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 22,
+      "name": "finger 1 8",
+      "suppressed": false,
+      "param_names": [
+        "d49",
+        "d50",
+        "d51"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(7 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((7 - 5.5) * 0.5 mm + 0.12 mm) - ((7 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 23,
+      "name": "finger 1 9",
+      "suppressed": false,
+      "param_names": [
+        "d52",
+        "d53",
+        "d54"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(8 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((8 - 5.5) * 0.5 mm + 0.12 mm) - ((8 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 24,
+      "name": "finger 1 10",
+      "suppressed": false,
+      "param_names": [
+        "d55",
+        "d56",
+        "d57"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(9 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((9 - 5.5) * 0.5 mm + 0.12 mm) - ((9 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 25,
+      "name": "finger 1 11",
+      "suppressed": false,
+      "param_names": [
+        "d58",
+        "d59",
+        "d60"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(10 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((10 - 5.5) * 0.5 mm + 0.12 mm) - ((10 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 26,
+      "name": "finger 1 12",
+      "suppressed": false,
+      "param_names": [
+        "d61",
+        "d62",
+        "d63"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(11 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((11 - 5.5) * 0.5 mm + 0.12 mm) - ((11 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 27,
+      "name": "finger 2 1",
+      "suppressed": false,
+      "body_names": [
+        "contacts bottom"
+      ],
+      "requested_body_names": [
+        "contacts bottom"
+      ],
+      "param_names": [
+        "d64",
+        "d65",
+        "d66"
+      ],
+      "type": "box",
+      "corner": [
+        "(0 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((0 - 5.5) * 0.5 mm + 0.12 mm) - ((0 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 28,
+      "name": "finger 2 2",
+      "suppressed": false,
+      "param_names": [
+        "d67",
+        "d68",
+        "d69"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(1 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((1 - 5.5) * 0.5 mm + 0.12 mm) - ((1 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 29,
+      "name": "finger 2 3",
+      "suppressed": false,
+      "param_names": [
+        "d70",
+        "d71",
+        "d72"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(2 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((2 - 5.5) * 0.5 mm + 0.12 mm) - ((2 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 30,
+      "name": "finger 2 4",
+      "suppressed": false,
+      "param_names": [
+        "d73",
+        "d74",
+        "d75"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(3 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((3 - 5.5) * 0.5 mm + 0.12 mm) - ((3 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 31,
+      "name": "finger 2 5",
+      "suppressed": false,
+      "param_names": [
+        "d76",
+        "d77",
+        "d78"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(4 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((4 - 5.5) * 0.5 mm + 0.12 mm) - ((4 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 32,
+      "name": "finger 2 6",
+      "suppressed": false,
+      "param_names": [
+        "d79",
+        "d80",
+        "d81"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(5 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((5 - 5.5) * 0.5 mm + 0.12 mm) - ((5 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 33,
+      "name": "finger 2 7",
+      "suppressed": false,
+      "param_names": [
+        "d82",
+        "d83",
+        "d84"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(6 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((6 - 5.5) * 0.5 mm + 0.12 mm) - ((6 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 34,
+      "name": "finger 2 8",
+      "suppressed": false,
+      "param_names": [
+        "d85",
+        "d86",
+        "d87"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(7 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((7 - 5.5) * 0.5 mm + 0.12 mm) - ((7 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 35,
+      "name": "finger 2 9",
+      "suppressed": false,
+      "param_names": [
+        "d88",
+        "d89",
+        "d90"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(8 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((8 - 5.5) * 0.5 mm + 0.12 mm) - ((8 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 36,
+      "name": "finger 2 10",
+      "suppressed": false,
+      "param_names": [
+        "d91",
+        "d92",
+        "d93"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(9 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((9 - 5.5) * 0.5 mm + 0.12 mm) - ((9 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 37,
+      "name": "finger 2 11",
+      "suppressed": false,
+      "param_names": [
+        "d94",
+        "d95",
+        "d96"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(10 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((10 - 5.5) * 0.5 mm + 0.12 mm) - ((10 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 38,
+      "name": "finger 2 12",
+      "suppressed": false,
+      "param_names": [
+        "d97",
+        "d98",
+        "d99"
+      ],
+      "participants": [
+        "contacts bottom"
+      ],
+      "type": "box",
+      "corner": [
+        "(11 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z - tongue_t / 2 - 0.035 mm"
+      ],
+      "length": "((11 - 5.5) * 0.5 mm + 0.12 mm) - ((11 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z - tongue_t / 2) - (opening_z - tongue_t / 2 - 0.035 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 39,
+      "name": "opening",
+      "suppressed": false,
+      "param_names": [
+        "d100"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "-depth / 2",
+            "opening_z"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [-0.0, 0.0, 1.0]
+        },
+        "distance": "0 mm"
+      }
+    },
+    {
+      "id": 40,
+      "name": "Tail 1",
+      "suppressed": false,
+      "body_names": [
+        "tail 1"
+      ],
+      "requested_body_names": [
+        "tail 1"
+      ],
+      "param_names": [
+        "d101",
+        "d102",
+        "d103"
+      ],
+      "type": "box",
+      "corner": [
+        "-gnd_x - power_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "(-gnd_x + power_tail_w / 2) - (-gnd_x - power_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 41,
+      "name": "Tail 1 riser",
+      "suppressed": false,
+      "param_names": [
+        "d104",
+        "d105",
+        "d106"
+      ],
+      "participants": [
+        "tail 1"
+      ],
+      "type": "box",
+      "corner": [
+        "-gnd_x - power_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "(-gnd_x + power_tail_w / 2) - (-gnd_x - power_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 42,
+      "name": "Tail 2",
+      "suppressed": false,
+      "body_names": [
+        "tail 2"
+      ],
+      "requested_body_names": [
+        "tail 2"
+      ],
+      "param_names": [
+        "d107",
+        "d108",
+        "d109"
+      ],
+      "type": "box",
+      "corner": [
+        "-vbus_x - power_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "(-vbus_x + power_tail_w / 2) - (-vbus_x - power_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 43,
+      "name": "Tail 2 riser",
+      "suppressed": false,
+      "param_names": [
+        "d110",
+        "d111",
+        "d112"
+      ],
+      "participants": [
+        "tail 2"
+      ],
+      "type": "box",
+      "corner": [
+        "-vbus_x - power_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "(-vbus_x + power_tail_w / 2) - (-vbus_x - power_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 44,
+      "name": "Tail 3",
+      "suppressed": false,
+      "body_names": [
+        "tail 3"
+      ],
+      "requested_body_names": [
+        "tail 3"
+      ],
+      "param_names": [
+        "d113",
+        "d114",
+        "d115"
+      ],
+      "type": "box",
+      "corner": [
+        "(0 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((0 - 3.5) * pitch + signal_tail_w / 2) - ((0 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 45,
+      "name": "Tail 3 riser",
+      "suppressed": false,
+      "param_names": [
+        "d116",
+        "d117",
+        "d118"
+      ],
+      "participants": [
+        "tail 3"
+      ],
+      "type": "box",
+      "corner": [
+        "(0 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((0 - 3.5) * pitch + signal_tail_w / 2) - ((0 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 46,
+      "name": "Tail 4",
+      "suppressed": false,
+      "body_names": [
+        "tail 4"
+      ],
+      "requested_body_names": [
+        "tail 4"
+      ],
+      "param_names": [
+        "d119",
+        "d120",
+        "d121"
+      ],
+      "type": "box",
+      "corner": [
+        "(1 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((1 - 3.5) * pitch + signal_tail_w / 2) - ((1 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 47,
+      "name": "Tail 4 riser",
+      "suppressed": false,
+      "param_names": [
+        "d122",
+        "d123",
+        "d124"
+      ],
+      "participants": [
+        "tail 4"
+      ],
+      "type": "box",
+      "corner": [
+        "(1 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((1 - 3.5) * pitch + signal_tail_w / 2) - ((1 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 48,
+      "name": "Tail 5",
+      "suppressed": false,
+      "body_names": [
+        "tail 5"
+      ],
+      "requested_body_names": [
+        "tail 5"
+      ],
+      "param_names": [
+        "d125",
+        "d126",
+        "d127"
+      ],
+      "type": "box",
+      "corner": [
+        "(2 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((2 - 3.5) * pitch + signal_tail_w / 2) - ((2 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 49,
+      "name": "Tail 5 riser",
+      "suppressed": false,
+      "param_names": [
+        "d128",
+        "d129",
+        "d130"
+      ],
+      "participants": [
+        "tail 5"
+      ],
+      "type": "box",
+      "corner": [
+        "(2 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((2 - 3.5) * pitch + signal_tail_w / 2) - ((2 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 50,
+      "name": "Tail 6",
+      "suppressed": false,
+      "body_names": [
+        "tail 6"
+      ],
+      "requested_body_names": [
+        "tail 6"
+      ],
+      "param_names": [
+        "d131",
+        "d132",
+        "d133"
+      ],
+      "type": "box",
+      "corner": [
+        "(3 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((3 - 3.5) * pitch + signal_tail_w / 2) - ((3 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 51,
+      "name": "Tail 6 riser",
+      "suppressed": false,
+      "param_names": [
+        "d134",
+        "d135",
+        "d136"
+      ],
+      "participants": [
+        "tail 6"
+      ],
+      "type": "box",
+      "corner": [
+        "(3 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((3 - 3.5) * pitch + signal_tail_w / 2) - ((3 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 52,
+      "name": "Tail 7",
+      "suppressed": false,
+      "body_names": [
+        "tail 7"
+      ],
+      "requested_body_names": [
+        "tail 7"
+      ],
+      "param_names": [
+        "d137",
+        "d138",
+        "d139"
+      ],
+      "type": "box",
+      "corner": [
+        "(4 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((4 - 3.5) * pitch + signal_tail_w / 2) - ((4 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 53,
+      "name": "Tail 7 riser",
+      "suppressed": false,
+      "param_names": [
+        "d140",
+        "d141",
+        "d142"
+      ],
+      "participants": [
+        "tail 7"
+      ],
+      "type": "box",
+      "corner": [
+        "(4 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((4 - 3.5) * pitch + signal_tail_w / 2) - ((4 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 54,
+      "name": "Tail 8",
+      "suppressed": false,
+      "body_names": [
+        "tail 8"
+      ],
+      "requested_body_names": [
+        "tail 8"
+      ],
+      "param_names": [
+        "d143",
+        "d144",
+        "d145"
+      ],
+      "type": "box",
+      "corner": [
+        "(5 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((5 - 3.5) * pitch + signal_tail_w / 2) - ((5 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 55,
+      "name": "Tail 8 riser",
+      "suppressed": false,
+      "param_names": [
+        "d146",
+        "d147",
+        "d148"
+      ],
+      "participants": [
+        "tail 8"
+      ],
+      "type": "box",
+      "corner": [
+        "(5 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((5 - 3.5) * pitch + signal_tail_w / 2) - ((5 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 56,
+      "name": "Tail 9",
+      "suppressed": false,
+      "body_names": [
+        "tail 9"
+      ],
+      "requested_body_names": [
+        "tail 9"
+      ],
+      "param_names": [
+        "d149",
+        "d150",
+        "d151"
+      ],
+      "type": "box",
+      "corner": [
+        "(6 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((6 - 3.5) * pitch + signal_tail_w / 2) - ((6 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 57,
+      "name": "Tail 9 riser",
+      "suppressed": false,
+      "param_names": [
+        "d152",
+        "d153",
+        "d154"
+      ],
+      "participants": [
+        "tail 9"
+      ],
+      "type": "box",
+      "corner": [
+        "(6 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((6 - 3.5) * pitch + signal_tail_w / 2) - ((6 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 58,
+      "name": "Tail 10",
+      "suppressed": false,
+      "body_names": [
+        "tail 10"
+      ],
+      "requested_body_names": [
+        "tail 10"
+      ],
+      "param_names": [
+        "d155",
+        "d156",
+        "d157"
+      ],
+      "type": "box",
+      "corner": [
+        "(7 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "((7 - 3.5) * pitch + signal_tail_w / 2) - ((7 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 59,
+      "name": "Tail 10 riser",
+      "suppressed": false,
+      "param_names": [
+        "d158",
+        "d159",
+        "d160"
+      ],
+      "participants": [
+        "tail 10"
+      ],
+      "type": "box",
+      "corner": [
+        "(7 - 3.5) * pitch - signal_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "((7 - 3.5) * pitch + signal_tail_w / 2) - ((7 - 3.5) * pitch - signal_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 60,
+      "name": "Tail 11",
+      "suppressed": false,
+      "body_names": [
+        "tail 11"
+      ],
+      "requested_body_names": [
+        "tail 11"
+      ],
+      "param_names": [
+        "d161",
+        "d162",
+        "d163"
+      ],
+      "type": "box",
+      "corner": [
+        "vbus_x - power_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "(vbus_x + power_tail_w / 2) - (vbus_x - power_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 61,
+      "name": "Tail 11 riser",
+      "suppressed": false,
+      "param_names": [
+        "d164",
+        "d165",
+        "d166"
+      ],
+      "participants": [
+        "tail 11"
+      ],
+      "type": "box",
+      "corner": [
+        "vbus_x - power_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "(vbus_x + power_tail_w / 2) - (vbus_x - power_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 62,
+      "name": "Tail 12",
+      "suppressed": false,
+      "body_names": [
+        "tail 12"
+      ],
+      "requested_body_names": [
+        "tail 12"
+      ],
+      "param_names": [
+        "d167",
+        "d168",
+        "d169"
+      ],
+      "type": "box",
+      "corner": [
+        "gnd_x - power_tail_w / 2",
+        "tail_start",
+        "0 mm"
+      ],
+      "length": "(gnd_x + power_tail_w / 2) - (gnd_x - power_tail_w / 2)",
+      "width": "(tail_end) - (tail_start)",
+      "height": "(tail_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 63,
+      "name": "Tail 12 riser",
+      "suppressed": false,
+      "param_names": [
+        "d170",
+        "d171",
+        "d172"
+      ],
+      "participants": [
+        "tail 12"
+      ],
+      "type": "box",
+      "corner": [
+        "gnd_x - power_tail_w / 2",
+        "tail_start",
+        "tail_t"
+      ],
+      "length": "(gnd_x + power_tail_w / 2) - (gnd_x - power_tail_w / 2)",
+      "width": "(tail_start + tail_t) - (tail_start)",
+      "height": "(opening_z - opening_h / 2 + 0.15 mm) - (tail_t)",
+      "operation": "join"
+    },
+    {
+      "id": 64,
+      "name": "pin1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d173"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "0 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-3.2, 4.03],
+            "fixed": true,
+            "exprs": {
+              "x": "-gnd_x",
+              "y": "land_y"
+            }
+          }
+        ],
+        "curves": [],
+        "constraints": [],
+        "counters": {}
+      }
+    },
+    {
+      "id": 65,
+      "name": "pin1",
+      "suppressed": false,
+      "type": "construction_point",
+      "def": {
+        "type": "at",
+        "point": {
+          "type": "sketch_point",
+          "sketch": 64,
+          "point": "p1"
+        }
+      }
+    },
+    {
+      "id": 66,
+      "name": "Foot 1 leg",
+      "suppressed": false,
+      "body_names": [
+        "foot 1"
+      ],
+      "requested_body_names": [
+        "foot 1"
+      ],
+      "param_names": [
+        "d174",
+        "d175",
+        "d176"
+      ],
+      "type": "box",
+      "corner": [
+        "-width / 2",
+        "front_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(-width / 2 + shell_t) - (-width / 2)",
+      "width": "(front_y + foot_len / 2) - (front_y - foot_len / 2)",
+      "height": "(opening_z - 0.15 mm) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 67,
+      "name": "Foot 1 pad",
+      "suppressed": false,
+      "param_names": [
+        "d177",
+        "d178",
+        "d179"
+      ],
+      "participants": [
+        "foot 1"
+      ],
+      "type": "box",
+      "corner": [
+        "-foot_outer_x",
+        "front_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(-width / 2 + shell_t) - (-foot_outer_x)",
+      "width": "(front_y + foot_len / 2) - (front_y - foot_len / 2)",
+      "height": "(shell_t) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 68,
+      "name": "Foot 2 leg",
+      "suppressed": false,
+      "body_names": [
+        "foot 2"
+      ],
+      "requested_body_names": [
+        "foot 2"
+      ],
+      "param_names": [
+        "d180",
+        "d181",
+        "d182"
+      ],
+      "type": "box",
+      "corner": [
+        "width / 2 - shell_t",
+        "front_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(width / 2) - (width / 2 - shell_t)",
+      "width": "(front_y + foot_len / 2) - (front_y - foot_len / 2)",
+      "height": "(opening_z - 0.15 mm) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 69,
+      "name": "Foot 2 pad",
+      "suppressed": false,
+      "param_names": [
+        "d183",
+        "d184",
+        "d185"
+      ],
+      "participants": [
+        "foot 2"
+      ],
+      "type": "box",
+      "corner": [
+        "width / 2 - shell_t",
+        "front_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(foot_outer_x) - (width / 2 - shell_t)",
+      "width": "(front_y + foot_len / 2) - (front_y - foot_len / 2)",
+      "height": "(shell_t) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 70,
+      "name": "Foot 3 leg",
+      "suppressed": false,
+      "body_names": [
+        "foot 3"
+      ],
+      "requested_body_names": [
+        "foot 3"
+      ],
+      "param_names": [
+        "d186",
+        "d187",
+        "d188"
+      ],
+      "type": "box",
+      "corner": [
+        "-width / 2",
+        "rear_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(-width / 2 + shell_t) - (-width / 2)",
+      "width": "(rear_y + foot_len / 2) - (rear_y - foot_len / 2)",
+      "height": "(opening_z - 0.15 mm) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 71,
+      "name": "Foot 3 pad",
+      "suppressed": false,
+      "param_names": [
+        "d189",
+        "d190",
+        "d191"
+      ],
+      "participants": [
+        "foot 3"
+      ],
+      "type": "box",
+      "corner": [
+        "-foot_outer_x",
+        "rear_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(-width / 2 + shell_t) - (-foot_outer_x)",
+      "width": "(rear_y + foot_len / 2) - (rear_y - foot_len / 2)",
+      "height": "(shell_t) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 72,
+      "name": "Foot 4 leg",
+      "suppressed": false,
+      "body_names": [
+        "foot 4"
+      ],
+      "requested_body_names": [
+        "foot 4"
+      ],
+      "param_names": [
+        "d192",
+        "d193",
+        "d194"
+      ],
+      "type": "box",
+      "corner": [
+        "width / 2 - shell_t",
+        "rear_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(width / 2) - (width / 2 - shell_t)",
+      "width": "(rear_y + foot_len / 2) - (rear_y - foot_len / 2)",
+      "height": "(opening_z - 0.15 mm) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 73,
+      "name": "Foot 4 pad",
+      "suppressed": false,
+      "param_names": [
+        "d195",
+        "d196",
+        "d197"
+      ],
+      "participants": [
+        "foot 4"
+      ],
+      "type": "box",
+      "corner": [
+        "width / 2 - shell_t",
+        "rear_y - foot_len / 2",
+        "0 mm"
+      ],
+      "length": "(foot_outer_x) - (width / 2 - shell_t)",
+      "width": "(rear_y + foot_len / 2) - (rear_y - foot_len / 2)",
+      "height": "(shell_t) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 74,
+      "name": "Peg 1",
+      "suppressed": false,
+      "body_names": [
+        "peg 1"
+      ],
+      "requested_body_names": [
+        "peg 1"
+      ],
+      "param_names": [
+        "d198",
+        "d199"
+      ],
+      "type": "cylinder",
+      "base": [
+        "-peg_x",
+        "peg_y",
+        "0 mm"
+      ],
+      "axis": [0.0, 0.0, 1.0],
+      "radius": "(peg_d) / 2",
+      "height": "opening_z - opening_h / 2",
+      "operation": "new_body"
+    },
+    {
+      "id": 75,
+      "name": "Peg 2",
+      "suppressed": false,
+      "body_names": [
+        "peg 2"
+      ],
+      "requested_body_names": [
+        "peg 2"
+      ],
+      "param_names": [
+        "d200",
+        "d201"
+      ],
+      "type": "cylinder",
+      "base": [
+        "peg_x",
+        "peg_y",
+        "0 mm"
+      ],
+      "axis": [0.0, 0.0, 1.0],
+      "radius": "(peg_d) / 2",
+      "height": "opening_z - opening_h / 2",
+      "operation": "new_body"
+    },
+    {
+      "id": 76,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d202"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0 mm",
+            "height"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 77,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "contacts bottom": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contacts top": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "foot 1": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "foot 2": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "foot 3": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "foot 4": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "insulator": {
+        "name": "lcp",
+        "color": [44, 44, 47],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      },
+      "midplate l": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "midplate r": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "peg 1": {
+        "name": "lcp",
+        "color": [44, 44, 47],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      },
+      "peg 2": {
+        "name": "lcp",
+        "color": [44, 44, 47],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      },
+      "shell": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 10": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 11": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 12": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 3": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 4": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 5": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 6": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 7": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 8": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 9": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tongue": {
+        "name": "lcp",
+        "color": [44, 44, 47],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      }
+    }
+  }
+}

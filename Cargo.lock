@@ -8241,6 +8241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-smd-crystal"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-standoff"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -8281,6 +8289,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tie"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
+name = "sparksmith-gen-usb-c-receptacle"
 version = "0.1.0-beta.1"
 dependencies = [
  "sparksmith-generator-abi",

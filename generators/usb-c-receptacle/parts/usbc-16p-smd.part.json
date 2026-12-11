@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "usbc-16p-smd",
+  "title": "USB Type-C receptacle, 16-pin pure SMD",
+  "summary": "16-pin USB 2.0 Type-C receptacle (pure surface-mount): drawn brushed nickel-silver outer shell with stadium aperture, rolled front entry lip, stamped top EMI slots and rear closure flap; recessed black LCP inner tongue with stainless mid-plate and visible 12+12 gold-plated contact array; dark molded LCP rear insulator; twelve gold SMD solder tails; four outward-bent matte-tin SMD shield feet; two LCP locating pegs; and the mating `opening` datum.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at GCT USB4110-GF-A starter dimensions); the usb-c-receptacle generator supplies every value. Dimensions follow GCT's public USB4110 drawing rev B4 (https://gct.co/files/drawings/usb4110.pdf, sheet 1); internal tongue, contact array, lip flare and rear insulator proportions are estimated. No vendor CAD, image or EDA library data copied."
+}

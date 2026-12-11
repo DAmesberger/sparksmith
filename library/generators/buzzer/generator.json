@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "buzzer.wasm",
-    "sha256": "deea89f174d0760a9b422af7cd7a4e5b0f5d156c86e55c98281ca66079fd5a00"
+    "sha256": "ac0283b1fa05da0adf91f42e787ead02204504c406d913337c92d047b91fd785"
   },
   "name": "buzzer",
   "parts": [

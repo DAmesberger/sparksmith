@@ -1,0 +1,1201 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "SMD crystal, 2-pad ceramic/metal lid",
+  "units": "mm",
+  "params": [
+    {
+      "name": "body_length",
+      "expr": "3.2 mm",
+      "unit": "mm",
+      "comment": "ceramic base length (x)",
+      "model": false
+    },
+    {
+      "name": "body_width",
+      "expr": "1.5 mm",
+      "unit": "mm",
+      "comment": "ceramic base width (y)",
+      "model": false
+    },
+    {
+      "name": "height",
+      "expr": "0.8 mm",
+      "unit": "mm",
+      "comment": "total seated height",
+      "model": false
+    },
+    {
+      "name": "base_height",
+      "expr": "0.42 mm",
+      "unit": "mm",
+      "comment": "stepped ceramic base top",
+      "model": false
+    },
+    {
+      "name": "step_h",
+      "expr": "0.06 mm",
+      "unit": "mm",
+      "comment": "upper ceramic rim step height",
+      "model": false
+    },
+    {
+      "name": "seal_height",
+      "expr": "0.05 mm",
+      "unit": "mm",
+      "comment": "gold-tin seam-seal ring thickness",
+      "model": false
+    },
+    {
+      "name": "seal_inset",
+      "expr": "0.03 mm",
+      "unit": "mm",
+      "comment": "seal ring inset from ceramic outer edge",
+      "model": false
+    },
+    {
+      "name": "seal_width",
+      "expr": "0.08 mm",
+      "unit": "mm",
+      "comment": "seal ring bar width (clear of pad centres)",
+      "model": false
+    },
+    {
+      "name": "lid_inset",
+      "expr": "0.09 mm",
+      "unit": "mm",
+      "comment": "nickel-silver lid inset from ceramic edge",
+      "model": false
+    },
+    {
+      "name": "lid_bevel",
+      "expr": "0.09 mm",
+      "unit": "mm",
+      "comment": "lid top 45 deg chamfer height",
+      "model": false
+    },
+    {
+      "name": "term_x0",
+      "expr": "0.85 mm",
+      "unit": "mm",
+      "comment": "end electrode inner x edge",
+      "model": false
+    },
+    {
+      "name": "term_x1",
+      "expr": "1.60 mm",
+      "unit": "mm",
+      "comment": "end electrode outer x edge",
+      "model": false
+    },
+    {
+      "name": "term_y",
+      "expr": "0.70 mm",
+      "unit": "mm",
+      "comment": "end electrode half-width along y",
+      "model": false
+    },
+    {
+      "name": "term_h",
+      "expr": "0.05 mm",
+      "unit": "mm",
+      "comment": "bottom electrode metallization thickness",
+      "model": false
+    },
+    {
+      "name": "cast_depth",
+      "expr": "0.10 mm",
+      "unit": "mm",
+      "comment": "end-castellation metallization wrap depth",
+      "model": false
+    },
+    {
+      "name": "pad_x",
+      "expr": "1.25 mm",
+      "unit": "mm",
+      "comment": "pin 1 contact x magnitude",
+      "model": false
+    },
+    {
+      "name": "pin1_chamfer",
+      "expr": "0.18 mm",
+      "unit": "mm",
+      "comment": "Pin-1 corner chamfer size",
+      "model": false
+    },
+    {
+      "name": "pin1_dot_d",
+      "expr": "0.28 mm",
+      "unit": "mm",
+      "comment": "Pin-1 laser index dot diameter",
+      "model": false
+    },
+    {
+      "name": "pin1_dot_inset",
+      "expr": "0.30 mm",
+      "unit": "mm",
+      "comment": "Pin-1 dot centre inset inside top flat",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "body_length - 2 * lid_inset - 2 * lid_bevel - 0.2 mm",
+      "unit": "mm",
+      "comment": "marking area along u",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "body_width - 2 * lid_inset - 2 * lid_bevel - 0.2 mm",
+      "unit": "mm",
+      "comment": "marking area along v",
+      "model": false
+    },
+    {
+      "name": "d35",
+      "expr": "pin1_dot_d",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "base lower sketch",
+      "suppressed": false,
+      "param_names": [
+        "d1"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "term_h"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.4200000000000002, -0.75],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2) + (pin1_chamfer)",
+              "y": "-(body_width / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [1.6, -0.75],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2",
+              "y": "-(body_width / 2)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [1.6, 0.75],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2",
+              "y": "body_width / 2"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-1.6, 0.75],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2)",
+              "y": "body_width / 2"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-1.6, -0.5700000000000001],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2)",
+              "y": "-(body_width / 2) + (pin1_chamfer)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 5,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 5,
+          "p": 5
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "base lower",
+      "suppressed": false,
+      "body_names": [
+        "base"
+      ],
+      "requested_body_names": [
+        "base"
+      ],
+      "param_names": [
+        "d2"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "base_height - step_h - term_h",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 3,
+      "name": "base upper sketch",
+      "suppressed": false,
+      "param_names": [
+        "d3"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "base_height - step_h"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.3900000000000001, -0.72],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - seal_inset) + (pin1_chamfer)",
+              "y": "-(body_width / 2 - seal_inset)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [1.57, -0.72],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - seal_inset",
+              "y": "-(body_width / 2 - seal_inset)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [1.57, 0.72],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - seal_inset",
+              "y": "body_width / 2 - seal_inset"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-1.57, 0.72],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - seal_inset)",
+              "y": "body_width / 2 - seal_inset"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-1.57, -0.54],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - seal_inset)",
+              "y": "-(body_width / 2 - seal_inset) + (pin1_chamfer)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 5,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 5,
+          "p": 5
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "base upper step",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "type": "extrude",
+      "sketch": 3,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "step_h",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "base"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "pad 1 bottom",
+      "suppressed": false,
+      "body_names": [
+        "pad 1"
+      ],
+      "requested_body_names": [
+        "pad 1"
+      ],
+      "param_names": [
+        "d5",
+        "d6",
+        "d7"
+      ],
+      "type": "box",
+      "corner": [
+        "-term_x1",
+        "-term_y + pin1_chamfer / 2",
+        "0 mm"
+      ],
+      "length": "(-term_x0) - (-term_x1)",
+      "width": "(term_y) - (-term_y + pin1_chamfer / 2)",
+      "height": "(term_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 6,
+      "name": "pad 1 cast",
+      "suppressed": false,
+      "param_names": [
+        "d8",
+        "d9",
+        "d10"
+      ],
+      "participants": [
+        "pad 1"
+      ],
+      "type": "box",
+      "corner": [
+        "-term_x1",
+        "-term_y + pin1_chamfer",
+        "0 mm"
+      ],
+      "length": "(-term_x1 + cast_depth) - (-term_x1)",
+      "width": "(term_y) - (-term_y + pin1_chamfer)",
+      "height": "(base_height - step_h) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 7,
+      "name": "pad 2 bottom",
+      "suppressed": false,
+      "body_names": [
+        "pad 2"
+      ],
+      "requested_body_names": [
+        "pad 2"
+      ],
+      "param_names": [
+        "d11",
+        "d12",
+        "d13"
+      ],
+      "type": "box",
+      "corner": [
+        "term_x0",
+        "-term_y",
+        "0 mm"
+      ],
+      "length": "(term_x1) - (term_x0)",
+      "width": "(term_y) - (-term_y)",
+      "height": "(term_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 8,
+      "name": "pad 2 cast",
+      "suppressed": false,
+      "param_names": [
+        "d14",
+        "d15",
+        "d16"
+      ],
+      "participants": [
+        "pad 2"
+      ],
+      "type": "box",
+      "corner": [
+        "term_x1 - cast_depth",
+        "-term_y",
+        "0 mm"
+      ],
+      "length": "(term_x1) - (term_x1 - cast_depth)",
+      "width": "(term_y) - (-term_y)",
+      "height": "(base_height - step_h) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 9,
+      "name": "base castellation reliefs",
+      "suppressed": false,
+      "type": "combine",
+      "target": "base",
+      "tools": [
+        "pad 1",
+        "pad 2"
+      ],
+      "operation": "cut",
+      "keep_tools": true
+    },
+    {
+      "id": 10,
+      "name": "seal n",
+      "suppressed": false,
+      "body_names": [
+        "seal n"
+      ],
+      "requested_body_names": [
+        "seal n"
+      ],
+      "param_names": [
+        "d17",
+        "d18",
+        "d19"
+      ],
+      "type": "box",
+      "corner": [
+        "- body_length / 2 + seal_inset",
+        "body_width / 2 - seal_inset - seal_width",
+        "base_height"
+      ],
+      "length": "(body_length / 2 - seal_inset) - (- body_length / 2 + seal_inset)",
+      "width": "(body_width / 2 - seal_inset) - (body_width / 2 - seal_inset - seal_width)",
+      "height": "(base_height + seal_height) - (base_height)",
+      "operation": "new_body"
+    },
+    {
+      "id": 11,
+      "name": "seal s",
+      "suppressed": false,
+      "body_names": [
+        "seal s"
+      ],
+      "requested_body_names": [
+        "seal s"
+      ],
+      "param_names": [
+        "d20",
+        "d21",
+        "d22"
+      ],
+      "type": "box",
+      "corner": [
+        "- body_length / 2 + seal_inset",
+        "- body_width / 2 + seal_inset",
+        "base_height"
+      ],
+      "length": "(body_length / 2 - seal_inset) - (- body_length / 2 + seal_inset)",
+      "width": "(- body_width / 2 + seal_inset + seal_width) - (- body_width / 2 + seal_inset)",
+      "height": "(base_height + seal_height) - (base_height)",
+      "operation": "new_body"
+    },
+    {
+      "id": 12,
+      "name": "seal w",
+      "suppressed": false,
+      "body_names": [
+        "seal w"
+      ],
+      "requested_body_names": [
+        "seal w"
+      ],
+      "param_names": [
+        "d23",
+        "d24",
+        "d25"
+      ],
+      "type": "box",
+      "corner": [
+        "- body_length / 2 + seal_inset",
+        "- body_width / 2 + seal_inset + seal_width",
+        "base_height"
+      ],
+      "length": "(- body_length / 2 + seal_inset + seal_width) - (- body_length / 2 + seal_inset)",
+      "width": "(body_width / 2 - seal_inset - seal_width) - (- body_width / 2 + seal_inset + seal_width)",
+      "height": "(base_height + seal_height) - (base_height)",
+      "operation": "new_body"
+    },
+    {
+      "id": 13,
+      "name": "seal e",
+      "suppressed": false,
+      "body_names": [
+        "seal e"
+      ],
+      "requested_body_names": [
+        "seal e"
+      ],
+      "param_names": [
+        "d26",
+        "d27",
+        "d28"
+      ],
+      "type": "box",
+      "corner": [
+        "body_length / 2 - seal_inset - seal_width",
+        "- body_width / 2 + seal_inset + seal_width",
+        "base_height"
+      ],
+      "length": "(body_length / 2 - seal_inset) - (body_length / 2 - seal_inset - seal_width)",
+      "width": "(body_width / 2 - seal_inset - seal_width) - (- body_width / 2 + seal_inset + seal_width)",
+      "height": "(base_height + seal_height) - (base_height)",
+      "operation": "new_body"
+    },
+    {
+      "id": 14,
+      "name": "lid skirt sketch",
+      "suppressed": false,
+      "param_names": [
+        "d29"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "base_height + seal_height"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.33, -0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset) + (pin1_chamfer)",
+              "y": "-(body_width / 2 - lid_inset)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [1.51, -0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - lid_inset",
+              "y": "-(body_width / 2 - lid_inset)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [1.51, 0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - lid_inset",
+              "y": "body_width / 2 - lid_inset"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-1.51, 0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset)",
+              "y": "body_width / 2 - lid_inset"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-1.51, -0.48000000000000004],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset)",
+              "y": "-(body_width / 2 - lid_inset) + (pin1_chamfer)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 5,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 5,
+          "p": 5
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "lid skirt",
+      "suppressed": false,
+      "body_names": [
+        "lid"
+      ],
+      "requested_body_names": [
+        "lid"
+      ],
+      "param_names": [
+        "d30"
+      ],
+      "type": "extrude",
+      "sketch": 14,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "height - lid_bevel - (base_height + seal_height)",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 16,
+      "name": "lid bevel sketch",
+      "suppressed": false,
+      "param_names": [
+        "d31"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "height - lid_bevel"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.33, -0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset) + (pin1_chamfer)",
+              "y": "-(body_width / 2 - lid_inset)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [1.51, -0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - lid_inset",
+              "y": "-(body_width / 2 - lid_inset)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [1.51, 0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "body_length / 2 - lid_inset",
+              "y": "body_width / 2 - lid_inset"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-1.51, 0.66],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset)",
+              "y": "body_width / 2 - lid_inset"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-1.51, -0.48000000000000004],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length / 2 - lid_inset)",
+              "y": "-(body_width / 2 - lid_inset) + (pin1_chamfer)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 5,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 5,
+          "p": 5
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "lid bevel",
+      "suppressed": false,
+      "param_names": [
+        "d32",
+        "d33"
+      ],
+      "type": "extrude",
+      "sketch": 16,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "lid_bevel",
+        "convention": "total_distance",
+        "direction": "positive",
+        "taper": "-45 deg"
+      },
+      "operation": "join",
+      "targets": [
+        "lid"
+      ]
+    },
+    {
+      "id": 18,
+      "name": "pin1 dot sketch",
+      "suppressed": false,
+      "param_names": [
+        "d34"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "height - 0.015 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.1199999999999999, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "- body_length / 2 + lid_inset + lid_bevel + pin1_dot_inset"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.14,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 0.28,
+            "param": "d35"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "pin1 mark",
+      "suppressed": false,
+      "body_names": [
+        "pin1 mark"
+      ],
+      "requested_body_names": [
+        "pin1 mark"
+      ],
+      "param_names": [
+        "d36"
+      ],
+      "type": "extrude",
+      "sketch": 18,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "0.015 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 20,
+      "name": "pin1 mark inlay",
+      "suppressed": false,
+      "type": "combine",
+      "target": "lid",
+      "tools": [
+        "pin1 mark"
+      ],
+      "operation": "cut",
+      "keep_tools": true
+    },
+    {
+      "id": 21,
+      "name": "pin1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d37"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "0 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-1.25, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "-pad_x"
+            }
+          }
+        ],
+        "curves": [],
+        "constraints": [],
+        "counters": {}
+      }
+    },
+    {
+      "id": 22,
+      "name": "pin1",
+      "suppressed": false,
+      "type": "construction_point",
+      "def": {
+        "type": "at",
+        "point": {
+          "type": "sketch_point",
+          "sketch": 21,
+          "point": "p1"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d38"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0 mm",
+            "height"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 24,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "base": {
+        "name": "ferrite",
+        "color": [60, 60, 61],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.6,
+          "dielectric_ior": 2.0
+        }
+      },
+      "lid": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pad 1": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pad 2": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin1 mark": {
+        "name": "metal-laser-marked",
+        "color": [149, 147, 142],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.7,
+          "dielectric_ior": 1.5
+        }
+      },
+      "seal e": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "seal n": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "seal s": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "seal w": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

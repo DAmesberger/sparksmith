@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "fiducial.wasm",
-    "sha256": "6125ec20498822c6b723e0ddcef79141413626f90467b7d49ae17c74b4357a43"
+    "sha256": "5d7c6e5e4ae366d67c1d472fe00d137e88f419e5de8e1dd69ab9a8c9311571b6"
   },
   "name": "fiducial",
   "parts": []

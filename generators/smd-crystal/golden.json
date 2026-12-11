@@ -1,0 +1,47 @@
+{
+ "cases": [
+  {
+   "name": "3225-4pad-component",
+   "request": {
+    "abi": 1,
+    "scope": "component",
+    "params": {
+     "board_mask_expansion_nm": 50000,
+     "pads": "4",
+     "body_length": 3200000,
+     "body_width": 2500000,
+     "height": 800000,
+     "land_x": 1150000,
+     "land_y": 875000,
+     "land_width": 1300000,
+     "land_length": 1050000,
+     "term_x0": 600000,
+     "term_y0": 400000
+    }
+   },
+   "result": "2a676bc5a4eba824cc6779be9405cb3e0d6059892e434749ac55075d6a51a330"
+  },
+  {
+   "name": "3215-2pad-package",
+   "request": {
+    "abi": 1,
+    "scope": "package",
+    "params": {
+     "board_mask_expansion_nm": 50000,
+     "pads": "2",
+     "body_length": 3200000,
+     "body_width": 1500000,
+     "height": 800000,
+     "land_x": 1250000,
+     "land_y": 0,
+     "land_width": 1000000,
+     "land_length": 1700000,
+     "term_x0": 850000,
+     "term_y0": 0
+    }
+   },
+   "result": "4d3b44ad24c472c3a453a8124e6db58d61518f38a45fa07e06ee6f11ab42573d"
+  }
+ ],
+ "outputs": "c5d9764b6e4bc5c4f81906735082ad75e1c038aa81d275ab3cb524d2bed9d72c"
+}
