@@ -13,7 +13,10 @@
 //!
 //! Every single gloss edit is strictly gated on a forked `Project` by exact DRC
 //! (`layout::checks` delta) and `CopperGraph` connectivity preservation.
-use super::connect::{LocalDrcAnchor, adds_drc_defect, drc_defect_counts};
+use super::connect::{
+    LocalDrcAnchor, adds_drc_defect, drc_defect_counts, fill_covers_point, net_constraints,
+    plane_layers_for,
+};
 use crate::geometry::{Point, distance, segments_cross};
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
@@ -31,15 +34,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Counted budget caps so gloss stays fast and deterministic even on dense boards.
 const MAX_REDUNDANT_VIA_ATTEMPTS: usize = 512;
-const MAX_CHAIN_CLEANUP_EDITS: usize = 1024;
-const MAX_MICRO_JOG_EDITS: usize = 1024;
+const MAX_NECKDOWN_WIDEN_EDITS: usize = 1024;
+const MAX_CHAIN_CLEANUP_EDITS: usize = 2048;
+const MAX_MICRO_JOG_EDITS: usize = 2048;
 const MAX_PAD_EXIT_EDITS: usize = 1024;
 const MAX_CENTER_RELAX_EDITS: usize = 512;
+const MAX_GLOSS_OUTER_ROUNDS: usize = 4;
+const MAX_CHAIN_FIXED_POINT_ITERS: usize = 12;
 
 /// Summary of gloss improvements applied by [`gloss_board`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PolishReport {
     pub vias_removed: usize,
+    #[serde(default)]
+    pub neckdowns_widened: usize,
     pub stairsteps_cleaned: usize,
     pub micro_jogs_collapsed: usize,
     pub pad_exits_aligned: usize,
@@ -94,9 +102,10 @@ pub fn gloss_board_cancellable(
     // fast local DRC (`LocalDrcAnchor`) AND exact `polish_drc_keys` delta so one
     // failing candidate rolls back ONLY itself and never discards clean edits.
 
-    // 1. Redundant 2-via jog elimination.
+    // Pre-pass: widen spurious neckdown segments back to nominal net width
+    // whenever clearance allows so artificially split chains merge before gloss.
     if !is_cancelled() {
-        report.vias_removed = eliminate_redundant_vias(
+        report.neckdowns_widened += widen_spurious_neckdowns(
             project,
             &target_nets,
             open_before,
@@ -106,32 +115,78 @@ pub fn gloss_board_cancellable(
         );
     }
 
-    // 2. Stairstep, 45° zigzag, U-turn, multi-segment octilinear shortcut,
-    //    collinear, vanishing-leg, and loop cleanup.
-    if !is_cancelled() {
-        report.stairsteps_cleaned = cleanup_polylines(
-            project,
-            &target_nets,
-            open_before,
-            &mut anchor,
-            &baseline_drc,
-            cancel,
-        );
+    // Bounded fixed-point Pareto gloss loop: each round monotonically reduces
+    // vias, spurious neckdowns, bends/length, and micro-jogs, terminating as
+    // soon as a full round makes zero edits.
+    for _round in 0..MAX_GLOSS_OUTER_ROUNDS {
+        if is_cancelled() {
+            break;
+        }
+        let vias_before = report.vias_removed;
+        let widen_before = report.neckdowns_widened;
+        let clean_before = report.stairsteps_cleaned;
+        let jogs_before = report.micro_jogs_collapsed;
+
+        // 1. Full-branch 0-via collapse & multi-via excursion elimination.
+        if !is_cancelled() {
+            report.vias_removed += eliminate_redundant_vias(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
+        // 2. Widen any newly freed spurious neckdown segments.
+        if !is_cancelled() {
+            report.neckdowns_widened += widen_spurious_neckdowns(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
+        // 3. Fixed-point stairstep, 45° zigzag, U-turn, full-chain octilinear
+        //    visibility shortcut, collinear, vanishing-leg, and loop cleanup.
+        if !is_cancelled() {
+            report.stairsteps_cleaned += cleanup_polylines(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
+        // 4. Fixed-point micro-jog elimination (< max(2.5 * width, 0.8 mm)).
+        if !is_cancelled() {
+            report.micro_jogs_collapsed += eliminate_micro_jogs(
+                project,
+                &target_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
+        if report.vias_removed == vias_before
+            && report.neckdowns_widened == widen_before
+            && report.stairsteps_cleaned == clean_before
+            && report.micro_jogs_collapsed == jogs_before
+        {
+            break;
+        }
     }
 
-    // 3. Micro-jog elimination (< 2 * width interior kinks).
-    if !is_cancelled() {
-        report.micro_jogs_collapsed = eliminate_micro_jogs(
-            project,
-            &target_nets,
-            open_before,
-            &mut anchor,
-            &baseline_drc,
-            cancel,
-        );
-    }
-
-    // 4. Centerline SMD pad-exit alignment.
+    // 5. Centerline SMD pad-exit alignment (run after polyline fixed-point so
+    //    clean orthogonal pad exits are not shortcut back to diagonals).
     if !is_cancelled() {
         report.pad_exits_aligned = align_smd_pad_exits(
             project,
@@ -143,9 +198,12 @@ pub fn gloss_board_cancellable(
         );
     }
 
-    // 5. Gentle obstacle-centering relaxation.
-    if !is_cancelled() {
-        report.segments_centered = relax_wall_hugging_segments(
+    // 6. Gentle obstacle-centering relaxation (up to 2 passes).
+    for _ in 0..2 {
+        if is_cancelled() {
+            break;
+        }
+        let centered = relax_wall_hugging_segments(
             project,
             &target_nets,
             open_before,
@@ -153,6 +211,10 @@ pub fn gloss_board_cancellable(
             &baseline_drc,
             cancel,
         );
+        report.segments_centered += centered;
+        if centered == 0 {
+            break;
+        }
     }
 
     let length_after = total_track_length(project);
@@ -161,8 +223,171 @@ pub fn gloss_board_cancellable(
 }
 
 // ---------------------------------------------------------------------------
-// Sub-pass 1: Redundant 2-via jog elimination
+// Sub-pass 0: Spurious neckdown widening
 // ---------------------------------------------------------------------------
+
+/// Widen unlocked tracks that are narrower than their net-class nominal width
+/// back to nominal whenever exact DRC clearance and rules allow. Preserves
+/// genuine fine-pitch pad breakout neckdowns and impedance-constrained widths
+/// while merging artificially width-split chains for cleaner downstream gloss.
+fn widen_spurious_neckdowns(
+    project: &mut Project,
+    nets: &[Id],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let mut widened = 0usize;
+
+    for &net in nets {
+        if widened >= MAX_NECKDOWN_WIDEN_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            break;
+        }
+        let nominal = project
+            .rules
+            .track_width(layout::net_class(project, net))
+            .value;
+        if !nominal.is_finite() || nominal <= 0.0 {
+            continue;
+        }
+        let mut narrow_by_layer: BTreeMap<CopperLayer, Vec<Id>> = BTreeMap::new();
+        for t in &project.tracks {
+            if t.net == net && !t.locked && t.width + 1e-4 < nominal {
+                narrow_by_layer.entry(t.layer).or_default().push(t.id);
+            }
+        }
+        if narrow_by_layer.is_empty() {
+            continue;
+        }
+
+        for (_layer, mut ids) in narrow_by_layer {
+            if widened >= MAX_NECKDOWN_WIDEN_EDITS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                break;
+            }
+            ids.sort_unstable();
+
+            // Fast batch attempt: try widening all narrow tracks on `(net, layer)` together.
+            if ids.len() >= 2 {
+                let id_set: BTreeSet<Id> = ids.iter().copied().collect();
+                let mut trial = project.clone();
+                for t in &mut trial.tracks {
+                    if id_set.contains(&t.id) {
+                        t.width = nominal;
+                    }
+                }
+                if router::check_committed(&trial, &id_set, &BTreeSet::new()).is_ok()
+                    && candidate_valid(&trial, open_before, anchor, baseline_drc)
+                {
+                    *project = trial;
+                    anchor.sync_copper(project);
+                    widened += ids.len();
+                    continue;
+                }
+            }
+
+            // Per-track fallback: widen every individual track that clears exact DRC.
+            for tid in ids {
+                if widened >= MAX_NECKDOWN_WIDEN_EDITS
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                let mut trial = project.clone();
+                let Some(tr) = trial.tracks.iter_mut().find(|t| t.id == tid) else {
+                    continue;
+                };
+                if tr.width + 1e-4 >= nominal {
+                    continue;
+                }
+                tr.width = nominal;
+                let mut changed = BTreeSet::new();
+                changed.insert(tid);
+                if router::check_committed(&trial, &changed, &BTreeSet::new()).is_ok()
+                    && candidate_valid(&trial, open_before, anchor, baseline_drc)
+                {
+                    *project = trial;
+                    anchor.sync_copper(project);
+                    widened += 1;
+                }
+            }
+        }
+    }
+    widened
+}
+
+// ---------------------------------------------------------------------------
+// Sub-pass 1: Full-branch 0-via collapse & multi-via excursion elimination
+// ---------------------------------------------------------------------------
+
+fn via_touches_own_fill(project: &Project, net: Id, pos: Point) -> bool {
+    project
+        .fills
+        .iter()
+        .any(|f| f.net == Some(net) && fill_covers_point(project, f, pos))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_single_layer_replacement(
+    trial: &Project,
+    net: Id,
+    from: Point,
+    to: Point,
+    width: f64,
+    layer: CopperLayer,
+    old_total_len: f64,
+    max_total_len: f64,
+    open_before: usize,
+    anchor: &LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+) -> Option<Project> {
+    let index = RouteIndex::of(trial);
+    let mut best: Option<(f64, Project)> = None;
+    for &mode in &[RouteMode::Ignore, RouteMode::Walkaround] {
+        for &flipped in &[false, true] {
+            let mut probe = trial.clone();
+            let step_req = RouteStepRequest {
+                net,
+                head: from,
+                to,
+                width,
+                layer,
+                posture: Posture::Diagonal,
+                flipped,
+                via: None,
+                via_layer: None,
+                mode,
+                move_vias: false,
+                max_detour: Some(1.6),
+            };
+            let plan = router::plan(&probe, &index, &step_req);
+            let applied = distance(plan.end, to) <= 0.02
+                && (!plan.edits.add.is_empty() || !plan.edits.replace.is_empty())
+                && apply_routes(&mut probe, plan.edits).is_ok();
+            if !applied {
+                continue;
+            }
+            let new_len = total_track_length(&probe);
+            if new_len <= max_total_len
+                && new_len <= old_total_len * 1.35 + 2.0
+                && candidate_valid(&probe, open_before, anchor, baseline_drc)
+            {
+                let score = new_len + (probe.tracks.len() as f64) * 0.1;
+                if best.as_ref().is_none_or(|(bs, _)| score + 1e-6 < *bs) {
+                    best = Some((score, probe));
+                }
+            }
+        }
+        // Prefer crisp 0-shove Ignore result whenever one succeeds cleanly.
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(_, p)| p)
+}
 
 fn eliminate_redundant_vias(
     project: &mut Project,
@@ -182,8 +407,74 @@ fn eliminate_redundant_vias(
         {
             break;
         }
-        // Track tried `(va.id, vb.id)` pairs on this net so one failed pair
-        // NEVER aborts checking the remaining redundant vias on `net`.
+        if !project.vias.iter().any(|v| v.net == net && !v.locked) {
+            continue;
+        }
+
+        let foreign_planes = plane_layers_for(project, &[net]);
+        let allowed_layers = net_constraints(project, net, None)
+            .map(|(ls, _)| ls)
+            .unwrap_or_else(|_| project.stackup.layers());
+        let allowed_signal: BTreeSet<CopperLayer> = allowed_layers
+            .iter()
+            .copied()
+            .filter(|l| !foreign_planes.contains(l))
+            .collect();
+        if allowed_signal.is_empty() {
+            continue;
+        }
+
+        // Strategy A: Full-branch 0-via collapse across any unbranched
+        // pad-to-pad / junction-to-junction path containing >= 1 unlocked vias
+        // (handles 1-via-to-TH, 2-via, and 3+-via hopping branches cleanly).
+        let mut tried_branches: BTreeSet<Vec<Id>> = BTreeSet::new();
+        for _ in 0..32 {
+            if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                break;
+            }
+            let Some(branch) =
+                find_collapsible_via_branch(project, &pads, net, &allowed_signal, &tried_branches)
+            else {
+                break;
+            };
+            let mut key: Vec<Id> = branch.via_ids.iter().copied().collect();
+            key.sort_unstable();
+            tried_branches.insert(key);
+            attempts += 1;
+
+            let old_total = total_track_length(project);
+            let max_total = old_total + branch.branch_len * 0.25 + 1.5;
+            let mut trial = project.clone();
+            trial.vias.retain(|v| !branch.via_ids.contains(&v.id));
+            trial.tracks.retain(|t| !branch.track_ids.contains(&t.id));
+
+            for &target_layer in &branch.candidate_layers {
+                if let Some(probe) = route_single_layer_replacement(
+                    &trial,
+                    net,
+                    branch.start_pt,
+                    branch.end_pt,
+                    branch.width,
+                    target_layer,
+                    old_total,
+                    max_total,
+                    open_before,
+                    anchor,
+                    baseline_drc,
+                ) {
+                    *project = probe;
+                    anchor.sync_copper(project);
+                    removed += branch.via_ids.len();
+                    break;
+                }
+            }
+        }
+
+        // Strategy B: Multi-via excursion collapse between any two unlocked
+        // vias sharing a common non-plane `main_layer` (also catches 2-via and
+        // 3+-via intermediate hops inside branches that require >= 1 via).
         let mut tried_pairs: BTreeSet<(Id, Id)> = BTreeSet::new();
         for _ in 0..32 {
             if attempts >= MAX_REDUNDANT_VIA_ATTEMPTS
@@ -191,7 +482,9 @@ fn eliminate_redundant_vias(
             {
                 break;
             }
-            let Some(jog) = find_redundant_via_jog(project, &pads, net, &tried_pairs) else {
+            let Some(jog) =
+                find_redundant_via_jog(project, &pads, net, &allowed_signal, &tried_pairs)
+            else {
                 break;
             };
             let pair_key = if jog.via_a.id <= jog.via_b.id {
@@ -202,68 +495,231 @@ fn eliminate_redundant_vias(
             tried_pairs.insert(pair_key);
             attempts += 1;
 
+            let old_total = total_track_length(project);
+            let max_total = old_total * 1.35 + 2.0;
             let mut trial = project.clone();
-            // Remove the 2 vias and all tracks on the jog's alt-layer bridge.
-            trial
-                .vias
-                .retain(|v| v.id != jog.via_a.id && v.id != jog.via_b.id);
+            trial.vias.retain(|v| !jog.via_ids.contains(&v.id));
             trial
                 .tracks
                 .retain(|t| !jog.bridge_track_ids.contains(&t.id));
 
-            // Route directly from `via_a.position` to `via_b.position` on `main_layer`
-            // strictly through `router::plan` (trying both elbow orientations).
-            let index = RouteIndex::of(&trial);
-            let mut routed_ok = false;
-            for &flipped in &[false, true] {
-                let mut probe = trial.clone();
-                let step_req = RouteStepRequest {
-                    net,
-                    head: jog.via_a.position,
-                    to: jog.via_b.position,
-                    width: jog.width,
-                    layer: jog.main_layer,
-                    posture: Posture::Diagonal,
-                    flipped,
-                    via: None,
-                    via_layer: None,
-                    mode: RouteMode::Walkaround,
-                    move_vias: false,
-                    max_detour: Some(1.6),
-                };
-                let plan = router::plan(&probe, &index, &step_req);
-                let applied = if distance(plan.end, jog.via_b.position) <= 0.02
-                    && (!plan.edits.add.is_empty() || !plan.edits.replace.is_empty())
-                {
-                    apply_routes(&mut probe, plan.edits).is_ok()
-                } else {
-                    let straight_req = RouteStepRequest {
-                        mode: RouteMode::Ignore,
-                        ..step_req
-                    };
-                    let sp = router::plan(&probe, &index, &straight_req);
-                    distance(sp.end, jog.via_b.position) <= 0.02
-                        && apply_routes(&mut probe, sp.edits).is_ok()
-                };
-                if !applied {
-                    continue;
-                }
-                let new_len = total_track_length(&probe);
-                let old_len = total_track_length(project);
-                if new_len <= old_len * 1.35 + 2.0
-                    && candidate_valid(&probe, open_before, anchor, baseline_drc)
-                {
-                    *project = probe;
-                    anchor.sync_copper(project);
-                    removed += 2;
-                    routed_ok = true;
-                    break;
-                }
+            if let Some(probe) = route_single_layer_replacement(
+                &trial,
+                net,
+                jog.via_a.position,
+                jog.via_b.position,
+                jog.width,
+                jog.main_layer,
+                old_total,
+                max_total,
+                open_before,
+                anchor,
+                baseline_drc,
+            ) {
+                *project = probe;
+                anchor.sync_copper(project);
+                removed += jog.via_ids.len();
             }
-            let _ = routed_ok;
         }
     }
     removed
+}
+
+struct ViaBranch {
+    start_pt: Point,
+    end_pt: Point,
+    width: f64,
+    branch_len: f64,
+    via_ids: BTreeSet<Id>,
+    track_ids: BTreeSet<Id>,
+    candidate_layers: Vec<CopperLayer>,
+}
+
+/// Find a maximal unbranched multi-layer branch on `net` containing `>= 1`
+/// unlocked interior vias whose two terminal anchors (pads or T-junctions)
+/// share at least one allowed non-plane signal layer.
+fn find_collapsible_via_branch(
+    project: &Project,
+    pads: &[WorldPad],
+    net: Id,
+    allowed_signal: &BTreeSet<CopperLayer>,
+    tried_branches: &BTreeSet<Vec<Id>>,
+) -> Option<ViaBranch> {
+    let stack = project.stackup.layers();
+    let net_tracks: Vec<&Track> = project.tracks.iter().filter(|t| t.net == net).collect();
+    let net_vias: Vec<&Via> = project.vias.iter().filter(|v| v.net == net).collect();
+    if net_tracks.is_empty() || net_vias.is_empty() {
+        return None;
+    }
+
+    let mut pad_layers_by_q: BTreeMap<(i64, i64), BTreeSet<CopperLayer>> = BTreeMap::new();
+    for p in pads {
+        if p.net != net {
+            continue;
+        }
+        let q = quant_pt(p.position);
+        let entry = pad_layers_by_q.entry(q).or_default();
+        for &l in allowed_signal {
+            if p.on(l) {
+                entry.insert(l);
+            }
+        }
+    }
+
+    let mut adj_2d: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, t) in net_tracks.iter().enumerate() {
+        adj_2d.entry(quant_pt(t.start)).or_default().push(idx);
+        adj_2d.entry(quant_pt(t.end)).or_default().push(idx);
+    }
+
+    let mut via_by_q: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for (vi, v) in net_vias.iter().enumerate() {
+        via_by_q.insert(quant_pt(v.position), vi);
+    }
+
+    let is_interior_node = |q: (i64, i64)| -> bool {
+        if pad_layers_by_q.contains_key(&q) {
+            return false;
+        }
+        let Some(inc) = adj_2d.get(&q) else {
+            return false;
+        };
+        if inc.len() != 2 {
+            return false;
+        }
+        let t0 = net_tracks[inc[0]];
+        let t1 = net_tracks[inc[1]];
+        if t0.locked || t1.locked {
+            return false;
+        }
+        if let Some(&vi) = via_by_q.get(&q) {
+            let v = net_vias[vi];
+            if v.locked || via_touches_own_fill(project, net, v.position) {
+                return false;
+            }
+            v.on(t0.layer, &stack) && v.on(t1.layer, &stack)
+        } else {
+            t0.layer == t1.layer
+        }
+    };
+
+    let nominal = project
+        .rules
+        .track_width(layout::net_class(project, net))
+        .value;
+
+    let mut sorted_vias: Vec<(usize, Id)> = net_vias
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| !v.locked)
+        .map(|(i, v)| (i, v.id))
+        .collect();
+    sorted_vias.sort_by_key(|&(_, id)| id);
+
+    for (vi, _) in sorted_vias {
+        let seed_via = net_vias[vi];
+        let q_seed = quant_pt(seed_via.position);
+        if !is_interior_node(q_seed) {
+            continue;
+        }
+        let Some(inc0) = adj_2d.get(&q_seed) else {
+            continue;
+        };
+        if inc0.len() != 2 {
+            continue;
+        }
+
+        // Walk both directions from `q_seed` until reaching terminal endpoints.
+        let mut branch_tracks: BTreeSet<Id> = BTreeSet::new();
+        let mut branch_vias: BTreeSet<Id> = BTreeSet::new();
+        branch_vias.insert(seed_via.id);
+        let mut branch_len = 0.0_f64;
+        let mut width = nominal;
+
+        let mut walk_arm = |start_track_idx: usize| -> Option<((i64, i64), Point, CopperLayer)> {
+            let mut cur_ti = start_track_idx;
+            let mut prev_q = q_seed;
+            for _ in 0..256 {
+                let tr = net_tracks[cur_ti];
+                if tr.locked {
+                    return None;
+                }
+                if !branch_tracks.insert(tr.id) {
+                    return None;
+                }
+                branch_len += distance(tr.start, tr.end);
+                width = width.max(tr.width);
+                let (next_pt, next_q) = if quant_pt(tr.start) == prev_q {
+                    (tr.end, quant_pt(tr.end))
+                } else {
+                    (tr.start, quant_pt(tr.start))
+                };
+                if !is_interior_node(next_q) {
+                    return Some((next_q, next_pt, tr.layer));
+                }
+                if let Some(&nvi) = via_by_q.get(&next_q) {
+                    branch_vias.insert(net_vias[nvi].id);
+                }
+                let inc = adj_2d.get(&next_q)?;
+                let &next_ti = inc.iter().find(|&&ti| ti != cur_ti)?;
+                prev_q = next_q;
+                cur_ti = next_ti;
+            }
+            None
+        };
+
+        let Some((q_a, pt_a, layer_a)) = walk_arm(inc0[0]) else {
+            continue;
+        };
+        let Some((q_b, pt_b, layer_b)) = walk_arm(inc0[1]) else {
+            continue;
+        };
+        if q_a == q_b || branch_vias.is_empty() || branch_tracks.is_empty() {
+            continue;
+        }
+        let mut key: Vec<Id> = branch_vias.iter().copied().collect();
+        key.sort_unstable();
+        if tried_branches.contains(&key) {
+            continue;
+        }
+
+        let layers_a: BTreeSet<CopperLayer> = if let Some(pl) = pad_layers_by_q.get(&q_a) {
+            pl.clone()
+        } else if allowed_signal.contains(&layer_a) {
+            BTreeSet::from([layer_a])
+        } else {
+            BTreeSet::new()
+        };
+        let layers_b: BTreeSet<CopperLayer> = if let Some(pl) = pad_layers_by_q.get(&q_b) {
+            pl.clone()
+        } else if allowed_signal.contains(&layer_b) {
+            BTreeSet::from([layer_b])
+        } else {
+            BTreeSet::new()
+        };
+        let mut candidate_layers: Vec<CopperLayer> =
+            layers_a.intersection(&layers_b).copied().collect();
+        if candidate_layers.is_empty() {
+            continue;
+        }
+        // Prefer Top, then Bottom, then inner layers in stack order.
+        candidate_layers.sort_by_key(|&l| match l {
+            CopperLayer::Top => 0usize,
+            CopperLayer::Bottom => 1usize,
+            _ => 2usize,
+        });
+
+        return Some(ViaBranch {
+            start_pt: pt_a,
+            end_pt: pt_b,
+            width,
+            branch_len,
+            via_ids: branch_vias,
+            track_ids: branch_tracks,
+            candidate_layers,
+        });
+    }
+    None
 }
 
 struct ViaJog {
@@ -271,28 +727,31 @@ struct ViaJog {
     via_b: Via,
     main_layer: CopperLayer,
     width: f64,
+    via_ids: BTreeSet<Id>,
     bridge_track_ids: BTreeSet<Id>,
 }
 
-/// Find a simple unlocked 2-via jog on `net`: two unlocked vias `(v1, v2)`
-/// joined by a simple unbranched chain of unlocked tracks on layer `L_alt`,
-/// while both `v1` and `v2` connect to tracks on a single common layer `L_main`
-/// (and neither via touches a pad on `L_alt` or branches to other layers).
+/// Find an unlocked 2-via or multi-via excursion on `net`: two unlocked vias
+/// `(va, vb)` that both connect to a common non-plane `main_layer`, joined by
+/// an isolated unlocked excursion subgraph off `main_layer` (possibly crossing
+/// intermediate unlocked vias on other layers, with no pads or external leaks).
 fn find_redundant_via_jog(
     project: &Project,
     pads: &[WorldPad],
     net: Id,
+    allowed_signal: &BTreeSet<CopperLayer>,
     tried_pairs: &BTreeSet<(Id, Id)>,
 ) -> Option<ViaJog> {
     let vias: Vec<&Via> = project
         .vias
         .iter()
-        .filter(|v| v.net == net && !v.locked)
+        .filter(|v| v.net == net && !v.locked && !via_touches_own_fill(project, net, v.position))
         .collect();
     if vias.len() < 2 {
         return None;
     }
     let net_tracks: Vec<&Track> = project.tracks.iter().filter(|t| t.net == net).collect();
+    let all_net_vias: Vec<&Via> = project.vias.iter().filter(|v| v.net == net).collect();
 
     // Group tracks touching each via by layer.
     let via_layers = |v: &Via| -> BTreeMap<CopperLayer, Vec<&Track>> {
@@ -306,14 +765,13 @@ fn find_redundant_via_jog(
         by_l
     };
 
-    // Check every deterministic pair of unlocked vias on `net`.
     let mut sorted_vias = vias;
     sorted_vias.sort_by_key(|v| v.id);
 
     for i in 0..sorted_vias.len() {
         let va = sorted_vias[i];
         let la = via_layers(va);
-        if la.len() != 2 {
+        if la.len() < 2 {
             continue;
         }
         for vb in &sorted_vias[(i + 1)..] {
@@ -326,39 +784,45 @@ fn find_redundant_via_jog(
                 continue;
             }
             let lb = via_layers(vb);
-            if lb.len() != 2 {
+            if lb.len() < 2 {
                 continue;
             }
-            let layers_a: Vec<CopperLayer> = la.keys().copied().collect();
-            let layers_b: Vec<CopperLayer> = lb.keys().copied().collect();
-            if layers_a != layers_b {
-                continue;
-            }
-            // Try each of the two layers as `alt_layer` (the bridge) and the other as `main_layer`.
-            for &(alt_layer, main_layer) in
-                &[(layers_a[1], layers_a[0]), (layers_a[0], layers_a[1])]
-            {
-                // Make sure no pad on `net` relies on `alt_layer` near the bridge.
-                let pad_on_alt_at_via = pads.iter().any(|p| {
+            // Any shared non-plane allowed layer can serve as `main_layer`.
+            let common_mains: Vec<CopperLayer> = la
+                .keys()
+                .copied()
+                .filter(|l| lb.contains_key(l) && allowed_signal.contains(l))
+                .collect();
+            for main_layer in common_mains {
+                // Ensure no pad at `va` or `vb` depends on a non-main layer.
+                let pad_off_main_at_via = pads.iter().any(|p| {
                     p.net == net
-                        && p.on(alt_layer)
                         && !p.on(main_layer)
                         && (distance(p.position, va.position) <= va.diameter
                             || distance(p.position, vb.position) <= vb.diameter)
                 });
-                if pad_on_alt_at_via {
+                if pad_off_main_at_via {
                     continue;
                 }
-                // Walk strictly on `alt_layer` from `va` to `vb` and check that it is an
-                // isolated unlocked bridge (no T-junctions, no pads on `alt_layer`, no other vias).
-                if let Some((bridge_ids, width)) =
-                    trace_isolated_bridge(&net_tracks, &sorted_vias, pads, net, alt_layer, va, vb)
-                {
+                if let Some((bridge_ids, interior_vias, width)) = trace_isolated_excursion(
+                    project,
+                    &net_tracks,
+                    &all_net_vias,
+                    pads,
+                    net,
+                    main_layer,
+                    va,
+                    vb,
+                ) {
+                    let mut via_ids = interior_vias;
+                    via_ids.insert(va.id);
+                    via_ids.insert(vb.id);
                     return Some(ViaJog {
                         via_a: va.clone(),
                         via_b: (*vb).clone(),
                         main_layer,
                         width,
+                        via_ids,
                         bridge_track_ids: bridge_ids,
                     });
                 }
@@ -368,97 +832,155 @@ fn find_redundant_via_jog(
     None
 }
 
-fn trace_isolated_bridge(
+/// Trace an isolated unlocked excursion off `main_layer` from `va` to `vb`
+/// (allowing intermediate unlocked vias that do not touch pads, locked copper,
+/// own-plane fills, or `main_layer` outside `va`/`vb`).
+#[allow(clippy::too_many_arguments)]
+fn trace_isolated_excursion(
+    project: &Project,
     net_tracks: &[&Track],
-    net_vias: &[&Via],
+    all_net_vias: &[&Via],
     pads: &[WorldPad],
     net: Id,
-    layer: CopperLayer,
+    main_layer: CopperLayer,
     va: &Via,
     vb: &Via,
-) -> Option<(BTreeSet<Id>, f64)> {
-    let layer_tracks: Vec<&Track> = net_tracks
+) -> Option<(BTreeSet<Id>, BTreeSet<Id>, f64)> {
+    let off_tracks: Vec<&Track> = net_tracks
         .iter()
         .copied()
-        .filter(|t| t.layer == layer)
+        .filter(|t| t.layer != main_layer)
         .collect();
-    if layer_tracks.is_empty() {
+    if off_tracks.is_empty() {
         return None;
     }
 
-    // BFS from `va.position` along `layer_tracks`.
-    let mut visited: BTreeSet<Id> = BTreeSet::new();
-    let mut frontier: Vec<Point> = vec![va.position];
+    let mut visited_tracks: BTreeSet<Id> = BTreeSet::new();
+    let mut interior_vias: BTreeSet<Id> = BTreeSet::new();
+    let mut visited_nodes: BTreeSet<(CopperLayer, (i64, i64))> = BTreeSet::new();
+    let mut frontier: Vec<(CopperLayer, Point)> = Vec::new();
     let mut width = 0.0_f64;
     let mut reached_b = false;
 
-    while let Some(pt) = frontier.pop() {
-        for &t in &layer_tracks {
-            if visited.contains(&t.id) {
+    // Seed with every off-main layer track incident to `va`.
+    for &t in &off_tracks {
+        if distance(t.start, va.position) <= 0.05 || distance(t.end, va.position) <= 0.05 {
+            let key = (t.layer, quant_pt(va.position));
+            if visited_nodes.insert(key) {
+                frontier.push((t.layer, va.position));
+            }
+        }
+    }
+    if frontier.is_empty() {
+        return None;
+    }
+
+    while let Some((cur_layer, pt)) = frontier.pop() {
+        for &t in &off_tracks {
+            if t.layer != cur_layer || visited_tracks.contains(&t.id) {
                 continue;
             }
-            let d_s = distance(t.start, pt);
-            let d_e = distance(t.end, pt);
-            let touch = if d_s <= 0.05 {
-                Some(t.end)
-            } else if d_e <= 0.05 {
-                Some(t.start)
+            let other = if distance(t.start, pt) <= 0.05 {
+                t.end
+            } else if distance(t.end, pt) <= 0.05 {
+                t.start
             } else {
-                None
-            };
-            let Some(other) = touch else {
                 continue;
             };
             if t.locked {
                 return None;
             }
-            visited.insert(t.id);
+            visited_tracks.insert(t.id);
             width = width.max(t.width);
+
             if distance(other, vb.position) <= 0.05 {
                 reached_b = true;
-            } else {
-                // Ensure `other` does not touch a pad or a third via on `layer`.
+                continue;
+            }
+            if distance(other, va.position) <= 0.05 {
+                continue;
+            }
+
+            // Interior point must not touch a pad on `cur_layer` or a `main_layer` track.
+            if pads
+                .iter()
+                .any(|p| p.net == net && p.on(cur_layer) && distance(p.position, other) <= 0.15)
+            {
+                return None;
+            }
+            if net_tracks.iter().any(|mt| {
+                mt.layer == main_layer
+                    && (distance(mt.start, other) <= 0.05 || distance(mt.end, other) <= 0.05)
+            }) {
+                return None;
+            }
+
+            // If an intermediate via sits at `other`, traverse across it if unlocked and not a plane stitch.
+            if let Some(&iv) = all_net_vias.iter().find(|v| {
+                v.id != va.id && v.id != vb.id && distance(v.position, other) <= v.diameter * 0.6
+            }) {
+                if iv.locked || via_touches_own_fill(project, net, iv.position) {
+                    return None;
+                }
                 if pads
                     .iter()
-                    .any(|p| p.net == net && p.on(layer) && distance(p.position, other) <= 0.15)
+                    .any(|p| p.net == net && distance(p.position, iv.position) <= iv.diameter)
                 {
                     return None;
                 }
-                if net_vias.iter().any(|v| {
-                    v.id != va.id
-                        && v.id != vb.id
-                        && distance(v.position, other) <= v.diameter * 0.6
-                }) {
-                    return None;
+                interior_vias.insert(iv.id);
+                for &ot in &off_tracks {
+                    if !visited_tracks.contains(&ot.id)
+                        && (distance(ot.start, iv.position) <= 0.05
+                            || distance(ot.end, iv.position) <= 0.05)
+                    {
+                        let nkey = (ot.layer, quant_pt(iv.position));
+                        if visited_nodes.insert(nkey) {
+                            frontier.push((ot.layer, iv.position));
+                        }
+                    }
                 }
-                frontier.push(other);
+            }
+
+            let nkey = (cur_layer, quant_pt(other));
+            if visited_nodes.insert(nkey) {
+                frontier.push((cur_layer, other));
             }
         }
     }
-    if !reached_b || visited.is_empty() || width <= 0.0 {
+
+    if !reached_b || visited_tracks.is_empty() || width <= 0.0 {
         return None;
     }
-    // Verify the bridge doesn't have an unconnected dangling branch leaving `vb` or intermediate nodes.
-    let mut endpoint_counts: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    for &t in &layer_tracks {
-        if !visited.contains(&t.id) {
-            continue;
-        }
-        *endpoint_counts.entry(quant_pt(t.start)).or_default() += 1;
-        *endpoint_counts.entry(quant_pt(t.end)).or_default() += 1;
-    }
+
+    // Verify no unvisited off-main track touches `va`, `vb`, or any interior node.
     let qa = quant_pt(va.position);
     let qb = quant_pt(vb.position);
-    for (k, deg) in endpoint_counts {
-        if k == qa || k == qb {
-            if deg != 1 {
-                return None;
-            }
-        } else if deg != 2 {
+    let mut interior_qs: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for &t in &off_tracks {
+        if visited_tracks.contains(&t.id) {
+            interior_qs.insert(quant_pt(t.start));
+            interior_qs.insert(quant_pt(t.end));
+        }
+    }
+    for &t in &off_tracks {
+        if visited_tracks.contains(&t.id) {
+            continue;
+        }
+        let qs = quant_pt(t.start);
+        let qe = quant_pt(t.end);
+        if qs == qa
+            || qe == qa
+            || qs == qb
+            || qe == qb
+            || interior_qs.contains(&qs)
+            || interior_qs.contains(&qe)
+        {
             return None;
         }
     }
-    Some((visited, width))
+
+    Some((visited_tracks, interior_vias, width))
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +1183,23 @@ fn try_commit_chain(
 //             and multi-segment octilinear shortcut cleanup
 // ---------------------------------------------------------------------------
 
+/// Fast geometric obstacle pre-filter for a proposed octilinear bridge so
+/// obviously blocked shortcuts are rejected in microseconds before running
+/// full project cloning and exact DRC verification.
+fn bridge_obstacles_clear(
+    obstacles: &Obstacles,
+    rules: &BoardRules<'_>,
+    chain: &TrackChain,
+    bridge: &[Point],
+) -> bool {
+    bridge.windows(2).all(|w| {
+        distance(w[0], w[1]) < MIN_SEGMENT_MM
+            || obstacles
+                .conflict(rules, chain.net, chain.layer, w[0], w[1], chain.width)
+                .is_none()
+    })
+}
+
 fn cleanup_polylines(
     project: &mut Project,
     nets: &[Id],
@@ -670,67 +1209,99 @@ fn cleanup_polylines(
     cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut cleaned = 0usize;
+    let mut obstacles = Obstacles::of(project);
+
     for &net in nets {
         if cleaned >= MAX_CHAIN_CLEANUP_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        let chains = extract_chains(project, net);
-        for chain in chains {
+        // Iterate each net to a bounded Pareto fixed point (monotonic decrease
+        // in bends / length) instead of stopping after a single peephole edit.
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
             if cleaned >= MAX_CHAIN_CLEANUP_EDITS
                 || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             {
                 break;
             }
-            if chain.points.len() < 3 {
-                continue;
-            }
-            // Step A: basic simplification (vanishing legs, collinear merges, loops).
-            let best = simplify_polyline(&chain.points);
-            // Step B: U-turn, 90° stairstep, and 45° zigzag (`H-45-H-45`, `V-45-V-45`,
-            // `45-H-45-H`, etc.) collapse (trying both octilinear elbow orientations).
-            if best.len() >= 4 {
-                let mut committed = false;
-                for alt in [false, true] {
-                    if let Some(shortened) = collapse_uturns_and_stairsteps(&best, alt)
-                        && !has_acute(&shortened)
-                        && try_commit_chain(
-                            project,
-                            &chain,
-                            &shortened,
-                            open_before,
-                            anchor,
-                            baseline_drc,
-                        )
-                    {
-                        cleaned += 1;
-                        committed = true;
-                        break;
+            let mut net_changed = false;
+            let chains = extract_chains(project, net);
+            for chain in chains {
+                if cleaned >= MAX_CHAIN_CLEANUP_EDITS
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                if chain.points.len() < 3 {
+                    continue;
+                }
+                // Step A: basic simplification (vanishing legs, collinear merges, loops).
+                let best = simplify_polyline(&chain.points);
+                // Step B: U-turn, 90° stairstep, and 45° zigzag collapse.
+                if best.len() >= 4 {
+                    let mut committed = false;
+                    for alt in [false, true] {
+                        if let Some(shortened) = collapse_uturns_and_stairsteps(&best, alt)
+                            && !has_acute(&shortened)
+                            && try_commit_chain(
+                                project,
+                                &chain,
+                                &shortened,
+                                open_before,
+                                anchor,
+                                baseline_drc,
+                            )
+                        {
+                            cleaned += 1;
+                            committed = true;
+                            net_changed = true;
+                            obstacles = Obstacles::of(project);
+                            break;
+                        }
+                    }
+                    if committed {
+                        continue;
                     }
                 }
-                if committed {
+                // Step C: Full-chain octilinear visibility shortcutting (`span = n-1..=2`).
+                if best.len() >= 3
+                    && try_shortcut_chain(
+                        project,
+                        &obstacles,
+                        &chain,
+                        &best,
+                        open_before,
+                        anchor,
+                        baseline_drc,
+                    )
+                {
+                    cleaned += 1;
+                    net_changed = true;
+                    obstacles = Obstacles::of(project);
                     continue;
                 }
-                // Step C: Multi-segment octilinear shortcutting over windows of 3..=6 segments.
-                if try_shortcut_chain(project, &chain, &best, open_before, anchor, baseline_drc) {
+                if !points_equal(&chain.points, &best)
+                    && try_commit_chain(project, &chain, &best, open_before, anchor, baseline_drc)
+                {
                     cleaned += 1;
-                    continue;
+                    net_changed = true;
+                    obstacles = Obstacles::of(project);
                 }
             }
-            if !points_equal(&chain.points, &best)
-                && try_commit_chain(project, &chain, &best, open_before, anchor, baseline_drc)
-            {
-                cleaned += 1;
+            if !net_changed {
+                break;
             }
         }
     }
     cleaned
 }
 
-/// Try replacing any 3..=6 segment interior span `pts[i..=j]` with a cleaner
-/// 1- or 2-segment octilinear bridge when it strictly reduces bend count
-/// without growing length (or strictly shortens the trace) and passes per-edit DRC.
+/// Try replacing any full-chain span `pts[i..=j]` (`span = (n-1)..=2`, longest
+/// first) with a cleaner 1- or 2-segment octilinear bridge when it strictly
+/// improves the Pareto objective `(fewer bends with non-longer length)` or
+/// `(strictly shorter with non-more bends)` and passes exact per-edit DRC.
 fn try_shortcut_chain(
     project: &mut Project,
+    obstacles: &Obstacles,
     chain: &TrackChain,
     pts: &[Point],
     open_before: usize,
@@ -738,11 +1309,12 @@ fn try_shortcut_chain(
     baseline_drc: &BTreeMap<String, String>,
 ) -> bool {
     let n = pts.len();
-    if n < 4 {
+    if n < 3 {
         return false;
     }
-    let max_span = 6usize.min(n - 1);
-    for span in (3..=max_span).rev() {
+    let old_total = poly_len(pts);
+    let max_span = n - 1;
+    for span in (2..=max_span).rev() {
         for i in 0..=(n - 1 - span) {
             let j = i + span;
             let sub_old = poly_len(&pts[i..=j]);
@@ -750,19 +1322,35 @@ fn try_shortcut_chain(
                 octilinear_bridge(pts[i], pts[j]),
                 octilinear_bridge_alt(pts[i], pts[j]),
             ] {
+                if span == 2 && bridge.len() >= 3 {
+                    continue;
+                }
                 let sub_new = poly_len(&bridge);
-                let fewer_bends =
-                    span >= 4 && bridge.len() < (j - i + 1) && sub_new <= sub_old + 0.02;
+                let has_short_seg = pts[i..=j]
+                    .windows(2)
+                    .any(|w| distance(w[0], w[1]) < (2.5 * chain.width).max(0.8));
+                let fewer_bends = (span >= 4 || (span == 3 && has_short_seg))
+                    && bridge.len() < (j - i + 1)
+                    && sub_new <= sub_old + 0.02;
                 let shorter = sub_new + 0.02 < sub_old;
                 if !fewer_bends && !shorter {
                     continue;
                 }
                 let mut cand = pts[..i].to_vec();
-                cand.extend(bridge);
+                cand.extend(bridge.iter().copied());
                 cand.extend_from_slice(&pts[(j + 1)..]);
                 let cand = simplify_polyline(&cand);
-                if cand.len() < pts.len()
-                    && !has_acute(&cand)
+                let new_total = poly_len(&cand);
+                let pareto_better = (cand.len() < pts.len() && new_total <= old_total + 0.02)
+                    || (new_total + 0.02 < old_total && cand.len() <= pts.len());
+                if !pareto_better || has_acute(&cand) {
+                    continue;
+                }
+                let clear = {
+                    let rules = BoardRules::of(project);
+                    bridge_obstacles_clear(obstacles, &rules, chain, &bridge)
+                };
+                if clear
                     && try_commit_chain(project, chain, &cand, open_before, anchor, baseline_drc)
                 {
                     return true;
@@ -868,55 +1456,81 @@ fn eliminate_micro_jogs(
     cancel: Option<&AtomicBool>,
 ) -> usize {
     let mut collapsed = 0usize;
+    let mut obstacles = Obstacles::of(project);
+
     for &net in nets {
         if collapsed >= MAX_MICRO_JOG_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        let chains = extract_chains(project, net);
-        for chain in chains {
+        // Iterate each net to a bounded fixed point so multiple micro-jogs on
+        // one chain are all collapsed cleanly.
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
             if collapsed >= MAX_MICRO_JOG_EDITS || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             {
                 break;
             }
-            if chain.points.len() < 4 {
-                continue;
-            }
-            let threshold = 2.0 * chain.width;
-            // Find any interior segment `points[k] -> points[k+1]` shorter than `2 * width`.
-            let mut found = false;
-            for k in 1..(chain.points.len() - 2) {
-                let seg_len = distance(chain.points[k], chain.points[k + 1]);
-                if seg_len >= threshold || seg_len < MIN_SEGMENT_MM {
+            let mut net_changed = false;
+            let chains = extract_chains(project, net);
+            for chain in chains {
+                if collapsed >= MAX_MICRO_JOG_EDITS
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                if chain.points.len() < 4 {
                     continue;
                 }
-                let a = chain.points[k - 1];
-                let d = chain.points[k + 2];
-                // Candidate 1: direct octilinear 45°/90° bridge from `a` to `d`.
-                let bridge = octilinear_bridge(a, d);
-                let mut cand = chain.points[..(k - 1)].to_vec();
-                cand.extend(bridge);
-                cand.extend_from_slice(&chain.points[(k + 3)..]);
-                if !has_acute(&cand)
-                    && try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc)
-                {
-                    collapsed += 1;
-                    found = true;
-                    break;
-                }
-                // Candidate 2: reverse octilinear order (diagonal-first vs ortho-first).
-                let bridge_rev = octilinear_bridge_alt(a, d);
-                let mut cand2 = chain.points[..(k - 1)].to_vec();
-                cand2.extend(bridge_rev);
-                cand2.extend_from_slice(&chain.points[(k + 3)..]);
-                if !has_acute(&cand2)
-                    && try_commit_chain(project, &chain, &cand2, open_before, anchor, baseline_drc)
-                {
-                    collapsed += 1;
-                    found = true;
-                    break;
+                let old_len = poly_len(&chain.points);
+                let threshold = (2.5 * chain.width).max(0.8);
+                // Find any interior segment `points[k] -> points[k+1]` shorter than threshold.
+                for k in 1..(chain.points.len() - 2) {
+                    let seg_len = distance(chain.points[k], chain.points[k + 1]);
+                    if seg_len >= threshold || seg_len < MIN_SEGMENT_MM {
+                        continue;
+                    }
+                    let a = chain.points[k - 1];
+                    let d = chain.points[k + 2];
+                    let mut done = false;
+                    for bridge in [octilinear_bridge(a, d), octilinear_bridge_alt(a, d)] {
+                        let mut cand = chain.points[..(k - 1)].to_vec();
+                        cand.extend(bridge.iter().copied());
+                        cand.extend_from_slice(&chain.points[(k + 3)..]);
+                        let cand = simplify_polyline(&cand);
+                        if cand.len() >= chain.points.len()
+                            || poly_len(&cand) > old_len + 0.05
+                            || has_acute(&cand)
+                        {
+                            continue;
+                        }
+                        let clear = {
+                            let rules = BoardRules::of(project);
+                            bridge_obstacles_clear(&obstacles, &rules, &chain, &bridge)
+                        };
+                        if clear
+                            && try_commit_chain(
+                                project,
+                                &chain,
+                                &cand,
+                                open_before,
+                                anchor,
+                                baseline_drc,
+                            )
+                        {
+                            collapsed += 1;
+                            net_changed = true;
+                            obstacles = Obstacles::of(project);
+                            done = true;
+                            break;
+                        }
+                    }
+                    if done {
+                        break;
+                    }
                 }
             }
-            let _ = found;
+            if !net_changed {
+                break;
+            }
         }
     }
     collapsed
@@ -1441,21 +2055,31 @@ fn candidate_valid(
 fn polish_drc_keys(project: &Project) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for f in layout::checks(project, &Default::default()) {
-        if matches!(
-            f.code.as_str(),
-            "board.clearance"
-                | "board.overlap"
-                | "board.outside_outline"
-                | "board.edge_clearance"
-                | "board.pad_hole_spacing"
-                | "board.via_in_pad_open"
-                | "board.via_dangling"
-                | "board.track_dangling"
-                | "keepout.track"
-                | "keepout.via"
-                | "board.via_class"
-                | "board.class_layer"
-        ) {
+        if f.blocks.is_some()
+            || matches!(
+                f.code.as_str(),
+                "board.clearance"
+                    | "board.overlap"
+                    | "board.outside_outline"
+                    | "board.edge_clearance"
+                    | "board.pad_hole_spacing"
+                    | "board.via_in_pad_open"
+                    | "board.via_dangling"
+                    | "board.track_dangling"
+                    | "board.acute_copper"
+                    | "keepout.track"
+                    | "keepout.via"
+                    | "board.via_class"
+                    | "board.class_layer"
+                    | "reference_plane.split"
+                    | "reference_plane.gap"
+                    | "impedance.mismatch"
+                    | "length.mismatch"
+                    | "pair.uncoupled"
+                    | "pair.gap"
+                    | "pair.skew"
+            )
+        {
             let key = format!("{}:{}", f.code.as_str(), f.message);
             out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
         }
@@ -1772,6 +2396,217 @@ mod tests {
         assert!(
             polish_drc_keys(&p).keys().all(|k| baseline.contains_key(k)),
             "gloss must introduce zero new DRC findings"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gloss_collapses_single_via_to_through_hole_and_three_via_branch() -> Fallible {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        // Convert pad_b's footprint pad into a PlatedThrough hole pad so pad_b
+        // is reachable on both Top and Bottom (testing true 1-via-to-TH and
+        // 3-via-to-TH full-branch collapse!).
+        let init_pads: Vec<WorldPad> = layout::pads(&p)
+            .into_iter()
+            .filter(|pad| pad.net == 2)
+            .collect();
+        assert!(init_pads.len() >= 2);
+        let th_pad_id = init_pads[1].pad;
+        let hole = crate::library::Hole::round_mm(0.3, true)?;
+        for fp in p.library.footprints.iter_mut() {
+            for pad_def in &mut fp.definition.pads {
+                if pad_def.id == th_pad_id {
+                    pad_def.kind = crate::library::PadKind::PlatedThrough;
+                    pad_def.hole = Some(hole);
+                }
+            }
+        }
+        let pads: Vec<WorldPad> = layout::pads(&p)
+            .into_iter()
+            .filter(|pad| pad.net == 2)
+            .collect();
+        assert!(pads.len() >= 2);
+        let net_id = 2;
+        let pad_a = pads[0].clone();
+        let pad_b = pads[1].clone();
+        assert!(
+            pad_b.on(CopperLayer::Top) && pad_b.on(CopperLayer::Bottom),
+            "expected pad_b to be through-hole"
+        );
+
+        // Case 1: Unnecessary 1-via branch (Top -> via -> Bottom -> TH pad_b).
+        let v1 = [
+            0.5 * (pad_a.position[0] + pad_b.position[0]),
+            0.5 * (pad_a.position[1] + pad_b.position[1]) + 4.0,
+        ];
+        apply(
+            &mut p,
+            LayoutCommand::Route {
+                request: RouteRequest {
+                    net: net_id,
+                    start: pad_a.position,
+                    end: v1,
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                },
+            },
+        )?;
+        apply(
+            &mut p,
+            LayoutCommand::AddVia {
+                via: ViaRequest::fixture(net_id, v1),
+            },
+        )?;
+        apply(
+            &mut p,
+            LayoutCommand::Route {
+                request: RouteRequest {
+                    net: net_id,
+                    start: v1,
+                    end: pad_b.position,
+                    width: 0.25,
+                    layer: CopperLayer::Bottom,
+                },
+            },
+        )?;
+        assert_eq!(p.vias.len(), 1);
+        let base1 = polish_drc_keys(&p);
+        let rep1 = gloss_board(&mut p, None, &BTreeSet::new());
+        assert_eq!(
+            rep1.vias_removed, 1,
+            "expected unnecessary 1-via-to-TH branch collapsed: {rep1:?}"
+        );
+        assert!(
+            p.vias.is_empty(),
+            "expected 0 vias after 1-via branch collapse"
+        );
+        assert!(
+            polish_drc_keys(&p).keys().all(|k| base1.contains_key(k)),
+            "1-via collapse must introduce 0 new DRC errors"
+        );
+
+        // Case 2: Unnecessary 3-via branch (Top -> v1 -> Bottom -> v2 -> Top -> v3 -> Bottom -> TH).
+        p.tracks.clear();
+        p.vias.clear();
+        let va = [pad_a.position[0] + 1.0, pad_a.position[1] + 4.0];
+        let vb = [
+            0.5 * (pad_a.position[0] + pad_b.position[0]),
+            pad_a.position[1] + 5.0,
+        ];
+        let vc = [pad_b.position[0] - 1.0, pad_b.position[1] + 4.0];
+        for &(s, e, layer) in &[
+            (pad_a.position, va, CopperLayer::Top),
+            (va, vb, CopperLayer::Bottom),
+            (vb, vc, CopperLayer::Top),
+            (vc, pad_b.position, CopperLayer::Bottom),
+        ] {
+            apply(
+                &mut p,
+                LayoutCommand::Route {
+                    request: RouteRequest {
+                        net: net_id,
+                        start: s,
+                        end: e,
+                        width: 0.25,
+                        layer,
+                    },
+                },
+            )?;
+        }
+        for &vp in &[va, vb, vc] {
+            apply(
+                &mut p,
+                LayoutCommand::AddVia {
+                    via: ViaRequest::fixture(net_id, vp),
+                },
+            )?;
+        }
+        assert_eq!(p.vias.len(), 3);
+        let base2 = polish_drc_keys(&p);
+        let rep2 = gloss_board(&mut p, None, &BTreeSet::new());
+        assert_eq!(
+            rep2.vias_removed, 3,
+            "expected 3-via branch collapsed to 0 vias: {rep2:?}"
+        );
+        assert!(p.vias.is_empty(), "expected 0 vias after 3-via collapse");
+        assert!(
+            polish_drc_keys(&p).keys().all(|k| base2.contains_key(k)),
+            "3-via collapse must introduce 0 new DRC errors"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gloss_widens_spurious_neckdown_and_collapses_long_chain_to_fixed_point() -> Fallible {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        let nominal = p.rules.track_width(layout::net_class(&p, 1)).value;
+        let neck = (nominal * 0.6).max(p.rules.track_width_min(layout::net_class(&p, 1)).value);
+        assert!(neck + 1e-4 < nominal);
+
+        // 8-segment meandering chain (> old 6-segment cap!) with spurious
+        // mid-run neckdown splitting the chain in the middle.
+        let pts = [
+            [16.0, 20.0],
+            [18.0, 20.0],
+            [19.0, 21.0],
+            [21.0, 21.0], // spurious neckdown here
+            [22.0, 22.0], // spurious neckdown here
+            [24.0, 22.0],
+            [25.0, 23.0],
+            [27.0, 23.0],
+            [28.0, 24.0],
+        ];
+        for (idx, w) in pts.windows(2).enumerate() {
+            let width = if idx == 2 || idx == 3 { neck } else { nominal };
+            apply(
+                &mut p,
+                LayoutCommand::Route {
+                    request: RouteRequest {
+                        net: 1,
+                        start: w[0],
+                        end: w[1],
+                        width,
+                        layer: CopperLayer::Top,
+                    },
+                },
+            )?;
+        }
+
+        let baseline = polish_drc_keys(&p);
+        let rep = gloss_board(&mut p, None, &BTreeSet::new());
+        assert!(
+            rep.neckdowns_widened >= 2,
+            "expected spurious neckdown widened back to nominal: {rep:?}"
+        );
+        for t in &p.tracks {
+            assert!(
+                (t.width - nominal).abs() < 1e-4,
+                "expected all open-space tracks widened to nominal {nominal}, got {}",
+                t.width
+            );
+            assert!(
+                is_octilinear_seg(t.start, t.end),
+                "expected strictly octilinear output"
+            );
+        }
+        assert!(
+            p.tracks.len() <= 2,
+            "expected 8-segment chain collapsed to <= 2 segments by fixed-point gloss, got {}",
+            p.tracks.len()
+        );
+        assert!(
+            polish_drc_keys(&p).keys().all(|k| baseline.contains_key(k)),
+            "gloss must introduce 0 new DRC findings"
         );
         Ok(())
     }

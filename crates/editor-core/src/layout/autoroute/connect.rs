@@ -1110,6 +1110,44 @@ pub(crate) fn connect_pad_pair_cached(
     let mut failed_portals: Vec<(CopperLayer, u32)> = Vec::new();
     let mut failed_vias: Vec<u32> = Vec::new();
 
+    // Fast-path: when no explicit corridor portal list is requested and both
+    // pads share at least one allowed non-plane signal layer, try an exact
+    // 0-via, 0-shove minimal octilinear path (1-seg, 2-seg 45°/90°, or
+    // symmetric 3-seg Z) BEFORE falling back to multi-waypoint CDT realization.
+    if corridor.is_empty()
+        && let Some((cand, len, layer)) = try_direct_octilinear_fast_path(
+            work,
+            space,
+            aux,
+            profile,
+            net,
+            width,
+            pad_a,
+            pad_b,
+            &start_layers,
+            &end_layers,
+            prefer_layers,
+            &params,
+            pricing,
+            precomputed_path,
+            max_detour,
+            straight_mm,
+            &before_drc,
+        )
+    {
+        *work = cand;
+        return (
+            SingleOutcome::Routed {
+                length_mm: len,
+                straight_mm,
+                shoved: 0,
+                layers: vec![layer],
+            },
+            failed_portals,
+            failed_vias,
+        );
+    }
+
     // Attempt 0: if caller provided a global negotiated path (PathFinder v2),
     // verify its vias/portals are still unblocked in the patched `RouteSpace`
     // before spending detailed push-and-shove work on it.
@@ -1471,6 +1509,379 @@ type RealizeOk = (Project, f64, usize, Vec<CopperLayer>);
 type RealizeSingleErr = (String, Option<ObjectRef>, Option<u32>);
 type RealizePairErr = (String, Option<ObjectRef>);
 
+/// Exact 0-via, 0-shove minimal octilinear fast-path (`1`-seg straight/45°,
+/// `2`-seg 45°/90° L-path, or symmetric `3`-seg ortho-45°-ortho Z-path) on any
+/// shared allowed non-plane signal layer. Strictly obeys exact DRC, floorplan
+/// `Forbid`/area/corridor policies, foreign IC keep-clear zones, unbroken
+/// reference-plane rules, and PathFinder congestion pricing.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_octilinear_fast_path(
+    work: &Project,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    profile: &RoutingProfile,
+    net: Id,
+    width: f64,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    start_layers: &[CopperLayer],
+    end_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    params: &TopoParams,
+    pricing: &PortalPricing,
+    precomputed_path: Option<&TopoPath>,
+    max_detour: Option<f64>,
+    straight_mm: f64,
+    before_drc: &LocalDrcAnchor,
+) -> Option<(Project, f64, CopperLayer)> {
+    if straight_mm < 0.03 {
+        return None;
+    }
+    let mut candidate_layers: Vec<CopperLayer> = start_layers
+        .iter()
+        .copied()
+        .filter(|l| end_layers.contains(l) && !params.plane_layers.contains(l))
+        .collect();
+    if candidate_layers.is_empty() {
+        return None;
+    }
+    if !prefer_layers.is_empty() {
+        let preferred_shared: Vec<CopperLayer> = candidate_layers
+            .iter()
+            .copied()
+            .filter(|l| prefer_layers.contains(l))
+            .collect();
+        if !preferred_shared.is_empty() {
+            candidate_layers = preferred_shared;
+        }
+    }
+    let gpath_single_layer = precomputed_path
+        .filter(|gp| gp.vias.is_empty() && gp.legs.len() == 1)
+        .map(|gp| gp.legs[0].layer);
+
+    let fp_guard = if !pricing.forbidden_portals.is_empty() && !work.floorplan.is_empty() {
+        Some(FloorplanGuidance::from_project(work, space, profile))
+    } else {
+        None
+    };
+
+    let base_index = RouteIndex::of(work);
+    let mut best: Option<(f64, Project, f64, CopperLayer)> = None;
+
+    for layer in candidate_layers {
+        let layer_idx = space.layers.iter().position(|l| l.layer == layer);
+        struct FastPathCandidate {
+            edits: layout::RouteEditSet,
+            len: f64,
+            first_dir: Option<Point>,
+            last_dir: Option<Point>,
+            seg_count: usize,
+        }
+        let mut candidate_edits: Vec<FastPathCandidate> = Vec::with_capacity(3);
+
+        // Candidates 1 & 2: exact 1- or 2-segment 45°/90° octilinear path (`flipped = false / true`).
+        for &flipped in &[false, true] {
+            let req = RouteStepRequest {
+                net,
+                width,
+                layer,
+                head: pad_a.position,
+                to: pad_b.position,
+                posture: Posture::Diagonal,
+                flipped,
+                via: None,
+                via_layer: None,
+                mode: RouteMode::Ignore,
+                move_vias: false,
+                max_detour,
+            };
+            let plan = router::plan(work, &base_index, &req);
+            if plan.reached && plan.shoved.is_empty() && !plan.edits.add.is_empty() {
+                let len = edits_length(&plan.edits, net);
+                let (first_dir, last_dir, seg_count) = edit_segment_dirs(&plan.edits, net);
+                candidate_edits.push(FastPathCandidate {
+                    edits: plan.edits,
+                    len,
+                    first_dir,
+                    last_dir,
+                    seg_count,
+                });
+            }
+        }
+
+        // Candidate 3: symmetric 3-segment ortho-45°-ortho Z-path (gives clean
+        // orthogonal centerline exits at BOTH SMD pads when L-paths exit one
+        // pad diagonally or clip an obstacle near a corner).
+        if let Some(pts) = symmetric_octilinear_z_points(pad_a.position, pad_b.position) {
+            let mut edits = layout::RouteEditSet::default();
+            for w in pts.windows(2) {
+                edits.add.push(layout::RouteRequest {
+                    net,
+                    start: w[0],
+                    end: w[1],
+                    width,
+                    layer,
+                });
+            }
+            let len = edits_length(&edits, net);
+            let (first_dir, last_dir, seg_count) = edit_segment_dirs(&edits, net);
+            candidate_edits.push(FastPathCandidate {
+                edits,
+                len,
+                first_dir,
+                last_dir,
+                seg_count,
+            });
+        }
+
+        for FastPathCandidate {
+            edits,
+            len,
+            first_dir,
+            last_dir,
+            seg_count,
+        } in candidate_edits
+        {
+            if let Some(limit) = max_detour
+                && straight_mm > 0.1
+                && len / straight_mm > limit
+            {
+                continue;
+            }
+            if super::floorplan::edits_outside_corridor_mm(work, &edits, &[net]) > 1e-6 {
+                continue;
+            }
+            if fp_guard.as_ref().is_some_and(|g| {
+                edits
+                    .add
+                    .iter()
+                    .any(|r| g.segment_violates_forbid_corridor(r.net, r.layer, r.start, r.end))
+            }) {
+                continue;
+            }
+            if let Some(li) = layer_idx
+                && !fast_path_segments_respect_space(
+                    space, aux, li, net, params, pricing, &edits.add,
+                )
+            {
+                continue;
+            }
+
+            let mut cand = work.clone();
+            if apply_routes(&mut cand, edits).is_err() || adds_drc_defect(before_drc, &cand) {
+                continue;
+            }
+
+            let mut score = len + (seg_count as f64) * 0.35;
+            if gpath_single_layer == Some(layer) {
+                score -= 0.2;
+            }
+            if !prefer_layers.is_empty() && !prefer_layers.contains(&layer) {
+                score += 2.0;
+            }
+            if let Some(fd) = first_dir
+                && smd_pad_exit_aligned(pad_a, fd)
+            {
+                score -= 0.25;
+            }
+            if let Some(ld) = last_dir
+                && smd_pad_exit_aligned(pad_b, [-ld[0], -ld[1]])
+            {
+                score -= 0.25;
+            }
+            if best.as_ref().is_none_or(|(bs, ..)| score + 1e-6 < *bs) {
+                best = Some((score, cand, len, layer));
+            }
+        }
+    }
+
+    best.map(|(_, cand, len, layer)| (cand, len, layer))
+}
+
+/// Symmetric 3-segment ortho-45°-ortho Z-path between `a` and `b`, or `None`
+/// if `a -> b` is already axis-aligned / 45° or too tight for a split.
+fn symmetric_octilinear_z_points(a: Point, b: Point) -> Option<[Point; 4]> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let adx = dx.abs();
+    let ady = dy.abs();
+    if adx < 0.25 || ady < 0.25 || (adx - ady).abs() < 0.25 {
+        return None;
+    }
+    let (m1, m2) = if adx > ady {
+        let half_ortho = 0.5 * (adx - ady);
+        let sx = dx.signum();
+        (
+            [a[0] + sx * half_ortho, a[1]],
+            [b[0] - sx * half_ortho, b[1]],
+        )
+    } else {
+        let half_ortho = 0.5 * (ady - adx);
+        let sy = dy.signum();
+        (
+            [a[0], a[1] + sy * half_ortho],
+            [b[0], b[1] - sy * half_ortho],
+        )
+    };
+    Some([a, m1, m2, b])
+}
+
+/// True when a direct fast-path polyline on `layer_idx` does not cross any
+/// forbidden portal, foreign IC keep-clear zone, non-member quiet/keep-clear
+/// floorplan area, required unbroken reference-plane split/gap, or heavily
+/// congested PathFinder portal.
+fn fast_path_segments_respect_space(
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    layer_idx: usize,
+    net: Id,
+    params: &TopoParams,
+    pricing: &PortalPricing,
+    segments: &[layout::RouteRequest],
+) -> bool {
+    let Some(ls) = space.layers.get(layer_idx) else {
+        return true;
+    };
+    let mut congestion_sum = 0.0_f64;
+    let mut seen_portals: BTreeSet<u32> = BTreeSet::new();
+    let mut near: Vec<usize> = Vec::new();
+    for seg in segments {
+        let Some(bounds) = crate::geometry::Bounds::of([seg.start, seg.end]) else {
+            continue;
+        };
+        near.clear();
+        ls.portal_grid.near(&bounds, 0.05, &mut near);
+        for &pid_usize in &near {
+            let Some(p) = ls.portals.get(pid_usize) else {
+                continue;
+            };
+            if p.is_constraint || !seen_portals.insert(p.id) {
+                continue;
+            }
+            if !crate::geometry::segments_cross(seg.start, seg.end, p.a, p.b) {
+                continue;
+            }
+            if pricing.is_forbidden(ls.layer, p.id) {
+                return false;
+            }
+            if space.ic_keep_clear_multiplier(layer_idx, p.id, net, params.pair_nets) > 1.0 {
+                return false;
+            }
+            if pricing.multiplier(layer_idx, p.id) > 1.5 {
+                return false;
+            }
+            if params.needs_unbroken_reference
+                && (aux.portal_crosses_split(layer_idx, p.id)
+                    || aux.portal_over_gap(layer_idx, p.id))
+            {
+                return false;
+            }
+            congestion_sum += pricing.penalty(layer_idx, p.id);
+            if congestion_sum > 2.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True when `exit_dir` leaves an SMD pad orthogonally along a clean axis
+/// (preferring the pad's major axis when elongated).
+fn smd_pad_exit_aligned(pad: &WorldPad, exit_dir: Point) -> bool {
+    if pad.through {
+        return false;
+    }
+    let ax = exit_dir[0].abs();
+    let ay = exit_dir[1].abs();
+    let is_ortho = ax < 1e-3 || ay < 1e-3;
+    if !is_ortho {
+        return false;
+    }
+    if (pad.size[0] - pad.size[1]).abs() > 0.05 {
+        if pad.size[0] >= pad.size[1] {
+            ax > 0.99
+        } else {
+            ay > 0.99
+        }
+    } else {
+        true
+    }
+}
+
+/// Try a direct zero-shove 1- or 2-segment octilinear jump (`RouteMode::Ignore`)
+/// from `from` to `to` for greedy farthest-reachable-waypoint skipping inside
+/// `realize_topo_path`, strictly checking exact DRC and monotonicity.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_ignore_step(
+    cand: &Project,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    from: Point,
+    to: Point,
+    prev_dir: Option<Point>,
+    next_target: Option<Point>,
+    max_len: f64,
+    before_drc: &LocalDrcAnchor,
+) -> Option<(Project, Point, Option<Point>, f64)> {
+    let index = RouteIndex::of(cand);
+    let mut best: Option<(f64, Project, Point, Option<Point>, f64)> = None;
+    for &flipped in &[false, true] {
+        let req = RouteStepRequest {
+            net,
+            width,
+            layer,
+            head: from,
+            to,
+            posture: Posture::Diagonal,
+            flipped,
+            via: None,
+            via_layer: None,
+            mode: RouteMode::Ignore,
+            move_vias: false,
+            max_detour: None,
+        };
+        let plan = router::plan(cand, &index, &req);
+        if !plan.reached || !plan.shoved.is_empty() || plan.edits.add.is_empty() {
+            continue;
+        }
+        let len = edits_length(&plan.edits, net);
+        if len > max_len {
+            continue;
+        }
+        if super::floorplan::edits_outside_corridor_mm(cand, &plan.edits, &[net]) > 1e-6 {
+            continue;
+        }
+        let (first_dir, last_dir, seg_count) = edit_segment_dirs(&plan.edits, net);
+        if let (Some(pd), Some(fd)) = (prev_dir, first_dir)
+            && pd[0] * fd[0] + pd[1] * fd[1] < -1e-6
+        {
+            // Never introduce an acute fold back against the incoming segment.
+            continue;
+        }
+        let end = plan.end;
+        let mut trial = cand.clone();
+        if apply_routes(&mut trial, plan.edits).is_err() || adds_drc_defect(before_drc, &trial) {
+            continue;
+        }
+        let mut score = len + (seg_count as f64) * 0.45;
+        if let (Some(pd), Some(fd)) = (prev_dir, first_dir) {
+            let align = (pd[0] * fd[0] + pd[1] * fd[1]).clamp(-1.0, 1.0);
+            score += (1.0 - align) * 0.9;
+        }
+        if let (Some(nt), Some(ld)) = (next_target, last_dir)
+            && let Some(to_next) = unit_vec(end, nt)
+        {
+            let align = (ld[0] * to_next[0] + ld[1] * to_next[1]).clamp(-1.0, 1.0);
+            score += (1.0 - align) * 0.6;
+        }
+        if best.as_ref().is_none_or(|(bs, ..)| score + 1e-6 < *bs) {
+            best = Some((score, trial, end, last_dir, len));
+        }
+    }
+    best.map(|(_, trial, end, dir, len)| (trial, end, dir, len))
+}
+
 /// Realize a topological path (`TopoPath`) into concrete copper strictly via
 /// `router::plan` and `apply_routes` on a cloned candidate project.
 #[allow(clippy::too_many_arguments)]
@@ -1518,19 +1929,72 @@ fn realize_topo_path(
             waypoints.len()
         };
 
-        // Walk intermediate same-layer waypoints via `router::plan`, passing
-        // incoming direction & lookahead target so both elbow flips are scored
-        // for continuity, bend count, and length. When full trunk width cannot
-        // squeeze through a fine-pitch pad breakout/entry portal, neck down
-        // strictly within the pad-escape zone (`>= track_width_min`) and widen
-        // immediately back to full `width` outside the pin field.
-        for wi in 1..stop_at {
-            let wp = waypoints[wi];
-            if euclid(cur_pt, wp) < 0.03 {
+        // Walk intermediate same-layer waypoints via greedy farthest-reachable
+        // direct octilinear skipping (`RouteMode::Ignore`, zero shoves, exact
+        // DRC) before falling back to `step_same_layer_with_neck` on the next
+        // waypoint. This collapses arbitrary-angle Euclidean funnel dog-legs
+        // directly into minimal 45°/90° runs without disturbing neighbors.
+        let mut wi = 0usize;
+        while wi + 1 < stop_at {
+            if euclid(cur_pt, waypoints[wi + 1]) < 0.03 {
+                wi += 1;
                 continue;
             }
+
+            // Greedy string-pulling skip: try jumping directly from `cur_pt` to
+            // the farthest reachable waypoint `waypoints[target]` (`target >= wi + 2`).
+            let mut skipped = false;
+            if stop_at >= wi + 3 {
+                // Precompute cumulative waypoint chord lengths from `cur_pt` so
+                // a shortcut never grows path length past the funnel polyline.
+                let mut cum_len = vec![0.0_f64; stop_at];
+                let mut prev_p = cur_pt;
+                let mut acc = 0.0_f64;
+                for (k, slot) in cum_len.iter_mut().enumerate().skip(wi + 1) {
+                    acc += euclid(prev_p, waypoints[k]);
+                    *slot = acc;
+                    prev_p = waypoints[k];
+                }
+                for target in ((wi + 2)..stop_at).rev() {
+                    let wp_far = waypoints[target];
+                    if euclid(cur_pt, wp_far) < 0.03 {
+                        continue;
+                    }
+                    let lookahead = waypoints
+                        .get(target + 1)
+                        .copied()
+                        .or_else(|| path.vias.get(li).map(|v| v.0));
+                    if let Some((trial, end_pt, end_dir, len)) = try_direct_ignore_step(
+                        &cand,
+                        net,
+                        width,
+                        cur_layer,
+                        cur_pt,
+                        wp_far,
+                        prev_dir,
+                        lookahead,
+                        cum_len[target] * 1.05 + 0.05,
+                        before_drc,
+                    ) {
+                        cand = trial;
+                        cur_pt = end_pt;
+                        if end_dir.is_some() {
+                            prev_dir = end_dir;
+                        }
+                        total_len += len;
+                        wi = target;
+                        skipped = true;
+                        break;
+                    }
+                }
+            }
+            if skipped {
+                continue;
+            }
+
+            let wp = waypoints[wi + 1];
             let lookahead = waypoints
-                .get(wi + 1)
+                .get(wi + 2)
                 .copied()
                 .or_else(|| path.vias.get(li).map(|v| v.0));
             match step_same_layer_with_neck(
@@ -1544,6 +2008,7 @@ fn realize_topo_path(
                     }
                     total_len += len;
                     total_shoved += shoved;
+                    wi += 1;
                 }
                 Err((msg, blocker)) => return Err((msg, blocker, None)),
             }
@@ -6190,4 +6655,82 @@ fn try_fine_pitch_escape(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn symmetric_octilinear_z_path_matches_minimal_octilinear_length() {
+        let a = [0.0, 0.0];
+        let b = [10.0, 4.0];
+        let pts = symmetric_octilinear_z_points(a, b);
+        assert!(pts.is_some(), "expected Z-path for non-45° offset");
+        if let Some([p0, p1, p2, p3]) = pts {
+            assert!((p0[1] - p1[1]).abs() < 1e-9, "first leg must be horizontal");
+            assert!((p2[1] - p3[1]).abs() < 1e-9, "third leg must be horizontal");
+            assert!(
+                ((p2[0] - p1[0]).abs() - (p2[1] - p1[1]).abs()).abs() < 1e-9,
+                "middle leg must be 45°"
+            );
+            let z_len = euclid(p0, p1) + euclid(p1, p2) + euclid(p2, p3);
+            let min_oct = 10.0 + (std::f64::consts::SQRT_2 - 1.0) * 4.0;
+            assert!(
+                (z_len - min_oct).abs() < 1e-9,
+                "Z-path must preserve exact minimal octilinear length"
+            );
+        }
+        // Axis-aligned and exact 45° pairs must return None (1-seg suffices).
+        assert!(symmetric_octilinear_z_points([0.0, 0.0], [10.0, 0.0]).is_none());
+        assert!(symmetric_octilinear_z_points([0.0, 0.0], [6.0, 6.0]).is_none());
+    }
+
+    #[test]
+    fn direct_octilinear_fast_path_routes_open_pads_with_zero_vias_and_minimal_segments()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        let pads: Vec<WorldPad> = layout::pads(&p)
+            .into_iter()
+            .filter(|pad| pad.net == 2)
+            .collect();
+        assert!(pads.len() >= 2);
+        let outcome = connect_pad_pair(
+            &mut p,
+            2,
+            0.25,
+            &pads[0],
+            &pads[1],
+            &[CopperLayer::Top, CopperLayer::Bottom],
+            &[],
+            &[],
+            4,
+            Some(2.2),
+            RouteMode::Shove,
+            &PortalPricing::default(),
+            None,
+        );
+        match outcome {
+            SingleOutcome::Routed { shoved, layers, .. } => {
+                assert_eq!(shoved, 0, "open fast-path must not shove");
+                assert_eq!(layers.len(), 1, "open fast-path must stay on 1 layer");
+                assert!(p.vias.is_empty(), "open fast-path must place 0 vias");
+                assert!(
+                    p.tracks.len() <= 3,
+                    "open fast-path must emit <= 3 segments, got {}",
+                    p.tracks.len()
+                );
+            }
+            SingleOutcome::Blocked { reason, .. } => {
+                return Err(format!("unexpected block: {reason}").into());
+            }
+        }
+        Ok(())
+    }
 }
