@@ -1511,3 +1511,184 @@ fn wire_extra_pin_review_and_toast_undo_work_end_to_end() -> Fallible {
     );
     Ok(())
 }
+
+/// GUI-12: Pressing F1 directly on the PCB, Schematic, and Part canvases must
+/// open Offline Help reliably (including on PCB with a hovered/selected part).
+#[test]
+fn gui12_f1_opens_offline_help_directly_on_pcb_schematic_and_part_canvases() -> Fallible {
+    for workspace in [Workspace::Pcb, Workspace::Schematic, Workspace::Part] {
+        let mut ax = Ax::new(workspace)?;
+        ax.app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
+        ax.hover(egui::pos2(600.0, 500.0));
+        ax.key(Key::F1);
+        ax.settle();
+        assert!(
+            ax.app.help.open && ax.has(Role::Button, "Close help"),
+            "F1 failed to open Offline Help on {workspace:?}: {}",
+            ax.dump()
+        );
+    }
+    Ok(())
+}
+
+/// GUI-13: Clicking an Offline Help search result while the search box is
+/// focused must open the clicked topic on the very first click (including
+/// clicking the right side of the row, not only the narrow title text).
+#[test]
+fn gui13_help_search_result_opens_on_first_click_while_search_focused() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.app
+        .engine
+        .set_context(sparksmith_io::standards::shipped_context()?);
+    ax.key(Key::F1);
+    ax.settle();
+    assert!(ax.ctx.text_edit_focused(), "search box should start focused");
+    ax.type_text("production");
+    ax.settle();
+    assert!(ax.ctx.text_edit_focused(), "search box stays focused while typing");
+
+    let row = ax.find(Role::Link, "Why Export is off")?;
+    // Click near the right side of the result row (on the kind/blank area) on
+    // the very first click while search box still has focus.
+    let right_side = egui::pos2(row.rect.right() - 12.0, row.rect.center().y);
+    ax.click_at(right_side);
+    ax.settle();
+    assert!(
+        ax.has(Role::Heading, "Why Export is off"),
+        "expected topic to open on first click while search focused: {}",
+        ax.dump()
+    );
+    Ok(())
+}
+
+/// GUI-16: Opening Production files while the Issues drawer is expanded must
+/// auto-collapse Issues so the Cancel and Export footer buttons are never
+/// clipped or overlapped.
+#[test]
+fn gui16_opening_production_auto_collapses_expanded_issues_drawer() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.app.issues.open();
+    ax.settle();
+    assert!(ax.app.issues.expanded());
+
+    ax.button("Production")?;
+    ax.settle();
+    assert!(
+        ax.app.pcb.production_open(),
+        "Production files dialog should open"
+    );
+    assert!(
+        !ax.app.issues.expanded(),
+        "Issues drawer should auto-collapse when Production files opens"
+    );
+    let cancel = ax.find(Role::Button, "Cancel")?;
+    let export = ax.find(Role::Button, "Export")?;
+    assert!(
+        cancel.rect.bottom() < 960.0 && export.rect.bottom() < 960.0,
+        "Cancel/Export footer must sit cleanly above the collapsed Issues bar: cancel={:?} export={:?}",
+        cancel.rect,
+        export.rect
+    );
+    Ok(())
+}
+
+/// GUI-17: Net classes, High speed, and Assembly variants docked panels must
+/// close on Escape and show a consistent top-right `×` (Close) button.
+#[test]
+fn gui17_net_classes_high_speed_and_variants_close_on_escape_and_close_button() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+
+    // 1. Net classes: Escape and Close button.
+    ax.app.pcb.open_net_classes(None);
+    ax.settle();
+    assert!(ax.app.pcb.net_classes_open());
+    ax.find(Role::Button, "Close")?;
+    ax.hover(egui::pos2(600.0, 500.0));
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(
+        !ax.app.pcb.net_classes_open(),
+        "Net classes must close on Escape"
+    );
+    ax.app.pcb.open_net_classes(None);
+    ax.settle();
+    ax.button("Close")?;
+    ax.settle();
+    assert!(
+        !ax.app.pcb.net_classes_open(),
+        "Net classes must close on top-right × button"
+    );
+
+    // 2. High speed: Escape and Close button.
+    ax.app.pcb.open_signals();
+    ax.settle();
+    assert!(
+        matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "High speed should be open"
+    );
+    ax.find(Role::Button, "Close")?;
+    ax.hover(egui::pos2(600.0, 500.0));
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(
+        !matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "High speed must close on Escape"
+    );
+    ax.app.pcb.open_signals();
+    ax.settle();
+    ax.button("Close")?;
+    ax.settle();
+    assert!(
+        !matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "High speed must close on top-right × button"
+    );
+
+    // 3. Assembly variants: Escape and Close button.
+    ax.app.pcb.open_variants();
+    ax.settle();
+    assert!(
+        matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "Assembly variants should be open"
+    );
+    ax.find(Role::Button, "Close")?;
+    ax.hover(egui::pos2(600.0, 500.0));
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(
+        !matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "Assembly variants must close on Escape"
+    );
+    ax.app.pcb.open_variants();
+    ax.settle();
+    ax.button("Close")?;
+    ax.settle();
+    assert!(
+        !matches!(ax.app.pcb.subject(), crate::kit::card::Subject::Dialog),
+        "Assembly variants must close on top-right × button"
+    );
+    Ok(())
+}
+
+/// GUI-21: Pressing single-key `H` (`Mounting hole`) in Board Shape mode must
+/// arm the Mounting hole tool even while the pointer rests over the ribbon.
+#[test]
+fn gui21_board_shape_h_shortcut_arms_mounting_hole_with_pointer_over_ribbon() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    // Click Shape in the ribbon, leaving the pointer resting on the ribbon.
+    let shape_btn = ax.find(Role::Button, "Shape")?;
+    ax.click_at(shape_btn.center());
+    ax.settle();
+    assert!(ax.app.pcb.shape_active(), "Board Shape mode should be active");
+    // Keep pointer over the ribbon (NOT over the canvas) and press H.
+    ax.hover(shape_btn.center());
+    ax.key(Key::H);
+    ax.settle();
+    assert!(
+        ax.texts.iter().any(|t| t == "Drill"),
+        "pressing H with pointer over ribbon must arm Mounting hole tool (showing Drill option): {:?}",
+        ax.texts
+    );
+    Ok(())
+}

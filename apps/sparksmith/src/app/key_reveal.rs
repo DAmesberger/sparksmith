@@ -281,7 +281,10 @@ impl App {
                 })
                 .collect()
         });
-        if presses.iter().any(|(_, m)| m.command) {
+        if presses
+            .iter()
+            .any(|(k, m)| m.command || *k == egui::Key::F1)
+        {
             self.reveal.tips = None;
             return;
         }

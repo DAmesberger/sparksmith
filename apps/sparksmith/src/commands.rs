@@ -290,14 +290,23 @@ impl Chord {
 
     /// Whether the chord was pressed this frame; consumes it if so. Shift
     /// and Alt must match exactly; with neither held, a plain key does not
-    /// fire while ⌘/Ctrl is down.
+    /// fire while ⌘/Ctrl is down. Inspects each key event's own modifiers so
+    /// stale global modifier state never suppresses a clean key press.
     pub fn consume(self, ctx: &egui::Context) -> bool {
         ctx.input_mut(|i| {
-            let held = i.modifiers;
-            if held.shift != self.shift || held.alt != self.alt || held.command != self.command {
-                return false;
-            }
-            i.consume_key(self.modifiers(), self.key)
+            let pos = i.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if *key == self.key && self.matches(*modifiers)
+                )
+            });
+            pos.map(|idx| i.events.remove(idx)).is_some()
         })
     }
 }

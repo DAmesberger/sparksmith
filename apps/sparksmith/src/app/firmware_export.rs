@@ -538,4 +538,35 @@ mod tests {
         );
         Ok(())
     }
+
+    /// GUI-18: Exporting firmware pinmap on the shipped flagship ESP32-S31 dev
+    /// board must succeed cleanly in C, Rust, and Zephyr formats with zero
+    /// `USB_DP` collision errors.
+    #[test]
+    fn gui18_esp32_s31_devboard_firmware_pinmap_exports_cleanly_in_all_formats() -> Fallible {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        let file = sparksmith_io::read_project(&path)?;
+        let devices = discover_devices(&file.project);
+        let u1 = devices
+            .iter()
+            .find(|d| d.designator == "U1")
+            .ok_or("U1 MCU not discovered in esp32-s31-devboard")?;
+        for format in FirmwareFormat::ALL {
+            let emitted = preview_pinmap(&file.project, u1.id, format)
+                .map_err(|e| format!("ESP32-S31 {format:?} export failed: {e}"))?;
+            match format {
+                FirmwareFormat::CHeader | FirmwareFormat::Rust => assert!(
+                    emitted.text.contains("USB_DP"),
+                    "expected active USB_DP pin in {format:?} output"
+                ),
+                FirmwareFormat::ZephyrDtsi => assert!(
+                    emitted.text.contains("usb") || emitted.text.contains("IO34"),
+                    "expected USB/IO34 node in Zephyr overlay:\n{}",
+                    emitted.text
+                ),
+            }
+        }
+        Ok(())
+    }
 }

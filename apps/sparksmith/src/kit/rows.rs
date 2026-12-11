@@ -177,7 +177,8 @@ pub fn hint(ui: &mut Ui, text: &str, tip: &str) -> Response {
     let t = Tokens::get();
     let font = FontId::proportional(t.font_small);
     let indent = t.space_16;
-    let width = (ui.available_width() - indent).max(1.0);
+    let right_pad = t.space_12;
+    let width = (ui.available_width() - indent - right_pad).max(1.0);
     let galley = text::wrapped(ui, text, font.clone(), t.form_dim, width, HINT_MAX_ROWS);
     let cut = galley.elided;
     let first = line_height(ui, &font);

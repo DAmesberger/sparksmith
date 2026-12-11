@@ -934,12 +934,20 @@ impl super::App {
         }
         if want_e2ee_init {
             let url = self.sources.registry_setting().url;
-            self.initialize_local_e2ee_key(&url);
-            self.settings_window.libraries.e2ee_note = Some((
-                "Generated X25519 keypair in OS keychain. Save your Recovery Key from the dialog."
-                    .into(),
-                false,
-            ));
+            match self.initialize_local_e2ee_key(&url) {
+                Ok(fp) => {
+                    self.settings_window.libraries.e2ee_fingerprint = Some(fp.clone());
+                    self.settings_window.libraries.e2ee_note = Some((
+                        format!(
+                            "Generated X25519 keypair ({fp}) in OS keychain. Save your Recovery Key from the dialog."
+                        ),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    self.settings_window.libraries.e2ee_note = Some((err, true));
+                }
+            }
         }
         if want_e2ee_import {
             let url = self.sources.registry_setting().url;
@@ -1749,6 +1757,105 @@ mod tests {
         assert!(window.apply(&mut registry, KeyAction::Swap));
         assert!(window.apply(&mut registry, KeyAction::ResetAll));
         assert!(registry.overrides().is_empty());
+        Ok(())
+    }
+
+    /// GUI-10: Settings › Libraries hint text and Key reveal checkbox label
+    /// must wrap cleanly without elision or right-edge scrollbar clipping at
+    /// default Settings width.
+    #[test]
+    fn gui10_settings_libraries_hint_and_key_reveal_do_not_truncate() -> Result<(), String> {
+        fn collect(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(String, bool, egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    t.galley.elided,
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    clip,
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let config = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut window = SettingsWindow {
+            ai: super::super::settings_ai::AiPage::at(config.path().to_path_buf()),
+            ..SettingsWindow::default()
+        };
+        window.open();
+        let (mut reveal, mut reason) = (RevealSettings::default(), false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut seen_hint = false;
+        let mut seen_key_reveal = false;
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -240.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        for step in 0..16 {
+            let center = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
+                .map_or(screen.center(), |r| r.center());
+            let events = if step == 0 {
+                vec![]
+            } else {
+                vec![egui::Event::PointerMoved(center), wheel.clone()]
+            };
+            let out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    window.show(
+                        ui.ctx(),
+                        &registry,
+                        &mut reveal,
+                        &mut reason,
+                        &mut None,
+                        &[],
+                    );
+                },
+            );
+            let mut texts = Vec::new();
+            for shape in &out.shapes {
+                collect(&shape.shape, shape.clip_rect, &mut texts);
+            }
+            for (text, elided, rect, clip) in &texts {
+                if text.contains("Placing a part copies it into the project") {
+                    seen_hint = true;
+                    assert!(!elided, "Libraries hint must not elide: {text}");
+                    assert!(
+                        rect.right() <= clip.right() - 4.0,
+                        "Libraries hint clips right edge: rect={rect:?} clip={clip:?}"
+                    );
+                }
+                if text.contains("to show the keys of what is on screen") {
+                    seen_key_reveal = true;
+                    assert!(!elided, "Key reveal checkbox must not truncate: {text}");
+                    assert!(
+                        !text.contains("...") && !text.contains('…'),
+                        "Key reveal checkbox must not ellipsize: {text}"
+                    );
+                }
+            }
+        }
+        assert!(seen_hint, "expected to observe Settings > Libraries hint");
+        assert!(
+            seen_key_reveal,
+            "expected to observe Settings > Key reveal checkbox label"
+        );
         Ok(())
     }
 }

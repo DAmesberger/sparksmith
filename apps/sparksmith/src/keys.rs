@@ -139,6 +139,16 @@ pub fn pressed_tool(ctx: &egui::Context, prefix: &str, name: &str) -> bool {
         .is_some_and(|command| take(ctx, &registry, command, true))
 }
 
+/// [`pressed_tool`] for a mode active even when a ribbon button holds widget
+/// focus: plain keys count unless a text field has the keyboard.
+pub fn pressed_tool_focused(ctx: &egui::Context, prefix: &str, name: &str) -> bool {
+    let registry = registry(ctx);
+    let typing = ctx.text_edit_focused();
+    registry
+        .get_parts(prefix, name)
+        .is_some_and(|command| take_while(ctx, &registry, command, true, typing))
+}
+
 /// The command `id`'s key as shown (`⇧W`), from the effective keymap.
 pub fn shown(ctx: &egui::Context, id: &str) -> Option<String> {
     let registry = registry(ctx);

@@ -115,15 +115,24 @@ pub fn reproducer_window_ui(
             true,
             None,
             |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(210.0)
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().extreme_bg_color)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&bundle.json_preview).monospace(),
-                            )
-                            .selectable(true),
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("repro-json-scroll")
+                            .min_scrolled_height(180.0)
+                            .max_height(240.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&bundle.json_preview).monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .selectable(true),
+                                );
+                            });
                     });
             },
         );
@@ -204,6 +213,67 @@ mod tests {
 
         state.locked_sovereign = false;
         assert!(state.blocked_reason().is_none());
+        Ok(())
+    }
+
+    /// GUI-11: The inspectable JSON preview must render as a multi-line
+    /// scrollable box instead of collapsing to a single truncated `{...` line.
+    #[test]
+    fn gui11_reproducer_json_preview_renders_multiline_scrollable_box()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, usize, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    t.galley.rows.len(),
+                    t.galley.rect.height(),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let engine = Engine::demo()?;
+        let bundle = build_anonymized_reproducer(engine.project(), None, None)?;
+        let mut state = ReproducerModalState {
+            open: true,
+            bundle: Some(bundle),
+            privacy_mode: AiPrivacyMode::EuHybrid,
+            locked_sovereign: false,
+            signed_in: true,
+            busy: false,
+            status: None,
+            error: None,
+        };
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..3 {
+            out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = reproducer_window_ui(ui.ctx(), &mut state);
+                },
+            );
+        }
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            collect(&shape.shape, &mut texts);
+        }
+        let json_galley = texts
+            .iter()
+            .find(|(text, _, _)| text.contains("\"schema_version\"") || text.contains('\n'))
+            .ok_or("JSON preview galley not painted")?;
+        assert!(
+            json_galley.1 > 5 && json_galley.2 > 80.0,
+            "JSON preview collapsed instead of rendering multi-line box: rows={}, height={}",
+            json_galley.1,
+            json_galley.2
+        );
         Ok(())
     }
 }

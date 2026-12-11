@@ -165,7 +165,7 @@ impl PcbEditor {
             issues: None,
         };
         let mut close = false;
-        let response = kit::card::card(ui, &inspector, |ui, region| match region {
+        let (response, dismissed) = kit::card::closable_card(ui, &inspector, |ui, region| match region {
             kit::card::Region::Body => {
                 let listed = variants_section(ui, &report, &mut card);
                 let named = name_section(ui, &report, &mut card);
@@ -178,6 +178,7 @@ impl PcbEditor {
                 operation
             }
         });
+        close |= dismissed;
         if !close {
             self.variants = Some(card);
         }

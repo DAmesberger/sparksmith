@@ -185,14 +185,17 @@ impl HelpSheet {
         }
         self.open = true;
     }
-    pub(super) fn open_topic(&mut self, topic: &str) {
+    pub(super) fn open_topic(&mut self, topic: &str) -> bool {
+        self.focus = true;
         if let Ok(id) = topic.parse::<HelpId>() {
             self.visit(Page {
                 location: Location::Topic(id),
                 ..Page::default()
             });
+            true
+        } else {
+            false
         }
-        self.focus = true;
     }
     /// Consume navigation before the text field or canvas sees the key.
     pub(super) fn keys(&mut self, ctx: &egui::Context) {
@@ -428,18 +431,48 @@ impl HelpSheet {
         let mut picked = None;
         for (i, entry) in rows.iter().enumerate() {
             let t = sparksmith_ui::theme::Tokens::get();
-            let response = ui
-                .horizontal(|ui| {
-                    let row = ui
-                        .selectable_label(typing && self.selected == i, &entry.title)
-                        .on_hover_text(&entry.summary);
-                    let kind = egui::RichText::new(kind_label(entry.id.kind()))
-                        .size(t.font_small)
-                        .color(t.text_dim);
-                    ui.add(egui::Label::new(kind).truncate());
-                    row
-                })
-                .inner;
+            let row_width = ui.available_width().max(1.0);
+            let row_height = t.control_height.max(24.0);
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(row_width, row_height),
+                egui::Sense::click(),
+            );
+            let selected = typing && self.selected == i;
+            if selected {
+                ui.painter().rect_filled(rect, t.radius_sm, t.selected_bg);
+            } else if response.hovered() {
+                ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+            }
+            let inner = rect.shrink2(egui::vec2(t.space_6, 0.0));
+            let kind_text = kind_label(entry.id.kind());
+            let kind_font = egui::FontId::proportional(t.font_small);
+            let kind_galley = ui
+                .painter()
+                .layout_no_wrap(kind_text.to_owned(), kind_font, t.text_dim);
+            let title_font = egui::FontId::proportional(t.font_label);
+            let title_color = if selected { t.selected_ink } else { t.form_ink };
+            let title_max_width = (inner.width() - kind_galley.size().x - t.space_8).max(1.0);
+            let title_galley = kit::text::one_line(
+                ui,
+                &entry.title,
+                title_font,
+                title_color,
+                title_max_width,
+            );
+            let title_pos = egui::pos2(
+                inner.left(),
+                inner.center().y - title_galley.size().y * 0.5,
+            );
+            let kind_pos = egui::pos2(
+                (title_pos.x + title_galley.size().x + t.space_8)
+                    .min(inner.right() - kind_galley.size().x),
+                inner.center().y - kind_galley.size().y * 0.5,
+            );
+            ui.painter().galley(title_pos, title_galley, title_color);
+            ui.painter().galley(kind_pos, kind_galley, t.text_dim);
+            let response = response
+                .on_hover_text(&entry.summary)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_role(egui::accesskit::Role::Link);
                 node.set_label(entry.title.as_str());
@@ -999,15 +1032,20 @@ impl App {
             })
             .or_else(|| self.messages_open.then(|| "panel/messages".into()))
             .or_else(|| self.palette.is_open().then(|| "panel/palette".into()));
-        if let Some(id) = id {
-            self.help.open_topic(&id);
+        let opened = if let Some(id) = id {
+            self.help.open_topic(&id)
         } else if let Some((code, fix)) =
             self.issues.selection_help(&self.engine, &self.selection())
         {
             self.help.finding(code, self.engine.report_key(), fix);
+            self.help.open
         } else if self.workspace == crate::shell::Workspace::Pcb && self.pcb.is_3d() {
-            self.help.open_topic("panel/model-3d");
+            self.help.open_topic("panel/model-3d")
         } else {
+            self.help
+                .open_topic(crate::commands::workspace_page(self.workspace))
+        };
+        if !opened {
             self.help
                 .open_topic(crate::commands::workspace_page(self.workspace));
         }

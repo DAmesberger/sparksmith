@@ -263,6 +263,8 @@ pub(super) struct ProductionDialog {
     pub(super) format: Format,
     /// The folder chosen to hold the output folder, or the ZIP file.
     pub(super) location: Option<PathBuf>,
+    /// Inline editable text buffer for the destination path.
+    location_input: String,
     pub(super) options: FabricationOptions,
     /// Editable panelization fields synced to `project.production.panel`.
     pub(super) panel: PanelDraft,
@@ -278,6 +280,10 @@ pub(super) struct ProductionDialog {
     /// Ticked findings and the reason being typed.
     pub(super) waiving: Waiving,
     picking: Option<Receiver<Option<PathBuf>>>,
+    /// When the native picker started (to detect instant portal-unavailable returns).
+    picker_started: Option<std::time::Instant>,
+    /// Inline status hint when the OS file picker is unavailable.
+    pub(super) picker_note: Option<String>,
     exporting: Option<Receiver<ExportMessage>>,
     /// Asks the running export to stop; nothing is written then.
     stop: Arc<AtomicBool>,
@@ -309,13 +315,19 @@ impl ProductionDialog {
     /// folder) when that folder still exists.
     pub(super) fn new(library: Option<ProfileLibrary>, folder: Option<PathBuf>) -> Self {
         let user_profiles = installed(library.as_ref());
+        let location = folder.filter(|f| f.is_dir());
+        let location_input = location
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         Self {
             library,
             user_profiles,
             pick: Pick::Board,
             picked_name: None,
             format: Format::Folder,
-            location: folder.filter(|f| f.is_dir()),
+            location,
+            location_input,
             options: FabricationOptions::default(),
             panel: PanelDraft::default(),
             firmware_requested: false,
@@ -325,6 +337,8 @@ impl ProductionDialog {
             suggesting: None,
             waiving: Waiving::default(),
             picking: None,
+            picker_started: None,
+            picker_note: None,
             exporting: None,
             stop: Arc::default(),
             progress: None,
@@ -552,16 +566,32 @@ impl ProductionDialog {
         match receiver.try_recv() {
             Ok(path) => {
                 self.picking = None;
-                if path.is_some() {
-                    self.location = path;
+                let elapsed = self.picker_started.take().map(|t| t.elapsed());
+                if let Some(path) = path {
+                    self.location_input = path.display().to_string();
+                    self.location = Some(path);
                     self.refusal = None;
+                    self.picker_note = None;
                     if self.format == Format::Folder {
                         return self.location.clone();
                     }
+                } else if cfg!(target_os = "linux")
+                    && elapsed.is_some_and(|d| d < std::time::Duration::from_millis(250))
+                {
+                    self.picker_note = Some(
+                        "System file picker is unavailable (no desktop portal). Edit the Save to path directly."
+                            .into(),
+                    );
                 }
             }
             Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.picking = None,
+            Err(TryRecvError::Disconnected) => {
+                self.picking = None;
+                self.picker_started = None;
+                self.picker_note = Some(
+                    "System file picker is unavailable. Edit the Save to path directly.".into(),
+                );
+            }
         }
         None
     }
@@ -609,7 +639,16 @@ impl ProductionDialog {
         if self.picking.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new();
+        self.picker_note = None;
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(dir) = self
+            .location
+            .as_deref()
+            .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() })
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.set_directory(dir);
+        }
         let future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
         > = match self.format {
@@ -641,6 +680,10 @@ impl ProductionDialog {
             }));
         if spawned.is_ok() {
             self.picking = Some(receiver);
+            self.picker_started = Some(std::time::Instant::now());
+        } else {
+            self.picker_note =
+                Some("System file picker could not start. Edit the Save to path directly.".into());
         }
     }
 
@@ -649,6 +692,7 @@ impl ProductionDialog {
         let location = self.location.as_ref()?;
         Some(match self.format {
             Format::Folder => location.join(format!("{stem}-production")),
+            Format::Zip if location.is_dir() => location.join(format!("{stem}-production.zip")),
             Format::Zip => location.clone(),
         })
     }
@@ -974,10 +1018,16 @@ impl PcbEditor {
         self.rules = None;
         self.variants = None;
         if self.production.is_none() {
-            self.production = Some(ProductionDialog::new(
-                library,
-                self.production_folder.clone(),
-            ));
+            // Auto-default saved projects to their project folder on first open
+            // when no per-project production folder was previously chosen.
+            let default_folder = self.production_folder.clone().or_else(|| {
+                self.project_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| p.is_dir())
+                    .map(std::path::Path::to_path_buf)
+            });
+            self.production = Some(ProductionDialog::new(library, default_folder));
         }
     }
 
@@ -1187,12 +1237,40 @@ fn body(
         if kit::choice_row(ui, "Format", &mut format, &formats) && format != dialog.format {
             dialog.format = format;
             dialog.location = None;
+            dialog.location_input.clear();
+            dialog.picker_note = None;
         }
         let shown = output.map_or_else(|| "Not chosen".to_owned(), |p| p.display().to_string());
         let mut choose = false;
         kit::row(ui, "Save to", |ui| {
             choose = kit::summary_row(ui, &shown, Some("Choose…"));
         });
+        let path_hint = match dialog.format {
+            Format::Folder => "Folder path",
+            Format::Zip => "ZIP file path",
+        };
+        let path_response = kit::row(ui, "Path", |ui| {
+            kit::text_field(
+                ui,
+                "production-path",
+                &mut dialog.location_input,
+                path_hint,
+                false,
+            )
+        });
+        if path_response.changed() {
+            let trimmed = dialog.location_input.trim();
+            dialog.location = if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            };
+            dialog.refusal = None;
+            dialog.picker_note = None;
+        }
+        if let Some(note) = &dialog.picker_note {
+            kit::warning_row(ui, note);
+        }
         if stem.is_none() {
             // A new project's files would be "Untitled": say how to name them.
             kit::hint(ui, UNNAMED, "");

@@ -813,6 +813,11 @@ impl Surface {
         self.expanded = true;
     }
 
+    /// Collapse the card to its bottom bar (e.g. when a docked dialog opens).
+    pub fn collapse(&mut self) {
+        self.expanded = false;
+    }
+
     /// Expand the card on what a card's issue slot counted: the selected
     /// object, or for the Board or sheet card (`whole`) the workspace.
     pub fn show_slot(&mut self, whole: bool) {

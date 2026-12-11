@@ -2460,8 +2460,10 @@ impl PcbEditor {
         // so Escape still exits armed tools while preserving Escape inside text
         // inputs (width, board size, etc.).
         let typing = ui.ctx().text_edit_focused();
-        let can_escape =
-            !fill_escaped && !typing && (response.hovered() || self.tool != Tool::Select);
+        let can_escape = !fill_escaped
+            && !typing
+            && !matches!(self.subject(), Subject::Dialog)
+            && (response.hovered() || self.tool != Tool::Select);
         if can_escape {
             let end =
                 self.tool == Tool::Route && crate::keys::pressed_focused(ui.ctx(), "route.end");

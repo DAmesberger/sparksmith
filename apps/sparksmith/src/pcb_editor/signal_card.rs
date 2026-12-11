@@ -89,7 +89,7 @@ impl PcbEditor {
         };
         let mut close = false;
         let mut lit = None;
-        let response = kit::card::card(ui, &inspector, |ui, region| match region {
+        let (response, dismissed) = kit::card::closable_card(ui, &inspector, |ui, region| match region {
             kit::card::Region::Body => {
                 let (operation, net) = body(ui, project, &mut card, self.highlighted);
                 lit = net.or(lit);
@@ -118,6 +118,7 @@ impl PcbEditor {
                 operation
             }
         });
+        close |= dismissed;
         if let Some(net) = lit {
             self.net = Some(net);
             self.highlighted = Some(net);
