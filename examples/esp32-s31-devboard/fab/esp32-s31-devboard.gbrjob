@@ -79,7 +79,7 @@
     "ProjectId": {
       "GUID": "7be5f174-239a-88b9-a386-abc61cbbed09",
       "Name": "ESP32-S31 dev board",
-      "Revision": "4cf19d1f84bf4bb9"
+      "Revision": "0628897adbea1c93"
     },
     "Size": {
       "X": 40.0,
@@ -93,7 +93,7 @@
     "GenerationSoftware": {
       "Application": "Sparksmith",
       "Vendor": "Sparksmith",
-      "Version": "0.1.0-alpha.2"
+      "Version": "0.1.0-beta.1"
     }
   },
   "MaterialStackup": [
