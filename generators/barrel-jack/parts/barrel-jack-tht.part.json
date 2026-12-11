@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "barrel-jack-tht",
+  "title": "DC barrel jack, THT 3-pin",
+  "summary": "Right-angle through-hole DC power barrel jack: matte-black PBT housing with stepped front bezel, recessed circular entry collar, deep cylindrical plug bore, rear slotted cover, nickel-silver cylindrical center pin and three flat tin-plated solder blades (VIN, GND, SHUNT) aligned to their plated slots.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at the Same Sky/CUI PJ-102AH starter row); the barrel-jack generator gives every value. Proportions follow Same Sky's public PJ-102AH datasheet (page 2, mechanical drawing and recommended PCB layout). No vendor CAD, image or EDA library data copied."
+}

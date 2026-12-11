@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "barrel-jack-tht-shielded",
+  "title": "DC barrel jack, shielded THT",
+  "summary": "Shielded right-angle through-hole DC power barrel jack: matte-black PBT housing with recessed front entry collar and deep bore, stamped brushed nickel-silver top and side EMI shield, nickel-silver center pin, two flat tin-plated power blades, two shield mounting tabs and a locating peg.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at the Same Sky/CUI PJ-063AH starter row); the barrel-jack generator gives every value. Proportions follow Same Sky's public PJ-063AH datasheet (page 2, mechanical drawing and recommended PCB layout). No vendor CAD, image or EDA library data copied."
+}

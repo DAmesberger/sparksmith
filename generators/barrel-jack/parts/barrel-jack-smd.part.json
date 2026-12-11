@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "barrel-jack-smd",
+  "title": "DC barrel jack, SMD 3-pin",
+  "summary": "Surface-mount right-angle DC power barrel jack: matte-black PBT housing with stepped front bezel, recessed circular entry collar, deep cylindrical plug bore, rear slot, nickel-silver center pin, three flat tin-plated SMD solder feet with risers and two locating pegs.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the barrel-jack generator gives every value. Proportions follow standard 2.1 x 5.5 mm SMD DC power jack outlines. No vendor CAD, image or EDA library data copied."
+}

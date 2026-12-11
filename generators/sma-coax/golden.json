@@ -1,0 +1,20 @@
+{
+ "cases": [
+  {
+   "name": "SMA edge-launch standard, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "mount": "edge_launch", "flange_width": 6350000, "flange_height": 6350000, "flange_depth": 1600000, "barrel_od": 6250000, "barrel_length": 9500000, "ptfe_od": 4100000, "pin_diameter": 1270000, "sig_pad_w": 1100000, "sig_pad_l": 3800000, "sig_pad_y": 2100000, "leg_x": 2600000, "leg_pad_w": 1500000, "leg_pad_l": 4200000, "leg_pad_y": 2200000, "post_pitch": 5080000, "pin_drill": 1300000, "pin_pad": 2100000, "post_drill": 1500000, "post_pad": 2300000, "tail_length": 3800000}},
+   "result": "983e38916c483a5f87bea7c76fab1f200e20b718418d19aadb75395b553da0c5"
+  },
+  {
+   "name": "SMA edge-launch wide, package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "mount": "edge_launch", "flange_width": 7920000, "flange_height": 7920000, "flange_depth": 1800000, "barrel_od": 6250000, "barrel_length": 9500000, "ptfe_od": 4100000, "pin_diameter": 1270000, "sig_pad_w": 1200000, "sig_pad_l": 4000000, "sig_pad_y": 2200000, "leg_x": 3250000, "leg_pad_w": 1700000, "leg_pad_l": 4400000, "leg_pad_y": 2300000, "post_pitch": 5080000, "pin_drill": 1300000, "pin_pad": 2100000, "post_drill": 1500000, "post_pad": 2300000, "tail_length": 3800000}},
+   "result": "8fe647bf176f97670155741be33e1e9d1ffa44be14b5cbb293dfa7a50ca45e80"
+  },
+  {
+   "name": "SMA vertical THT, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "mount": "vertical_tht", "flange_width": 6350000, "flange_height": 1600000, "flange_depth": 1600000, "barrel_od": 6250000, "barrel_length": 7900000, "ptfe_od": 4100000, "pin_diameter": 1270000, "sig_pad_w": 1100000, "sig_pad_l": 3800000, "sig_pad_y": 2100000, "leg_x": 2600000, "leg_pad_w": 1500000, "leg_pad_l": 4200000, "leg_pad_y": 2200000, "post_pitch": 5080000, "pin_drill": 1300000, "pin_pad": 2100000, "post_drill": 1500000, "post_pad": 2300000, "tail_length": 3800000}},
+   "result": "89f303490cbee1161c97a9de5a94c7b71aa941f1998eaee819ee5c759ca4b490"
+  }
+ ],
+ "outputs": "d6af8cb8e477692bd70db1c2f0edc00264d86f1fc833c71a9fbae1c0a39346e7"
+}

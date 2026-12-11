@@ -1,0 +1,28 @@
+[package]
+name = "sparksmith-gen-barrel-jack"
+description = "Sparksmith generator module: DC power barrel jacks (THT and SMD)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+
+[dependencies]
+sparksmith-generator-sdk.workspace = true
+
+[build-dependencies]
+sparksmith-generator-abi.workspace = true

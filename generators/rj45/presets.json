@@ -1,0 +1,98 @@
+[
+ {
+  "key": "rj45-shielded-8p8c",
+  "name": "RJ45 8P8C modular jack, shielded right-angle",
+  "aliases": [
+   "RJHSE-5380",
+   "Molex 95501-2881",
+   "RJ45-Shielded"
+  ],
+  "description": "Shielded right-angle 8P8C RJ45 modular jack (16.0 × 16.0 × 13.5 mm): stepped stamped nickel-silver EMI shield, recessed T-keyed modular cavity, eight angled gold spring contacts, staggered 1.27 mm THT signal pins, two shield posts and two alignment pegs.",
+  "params": {
+   "variant": "shielded",
+   "body_width": 16000000,
+   "body_depth": 16000000,
+   "body_height": 13500000,
+   "pin_pitch": 1270000,
+   "row_a_y": 1270000,
+   "row_b_y": 3810000,
+   "pin_drill": 900000,
+   "pin_pad": 1550000,
+   "tail_length": 3200000,
+   "shield_x": 7850000,
+   "shield_y": -2540000,
+   "shield_drill": 1600000,
+   "shield_pad": 2600000,
+   "peg_x": 5715000,
+   "peg_y": -2540000,
+   "peg_hole": 3250000,
+   "led_y": 8600000
+  },
+  "basis": "estimated",
+  "note": "Standard IEC 60603-7 shielded right-angle 8P8C modular jack (1.27 mm staggered X pitch, 2.54 mm row spacing, Ø3.25 mm alignment holes at ±5.715 mm, Ø1.60 mm shield posts at ±7.85 mm)."
+ },
+ {
+  "key": "rj45-magjack-led",
+  "name": "RJ45 8P8C MagJack with Green/Amber LEDs",
+  "aliases": [
+   "HR911105A",
+   "J0011D21BNL",
+   "7499010121A",
+   "RJ45-MagJack"
+  ],
+  "description": "Shielded 10/100/1000BASE-T RJ45 MagJack (16.0 × 21.4 × 13.6 mm) with integrated front green and amber LED light-pipe windows, stepped EMI shield, eight angled gold contacts, eight staggered signal pins, four rear LED pins, two shield posts and two alignment pegs.",
+  "params": {
+   "variant": "magjack_led",
+   "body_width": 16000000,
+   "body_depth": 21400000,
+   "body_height": 13600000,
+   "pin_pitch": 1270000,
+   "row_a_y": 2800000,
+   "row_b_y": 5340000,
+   "pin_drill": 900000,
+   "pin_pad": 1550000,
+   "tail_length": 3200000,
+   "shield_x": 7850000,
+   "shield_y": -1800000,
+   "shield_drill": 1600000,
+   "shield_pad": 2600000,
+   "peg_x": 5715000,
+   "peg_y": -1800000,
+   "peg_hole": 3250000,
+   "led_y": 8600000
+  },
+  "basis": "estimated",
+  "note": "Standard 21.4 mm deep shielded MagJack with integrated green (left) and amber (right) LED indicators, 8 staggered signal pins, 4 rear LED pins (9–12), 2 shield posts and 2 locating pegs."
+ },
+ {
+  "key": "rj45-unshielded-8p8c",
+  "name": "RJ45 8P8C modular jack, unshielded right-angle",
+  "aliases": [
+   "TE 5555165-1",
+   "RJ45-Unshielded"
+  ],
+  "description": "Unshielded right-angle 8P8C RJ45 modular jack (15.24 × 15.6 × 13.4 mm): matte-black PBT housing with T-keyed modular plug cavity, eight angled gold spring contacts, staggered 1.27 mm THT signal pins and two alignment pegs.",
+  "params": {
+   "variant": "unshielded",
+   "body_width": 15240000,
+   "body_depth": 15600000,
+   "body_height": 13400000,
+   "pin_pitch": 1270000,
+   "row_a_y": 1270000,
+   "row_b_y": 3810000,
+   "pin_drill": 900000,
+   "pin_pad": 1550000,
+   "tail_length": 3200000,
+   "shield_x": 7850000,
+   "shield_y": -2540000,
+   "shield_drill": 1600000,
+   "shield_pad": 2600000,
+   "peg_x": 5715000,
+   "peg_y": -2540000,
+   "peg_hole": 3250000,
+   "led_y": 8600000
+  },
+  "basis": "estimated",
+  "note": "Standard IEC 60603-7 unshielded 8P8C modular jack (15.24 mm wide PBT body, staggered 1.27 mm X / 2.54 mm Y THT signal pins, Ø3.25 mm locating holes)."
+ }
+]

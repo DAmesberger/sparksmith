@@ -1,0 +1,969 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "DC barrel jack, SMD 3-pin",
+  "units": "mm",
+  "params": [
+    {
+      "name": "body_w",
+      "expr": "9 mm",
+      "unit": "mm",
+      "comment": "housing width (x)",
+      "model": false
+    },
+    {
+      "name": "body_d",
+      "expr": "14.4 mm",
+      "unit": "mm",
+      "comment": "housing depth (y)",
+      "model": false
+    },
+    {
+      "name": "body_h",
+      "expr": "11 mm",
+      "unit": "mm",
+      "comment": "housing height (z)",
+      "model": false
+    },
+    {
+      "name": "bezel_d",
+      "expr": "3.5 mm",
+      "unit": "mm",
+      "comment": "front bezel step depth",
+      "model": false
+    },
+    {
+      "name": "bore_d",
+      "expr": "6.5 mm",
+      "unit": "mm",
+      "comment": "front entry bore diameter",
+      "model": false
+    },
+    {
+      "name": "bore_z",
+      "expr": "6.5 mm",
+      "unit": "mm",
+      "comment": "barrel axis height above board",
+      "model": false
+    },
+    {
+      "name": "bore_depth",
+      "expr": "9.5 mm",
+      "unit": "mm",
+      "comment": "insertion bore depth",
+      "model": false
+    },
+    {
+      "name": "pin_d",
+      "expr": "2 mm",
+      "unit": "mm",
+      "comment": "center pin diameter",
+      "model": false
+    },
+    {
+      "name": "pin_recess",
+      "expr": "1.4 mm",
+      "unit": "mm",
+      "comment": "center pin recess behind front face",
+      "model": false
+    },
+    {
+      "name": "foot_t",
+      "expr": "0.35 mm",
+      "unit": "mm",
+      "comment": "SMD foot thickness",
+      "model": false
+    },
+    {
+      "name": "p1_x",
+      "expr": "0 mm",
+      "unit": "mm",
+      "comment": "pin 1 (VIN) land center x",
+      "model": false
+    },
+    {
+      "name": "p1_y",
+      "expr": "7.8 mm",
+      "unit": "mm",
+      "comment": "pin 1 (VIN) land center y",
+      "model": false
+    },
+    {
+      "name": "p1_wx",
+      "expr": "2.2 mm",
+      "unit": "mm",
+      "comment": "pin 1 foot width along x",
+      "model": false
+    },
+    {
+      "name": "p1_wy",
+      "expr": "2.2 mm",
+      "unit": "mm",
+      "comment": "pin 1 foot length along y",
+      "model": false
+    },
+    {
+      "name": "p2_x",
+      "expr": "-5.2 mm",
+      "unit": "mm",
+      "comment": "pin 2 (GND) land center x",
+      "model": false
+    },
+    {
+      "name": "p2_y",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "pin 2 (GND) land center y",
+      "model": false
+    },
+    {
+      "name": "p2_wx",
+      "expr": "2.2 mm",
+      "unit": "mm",
+      "comment": "pin 2 foot width along x",
+      "model": false
+    },
+    {
+      "name": "p2_wy",
+      "expr": "2.6 mm",
+      "unit": "mm",
+      "comment": "pin 2 foot length along y",
+      "model": false
+    },
+    {
+      "name": "p3_x",
+      "expr": "5.2 mm",
+      "unit": "mm",
+      "comment": "pin 3 (SHUNT) land center x",
+      "model": false
+    },
+    {
+      "name": "p3_y",
+      "expr": "3.6 mm",
+      "unit": "mm",
+      "comment": "pin 3 (SHUNT) land center y",
+      "model": false
+    },
+    {
+      "name": "p3_wx",
+      "expr": "2.2 mm",
+      "unit": "mm",
+      "comment": "pin 3 foot width along x",
+      "model": false
+    },
+    {
+      "name": "p3_wy",
+      "expr": "2.6 mm",
+      "unit": "mm",
+      "comment": "pin 3 foot length along y",
+      "model": false
+    },
+    {
+      "name": "peg_y1",
+      "expr": "-2.2 mm",
+      "unit": "mm",
+      "comment": "front peg y",
+      "model": false
+    },
+    {
+      "name": "peg_y2",
+      "expr": "4.8 mm",
+      "unit": "mm",
+      "comment": "rear peg y",
+      "model": false
+    },
+    {
+      "name": "peg_d",
+      "expr": "1.4 mm",
+      "unit": "mm",
+      "comment": "alignment peg diameter",
+      "model": false
+    },
+    {
+      "name": "peg_len",
+      "expr": "1.4 mm",
+      "unit": "mm",
+      "comment": "alignment peg length below board",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "body_w * 0.65",
+      "unit": "mm",
+      "comment": "marking width",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "(body_d - bezel_d) * 0.6",
+      "unit": "mm",
+      "comment": "marking depth",
+      "model": false
+    },
+    {
+      "name": "d8",
+      "expr": "bore_d + 0.9 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d11",
+      "expr": "bore_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d17",
+      "expr": "pin_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d38",
+      "expr": "peg_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d41",
+      "expr": "peg_d",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "housing",
+      "suppressed": false,
+      "body_names": [
+        "housing"
+      ],
+      "requested_body_names": [
+        "housing"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2",
+        "-body_d / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2) - (-body_w / 2)",
+      "width": "(body_d / 2) - (-body_d / 2)",
+      "height": "(body_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "bezel top step",
+      "suppressed": false,
+      "param_names": [
+        "d4",
+        "d5",
+        "d6"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 - 0.5 mm",
+        "-body_d / 2 + bezel_d",
+        "body_h - 0.5 mm"
+      ],
+      "length": "(body_w / 2 + 0.5 mm) - (-body_w / 2 - 0.5 mm)",
+      "width": "(-body_d / 2 + bezel_d + 0.6 mm) - (-body_d / 2 + bezel_d)",
+      "height": "(body_h + 0.5 mm) - (body_h - 0.5 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 3,
+      "name": "collar recess sketch",
+      "suppressed": false,
+      "param_names": [
+        "d7"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 - 0.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -6.5],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.7,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 7.4,
+            "param": "d8"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "collar recess",
+      "suppressed": false,
+      "param_names": [
+        "d9"
+      ],
+      "type": "extrude",
+      "sketch": 3,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "1.0 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "housing"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "plug bore sketch",
+      "suppressed": false,
+      "param_names": [
+        "d10"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 - 0.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -6.5],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.25,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.5,
+            "param": "d11"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "plug bore",
+      "suppressed": false,
+      "param_names": [
+        "d12"
+      ],
+      "type": "extrude",
+      "sketch": 5,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "bore_depth + 0.2 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "housing"
+      ]
+    },
+    {
+      "id": 7,
+      "name": "rear slot",
+      "suppressed": false,
+      "param_names": [
+        "d13",
+        "d14",
+        "d15"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-1.4 mm",
+        "body_d / 2 - 1.2 mm",
+        "bore_z - 1.4 mm"
+      ],
+      "length": "(1.4 mm) - (-1.4 mm)",
+      "width": "(body_d / 2 + 0.2 mm) - (body_d / 2 - 1.2 mm)",
+      "height": "(bore_z + 1.4 mm) - (bore_z - 1.4 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 8,
+      "name": "center pin sketch",
+      "suppressed": false,
+      "param_names": [
+        "d16"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 + pin_recess"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -6.5],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 1.0,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 2.0,
+            "param": "d17"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "center pin",
+      "suppressed": false,
+      "body_names": [
+        "center pin"
+      ],
+      "requested_body_names": [
+        "center pin"
+      ],
+      "param_names": [
+        "d18"
+      ],
+      "type": "extrude",
+      "sketch": 8,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "bore_depth - pin_recess",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 10,
+      "name": "pin 1",
+      "suppressed": false,
+      "body_names": [
+        "pin 1"
+      ],
+      "requested_body_names": [
+        "pin 1"
+      ],
+      "param_names": [
+        "d19",
+        "d20",
+        "d21"
+      ],
+      "type": "box",
+      "corner": [
+        "p1_x - p1_wx / 2",
+        "p1_y - p1_wy / 2",
+        "0 mm"
+      ],
+      "length": "(p1_x + p1_wx / 2) - (p1_x - p1_wx / 2)",
+      "width": "(p1_y + p1_wy / 2) - (p1_y - p1_wy / 2)",
+      "height": "(foot_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 11,
+      "name": "pin 1 riser",
+      "suppressed": false,
+      "param_names": [
+        "d22",
+        "d23",
+        "d24"
+      ],
+      "participants": [
+        "pin 1"
+      ],
+      "type": "box",
+      "corner": [
+        "p1_x - p1_wx / 2",
+        "body_d / 2 - 0.3 mm",
+        "0 mm"
+      ],
+      "length": "(p1_x + p1_wx / 2) - (p1_x - p1_wx / 2)",
+      "width": "(body_d / 2 + foot_t) - (body_d / 2 - 0.3 mm)",
+      "height": "(2.4 mm) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 12,
+      "name": "pin 2",
+      "suppressed": false,
+      "body_names": [
+        "pin 2"
+      ],
+      "requested_body_names": [
+        "pin 2"
+      ],
+      "param_names": [
+        "d25",
+        "d26",
+        "d27"
+      ],
+      "type": "box",
+      "corner": [
+        "p2_x - p2_wx / 2",
+        "p2_y - p2_wy / 2",
+        "0 mm"
+      ],
+      "length": "(p2_x + p2_wx / 2) - (p2_x - p2_wx / 2)",
+      "width": "(p2_y + p2_wy / 2) - (p2_y - p2_wy / 2)",
+      "height": "(foot_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 13,
+      "name": "pin 2 riser",
+      "suppressed": false,
+      "param_names": [
+        "d28",
+        "d29",
+        "d30"
+      ],
+      "participants": [
+        "pin 2"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 - foot_t",
+        "p2_y - p2_wy / 2",
+        "0 mm"
+      ],
+      "length": "(-body_w / 2 + 0.3 mm) - (-body_w / 2 - foot_t)",
+      "width": "(p2_y + p2_wy / 2) - (p2_y - p2_wy / 2)",
+      "height": "(2.4 mm) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 14,
+      "name": "pin 3",
+      "suppressed": false,
+      "body_names": [
+        "pin 3"
+      ],
+      "requested_body_names": [
+        "pin 3"
+      ],
+      "param_names": [
+        "d31",
+        "d32",
+        "d33"
+      ],
+      "type": "box",
+      "corner": [
+        "p3_x - p3_wx / 2",
+        "p3_y - p3_wy / 2",
+        "0 mm"
+      ],
+      "length": "(p3_x + p3_wx / 2) - (p3_x - p3_wx / 2)",
+      "width": "(p3_y + p3_wy / 2) - (p3_y - p3_wy / 2)",
+      "height": "(foot_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 15,
+      "name": "pin 3 riser",
+      "suppressed": false,
+      "param_names": [
+        "d34",
+        "d35",
+        "d36"
+      ],
+      "participants": [
+        "pin 3"
+      ],
+      "type": "box",
+      "corner": [
+        "body_w / 2 - 0.3 mm",
+        "p3_y - p3_wy / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2 + foot_t) - (body_w / 2 - 0.3 mm)",
+      "width": "(p3_y + p3_wy / 2) - (p3_y - p3_wy / 2)",
+      "height": "(2.4 mm) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 16,
+      "name": "peg 1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d37"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "-peg_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -2.2],
+            "fixed": true,
+            "exprs": {
+              "y": "peg_y1"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.7,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 1.4,
+            "param": "d38"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "peg 1",
+      "suppressed": false,
+      "body_names": [
+        "peg 1"
+      ],
+      "requested_body_names": [
+        "peg 1"
+      ],
+      "param_names": [
+        "d39"
+      ],
+      "type": "extrude",
+      "sketch": 16,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "peg_len + 0.4 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 18,
+      "name": "peg 2 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d40"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "-peg_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, 4.8],
+            "fixed": true,
+            "exprs": {
+              "y": "peg_y2"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.7,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 1.4,
+            "param": "d41"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "peg 2",
+      "suppressed": false,
+      "body_names": [
+        "peg 2"
+      ],
+      "requested_body_names": [
+        "peg 2"
+      ],
+      "param_names": [
+        "d42"
+      ],
+      "type": "extrude",
+      "sketch": 18,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "peg_len + 0.4 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 20,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d43"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "bezel_d / 2",
+            "body_h"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 21,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "center pin": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "housing": {
+        "name": "pbt",
+        "color": [48, 48, 50],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.5,
+          "dielectric_ior": 1.57
+        }
+      },
+      "peg 1": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "peg 2": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 1": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 2": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 3": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

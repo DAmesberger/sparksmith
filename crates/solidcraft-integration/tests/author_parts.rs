@@ -50,6 +50,8 @@ mod connectors;
 mod families;
 #[path = "author_parts/wave_a.rs"]
 mod wave_a;
+#[path = "author_parts/wave_b.rs"]
+mod wave_b;
 
 fn run(s: &mut Session, command: &str, params: serde_json::Value) -> serde_json::Value {
     s.execute(command, &params)
@@ -5861,7 +5863,7 @@ fn author_parts() {
     let _context = context.enter();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     type Author = fn() -> Vec<u8>;
-    let parts: [(&str, &str, Author); 84] = [
+    let parts: &[(&str, &str, Author)] = &[
         (
             "generators/tie/parts",
             "solder-bridge",
@@ -6170,6 +6172,57 @@ fn author_parts() {
             "usbc-24p-hybrid",
             wave_a::author_usbc_24p_hybrid,
         ),
+        // Wave B connector bundles (`barrel-jack`, `sma-coax`, `usb-micro-b`, `rj45`).
+        (
+            "generators/barrel-jack/parts",
+            "barrel-jack-tht",
+            wave_b::author_barrel_jack_tht,
+        ),
+        (
+            "generators/barrel-jack/parts",
+            "barrel-jack-tht-shielded",
+            wave_b::author_barrel_jack_tht_shielded,
+        ),
+        (
+            "generators/barrel-jack/parts",
+            "barrel-jack-smd",
+            wave_b::author_barrel_jack_smd,
+        ),
+        (
+            "generators/sma-coax/parts",
+            "sma-edge-launch",
+            wave_b::author_sma_edge_launch,
+        ),
+        (
+            "generators/sma-coax/parts",
+            "sma-vertical-tht",
+            wave_b::author_sma_vertical_tht,
+        ),
+        (
+            "generators/usb-micro-b/parts",
+            "usb-micro-b-hybrid",
+            wave_b::author_usb_micro_b_hybrid,
+        ),
+        (
+            "generators/usb-micro-b/parts",
+            "usb-micro-b-smd",
+            wave_b::author_usb_micro_b_smd,
+        ),
+        (
+            "generators/rj45/parts",
+            "rj45-shielded",
+            wave_b::author_rj45_shielded,
+        ),
+        (
+            "generators/rj45/parts",
+            "rj45-magjack-led",
+            wave_b::author_rj45_magjack_led,
+        ),
+        (
+            "generators/rj45/parts",
+            "rj45-unshielded",
+            wave_b::author_rj45_unshielded,
+        ),
         ("library/parts", "smd-nut", author_smd_nut),
         ("library/parts", "round-spacer", author_round_spacer),
         ("library/parts", "finned-heatsink", author_finned_heatsink),
@@ -6193,7 +6246,7 @@ fn author_parts() {
     // `AUTHOR_ONLY=pin-header` (or `dfn,qfn`) writes those part files
     // only; a folder (`generators/molded/parts`) writes its files.
     let only = std::env::var("AUTHOR_ONLY").ok();
-    for (folder, name, author) in parts {
+    for &(folder, name, author) in parts {
         if only
             .as_deref()
             .is_some_and(|o| !o.split(',').any(|o| o == name || o == folder))

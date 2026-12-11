@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "module": {
+    "file": "rj45.wasm",
+    "sha256": "0312cd947daec1929f6c994b9c94d8887d84abbe39b77cf35226bc06ab7149fd"
+  },
+  "name": "rj45",
+  "parts": [
+    {
+      "file": "parts/rj45-magjack-led.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the rj45 generator gives every value. Proportions follow IEC 60603-7 and standard 10/100/1000BASE-T MagJack outlines. No vendor CAD, image or EDA library data copied.",
+      "sha256": "1104a5fa80a8e08db6e6a0c0c1c68028e37a9e5674ba097cc909f1aabcb8dadc",
+      "title": "RJ45 8P8C MagJack with LEDs"
+    },
+    {
+      "file": "parts/rj45-shielded.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the rj45 generator gives every value. Proportions follow IEC 60603-7 8P8C modular jack dimensions. No vendor CAD, image or EDA library data copied.",
+      "sha256": "5e263b176d885d899a9f54c2ecda07f4ef68ebccf3e05533dfe735f6b96aac6d",
+      "title": "RJ45 8P8C modular jack, shielded"
+    },
+    {
+      "file": "parts/rj45-unshielded.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the rj45 generator gives every value. Proportions follow IEC 60603-7 unshielded 8P8C modular jack dimensions. No vendor CAD, image or EDA library data copied.",
+      "sha256": "bf3d26f441f40443c44c9155c6dc0bad1a74a216b2c75115c0b042ebd9c294be",
+      "title": "RJ45 8P8C modular jack, unshielded"
+    }
+  ]
+}

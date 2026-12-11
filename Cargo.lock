@@ -8111,6 +8111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-barrel-jack"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-board-to-board"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -8243,6 +8251,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-rj45"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
+name = "sparksmith-gen-sma-coax"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-smd-crystal"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -8299,6 +8323,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-usb-c-receptacle"
+version = "0.1.0-beta.1"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
+name = "sparksmith-gen-usb-micro-b"
 version = "0.1.0-beta.1"
 dependencies = [
  "sparksmith-generator-abi",
