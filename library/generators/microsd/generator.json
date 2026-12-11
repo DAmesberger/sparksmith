@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "microsd.wasm",
-    "sha256": "ce15be0843d353ad41f02efea12239e00498df9054fd10bedbfa9a3d880bc17f"
+    "sha256": "b782b2572e5ed96563d71d7c2d729c99545963c3ca0634bf66a86e9e43f1415a"
   },
   "name": "microsd",
   "parts": [

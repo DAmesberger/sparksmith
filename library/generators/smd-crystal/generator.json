@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "module": {
+    "file": "smd-crystal.wasm",
+    "sha256": "00df7d9959bfdfc7a91f59fe9f5e26f552bbd0e69261c52335dafe73e283aa8b"
+  },
+  "name": "smd-crystal",
+  "parts": [
+    {
+      "file": "parts/crystal-2pad.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at standard 3215 32.768 kHz crystal dimensions); the smd-crystal generator supplies every value. Proportions follow standard 3215 ceramic/metal-lid crystal outlines; seal ring and lid bevel proportions are estimated. No vendor CAD, image or EDA library data copied.",
+      "sha256": "70bcf701a40e4b5fd254717ce4dbdf79c9557b4b797627e9d87012d5e1d05d1c",
+      "title": "SMD quartz crystal, 2-pad ceramic/metal lid"
+    },
+    {
+      "file": "parts/crystal-4pad.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at Abracon ABM8 3225 starter dimensions); the smd-crystal generator supplies every value. Proportions follow Abracon's public ABM8 datasheet (https://abracon.com/Resonators/ABM8.pdf, p. 2) and standard 2520/2016/5032 ceramic crystal outlines; internal seal ring and bevel proportions are estimated. No vendor CAD, image or EDA library data copied.",
+      "sha256": "5fcf75c5345c98a48eedce1b6a3520e5a53d6dce9219af2a5f42fcaee514c9e3",
+      "title": "SMD quartz crystal, 4-pad ceramic/metal lid"
+    }
+  ]
+}

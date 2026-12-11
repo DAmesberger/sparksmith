@@ -48,6 +48,8 @@ mod tht;
 mod connectors;
 #[path = "author_parts/families.rs"]
 mod families;
+#[path = "author_parts/wave_a.rs"]
+mod wave_a;
 
 fn run(s: &mut Session, command: &str, params: serde_json::Value) -> serde_json::Value {
     s.execute(command, &params)
@@ -5859,7 +5861,7 @@ fn author_parts() {
     let _context = context.enter();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     type Author = fn() -> Vec<u8>;
-    let parts: [(&str, &str, Author); 78] = [
+    let parts: [(&str, &str, Author); 84] = [
         (
             "generators/tie/parts",
             "solder-bridge",
@@ -6135,6 +6137,38 @@ fn author_parts() {
             "generators/microsd/parts",
             "microsd-push-pull",
             connectors::author_microsd_push_pull,
+        ),
+        // The SMD crystal generator's bundle (`generators/smd-crystal/parts/`).
+        (
+            "generators/smd-crystal/parts",
+            "crystal-4pad",
+            wave_a::author_crystal_4pad,
+        ),
+        (
+            "generators/smd-crystal/parts",
+            "crystal-2pad",
+            wave_a::author_crystal_2pad,
+        ),
+        // The USB-C receptacle generator's bundle (`generators/usb-c-receptacle/parts/`).
+        (
+            "generators/usb-c-receptacle/parts",
+            "usbc-16p-hybrid",
+            wave_a::author_usbc_16p_hybrid,
+        ),
+        (
+            "generators/usb-c-receptacle/parts",
+            "usbc-16p-smd",
+            wave_a::author_usbc_16p_smd,
+        ),
+        (
+            "generators/usb-c-receptacle/parts",
+            "usbc-16p-tht",
+            wave_a::author_usbc_16p_tht,
+        ),
+        (
+            "generators/usb-c-receptacle/parts",
+            "usbc-24p-hybrid",
+            wave_a::author_usbc_24p_hybrid,
         ),
         ("library/parts", "smd-nut", author_smd_nut),
         ("library/parts", "round-spacer", author_round_spacer),

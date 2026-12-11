@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "crystal-2pad",
+  "title": "SMD quartz crystal, 2-pad ceramic/metal lid",
+  "summary": "2-pad SMD ceramic quartz crystal (3215 tuning-fork style): stepped dark alumina ceramic base, two wrap-around gold end-castellation electrodes seated on the board, thin four-bar gold-tin seam-seal rim, chamfered brushed nickel-silver metallic lid, and laser-etched Pin-1 index dot aligned with Pad 1.",
+  "use": "package_body",
+  "prefix": "Y",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at standard 3215 32.768 kHz crystal dimensions); the smd-crystal generator supplies every value. Proportions follow standard 3215 ceramic/metal-lid crystal outlines; seal ring and lid bevel proportions are estimated. No vendor CAD, image or EDA library data copied."
+}

@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "usbc-24p-hybrid",
+  "title": "USB Type-C receptacle, 24-pin full-feature hybrid",
+  "summary": "24-pin full-feature USB Type-C receptacle (dual-row SMD signal/power tails + THT shield stakes): drawn brushed nickel-silver outer shell with stadium aperture, rolled front entry lip, stamped top EMI slots and rear closure flap; recessed black LCP inner tongue with stainless mid-plate and visible 12+12 gold-plated contact array; dark molded LCP rear insulator; twenty-four dual-row gold SMD solder tails; four stamped matte-tin through-hole shield stakes; two LCP locating pegs; and the mating `opening` datum.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at standard 24-pin USB Type-C starter dimensions); the usb-c-receptacle generator supplies every value. Shell dimensions follow the USB Type-C standard mating interface; dual-row 0.50 mm SMD tail layout, tongue, contact array and rear insulator proportions are clean-room standard estimates. No vendor CAD, image or EDA library data copied."
+}

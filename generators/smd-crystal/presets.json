@@ -1,0 +1,142 @@
+[
+ {
+  "key": "crystal-3225-4pad",
+  "name": "SMD crystal 3225, 4-pad (Abracon ABM8)",
+  "aliases": [
+   "ABM8",
+   "Abracon ABM8",
+   "3225-4",
+   "Crystal_SMD_3225-4Pin_3.2x2.5mm"
+  ],
+  "description": "4-pad 3.2 × 2.5 × 0.80 mm ceramic/metal-lid SMD quartz crystal (pins 1 & 3 crystal, pins 2 & 4 lid GND); Abracon ABM8 outline and recommended land pattern.",
+  "params": {
+   "pads": "4",
+   "body_length": 3200000,
+   "body_width": 2500000,
+   "height": 800000,
+   "land_x": 1150000,
+   "land_y": 875000,
+   "land_width": 1300000,
+   "land_length": 1050000,
+   "term_x0": 600000,
+   "term_y0": 400000
+  },
+  "citation": {
+   "document": "Abracon ABM8 Ceramic SMD Crystal datasheet (rev 07-29-20): Outline Drawing and Recommended Land Pattern",
+   "page": 2
+  },
+  "basis": "cited",
+  "note": "Outline 3.2 × 2.5 × 0.80 mm max, bottom electrode gaps 1.20 mm (x) and 0.80 mm (y), and recommended land pattern (1.30 × 1.05 mm lands with 1.00 mm x gap and 0.70 mm y gap, centres ±1.15, ±0.875 mm) from Abracon ABM8.pdf p. 2. Ceramic step, AuSn seal ring and lid bevel are estimated."
+ },
+ {
+  "key": "crystal-2520-4pad",
+  "name": "SMD crystal 2520, 4-pad (Abracon ABM10)",
+  "aliases": [
+   "ABM10",
+   "Abracon ABM10",
+   "2520-4",
+   "Crystal_SMD_2520-4Pin_2.5x2.0mm"
+  ],
+  "description": "4-pad 2.5 × 2.0 × 0.60 mm ceramic/metal-lid SMD quartz crystal (pins 1 & 3 crystal, pins 2 & 4 lid GND); Abracon ABM10 standard 2520 outline and land pattern.",
+  "params": {
+   "pads": "4",
+   "body_length": 2500000,
+   "body_width": 2000000,
+   "height": 600000,
+   "land_x": 825000,
+   "land_y": 650000,
+   "land_width": 1000000,
+   "land_length": 850000,
+   "term_x0": 425000,
+   "term_y0": 325000
+  },
+  "citation": {
+   "document": "Abracon ABM10 2.5 × 2.0 mm ceramic SMD crystal standard outline and recommended land pattern"
+  },
+  "basis": "cited",
+  "note": "Standard 2520 (2.5 × 2.0 × 0.60 mm) 4-pad crystal package with 1.00 × 0.85 mm lands at ±0.825, ±0.65 mm. Ceramic step, AuSn seal ring and lid bevel are estimated."
+ },
+ {
+  "key": "crystal-2016-4pad",
+  "name": "SMD crystal 2016, 4-pad (Abracon ABM11)",
+  "aliases": [
+   "ABM11",
+   "Abracon ABM11",
+   "2016-4",
+   "Crystal_SMD_2016-4Pin_2.0x1.6mm"
+  ],
+  "description": "4-pad 2.0 × 1.6 × 0.50 mm ceramic/metal-lid SMD quartz crystal (pins 1 & 3 crystal, pins 2 & 4 lid GND); Abracon ABM11 standard 2016 outline and land pattern.",
+  "params": {
+   "pads": "4",
+   "body_length": 2000000,
+   "body_width": 1600000,
+   "height": 500000,
+   "land_x": 675000,
+   "land_y": 525000,
+   "land_width": 850000,
+   "land_length": 700000,
+   "term_x0": 350000,
+   "term_y0": 250000
+  },
+  "citation": {
+   "document": "Abracon ABM11 2.0 × 1.6 mm ceramic SMD crystal standard outline and recommended land pattern"
+  },
+  "basis": "cited",
+  "note": "Standard 2016 (2.0 × 1.6 × 0.50 mm) 4-pad crystal package with 0.85 × 0.70 mm lands at ±0.675, ±0.525 mm. Ceramic step, AuSn seal ring and lid bevel are estimated."
+ },
+ {
+  "key": "crystal-5032-4pad",
+  "name": "SMD crystal 5032, 4-pad (5.0 × 3.2 mm)",
+  "aliases": [
+   "ABM3B",
+   "5032-4",
+   "Crystal_SMD_5032-4Pin_5.0x3.2mm"
+  ],
+  "description": "4-pad 5.0 × 3.2 × 0.90 mm ceramic/metal-lid SMD quartz crystal (pins 1 & 3 crystal, pins 2 & 4 lid GND).",
+  "params": {
+   "pads": "4",
+   "body_length": 5000000,
+   "body_width": 3200000,
+   "height": 900000,
+   "land_x": 1800000,
+   "land_y": 1100000,
+   "land_width": 1600000,
+   "land_length": 1300000,
+   "term_x0": 1000000,
+   "term_y0": 500000
+  },
+  "citation": {
+   "document": "Standard 5032 (5.0 × 3.2 mm) 4-pad ceramic SMD crystal outline and land pattern"
+  },
+  "basis": "estimated",
+  "note": "Standard 5032 (5.0 × 3.2 × 0.90 mm) 4-pad ceramic/metal-lid crystal package with 1.60 × 1.30 mm lands at ±1.80, ±1.10 mm."
+ },
+ {
+  "key": "crystal-3215-2pad",
+  "name": "SMD crystal 3215, 2-pad (32.768 kHz)",
+  "aliases": [
+   "ABS07",
+   "FC-135",
+   "3215-2",
+   "Crystal_SMD_3215-2Pin_3.2x1.5mm"
+  ],
+  "description": "2-pad 3.2 × 1.5 × 0.80 mm ceramic/metal-lid 32.768 kHz tuning-fork SMD quartz crystal.",
+  "params": {
+   "pads": "2",
+   "body_length": 3200000,
+   "body_width": 1500000,
+   "height": 800000,
+   "land_x": 1250000,
+   "land_y": 0,
+   "land_width": 1000000,
+   "land_length": 1700000,
+   "term_x0": 850000,
+   "term_y0": 0
+  },
+  "citation": {
+   "document": "Standard 3215 (3.2 × 1.5 mm) 2-pad 32.768 kHz ceramic SMD crystal outline and land pattern"
+  },
+  "basis": "estimated",
+  "note": "Standard 3215 (3.2 × 1.5 × 0.80 mm) 2-pad watch crystal package with 1.00 × 1.70 mm lands at ±1.25 mm."
+ }
+]

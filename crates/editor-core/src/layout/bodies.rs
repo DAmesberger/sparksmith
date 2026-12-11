@@ -148,6 +148,17 @@ pub fn placed_body(
     let pads: Vec<_> = footprint.pads.iter().filter(|p| copper(p.kind)).collect();
     let mut leads = Vec::with_capacity(package.leads.len());
     let mut first = None;
+    let pin1_key = if package.leads.iter().any(|l| designation(l.terminal) == "1") {
+        "1"
+    } else if package
+        .leads
+        .iter()
+        .any(|l| designation(l.terminal) == "A1")
+    {
+        "A1"
+    } else {
+        "A1B12"
+    };
     for lead in &package.leads {
         let [x, y] = lead.contact.to_mm_f64();
         let at = to_board.apply([x, y, 0.0]);
@@ -163,7 +174,7 @@ pub fn placed_body(
             .map(|p| (land_miss(p, local, outward), p))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         let terminal = designation(lead.terminal);
-        if terminal == "1" && first.is_none() {
+        if terminal == pin1_key && first.is_none() {
             let nearest = pads.iter().min_by(|a, b| {
                 distance(a.position(), local).total_cmp(&distance(b.position(), local))
             });

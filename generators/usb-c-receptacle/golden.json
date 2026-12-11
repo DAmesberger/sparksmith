@@ -1,0 +1,83 @@
+{
+ "cases": [
+  {
+   "name": "usb4105-16p-hybrid-component",
+   "request": {
+    "abi": 1,
+    "scope": "component",
+    "params": {
+     "board_mask_expansion_nm": 50000,
+     "style": "16p_hybrid",
+     "width": 8940000,
+     "depth": 7350000,
+     "height": 3310000,
+     "opening_z": 1730000,
+     "pitch": 500000,
+     "land_y": 3680000,
+     "row_b_y": 0,
+     "land_width": 300000,
+     "power_land_width": 600000,
+     "land_length": 1150000,
+     "hole_diameter": 0,
+     "shield_x": 4320000,
+     "front_shield_y": -1075000,
+     "rear_shield_y": 3105000,
+     "front_shield_w": 1000000,
+     "front_shield_l": 1800000,
+     "rear_shield_w": 1000000,
+     "rear_shield_l": 2100000,
+     "front_slot_w": 600000,
+     "front_slot_l": 1400000,
+     "rear_slot_w": 600000,
+     "rear_slot_l": 1700000,
+     "stake_length": 950000,
+     "foot_outer_x": 4470000,
+     "peg_x": 2890000,
+     "peg_y": 2605000,
+     "peg_hole": 650000
+    }
+   },
+   "result": "240ef4769dbd74ed12dc09cfbe55456a914a4524cb7410a2f4bcfe44646b7d8a"
+  },
+  {
+   "name": "usbc-24p-hybrid-package",
+   "request": {
+    "abi": 1,
+    "scope": "package",
+    "params": {
+     "board_mask_expansion_nm": 50000,
+     "style": "24p_hybrid",
+     "width": 8940000,
+     "depth": 7350000,
+     "height": 3260000,
+     "opening_z": 1680000,
+     "pitch": 500000,
+     "land_y": 3850000,
+     "row_b_y": 2350000,
+     "land_width": 300000,
+     "power_land_width": 300000,
+     "land_length": 1150000,
+     "hole_diameter": 0,
+     "shield_x": 4320000,
+     "front_shield_y": -1075000,
+     "rear_shield_y": 3105000,
+     "front_shield_w": 1000000,
+     "front_shield_l": 1800000,
+     "rear_shield_w": 1000000,
+     "rear_shield_l": 2100000,
+     "front_slot_w": 600000,
+     "front_slot_l": 1400000,
+     "rear_slot_w": 600000,
+     "rear_slot_l": 1700000,
+     "stake_length": 950000,
+     "foot_outer_x": 4470000,
+     "peg_x": 2890000,
+     "peg_y": 1100000,
+     "peg_hole": 650000
+    }
+   },
+   "result": "d3a6c6136a0da4a9ad6fbc0670a459c329d69b0158ba9a38f6187c4b5f1d8487"
+  }
+ ],
+ "outputs": "60956470b8569d8a66915b4a896bbba369df6b301a1b3df8a1ccf43e030ffaeb"
+}

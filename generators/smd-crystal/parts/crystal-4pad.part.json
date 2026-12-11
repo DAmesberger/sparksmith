@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "crystal-4pad",
+  "title": "SMD quartz crystal, 4-pad ceramic/metal lid",
+  "summary": "4-pad SMD ceramic quartz crystal: stepped dark alumina ceramic base, four wrap-around gold side-castellation corner electrodes seated on the board, thin four-bar gold-tin seam-seal rim, chamfered brushed nickel-silver metallic lid with matching Pin-1 corner chamfer, and laser-etched Pin-1 index dot aligned with Pad 1.",
+  "use": "package_body",
+  "prefix": "Y",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at Abracon ABM8 3225 starter dimensions); the smd-crystal generator supplies every value. Proportions follow Abracon's public ABM8 datasheet (https://abracon.com/Resonators/ABM8.pdf, p. 2) and standard 2520/2016/5032 ceramic crystal outlines; internal seal ring and bevel proportions are estimated. No vendor CAD, image or EDA library data copied."
+}
