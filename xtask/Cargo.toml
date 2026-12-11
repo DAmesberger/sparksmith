@@ -29,6 +29,8 @@ semver = "1"
 # Parses Rust for the UI container gate (MIT OR Apache-2.0; already in the tree).
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# `route-grade`: anti-aliased 6-panel forensic copper PNG renderer (BSD-3-Clause; already in the tree).
+tiny-skia = "0.12"
 # `kicad-compare --features sketch`: SolidCraft's board sketch engine, so the
 # outline imports as a board sketch, as the app and the CLI import it. Off by
 # default: the gates never build Solidcraft.
