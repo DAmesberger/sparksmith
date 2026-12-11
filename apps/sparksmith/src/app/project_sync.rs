@@ -943,10 +943,28 @@ impl App {
         if let Some(override_handle) = &self.project_sync.handle_override {
             return override_handle.clone();
         }
-        self.sources
+        if let Some(handle) = self
+            .sources
             .online()
             .filter(|o| o.is_connected())
             .and_then(|o| o.signed_in_handle())
+        {
+            return Some(handle);
+        }
+        #[cfg(not(test))]
+        if std::env::var("SPARKSMITH_ACCOUNT_TOKEN")
+            .ok()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            return Some(
+                std::env::var("SPARKSMITH_TEST_PUBLISHER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("@{s}"))
+                    .unwrap_or_else(|| "Sparksmith account".to_owned()),
+            );
+        }
+        None
     }
 
     /// Subtle application-bar account/sync chip: shows `@handle` and sync

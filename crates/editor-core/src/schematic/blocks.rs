@@ -152,11 +152,23 @@ pub fn instance_schematic(
     }
 
     // Also identify which nets each label sits on via `wiring::wire_net` and
-    // matching local label names on `source_sheet`.
+    // matching local label names on `source_sheet`. Never duplicate labels
+    // whose net connects to external terminals (e.g. GND / +3V3 / VBUS), or
+    // instancing onto a routed board would alter routed external copper.
     let internal_net_names: BTreeSet<String> = project
         .nets
         .iter()
         .filter(|n| internal_nets.contains(&n.id))
+        .map(|n| n.name.to_lowercase())
+        .collect();
+    let external_net_names: BTreeSet<String> = project
+        .nets
+        .iter()
+        .filter(|n| {
+            n.terminals
+                .iter()
+                .any(|ep| !source_members.contains(&ep.instance))
+        })
         .map(|n| n.name.to_lowercase())
         .collect();
 
@@ -169,7 +181,11 @@ pub fn instance_schematic(
         if labels_wired_to_external.contains(&lbl.id) {
             continue;
         }
-        let on_internal_net = internal_net_names.contains(&lbl.name.to_lowercase());
+        let lower = lbl.name.to_lowercase();
+        if external_net_names.contains(&lower) {
+            continue;
+        }
+        let on_internal_net = internal_net_names.contains(&lower);
         let directly_internal = labels_wired_to_member.contains(&lbl.id);
         if on_internal_net || directly_internal {
             internal_label_ids.insert(lbl.id);

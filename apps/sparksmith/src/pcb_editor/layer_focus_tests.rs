@@ -487,7 +487,13 @@ fn a_far_active_pour_lets_the_near_side_read() -> TestResult {
         );
         let outlined = shapes(&frame(&mut editor, &engine, &ctx))
             .iter()
-            .any(|s| matches!(s, Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(selected) && p.closed));
+            .any(|s| match s {
+                Shape::Path(p) => {
+                    p.stroke.color == egui::epaint::ColorMode::Solid(selected) && p.closed
+                }
+                Shape::LineSegment { stroke, .. } => stroke.color == selected,
+                _ => false,
+            });
         assert!(outlined, "{:?} pour outlined", fill.layer);
         checked += 1;
     }

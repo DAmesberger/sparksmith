@@ -1596,16 +1596,18 @@ fn score_candidate_project(
         .hypot(bb.max[1] - bb.min[1])
         .max(1.0);
 
-    // Composite 0..=100 score (higher is better).
+    // Composite 0..=100 score (higher is better): smooth exponential decay so
+    // dense boards (50+ crossings) still show meaningful, differentiated scores
+    // instead of clamping every option to 0.
     let norm_hpwl = (hpwl_mm / (board_diag * 2.5)).clamp(0.0, 4.0);
     let penalty = norm_hpwl * 14.0
-        + (crossing_count as f64) * 3.5
+        + (crossing_count as f64) * 1.4
         + (unmet_intents as f64) * 15.0
         + (unplaceable as f64) * 25.0
         + (short_notes as f64) * 8.0
         + (corridor_encroachments as f64) * 12.0
         + l4_clean_pass_prob.map_or(0.0, |p| (1.0 - p) * 20.0);
-    let score = (100.0 - penalty).clamp(0.0, 100.0);
+    let score = (100.0 * (-penalty / 160.0).exp()).clamp(0.0, 100.0);
 
     PlacementMetrics {
         hpwl_mm: round3(hpwl_mm),

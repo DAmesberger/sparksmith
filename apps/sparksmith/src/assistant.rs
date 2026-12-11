@@ -424,7 +424,26 @@ impl Default for Assistant {
             files: Vec::new(),
             mention: 0,
             mention_search: mentions::search::Search::default(),
-            conversation: Conversation::default(),
+            conversation: {
+                #[cfg_attr(test, allow(unused_mut))]
+                let mut conv = Conversation::default();
+                #[cfg(not(test))]
+                if let Ok(mode) = std::env::var("SPARKSMITH_AI_MODE") {
+                    match mode.trim().to_ascii_lowercase().as_str() {
+                        "eu-sovereign" | "sovereign" => {
+                            conv.ai_privacy_mode = AiPrivacyMode::EuSovereign;
+                        }
+                        "eu-hybrid" | "hybrid" => {
+                            conv.ai_privacy_mode = AiPrivacyMode::EuHybrid;
+                        }
+                        "frontier" => {
+                            conv.ai_privacy_mode = AiPrivacyMode::Frontier;
+                        }
+                        _ => {}
+                    }
+                }
+                conv
+            },
             history: Vec::new(),
             job: None,
             run: None,

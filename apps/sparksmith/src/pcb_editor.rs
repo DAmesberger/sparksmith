@@ -2454,14 +2454,21 @@ impl PcbEditor {
         if self.route_start.is_some() {
             self.route.ended = false;
         }
-        if response.hovered() && !fill_escaped {
-            let typing = ui.ctx().egui_wants_keyboard_input();
+        // Clicking a ribbon tool button (like Route) leaves egui widget focus
+        // on that button, making `egui_wants_keyboard_input()` true even though
+        // no text field is active. Use `text_edit_focused()` + `pressed_focused`
+        // so Escape still exits armed tools while preserving Escape inside text
+        // inputs (width, board size, etc.).
+        let typing = ui.ctx().text_edit_focused();
+        let can_escape =
+            !fill_escaped && !typing && (response.hovered() || self.tool != Tool::Select);
+        if can_escape {
             let end =
-                self.tool == Tool::Route && !typing && crate::keys::pressed(ui.ctx(), "route.end");
+                self.tool == Tool::Route && crate::keys::pressed_focused(ui.ctx(), "route.end");
             if self.tool == Tool::Dimension {
                 // The Dimension tool's Esc: the chooser, the picks, then
                 // the tool.
-                if crate::keys::pressed(ui.ctx(), "pcb.cancel") {
+                if crate::keys::pressed_focused(ui.ctx(), "pcb.cancel") {
                     self.layout_dimension_cancel();
                 }
             } else if end && (self.route_start.is_some() || self.route.ended) {
@@ -2469,7 +2476,7 @@ impl PcbEditor {
                 // just finished, and keeps Route; the next leaves it.
                 self.finish_route();
                 self.route.ended = false;
-            } else if end || crate::keys::pressed(ui.ctx(), "pcb.cancel") {
+            } else if end || crate::keys::pressed_focused(ui.ctx(), "pcb.cancel") {
                 if self.floorplan.drag.is_some() {
                     self.cancel_floorplan_drag();
                 } else if self.cancel_block_outline_edit() {
@@ -2517,7 +2524,10 @@ impl PcbEditor {
                 self.tune_keys(ui, project);
             }
         }
-        if self.tool == Tool::Route && response.clicked_by(PointerButton::Secondary) {
+        if self.tool == Tool::Route
+            && self.route_start.is_some()
+            && response.clicked_by(PointerButton::Secondary)
+        {
             self.finish_route();
         }
         // Esc away from the board (over it, the cancel above took it).
@@ -3419,7 +3429,11 @@ impl PcbEditor {
                 self.pick_keepout(project, at, tolerance, true)
                     .map(Hit::Keepout)
             })
-            .or_else(|| track.and_then(|track| pass(Hit::Track(track.id, track.net))))
+            .or_else(|| {
+                track
+                    .filter(|t| t.layer == self.layer)
+                    .and_then(|track| pass(Hit::Track(track.id, track.net)))
+            })
             .or_else(|| {
                 self.pick_board_text(at, tolerance, metric)
                     .map(Hit::BoardText)
@@ -3432,6 +3446,21 @@ impl PcbEditor {
                     .then(|| self.pick_block(at, tolerance))
                     .flatten()
                     .and_then(|id| pass(Hit::Block(id)))
+            })
+            .or_else(|| {
+                // When editing a surface layer (Top/Bottom), components mounted
+                // on that active side win over far-side or inner-layer tracks
+                // running underneath them (prevents hidden Bottom tracks from
+                // stealing clicks on Top-side parts).
+                let side = self.layer.side()?;
+                self.pick_instance(project, at, tolerance, metric)
+                    .filter(|&id| project.placement_of(id).is_some_and(|p| p.layer == side))
+                    .and_then(|instance| pass(Hit::Part(instance)))
+            })
+            .or_else(|| {
+                track
+                    .filter(|t| t.layer != self.layer)
+                    .and_then(|track| pass(Hit::Track(track.id, track.net)))
             })
             .or_else(|| {
                 self.pick_instance(project, at, tolerance, metric)

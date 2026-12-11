@@ -676,7 +676,6 @@ enum AccountCredit {
 struct AccountSnapshot {
     registry_url: String,
     view: Option<AccountView>,
-    may_sign_in: bool,
 }
 
 impl Default for AccountSnapshot {
@@ -684,7 +683,6 @@ impl Default for AccountSnapshot {
         Self {
             registry_url: sparksmith_io::settings::effective_registry_url(""),
             view: None,
-            may_sign_in: true,
         }
     }
 }
@@ -786,7 +784,7 @@ impl AiPage {
         &mut self,
         registry_url: String,
         view: Option<AccountView>,
-        may_sign_in: bool,
+        _may_sign_in: bool,
     ) {
         let was_signed_in = matches!(self.account.view, Some(AccountView::SignedIn(_)));
         let now_signed_in = matches!(view, Some(AccountView::SignedIn(_)));
@@ -797,11 +795,7 @@ impl AiPage {
             }
             self.credit = AccountCredit::Idle;
         }
-        self.account = AccountSnapshot {
-            registry_url,
-            view,
-            may_sign_in,
-        };
+        self.account = AccountSnapshot { registry_url, view };
     }
 
     /// Any sign-in button clicked inside Settings › AI › Connection.
@@ -1161,19 +1155,11 @@ fn sparksmith_account_choice(
             }
             _ => {
                 kit::note(ui, account::SIGNED_OUT_NOTE);
-                if account_snap.may_sign_in {
-                    kit::actions(ui, |ui| {
-                        if kit::primary(ui, "Sign in…", true).clicked() {
-                            *account_action = Some(AccountAction::SignIn);
-                        }
-                    });
-                } else {
-                    kit::status(
-                        ui,
-                        "Turn on the online library in Settings › Libraries to sign in.",
-                        kit::Tone::Dim,
-                    );
-                }
+                kit::actions(ui, |ui| {
+                    if kit::primary(ui, "Sign in…", true).clicked() {
+                        *account_action = Some(AccountAction::SignIn);
+                    }
+                });
             }
         }
         return false;

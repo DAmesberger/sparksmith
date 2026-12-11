@@ -410,9 +410,20 @@ impl PcbEditor {
                 .mesh(fill.id)
                 .filter(|_| self.fill_display != FillDisplay::Outline);
             let outline = |mesh: &FillMesh| {
+                // Draw each ring edge as an independent segment rather than a
+                // mitered `Shape::closed_line`: clipped copper pour polygons
+                // can contain near-180° hairpin turns around thermal relief
+                // spokes or clearance pinches, which cause egui's unlimited
+                // miter join to shoot a stray diagonal spike across the canvas.
                 for ring in mesh.regions.iter().flatten() {
+                    let n = ring.len();
+                    if n < 2 {
+                        continue;
+                    }
                     let points: Vec<Pos2> = ring.iter().map(|p| view.screen(*p)).collect();
-                    painter.add(Shape::closed_line(points, edge));
+                    for i in 0..n {
+                        painter.line_segment([points[i], points[(i + 1) % n]], edge);
+                    }
                 }
             };
             match (mesh, self.fill_display) {

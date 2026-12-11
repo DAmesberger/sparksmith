@@ -327,39 +327,41 @@ pub(super) fn show(
                     .inner_margin(egui::Margin::same(t.space_8 as i8));
                 Container::show_backing(ui, frame, |ui| {
                     let inner = (card_w - 2.0 * t.space_8 - 2.0).max(80.0);
-                    ui.set_width(inner);
-                    ui.set_max_width(inner);
-                    ui.set_min_height((card_h - 2.0 * t.space_8 - 2.0).max(40.0));
-                    ui.spacing_mut().item_spacing.y = t.space_4;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Open & Hub")
-                                .font(type_face::semibold(t.font_label))
-                                .color(t.text),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Local project, Hub, or 5-step guide")
-                                .size(t.font_small)
-                                .color(t.text_dim),
-                        )
-                        .wrap(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
-                        if ui_kit::button(ui, "Open…", Button::Small).clicked() {
-                            *choice = Some(Choice::OpenProject);
-                        }
-                        if account.signed_in_handle.is_some()
-                            && ui_kit::button(ui, "Browse Hub…", Button::Small).clicked()
-                        {
-                            *choice = Some(Choice::BrowseHub);
-                        }
-                        if ui_kit::button(ui, "5-step guide", Button::Small).clicked() {
-                            *choice = Some(Choice::FirstBoardGuide);
-                        }
+                    ui.vertical(|ui| {
+                        ui.set_width(inner);
+                        ui.set_max_width(inner);
+                        ui.set_min_height((card_h - 2.0 * t.space_8 - 2.0).max(40.0));
+                        ui.spacing_mut().item_spacing.y = t.space_4;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Open & Hub")
+                                    .font(type_face::semibold(t.font_label))
+                                    .color(t.text),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Local project, Hub, or 5-step guide")
+                                    .size(t.font_small)
+                                    .color(t.text_dim),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+                            if ui_kit::button(ui, "Open…", Button::Small).clicked() {
+                                *choice = Some(Choice::OpenProject);
+                            }
+                            if account.signed_in_handle.is_some()
+                                && ui_kit::button(ui, "Browse Hub…", Button::Small).clicked()
+                            {
+                                *choice = Some(Choice::BrowseHub);
+                            }
+                            if ui_kit::button(ui, "5-step guide", Button::Small).clicked() {
+                                *choice = Some(Choice::FirstBoardGuide);
+                            }
+                        });
                     });
                 });
             };

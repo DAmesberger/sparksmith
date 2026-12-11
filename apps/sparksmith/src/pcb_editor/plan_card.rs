@@ -2546,7 +2546,10 @@ impl PcbEditor {
         }
 
         if let Some(layer) = activate_layer {
-            self.set_floorplan_overlay(layer, true);
+            self.layer = layer;
+            if self.mode != PcbMode::Floorplan {
+                self.set_floorplan_overlay(layer, true);
+            }
         }
         if let Some(net) = select_power_net {
             self.floorplan.selected = Some(FloorplanSelection::PowerRail { net });

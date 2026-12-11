@@ -913,6 +913,9 @@ impl super::App {
                         Some((format!("Open {url} in your browser to sign in."), false));
                 }
             }
+            Some(AccountAction::SignIn) if self.sources.online().is_none() => {
+                self.open_sign_in_flow();
+            }
             Some(action) => self.sources.account_action(&action),
             None => {}
         }

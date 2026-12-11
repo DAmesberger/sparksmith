@@ -1297,28 +1297,82 @@ impl SchematicEditor {
             return sheet_nm([40.0, 0.0]).unwrap_or(PointNm::ORIGIN);
         };
         let width = (src_bounds.max[0] - src_bounds.min[0]).max(20.0);
+        let height = (src_bounds.max[1] - src_bounds.min[1]).max(20.0);
         let pitch_x = ((width + INSTANCE_GAP_MM) / step).ceil() * step;
+        let pitch_y = ((height + INSTANCE_GAP_MM) / step).ceil() * step;
 
-        let existing: Vec<Bounds> = project
+        let mut existing: Vec<Bounds> = project
             .blocks
             .iter()
             .filter_map(|b| self.block_sheet_polygon(project, b, self.sheet))
             .filter_map(|r| ring_bounds(&r))
             .collect();
+        for occ in project.occurrences.iter().filter(|o| o.sheet == self.sheet) {
+            let p = occ.position.to_mm_f64();
+            existing.push(Bounds {
+                min: [p[0] - 15.0, p[1] - 15.0],
+                max: [p[0] + 15.0, p[1] + 15.0],
+            });
+        }
+        for lbl in project.labels.iter().filter(|l| l.sheet == self.sheet) {
+            let p = lbl.position.to_mm_f64();
+            existing.push(Bounds {
+                min: [p[0] - 8.0, p[1] - 8.0],
+                max: [p[0] + 8.0, p[1] + 8.0],
+            });
+        }
 
-        let mut offset_x = pitch_x;
-        for mult in 1..=16 {
-            let candidate_x = pitch_x * f64::from(mult);
-            let shifted = Bounds {
-                min: [src_bounds.min[0] + candidate_x, src_bounds.min[1]],
-                max: [src_bounds.max[0] + candidate_x, src_bounds.max[1]],
-            };
-            if !existing.iter().any(|b| b.intersects(&shifted)) {
-                offset_x = candidate_x;
+        let frame = project.sheet(self.sheet).map(|s| {
+            let [left, top] = s.top_left();
+            let [w, h] = s.size_mm();
+            Bounds {
+                min: [left + 5.0, top - h + 5.0],
+                max: [left + w - 5.0, top - 5.0],
+            }
+        });
+        let fits_frame = |b: &Bounds| {
+            frame.as_ref().is_none_or(|f| {
+                b.min[0] >= f.min[0]
+                    && b.max[0] <= f.max[0]
+                    && b.min[1] >= f.min[1]
+                    && b.max[1] <= f.max[1]
+            })
+        };
+
+        let mut candidates: Vec<[f64; 2]> = Vec::new();
+        for ring in 1..=6 {
+            let r = f64::from(ring);
+            candidates.push([pitch_x * r, 0.0]);
+            candidates.push([0.0, -pitch_y * r]);
+            candidates.push([pitch_x * r, -pitch_y * r]);
+            candidates.push([-pitch_x * r, 0.0]);
+            candidates.push([0.0, pitch_y * r]);
+            candidates.push([-pitch_x * r, -pitch_y * r]);
+            candidates.push([pitch_x * r, pitch_y * r]);
+            candidates.push([-pitch_x * r, pitch_y * r]);
+        }
+
+        let mut chosen: Option<[f64; 2]> = None;
+        for prefer_in_frame in [true, false] {
+            for &[dx, dy] in &candidates {
+                let shifted = Bounds {
+                    min: [src_bounds.min[0] + dx, src_bounds.min[1] + dy],
+                    max: [src_bounds.max[0] + dx, src_bounds.max[1] + dy],
+                };
+                if prefer_in_frame && !fits_frame(&shifted) {
+                    continue;
+                }
+                if !existing.iter().any(|b| b.intersects(&shifted)) {
+                    chosen = Some([dx, dy]);
+                    break;
+                }
+            }
+            if chosen.is_some() {
                 break;
             }
         }
-        sheet_nm([offset_x, 0.0]).unwrap_or(PointNm::ORIGIN)
+        let offset = chosen.unwrap_or([pitch_x, -pitch_y]);
+        sheet_nm(offset).unwrap_or(PointNm::ORIGIN)
     }
 
     /// Tool card while `Tool::BlockArea` is armed.
