@@ -107,6 +107,38 @@ impl PcbEditor {
         }
     }
 
+    /// Seed value (mm) when the user checks `Own target` in the Tune card:
+    /// prefers the hovered (or last-hovered / selected) net's existing target
+    /// when above its current length, otherwise rounds the net's current length
+    /// up by 2 mm so clicking a track plans a meander instead of rejecting at
+    /// 0 mm. Falls back to 10 mm when no net is known.
+    pub(super) fn seed_own_target(&mut self, project: &Project, revision: u64) -> f64 {
+        let info = self
+            .tune_net(project, revision)
+            .or_else(|| {
+                self.tune
+                    .net_target
+                    .filter(|(r, _)| *r == revision)
+                    .map(|(_, cached)| cached)
+            })
+            .or_else(|| {
+                let net = self
+                    .track
+                    .and_then(|id| project.tracks.iter().find(|t| t.id == id).map(|t| t.net))
+                    .or(self.highlighted)
+                    .or(self.net)?;
+                let graph = self.revision_graph(project, revision);
+                let len = length::signal_length_with(project, &graph, net);
+                let target = length::tune_target_with(project, &graph, net);
+                Some((net, len, target))
+            });
+        match info {
+            Some((_, now, Some((t, _)))) if t > now + meander::LENGTH_TOLERANCE_MM => t,
+            Some((_, now, _)) if now > 0.0 => now.ceil() + 2.0,
+            _ => 10.0,
+        }
+    }
+
     /// The request a click on the hovered segment sends, if there is a
     /// target to tune to.
     fn tune_request(&mut self, project: &Project, revision: u64) -> Option<TuneRequest> {
@@ -368,7 +400,16 @@ impl PcbEditor {
         }
         let mut typed = self.tune.target.is_some();
         if kit::check_row(ui, "Own target", &mut typed) {
-            self.tune.target = typed.then_some(self.tune.target.unwrap_or(0.0));
+            self.tune.target = if typed {
+                Some(
+                    self.tune
+                        .target
+                        .filter(|t| *t > 0.0)
+                        .unwrap_or_else(|| self.seed_own_target(project, revision)),
+                )
+            } else {
+                None
+            };
         }
         if let Some(target) = &mut self.tune.target {
             kit::number_row(ui, "Target", target, "mm", 0.0..=10_000.0);
@@ -407,5 +448,43 @@ impl PcbEditor {
                 self.tune.keys_all = true;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_core::Engine;
+
+    /// GUI-20: Checking `Own target` in the Tune tool must seed `Target` above
+    /// the hovered net's current length (or 10 mm when no net is known) instead
+    /// of 0 mm so clicking a track doesn't immediately reject with
+    /// "already at or past its target".
+    #[test]
+    fn gui20_tune_own_target_seeds_above_hovered_net_length() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let engine = Engine::showcase()?;
+        let project = engine.project();
+        let rev = engine.revision();
+        let mut editor = PcbEditor::default();
+
+        // With no net hovered or selected, fallback is a sensible positive default (10 mm), never 0.
+        assert_eq!(editor.seed_own_target(project, rev), 10.0);
+
+        // Hover a routed track: seed must exceed its current net length by > LENGTH_TOLERANCE_MM.
+        let track = project.tracks.first().ok_or("showcase has tracks")?;
+        editor.tune.hover = Some(track.id);
+        let (_, length_now, _) = editor
+            .tune_net(project, rev)
+            .ok_or("hovered track must resolve its net length")?;
+        assert!(length_now > 0.0);
+        // Simulate pointer moving off the track onto the right panel before clicking `Own target`.
+        editor.tune.hover = None;
+        let seeded = editor.seed_own_target(project, rev);
+        assert!(
+            seeded > length_now + meander::LENGTH_TOLERANCE_MM,
+            "seeded target ({seeded} mm) must exceed current length ({length_now} mm)"
+        );
+        Ok(())
     }
 }

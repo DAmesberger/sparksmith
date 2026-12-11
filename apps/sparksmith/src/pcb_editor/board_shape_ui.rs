@@ -349,6 +349,12 @@ impl PcbEditor {
         }
     }
 
+    /// Whether Board Shape sketch mode is currently open.
+    #[cfg(test)]
+    pub fn shape_active(&self) -> bool {
+        self.shape.active
+    }
+
     /// Open the Board shape mode; a rectangular board is first turned
     /// into its sketch (`board.start_sketch`, one undo step).
     pub(super) fn enter_shape(&mut self, engine: &Engine) -> Option<Operation> {
@@ -558,32 +564,35 @@ impl PcbEditor {
             .interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.hover_pos()));
         let cursor = pointer.map(|p| view.world(p));
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        let text_focused = ui.ctx().text_edit_focused();
+        let popup = ui.ctx().any_popup_open();
         let mut operation = None;
         let mut refused = None;
         // Enter, a double-click on the last point or a right-click ends a
         // spline (Solidcraft's spline tools).
         let mut finish = false;
-        if response.hovered() && !typing {
+        // Dispatch Board Shape hotkeys whenever no text field or popup is open,
+        // even when the pointer rests over the ribbon (matching GUI-5).
+        if ui.is_enabled() && !text_focused && !popup {
             let ctx = ui.ctx().clone();
-            if crate::keys::pressed(&ctx, "shape.cancel") {
+            if crate::keys::pressed_focused(&ctx, "shape.cancel") {
                 self.shape.escape();
             }
-            finish = crate::keys::pressed(&ctx, "shape.finish");
-            let delete = crate::keys::pressed(&ctx, "shape.delete");
+            finish = crate::keys::pressed_focused(&ctx, "shape.finish");
+            let delete = crate::keys::pressed_focused(&ctx, "shape.delete");
             // Backspace (or Delete) takes back the spline's last point.
             if delete && self.shape.tool == ShapeTool::Spline {
                 self.shape.gesture.pending.pop();
             }
             for tool in ShapeTool::ALL {
-                if crate::keys::pressed_tool(&ctx, "shape", tool.id()) {
+                if crate::keys::pressed_tool_focused(&ctx, "shape", tool.id()) {
                     let _ = self.shape_tool(tool.id(), engine);
                 }
             }
-            if crate::keys::pressed_tool(&ctx, "shape", shape::CONSTRAINTS_TOOL) {
+            if crate::keys::pressed_tool_focused(&ctx, "shape", shape::CONSTRAINTS_TOOL) {
                 let _ = self.shape_tool(shape::CONSTRAINTS_TOOL, engine);
             }
-            if crate::keys::pressed(&ctx, "shape.construction") {
+            if crate::keys::pressed_focused(&ctx, "shape.construction") {
                 self.shape.options.construction = !self.shape.options.construction;
             }
             if delete && self.shape.tool == ShapeTool::Select {

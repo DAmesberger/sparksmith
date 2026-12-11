@@ -1200,9 +1200,11 @@ pub fn column_card<R>(
     let shown = host
         .area(egui::Id::unique(id))
         .fixed_pos(rect.min)
+        .constrain(false)
         .movable(false)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
             frame
                 .show(ui, |ui| {
                     ui.set_min_size(inner);

@@ -797,6 +797,10 @@ pub(super) struct ProjectSyncWindow {
     community_projects: Vec<SyncPublicProjectRow>,
     /// Whether Hub lists have been requested at least once.
     hub_loaded: bool,
+    /// Whether at least one Hub refresh completed (succeeded or failed).
+    hub_checked: bool,
+    /// Human-readable status of the most recent Hub refresh.
+    hub_status: Option<String>,
     /// Last Hub browsing error (offline/network degradation note).
     hub_error: Option<String>,
     /// Active background Hub list/open/remix job.
@@ -1291,10 +1295,16 @@ impl App {
             });
 
             if let Some((label, _)) = &self.project_sync.job {
-                kit::note(ui, label);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    kit::note(ui, label);
+                });
             }
             if let Some((label, _)) = &self.project_sync.hub_job {
-                kit::note(ui, label);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    kit::note(ui, label);
+                });
             }
             if let Some(err) = &self.project_sync.error {
                 kit::refusal_wrapped(ui, err);
@@ -1371,15 +1381,38 @@ impl App {
                             want_hub_refresh = true;
                         }
                         kit::actions(ui, |ui| {
-                            if ui_kit::button(ui, "Refresh Hub", Button::Enabled(!hub_busy)).clicked() {
+                            let refresh_label = if hub_busy {
+                                "Refreshing…"
+                            } else {
+                                "Refresh Hub"
+                            };
+                            if ui_kit::button(ui, refresh_label, Button::Enabled(!hub_busy)).clicked()
+                            {
                                 want_hub_refresh = true;
                             }
                         });
                         if self.project_sync.community_projects.is_empty() {
-                            kit::note(
-                                ui,
-                                "No community boards loaded yet. Community browsing works offline-safely and requires no account.",
-                            );
+                            if hub_busy {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    kit::note(ui, "Fetching community boards from Sparksmith Hub…");
+                                });
+                            } else if self.project_sync.hub_error.is_some() {
+                                kit::note(
+                                    ui,
+                                    "Could not load community boards. Check the error above and click Refresh Hub to retry.",
+                                );
+                            } else if self.project_sync.hub_checked {
+                                let msg = self.project_sync.hub_status.as_deref().unwrap_or(
+                                    "Connected to Sparksmith Hub — no public community boards are published yet.",
+                                );
+                                kit::note(ui, msg);
+                            } else {
+                                kit::note(
+                                    ui,
+                                    "No community boards loaded yet. Click Refresh Hub to fetch public boards (no account required).",
+                                );
+                            }
                         } else {
                             for row in &self.project_sync.community_projects {
                                 let slug = format!(
@@ -1949,7 +1982,7 @@ impl App {
             return;
         }
         if want_init_e2ee_key {
-            self.initialize_local_e2ee_key(&registry_url);
+            let _ = self.initialize_local_e2ee_key(&registry_url);
             return;
         }
         if let Some((sha, env)) = want_compare_rev
@@ -2053,36 +2086,49 @@ impl App {
 
     /// Generate a fresh X25519 E2EE keypair, save it strictly in the OS
     /// keychain, publish its public key to Hub if signed in, and display the
-    /// copy-once Recovery Key modal.
-    pub(super) fn initialize_local_e2ee_key(&mut self, registry_url: &str) {
-        match AccountKeypair::generate() {
-            Ok(kp) => {
-                if let Err(err) = keychain_store_keypair(registry_url, &kp) {
-                    self.project_sync.error =
-                        Some(format!("Could not store E2EE key in OS keychain: {err}"));
-                    return;
-                }
-                let rk = kp.export_recovery_key();
-                let modal = RecoveryKeyModal {
-                    fingerprint: kp.fingerprint(),
-                    phrase_24_words: rk.to_phrase(),
-                    hex_key: rk.to_hex_key(),
-                    copied_note: None,
-                };
-                self.project_sync.show_recovery_modal(modal);
-                // Publish X25519 public key to Hub in background (best effort).
-                let url = registry_url.to_owned();
-                let wire = kp.to_wire_public_keys(None);
-                std::thread::spawn(move || {
-                    if let Some(client) = HubE2eeClient::from_keychain_optional(&url) {
-                        let _ = client.put_account_keys(&wire);
-                    }
-                });
-            }
-            Err(err) => {
-                self.project_sync.error = Some(format!("Could not generate E2EE keypair: {err}"));
-            }
+    /// copy-once Recovery Key modal. Returns the keypair's short fingerprint on
+    /// success, or an actionable error message when generation or OS keychain
+    /// persistence fails.
+    pub(super) fn initialize_local_e2ee_key(&mut self, registry_url: &str) -> Result<String, String> {
+        self.initialize_local_e2ee_key_with(registry_url, |url, kp| {
+            keychain_store_keypair(url, kp).map_err(|e| e.to_string())
+        })
+    }
+
+    pub(super) fn initialize_local_e2ee_key_with(
+        &mut self,
+        registry_url: &str,
+        store: impl FnOnce(&str, &AccountKeypair) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let kp = AccountKeypair::generate().map_err(|err| {
+            let msg = format!("Could not generate E2EE keypair: {err}");
+            self.project_sync.error = Some(msg.clone());
+            msg
+        })?;
+        if let Err(err) = store(registry_url, &kp) {
+            let msg = format!("Could not store E2EE key in OS keychain: {err}");
+            self.project_sync.error = Some(msg.clone());
+            return Err(msg);
         }
+        let fingerprint = kp.fingerprint();
+        let rk = kp.export_recovery_key();
+        let modal = RecoveryKeyModal {
+            fingerprint: fingerprint.clone(),
+            phrase_24_words: rk.to_phrase(),
+            hex_key: rk.to_hex_key(),
+            copied_note: None,
+        };
+        self.project_sync.error = None;
+        self.project_sync.show_recovery_modal(modal);
+        // Publish X25519 public key to Hub in background (best effort).
+        let url = registry_url.to_owned();
+        let wire = kp.to_wire_public_keys(None);
+        std::thread::spawn(move || {
+            if let Some(client) = HubE2eeClient::from_keychain_optional(&url) {
+                let _ = client.put_account_keys(&wire);
+            }
+        });
+        Ok(fingerprint)
     }
 
     /// Copy-once Recovery Key modal displayed when E2EE keys are initialized.
@@ -2090,13 +2136,15 @@ impl App {
         let Some(mut modal) = self.project_sync.recovery_modal.clone() else {
             return;
         };
+        let modal_id = egui::Id::unique("app-e2ee-recovery-key");
         let mut keep_open = true;
         let closed = ui_kit::Window::new(
-            egui::Id::unique("app-e2ee-recovery-key"),
+            modal_id,
             "export",
             "Save Your E2EE Recovery Key (Shown Once)",
         )
         .show_body(ctx, |ui| {
+            ctx.move_to_top(ui.layer_id());
             kit::refusal_wrapped(
                 ui,
                 "Save this Recovery Key offline now. Sparksmith Hub is Zero-Knowledge and cannot recover your private encrypted boards if you lose this key.",
@@ -2161,6 +2209,7 @@ impl App {
         let wake = ctx.clone();
         self.project_sync.hub_loaded = true;
         self.project_sync.hub_error = None;
+        self.project_sync.hub_status = None;
         self.project_sync.hub_job = Some(("Loading Sparksmith Hub projects…".into(), rx));
         std::thread::spawn(move || {
             let mut my_projects = Vec::new();
@@ -2710,82 +2759,115 @@ impl App {
             }
         }
 
-        if let Some((_, rx)) = &self.project_sync.hub_job
-            && let Ok(done) = rx.try_recv()
-        {
-            self.project_sync.hub_job = None;
-            match done {
-                HubJobDone::Loaded {
-                    my_projects,
-                    community_projects,
-                    error,
-                } => {
-                    self.project_sync.my_projects = my_projects;
-                    let for_previews = community_projects.clone();
-                    self.project_sync.community_projects = community_projects;
-                    self.project_sync.hub_error = error;
-                    self.start_hub_previews(ctx, for_previews);
-                }
-                HubJobDone::OpenedProject { label, path } => {
-                    self.project_sync.close();
-                    self.files.request(crate::file_ui::Action::OpenPath(path));
-                    if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
-                        match jump.view.as_deref() {
-                            Some("schematic") => self
-                                .window()
-                                .show_workspace(crate::shell::Workspace::Schematic),
-                            Some("layout") | Some("3d") => {
-                                self.window().show_workspace(crate::shell::Workspace::Pcb);
+        if let Some((_, rx)) = &self.project_sync.hub_job {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.project_sync.hub_job = None;
+                    match done {
+                        HubJobDone::Loaded {
+                            my_projects,
+                            community_projects,
+                            error,
+                        } => {
+                            self.project_sync.hub_checked = true;
+                            self.project_sync.my_projects = my_projects;
+                            let count = community_projects.len();
+                            let for_previews = community_projects.clone();
+                            self.project_sync.community_projects = community_projects;
+                            self.project_sync.hub_error = error.clone();
+                            let registry_url = self.sources.registry_setting().url;
+                            let host = registry_url
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .trim_end_matches('/');
+                            self.project_sync.hub_status = if error.is_none() {
+                                Some(if count == 0 {
+                                    format!(
+                                        "Connected to {host} — no public community boards are published yet."
+                                    )
+                                } else {
+                                    let noun = if count == 1 { "board" } else { "boards" };
+                                    format!("Loaded {count} community {noun} from {host}.")
+                                })
+                            } else {
+                                None
+                            };
+                            self.start_hub_previews(ctx, for_previews);
+                        }
+                        HubJobDone::OpenedProject { label, path } => {
+                            self.project_sync.close();
+                            self.files.request(crate::file_ui::Action::OpenPath(path));
+                            if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
+                                match jump.view.as_deref() {
+                                    Some("schematic") => self
+                                        .window()
+                                        .show_workspace(crate::shell::Workspace::Schematic),
+                                    Some("layout") | Some("3d") => {
+                                        self.window().show_workspace(crate::shell::Workspace::Pcb);
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(note_id) = jump.note {
+                                    self.project_sync.review_state.selected_note_id = Some(note_id);
+                                    review_pins_ui::focus_canvas_note(note_id);
+                                }
+                                let mut detail = Vec::new();
+                                if let Some(id) = jump.note {
+                                    detail.push(format!("note #{id}"));
+                                }
+                                if let Some(refdes) = jump.refdes {
+                                    detail.push(refdes);
+                                }
+                                if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
+                                    detail.push(format!(
+                                        "({:.2}, {:.2}) mm",
+                                        x as f64 / 1_000_000.0,
+                                        y as f64 / 1_000_000.0
+                                    ));
+                                }
+                                let suffix = if detail.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", detail.join(" · "))
+                                };
+                                self.say(
+                                    Level::Ok,
+                                    format!("Opened {label} from Sparksmith Hub{suffix}"),
+                                );
+                            } else {
+                                self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
                             }
-                            _ => {}
                         }
-                        if let Some(note_id) = jump.note {
-                            self.project_sync.review_state.selected_note_id = Some(note_id);
-                            review_pins_ui::focus_canvas_note(note_id);
+                        HubJobDone::Remixed(downloaded) => {
+                            let slug = format!(
+                                "{}/{}",
+                                downloaded.remix_of.project.publisher.as_str(),
+                                downloaded.remix_of.project.project.as_str()
+                            );
+                            self.project_sync.close();
+                            self.files
+                                .request(crate::file_ui::Action::OpenPath(downloaded.path));
+                            self.say(
+                                Level::Ok,
+                                format!(
+                                    "Remixed {slug}. Your first sync will credit the original board."
+                                ),
+                            );
                         }
-                        let mut detail = Vec::new();
-                        if let Some(id) = jump.note {
-                            detail.push(format!("note #{id}"));
+                        HubJobDone::Failed(why) => {
+                            self.project_sync.hub_checked = true;
+                            self.project_sync.hub_status = None;
+                            self.project_sync.hub_error = Some(why);
                         }
-                        if let Some(refdes) = jump.refdes {
-                            detail.push(refdes);
-                        }
-                        if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
-                            detail.push(format!(
-                                "({:.2}, {:.2}) mm",
-                                x as f64 / 1_000_000.0,
-                                y as f64 / 1_000_000.0
-                            ));
-                        }
-                        let suffix = if detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", detail.join(" · "))
-                        };
-                        self.say(
-                            Level::Ok,
-                            format!("Opened {label} from Sparksmith Hub{suffix}"),
-                        );
-                    } else {
-                        self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
                     }
                 }
-                HubJobDone::Remixed(downloaded) => {
-                    let slug = format!(
-                        "{}/{}",
-                        downloaded.remix_of.project.publisher.as_str(),
-                        downloaded.remix_of.project.project.as_str()
-                    );
-                    self.project_sync.close();
-                    self.files
-                        .request(crate::file_ui::Action::OpenPath(downloaded.path));
-                    self.say(
-                        Level::Ok,
-                        format!("Remixed {slug}. Your first sync will credit the original board."),
-                    );
-                }
-                HubJobDone::Failed(why) => {
-                    self.project_sync.hub_error = Some(why);
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.project_sync.hub_job = None;
+                    self.project_sync.hub_checked = true;
+                    self.project_sync.hub_status = None;
+                    self.project_sync.hub_error =
+                        Some("Hub refresh stopped unexpectedly. Click Refresh Hub to retry.".into());
                 }
             }
         }
@@ -4158,6 +4240,123 @@ mod tests {
         ax.settle();
         assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
         assert!(ax.find(Role::Button, "Live · Owner · 2").is_err());
+        Ok(())
+    }
+
+    /// GUI-15: `Initialize E2EE Key…` must propagate OS keychain storage
+    /// failures cleanly without showing false success or opening the Recovery
+    /// Key dialog, and must only open the dialog + return fingerprint on real
+    /// storage success.
+    #[test]
+    fn gui15_e2ee_key_init_propagates_error_and_opens_modal_only_on_success() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let url = "https://hub.sparksmith.test";
+
+        // 1. Simulated OS keychain failure: returns Err, no recovery modal, error recorded.
+        let failed = ax
+            .app
+            .initialize_local_e2ee_key_with(url, |_, _| Err("libsecret daemon unavailable".into()));
+        let err = failed.err().ok_or("expected Err when keychain store fails")?;
+        assert!(
+            err.contains("libsecret daemon unavailable"),
+            "must propagate keychain failure detail: {err}"
+        );
+        assert!(
+            ax.app.project_sync.recovery_modal.is_none(),
+            "recovery key modal must NOT open when keychain storage failed"
+        );
+        assert!(
+            ax.app
+                .project_sync
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("libsecret daemon unavailable")),
+            "error must be stored for visibility"
+        );
+
+        // 2. Simulated OS keychain success: returns Ok(fingerprint), clears error, opens modal.
+        let fp = ax
+            .app
+            .initialize_local_e2ee_key_with(url, |_, _| Ok(()))
+            .map_err(|e| format!("expected Ok on keychain success: {e}"))?;
+        assert!(!fp.is_empty());
+        assert!(ax.app.project_sync.error.is_none());
+        let modal = ax
+            .app
+            .project_sync
+            .recovery_modal
+            .as_ref()
+            .ok_or("recovery key modal must open on success")?;
+        assert_eq!(modal.fingerprint, fp);
+        Ok(())
+    }
+
+    /// GUI-14: `Sparksmith Hub › Browse Hub › Refresh Hub` must show clear
+    /// loading feedback while fetching, an explicit connected-empty status
+    /// when the Hub returns 0 public boards, and an actionable error message
+    /// when fetching fails (never stuck at "No community boards loaded yet").
+    #[test]
+    fn gui14_browse_hub_surfaces_loading_empty_and_error_feedback() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(false);
+        ax.app.project_sync.open = true;
+        ax.app.project_sync.tab = SyncTab::BrowseHub;
+
+        // 1. Loading state: active hub_job shows Fetching/Refreshing feedback.
+        let (tx, rx) = mpsc::channel();
+        ax.app.project_sync.hub_loaded = true;
+        ax.app.project_sync.hub_job = Some(("Loading Sparksmith Hub projects…".into(), rx));
+        ax.settle();
+        assert!(
+            ax.texts
+                .iter()
+                .any(|t| t.contains("Fetching community boards")),
+            "expected loading indicator while fetching: {:?}",
+            ax.texts
+        );
+        assert!(
+            ax.has(Role::Button, "Refreshing…"),
+            "expected Refreshing… button while busy"
+        );
+
+        // 2. Completed with 0 community boards & no error: must NOT stay at "No community boards loaded yet".
+        tx.send(HubJobDone::Loaded {
+            my_projects: Vec::new(),
+            community_projects: Vec::new(),
+            error: None,
+        })?;
+        ax.settle();
+        assert!(
+            ax.texts
+                .iter()
+                .any(|t| t.contains("no public community boards are published yet")),
+            "expected explicit connected-empty status: {:?}",
+            ax.texts
+        );
+        assert!(
+            !ax.texts
+                .iter()
+                .any(|t| t.contains("No community boards loaded yet")),
+            "must not stay stuck on 'No community boards loaded yet': {:?}",
+            ax.texts
+        );
+
+        // 3. Completed with an error: must surface the actionable error clearly.
+        let (tx2, rx2) = mpsc::channel();
+        ax.app.project_sync.hub_job = Some(("Loading Sparksmith Hub projects…".into(), rx2));
+        tx2.send(HubJobDone::Loaded {
+            my_projects: Vec::new(),
+            community_projects: Vec::new(),
+            error: Some("Hub returned HTTP 503 Service Unavailable".into()),
+        })?;
+        ax.settle();
+        assert!(
+            ax.texts
+                .iter()
+                .any(|t| t.contains("HTTP 503 Service Unavailable")),
+            "expected actionable error message: {:?}",
+            ax.texts
+        );
         Ok(())
     }
 }

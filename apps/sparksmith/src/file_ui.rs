@@ -343,6 +343,7 @@ enum Job {
 enum Event {
     Startup(Outcome<recovery::Listing>),
     Picked(Ticket, Kind, Option<PathBuf>),
+    PickerUnavailable(Ticket, Kind),
     Read(
         Ticket,
         PathBuf,
@@ -1410,8 +1411,16 @@ impl FileUi {
         };
         let events = self.event_sender.clone();
         std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let started = std::time::Instant::now();
             let picked = pollster::block_on(future).map(|handle| handle.path().to_path_buf());
-            let _ = events.send(Event::Picked(ticket, kind, picked));
+            if picked.is_none()
+                && cfg!(target_os = "linux")
+                && started.elapsed() < Duration::from_millis(200)
+            {
+                let _ = events.send(Event::PickerUnavailable(ticket, kind));
+            } else {
+                let _ = events.send(Event::Picked(ticket, kind, picked));
+            }
         }));
     }
     /// Pick a KiCad project, board, or schematic file to import
@@ -1621,6 +1630,23 @@ impl FileUi {
                 }
                 Err(error) => self.status = Some((Level::Error, error)),
             },
+            Event::PickerUnavailable(ticket, kind) => {
+                if !self
+                    .controller
+                    .flight
+                    .as_ref()
+                    .is_some_and(|f| f.ticket == ticket && f.kind == kind)
+                {
+                    return;
+                }
+                self.controller.cancel(&ticket, kind);
+                self.captured = None;
+                self.status = Some((
+                    Level::Warning,
+                    "System file picker is unavailable (no desktop portal). Pass a file path on the command line or enter paths directly in dialogs."
+                        .into(),
+                ));
+            }
             Event::Picked(ticket, kind, path) => {
                 if !self
                     .controller

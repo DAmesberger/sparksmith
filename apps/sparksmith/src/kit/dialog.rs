@@ -207,7 +207,7 @@ pub(crate) fn keyboard(ctx: &egui::Context, primary: bool) -> Option<DialogActio
 
 /// The 40 pt dialog header: icon, title cut to one line, kind chip and a
 /// close button. Returns whether close was clicked.
-fn header(ui: &mut Ui, icon: &str, title: &str, kind: &str) -> bool {
+pub(super) fn header(ui: &mut Ui, icon: &str, title: &str, kind: &str) -> bool {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width().max(0.0), DIALOG_HEADER_HEIGHT),

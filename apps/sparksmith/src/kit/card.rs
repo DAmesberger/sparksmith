@@ -137,6 +137,14 @@ pub fn issues_least_height() -> f32 {
     ISSUES_BAR_HEIGHT + 2.0 * band + ISSUES_ROWS * t.control_height
 }
 
+/// Minimum height an expanded Issues card needs so its bar, toolbar and
+/// footer stay inside its allocated slot without clipping a docked dialog above.
+fn issues_expanded_min_height() -> f32 {
+    let t = Tokens::get();
+    let band = t.control_height + 2.0 * t.space_4;
+    ISSUES_BAR_HEIGHT + 2.0 * band
+}
+
 /// Split the column: collapsed, Issues is a [`ISSUES_BAR_HEIGHT`] bar at the
 /// bottom and the subject has the rest. Expanded, Issues takes only the
 /// height its content uses and the subject the rest, but the subject
@@ -145,7 +153,8 @@ pub fn issues_least_height() -> f32 {
 /// column the subject gives way first to [`issues_least_height`] (down to
 /// a third of the column), so the Issues list still shows rows beside a
 /// tall card (E2E run 9, 1024 × 560). A docked dialog
-/// keeps the height it asks for, so its form shows without scrolling;
+/// keeps the height it asks for (up to what leaves an expanded Issues drawer
+/// its bar and toolbar so the drawer never overlaps the dialog's footer);
 /// Issues gets the rest. The Issues bar
 /// always keeps its full height, however short the column; the subject
 /// gives way first.
@@ -158,7 +167,11 @@ pub fn column(rect: Rect, issues_expanded: bool, wants: Wants) -> Column {
         let usable = |h: Option<f32>| h.filter(|h| h.is_finite() && *h >= 0.0);
         let issues = usable(wants.issues).unwrap_or(f32::INFINITY).max(bar);
         let keep = match usable(wants.dialog) {
-            Some(dialog) => dialog,
+            Some(dialog) => {
+                let min_issues = issues_expanded_min_height().min(issues).max(bar);
+                let dialog_room = (height - gap() - min_issues).max(0.0).min(room);
+                dialog.min(dialog_room)
+            }
             None => usable(wants.subject)
                 .unwrap_or(f32::INFINITY)
                 .min(subject_rows_height())
@@ -238,12 +251,41 @@ fn reset_scroll(ui: &Ui, key: egui::Id, subject: egui::Id) -> bool {
 pub fn card<R>(
     ui: &mut Ui,
     inspector: &Inspector,
-    mut content: impl FnMut(&mut Ui, Region) -> Option<R>,
+    content: impl FnMut(&mut Ui, Region) -> Option<R>,
 ) -> CardResponse<R> {
+    card_inner(ui, inspector, false, content).0
+}
+
+/// Draw a closable docked card (such as Net classes, High speed, or Assembly
+/// variants) with the same top-right `×` close button and `Escape` dismissal
+/// as [`super::dialog::DialogPanel`]. Returns `(response, dismissed)`.
+pub fn closable_card<R>(
+    ui: &mut Ui,
+    inspector: &Inspector,
+    content: impl FnMut(&mut Ui, Region) -> Option<R>,
+) -> (CardResponse<R>, bool) {
+    card_inner(ui, inspector, true, content)
+}
+
+fn card_inner<R>(
+    ui: &mut Ui,
+    inspector: &Inspector,
+    closable: bool,
+    mut content: impl FnMut(&mut Ui, Region) -> Option<R>,
+) -> (CardResponse<R>, bool) {
     let t = Tokens::get();
+    let typing_id = inspector.subject.with("closable_typing");
+    let popup_id = inspector.subject.with("closable_popup");
+    let typing = closable && ui.data(|d| d.get_temp::<bool>(typing_id)).unwrap_or(false);
+    let popup = closable && ui.data(|d| d.get_temp::<bool>(popup_id)).unwrap_or(false);
     let top = ui.max_rect().top();
     let header = &inspector.header;
-    super::inspector_header(ui, header.icon, &header.title, header.kind);
+    let closed = if closable {
+        super::dialog::header(ui, header.icon, &header.title, header.kind)
+    } else {
+        super::inspector_header(ui, header.icon, &header.title, header.kind);
+        false
+    };
     let slot_height = t.control_height + ui.spacing().item_spacing.y;
     let footer_height = if inspector.footer { FOOTER_HEIGHT } else { 0.0 };
     let body_height = (ui.available_height() - slot_height - footer_height).max(0.0);
@@ -302,11 +344,26 @@ pub fn card<R>(
         super::form(&mut child, |ui| footer = content(ui, Region::Footer));
         output = output.or(footer);
     }
-    CardResponse {
-        output,
-        show_issues,
-        whole: slot.whole,
+    let escaped = closable
+        && !closed
+        && !typing
+        && !popup
+        && ui.is_enabled()
+        && super::dialog::keyboard(ui.ctx(), false) == Some(super::dialog::DialogAction::Cancel);
+    if closable {
+        let text_focused = ui.ctx().text_edit_focused();
+        ui.data_mut(|d| d.insert_temp(typing_id, text_focused));
+        let open_popup = ui.ctx().any_popup_open();
+        ui.data_mut(|d| d.insert_temp(popup_id, open_popup));
     }
+    (
+        CardResponse {
+            output,
+            show_issues,
+            whole: slot.whole,
+        },
+        closed || escaped,
+    )
 }
 
 #[cfg(test)]
@@ -516,5 +573,32 @@ mod tests {
             whole: false,
         };
         assert!(!slot.is_empty());
+    }
+
+    /// GUI-16: Even when Issues is manually expanded beside a tall docked
+    /// dialog like Production files, the dialog yields enough room for the
+    /// expanded Issues drawer so Issues never overflows upward onto the
+    /// dialog's Cancel/Export footer.
+    #[test]
+    fn gui16_expanded_issues_never_overlaps_tall_docked_dialog() {
+        let rect = column_rect(830.0);
+        let c = column(
+            rect,
+            true,
+            Wants {
+                subject: None,
+                issues: Some(420.0),
+                dialog: Some(796.0),
+            },
+        );
+        assert!(
+            c.issues.height() >= issues_expanded_min_height() - 1e-3,
+            "expanded issues must keep at least its bar+toolbar height: {c:?}"
+        );
+        assert!(
+            c.subject.bottom() + gap() <= c.issues.top() + 1e-3,
+            "dialog and issues must not overlap: {c:?}"
+        );
+        assert_eq!(c.issues.bottom(), rect.bottom());
     }
 }

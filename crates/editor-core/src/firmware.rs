@@ -172,7 +172,11 @@ pub fn from_pin_report(project: &Project, report: &PinReport) -> Result<PinConfi
     let mut pins = Vec::new();
     // Active roles by peripheral, from the pins that take them.
     let mut active: BTreeMap<ResourceId, BTreeSet<RoleId>> = BTreeMap::new();
-    for pin in report.pins.iter().filter(|p| configurable(p)) {
+    for pin in report
+        .pins
+        .iter()
+        .filter(|p| !instance.no_connect.contains(&p.terminal) && configurable(p))
+    {
         let Some(function) = pin.function.as_ref() else {
             continue;
         };
@@ -525,6 +529,40 @@ mod tests {
         assert_eq!(serde_json::from_str::<PinConfigReport>(&text)?, ir);
         let schema = schema();
         assert!(schema["properties"]["format"].is_object(), "{schema}");
+        Ok(())
+    }
+
+    /// GUI-18: Terminals explicitly marked `no_connect` on the instance are
+    /// excluded from the firmware IR so an unused fixed-function pin (such as
+    /// ESP32-S31's USB_OTG_HS `USB_DP`) never collides with an active GPIO net
+    /// named `USB_DP`.
+    #[test]
+    fn gui18_no_connect_pins_are_excluded_from_firmware_ir_and_conflicts() -> Fallible<()> {
+        let (mut project, instance) = project()?;
+        if let Some(inst) = project.instances.iter_mut().find(|i| i.id == instance) {
+            inst.no_connect.insert(TerminalId(355));
+        }
+        let unused_usb = pin(355, "USB_DP", Some(uart("usb_otg_hs_dp", 1, "tx", "ANALOG")));
+        let mut active_usb = pin(364, "IO34", Some(function("usb_serial_jtag_dp")));
+        active_usb.net_name = Some("USB_DP".into());
+        let report = PinReport {
+            instance,
+            designator: "U1".into(),
+            pins: vec![unused_usb, active_usb],
+        };
+        let ir = from_pin_report(&project, &report)?;
+        assert!(
+            ir.name_conflicts.is_empty(),
+            "no_connect pin must not collide with active net: {:?}",
+            ir.name_conflicts
+        );
+        assert_eq!(ir.pins.len(), 1);
+        assert_eq!(ir.pins[0].terminal, TerminalId(364));
+        assert_eq!(ir.pins[0].firmware_name, "USB_DP");
+        assert!(
+            ir.peripherals.is_empty(),
+            "peripheral on no_connect pin must not be marked active"
+        );
         Ok(())
     }
 }

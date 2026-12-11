@@ -620,6 +620,15 @@ impl App {
     /// whole slot: its Properties card, a tool card, a docked dialog or a
     /// docked review.
     fn column(&mut self, ctx: &egui::Context, rect: Rect) {
+        let dialog_open = self.workspace == Workspace::Pcb
+            && matches!(
+                self.pcb.subject(),
+                kit::card::Subject::Dialog | kit::card::Subject::Review
+            );
+        if dialog_open && !self.dialog_was_open && self.issues.expanded() {
+            self.issues.collapse();
+        }
+        self.dialog_was_open = dialog_open;
         let wants = kit::card::wants(ctx, 2.0 * f32::from(shell::COLUMN_CARD_INSET));
         let column = kit::card::column(rect, self.issues.expanded(), wants);
         if self.help.open {

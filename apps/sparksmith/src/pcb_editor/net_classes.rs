@@ -320,7 +320,7 @@ impl PcbEditor {
         };
         let mut close = false;
         let mut highlight = None;
-        let response = kit::card::card(ui, &inspector, |ui, region| match region {
+        let (response, dismissed) = kit::card::closable_card(ui, &inspector, |ui, region| match region {
             kit::card::Region::Body => {
                 let (operation, lit) =
                     net_classes_body(ui, project, &mut card, engine.check_settings());
@@ -333,6 +333,7 @@ impl PcbEditor {
                 operation
             }
         });
+        close |= dismissed;
         if let Some(net) = highlight {
             self.net = Some(net);
             self.highlighted = Some(net);

@@ -162,6 +162,8 @@ pub struct App {
     system_fonts: bool,
     /// The Issues card, canvas badge and pill, and their cached answers.
     issues: crate::issues::Surface,
+    /// Whether a docked dialog/review was open in the right column last frame.
+    dialog_was_open: bool,
     /// The engine revision a toast's Undo would undo; Undo is withdrawn
     /// once another step follows.
     undo_revision: Option<u64>,
@@ -481,6 +483,7 @@ impl App {
             ai_balance_loaded_for: None,
             system_fonts: false,
             issues: crate::issues::Surface::with_reports(reports),
+            dialog_was_open: false,
             undo_revision: None,
             history_toast: None,
             browser: chrome::BrowserMode::Auto,
@@ -1950,6 +1953,7 @@ impl App {
             sources,
             live,
             issues,
+            dialog_was_open,
             browser_component,
             browser_menu,
             pending_import,
@@ -2032,6 +2036,7 @@ impl App {
         scene.document_opened();
         schematic.document_opened(engine.project());
         issues.document_opened();
+        *dialog_was_open = false;
         live.document_opened();
         part_publish.reset();
         firmware_export.reset();

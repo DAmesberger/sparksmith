@@ -538,8 +538,36 @@ pub fn choice_row<T: PartialEq + Clone>(
 }
 
 /// A checkbox in the control column, aligned with the rows above.
+/// Wraps long labels cleanly across multiple lines so text never truncates
+/// mid-word at default form/window widths.
 pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
-    row(ui, "", |ui| ui.checkbox(value, label).changed())
+    let t = Tokens::get();
+    let width = ui.available_width().max(0.0);
+    let label_width = label_column(width);
+    let control_left = (label_width + t.space_8).min(width);
+    let control_width = (width - control_left).max(1.0);
+    let spacing = ui.spacing();
+    let icon_and_gap = spacing.icon_width + spacing.icon_spacing;
+    let text_width = (control_width - icon_and_gap).max(1.0);
+    let font = egui::FontId::proportional(t.font_label);
+    let galley = super::text::wrapped(ui, label, font, t.form_ink, text_width, 3);
+    let height = (galley.size().y + 2.0 * t.space_4).max(t.control_height);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let control_rect = egui::Rect::from_min_max(
+        egui::pos2((rect.left() + control_left).min(rect.right()), rect.top()),
+        rect.max,
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt(label)
+            .max_rect(control_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.checkbox(value, label).changed()
+        },
+    )
+    .inner
 }
 
 /// A checkbox row from the left edge, for a list of checkboxes alone (a

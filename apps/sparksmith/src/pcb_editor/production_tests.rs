@@ -1740,3 +1740,50 @@ fn panelization_section_suggests_applies_clears_and_requests_firmware_export() -
     assert!(!editor.take_firmware_export_requested(), "flag taken once");
     Ok(())
 }
+
+/// GUI-19: Saved projects auto-default `Save to` to `<project-dir>/<stem>-production`
+/// on first open, and when the native `rfd` picker is unavailable (returns None
+/// immediately or disconnects), an inline hint appears while the editable path
+/// remains usable.
+#[test]
+fn gui19_saved_project_defaults_production_folder_and_surfaces_picker_fallback() -> TestResult {
+    let engine = Engine::showcase()?;
+    let ctx = context();
+    let tmp = tempfile::tempdir()?;
+    let saved_file = tmp.path().join("esp32.sparksmith");
+    let mut editor = PcbEditor {
+        project_path: Some(saved_file),
+        ..PcbEditor::default()
+    };
+    editor.open_production_in(None);
+    let d = dialog(&mut editor)?;
+    assert_eq!(
+        d.location.as_deref(),
+        Some(tmp.path()),
+        "saved project must auto-default production folder to its parent directory"
+    );
+    assert_eq!(
+        d.output("esp32").as_deref(),
+        Some(tmp.path().join("esp32-production").as_path())
+    );
+
+    // Simulate an unavailable OS file picker (disconnected receiver / instant None).
+    let (sender, receiver) = std::sync::mpsc::channel::<Option<PathBuf>>();
+    drop(sender);
+    dialog(&mut editor)?.picking = Some(receiver);
+    let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
+    let note = dialog(&mut editor)?.picker_note.clone();
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.contains("picker is unavailable")),
+        "expected inline picker unavailable hint: {note:?}"
+    );
+    assert!(
+        texts(&output)
+            .iter()
+            .any(|t| t.contains("picker is unavailable")),
+        "picker unavailable hint must render inline: {:?}",
+        texts(&output)
+    );
+    Ok(())
+}
