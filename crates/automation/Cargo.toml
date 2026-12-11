@@ -66,6 +66,7 @@ sparksmith-core = { workspace = true, features = ["test-fixtures"] }
 # smoke test).
 sparksmith-fabcheck.workspace = true
 tempfile.workspace = true
+rayon.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 tokio = { workspace = true, features = ["time"] }
 # Rewrites a saved linked design as a newer SolidCraft would save it (the

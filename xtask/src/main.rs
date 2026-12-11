@@ -23,6 +23,7 @@ mod ui_containers;
 mod ui_forms;
 mod windows_check;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -178,9 +179,6 @@ fn run() -> Result<()> {
             route_space::check()?;
             copper_source::check()?;
             f64_lengths::check()?;
-            surface(&["--check".into()])?;
-            workflows(&["--check".into()])?;
-            help::run(&["--check".into()])?;
             licences::check()?;
             brand_crates::check()?;
             clean_room::check()?;
@@ -190,6 +188,7 @@ fn run() -> Result<()> {
             ui_forms::check()?;
             raw_keys::check()?;
             test_frames::check()?;
+            help::check_offline()?;
             cargo(&[
                 "clippy",
                 "--locked",
@@ -204,22 +203,58 @@ fn run() -> Result<()> {
             // The shipped binaries alone, without dev-dependencies: test
             // fixtures (`sparksmith-core/test-fixtures`) never build into them.
             cargo(&[
-                "check", "--locked", "-p", "sparksmith", "-p", "sparksmith-cli", "--bins", "--profile",
+                "check",
+                "--locked",
+                "-p",
+                "sparksmith",
+                "-p",
+                "sparksmith-cli",
+                "--bins",
+                "--profile",
                 "ci",
             ])?;
             // Every test binary runs, so one CI run reports all failures.
-            cargo(&[
-                "test",
-                "--locked",
-                "--workspace",
-                "--profile",
-                "ci",
-                "--no-fail-fast",
-            ])?;
-            board_parity()?;
+            run_workspace_tests()?;
+            // Reuse the unified `--workspace --profile ci` test binaries (zero
+            // recompilation) to explicitly assert the lock and help-registry
+            // checks ran and passed, and to execute the ignored board-parity test.
+            let bins = WorkspaceTestBins::load()?;
+            bins.run_exact(
+                "sparksmith-automation",
+                TargetKind::Lib,
+                "sparksmith-automation",
+                "session::surface::tests::the_lock_holds",
+                &["SPARKSMITH_SURFACE_UPDATE"],
+                "surface --check",
+            )?;
+            bins.run_exact(
+                "sparksmith-automation",
+                TargetKind::Lib,
+                "sparksmith-automation",
+                "workflow::lock::tests::the_lock_holds",
+                &["SPARKSMITH_WORKFLOWS_UPDATE"],
+                "workflows --check",
+            )?;
+            bins.run_exact(
+                "sparksmith",
+                TargetKind::Bin,
+                "sparksmith-desktop",
+                help::COMMANDS_REGISTRY_TEST,
+                &["SPARKSMITH_UPDATE_HELP"],
+                "help commands registry",
+            )?;
+            bins.run_exact(
+                "sparksmith-automation",
+                TargetKind::Lib,
+                "sparksmith-automation",
+                help::ENTRIES_REGISTRY_TEST,
+                &["SPARKSMITH_UPDATE_HELP"],
+                "help entries registry",
+            )?;
+            board_parity_with_bins(&bins)?;
             if command == "ci" {
                 wasm()?;
-                generators::run(&["check".into()])?;
+                generators::check_with_bins(&bins)?;
             }
             Ok(())
         }
@@ -394,6 +429,277 @@ fn wasm_tests(package: &str, filter: &str, what: &str) -> Result<()> {
     run_test_requiring_passed(&mut command, &format!("wasm {what} tests"), 1)
 }
 
+/// Whether `cargo-nextest` is available on `PATH`.
+fn has_nextest() -> bool {
+    Command::new("cargo-nextest")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Run the full workspace test suite in the `ci` profile. Uses `cargo-nextest`
+/// when available on `PATH` (followed by doctests) so all test binaries execute
+/// concurrently across CPU cores; otherwise falls back to `cargo test`.
+fn run_workspace_tests() -> Result<()> {
+    if has_nextest() {
+        cargo(&[
+            "nextest",
+            "run",
+            "--locked",
+            "--workspace",
+            "--cargo-profile",
+            "ci",
+            "--no-fail-fast",
+            "--retries",
+            "0",
+            "--status-level",
+            "fail",
+            "--final-status-level",
+            "slow",
+        ])?;
+        cargo(&[
+            "test",
+            "--locked",
+            "--workspace",
+            "--profile",
+            "ci",
+            "--doc",
+        ])
+    } else {
+        cargo(&[
+            "test",
+            "--locked",
+            "--workspace",
+            "--profile",
+            "ci",
+            "--no-fail-fast",
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TargetKind {
+    Lib,
+    Bin,
+    Test,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompiledTestBin {
+    executable: PathBuf,
+    manifest_dir: PathBuf,
+}
+
+/// Test binaries already compiled by `cargo test --locked --workspace --profile ci`.
+/// Reusing them avoids recompiling core/automation/app crates under distinct
+/// per-package feature sets during `cargo xtask ci`.
+pub(crate) struct WorkspaceTestBins {
+    bins: BTreeMap<(String, TargetKind, String), CompiledTestBin>,
+}
+
+impl WorkspaceTestBins {
+    fn load() -> Result<Self> {
+        let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let workspace_root = root()?;
+        let meta_out = Command::new(&cargo_bin)
+            .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+            .current_dir(&workspace_root)
+            .output()?;
+        if !meta_out.status.success() {
+            return Err(format!(
+                "cargo metadata failed: {}",
+                String::from_utf8_lossy(&meta_out.stderr)
+            )
+            .into());
+        }
+        let metadata: serde_json::Value = serde_json::from_slice(&meta_out.stdout)?;
+        let packages = Self::package_index(&metadata)?;
+        let build_out = Command::new(&cargo_bin)
+            .args([
+                "test",
+                "--locked",
+                "--workspace",
+                "--profile",
+                "ci",
+                "--no-run",
+                "--message-format=json",
+            ])
+            .current_dir(&workspace_root)
+            .output()?;
+        if !build_out.status.success() {
+            return Err(format!(
+                "cargo test --no-run failed: {}",
+                String::from_utf8_lossy(&build_out.stderr)
+            )
+            .into());
+        }
+        let stdout = String::from_utf8(build_out.stdout)?;
+        Ok(Self {
+            bins: Self::parse_artifacts(&stdout, &packages),
+        })
+    }
+
+    fn package_index(metadata: &serde_json::Value) -> Result<BTreeMap<String, (String, PathBuf)>> {
+        let mut index = BTreeMap::new();
+        let packages = metadata
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("metadata has no packages")?;
+        for pkg in packages {
+            let Some(id) = pkg.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(manifest) = pkg.get("manifest_path").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Some(dir) = Path::new(manifest).parent() else {
+                continue;
+            };
+            index.insert(id.to_owned(), (name.to_owned(), dir.to_path_buf()));
+        }
+        Ok(index)
+    }
+
+    fn parse_artifacts(
+        stdout: &str,
+        packages: &BTreeMap<String, (String, PathBuf)>,
+    ) -> BTreeMap<(String, TargetKind, String), CompiledTestBin> {
+        let mut bins = BTreeMap::new();
+        for line in stdout.lines() {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if msg.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
+                continue;
+            }
+            if msg
+                .get("profile")
+                .and_then(|p| p.get("test"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                continue;
+            }
+            let Some(executable) = msg.get("executable").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(pkg_id) = msg.get("package_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some((pkg_name, manifest_dir)) = packages.get(pkg_id) else {
+                continue;
+            };
+            let Some(target) = msg.get("target") else {
+                continue;
+            };
+            let Some(target_name) = target.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(kinds) = target.get("kind").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            let (kind, key_name) = if kinds
+                .iter()
+                .any(|k| matches!(k.as_str(), Some("lib" | "rlib")))
+            {
+                // Cargo reports lib target names with underscores (crate name),
+                // while callers address packages by Cargo.toml package name.
+                // Every package has at most one lib target.
+                (TargetKind::Lib, pkg_name.clone())
+            } else if kinds.iter().any(|k| k.as_str() == Some("bin")) {
+                (TargetKind::Bin, target_name.to_owned())
+            } else if kinds.iter().any(|k| k.as_str() == Some("test")) {
+                (TargetKind::Test, target_name.to_owned())
+            } else {
+                continue;
+            };
+            bins.insert(
+                (pkg_name.clone(), kind, key_name),
+                CompiledTestBin {
+                    executable: PathBuf::from(executable),
+                    manifest_dir: manifest_dir.clone(),
+                },
+            );
+        }
+        bins
+    }
+
+    pub(crate) fn run_exact(
+        &self,
+        package: &str,
+        kind: TargetKind,
+        target: &str,
+        test_name: &str,
+        env_remove: &[&str],
+        label: &str,
+    ) -> Result<()> {
+        self.run_binary(
+            package,
+            kind,
+            target,
+            &[
+                test_name, "--exact", "--format", "pretty", "--color", "never",
+            ],
+            &[],
+            env_remove,
+            label,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_binary(
+        &self,
+        package: &str,
+        kind: TargetKind,
+        target: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        env_remove: &[&str],
+        label: &str,
+        min_passed: usize,
+    ) -> Result<()> {
+        let bin = self
+            .bins
+            .get(&(package.to_owned(), kind, target.to_owned()))
+            .ok_or_else(|| {
+                format!(
+                    "{label}: no compiled workspace test binary for {package} ({kind:?} {target})"
+                )
+            })?;
+        eprintln!("{} {}", bin.executable.display(), args.join(" "));
+        let mut command = Command::new(&bin.executable);
+        command.args(args).current_dir(&bin.manifest_dir);
+        for key in env_remove {
+            command.env_remove(key);
+        }
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        run_test_requiring_passed(&mut command, label, min_passed)
+    }
+}
+
+fn board_parity_with_bins(bins: &WorkspaceTestBins) -> Result<()> {
+    copper_source::check()?;
+    bins.run_binary(
+        "sparksmith-automation",
+        TargetKind::Test,
+        "board_parity",
+        &["--include-ignored", "--nocapture"],
+        &[],
+        &[],
+        "board-parity",
+        1,
+    )
+}
+
 /// The board's exact native build against the board plan it is made
 /// from, on every example board (`crates/automation/tests/board_parity.rs`):
 /// the same flat bodies by kind, source, layer, box and volume, and every
@@ -474,6 +780,83 @@ mod main_tests {
         assert_eq!(
             count_passed_tests("test result: FAILED. 1 passed; 1 failed; 0 ignored\n"),
             0
+        );
+    }
+
+    #[test]
+    fn parse_artifacts_indexes_lib_bin_and_integration_test_binaries() {
+        use super::{TargetKind, WorkspaceTestBins};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "auto-id".to_owned(),
+            (
+                "sparksmith-automation".to_owned(),
+                PathBuf::from("/w/crates/automation"),
+            ),
+        );
+        packages.insert(
+            "gen-id".to_owned(),
+            (
+                "sparksmith-gen-chip".to_owned(),
+                PathBuf::from("/w/generators/chip"),
+            ),
+        );
+        packages.insert(
+            "app-id".to_owned(),
+            ("sparksmith".to_owned(), PathBuf::from("/w/apps/sparksmith")),
+        );
+        let lines = [
+            r#"{"reason":"compiler-artifact","package_id":"auto-id","target":{"kind":["lib"],"name":"sparksmith_automation"},"profile":{"test":true},"executable":"/t/auto-lib"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"auto-id","target":{"kind":["test"],"name":"board_parity"},"profile":{"test":true},"executable":"/t/board_parity"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"gen-id","target":{"kind":["cdylib","rlib"],"name":"sparksmith_gen_chip"},"profile":{"test":true},"executable":"/t/chip-lib"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"app-id","target":{"kind":["bin"],"name":"sparksmith-desktop"},"profile":{"test":true},"executable":"/t/desktop-bin"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"app-id","target":{"kind":["bin"],"name":"sparksmith-desktop"},"profile":{"test":false},"executable":"/t/non-test"}"#,
+        ]
+        .join("\n");
+        let parsed = WorkspaceTestBins::parse_artifacts(&lines, &packages);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            parsed
+                .get(&(
+                    "sparksmith-automation".into(),
+                    TargetKind::Lib,
+                    "sparksmith-automation".into()
+                ))
+                .map(|b| b.executable.as_path()),
+            Some(std::path::Path::new("/t/auto-lib"))
+        );
+        assert_eq!(
+            parsed
+                .get(&(
+                    "sparksmith-automation".into(),
+                    TargetKind::Test,
+                    "board_parity".into()
+                ))
+                .map(|b| b.executable.as_path()),
+            Some(std::path::Path::new("/t/board_parity"))
+        );
+        assert_eq!(
+            parsed
+                .get(&(
+                    "sparksmith-gen-chip".into(),
+                    TargetKind::Lib,
+                    "sparksmith-gen-chip".into()
+                ))
+                .map(|b| b.executable.as_path()),
+            Some(std::path::Path::new("/t/chip-lib"))
+        );
+        assert_eq!(
+            parsed
+                .get(&(
+                    "sparksmith".into(),
+                    TargetKind::Bin,
+                    "sparksmith-desktop".into()
+                ))
+                .map(|b| b.executable.as_path()),
+            Some(std::path::Path::new("/t/desktop-bin"))
         );
     }
 }

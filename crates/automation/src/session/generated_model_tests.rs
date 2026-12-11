@@ -459,8 +459,9 @@ fn landed(
 /// lead lands pad 1 and the leads seat on the board.
 #[test]
 fn every_ic_preset_lands_its_leads_at_every_quarter_turn() -> TestResult {
+    use rayon::prelude::*;
     use sparksmith_core::layout::bodies::{PinOne, placed_body};
-    let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+    let context = sparksmith_core::library::standards::Context::fixture()?;
     let variants: [(&str, &str, Value); 4] = [
         (
             "no-lead",
@@ -499,38 +500,53 @@ fn every_ic_preset_lands_its_leads_at_every_quarter_turn() -> TestResult {
             cases.push((generator.to_owned(), key.to_owned(), json!({})));
         }
     }
-    for (generator, preset, params) in &cases {
-        let session = made(generator, preset, params)?;
-        let project = session.engine().project();
-        let (package, footprint) = landed(&session, generator, preset, params)?;
-        let (package, footprint) = (&package, &footprint);
-        for layer in ["Top", "Bottom"] {
-            for rotation in [0.0, 90.0, 180.0, 270.0] {
-                let placement = serde_json::from_value(json!({"instance": 1,
-                    "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
-                    "locked": false}))?;
-                let body = placed_body(project, &placement, preset, package, footprint, None)
-                    .ok_or_else(|| format!("{preset}: no lead contacts"))?;
-                assert_eq!(
-                    body.off_pads, 0,
-                    "{preset} {params} {layer} {rotation}°: {:?}",
-                    body.leads
-                );
-                // A grid array has no terminal 1 (its first ball is A1).
-                assert!(
-                    matches!(body.pin_one, PinOne::Agrees)
-                        || (generator == "grid" && body.pin_one == PinOne::Unknown),
-                    "{preset} {params} {layer} {rotation}°: {:?}",
-                    body.pin_one
-                );
-                assert!(
-                    body.seat_mm.is_some_and(|z| z.abs() < 1e-6),
-                    "{preset} {layer} {rotation}°: seats at {:?}",
-                    body.seat_mm
-                );
+    let failures: Vec<String> = cases
+        .par_iter()
+        .map(|(generator, preset, params)| -> Result<(), String> {
+            let _scope = context.enter();
+            let session = made(generator, preset, params).map_err(|e| e.to_string())?;
+            let project = session.engine().project();
+            let (package, footprint) =
+                landed(&session, generator, preset, params).map_err(|e| e.to_string())?;
+            let (package, footprint) = (&package, &footprint);
+            for layer in ["Top", "Bottom"] {
+                for rotation in [0.0, 90.0, 180.0, 270.0] {
+                    let placement = serde_json::from_value(json!({"instance": 1,
+                        "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
+                        "locked": false}))
+                    .map_err(|e| format!("{preset} {params} {layer} {rotation}°: {e}"))?;
+                    let body = placed_body(project, &placement, preset, package, footprint, None)
+                        .ok_or_else(|| format!("{preset}: no lead contacts"))?;
+                    if body.off_pads != 0 {
+                        return Err(format!(
+                            "{preset} {params} {layer} {rotation}°: off_pads={} {:?}",
+                            body.off_pads, body.leads
+                        ));
+                    }
+                    // A grid array has no terminal 1 (its first ball is A1).
+                    if !(matches!(body.pin_one, PinOne::Agrees)
+                        || (generator == "grid" && body.pin_one == PinOne::Unknown))
+                    {
+                        return Err(format!(
+                            "{preset} {params} {layer} {rotation}°: {:?}",
+                            body.pin_one
+                        ));
+                    }
+                    if !body.seat_mm.is_some_and(|z| z.abs() < 1e-6) {
+                        return Err(format!(
+                            "{preset} {layer} {rotation}°: seats at {:?}",
+                            body.seat_mm
+                        ));
+                    }
+                }
             }
-        }
-    }
+            Ok(())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
 
@@ -636,8 +652,9 @@ fn generated_parts_carry_their_presets_marking() -> TestResult {
 /// (after ADXL343 CC-14-1).
 #[test]
 fn every_gull_wing_and_grid_preset_draws_one_lead_per_land() -> TestResult {
+    use rayon::prelude::*;
     use sparksmith_core::library::BodyRole;
-    let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+    let context = sparksmith_core::library::standards::Context::fixture()?;
     let mut cases = vec![(
         "gull-wing".to_owned(),
         "gull-wing-tssop-14-4.4".to_owned(),
@@ -655,93 +672,107 @@ fn every_gull_wing_and_grid_preset_draws_one_lead_per_land() -> TestResult {
             cases.push((generator.to_owned(), key.to_owned(), json!({})));
         }
     }
-    for (generator, preset, params) in &cases {
-        let session = made(generator, preset, params)?;
-        let request = serde_json::from_value(json!({"generator": generator,
-            "scope": "component", "preset": preset, "params": params,
-            "expected_revision": session.engine().revision()}))?;
-        let (_, _, generated) = session.run_request(request)?;
-        let generation = generated
-            .map_err(|f| format!("{preset}: {f:?}"))?
-            .generation;
-        let library = &session.engine().project().library;
-        let package = library.packages.first().ok_or("no package")?;
-        let PackageModel::PartFile(part) = &package.definition.model else {
-            return Err(format!("{preset}: no part file").into());
-        };
-        let model = library.model(part.model).ok_or("no model")?;
-        let bytes = library
-            .assets
-            .iter()
-            .find(|a| a.hash == model.definition.asset.hash)
-            .ok_or("the part file is not packed")?;
-        let evaluated = part_file::evaluate(bytes.data.as_slice(), &part.values)?;
-        let leads: Vec<&part_file::PartBody> = evaluated
-            .bodies
-            .iter()
-            .filter(|b| part_file::role_of(b.material) == BodyRole::Termination)
-            .collect();
-        let pads = &generation.footprint.pads;
-        assert_eq!(
-            leads.len(),
-            pads.len(),
-            "{preset} {params}: {} lead bodies for {} lands: {:?}",
-            leads.len(),
-            pads.len(),
-            leads
-                .iter()
-                .map(|b| (&b.name, b.bounds_mm))
-                .collect::<Vec<_>>()
-        );
-        for pad in pads {
-            let at = pad.at.map(|v| v as f64 / 1e6);
-            let over: Vec<&&part_file::PartBody> = leads
-                .iter()
-                .filter(|b| {
-                    let [lo, hi] = b.bounds_mm;
-                    (0..2).all(|k| at[k] > lo[k] && at[k] < hi[k])
-                })
-                .collect();
-            let [lead] = over[..] else {
-                return Err(format!(
-                    "{preset} {params}: land {} at {at:?} under {} lead bodies",
-                    pad.key,
-                    over.len()
-                )
-                .into());
+    let failures: Vec<String> = cases
+        .par_iter()
+        .map(|(generator, preset, params)| -> Result<(), String> {
+            let _scope = context.enter();
+            let session = made(generator, preset, params).map_err(|e| e.to_string())?;
+            let request = serde_json::from_value(json!({"generator": generator,
+                "scope": "component", "preset": preset, "params": params,
+                "expected_revision": session.engine().revision()}))
+            .map_err(|e| format!("{preset}: {e}"))?;
+            let (_, _, generated) = session.run_request(request).map_err(|e| e.to_string())?;
+            let generation = generated
+                .map_err(|f| format!("{preset}: {f:?}"))?
+                .generation;
+            let library = &session.engine().project().library;
+            let package = library.packages.first().ok_or("no package")?;
+            let PackageModel::PartFile(part) = &package.definition.model else {
+                return Err(format!("{preset}: no part file"));
             };
-            // Across the row: the lead's narrower extent in plan.
-            let [lo, hi] = lead.bounds_mm;
-            let across = usize::from(hi[0] - lo[0] >= hi[1] - lo[1]);
-            let centre = (lo[across] + hi[across]) / 2.0;
-            assert!(
-                (centre - at[across]).abs() < 1e-3,
-                "{preset} {params}: land {} at {at:?}, lead {} centred at {centre}",
-                pad.key,
-                lead.name
-            );
-        }
-        if generator == "grid" && preset.starts_with("grid-lga") {
-            let body = evaluated
+            let model = library.model(part.model).ok_or("no model")?;
+            let bytes = library
+                .assets
+                .iter()
+                .find(|a| a.hash == model.definition.asset.hash)
+                .ok_or("the part file is not packed")?;
+            let evaluated = part_file::evaluate(bytes.data.as_slice(), &part.values)
+                .map_err(|e| e.to_string())?;
+            let leads: Vec<&part_file::PartBody> = evaluated
                 .bodies
                 .iter()
-                .find(|b| b.name == "body")
-                .ok_or("no body")?;
-            assert!(
-                body.bounds_mm[0][2].abs() < 1e-6,
-                "{preset}: the body's underside at {} mm, not the seating plane",
-                body.bounds_mm[0][2]
-            );
-            for lead in &leads {
-                assert!(
-                    lead.bounds_mm[0][2].abs() < 1e-6,
-                    "{preset}: land {} at {} mm, not flush with the body",
-                    lead.name,
-                    lead.bounds_mm[0][2]
-                );
+                .filter(|b| part_file::role_of(b.material) == BodyRole::Termination)
+                .collect();
+            let pads = &generation.footprint.pads;
+            if leads.len() != pads.len() {
+                return Err(format!(
+                    "{preset} {params}: {} lead bodies for {} lands: {:?}",
+                    leads.len(),
+                    pads.len(),
+                    leads
+                        .iter()
+                        .map(|b| (&b.name, b.bounds_mm))
+                        .collect::<Vec<_>>()
+                ));
             }
-        }
-    }
+            for pad in pads {
+                let at = pad.at.map(|v| v as f64 / 1e6);
+                let over: Vec<&&part_file::PartBody> = leads
+                    .iter()
+                    .filter(|b| {
+                        let [lo, hi] = b.bounds_mm;
+                        (0..2).all(|k| at[k] > lo[k] && at[k] < hi[k])
+                    })
+                    .collect();
+                let [lead] = over[..] else {
+                    return Err(format!(
+                        "{preset} {params}: land {} at {at:?} under {} lead bodies",
+                        pad.key,
+                        over.len()
+                    ));
+                };
+                // Across the row: the lead's narrower extent in plan.
+                let [lo, hi] = lead.bounds_mm;
+                let across = usize::from(hi[0] - lo[0] >= hi[1] - lo[1]);
+                let centre = (lo[across] + hi[across]) / 2.0;
+                let offset = (centre - at[across]).abs();
+                if offset.is_nan() || offset >= 1e-3 {
+                    return Err(format!(
+                        "{preset} {params}: land {} at {at:?}, lead {} centred at {centre}",
+                        pad.key, lead.name
+                    ));
+                }
+            }
+            if generator == "grid" && preset.starts_with("grid-lga") {
+                let body = evaluated
+                    .bodies
+                    .iter()
+                    .find(|b| b.name == "body")
+                    .ok_or("no body")?;
+                let underside = body.bounds_mm[0][2].abs();
+                if underside.is_nan() || underside >= 1e-6 {
+                    return Err(format!(
+                        "{preset}: the body's underside at {} mm, not the seating plane",
+                        body.bounds_mm[0][2]
+                    ));
+                }
+                for lead in &leads {
+                    let lead_z = lead.bounds_mm[0][2].abs();
+                    if lead_z.is_nan() || lead_z >= 1e-6 {
+                        return Err(format!(
+                            "{preset}: land {} at {} mm, not flush with the body",
+                            lead.name, lead.bounds_mm[0][2]
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
 

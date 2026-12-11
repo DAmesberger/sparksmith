@@ -335,7 +335,8 @@ fn demo_with_generated(
 /// grid's lands lay flush with its underside).
 #[test]
 fn no_generated_part_shares_a_face() -> Fallible<()> {
-    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    use rayon::prelude::*;
+    let context = sparksmith_core::library::standards::Context::fixture()?;
     let generators = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generators");
     let variants: Vec<(String, String, serde_json::Value)> = [
         (
@@ -365,33 +366,54 @@ fn no_generated_part_shares_a_face() -> Fallible<()> {
             cases.push((generator.to_owned(), key.to_owned(), serde_json::json!({})));
         }
     }
-    // Built once per part file: the faces each file draws are its
-    // construction's, the same at every size the presets ask for.
+    // Generate each preset in parallel (preserving input order), then build
+    // once per part file: the faces each file draws are its construction's,
+    // the same at every size the presets ask for.
+    let generated: Vec<Result<(String, sparksmith_core::Project), String>> = cases
+        .par_iter()
+        .map(|(generator, preset, params)| {
+            let _scope = context.enter();
+            let project =
+                demo_with_generated(generator, preset, params).map_err(|e| e.to_string())?;
+            let file = project
+                .library
+                .packages
+                .first()
+                .and_then(|p| match &p.definition.model {
+                    sparksmith_core::library::PackageModel::PartFile(part) => project
+                        .library
+                        .model(part.model)
+                        .map(|m| format!("{:?}", m.definition.asset.hash)),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("{preset}: no part file"))?;
+            Ok((file, project))
+        })
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
-    let mut failures = Vec::new();
-    for (generator, preset, params) in &cases {
-        let project = demo_with_generated(generator, preset, params)?;
-        let file = project
-            .library
-            .packages
-            .first()
-            .and_then(|p| match &p.definition.model {
-                sparksmith_core::library::PackageModel::PartFile(part) => project
-                    .library
-                    .model(part.model)
-                    .map(|m| format!("{:?}", m.definition.asset.hash)),
-                _ => None,
-            });
-        if !seen.insert(file.ok_or_else(|| format!("{preset}: no part file"))?) {
-            continue;
+    let mut unique = Vec::new();
+    for ((_, preset, params), result) in cases.iter().zip(generated) {
+        let (file, project) = result?;
+        if seen.insert(file) {
+            unique.push((preset, params, project));
         }
-        let model = sparksmith_solidcraft::project::build(&project)?;
-        let fights = coincident(&model.geometry);
-        if let Some(first) = fights.first() {
-            failures.push(format!(
-                "{preset} {params}: {} pairs, first {first}",
-                fights.len()
-            ));
+    }
+    let checked: Vec<Result<Option<String>, String>> = unique
+        .par_iter()
+        .map(|(preset, params, project)| {
+            let _scope = context.enter();
+            let model =
+                sparksmith_solidcraft::project::build(project).map_err(|e| e.to_string())?;
+            let fights = coincident(&model.geometry);
+            Ok(fights
+                .first()
+                .map(|first| format!("{preset} {params}: {} pairs, first {first}", fights.len())))
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for result in checked {
+        if let Some(failure) = result? {
+            failures.push(failure);
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

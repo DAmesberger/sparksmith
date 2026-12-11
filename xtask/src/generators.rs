@@ -202,7 +202,7 @@ pub fn run(args: &[String]) -> Result<()> {
     match args.as_slice() {
         ["build"] => build_and_report(false),
         ["build", "--ship"] => build_and_report(true),
-        ["check"] => check(),
+        ["check"] => check(None),
         ["reproduce"] => reproduce(),
         ["measure"] => measure(),
         _ => {
@@ -615,7 +615,7 @@ fn build_and_report(ship_it: bool) -> Result<()> {
     report(&built);
     if ship_it {
         ship(&target_dir()?)?;
-        preset_indexes(true)
+        preset_indexes(true, None)
     } else {
         for line in differing(&built)? {
             eprintln!("note: {line}");
@@ -624,7 +624,11 @@ fn build_and_report(ship_it: bool) -> Result<()> {
     }
 }
 
-fn check() -> Result<()> {
+pub(crate) fn check_with_bins(bins: &crate::WorkspaceTestBins) -> Result<()> {
+    check(Some(bins))
+}
+
+fn check(bins: Option<&crate::WorkspaceTestBins>) -> Result<()> {
     let dir = target_dir()?;
     let mut built = build_all(&dir, true)?;
     report(&built);
@@ -669,34 +673,63 @@ fn check() -> Result<()> {
         )
         .into());
     }
-    golden_native()?;
-    module_tests(&dir, &["--skip", "measure"])?;
-    preset_indexes(false)?;
+    golden_native(bins)?;
+    module_tests(&dir, &["--skip", "measure"], bins)?;
+    preset_indexes(false, bins)?;
     Ok(())
 }
 
 /// The golden cases natively, in each generator crate and the fixture.
-fn golden_native() -> Result<()> {
+fn golden_native(bins: Option<&crate::WorkspaceTestBins>) -> Result<()> {
     let mut packages: Vec<String> = generators()?.into_iter().map(|g| g.package).collect();
     packages.push(FIXTURE.into());
     for package in &packages {
-        crate::cargo(&[
-            "test",
-            "--locked",
-            "--package",
-            package,
-            "--lib",
-            "--profile",
-            "ci",
-            "golden",
-        ])?;
+        if let Some(bins) = bins {
+            bins.run_binary(
+                package,
+                crate::TargetKind::Lib,
+                package,
+                &["golden"],
+                &[],
+                &[],
+                &format!("generator golden {package}"),
+                1,
+            )?;
+        } else {
+            crate::cargo(&[
+                "test",
+                "--locked",
+                "--package",
+                package,
+                "--lib",
+                "--profile",
+                "ci",
+                "golden",
+            ])?;
+        }
     }
     Ok(())
 }
 
 /// The host's module tests (`crates/generators/tests/modules.rs`), against
 /// the modules in `dir`.
-fn module_tests(dir: &Path, extra: &[&str]) -> Result<()> {
+fn module_tests(dir: &Path, extra: &[&str], bins: Option<&crate::WorkspaceTestBins>) -> Result<()> {
+    let modules = dir.join(TARGET).join(PROFILE);
+    if let Some(bins) = bins {
+        let mut args = vec!["--ignored"];
+        args.extend_from_slice(extra);
+        let modules_str = modules.to_string_lossy();
+        return bins.run_binary(
+            "sparksmith-generators",
+            crate::TargetKind::Test,
+            "modules",
+            &args,
+            &[(MODULES_ENV, modules_str.as_ref())],
+            &[],
+            "generator module tests",
+            1,
+        );
+    }
     let mut args = vec![
         "test",
         "--locked",
@@ -711,7 +744,6 @@ fn module_tests(dir: &Path, extra: &[&str]) -> Result<()> {
     ];
     args.extend_from_slice(extra);
     eprintln!("cargo {}", args.join(" "));
-    let modules = dir.join(TARGET).join(PROFILE);
     let status = Command::new(cargo_bin())
         .args(&args)
         .env(MODULES_ENV, &modules)
@@ -761,12 +793,31 @@ fn measure() -> Result<()> {
     let dir = target_dir()?;
     let built = build_all(&dir, true)?;
     report(&built);
-    module_tests(&dir, &["--nocapture", "--test-threads", "1", "measure"])
+    module_tests(
+        &dir,
+        &["--nocapture", "--test-threads", "1", "measure"],
+        None,
+    )
 }
 
 /// Write (`update`) or compare each shipped bundle's preset index, through
 /// the automation test that generates it.
-fn preset_indexes(update: bool) -> Result<()> {
+fn preset_indexes(update: bool, bins: Option<&crate::WorkspaceTestBins>) -> Result<()> {
+    if !update && let Some(bins) = bins {
+        bins.run_exact(
+            "sparksmith-automation",
+            crate::TargetKind::Lib,
+            "sparksmith-automation",
+            PRESET_INDEX_TEST,
+            &[PRESET_INDEX_UPDATE],
+            "preset indexes",
+        )
+        .map_err(|_| {
+            "a shipped preset index is stale; run `cargo xtask generators build --ship` and commit library/generators"
+        })?;
+        eprintln!("preset indexes match the bundles");
+        return Ok(());
+    }
     let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     c.current_dir(root()?)
         .args([

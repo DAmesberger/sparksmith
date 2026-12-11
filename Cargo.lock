@@ -7954,6 +7954,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 0.4.0",
+ "rayon",
  "rfd",
  "serde_json",
  "sha2 0.10.9",
@@ -8030,6 +8031,7 @@ version = "0.1.0-beta.1"
 dependencies = [
  "getrandom 0.3.4",
  "jsonschema",
+ "rayon",
  "rmcp",
  "schemars",
  "serde",

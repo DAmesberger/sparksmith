@@ -74,6 +74,7 @@ sparksmith-help-search = { path = "crates/help-search" }
 sparksmith-kicad = { path = "crates/kicad" }
 sparksmith-update = { path = "crates/update" }
 tempfile = "3"
+rayon = "1.12"
 sha2 = "0.10"
 # Ed25519 signatures of registry manifests (BSD-3-Clause); verification only
 # in the contract, no randomness.

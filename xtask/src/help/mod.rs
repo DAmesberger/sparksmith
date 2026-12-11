@@ -14,10 +14,20 @@ use sparksmith_io::{
 };
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
+pub(crate) const COMMANDS_REGISTRY_TEST: &str =
+    "commands::tests::help_registry_matches_shipped_commands";
+pub(crate) const ENTRIES_REGISTRY_TEST: &str = "session::help_registry::entries_match_the_catalog";
+
+/// Offline manual check without compiling the app or automation test binaries.
+/// Used by `cargo xtask ci`, which verifies both registry tests against the
+/// unified workspace test build instead of compiling per-package feature sets.
+pub(crate) fn check_offline() -> Result<()> {
+    sync_and_validate(false, false)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let dir = root()?;
     let library = ShippedLibrary::at(&dir.join("library"))?;
-    let shelf = library.shelf(Shelf::Help);
     if let [flag, id] = args
         && flag == "--stamp"
     {
@@ -37,6 +47,13 @@ pub fn run(args: &[String]) -> Result<()> {
                     .into(),
             ),
         };
+    sync_and_validate(update, true)
+}
+
+fn sync_and_validate(update: bool, run_registry_tests: bool) -> Result<()> {
+    let dir = root()?;
+    let library = ShippedLibrary::at(&dir.join("library"))?;
+    let shelf = library.shelf(Shelf::Help);
     let mut generated = registries::generate(&library, &dir, update)?;
     generated.push(("findings", sparksmith_core::help::finding_entries()?));
     let topic_dir = shelf.join("topics");
@@ -64,18 +81,20 @@ pub fn run(args: &[String]) -> Result<()> {
             update,
         )?;
     }
-    // The app and automation own these registries. Ask their test binaries
-    // for the actual declarations without adding either as an xtask dependency.
-    registry_test(
-        &["-p", "sparksmith", "--bin", "sparksmith-desktop"],
-        "commands::tests::help_registry_matches_shipped_commands",
-        update,
-    )?;
-    registry_test(
-        &["-p", "sparksmith-automation", "--lib"],
-        "session::help_registry::entries_match_the_catalog",
-        update,
-    )?;
+    if run_registry_tests {
+        // The app and automation own these registries. Ask their test binaries
+        // for the actual declarations without adding either as an xtask dependency.
+        registry_test(
+            &["-p", "sparksmith", "--bin", "sparksmith-desktop"],
+            COMMANDS_REGISTRY_TEST,
+            update,
+        )?;
+        registry_test(
+            &["-p", "sparksmith-automation", "--lib"],
+            ENTRIES_REGISTRY_TEST,
+            update,
+        )?;
+    }
     let index = help::load(&library)?;
     validate_entries(&index, &shelf.join("media"))?;
     for path in help::files(&shelf.join("topics"), "md")? {
