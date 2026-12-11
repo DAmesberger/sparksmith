@@ -113,20 +113,32 @@ pub fn openai_arm(base_url: &str, model: &str, key_var: &str, detail: SchemaDeta
     let endpoint = Endpoint::parse(base_url)?;
     let key = KeySource::Env(key_var.into()).resolve(&endpoint)?;
     let backend = model::connect_with_key(&profile, &endpoint, key)?;
-    let requests = match std::env::var("AGENT_BENCH_MAX_REQUESTS") {
-        Ok(text) => text.parse()?,
-        Err(_) => 40,
+    let budget = match std::env::var("AGENT_BENCH_MAX_REQUESTS") {
+        Ok(text)
+            if text.trim() == "0"
+                || text.trim().eq_ignore_ascii_case("unbounded")
+                || text.trim().eq_ignore_ascii_case("none") =>
+        {
+            Budget::default()
+        }
+        Ok(text) => Budget {
+            max_requests: Some(text.parse()?),
+            max_total_tokens: Some(4_000_000),
+            max_output_tokens: Some(200_000),
+            max_duration: Some(Duration::from_secs(45 * 60)),
+        },
+        Err(_) => Budget {
+            max_requests: Some(40),
+            max_total_tokens: Some(4_000_000),
+            max_output_tokens: Some(200_000),
+            max_duration: Some(Duration::from_secs(45 * 60)),
+        },
     };
     Ok(Arm {
         runner: "live-openai".into(),
         backend,
         profile,
-        budget: Budget {
-            max_requests: Some(requests),
-            max_total_tokens: Some(4_000_000),
-            max_output_tokens: Some(200_000),
-            max_duration: Some(Duration::from_secs(45 * 60)),
-        },
+        budget,
         detail,
         reports_usage: true,
     })

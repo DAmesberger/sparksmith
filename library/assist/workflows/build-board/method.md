@@ -6,7 +6,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 - **Verify every claim against engine state.** Never assume a net is connected, a part is placed, or a check passes without calling `project.issues`, `plan.notes`, `layout.route_report`, or `fabrication.preflight`.
 - **Batch edits in multi-op `apply` calls.** Combine independent edits (locks, floorplan areas, corridors, power rails, net labels, symbol placements) into ONE `apply` call with multiple `operations` instead of issuing 10–15 sequential single-op turns.
-- **Avoid redundant `describe` calls.** Use the stage verb cheatsheets below directly; never call `describe` repeatedly for the same verb.
+- **Avoid redundant `describe` and bad `inspect` calls.** Use the stage verb cheatsheets below directly; never call `describe` repeatedly for the same verb. `project.inspect` uses `{"at":"/project/instances"}` (never `path`, never `/library/components`); list project components with `query library.search {"query":"src:project kind:component","limit":200}`.
 - **Ask once in one grouped card.** Use `assist.ask` only when a genuine design decision is missing from the brief or project (board outline, layer count, connector edge, rail current, or fab profile).
 - **Respect locked geometry.** Never move a part locked with `layout.placement_lock` or an edge locked with `plan.edge_lock` unless the person explicitly unlocks it.
 - **Keep terminology generic.** Refer to any external mechanical context as a **linked design** through an assembly link.
@@ -20,7 +20,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 1. **Confirm requirements.** Summarize board outline, layer stackup, power rails, key interfaces, mechanical constraints (connectors, mounting holes, linked design keepouts), and target fab profile. Ask one grouped `assist.ask` card only for missing decisions that affect architecture.
 2. **Select and verify parts.** Search existing library parts before drafting new ones; ensure every component has verified pins, package footprint, and electrical characteristics.
-3. **Configure stackup, fab profile, and net classes.** Call `query rules.fab_profiles {}`, then commit `rules.set_fab_profile` (required before autorouting) and `layout.use_stackup`, plus declared rules (rail currents, impedance targets, differential pairs, clearance classes) in `rules.edit` / `net_class.edit` so schematic, planner, router, and checks read the same facts.
+3. **Configure stackup, fab profile, and net classes.** Call `query rules.fab_profiles {}` and `query layout.stackups {}` first to get exact shipped IDs, then commit `rules.set_fab_profile` (required before autorouting) and `layout.use_stackup`, plus declared rules (rail currents, impedance targets, differential pairs, clearance classes) in `rules.edit` / `net_class.edit` so schematic, planner, router, and checks read the same facts.
 4. Submit the stage summary with `assist.step_result`.
 
 ## Stage 2: Schematic and ERC
@@ -29,7 +29,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 **Core verbs:** batch `schematic.place_symbol` + `schematic.connect_net_label` + `block.add` / `block.set_sheet_region` / `block.instance_schematic` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
 
-1. **Place symbols, define blocks, and instance repeated subcircuits.** Group related subcircuits into generic blocks (`block.add`, optional dashed `block.set_sheet_region`) with clean left-to-right signal flow; for repeated channels/stages, duplicate with `block.instance_schematic` so every linked instance stays mapped to its template via `member_map`.
+1. **Place symbols in large batches, define blocks, and instance repeated subcircuits.** Place components in multi-op `apply` batches (`component.place` auto-selects the default symbol and footprint; omit `position` to auto-place inside the sheet frame, or keep `x` in `-20..250`, `y` in `-170..20` mm). Group related subcircuits into generic blocks (`block.add`, optional dashed `block.set_sheet_region`); for repeated channels/stages, build ONE template channel and duplicate it with `block.instance_schematic` so every linked instance stays mapped via `member_map`.
 2. **Wire with net labels and buses.** Prefer `schematic.connect_net_label` and structured buses for multi-signal interfaces (SPI, I2C, UART, USB, RMII/RGMII) to avoid tangled cross-sheet wires. Include required decoupling, pull-ups, ESD protection, and star-ground net ties.
 3. **Run ERC and resolve blocking issues.** Inspect `project.issues` (schematic scope) and resolve unconnected inputs, missing power flags, or pin-direction conflicts before leaving the schematic.
 4. Submit the schematic summary with `assist.step_result`.

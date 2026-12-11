@@ -31,9 +31,10 @@ use sparksmith_assist::workflow::event::{RunEnd, WorkflowEvent};
 use sparksmith_assist::workflow::runner::{Person, WorkflowRun, run_workflow};
 use sparksmith_assist::{CallState, Event, RunConfig};
 use sparksmith_automation::front::NoOne;
+use sparksmith_automation::session::RevisionParams;
 use sparksmith_automation::workflow::Source;
 use sparksmith_automation::workflow::load::load_folder;
-use sparksmith_automation::{Grant, Mode, Session};
+use sparksmith_automation::{Grant, Mode, Request, Session};
 use sparksmith_core::Engine;
 use sparksmith_core::layout::CheckSettings;
 use sparksmith_io::shipped::ShippedLibrary;
@@ -231,6 +232,8 @@ impl Person for LivePerson {
 }
 
 /// Run `sparksmith-agent-bench workflow-live <BRIEF_FILE> <OUT_DIR> <MODE> [MAX_REQUESTS]`.
+/// When `MAX_REQUESTS` is omitted or `0`/`unbounded`, runs with NO artificial request,
+/// token, or wall-clock limit (matching the Desktop app's default unbounded behavior).
 pub fn run_workflow_live(args: &[String]) -> Result<()> {
     let [brief_path, out_dir, mode_word, rest @ ..] = args else {
         return Err(
@@ -238,9 +241,16 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
                 .into(),
         );
     };
-    let max_requests: u32 = match rest {
-        [] => 60,
-        [n] => n.parse()?,
+    let max_requests: Option<u32> = match rest {
+        [] => None,
+        [word]
+            if word == "0"
+                || word.eq_ignore_ascii_case("unbounded")
+                || word.eq_ignore_ascii_case("none") =>
+        {
+            None
+        }
+        [n] => Some(n.parse()?),
         _ => return Err("unexpected extra arguments to workflow-live".into()),
     };
     let ai_mode = parse_ai_mode(mode_word)?;
@@ -274,11 +284,12 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
         extended_telemetry: true,
         stop_reason: None,
     };
-    run_cfg.budget = Budget {
-        max_requests: Some(max_requests),
-        max_total_tokens: Some(4_000_000),
-        max_output_tokens: Some(200_000),
-        max_duration: Some(Duration::from_secs(20 * 60)),
+    run_cfg.budget = match max_requests {
+        Some(n) => Budget {
+            max_requests: Some(n),
+            ..Budget::default()
+        },
+        None => Budget::default(),
     };
 
     let mut backend = model::connect_with_key(&profile, &endpoint, Some(token.clone()))?;
@@ -309,6 +320,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     let saved_path = out.join("final.sparksmith");
     let file = session.engine().to_file();
     sparksmith_io::write_project(&saved_path, &file)?;
+    dump_timelapse_snapshots(&mut session, &out)?;
 
     let project = session.engine().project();
     let scorecard = compute_board_scorecard(project, &CheckSettings::default());
@@ -598,5 +610,75 @@ pub fn run_subagent_live(args: &[String]) -> Result<()> {
     let json_text = serde_json::to_string_pretty(&report)?;
     fs::write(out.join("subagent_report.json"), format!("{json_text}\n"))?;
     println!("{json_text}");
+    Ok(())
+}
+
+/// Walk the engine's linear undo/redo history after a completed workflow run and
+/// write every atomic revision snapshot (`snapshots/step-NNN.sparksmith`) plus
+/// `snapshots/manifest.json` so a full board-build timelapse MP4 can be rendered.
+fn dump_timelapse_snapshots(session: &mut Session, out: &Path) -> Result<()> {
+    let snap_dir = out.join("snapshots");
+    fs::create_dir_all(&snap_dir)?;
+    let mut steps_undone = 0usize;
+    while session.engine().undo_step().is_some() {
+        let rev = session.engine().revision();
+        if session
+            .execute(Request::Undo(RevisionParams {
+                expected_revision: rev,
+            }))
+            .is_err()
+        {
+            break;
+        }
+        steps_undone = steps_undone.saturating_add(1);
+    }
+
+    let mut manifest: Vec<Value> = Vec::new();
+    for idx in 0..=steps_undone {
+        let label = session
+            .engine()
+            .undo_step()
+            .map(|s| s.line())
+            .unwrap_or_else(|| "Initial empty board".to_owned());
+        let project = session.engine().project();
+        let filename = format!("step-{idx:03}.sparksmith");
+        let path = snap_dir.join(&filename);
+        let file = session.engine().to_file();
+        sparksmith_io::write_project(&path, &file)?;
+        manifest.push(json!({
+            "step": idx,
+            "file": filename,
+            "label": label,
+            "instances": project.instances.len(),
+            "placed": project.placements.len(),
+            "nets": project.nets.len(),
+            "areas": project.floorplan.layers.iter().map(|l| l.areas.len()).sum::<usize>(),
+            "corridors": project.floorplan.layers.iter().map(|l| l.corridors.len()).sum::<usize>(),
+            "blocks": project.blocks.len(),
+            "tracks": project.tracks.len(),
+            "vias": project.vias.len(),
+            "fills_computed": project.fills.iter().filter(|f| f.computed.is_some()).count(),
+        }));
+        if idx < steps_undone {
+            let rev = session.engine().revision();
+            if session
+                .execute(Request::Redo(RevisionParams {
+                    expected_revision: rev,
+                }))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    fs::write(
+        snap_dir.join("manifest.json"),
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    eprintln!(
+        "[workflow-live] wrote {} timelapse snapshots to {}",
+        manifest.len(),
+        snap_dir.display()
+    );
     Ok(())
 }
