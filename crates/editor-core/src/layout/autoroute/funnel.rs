@@ -168,9 +168,9 @@ pub fn pull_string_with_siblings(
         let sib_slice = siblings
             .and_then(|t| t.slots.get(&(ls.layer, pid)))
             .map(Vec::as_slice);
-        let Some((left, right)) =
-            oriented_shrunk_portal(ls, p, r_from, r_to, rules, params, sib_slice)
-        else {
+        let Some((left, right)) = oriented_shrunk_portal(
+            ls, p, r_from, r_to, leg.start, leg.end, rules, params, sib_slice,
+        ) else {
             continue;
         };
         portals.push((left, right));
@@ -239,11 +239,14 @@ pub fn pull_string_with_siblings(
 /// `r_to`, shrink each side inward by the required clearance + half-width +
 /// 45° diagonal setback margin, and narrow to this net's lateral slot when
 /// `siblings` share the portal.
+#[allow(clippy::too_many_arguments)]
 fn oriented_shrunk_portal(
     ls: &LayerSpace,
     p: &SpacePortal,
     r_from: u32,
     r_to: u32,
+    leg_start: Point,
+    leg_end: Point,
     rules: &BoardRules<'_>,
     params: &TopoParams,
     siblings: Option<&[PortalSibling]>,
@@ -264,8 +267,9 @@ fn oriented_shrunk_portal(
     if len < 1e-9 {
         return Some((lp, rp));
     }
-    let mut inset_l = obstacle_inset(ls.obstacles.get(lo as usize), lp, rules, params);
-    let mut inset_r = obstacle_inset(ls.obstacles.get(ro as usize), rp, rules, params);
+    let (eff_w, _) = super::topo::portal_effective_width(ls, p, rules, leg_start, leg_end, params);
+    let mut inset_l = obstacle_inset(ls.obstacles.get(lo as usize), lp, rules, params, eff_w);
+    let mut inset_r = obstacle_inset(ls.obstacles.get(ro as usize), rp, rules, params, eff_w);
 
     // Reserve lateral corridor slots for left/right siblings sharing this portal.
     if let Some(sibs) = siblings
@@ -333,9 +337,10 @@ fn obstacle_inset(
     vertex: Point,
     rules: &BoardRules<'_>,
     params: &TopoParams,
+    track_width: f64,
 ) -> f64 {
     let Some(obs) = obs else {
-        return params.width * 0.5 + FUNNEL_MARGIN_MM;
+        return track_width * 0.5 + FUNNEL_MARGIN_MM;
     };
     if params.own_net(obs.net) && !obs.is_keepout {
         return 0.0;
@@ -360,8 +365,8 @@ fn obstacle_inset(
         }
     };
     // Small 45° corner setback margin (capped so tight pin-to-pin gaps stay passable).
-    let diag_setback = ((params.width * 0.5 + clear) * DIAG_SETBACK_FACTOR * 0.25).min(0.06);
-    body_radius + clear + params.width * 0.5 + FUNNEL_MARGIN_MM + diag_setback
+    let diag_setback = ((track_width * 0.5 + clear) * DIAG_SETBACK_FACTOR * 0.25).min(0.06);
+    body_radius + clear + track_width * 0.5 + FUNNEL_MARGIN_MM + diag_setback
 }
 
 fn simplify(points: &[Point]) -> Vec<Point> {

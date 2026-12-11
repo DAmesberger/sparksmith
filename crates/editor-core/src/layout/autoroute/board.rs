@@ -276,14 +276,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         .collect();
     plane_nets.sort_unstable();
 
-    let pair_pad_positions: Vec<Point> = if !pair_nets.is_empty() {
-        layout::pads(&work)
-            .into_iter()
-            .filter(|p| pair_nets.contains(&p.net))
-            .map(|p| p.position)
-            .collect()
+    let (pair_pad_positions, pair_instances): (Vec<Point>, BTreeSet<Id>) = if !pair_nets.is_empty()
+    {
+        let mut pts = Vec::new();
+        let mut insts = BTreeSet::new();
+        for p in layout::pads(&work) {
+            if pair_nets.contains(&p.net) {
+                pts.push(p.position);
+                insts.insert(p.instance);
+            }
+        }
+        (pts, insts)
     } else {
-        Vec::new()
+        (Vec::new(), BTreeSet::new())
     };
 
     if !plane_nets.is_empty() {
@@ -308,9 +313,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 .iter()
                 .filter(|p| p.net == net && !p.through)
                 .filter(|p| {
-                    !pair_pad_positions
-                        .iter()
-                        .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
+                    !pair_instances.contains(&p.instance)
+                        && !pair_pad_positions
+                            .iter()
+                            .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
                 })
                 .cloned()
                 .collect();

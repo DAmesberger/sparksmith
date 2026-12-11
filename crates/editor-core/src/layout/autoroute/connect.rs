@@ -8,12 +8,13 @@ use super::profile::RoutingProfile;
 use super::topo::{
     self, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
 };
-use crate::diagnostics::{Error, ObjectRef, Result};
-use crate::geometry::Point;
+use crate::diagnostics::{Error, FindingCode, ObjectRef, Result};
+use crate::geometry::{Point, polygon_contains, signed_area2};
 use crate::ids::{Endpoint, Id};
 use crate::layout::board_edge::{BoardEdges, EdgeVerdict};
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::copper::CopperRing;
+use crate::layout::fill::FILL_CHORD_MM;
 use crate::layout::limits::BoardRules;
 use crate::layout::meander::{self, MeanderStyle, TuneAmount, TuneRequest};
 use crate::layout::obstacles::Obstacles;
@@ -25,7 +26,7 @@ use crate::layout::route_space::RouteSpace;
 use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepRequest};
 use crate::layout::{self, CURVE_SLACK_MM, EPS, ViaRequest, WorldPad, apply_routes, via_class};
 use crate::library::{PadKind, PasteRule};
-use crate::model::fill::FillRegion;
+use crate::model::fill::{Fill, FillRegion};
 use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan};
 use crate::rules::signal::{DiffPair, DiffPairId};
 use crate::rules::{ClassLayer, ClassSpan, CopperObject};
@@ -150,8 +151,46 @@ pub fn net_constraints(
     Ok((allowed_layers, budget))
 }
 
+/// Whether `fill` acts as a copper reference/power plane: either a board-wide
+/// fill (`FillRegion::Board`) on any copper layer or a non-empty drawn polygon
+/// fill (`FillRegion::Drawn`) on an inner copper layer.
+pub(crate) fn is_plane_fill(fill: &Fill) -> bool {
+    if fill.region == FillRegion::Board {
+        return true;
+    }
+    if !matches!(fill.layer, CopperLayer::Inner(_)) || fill.outline.segments.is_empty() {
+        return false;
+    }
+    let ring = fill.outline.flatten(FILL_CHORD_MM);
+    ring.len() >= 3 && signed_area2(&ring).abs() > 1e-9
+}
+
+/// Exact geometric point-in-fill check: `true` if `fill` is board-wide or if
+/// `pt` lies inside `fill.outline`.
+pub fn fill_covers_point(_project: &Project, fill: &Fill, pt: Point) -> bool {
+    if fill.region == FillRegion::Board {
+        return true;
+    }
+    if fill.outline.segments.is_empty() {
+        return false;
+    }
+    let ring = fill.outline.flatten(FILL_CHORD_MM);
+    ring.len() >= 3 && polygon_contains(&ring, pt)
+}
+
+/// Whether `net` has a plane fill on `layer` geometrically covering `pt`.
+fn net_plane_covers_point(project: &Project, net: Id, layer: CopperLayer, pt: Point) -> bool {
+    project.fills.iter().any(|f| {
+        f.net == Some(net)
+            && f.layer == layer
+            && is_plane_fill(f)
+            && fill_covers_point(project, f, pt)
+    })
+}
+
 /// Copper layers marked as reference planes in the stackup or carrying a
-/// board-wide fill of another net (routing signals on them carries a penalty).
+/// board-wide or inner drawn plane fill of another net (routing signals on
+/// them carries a penalty).
 pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
     let mut planes = BTreeSet::new();
     let layers = project.stackup.layers();
@@ -161,22 +200,20 @@ pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLa
         }
     }
     for fill in &project.fills {
-        if fill.region == FillRegion::Board && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
+        if is_plane_fill(fill) && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
             planes.insert(fill.layer);
         }
     }
     planes
 }
 
-/// Board-wide fill layers belonging to `net` (e.g. GND plane on Inner 1, +3V3
-/// plane on Inner 2).
+/// Plane fill layers belonging to `net` (board-wide fills on any layer, or
+/// non-empty drawn polygon fills on inner copper layers, e.g. GND on Inner 1
+/// or +3V3 on Inner 2).
 pub fn own_plane_layers(project: &Project, net: Id) -> Vec<CopperLayer> {
     let mut layers = Vec::new();
     for fill in &project.fills {
-        if fill.region == FillRegion::Board
-            && fill.net == Some(net)
-            && !layers.contains(&fill.layer)
-        {
+        if fill.net == Some(net) && is_plane_fill(fill) && !layers.contains(&fill.layer) {
             layers.push(fill.layer);
         }
     }
@@ -386,6 +423,15 @@ fn route_single_net_connect(
                 Error::NotFound("layout.route_connect: `to` pad not found on net".into())
             })?;
 
+        if let Some(pair) = project.rules.pair_of(net)
+            && pad_a.instance != pad_b.instance
+        {
+            return Err(Error::Invalid(format!(
+                "layout.route_connect: net {net} belongs to differential pair '{}' (id {}); route inter-component connections via `{{\"pair\": {}}}` instead",
+                pair.name, pair.id.0, pair.id.0
+            )));
+        }
+
         let outcome = connect_pad_pair(
             &mut work,
             net,
@@ -431,7 +477,21 @@ fn route_single_net_connect(
             }
         }
     } else {
-        // Plane-filled net optimization: if `net` has a board-wide fill layer
+        if let Some(pair) = project.rules.pair_of(net) {
+            let graph = CopperGraph::of(&work);
+            if graph
+                .airwires()
+                .into_iter()
+                .any(|(a, b)| a.net == net && a.instance != b.instance)
+            {
+                return Err(Error::Invalid(format!(
+                    "layout.route_connect: net {net} belongs to differential pair '{}' (id {}); route inter-component connections via `{{\"pair\": {}}}` instead",
+                    pair.name, pair.id.0, pair.id.0
+                )));
+            }
+        }
+
+        // Plane-filled net optimization: if `net` has a plane fill layer
         // (e.g. GND on Inner 1, +3V3 on Inner 2), first fan out SMD pads on
         // other layers with short legal via stubs onto the fill layer.
         let own_planes = own_plane_layers(&work, net);
@@ -445,7 +505,7 @@ fn route_single_net_connect(
         }
 
         // Route remaining open airwires for this net (skipping pads already
-        // tied to an own plane fill when `own_planes` covers them).
+        // tied to the same own plane fill when `own_planes` covers them).
         let max_iters = 128;
         let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         for _ in 0..max_iters {
@@ -461,10 +521,9 @@ fn route_single_net_connect(
                     if own_planes.is_empty() {
                         return true;
                     }
-                    // If both pads are already connected to an own plane layer
-                    // via copper/through-hole, a refill joins them.
-                    !(pad_reaches_any_layer(&work, &graph, a, &own_planes)
-                        && pad_reaches_any_layer(&work, &graph, b, &own_planes))
+                    // If both pads are already connected to the same own plane
+                    // fill via copper/through-hole, a refill joins them.
+                    !pads_share_own_plane_fill(&work, &graph, a, b, &own_planes)
                 })
                 .collect();
             if airwires.is_empty() {
@@ -562,21 +621,26 @@ fn route_single_net_connect(
         length_mm: round3(total_len),
         detour_factor: round3(detour),
         layers_used: layers_used.into_iter().collect(),
-        blocked: if remaining > 0 { last_blocked } else { None },
+        blocked: if remaining > 0 {
+            last_blocked.or_else(|| {
+                Some(
+                    "Coupled differential-pair routing could not connect all inter-component pads"
+                        .into(),
+                )
+            })
+        } else {
+            None
+        },
         blocker: if remaining > 0 { last_blocker } else { None },
         cuts: if remaining > 0 { last_cuts } else { Vec::new() },
     })
 }
 
-/// Whether `pad`'s current copper island already has a pad or via on any layer
-/// in `target_layers`.
-fn pad_reaches_any_layer(
-    project: &Project,
-    graph: &CopperGraph,
-    pad: &WorldPad,
-    target_layers: &[CopperLayer],
-) -> bool {
-    if target_layers.iter().any(|&l| pad.on(l)) {
+/// Whether `pad`'s current copper island already has a pad, via, or track on
+/// `fill.layer` geometrically covered by `fill`.
+fn pad_reaches_fill(project: &Project, graph: &CopperGraph, pad: &WorldPad, fill: &Fill) -> bool {
+    let layer = fill.layer;
+    if pad.on(layer) && fill_covers_point(project, fill, pad.position) {
         return true;
     }
     let stack = project.stackup.layers();
@@ -596,21 +660,25 @@ fn pad_reaches_any_layer(
     };
     for &pidx in &island.pads {
         if let Some(other) = graph.pads().get(pidx)
-            && target_layers.iter().any(|&l| other.on(l))
+            && other.on(layer)
+            && fill_covers_point(project, fill, other.position)
         {
             return true;
         }
     }
     for &vid in &island.vias {
         if let Some(via) = project.via(vid)
-            && target_layers.iter().any(|&l| via.on(l, &stack))
+            && via.on(layer, &stack)
+            && fill_covers_point(project, fill, via.position)
         {
             return true;
         }
     }
     for &tid in &island.tracks {
         if let Some(t) = project.tracks.iter().find(|t| t.id == tid)
-            && target_layers.contains(&t.layer)
+            && t.layer == layer
+            && (fill_covers_point(project, fill, t.start)
+                || fill_covers_point(project, fill, t.end))
         {
             return true;
         }
@@ -618,8 +686,42 @@ fn pad_reaches_any_layer(
     false
 }
 
+/// Whether `pad`'s current copper island already reaches a covering plane fill
+/// of `pad.net` on any layer in `target_layers`.
+fn pad_reaches_any_layer(
+    project: &Project,
+    graph: &CopperGraph,
+    pad: &WorldPad,
+    target_layers: &[CopperLayer],
+) -> bool {
+    project.fills.iter().any(|fill| {
+        fill.net == Some(pad.net)
+            && target_layers.contains(&fill.layer)
+            && is_plane_fill(fill)
+            && pad_reaches_fill(project, graph, pad, fill)
+    })
+}
+
+/// Whether `pad_a` and `pad_b` both reach the same own-net plane fill on a
+/// layer in `target_layers` (so a refill will join them without extra routing).
+fn pads_share_own_plane_fill(
+    project: &Project,
+    graph: &CopperGraph,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    target_layers: &[CopperLayer],
+) -> bool {
+    project.fills.iter().any(|fill| {
+        fill.net == Some(pad_a.net)
+            && target_layers.contains(&fill.layer)
+            && is_plane_fill(fill)
+            && pad_reaches_fill(project, graph, pad_a, fill)
+            && pad_reaches_fill(project, graph, pad_b, fill)
+    })
+}
+
 /// Drop short legal fanout stub + through-via from SMD pads of a plane-filled
-/// net (`GND`, `+3V3`) onto the net's board-wide fill layer, strictly through
+/// net (`GND`, `+3V3`) onto the net's plane fill layer, strictly through
 /// `router::plan`.
 pub(crate) fn fanout_smd_pads_to_plane(
     work: &mut Project,
@@ -650,10 +752,7 @@ pub(crate) fn fanout_specific_pads_to_plane(
     target_planes: &[CopperLayer],
     mode: RouteMode,
 ) -> (usize, f64, Vec<CopperLayer>) {
-    let Some(&target_plane) = target_planes.first() else {
-        return (0, 0.0, Vec::new());
-    };
-    if smd_pads.is_empty() {
+    if target_planes.is_empty() || smd_pads.is_empty() {
         return (0, 0.0, Vec::new());
     }
     let class = layout::net_class(work, net);
@@ -694,15 +793,30 @@ pub(crate) fn fanout_specific_pads_to_plane(
 
     for pad in smd_pads {
         let pad_layer = CopperLayer::from(pad.layer);
-        // Re-check if an earlier via on an adjacent pad already joined this pad.
+        // Filter `target_planes` to plane layers whose own-net fill actually
+        // covers `pad.position` so split planes (e.g. AGND/DGND) stitch each
+        // pad cleanly into only the plane zone covering that pad.
+        let pad_planes: Vec<CopperLayer> = target_planes
+            .iter()
+            .copied()
+            .filter(|&pl| net_plane_covers_point(work, net, pl, pad.position))
+            .collect();
+        if pad_planes.is_empty() {
+            continue;
+        }
+        // Re-check if an earlier via on an adjacent pad already joined this pad
+        // to one of its covering plane fills.
         let g_now = CopperGraph::of(work);
-        if pad_reaches_any_layer(work, &g_now, pad, target_planes) {
+        if pad_reaches_any_layer(work, &g_now, pad, &pad_planes) {
             continue;
         }
         // Check net-class via allowance before placing a via.
-        if via_class::check_change(work, net, target_plane, true).is_err() {
-            break;
-        }
+        let Some(&target_plane) = pad_planes
+            .iter()
+            .find(|&&pl| via_class::check_change(work, net, pl, true).is_ok())
+        else {
+            continue;
+        };
         let pad_half = 0.5 * pad.size[0].max(pad.size[1]);
         let clear_start = (pad_half + diameter * 0.5 + 0.15).max(0.65);
         let mut candidates: Vec<Point> = Vec::new();
@@ -762,51 +876,65 @@ pub(crate) fn fanout_specific_pads_to_plane(
         }
 
         let index = RouteIndex::of(work);
-        for cand in candidates {
-            // Never place an open via inside an SMD pad's solder-paste opening
-            // (`board.via_in_pad_open`) or invade a `Forbid` corridor.
-            if via_hits_open_paste_pad(work, cand, drill, diameter, ViaFill::None) {
-                continue;
-            }
-            if fp_guidance.segment_violates_forbid_corridor(net, pad_layer, pad.position, cand) {
-                continue;
-            }
-            let via_req = ViaRequest {
-                net,
-                position: cand,
-                drill,
-                diameter,
-                span: ViaSpan::Through,
-                tented,
-                fill: ViaFill::None,
-            };
-            let step_req = RouteStepRequest {
-                net,
-                width: fan_w,
-                layer: pad_layer,
-                head: pad.position,
-                to: cand,
-                posture: Posture::Diagonal,
-                flipped: false,
-                via: Some(via_req),
-                via_layer: Some(target_plane),
-                mode,
-                move_vias: true,
-                max_detour: Some(2.5),
-            };
-            let plan = router::plan(work, &index, &step_req);
-            if plan.reached && plan.via_placed {
-                let mut probe = work.clone();
-                if apply_routes(&mut probe, plan.edits).is_ok()
-                    && !adds_drc_defect(&before_drc, &probe)
+        let fan_widths: &[f64] = if min_width + 1e-6 < fan_w {
+            &[fan_w, min_width]
+        } else {
+            &[fan_w]
+        };
+        'pad_fan: for &try_w in fan_widths {
+            for &cand in &candidates {
+                // Keep fanout vias inside this net's covering plane zone on
+                // `target_plane` (critical near split-plane boundaries such as
+                // AGND | DGND).
+                if !net_plane_covers_point(work, net, target_plane, cand) {
+                    continue;
+                }
+                // Never place an open via inside an SMD pad's solder-paste opening
+                // (`board.via_in_pad_open`) or invade a `Forbid` corridor.
+                if via_hits_open_paste_pad(work, cand, drill, diameter, ViaFill::None) {
+                    continue;
+                }
+                if fp_guidance.segment_violates_forbid_corridor(net, pad_layer, pad.position, cand)
                 {
-                    before_drc = drc_defect_counts(&probe);
-                    *work = probe;
-                    connected += 1;
-                    length_mm += euclid(pad.position, cand);
-                    layers_used.insert(pad_layer);
-                    layers_used.insert(target_plane);
-                    break;
+                    continue;
+                }
+                let via_req = ViaRequest {
+                    net,
+                    position: cand,
+                    drill,
+                    diameter,
+                    span: ViaSpan::Through,
+                    tented,
+                    fill: ViaFill::None,
+                };
+                let step_req = RouteStepRequest {
+                    net,
+                    width: try_w,
+                    layer: pad_layer,
+                    head: pad.position,
+                    to: cand,
+                    posture: Posture::Diagonal,
+                    flipped: false,
+                    via: Some(via_req),
+                    via_layer: Some(target_plane),
+                    mode,
+                    move_vias: true,
+                    max_detour: Some(2.5),
+                };
+                let plan = router::plan(work, &index, &step_req);
+                if plan.reached && plan.via_placed {
+                    let mut probe = work.clone();
+                    if apply_routes(&mut probe, plan.edits).is_ok()
+                        && !adds_drc_defect(&before_drc, &probe)
+                    {
+                        before_drc = drc_defect_counts(&probe);
+                        *work = probe;
+                        connected += 1;
+                        length_mm += euclid(pad.position, cand);
+                        layers_used.insert(pad_layer);
+                        layers_used.insert(target_plane);
+                        break 'pad_fan;
+                    }
                 }
             }
         }
@@ -924,6 +1052,13 @@ pub(crate) fn connect_pad_pair_cached(
     }
 
     let class = layout::net_class(work, net);
+    let min_width = work.rules.track_width_min(class).value;
+    let neck_width = (min_width + 1e-6 < width).then_some(min_width);
+    let neck_radius_mm = if neck_width.is_some() {
+        topo::DEFAULT_NECK_RADIUS_MM
+    } else {
+        0.0
+    };
     let (via_drill, via_diameter) = work.rules.via_size(class).value;
     let tented = work.rules.effective().mask.tent_vias;
     let planes = plane_layers_for(work, &[net]);
@@ -942,6 +1077,8 @@ pub(crate) fn connect_pad_pair_cached(
         net,
         pair_nets: None,
         width,
+        neck_width,
+        neck_radius_mm,
         via_diameter,
         allowed_layers: allowed_layers.to_vec(),
         prefer_layers: prefer_layers.to_vec(),
@@ -994,11 +1131,18 @@ pub(crate) fn connect_pad_pair_cached(
             for leg in &gpath.legs {
                 if let Some(ls) = space.layers.get(leg.layer_idx) {
                     for &pid in &leg.portals {
-                        if ls
-                            .portals
-                            .get(pid as usize)
-                            .is_some_and(|p| p.clear_width_mm + 1e-6 < width)
-                        {
+                        if ls.portals.get(pid as usize).is_some_and(|p| {
+                            !topo::portal_passable_for_endpoints(
+                                ls,
+                                p,
+                                &rules,
+                                pad_a.position,
+                                pad_b.position,
+                                &params,
+                                false,
+                            )
+                            .0
+                        }) {
                             stale_gpath = true;
                             failed_portals.push((leg.layer, pid));
                             params.banned_portals.insert((leg.layer, pid));
@@ -1355,6 +1499,8 @@ fn realize_topo_path(
     let Some(first_leg) = path.legs.first() else {
         return Err(("Empty topological path".into(), None, None));
     };
+    let path_start = first_leg.start;
+    let path_end = path.legs.last().map_or(first_leg.end, |l| l.end);
     let mut cur_pt = first_leg.start;
     let mut cur_layer = first_leg.layer;
     let mut prev_dir: Option<Point> = None;
@@ -1374,7 +1520,10 @@ fn realize_topo_path(
 
         // Walk intermediate same-layer waypoints via `router::plan`, passing
         // incoming direction & lookahead target so both elbow flips are scored
-        // for continuity, bend count, and length.
+        // for continuity, bend count, and length. When full trunk width cannot
+        // squeeze through a fine-pitch pad breakout/entry portal, neck down
+        // strictly within the pad-escape zone (`>= track_width_min`) and widen
+        // immediately back to full `width` outside the pin field.
         for wi in 1..stop_at {
             let wp = waypoints[wi];
             if euclid(cur_pt, wp) < 0.03 {
@@ -1384,8 +1533,9 @@ fn realize_topo_path(
                 .get(wi + 1)
                 .copied()
                 .or_else(|| path.vias.get(li).map(|v| v.0));
-            match step_same_layer(
-                &mut cand, net, width, cur_layer, cur_pt, wp, prev_dir, lookahead, mode,
+            match step_same_layer_with_neck(
+                &mut cand, net, width, params, path_start, path_end, cur_layer, cur_pt, wp,
+                prev_dir, lookahead, mode,
             ) {
                 Ok((end_pt, end_dir, len, shoved)) => {
                     cur_pt = end_pt;
@@ -1414,7 +1564,7 @@ fn realize_topo_path(
                     })
                     .unwrap_or(nl.end)
             });
-            match step_layer_change(
+            let via_step = step_layer_change(
                 &mut cand,
                 net,
                 width,
@@ -1428,7 +1578,88 @@ fn realize_topo_path(
                 via_diameter,
                 tented,
                 mode,
-            ) {
+            )
+            .or_else(|orig_err| {
+                let mut try_widths: Vec<f64> = Vec::new();
+                if let Some(nw) = params.neck_width
+                    && nw + 1e-6 < width
+                    && params.neck_radius_mm > 0.0
+                    && (in_neck_zone(cur_pt, path_start, path_end, params.neck_radius_mm + 0.5)
+                        || in_neck_zone(via_pos, path_start, path_end, params.neck_radius_mm + 0.5))
+                {
+                    try_widths.extend(neck_width_candidates(width, nw));
+                }
+                for &w_try in &try_widths {
+                    if let Ok(ok) = step_layer_change(
+                        &mut cand,
+                        net,
+                        w_try,
+                        cur_layer,
+                        next_layer,
+                        cur_pt,
+                        via_pos,
+                        next_target,
+                        prev_dir,
+                        via_drill,
+                        via_diameter,
+                        tented,
+                        mode,
+                    ) {
+                        return Ok(ok);
+                    }
+                }
+                // When departing directly from an SMD pad into a nearby via
+                // site past an offset NPTH locating hole or adjacent pad, try
+                // at most 2 forward axial staging probes at the tightest legal
+                // neck width in Walkaround mode so we clear the pad row cleanly
+                // without multiplying via-offset retries.
+                if euclid(cur_pt, path_start) <= 0.15 {
+                    let stage_w = try_widths.last().copied().unwrap_or(width);
+                    let dx = via_pos[0] - cur_pt[0];
+                    let dy = via_pos[1] - cur_pt[1];
+                    let y_sign = if dy.abs() > 1e-6 { dy.signum() } else { 1.0 };
+                    let x_sign = if dx.abs() > 1e-6 { dx.signum() } else { 1.0 };
+                    let axes: [[f64; 2]; 2] = if dy.abs() >= dx.abs() {
+                        [[0.0, y_sign], [x_sign, 0.0]]
+                    } else {
+                        [[x_sign, 0.0], [0.0, y_sign]]
+                    };
+                    for axis in axes {
+                        let stage = [cur_pt[0] + axis[0] * 0.60, cur_pt[1] + axis[1] * 0.60];
+                        let mut trial = cand.clone();
+                        if let Ok((p1, dir1, len1, sh1)) = step_same_layer(
+                            &mut trial,
+                            net,
+                            stage_w,
+                            cur_layer,
+                            cur_pt,
+                            stage,
+                            prev_dir,
+                            Some(via_pos),
+                            RouteMode::Walkaround,
+                        ) && let Ok((end_pt, len2, sh2)) = step_layer_change(
+                            &mut trial,
+                            net,
+                            stage_w,
+                            cur_layer,
+                            next_layer,
+                            p1,
+                            via_pos,
+                            next_target,
+                            dir1,
+                            via_drill,
+                            via_diameter,
+                            tented,
+                            RouteMode::Walkaround,
+                        ) {
+                            cand = trial;
+                            return Ok((end_pt, len1 + len2, sh1 + sh2));
+                        }
+                    }
+                }
+                Err(orig_err)
+            });
+            match via_step {
                 Ok((end_pt, len, shoved)) => {
                     cur_pt = end_pt;
                     cur_layer = next_layer;
@@ -1446,10 +1677,13 @@ fn realize_topo_path(
     if let Some(last_leg) = path.legs.last()
         && euclid(cur_pt, last_leg.end) >= 0.03
     {
-        match step_same_layer(
+        match step_same_layer_with_neck(
             &mut cand,
             net,
             width,
+            params,
+            path_start,
+            path_end,
             cur_layer,
             cur_pt,
             last_leg.end,
@@ -1655,6 +1889,260 @@ fn step_same_layer(
         },
         last_blocker,
     ))
+}
+
+fn in_neck_zone(pt: Point, start: Point, end: Point, radius_mm: f64) -> bool {
+    euclid(pt, start) <= radius_mm || euclid(pt, end) <= radius_mm
+}
+
+/// Descending legal neck widths strictly below `width` and `>= min_w` so pad
+/// breakouts keep the widest DRC-clean copper that fits through the tight gap.
+fn neck_width_candidates(width: f64, min_w: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(2);
+    if width - min_w >= 0.25 {
+        let mid = ((0.5 * (width + min_w)) * 100.0).floor() / 100.0;
+        if mid > min_w + 0.02 && mid < width - 0.02 {
+            out.push(mid);
+        }
+    }
+    out.push(min_w);
+    out
+}
+
+type StepSameLayerResult =
+    std::result::Result<(Point, Option<Point>, f64, usize), (String, Option<ObjectRef>)>;
+
+/// Step `from -> to` at full `width`, falling back to a short DRC-legal
+/// necked-down segment (`>= track_width_min`) ONLY inside the pad-escape/entry
+/// zone around `path_start` / `path_end` and widening immediately back to full
+/// `width` once clear of the pin field.
+#[allow(clippy::too_many_arguments)]
+fn step_same_layer_with_neck(
+    cand: &mut Project,
+    net: Id,
+    width: f64,
+    params: &TopoParams,
+    path_start: Point,
+    path_end: Point,
+    layer: CopperLayer,
+    from: Point,
+    to: Point,
+    prev_dir: Option<Point>,
+    lookahead: Option<Point>,
+    mode: RouteMode,
+) -> StepSameLayerResult {
+    let orig_err =
+        match step_same_layer(cand, net, width, layer, from, to, prev_dir, lookahead, mode) {
+            Ok(ok) => return Ok(ok),
+            Err(err) => err,
+        };
+    if let Ok(ok) = step_via_pad_exit_stage(
+        cand, net, width, layer, from, to, path_start, path_end, prev_dir, lookahead, mode,
+    ) {
+        return Ok(ok);
+    }
+    let Some(nw) = params.neck_width else {
+        return Err(orig_err);
+    };
+    if nw + 1e-6 >= width || params.neck_radius_mm <= 0.0 {
+        return Err(orig_err);
+    }
+    let reach = params.neck_radius_mm + 0.5;
+    let from_in = in_neck_zone(from, path_start, path_end, reach);
+    let to_in = in_neck_zone(to, path_start, path_end, reach);
+    if !from_in && !to_in {
+        return Err(orig_err);
+    }
+    let seg_len = euclid(from, to);
+    let candidates = neck_width_candidates(width, nw);
+
+    // Short segment inside the pad-escape zone: step directly at the widest
+    // legal neck width that clears the tight pin field. If a single 2-segment
+    // 45° elbow clips either an adjacent pad (turning too early) or an offset
+    // locating hole (turning too late), stage straight out of the pad first by
+    // a short axial step before angling through the tight portal.
+    if seg_len <= reach {
+        for &w_try in &candidates {
+            if let Ok(ok) =
+                step_same_layer(cand, net, w_try, layer, from, to, prev_dir, lookahead, mode)
+            {
+                return Ok(ok);
+            }
+            if let Ok(ok) = step_via_pad_exit_stage(
+                cand, net, w_try, layer, from, to, path_start, path_end, prev_dir, lookahead, mode,
+            ) {
+                return Ok(ok);
+            }
+        }
+        return Err(orig_err);
+    }
+
+    // Long segment entering or leaving the pad-escape zone: keep the necked
+    // transition short (`<= neck_radius_mm`) and immediately widen back to full
+    // `width` for the open-board run.
+    let ux = (to[0] - from[0]) / seg_len;
+    let uy = (to[1] - from[1]) / seg_len;
+    for &w_try in &candidates {
+        for (si, &split_d) in [1.4_f64, params.neck_radius_mm].iter().enumerate() {
+            if split_d + 0.25 >= seg_len {
+                continue;
+            }
+            let allow_stage = si == 0 && (w_try - nw).abs() <= 1e-6;
+            if from_in && !to_in {
+                let mid = [from[0] + ux * split_d, from[1] + uy * split_d];
+                let mut trial = cand.clone();
+                let first = step_same_layer(
+                    &mut trial,
+                    net,
+                    w_try,
+                    layer,
+                    from,
+                    mid,
+                    prev_dir,
+                    Some(to),
+                    mode,
+                )
+                .or_else(|e| {
+                    if allow_stage {
+                        step_via_pad_exit_stage(
+                            &mut trial,
+                            net,
+                            w_try,
+                            layer,
+                            from,
+                            mid,
+                            path_start,
+                            path_end,
+                            prev_dir,
+                            Some(to),
+                            mode,
+                        )
+                    } else {
+                        Err(e)
+                    }
+                });
+                if let Ok((p1, dir1, len1, sh1)) = first
+                    && let Ok((p2, dir2, len2, sh2)) = step_same_layer(
+                        &mut trial, net, width, layer, p1, to, dir1, lookahead, mode,
+                    )
+                {
+                    *cand = trial;
+                    return Ok((p2, dir2.or(dir1), len1 + len2, sh1 + sh2));
+                }
+            } else if !from_in && to_in {
+                let mid = [to[0] - ux * split_d, to[1] - uy * split_d];
+                let mut trial = cand.clone();
+                if let Ok((p1, dir1, len1, sh1)) = step_same_layer(
+                    &mut trial,
+                    net,
+                    width,
+                    layer,
+                    from,
+                    mid,
+                    prev_dir,
+                    Some(to),
+                    mode,
+                ) {
+                    let second = step_same_layer(
+                        &mut trial, net, w_try, layer, p1, to, dir1, lookahead, mode,
+                    )
+                    .or_else(|e| {
+                        if allow_stage {
+                            step_via_pad_exit_stage(
+                                &mut trial, net, w_try, layer, p1, to, path_start, path_end, dir1,
+                                lookahead, mode,
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    });
+                    if let Ok((p2, dir2, len2, sh2)) = second {
+                        *cand = trial;
+                        return Ok((p2, dir2.or(dir1), len1 + len2, sh1 + sh2));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback when a tight segment slightly exceeds `reach` (e.g. direct step
+    // between two nearby tight pads on the same connector).
+    if seg_len <= params.neck_radius_mm * 1.6 {
+        for &w_try in &candidates {
+            if let Ok(ok) =
+                step_same_layer(cand, net, w_try, layer, from, to, prev_dir, lookahead, mode)
+            {
+                return Ok(ok);
+            }
+            if let Ok(ok) = step_via_pad_exit_stage(
+                cand, net, w_try, layer, from, to, path_start, path_end, prev_dir, lookahead, mode,
+            ) {
+                return Ok(ok);
+            }
+        }
+    }
+
+    Err(orig_err)
+}
+
+/// Stages a short straight step along the dominant axis out of `path_start`
+/// (or into `path_end`) so a necked track clears an adjacent fine-pitch pad
+/// before turning 45° around an offset locating hole or neighboring obstacle.
+#[allow(clippy::too_many_arguments)]
+fn step_via_pad_exit_stage(
+    cand: &mut Project,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    from: Point,
+    to: Point,
+    path_start: Point,
+    path_end: Point,
+    prev_dir: Option<Point>,
+    lookahead: Option<Point>,
+    mode: RouteMode,
+) -> StepSameLayerResult {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let at_start = euclid(from, path_start) <= 0.15;
+    let at_end = euclid(to, path_end) <= 0.15;
+    if !at_start && !at_end {
+        return Err(("Not at pad endpoint".into(), None));
+    }
+    let y_sign = if dy.abs() > 1e-6 { dy.signum() } else { 1.0 };
+    let x_sign = if dx.abs() > 1e-6 { dx.signum() } else { 1.0 };
+    let axes: [[f64; 2]; 2] = if dy.abs() >= dx.abs() {
+        [[0.0, y_sign], [x_sign, 0.0]]
+    } else {
+        [[x_sign, 0.0], [0.0, y_sign]]
+    };
+    for axis in axes {
+        for &exit_d in &[0.60_f64, 0.45] {
+            let stage = if at_start {
+                [from[0] + axis[0] * exit_d, from[1] + axis[1] * exit_d]
+            } else {
+                [to[0] - axis[0] * exit_d, to[1] - axis[1] * exit_d]
+            };
+            let mut trial = cand.clone();
+            if let Ok((p1, dir1, len1, sh1)) = step_same_layer(
+                &mut trial,
+                net,
+                width,
+                layer,
+                from,
+                stage,
+                prev_dir,
+                Some(to),
+                mode,
+            ) && let Ok((p2, dir2, len2, sh2)) =
+                step_same_layer(&mut trial, net, width, layer, p1, to, dir1, lookahead, mode)
+            {
+                *cand = trial;
+                return Ok((p2, dir2.or(dir1), len1 + len2, sh1 + sh2));
+            }
+        }
+    }
+    Err(("Pad-exit staging blocked".into(), None))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1931,9 +2419,12 @@ pub(crate) fn route_pair_connect_with_context(
     //    D+ and A7/B7 D-) without introducing impedance or pair-gap violations.
     join_duplicate_pair_pads(&mut work, &pair, &allowed_layers, request.mode, &before_drc);
 
-    // 3. Finish any remaining half-connections (such as tight interleaved
-    //    connector break-outs or duplicate-pin jumpers) with single-ended
-    //    `router::plan` legs at the pair's impedance width.
+    // 3. Finish any remaining same-component duplicate-pin jumpers (e.g.
+    //    USB-C A6/B6 D+ and A7/B7 D-) with single-ended `router::plan` legs at
+    //    the pair's impedance width. NEVER route inter-component differential
+    //    trunks (`pa.instance != pb.instance`) via single-ended fallback — if
+    //    coupled routing failed, leave the edge open/Blocked so Stage 4 rip-up
+    //    clears blockers and retries coupled routing.
     for net in [pair.positive, pair.negative] {
         let style = pair::style(&work, pair.positive, allowed_layers[0]);
         let w = request.width.unwrap_or(style.width);
@@ -1943,7 +2434,7 @@ pub(crate) fn route_pair_connect_with_context(
             let airwires: Vec<(WorldPad, WorldPad)> = graph
                 .airwires()
                 .into_iter()
-                .filter(|(a, _)| a.net == net)
+                .filter(|(a, b)| a.net == net && a.instance == b.instance)
                 .collect();
             if airwires.is_empty() {
                 break;
@@ -2047,7 +2538,16 @@ pub(crate) fn route_pair_connect_with_context(
         length_mm: round3(total_len),
         detour_factor: round3(detour),
         layers_used: layers_used.into_iter().collect(),
-        blocked: if remaining > 0 { last_blocked } else { None },
+        blocked: if remaining > 0 {
+            last_blocked.or_else(|| {
+                Some(
+                    "Coupled differential-pair routing could not connect all inter-component pads"
+                        .into(),
+                )
+            })
+        } else {
+            None
+        },
         blocker: if remaining > 0 { last_blocker } else { None },
         cuts: if remaining > 0 { last_cuts } else { Vec::new() },
     })
@@ -2094,6 +2594,7 @@ fn join_duplicate_pair_pads(
             let layer_p = CopperLayer::from(pa_p.layer);
             let layer_n = CopperLayer::from(pa_n.layer);
             if allowed_layers.contains(&layer_p) && allowed_layers.contains(&layer_n) {
+                let mut bridged_both = false;
                 for &(sign_p, sign_n) in &[(1.0_f64, -1.0_f64), (-1.0_f64, 1.0_f64)] {
                     if let Some(after_p) = try_duplicate_pad_bridge_side(
                         work,
@@ -2119,7 +2620,133 @@ fn join_duplicate_pair_pads(
                         before_pair_imp,
                     ) {
                         *work = after_both;
+                        bridged_both = true;
                         break;
+                    }
+                }
+                // If only one side of the pad row is open (e.g. a board-edge
+                // USB-C receptacle) and another copper layer is allowed, route
+                // one interleaved duplicate pair via that other layer BEFORE
+                // placing the top-side U-bridge so the inner pad is never
+                // sealed inside a pocket too small for a via.
+                if !bridged_both {
+                    let filled_foreign_planes =
+                        plane_layers_for(work, &[pair.positive, pair.negative]);
+                    let stack = work.stackup.layers();
+                    let has_adj_plane = |l: CopperLayer| -> bool {
+                        let Some(pos) = stack.iter().position(|&sl| sl == l) else {
+                            return false;
+                        };
+                        let adj_lo = pos.checked_sub(1).and_then(|i| stack.get(i).copied());
+                        let adj_hi = stack.get(pos + 1).copied();
+                        [adj_lo, adj_hi]
+                            .into_iter()
+                            .flatten()
+                            .any(|al| work.fills.iter().any(|f| is_plane_fill(f) && f.layer == al))
+                    };
+                    let mut non_pad_layers: Vec<CopperLayer> = allowed_layers
+                        .iter()
+                        .copied()
+                        .filter(|&l| l != layer_p && !filled_foreign_planes.contains(&l))
+                        .collect();
+                    // Prefer layers directly adjacent to a reference plane fill
+                    // (e.g. Inner(2) next to Inner(1) GND) before outer layers.
+                    non_pad_layers.sort_by_key(|&l| u8::from(!has_adj_plane(l)));
+                    if !non_pad_layers.is_empty() {
+                        for (via_net, via_a, via_b, top_net, top_a, top_b) in [
+                            (pair.negative, pa_n, pb_n, pair.positive, pa_p, pb_p),
+                            (pair.positive, pa_p, pb_p, pair.negative, pa_n, pb_n),
+                        ] {
+                            let (_, via_budget) =
+                                net_constraints(work, via_net, Some(2)).unwrap_or((Vec::new(), 2));
+                            if via_budget < 2 {
+                                continue;
+                            }
+                            for &alt_layer in &non_pad_layers {
+                                let Some(trial) = try_duplicate_pad_via_bridge(
+                                    work,
+                                    pair,
+                                    via_net,
+                                    w,
+                                    layer_p,
+                                    alt_layer,
+                                    via_a,
+                                    via_b,
+                                    before_drc,
+                                    before_pair_imp,
+                                ) else {
+                                    continue;
+                                };
+                                if let Some(after_both) = try_duplicate_pad_bridge(
+                                    &trial,
+                                    pair,
+                                    top_net,
+                                    w,
+                                    layer_p,
+                                    top_a,
+                                    top_b,
+                                    before_drc,
+                                    before_pair_imp,
+                                ) {
+                                    *work = after_both;
+                                    bridged_both = true;
+                                    break;
+                                }
+                                let (_, top_vias) = net_constraints(&trial, top_net, Some(2))
+                                    .unwrap_or((Vec::new(), 2));
+                                let mut top_pairs: Vec<(WorldPad, WorldPad)> =
+                                    vec![(top_a.clone(), top_b.clone())];
+                                if let Some(tap_ta) =
+                                    duplicate_pad_track_tap(&trial, top_net, top_a, 2.6)
+                                {
+                                    top_pairs.insert(0, (top_b.clone(), tap_ta));
+                                }
+                                if let Some(tap_tb) =
+                                    duplicate_pad_track_tap(&trial, top_net, top_b, 2.6)
+                                {
+                                    top_pairs.insert(0, (top_a.clone(), tap_tb));
+                                }
+                                for (t_src, t_dst) in top_pairs {
+                                    let mut trial_both = trial.clone();
+                                    let res_top = connect_pad_pair(
+                                        &mut trial_both,
+                                        top_net,
+                                        w,
+                                        &t_src,
+                                        &t_dst,
+                                        allowed_layers,
+                                        &[layer_p],
+                                        &[],
+                                        top_vias,
+                                        None,
+                                        mode,
+                                        &PortalPricing::default(),
+                                        None,
+                                    );
+                                    if matches!(res_top, SingleOutcome::Routed { .. })
+                                        && pads_connected_in_graph(
+                                            &trial_both,
+                                            top_net,
+                                            top_a,
+                                            top_b,
+                                        )
+                                        && !adds_drc_defect(before_drc, &trial_both)
+                                        && pair_impedance_defects(&trial_both, pair)
+                                            <= before_pair_imp
+                                    {
+                                        *work = trial_both;
+                                        bridged_both = true;
+                                        break;
+                                    }
+                                }
+                                if bridged_both {
+                                    break;
+                                }
+                            }
+                            if bridged_both {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2289,7 +2916,7 @@ fn try_duplicate_pad_bridge_side_len(
     );
 
     let mut best: Option<(f64, Project)> = None;
-    for extra in [0.12_f64, 0.35, 0.70] {
+    for extra in [0.12_f64, 0.35, 0.70, 1.15, 1.65] {
         let d = 0.5 * long_side + clr + 0.5 * width + extra;
         let mid_a = [
             pa.position[0] + axis[0] * sign * d,
@@ -2364,6 +2991,310 @@ fn try_duplicate_pad_bridge_side_len(
         }
     }
     best
+}
+
+/// Bridges two interleaved duplicate SMD pads (`pa`, `pb`) of `net` via a
+/// second allowed copper layer (`alt_layer`) using two clean through-vias
+/// strictly through `router::plan`, keeping `pad_layer` clear for the sibling
+/// pair half's same-layer bridge.
+#[allow(clippy::too_many_arguments)]
+fn try_duplicate_pad_via_bridge(
+    work: &Project,
+    pair: &DiffPair,
+    net: Id,
+    width: f64,
+    pad_layer: CopperLayer,
+    alt_layer: CopperLayer,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    before_drc: &LocalDrcAnchor,
+    before_pair_imp: usize,
+) -> Option<Project> {
+    let class = layout::net_class(work, net);
+    let (drill, diameter) = work.rules.via_size(class).value;
+    let tented = work.rules.effective().mask.tent_vias;
+    if via_class::check_change(work, net, alt_layer, true).is_err() {
+        return None;
+    }
+
+    let rad = pa.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let axis = if pa.size[0] >= pa.size[1] {
+        [c, s]
+    } else {
+        [-s, c]
+    };
+    let perp = [-axis[1], axis[0]];
+    let long_side = pa.size[0].max(pa.size[1]).max(pb.size[0].max(pb.size[1]));
+
+    // Pick which endpoint is the unconnected duplicate pad and which already
+    // feeds the escaped pair trunk (if either).
+    let tap_a = duplicate_pad_track_tap(work, net, pa, 1.8);
+    let tap_b = duplicate_pad_track_tap(work, net, pb, 1.8);
+    let mut endpoints: Vec<(Point, Point)> = Vec::new();
+    if let Some(tb) = tap_b {
+        endpoints.push((pa.position, tb.position));
+    }
+    if let Some(ta) = tap_a {
+        endpoints.push((pb.position, ta.position));
+    }
+    endpoints.push((pa.position, pb.position));
+
+    for (src_pt, dst_pt) in endpoints {
+        for sign in [1.0_f64, -1.0] {
+            let stub_d = 0.5 * long_side + 0.08;
+            let stub_tip = [
+                src_pt[0] + axis[0] * sign * stub_d,
+                src_pt[1] + axis[1] * sign * stub_d,
+            ];
+            let mut after_stub = work.clone();
+            let stub_plan = router::plan(
+                &after_stub,
+                &RouteIndex::of(&after_stub),
+                &RouteStepRequest {
+                    net,
+                    width,
+                    layer: pad_layer,
+                    head: src_pt,
+                    to: stub_tip,
+                    posture: Posture::Orthogonal,
+                    flipped: false,
+                    via: None,
+                    via_layer: None,
+                    mode: RouteMode::Walkaround,
+                    move_vias: false,
+                    max_detour: Some(1.2),
+                },
+            );
+            if !stub_plan.reached || apply_routes(&mut after_stub, stub_plan.edits).is_err() {
+                continue;
+            }
+            for &axial in &[0.75_f64, 1.10, 1.55] {
+                let d_ax = 0.5 * long_side + axial;
+                for &lat in &[0.0_f64, -0.70, 0.70, -1.10, 1.10, -1.50, 1.50] {
+                    let v1 = [
+                        src_pt[0] + axis[0] * sign * d_ax + perp[0] * lat,
+                        src_pt[1] + axis[1] * sign * d_ax + perp[1] * lat,
+                    ];
+                    if via_hits_open_paste_pad(&after_stub, v1, drill, diameter, ViaFill::None) {
+                        continue;
+                    }
+                    let via1_req = ViaRequest {
+                        net,
+                        position: v1,
+                        drill,
+                        diameter,
+                        span: ViaSpan::Through,
+                        tented,
+                        fill: ViaFill::None,
+                    };
+                    let mut after_v1_opt: Option<Project> = None;
+                    for &flipped in &[false, true] {
+                        let mut cand_v1 = after_stub.clone();
+                        let plan1 = router::plan(
+                            &cand_v1,
+                            &RouteIndex::of(&cand_v1),
+                            &RouteStepRequest {
+                                net,
+                                width,
+                                layer: pad_layer,
+                                head: stub_tip,
+                                to: v1,
+                                posture: Posture::Diagonal,
+                                flipped,
+                                via: Some(via1_req),
+                                via_layer: Some(alt_layer),
+                                mode: RouteMode::Walkaround,
+                                move_vias: false,
+                                max_detour: Some(1.6),
+                            },
+                        );
+                        if plan1.reached
+                            && plan1.via_placed
+                            && apply_routes(&mut cand_v1, plan1.edits).is_ok()
+                            && !adds_drc_defect(before_drc, &cand_v1)
+                        {
+                            after_v1_opt = Some(cand_v1);
+                            break;
+                        }
+                    }
+                    let Some(after_v1) = after_v1_opt else {
+                        continue;
+                    };
+
+                    // Drop via #2 beside `dst_pt` on `alt_layer -> pad_layer`
+                    // and step cleanly into `dst_pt` on `pad_layer`.
+                    let v2_offsets: &[Point] = &[
+                        [perp[0] * 0.70, perp[1] * 0.70],
+                        [-perp[0] * 0.70, -perp[1] * 0.70],
+                        [
+                            perp[0] * 0.75 + axis[0] * sign * 0.35,
+                            perp[1] * 0.75 + axis[1] * sign * 0.35,
+                        ],
+                        [
+                            -perp[0] * 0.75 + axis[0] * sign * 0.35,
+                            -perp[1] * 0.75 + axis[1] * sign * 0.35,
+                        ],
+                        [axis[0] * sign * d_ax, axis[1] * sign * d_ax],
+                    ];
+                    for &off in v2_offsets {
+                        let v2 = [dst_pt[0] + off[0], dst_pt[1] + off[1]];
+                        if euclid(v1, v2) < diameter + 0.25
+                            || via_hits_open_paste_pad(
+                                &after_v1,
+                                v2,
+                                drill,
+                                diameter,
+                                ViaFill::None,
+                            )
+                        {
+                            continue;
+                        }
+                        let via2_req = ViaRequest {
+                            net,
+                            position: v2,
+                            drill,
+                            diameter,
+                            span: ViaSpan::Through,
+                            tented,
+                            fill: ViaFill::None,
+                        };
+                        let mut after_v2_opt: Option<Project> = None;
+                        for &flipped in &[false, true] {
+                            let mut cand_v2 = after_v1.clone();
+                            let plan2 = router::plan(
+                                &cand_v2,
+                                &RouteIndex::of(&cand_v2),
+                                &RouteStepRequest {
+                                    net,
+                                    width,
+                                    layer: alt_layer,
+                                    head: v1,
+                                    to: v2,
+                                    posture: Posture::Diagonal,
+                                    flipped,
+                                    via: Some(via2_req),
+                                    via_layer: Some(pad_layer),
+                                    mode: RouteMode::Walkaround,
+                                    move_vias: false,
+                                    max_detour: Some(1.6),
+                                },
+                            );
+                            if plan2.reached
+                                && plan2.via_placed
+                                && apply_routes(&mut cand_v2, plan2.edits).is_ok()
+                            {
+                                after_v2_opt = Some(cand_v2);
+                                break;
+                            }
+                        }
+                        let Some(after_v2) = after_v2_opt else {
+                            continue;
+                        };
+                        for &flipped in &[false, true] {
+                            let mut trial = after_v2.clone();
+                            let plan3 = router::plan(
+                                &trial,
+                                &RouteIndex::of(&trial),
+                                &RouteStepRequest {
+                                    net,
+                                    width,
+                                    layer: pad_layer,
+                                    head: v2,
+                                    to: dst_pt,
+                                    posture: Posture::Diagonal,
+                                    flipped,
+                                    via: None,
+                                    via_layer: None,
+                                    mode: RouteMode::Walkaround,
+                                    move_vias: false,
+                                    max_detour: Some(1.5),
+                                },
+                            );
+                            if plan3.reached
+                                && apply_routes(&mut trial, plan3.edits).is_ok()
+                                && pads_connected_in_graph(&trial, net, pa, pb)
+                                && !adds_drc_defect(before_drc, &trial)
+                                && pair_impedance_defects(&trial, pair) <= before_pair_imp
+                            {
+                                return Some(trial);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when `pa` and `pb` on `net` belong to the same connected island
+/// in `CopperGraph`.
+fn pads_connected_in_graph(project: &Project, net: Id, pa: &WorldPad, pb: &WorldPad) -> bool {
+    let g = CopperGraph::of(project);
+    !g.airwires().iter().any(|(a, b)| {
+        a.net == net
+            && ((a.instance == pa.instance
+                && a.pad == pa.pad
+                && b.instance == pb.instance
+                && b.pad == pb.pad)
+                || (a.instance == pb.instance
+                    && a.pad == pb.pad
+                    && b.instance == pa.instance
+                    && b.pad == pa.pad))
+    })
+}
+
+/// If `pad` is already connected to a track of `net` on `pad.layer` that runs
+/// past `tap_dist_mm` outside the fine-pitch pad row, returns a virtual tap
+/// `WorldPad` positioned on that track so an interleaved duplicate pad can tap
+/// cleanly onto the escaped trunk via another layer without squeezing back
+/// between adjacent 0.50 mm pads.
+fn duplicate_pad_track_tap(
+    project: &Project,
+    net: Id,
+    pad: &WorldPad,
+    tap_dist_mm: f64,
+) -> Option<WorldPad> {
+    let pad_layer = CopperLayer::from(pad.layer);
+    let mut best: Option<(f64, Point)> = None;
+    for t in &project.tracks {
+        if t.net != net || t.layer != pad_layer {
+            continue;
+        }
+        let seg_len = euclid(t.start, t.end);
+        if seg_len < 0.5 {
+            continue;
+        }
+        let d_start = euclid(t.start, pad.position);
+        let d_end = euclid(t.end, pad.position);
+        if d_start.min(d_end) > 1.5 {
+            continue;
+        }
+        let (near_pt, far_pt) = if d_start <= d_end {
+            (t.start, t.end)
+        } else {
+            (t.end, t.start)
+        };
+        let d_far = euclid(far_pt, pad.position);
+        if d_far < tap_dist_mm * 0.75 {
+            continue;
+        }
+        let ux = (far_pt[0] - near_pt[0]) / seg_len;
+        let uy = (far_pt[1] - near_pt[1]) / seg_len;
+        let advance = (tap_dist_mm - euclid(near_pt, pad.position)).clamp(0.2, seg_len - 0.1);
+        let pt = [near_pt[0] + ux * advance, near_pt[1] + uy * advance];
+        let err = (euclid(pt, pad.position) - tap_dist_mm).abs();
+        if best.is_none_or(|(be, _)| err < be) {
+            best = Some((err, pt));
+        }
+    }
+    best.map(|(_, pt)| {
+        let mut tap = pad.clone();
+        tap.instance = 0;
+        tap.position = pt;
+        tap
+    })
 }
 
 /// Find Prim-MST edges between component instances that carry both halves of
@@ -2581,6 +3512,8 @@ fn connect_pair_endpoints_with_profile(
         net: pair.positive,
         pair_nets: Some(nets),
         width: envelope,
+        neck_width: None,
+        neck_radius_mm: 0.0,
         // Use standard via diameter so paired adjacent/staggered vias are
         // eligible instead of demanding a giant ~2.0 mm empty circular site.
         via_diameter: diameter,
@@ -3350,6 +4283,8 @@ fn try_pair_normal_approach(
             net: pair.positive,
             pair_nets: Some(nets),
             width: envelope,
+            neck_width: None,
+            neck_radius_mm: 0.0,
             via_diameter: diameter,
             allowed_layers: allowed_layers.to_vec(),
             prefer_layers: prefer_layers.to_vec(),
@@ -3567,6 +4502,8 @@ fn try_pair_fine_pitch_escape(
                 net: pair.positive,
                 pair_nets: Some(nets),
                 width: envelope,
+                neck_width: None,
+                neck_radius_mm: 0.0,
                 via_diameter: diameter,
                 allowed_layers: allowed_layers.to_vec(),
                 prefer_layers: prefer_layers.to_vec(),
@@ -4428,12 +5365,13 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
     false
 }
 
-/// Counts main-trunk `impedance.mismatch` and `pair.gap` defects on `pair` so
-/// coupled pair routing, duplicate-pad jumpers, and skew meanders enforce
-/// tight target gap & differential impedance across the main trunk while
-/// exempting short fine-pitch pad-escape necking segments (`<= 2.5 mm` from
-/// either endpoint pad center) from hard rejection during pair realization.
-fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
+/// Counts main-trunk `impedance.mismatch`, `pair.gap`, and configured
+/// `pair.uncoupled` defects on `pair` so coupled pair routing, duplicate-pad
+/// jumpers, and skew meanders enforce tight target gap, differential impedance,
+/// and coupled-length limits across the main trunk while exempting short
+/// fine-pitch pad-escape necking segments (`<= 2.5 mm` from either endpoint pad
+/// center) from gap/impedance hard rejection during pair realization.
+pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
     const PAD_ESCAPE_EXEMPT_MM: f64 = 2.5;
     let pad_centers: Vec<Point> = layout::pads(project)
         .into_iter()
@@ -4493,6 +5431,24 @@ fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
                     }
                 }
             }
+        }
+    }
+
+    // 3. Uncoupled-length limit (`pair.uncoupled`) when configured on the pair
+    //    or its net class (e.g. catches split-layer uncoupled trunks while
+    //    leaving skew to `match_pair_skew` after routing).
+    if signal.pair_max_uncoupled.is_some() {
+        let pair_graph = CopperGraph::of_nets(project, &[pair.positive, pair.negative]);
+        let has_uncoupled = layout::length::pair_checks(
+            project,
+            &pair_graph,
+            pair,
+            &crate::rules::signal::CheckSettings::default(),
+        )
+        .iter()
+        .any(|f| f.code == FindingCode::PairUncoupled);
+        if has_uncoupled {
+            defects += 1;
         }
     }
 
@@ -4591,7 +5547,11 @@ fn tight_pad_escapes(project: &Project, pad: &WorldPad, width: f64) -> Vec<(Poin
     let min_w = project.rules.track_width_min(class).value;
     let short_side = pad.size[0].min(pad.size[1]);
     let long_side = pad.size[0].max(pad.size[1]);
-    let neck_w = width.min(short_side.max(min_w)).max(min_w);
+    let pad_neck_w = width.min(short_side.max(min_w)).max(min_w);
+    let mut neck_widths = vec![pad_neck_w];
+    if min_w + 1e-6 < pad_neck_w {
+        neck_widths.push(min_w);
+    }
 
     let rad = pad.rotation_deg.to_radians();
     let (s, c) = rad.sin_cos();
@@ -4601,21 +5561,55 @@ fn tight_pad_escapes(project: &Project, pad: &WorldPad, width: f64) -> Vec<(Poin
     } else {
         [-s, c]
     };
+    let perp = [-axis[1], axis[0]];
     let out_dot =
         (pad.position[0] - centroid[0]) * axis[0] + (pad.position[1] - centroid[1]) * axis[1];
     let first_sign = if out_dot >= 0.0 { 1.0 } else { -1.0 };
 
+    let board_bounds = crate::geometry::Bounds::of(project.board().outer.flatten(0.2));
+    let in_board = |pt: Point| -> bool {
+        board_bounds.is_none_or(|b| {
+            pt[0] >= b.min[0] + 0.15
+                && pt[0] <= b.max[0] - 0.15
+                && pt[1] >= b.min[1] + 0.15
+                && pt[1] <= b.max[1] - 0.15
+        })
+    };
+
     let mut out = Vec::new();
-    for sign in [first_sign, -first_sign] {
-        for extra in [0.35, 0.70, 1.35, 2.10] {
-            let d = 0.5 * long_side + extra;
-            out.push((
-                [
+    // Always try straight long-axis escapes across all legal neck widths first
+    // so neighboring fine-pitch pins stay unobstructed.
+    for &neck_w in &neck_widths {
+        for sign in [first_sign, -first_sign] {
+            for extra in [0.45, 1.05, 1.90] {
+                let d = 0.5 * long_side + extra;
+                let pt = [
                     pad.position[0] + axis[0] * sign * d,
                     pad.position[1] + axis[1] * sign * d,
-                ],
-                neck_w,
-            ));
+                ];
+                if in_board(pt) {
+                    out.push((pt, neck_w));
+                }
+            }
+        }
+    }
+    // Only if straight escapes are blocked (e.g. an offset NPTH locating hole
+    // sits directly in front of a wide power pad), try lateral-shifted escapes
+    // at the tightest legal neck width.
+    if let Some(&tight_w) = neck_widths.last()
+        && tight_w + 1e-6 < width
+    {
+        for sign in [first_sign, -first_sign] {
+            let d = 0.5 * long_side + 1.05;
+            for lat in [-0.45_f64, 0.45] {
+                let pt = [
+                    pad.position[0] + axis[0] * sign * d + perp[0] * lat,
+                    pad.position[1] + axis[1] * sign * d + perp[1] * lat,
+                ];
+                if in_board(pt) {
+                    out.push((pt, tight_w));
+                }
+            }
         }
     }
     out
@@ -4656,36 +5650,164 @@ fn try_fine_pitch_escape(
             return None;
         }
         let straight_mm = euclid(tight_pad.position, other_pad.position);
+        let long_side = tight_pad.size[0].max(tight_pad.size[1]);
+        let rad = tight_pad.rotation_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let pad_axis = if tight_pad.size[0] >= tight_pad.size[1] {
+            [c, s]
+        } else {
+            [-s, c]
+        };
+        let mut space_builds = 0usize;
+        const MAX_SIDE_SPACE_BUILDS: usize = 6;
+        // Collect existing same-net vias already outside the tight pin field
+        // belonging to `other_pad`'s copper component (so a second fine-pitch
+        // power pad can cleanly join the first pad's breakout via/trunk rather
+        // than squeezing back into `other_pad`'s tight pin gap).
+        let other_component_vias: Vec<Point> = {
+            let mut vs: Vec<Point> = work
+                .vias
+                .iter()
+                .filter(|v| {
+                    v.net == net
+                        && euclid(v.position, other_pad.position) >= 0.80
+                        && euclid(v.position, tight_pad.position) >= 0.80
+                })
+                .map(|v| v.position)
+                .collect();
+            vs.sort_by(|&a, &b| {
+                euclid(a, tight_pad.position).total_cmp(&euclid(b, tight_pad.position))
+            });
+            vs.truncate(2);
+            vs
+        };
         for &(esc_pt, neck_w) in escapes {
+            if space_builds >= MAX_SIDE_SPACE_BUILDS {
+                break;
+            }
             let mut trial = work.clone();
             let index = RouteIndex::of(&trial);
-            let req = RouteStepRequest {
-                net,
-                width: neck_w,
-                layer: pad_layer,
-                head: tight_pad.position,
-                to: esc_pt,
-                posture: Posture::Orthogonal,
-                flipped: false,
-                via: None,
-                via_layer: None,
-                mode: RouteMode::Walkaround,
-                move_vias: false,
-                max_detour: Some(1.2),
-            };
-            let plan = router::plan(&trial, &index, &req);
+            let mut plan = router::plan(
+                &trial,
+                &index,
+                &RouteStepRequest {
+                    net,
+                    width: neck_w,
+                    layer: pad_layer,
+                    head: tight_pad.position,
+                    to: esc_pt,
+                    posture: Posture::Orthogonal,
+                    flipped: false,
+                    via: None,
+                    via_layer: None,
+                    mode: RouteMode::Walkaround,
+                    move_vias: false,
+                    max_detour: Some(1.2),
+                },
+            );
             if !plan.reached {
-                continue;
+                plan = router::plan(
+                    &trial,
+                    &index,
+                    &RouteStepRequest {
+                        net,
+                        width: neck_w,
+                        layer: pad_layer,
+                        head: tight_pad.position,
+                        to: esc_pt,
+                        posture: Posture::Diagonal,
+                        flipped: false,
+                        via: None,
+                        via_layer: None,
+                        mode: RouteMode::Walkaround,
+                        move_vias: false,
+                        max_detour: Some(1.5),
+                    },
+                );
             }
-            let stub_len = edits_length(&plan.edits, net);
-            if apply_routes(&mut trial, plan.edits).is_err() || adds_drc_defect(before_drc, &trial)
-            {
-                continue;
-            }
+            let stub_len = if plan.reached {
+                let len = edits_length(&plan.edits, net);
+                if apply_routes(&mut trial, plan.edits).is_err()
+                    || adds_drc_defect(before_drc, &trial)
+                {
+                    continue;
+                }
+                len
+            } else {
+                // Two-step axial pad-exit then 45° diagonal to dodge offset
+                // locating holes directly in front of the pad.
+                let ax_dot = (esc_pt[0] - tight_pad.position[0]) * pad_axis[0]
+                    + (esc_pt[1] - tight_pad.position[1]) * pad_axis[1];
+                let ax_sign = if ax_dot >= 0.0 { 1.0 } else { -1.0 };
+                let pad_edge = [
+                    tight_pad.position[0] + pad_axis[0] * ax_sign * (0.5 * long_side + 0.04),
+                    tight_pad.position[1] + pad_axis[1] * ax_sign * (0.5 * long_side + 0.04),
+                ];
+                let mut staged = work.clone();
+                let p1 = router::plan(
+                    &staged,
+                    &RouteIndex::of(&staged),
+                    &RouteStepRequest {
+                        net,
+                        width: neck_w,
+                        layer: pad_layer,
+                        head: tight_pad.position,
+                        to: pad_edge,
+                        posture: Posture::Orthogonal,
+                        flipped: false,
+                        via: None,
+                        via_layer: None,
+                        mode: RouteMode::Walkaround,
+                        move_vias: false,
+                        max_detour: Some(1.2),
+                    },
+                );
+                if !p1.reached || apply_routes(&mut staged, p1.edits).is_err() {
+                    continue;
+                }
+                let len1 = euclid(tight_pad.position, pad_edge);
+                let mut reached_stage = None;
+                for &flipped in &[false, true] {
+                    let mut cand_stage = staged.clone();
+                    let p2 = router::plan(
+                        &cand_stage,
+                        &RouteIndex::of(&cand_stage),
+                        &RouteStepRequest {
+                            net,
+                            width: neck_w,
+                            layer: pad_layer,
+                            head: pad_edge,
+                            to: esc_pt,
+                            posture: Posture::Diagonal,
+                            flipped,
+                            via: None,
+                            via_layer: None,
+                            mode: RouteMode::Walkaround,
+                            move_vias: false,
+                            max_detour: Some(1.6),
+                        },
+                    );
+                    if p2.reached {
+                        let len2 = edits_length(&p2.edits, net);
+                        if apply_routes(&mut cand_stage, p2.edits).is_ok()
+                            && !adds_drc_defect(before_drc, &cand_stage)
+                        {
+                            reached_stage = Some((cand_stage, len1 + len2));
+                            break;
+                        }
+                    }
+                }
+                let Some((cand_stage, total_stub)) = reached_stage else {
+                    continue;
+                };
+                trial = cand_stage;
+                total_stub
+            };
             // Route from `esc_pt` to `other_pad` on `trial` using a virtual pad.
             let mut virtual_pad = tight_pad.clone();
             virtual_pad.position = esc_pt;
             let class = layout::net_class(&trial, net);
+            let min_w = trial.rules.track_width_min(class).value;
             let (via_drill, via_diameter) = trial.rules.via_size(class).value;
             let tented = trial.rules.effective().mask.tent_vias;
             let end_layers: Vec<CopperLayer> = allowed_layers
@@ -4698,6 +5820,12 @@ fn try_fine_pitch_escape(
                 net,
                 pair_nets: None,
                 width,
+                neck_width: (min_w + 1e-6 < width).then_some(min_w),
+                neck_radius_mm: if min_w + 1e-6 < width {
+                    topo::DEFAULT_NECK_RADIUS_MM
+                } else {
+                    0.0
+                },
                 via_diameter,
                 allowed_layers: allowed_layers.to_vec(),
                 prefer_layers: prefer_layers.to_vec(),
@@ -4720,8 +5848,9 @@ fn try_fine_pitch_escape(
                 pad: other_pad.pad,
             });
             // Try routing from `esc_pt` on `pad_layer`, and if blocked on tight
-            // 2-layer breakouts, also try dropping a clean via at `esc_pt` to
-            // escape onto another allowed copper layer (e.g. Bottom).
+            // breakouts, also try dropping a clean via at `esc_pt` onto at most
+            // one preferred non-plane alternate layer (reusing `trial`'s already
+            // validated stub so both straight and 2-step lateral escapes work).
             let mut start_variants: Vec<(Project, CopperLayer, f64, u32)> =
                 vec![(trial.clone(), pad_layer, stub_len, max_vias)];
             if max_vias > 0
@@ -4736,45 +5865,35 @@ fn try_fine_pitch_escape(
                     tented,
                     fill: ViaFill::None,
                 };
-                for &alt_layer in allowed_layers {
-                    if alt_layer == pad_layer {
-                        continue;
-                    }
-                    let mut with_via = work.clone();
-                    let plan = router::plan(
-                        &with_via,
-                        &RouteIndex::of(&with_via),
-                        &RouteStepRequest {
-                            net,
-                            width: neck_w,
-                            layer: pad_layer,
-                            head: tight_pad.position,
-                            to: esc_pt,
-                            posture: Posture::Orthogonal,
-                            flipped: false,
-                            via: Some(via_req),
-                            via_layer: Some(alt_layer),
-                            mode: RouteMode::Walkaround,
-                            move_vias: false,
-                            max_detour: Some(1.2),
-                        },
-                    );
-                    if plan.reached && plan.via_placed {
-                        let vlen = edits_length(&plan.edits, net);
-                        if apply_routes(&mut with_via, plan.edits).is_ok()
-                            && !adds_drc_defect(before_drc, &with_via)
-                        {
-                            start_variants.push((
-                                with_via,
-                                alt_layer,
-                                vlen,
-                                max_vias.saturating_sub(1),
-                            ));
-                        }
+                let mut alt_candidates: Vec<CopperLayer> = allowed_layers
+                    .iter()
+                    .copied()
+                    .filter(|&l| l != pad_layer)
+                    .collect();
+                alt_candidates.sort_by_key(|l| params.plane_layers.contains(l));
+                if let Some(&alt_layer) = alt_candidates.first() {
+                    let mut with_via = trial.clone();
+                    let via_edit = layout::RouteEditSet {
+                        vias: vec![via_req],
+                        ..Default::default()
+                    };
+                    if apply_routes(&mut with_via, via_edit).is_ok()
+                        && !adds_drc_defect(before_drc, &with_via)
+                    {
+                        start_variants.push((
+                            with_via,
+                            alt_layer,
+                            stub_len,
+                            max_vias.saturating_sub(1),
+                        ));
                     }
                 }
             }
             for (base_trial, start_layer, base_len, rem_vias) in start_variants {
+                if space_builds >= MAX_SIDE_SPACE_BUILDS {
+                    break;
+                }
+                space_builds += 1;
                 let vspace = RouteSpace::of(&base_trial);
                 let vaux = SpaceGraphAux::of(&vspace);
                 let vrules = BoardRules::of(&base_trial);
@@ -4821,6 +5940,54 @@ fn try_fine_pitch_escape(
                         layers,
                     });
                 }
+                // Reuse the already-built `vspace` to try tapping an existing
+                // same-net via outside the tight pin field (e.g. a sibling power
+                // pad's breakout via) and verify it merges `tight_pad` with
+                // `other_pad` in `CopperGraph`.
+                for &tap_via in &other_component_vias {
+                    let via_layers: Vec<CopperLayer> = allowed_layers.to_vec();
+                    if let TopoOutcome::Found(tp) = topo::find_path(
+                        &vspace,
+                        &vaux,
+                        &vrules,
+                        virtual_pad.position,
+                        &[start_layer],
+                        None,
+                        tap_via,
+                        &via_layers,
+                        None,
+                        &vparams,
+                        pricing,
+                    ) && let Ok((cand, len, shoved, mut layers)) = realize_topo_path(
+                        &base_trial,
+                        &vspace,
+                        &vrules,
+                        &vparams,
+                        &tp,
+                        None,
+                        net,
+                        width,
+                        via_drill,
+                        via_diameter,
+                        tented,
+                        mode,
+                        max_detour,
+                        euclid(tight_pad.position, tap_via).max(0.5),
+                        before_drc,
+                    ) && pads_connected_in_graph(&cand, net, tight_pad, other_pad)
+                    {
+                        if !layers.contains(&pad_layer) {
+                            layers.insert(0, pad_layer);
+                        }
+                        *work = cand;
+                        return Some(SingleOutcome::Routed {
+                            length_mm: base_len + len,
+                            straight_mm,
+                            shoved,
+                            layers,
+                        });
+                    }
+                }
             }
         }
         None
@@ -4837,15 +6004,55 @@ fn try_fine_pitch_escape(
         return Some(r);
     }
     // Dual-end fine-pitch escape (e.g. bridging two interleaved pads like USB-C
-    // A6 and B6 on the same fine-pitch connector): escape both pads straight
-    // along their long axes at necked width, then connect the two clear tips.
+    // A6 and B6 on the same fine-pitch connector): collect up to 2 reachable
+    // stubs on each side, then connect the two clear tips.
     if !esc_a.is_empty() && !esc_b.is_empty() {
         let layer_a = CopperLayer::from(pad_a.layer);
         let layer_b = CopperLayer::from(pad_b.layer);
         if allowed_layers.contains(&layer_a) && allowed_layers.contains(&layer_b) {
             let straight_mm = euclid(pad_a.position, pad_b.position);
-            for &(pt_a, nw_a) in esc_a.iter().take(4) {
-                for &(pt_b, nw_b) in esc_b.iter().take(4) {
+            let base_idx = RouteIndex::of(work);
+            let pick_reachable = |pad: &WorldPad,
+                                  layer: CopperLayer,
+                                  escapes: &[(Point, f64)]|
+             -> Vec<(Point, f64)> {
+                let mut good = Vec::new();
+                for &(pt, nw) in escapes {
+                    let plan = router::plan(
+                        work,
+                        &base_idx,
+                        &RouteStepRequest {
+                            net,
+                            width: nw,
+                            layer,
+                            head: pad.position,
+                            to: pt,
+                            posture: Posture::Orthogonal,
+                            flipped: false,
+                            via: None,
+                            via_layer: None,
+                            mode: RouteMode::Walkaround,
+                            move_vias: false,
+                            max_detour: Some(1.2),
+                        },
+                    );
+                    if plan.reached {
+                        good.push((pt, nw));
+                        if good.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+                good
+            };
+            let reach_a = pick_reachable(pad_a, layer_a, &esc_a);
+            let reach_b = pick_reachable(pad_b, layer_b, &esc_b);
+            let mut dual_space_builds = 0usize;
+            for &(pt_a, nw_a) in &reach_a {
+                for &(pt_b, nw_b) in &reach_b {
+                    if dual_space_builds >= 2 {
+                        break;
+                    }
                     let mut trial = work.clone();
                     let plan_a = router::plan(
                         &trial,
@@ -4901,17 +6108,26 @@ fn try_fine_pitch_escape(
                     {
                         continue;
                     }
+                    dual_space_builds += 1;
                     let class = layout::net_class(&trial, net);
+                    let min_w = trial.rules.track_width_min(class).value;
                     let (via_drill, via_diameter) = trial.rules.via_size(class).value;
                     let tented = trial.rules.effective().mask.tent_vias;
                     let space = RouteSpace::of(&trial);
                     let aux = SpaceGraphAux::of(&space);
                     let rules = BoardRules::of(&trial);
                     let (needs_unbroken_reference, _) = net_reference_requirement(&trial, net);
+                    let dual_w = nw_a.min(nw_b);
                     let params = TopoParams {
                         net,
                         pair_nets: None,
-                        width: nw_a.min(nw_b),
+                        width: dual_w,
+                        neck_width: (min_w + 1e-6 < dual_w).then_some(min_w),
+                        neck_radius_mm: if min_w + 1e-6 < dual_w {
+                            topo::DEFAULT_NECK_RADIUS_MM
+                        } else {
+                            0.0
+                        },
                         via_diameter,
                         allowed_layers: allowed_layers.to_vec(),
                         prefer_layers: prefer_layers.to_vec(),

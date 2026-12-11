@@ -549,6 +549,62 @@ pub fn start_run(
     std::thread::Builder::new()
         .name("assistant-run".into())
         .spawn(sparksmith_core::library::standards::carried(move || {
+            let mut config = start.config;
+            if config.subagents.is_none() {
+                let connect_sub = Arc::clone(&connect);
+                let tx_snap = tx.clone();
+                let flag_snap = Arc::clone(&flag);
+                let wake_snap = Arc::clone(&wake);
+                let sub_grant = start.grant.clone().narrowed(&start.loaded.workflow.reach);
+                let subagent_runtime = Arc::new(sparksmith_assist::subagent::SubagentRuntime {
+                    connect: Arc::new(move || {
+                        connect_sub().map_err(sparksmith_assist::Error::Config)
+                    }),
+                    snapshot: Arc::new(move || {
+                        if flag_snap.load(Ordering::Relaxed) {
+                            return Err(sparksmith_assist::Error::Config(
+                                "snapshot cancelled when workflow run stopped".into(),
+                            ));
+                        }
+                        let (reply_tx, reply_rx) = channel();
+                        let (done_tx, done_rx) = channel();
+                        let grant_copy = sub_grant.clone();
+                        let work: Work = Box::new(move |session| {
+                            let _ = reply_tx.send(sparksmith_assist::subagent::SubagentSnapshot {
+                                engine: session.engine().fork(),
+                                grant: grant_copy,
+                            });
+                        });
+                        if tx_snap.send(FromRun::Work(work, done_tx)).is_err() {
+                            return Err(sparksmith_assist::Error::Config(
+                                "the workflow run ended before snapshot could be taken".into(),
+                            ));
+                        }
+                        wake_snap();
+                        loop {
+                            match done_rx.recv_timeout(POLL) {
+                                Ok(()) => break,
+                                Err(RecvTimeoutError::Timeout)
+                                    if !flag_snap.load(Ordering::Relaxed) => {}
+                                Err(_) => {
+                                    return Err(sparksmith_assist::Error::Config(
+                                        "snapshot cancelled when workflow run stopped".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        reply_rx.try_recv().map_err(|_| {
+                            sparksmith_assist::Error::Config(
+                                "snapshot cancelled when workflow run stopped".into(),
+                            )
+                        })
+                    }),
+                    candidates: Arc::new(sparksmith_assist::subagent::CandidateStore::new()),
+                    // Candidates replay through WindowDesk inside the workflow's open turn.
+                    apply_changeset: None,
+                });
+                config = config.with_subagents(subagent_runtime);
+            }
             let stop = Cancel::from(Arc::clone(&flag));
             let outcome = stop.scope(|| {
                 connect().and_then(|mut backend| {
@@ -556,7 +612,7 @@ pub fn start_run(
                         loaded: &start.loaded,
                         inputs: start.inputs,
                         grant: start.grant,
-                        config: &start.config,
+                        config: &config,
                     };
                     runner::run_workflow(
                         run,

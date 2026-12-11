@@ -617,6 +617,17 @@ pub fn apply_candidate_tool_spec() -> ToolSpec {
     }
 }
 
+/// Append `spawn_agents` and `apply_candidate` to a coordinator tool catalog
+/// if they are not already present.
+pub fn append_subagent_tools(tools: &mut Vec<ToolSpec>) {
+    if !tools.iter().any(|t| t.name == SPAWN_AGENTS_TOOL) {
+        tools.push(spawn_agents_tool_spec());
+    }
+    if !tools.iter().any(|t| t.name == APPLY_CANDIDATE_TOOL) {
+        tools.push(apply_candidate_tool_spec());
+    }
+}
+
 /// Tool catalog exposed to a subagent: NEVER contains `spawn_agents` or
 /// `apply_candidate` (`MAX_DEPTH = 1`), and restricts `read_only` workers to
 /// strictly read-only verbs (`find`, `describe`, `query`).
@@ -872,6 +883,136 @@ pub fn execute_apply_candidate(raw_input: &Value, runtime: &SubagentRuntime) -> 
         Ok(outcome) => json!({ "ok": true, "result": outcome }),
         Err(err) => crate::verbs::failure("subagent.apply_failed", err.to_string()),
     }
+}
+
+/// Execute an `apply_candidate` coordinator tool call during a workflow run.
+///
+/// Uses `runtime.apply_changeset` when the host provided one; otherwise dry-runs
+/// the candidate's recorded mutations on a forked session and replays them
+/// through `desk` inside the workflow's open `turn` so the entire workflow
+/// remains one undoable step.
+pub(crate) fn execute_apply_candidate_on_desk(
+    raw_input: &Value,
+    runtime: &SubagentRuntime,
+    desk: &mut dyn crate::desk::Desk,
+    grant: &Grant,
+    turn: Option<&str>,
+) -> Value {
+    if runtime.apply_changeset.is_some() {
+        return execute_apply_candidate(raw_input, runtime);
+    }
+    let parsed: ApplyCandidateInput = match serde_json::from_value(raw_input.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return crate::verbs::failure(
+                "subagent.invalid_input",
+                format!("invalid apply_candidate arguments: {err}"),
+            );
+        }
+    };
+    let Some(changeset) = runtime.candidates.get(parsed.changeset_id.trim()) else {
+        return crate::verbs::failure(
+            "subagent.candidate_not_found",
+            format!(
+                "no stored candidate with changeset_id {:?}",
+                parsed.changeset_id
+            ),
+        );
+    };
+    let effective_label = parsed
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(changeset.label.as_str())
+        .to_owned();
+    let Some((before_rev, forked)) =
+        crate::desk::with(desk, |s| (s.engine().revision(), s.engine().fork()))
+    else {
+        return crate::verbs::failure(
+            "subagent.apply_failed",
+            "the workflow session ended before candidate could be applied".into(),
+        );
+    };
+    if changeset.mutations.is_empty() {
+        if !changeset.operations.is_empty() {
+            return crate::verbs::failure(
+                "subagent.apply_unavailable",
+                "this host requires recorded verb mutations or an apply_changeset callback".into(),
+            );
+        }
+        return json!({
+            "ok": true,
+            "result": ApplyResult {
+                changeset_id: changeset.changeset_id,
+                applied: false,
+                before_revision: before_rev,
+                after_revision: before_rev,
+                ops_count: 0,
+                label: effective_label,
+            }
+        });
+    }
+    // Verify atomicity on an isolated fork before touching the live session.
+    let mut dry = Session::new(forked);
+    for step in &changeset.mutations {
+        let mut input = step.input.clone();
+        if let Some(obj) = input.as_object_mut()
+            && obj.contains_key("expected_revision")
+        {
+            obj.insert("expected_revision".into(), json!(dry.engine().revision()));
+        }
+        let envelope = Agent {
+            session: &mut dry,
+            grant,
+            turn: None,
+            window: None,
+            asker: &mut NoOne,
+        }
+        .verb(&step.verb, input);
+        if envelope["ok"] != true {
+            let msg = envelope["error"]["message"]
+                .as_str()
+                .unwrap_or("candidate replay step refused");
+            return crate::verbs::failure(
+                "subagent.apply_failed",
+                format!("candidate rebase failed on {}: {msg}", step.verb),
+            );
+        }
+    }
+    // Replay onto the live desk inside the workflow's open turn.
+    let mut after_rev = before_rev;
+    for step in &changeset.mutations {
+        let mut input = step.input.clone();
+        if let Some(obj) = input.as_object_mut()
+            && obj.contains_key("expected_revision")
+        {
+            let cur_rev = crate::desk::with(desk, |s| s.engine().revision()).unwrap_or(after_rev);
+            obj.insert("expected_revision".into(), json!(cur_rev));
+        }
+        let called = desk.verb(grant, turn, &step.verb, input);
+        if called.envelope["ok"] != true {
+            let msg = called.envelope["error"]["message"]
+                .as_str()
+                .unwrap_or("candidate apply step refused");
+            return crate::verbs::failure(
+                "subagent.apply_failed",
+                format!("candidate apply failed on {}: {msg}", step.verb),
+            );
+        }
+        after_rev = called.after;
+    }
+    json!({
+        "ok": true,
+        "result": ApplyResult {
+            changeset_id: changeset.changeset_id,
+            applied: after_rev != before_rev,
+            before_revision: before_rev,
+            after_revision: after_rev,
+            ops_count: changeset.scorecard.ops_count,
+            label: effective_label,
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

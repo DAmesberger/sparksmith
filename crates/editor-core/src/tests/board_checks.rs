@@ -1182,7 +1182,7 @@ fn a_dangling_track_end_warns_and_a_connected_one_does_not() -> Result<()> {
             .iter()
             .any(|f| f.code == "board.via_dangling")
     );
-    // The production check lists it as a warning: export isn't blocked by it.
+    // The production check lists a dangling track stub as a blocking error.
     let report = crate::fabrication::preflight::report(
         engine.project(),
         engine.drafts(),
@@ -1194,8 +1194,8 @@ fn a_dangling_track_end_warns_and_a_connected_one_does_not() -> Result<()> {
         .iter()
         .find(|i| i.code == "board.track_dangling")
         .ok_or_else(|| Error::NotFound("preflight item".into()))?;
-    assert_eq!(item.severity, crate::issues::Severity::Warning);
-    assert!(!item.blocks());
+    assert_eq!(item.severity, crate::issues::Severity::Error);
+    assert!(item.blocks());
     Ok(())
 }
 

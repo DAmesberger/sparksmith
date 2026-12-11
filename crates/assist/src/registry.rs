@@ -1655,8 +1655,32 @@ mod hub_nl_cache_tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&req[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                    if expected_total.is_some_and(|need| req.len() >= need) {
+                        break;
+                    }
+                }
                 let reason = match status {
                     200 => "OK",
                     402 => "Payment Required",

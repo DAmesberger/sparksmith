@@ -644,10 +644,20 @@ fn generate_top_k_corridors(
         if out.len() >= k {
             break;
         }
+        let class = layout::net_class(project, wn.net);
+        let min_width = project.rules.track_width_min(class).value;
+        let neck_width = (min_width + 1e-6 < wn.width_mm).then_some(min_width);
+        let neck_radius_mm = if neck_width.is_some() {
+            topo::DEFAULT_NECK_RADIUS_MM
+        } else {
+            0.0
+        };
         let params = TopoParams {
             net: wn.net,
             pair_nets: None,
             width: wn.width_mm,
+            neck_width,
+            neck_radius_mm,
             via_diameter: via_diam,
             allowed_layers: wn.allowed_layers.clone(),
             prefer_layers: wn.prefer_layers.clone(),

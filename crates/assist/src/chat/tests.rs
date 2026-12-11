@@ -1011,3 +1011,97 @@ fn turn_always_populates_stable_run_id_on_harness_headers() -> Fallible {
     assert_eq!(model.seen[1].run_id.as_deref(), Some(first_id));
     Ok(())
 }
+
+#[test]
+fn redundant_project_inspect_at_same_revision_returns_cached_and_resets_after_apply() -> Fallible {
+    let cfg = config()?;
+    let mut model = Script::new([
+        // 1. First project.inspect at rev 5
+        calls(vec![call(
+            "c1",
+            "query",
+            json!({"name": "project.inspect", "params": {}}),
+        )]),
+        // 2. Identical project.inspect (omitted params == {}) at same rev 5 -> deduped!
+        calls(vec![call(
+            "c2",
+            "query",
+            json!({"name": "project.inspect"}),
+        )]),
+        // 3. Different sub-path at rev 5 -> executes normally
+        calls(vec![call(
+            "c3",
+            "query",
+            json!({"name": "project.inspect", "params": {"at": "/project/instances"}}),
+        )]),
+        // 4. Mutating apply -> advances revision to 6 and resets cache
+        calls(vec![call(
+            "c4",
+            "apply",
+            json!({"operations": [{"op": "project.rename", "params": {"name": "Rev6"}}]}),
+        )]),
+        // 5. Same project.inspect {} after mutation -> executes normally at rev 6
+        calls(vec![call(
+            "c5",
+            "query",
+            json!({"name": "project.inspect", "params": {}}),
+        )]),
+        text("Done."),
+    ]);
+    let mut rev = 5u64;
+    let mut tool_calls = 0usize;
+    let mut tools = Recorder {
+        calls: Vec::new(),
+        answer: move |verb: &str, input: &Value| {
+            tool_calls += 1;
+            if verb == "apply" {
+                rev += 1;
+                ok(json!({"revision": rev, "changes": {"fields": ["name"]}}))
+            } else if input["params"]["at"] == "/project/instances" {
+                ok(json!({"revision": rev, "at": "/project/instances", "value": []}))
+            } else {
+                ok(json!({"revision": rev, "summary": {"parts": 42, "call": tool_calls}}))
+            }
+        },
+    };
+    let mut history = Vec::new();
+    let outcome = turn(
+        &cfg,
+        &mut model,
+        &mut history,
+        vec![Part::text("Inspect and update.")],
+        &mut tools,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.end, End::Answered);
+    // Tool executed 4 times (c1, c3, c4, c5); c2 was served from InspectDedupe.
+    assert_eq!(tools.calls, ["query", "query", "apply", "query"]);
+
+    let results: Vec<(String, Value)> = history
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|p| match p {
+            Part::ToolResult { call_id, text, .. } => {
+                Some((call_id.clone(), serde_json::from_str(text).ok()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0].0, "c1");
+    assert_eq!(results[0].1["revision"], 5);
+    assert!(results[0].1.get("cached").is_none());
+    // c2 is compact cached notice
+    assert_eq!(results[1].0, "c2");
+    assert_eq!(results[1].1["cached"], true);
+    assert_eq!(results[1].1["revision"], 5);
+    // c3 is distinct sub-path
+    assert_eq!(results[2].0, "c3");
+    assert_eq!(results[2].1["at"], "/project/instances");
+    // c5 ran fresh after apply incremented revision to 6
+    assert_eq!(results[4].0, "c5");
+    assert_eq!(results[4].1["revision"], 6);
+    assert!(results[4].1.get("cached").is_none());
+    Ok(())
+}

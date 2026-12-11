@@ -928,7 +928,7 @@ mod tests {
         let output = dir.path().join("fab");
         let refused = run(engine.project(), &output, false);
         let text = refused.err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(text.starts_with("2 unwaived errors"), "{text}");
+        assert!(text.starts_with("4 unwaived errors"), "{text}");
         assert_nothing(dir.path(), "refused")?;
         let report = preflight::report(
             engine.project(),

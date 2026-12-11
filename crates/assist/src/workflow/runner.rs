@@ -240,7 +240,10 @@ pub fn run_workflow(
     config.budget = budget(workflow.budget.as_ref(), &run.config.budget);
     config.profile.check()?;
     let system = run::system_prompt(&config)?;
-    let specs = run::tool_specs(&config.run_profile);
+    let mut specs = run::tool_specs(&config.run_profile);
+    if config.subagents.is_some() {
+        crate::subagent::append_subagent_tools(&mut specs);
+    }
     // Resolve every selected profile before the workflow opens a turn.
     let mut step_harnesses = HashMap::new();
     for step in workflow
@@ -1468,7 +1471,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.6");
+        assert_eq!(workflow.version, "1.7");
         assert_eq!(
             workflow.check(),
             Ok(()),

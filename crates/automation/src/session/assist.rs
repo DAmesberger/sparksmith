@@ -22,8 +22,8 @@
 //!   answer as the step's result. Neither changes the project.
 use super::Session;
 use crate::workflow::entries::{
-    DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY, StepResultParams, StepResultReply, WorkflowSummary,
-    WorkflowsParams, WorkflowsReply,
+    DEFAULT_LIMIT, FieldProblem, MAX_LIMIT, MAX_QUERY, StepResultParams, StepResultReply,
+    WorkflowSummary, WorkflowsParams, WorkflowsReply,
 };
 use crate::workflow::{Listed, Output};
 use crate::{Error, Result};
@@ -438,11 +438,22 @@ impl Session {
             ));
         }
         let reply = match open.output.check_value(&params.result) {
-            Ok(()) => StepResultReply {
-                accepted: true,
-                problems: Vec::new(),
-                example: None,
-            },
+            Ok(()) => {
+                let state_problems = self.check_step_board_invariants(&open.step);
+                if state_problems.is_empty() {
+                    StepResultReply {
+                        accepted: true,
+                        problems: Vec::new(),
+                        example: None,
+                    }
+                } else {
+                    StepResultReply {
+                        accepted: false,
+                        problems: state_problems,
+                        example: None,
+                    }
+                }
+            }
             Err(problems) => StepResultReply {
                 accepted: false,
                 problems: problems.into_iter().map(Into::into).collect(),
@@ -450,6 +461,106 @@ impl Session {
             },
         };
         Ok(serde_json::to_value(reply)?)
+    }
+
+    /// Deterministic board-state exit guards for `build-board` model steps so
+    /// a model cannot finish a stage with an empty schematic, locked anchors
+    /// still sitting in the off-board staging area, unplaced parts, or zero
+    /// routed copper tracks.
+    fn check_step_board_invariants(&self, step: &str) -> Vec<FieldProblem> {
+        const OFF_BOARD_MARGIN_MM: f64 = 5.0;
+        let project = self.engine.project();
+        let bounds = project.board().bounds();
+        let is_off_board = |pos: [f64; 2]| {
+            pos[0] < bounds.min[0] - OFF_BOARD_MARGIN_MM
+                || pos[0] > bounds.max[0] + OFF_BOARD_MARGIN_MM
+                || pos[1] < bounds.min[1] - OFF_BOARD_MARGIN_MM
+                || pos[1] > bounds.max[1] + OFF_BOARD_MARGIN_MM
+        };
+        let designator_of = |id: sparksmith_core::Id| -> String {
+            project
+                .instances
+                .iter()
+                .find(|inst| inst.id == id)
+                .map(|inst| inst.designator.clone())
+                .unwrap_or_else(|| id.to_string())
+        };
+        let format_sample = |names: &[String]| -> String {
+            let shown: Vec<&str> = names.iter().take(8).map(String::as_str).collect();
+            if names.len() > 8 {
+                format!("{} (+{} more)", shown.join(", "), names.len() - 8)
+            } else {
+                shown.join(", ")
+            }
+        };
+
+        let mut problems = Vec::new();
+        match step {
+            "schematic_and_erc" => {
+                if project.instances.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/instances".into(),
+                        message: "schematic has 0 component instances: place and wire the schematic components before calling assist.step_result for schematic_and_erc".into(),
+                    });
+                } else if project.nets.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/nets".into(),
+                        message: "schematic has 0 electrical nets: connect pins with schematic.connect_net_label before calling assist.step_result for schematic_and_erc".into(),
+                    });
+                }
+            }
+            "floorplan_anchor_lock" => {
+                let locked_off_board: Vec<String> = project
+                    .placements
+                    .iter()
+                    .filter(|p| p.locked && is_off_board(p.position))
+                    .map(|p| designator_of(p.instance))
+                    .collect();
+                if !locked_off_board.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/placements".into(),
+                        message: format!(
+                            "{} locked anchor(s) sit outside the board outline ({}): move each anchor onto the board with layout.move before calling layout.placement_lock",
+                            locked_off_board.len(),
+                            format_sample(&locked_off_board)
+                        ),
+                    });
+                }
+            }
+            "placement_picker" => {
+                if !project.instances.is_empty() && project.placements.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/placements".into(),
+                        message: "board has 0 placed components: call plan.sample_placements and commit a candidate with plan.apply_option before finishing placement_picker".into(),
+                    });
+                } else {
+                    let off_board: Vec<String> = project
+                        .placements
+                        .iter()
+                        .filter(|p| is_off_board(p.position))
+                        .map(|p| designator_of(p.instance))
+                        .collect();
+                    if !off_board.is_empty() {
+                        problems.push(FieldProblem {
+                            at: "/project/placements".into(),
+                            message: format!(
+                                "{} component(s) still sit outside the board outline ({}): unlock any off-board locks, run plan.sample_placements, and commit a legal option with plan.apply_option before finishing placement_picker",
+                                off_board.len(),
+                                format_sample(&off_board)
+                            ),
+                        });
+                    }
+                }
+            }
+            "autoroute_repair" if !project.nets.is_empty() && project.tracks.is_empty() => {
+                problems.push(FieldProblem {
+                    at: "/project/tracks".into(),
+                    message: "board has 0 routed copper tracks: run layout.autoroute (and layout.fill_refill for pours) before finishing autoroute_repair".into(),
+                });
+            }
+            _ => {}
+        }
+        problems
     }
 
     /// The title `asked` names among the attached documents.
@@ -1558,5 +1669,128 @@ mod tests {
     fn missing_numbers_are_listed_as_ranges() {
         assert_eq!(ranges(&[1, 2, 3, 5, 7, 8]), "1-3, 5, 7-8");
         assert_eq!(ranges(&[]), "");
+    }
+
+    #[test]
+    fn build_board_step_result_rejects_empty_schematic_and_off_board_locks() -> Result<()> {
+        use crate::workflow::{Output, OutputField, ValueType};
+        use sparksmith_core::Engine;
+        use sparksmith_core::format::{EditorFile, FILE_VERSION};
+        use sparksmith_core::library::Drafts;
+        use std::collections::BTreeMap;
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "summary".into(),
+            OutputField {
+                ty: ValueType::Text,
+                optional: false,
+                help: "one line".into(),
+            },
+        );
+        let output = Output {
+            help: "step".into(),
+            fields,
+            example: None,
+        };
+
+        let mut session = Session::new(Engine::default());
+        session.open_step(Some(OpenStep {
+            step: "schematic_and_erc".into(),
+            output: output.clone(),
+        }));
+        let reply = session.step_result(StepResultParams {
+            step: "schematic_and_erc".into(),
+            result: json!({"summary": "done"}),
+        })?;
+        assert_eq!(reply["accepted"], json!(false), "{reply}");
+        assert!(
+            reply["problems"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("0 component instances"),
+            "{reply}"
+        );
+
+        let demo = Engine::demo()?;
+
+        // Lock a placement far outside the board outline and verify both
+        // floorplan_anchor_lock and placement_picker refuse it cleanly.
+        let mut project = demo.project().clone();
+        let off_board_inst = project.placements[0].instance;
+        let off_board_desig = project
+            .instances
+            .iter()
+            .find(|i| i.id == off_board_inst)
+            .map(|i| i.designator.clone())
+            .unwrap_or_default();
+        assert!(!off_board_desig.is_empty());
+        project.placements[0].position = [500.0, -500.0];
+        project.placements[0].locked = true;
+        let mut session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project,
+            drafts: Drafts::default(),
+        })?);
+        for step in ["floorplan_anchor_lock", "placement_picker"] {
+            session.open_step(Some(OpenStep {
+                step: step.into(),
+                output: output.clone(),
+            }));
+            let reply = session.step_result(StepResultParams {
+                step: step.into(),
+                result: json!({"summary": "done"}),
+            })?;
+            assert_eq!(reply["accepted"], json!(false), "{step}: {reply}");
+            assert!(
+                reply["problems"][0]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&off_board_desig),
+                "{step}: {reply}"
+            );
+        }
+
+        // With all demo parts on the board and tracks cleared:
+        // placement_picker passes, autoroute_repair refuses until tracks exist.
+        let mut project = demo.project().clone();
+        let center = project.board().bounds().center();
+        for p in &mut project.placements {
+            p.position = center;
+        }
+        project.tracks.clear();
+        assert!(!project.nets.is_empty());
+        let mut session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project,
+            drafts: Drafts::default(),
+        })?);
+        session.open_step(Some(OpenStep {
+            step: "placement_picker".into(),
+            output: output.clone(),
+        }));
+        let placed_ok = session.step_result(StepResultParams {
+            step: "placement_picker".into(),
+            result: json!({"summary": "placed"}),
+        })?;
+        assert_eq!(placed_ok["accepted"], json!(true), "{placed_ok}");
+
+        session.open_step(Some(OpenStep {
+            step: "autoroute_repair".into(),
+            output,
+        }));
+        let unrouted = session.step_result(StepResultParams {
+            step: "autoroute_repair".into(),
+            result: json!({"summary": "routed"}),
+        })?;
+        assert_eq!(unrouted["accepted"], json!(false), "{unrouted}");
+        assert!(
+            unrouted["problems"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("0 routed copper tracks"),
+            "{unrouted}"
+        );
+        Ok(())
     }
 }

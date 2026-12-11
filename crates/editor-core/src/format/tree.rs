@@ -1725,7 +1725,7 @@ fn decode_library(
     // Check for any unreferenced asset entries left in `remaining`.
     if let Some(extra_asset) = remaining.iter().find(|p| p.starts_with(ASSET_FOLDER)) {
         return Err(Error::Invalid(format!(
-            "container.asset: container entry '{extra_asset}' is not an asset the project packs"
+            "container.asset: container entry \"{extra_asset}\" is not an asset the project packs"
         )));
     }
 

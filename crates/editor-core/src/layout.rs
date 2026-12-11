@@ -104,9 +104,8 @@ pub(crate) fn check_pair_budget(shapes: usize) -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum LayoutCommand {
-    /// Stage every board-placeable instance without a placement on the top
-    /// side, as one undo step. Existing placements and routing are never
-    /// replaced; refused when they do not fit.
+    /// Bring every unplaced schematic instance to the board top side as one
+    /// undo step; existing placements and routes stay untouched.
     #[serde(rename = "layout.sync")]
     Sync,
     /// Place an instance's footprint on the board at `position`, `rotation_deg`

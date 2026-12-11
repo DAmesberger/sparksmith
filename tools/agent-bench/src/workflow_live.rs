@@ -11,6 +11,7 @@ use crate::Result;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sparksmith_assist::chat::{self, ChatConfig, ChatLibrary, Tools};
+use sparksmith_assist::desk::{Called, Desk, Work};
 use sparksmith_assist::http::Silence;
 use sparksmith_assist::model::account::SPARKSMITH_AI_MODEL;
 use sparksmith_assist::model::{
@@ -69,6 +70,9 @@ struct BoardScoreReport {
     blueprints: usize,
     corridors: usize,
     areas: usize,
+    subagent_count: u32,
+    subagent_decision_chars: u32,
+    sandbox_winner_applied: bool,
     saved_path: String,
 }
 
@@ -199,9 +203,17 @@ impl Person for LivePerson {
             }
             Event::Call {
                 name,
-                state: CallState::Done { .. },
+                state: CallState::Done { reply, .. },
                 ..
             } => {
+                if name == sparksmith_assist::subagent::APPLY_CANDIDATE_TOOL
+                    && serde_json::from_str::<Value>(reply)
+                        .ok()
+                        .and_then(|v| v.get("applied").and_then(Value::as_bool))
+                        .unwrap_or(false)
+                {
+                    self.collector.record_sandbox_winner_applied();
+                }
                 append_jsonl(
                     &self.events_path,
                     &json!({"kind": "tool_result", "name": name, "ok": true}),
@@ -217,8 +229,37 @@ impl Person for LivePerson {
                     &json!({"kind": "tool_result", "name": name, "ok": false, "reply": reply.chars().take(200).collect::<String>()}),
                 );
             }
-            Event::SubagentGroupFinished { decisions, .. } => {
+            Event::SubagentGroupStarted { group_id, tasks } => {
+                append_jsonl(
+                    &self.events_path,
+                    &json!({
+                        "kind": "subagent_group_started",
+                        "group_id": group_id,
+                        "task_count": tasks.len(),
+                    }),
+                );
+                eprintln!(
+                    "[workflow-live] subagent group started: {group_id} ({} tasks)",
+                    tasks.len()
+                );
+            }
+            Event::SubagentGroupFinished {
+                group_id,
+                decisions,
+            } => {
                 self.collector.record_subagent_group_finished(decisions);
+                append_jsonl(
+                    &self.events_path,
+                    &json!({
+                        "kind": "subagent_group_finished",
+                        "group_id": group_id,
+                        "decisions": decisions.len(),
+                    }),
+                );
+                eprintln!(
+                    "[workflow-live] subagent group finished: {group_id} ({} decisions)",
+                    decisions.len()
+                );
             }
             _ => {}
         }
@@ -228,6 +269,46 @@ impl Person for LivePerson {
         Some(ControlAnswer::Apply {
             leave_out: Vec::new(),
         })
+    }
+}
+
+struct SharedSessionDesk(Arc<Mutex<Session>>);
+
+impl Desk for SharedSessionDesk {
+    fn verb(&mut self, grant: &Grant, turn: Option<&str>, verb: &str, input: Value) -> Called {
+        match self.0.lock() {
+            Ok(mut session) => session.verb(grant, turn, verb, input),
+            Err(_) => Called::refused(sparksmith_assist::verbs::failure(
+                "lock.poisoned",
+                "workflow session lock poisoned".into(),
+            )),
+        }
+    }
+
+    fn call(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        match self.0.lock() {
+            Ok(mut session) => session.call(grant, turn, entry, params),
+            Err(_) => sparksmith_assist::verbs::failure(
+                "lock.poisoned",
+                "workflow session lock poisoned".into(),
+            ),
+        }
+    }
+
+    fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        match self.0.lock() {
+            Ok(mut session) => Desk::rehearse(&mut *session, grant, turn, entry, params),
+            Err(_) => sparksmith_assist::verbs::failure(
+                "lock.poisoned",
+                "workflow session lock poisoned".into(),
+            ),
+        }
+    }
+
+    fn session(&mut self, work: Work) {
+        if let Ok(mut session) = self.0.lock() {
+            work(&mut session);
+        }
     }
 }
 
@@ -293,13 +374,38 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     };
 
     let mut backend = model::connect_with_key(&profile, &endpoint, Some(token.clone()))?;
-    let mut session = full_session()?;
+    let shared_session = Arc::new(Mutex::new(full_session()?));
     let grant = full_grant(&out);
+
+    let connect_ep = endpoint.clone();
+    let connect_tok = token.clone();
+    let connect_prof = profile.clone();
+    let snap_session = Arc::clone(&shared_session);
+    let snap_grant = grant.clone().narrowed(&loaded.workflow.reach);
+    let subagent_runtime = Arc::new(SubagentRuntime {
+        connect: Arc::new(move || {
+            model::connect_with_key(&connect_prof, &connect_ep, Some(connect_tok.clone()))
+        }),
+        snapshot: Arc::new(move || {
+            let guard = snap_session
+                .lock()
+                .map_err(|_| sparksmith_assist::Error::Config("session lock poisoned".into()))?;
+            Ok(SubagentSnapshot {
+                engine: guard.engine().fork(),
+                grant: snap_grant.clone(),
+            })
+        }),
+        candidates: Arc::new(CandidateStore::new()),
+        // Candidates replay through SharedSessionDesk inside the workflow's open turn.
+        apply_changeset: None,
+    });
+    run_cfg = run_cfg.with_subagents(subagent_runtime);
 
     let mut inputs = Map::new();
     inputs.insert("brief".into(), Value::String(brief));
     inputs.insert("profile".into(), Value::String("default".into()));
 
+    let mut desk = SharedSessionDesk(Arc::clone(&shared_session));
     let mut person = LivePerson::new(events_path, run_id.clone());
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
@@ -311,12 +417,15 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             config: &run_cfg,
         },
         backend.as_mut(),
-        &mut session,
+        &mut desk,
         &mut person,
         &cancel,
     )?;
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let mut session = shared_session
+        .lock()
+        .map_err(|_| "workflow session lock poisoned")?;
     let saved_path = out.join("final.sparksmith");
     let file = session.engine().to_file();
     sparksmith_io::write_project(&saved_path, &file)?;
@@ -375,6 +484,9 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             .map(|l| l.corridors.len())
             .sum(),
         areas: project.floorplan.layers.iter().map(|l| l.areas.len()).sum(),
+        subagent_count: metrics.subagent_count.unwrap_or(0),
+        subagent_decision_chars: metrics.subagent_decision_chars.unwrap_or(0),
+        sandbox_winner_applied: metrics.sandbox_winner_applied.unwrap_or(false),
         saved_path: saved_path.to_string_lossy().into_owned(),
     };
     let json_text = serde_json::to_string_pretty(&report)?;

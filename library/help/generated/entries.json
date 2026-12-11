@@ -2141,7 +2141,7 @@
   {
     "id": "entry/layout.sync",
     "title": "Sync the board with the schematic",
-    "summary": "Stage every board-placeable instance without a placement on the top side, as one undo step.",
+    "summary": "Bring every unplaced schematic instance to the board top side as one undo step; existing placements and routes stay untouched.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",

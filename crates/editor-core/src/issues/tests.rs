@@ -165,6 +165,24 @@ fn finding_codes_keep_the_wire_names_and_declaration_facts()
         assert_eq!(code.as_str().parse::<FindingCode>()?, code);
         assert_eq!(check(code.group_title()), Vec::<Problem>::new());
     }
+    for strict_drc in [
+        FindingCode::PairUncoupled,
+        FindingCode::PairGap,
+        FindingCode::PairSkew,
+        FindingCode::ImpedanceMismatch,
+        FindingCode::LengthMismatch,
+        FindingCode::BoardTrackDangling,
+        FindingCode::BoardViaDangling,
+        FindingCode::BoardAcuteCopper,
+        FindingCode::ReferencePlaneGap,
+        FindingCode::ReferencePlaneSplit,
+    ] {
+        assert_eq!(
+            strict_drc.severity(),
+            Severity::Error,
+            "{strict_drc} must be Severity::Error"
+        );
+    }
     assert!(serde_json::from_str::<FindingCode>(r#""board.typo""#).is_err());
     Ok(())
 }

@@ -16,20 +16,20 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 *Design phase: `qa` / `part_design`*
 
-**Core verbs:** `query library.search {"query":"...","limit":10}`, `query library.generators {}` (hyphenated names like `gull-wing`, `no-lead`), `apply` `library.generate_part` (send ALONE, never batched), `query rules.fab_profiles {}`, `apply` `rules.set_fab_profile` + `layout.use_stackup` + `rules.edit` / `net_class.edit`, `show assist.ask {"why":"...","questions":[...]}`.
+**Core verbs:** `query library.search {"query":"...","limit":10}`, `query library.generators {}` (hyphenated names like `gull-wing`, `no-lead`), `apply` `library.generate_part` (send ALONE, never batched), `query rules.fab_profiles {}`, `apply` `rules.set_fab_profile` + `layout.use_stackup` + `rules.edit` / `net_class.edit` + `diff_pair.add`, `show assist.ask {"why":"...","questions":[...]}`.
 
 1. **Confirm requirements.** Summarize board outline, layer stackup, power rails, key interfaces, mechanical constraints (connectors, mounting holes, linked design keepouts), and target fab profile. Ask one grouped `assist.ask` card only for missing decisions that affect architecture.
-2. **Select and verify parts.** Search existing library parts before drafting new ones; ensure every component has verified pins, package footprint, and electrical characteristics.
-3. **Configure stackup, fab profile, and net classes.** Call `query rules.fab_profiles {}` and `query layout.stackups {}` first to get exact shipped IDs, then commit `rules.set_fab_profile` (required before autorouting) and `layout.use_stackup`, plus declared rules (rail currents, impedance targets, differential pairs, clearance classes) in `rules.edit` / `net_class.edit` so schematic, planner, router, and checks read the same facts.
+2. **Select and verify parts in parallel.** For multi-subsystem boards, use `spawn_agents` (`isolation: "read_only"`, `role: "research"`, up to 4 concurrent) to look up library parts, footprints, and generators for independent subsystems (MCU, power, USB/comms, field I/O, actuators) in parallel before drafting any missing custom parts. Ensure every component has verified pins, package footprint, and electrical characteristics.
+3. **Configure stackup, fab profile, and net classes.** Call `query rules.fab_profiles {}` and `query layout.stackups {}` first to get exact shipped IDs, then commit `rules.set_fab_profile` (required before autorouting) and `layout.use_stackup`, plus declared rules (rail currents, impedance targets, differential pairs via `diff_pair.add`, clearance classes) in `rules.edit` / `net_class.edit` so schematic, planner, router, and checks read the same facts.
 4. Submit the stage summary with `assist.step_result`.
 
 ## Stage 2: Schematic and ERC
 
 *Design phase: `schematic`*
 
-**Core verbs:** batch `schematic.place_symbol` + `schematic.connect_net_label` + `block.add` / `block.set_sheet_region` / `block.instance_schematic` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
+**Core verbs:** batch `sheet.add` + `schematic.place_symbol` + `schematic.connect_net_label` + `block.add` / `block.set_sheet_region` / `block.instance_schematic` in multi-op `apply`, then `query project.issues {"scope":{"kind":"schematic"}}`.
 
-1. **Place symbols in large batches, define blocks, and instance repeated subcircuits.** Place components in multi-op `apply` batches (`component.place` auto-selects the default symbol and footprint; omit `position` to auto-place inside the sheet frame, or keep `x` in `-20..250`, `y` in `-170..20` mm). Group related subcircuits into generic blocks (`block.add`, optional dashed `block.set_sheet_region`); for repeated channels/stages, build ONE template channel and duplicate it with `block.instance_schematic` so every linked instance stays mapped via `member_map`.
+1. **Use multi-sheet schematics on larger boards, place symbols in large batches, and instance repeated subcircuits.** Whenever the board exceeds ~35 instances, organize it into **multi-sheet schematics** (`sheet.add` — one sheet per functional block or repeated channel) so every sheet stays readable and uncluttered. Place components in multi-op `apply` batches (`component.place` auto-selects the default symbol and footprint; omit `position` to auto-place inside the sheet frame, or keep `x` in `-20..250`, `y` in `-170..20` mm). Group related subcircuits into generic blocks (`block.add`, optional dashed `block.set_sheet_region`); for repeated channels/stages, build ONE template channel and duplicate it with `block.instance_schematic` so every linked instance stays mapped via `member_map`.
 2. **Wire with net labels and buses.** Prefer `schematic.connect_net_label` and structured buses for multi-signal interfaces (SPI, I2C, UART, USB, RMII/RGMII) to avoid tangled cross-sheet wires. Include required decoupling, pull-ups, ESD protection, and star-ground net ties.
 3. **Run ERC and resolve blocking issues.** Inspect `project.issues` (schematic scope) and resolve unconnected inputs, missing power flags, or pin-direction conflicts before leaving the schematic.
 4. Submit the schematic summary with `assist.step_result`.
@@ -39,15 +39,17 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 *Design phase: `floorplan`*
 
 **Core verbs (batch in 1–2 `apply` calls):**
+- `board.edit`: parametric outline & mounting holes (`AddMountingHole` with drill diameter and plated flag)
+- `diff_pair.add`: register high-speed differential pairs alongside their fast-lane corridors
 - `layout.placement_lock`: `{"instance": <id>, "locked": true}`
 - `plan.edge_lock`: `{"layer": "Top", "edges": [<edge_id>, ...], "locked": true}`
 - `plan.area_add`: `{"layer": "Top", "name": "...", "function": "power|mcu|digital|analog|io|rf", "uses": ["Place"|"Pour"|"KeepClear"], "polygon": [ [x_mm, y_mm], ... ]}`
 - `plan.corridor_add`: `{"layer": "Top", "name": "...", "nets": [<net_id>, ...], "width_mm": 2.0, "path": [ [x_mm, y_mm], ... ]}`
 - `plan.power_set` / `plan.intent_set`, then `query plan.notes {}`
 
-1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones.
+1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones. Create M3 mounting holes as parametric board features via `board.edit` (`AddMountingHole`) — never generate SMD `M3_Standoff` spacers wired to `GND` unless threaded standoffs are explicitly requested.
 2. **Group blocks, set custom outlines/blueprints, and lock fixed anchors.** Group subcircuits with `block.add` (and optional complex polygon `block.set_outline` for L-shapes/notches, or internal-only datasheet reference `block.set_blueprint` / `block.capture_blueprint` / `block.apply_blueprint` with automatic instance sync) before global placement, then present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
-3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set` (assigning functional blocks to areas via `PlacementIntent::Block`).
+3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set` (assigning functional blocks to areas via `PlacementIntent::Block`). Give each repeated `Block` instance its **own disjoint floorplan sub-area** (never dump multiple repeated channels into a single shared area where their hulls interleave), and register every high-speed differential pair with `diff_pair.add` alongside its corridor. For USB-C receptacles with interleaved duplicate `D+`/`D-` pads (`A6/B6`, `A7/B7`), do not restrict the USB net class to `["Top"]`-only — allow `["Top", "Bottom"]` so duplicate pads can bridge cleanly with a via while keeping the main diff-pair run on `Top`.
 4. **Verify `plan.notes`.** Inspect every `short` note and resolve bottlenecks via `plan.propose` / `plan.decide` before placing parts.
 5. Submit the floorplan & anchor summary with `assist.step_result`.
 
@@ -57,7 +59,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 **Core verbs:** `apply` `block.arrange` (optional per block), `query plan.sample_placements {}` (omit `instances` to place all unplaced parts), then `apply` `plan.apply_option` or `apply` `plan.place {"relocate_unlocked": true}` (send ALONE, never set outer `apply.dry_run`). Verify zero unplaced components remain before submitting `assist.step_result`.
 
-1. **Arrange blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` (honoring any attached `BlockBlueprint` poses/proximity constraints or pure netlist connectivity) and `block.apply_blueprint` to pack critical subcircuit passives around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents.
+1. **Arrange blocks and sample 3 scored `L5` placement candidates.** Use `block.arrange` (honoring any attached `BlockBlueprint` poses/proximity constraints or pure netlist connectivity) and `block.apply_blueprint` to pack critical subcircuit passives around each block's anchor, then run `plan.sample_placements` to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors, corridors, and intents. On complex boards with competing floorplan/placement trade-offs, you may also fan out 2–3 parallel `spawn_agents` (`isolation: "board_clone"`, `role: "layout_sandbox"`) candidates and commit the winning `changeset_id` via `apply_candidate` based on deterministic ERC/DRC/routing scorecards.
 2. **Compare objective scores.** Report each candidate's HPWL (mm), airwire crossings, `L4` routability %, `plan.notes` short count, and concise engineering rationale (e.g. compact power loop vs. thermal separation vs. single-sided assembly).
 3. **Commit the chosen option atomically.** Once the person picks an option (or confirms the recommended option), commit the exact verified poses from that option atomically via `plan.apply_option` (or `plan.place` with `poses`).
 4. Submit the placement summary with `assist.step_result`.
@@ -68,12 +70,12 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 
 **Core verbs:** `apply` `fill.add` (explicit `>=4`-point board outline) + `fill.refill` (pour internal planes before routing), `apply` `layout.autoroute {"prefer_floorplan": true, "profile": "default"}` (send ALONE — requires `rules.set_fab_profile`), `query layout.route_report {}`, `query project.issues {"scope":{"kind":"all"}}`, `apply` `plan.suggest {}` / `plan.decide {"proposal": <id>, "outcome": "accepted", "by": "assistant", "note": "..."}`, `layout.tune_pairs`, `layout.fanout`.
 
-1. **Autoroute with floorplan & blueprint guidance.** Run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper, internal block blueprints (exact Pass 3a commit + Pass 3b obstacle-dodging mimicry across all linked instances, leaving external port nets free), and differential-pair rules.
+1. **Pour planes and autoroute with floorplan & blueprint guidance.** Ensure all internal/outer copper planes are cleanly added and poured (`fill.add` + `fill.refill`) and high-speed differential pairs are registered (`diff_pair.add`), then run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper, internal block blueprints (exact Pass 3a commit + Pass 3b obstacle-dodging mimicry across all linked instances, leaving external port nets free), and differential-pair rules.
 2. **Inspect `RouteDiagnostics`, `blueprint_adherence` & `A9` conflict cores.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`) for open nets, portal overflows, return-path breaks, `blueprint_adherence`, DRC findings, and minimal UNSAT conflict cores.
 3. **Run bounded repair rounds (up to 3).** For any open cut or diagnostic violation:
-   - Call `plan.suggest` to produce fork-verified floorplan/placement repair proposals.
+   - Call `plan.suggest` to produce fork-verified floorplan/placement repair proposals (or on stubborn multi-cut boards, optionally fan out 2–3 parallel `spawn_agents` `board_clone` `layout_sandbox` repair candidates and commit the winning `changeset_id` via `apply_candidate`).
    - Apply accepted repairs through `plan.propose` / `plan.decide` without moving locked anchors.
-   - Selectively `layout.unroute` only affected nets and re-run `layout.autoroute`, stopping as soon as `(open_connections, drc_errors, return_path_breaks, total_vias, total_length_mm)` reaches zero faults or stops strictly improving.
+   - Selectively `layout.unroute` only affected nets and re-run `layout.autoroute`, re-running `fill.refill` after copper edits and stopping as soon as `(open_connections, drc_errors, return_path_breaks, total_vias, total_length_mm)` reaches zero faults or stops strictly improving.
 4. **Tune and fan out.** Apply `layout.tune_pairs` for length/skew-matched high-speed pairs and `layout.fanout` for fine-pitch BGAs/QFNs where required, then re-verify `project.issues`.
 5. Submit the routing summary with `assist.step_result`.
 
@@ -84,7 +86,7 @@ This workflow guides Sparksmith through all six engineering stages from an initi
 **Core verbs:** `query view.render_snapshot {"workspace":"pcb","mode":"3d","camera":"iso"}` (skip cleanly if `host.unavailable` in headless sessions), `query fab.panel_suggest {}`, `query fabrication.preflight {}`, `act project.export_fabrication`.
 
 1. **Render visual snapshots.** Call `view.render_snapshot` (top, bottom, and 3D views) to inspect component clearance, silkscreen legibility, polarity/pin-1 markers, thermal relief, and mechanical fit.
-2. **Structured self-critique.** Record each visual inspection item as **Pass**, **Warn**, or **Fixable** and fix any actionable silkscreen, marking, or clearance defects before export.
+2. **Structured self-critique.** Optionally fan out 2 parallel `spawn_agents` (`isolation: "read_only"`, `role: "review"`) subagents — one for schematic/BOM/ERC audit and one for PCB/DRC/fab-readiness audit. Record each visual inspection item as **Pass**, **Warn**, or **Fixable** and fix any actionable silkscreen, marking, or clearance defects before export.
 3. **Panelization & preflight.** Run `fab.panel_suggest` (when multi-up panelization is requested or beneficial) and `fabrication.preflight` to verify zero unwaived blocking DFM findings.
 4. **Export production package.** Generate verified **ODB++ v8.1** and **Gerber X2** (plus drill, BOM, pick-and-place, and optional panel) outputs through the fabrication front door once approved by the person.
 5. Submit the final visual critique and fabrication summary with `assist.step_result`.

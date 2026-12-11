@@ -1427,7 +1427,7 @@ fn the_production_check_warns_on_open_pair_copper_and_skew() -> Result<()> {
             -4.0
         };
         branch(&mut usb, net, at, [at[0], at[1] + away])?;
-        let warnings = |engine: &Engine, code: &str| -> Result<Vec<String>> {
+        let errors = |engine: &Engine, code: &str| -> Result<Vec<String>> {
             let report = preflight::report(
                 engine.project(),
                 &Default::default(),
@@ -1437,16 +1437,16 @@ fn the_production_check_warns_on_open_pair_copper_and_skew() -> Result<()> {
             Ok(report
                 .items
                 .into_iter()
-                .filter(|i| i.code == code && i.severity == Severity::Warning)
+                .filter(|i| i.code == code && i.severity == Severity::Error)
                 .map(|i| i.title)
                 .collect())
         };
-        let open = warnings(&usb.engine, "board.track_dangling")?;
+        let open = errors(&usb.engine, "board.track_dangling")?;
         let [end] = open.as_slice() else {
             return Err(Error::Invalid(format!("{open:?}")));
         };
         assert!(end.starts_with("Track on USB_D+"), "{end}");
-        // Skew 3.5 mm: warned only past the class's limit.
+        // Skew 3.5 mm: reported as an error only past the class's limit.
         let track = longest(&usb.engine, usb.nets[1])?;
         apply(
             &mut usb.engine,
@@ -1461,7 +1461,7 @@ fn the_production_check_warns_on_open_pair_copper_and_skew() -> Result<()> {
                 },
             }),
         )?;
-        let skews = warnings(&usb.engine, "pair.skew")?;
+        let skews = errors(&usb.engine, "pair.skew")?;
         assert_eq!(skews.len(), usize::from(warned), "{skews:?}");
     }
     Ok(())

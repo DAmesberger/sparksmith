@@ -174,6 +174,8 @@ pub struct RunConfig {
     pub hub_project: Option<String>,
     /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
     pub harness: crate::model::HarnessHeaders,
+    /// Optional parallel subagent runtime (`spawn_agents` + `apply_candidate`).
+    pub subagents: Option<Arc<crate::subagent::SubagentRuntime>>,
 }
 
 impl RunConfig {
@@ -204,7 +206,15 @@ impl RunConfig {
             ai_mode: None,
             hub_project: None,
             harness: crate::model::HarnessHeaders::default(),
+            subagents: None,
         })
+    }
+
+    /// Attach a [`crate::subagent::SubagentRuntime`] so workflow model steps
+    /// expose and execute `spawn_agents` and `apply_candidate`.
+    pub fn with_subagents(mut self, runtime: Arc<crate::subagent::SubagentRuntime>) -> Self {
+        self.subagents = Some(runtime);
+        self
     }
 
     /// The limits plugin `id`'s runs are held to.
@@ -297,6 +307,7 @@ fn dispatch_tool_call(
     malformed: Option<&str>,
     harness: &crate::harness::HarnessProfile,
     reply_chars: usize,
+    inspect_dedupe: &mut crate::chat::InspectDedupe,
 ) -> (String, ToolOutcome) {
     if let Some(why) = malformed {
         return (
@@ -332,12 +343,40 @@ fn dispatch_tool_call(
             }
         }
     };
+    if inspect_dedupe.has_candidate(verb, &arguments) {
+        let live_rev = desk::with(context.desk, |session| session.engine().revision());
+        if let Some(cached) = inspect_dedupe.check_cached(verb, &arguments, live_rev) {
+            let mut body = cached["result"].clone();
+            integers_as_text(&mut body);
+            let text = harness
+                .reply_strategy()
+                .render(verb, &arguments, body, reply_chars);
+            return (
+                label,
+                ToolOutcome::Reply {
+                    text,
+                    error: false,
+                    step: None,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
     let Called {
         envelope: answer,
         before,
         after,
     } = verb_call(context, verb, arguments.clone());
-    if answer["ok"] != true {
+    let ok = answer["ok"] == true;
+    inspect_dedupe.observe(
+        verb,
+        &arguments,
+        ok,
+        &answer["result"],
+        Some(before),
+        Some(after),
+    );
+    if !ok {
         return (label, reply(answer["error"].clone(), true, None));
     }
     let mut result = answer["result"].clone();
@@ -646,6 +685,7 @@ pub(crate) fn converse_controlled(
     // Track 1-based inner LLM round-trip index (`X-Sparksmith-Turn`) across
     // rounds instead of resetting to 1 on every iteration.
     let mut step_turn = config.harness.turn.unwrap_or(0);
+    let mut inspect_dedupe = crate::chat::InspectDedupe::default();
     let stop = loop {
         if let Some(ctrl) = control {
             if !ctrl.wait_if_paused(cancel) {
@@ -728,6 +768,7 @@ pub(crate) fn converse_controlled(
                     after_tokens: after,
                     ..condensed
                 }));
+                inspect_dedupe.clear();
                 last_prompt = after;
                 appended = 0;
                 condensed_now = true;
@@ -948,16 +989,98 @@ pub(crate) fn converse_controlled(
                 ))
                 .saturating_add(ESTIMATE_MARGIN)
                 .saturating_add(crate::chat::Policy::notes_tokens(left));
-            let (label, outcome) = dispatch_tool_call(
-                driver.context,
-                &name,
-                &input,
-                malformed.as_deref(),
-                harness,
-                harness
-                    .policy()
-                    .reply_limit(profile.capabilities.context_tokens, used),
-            );
+            let reply_chars = harness
+                .policy()
+                .reply_limit(profile.capabilities.context_tokens, used);
+            let (label, outcome) = if malformed.is_none()
+                && name == crate::subagent::SPAWN_AGENTS_TOOL
+                && let Some(runtime) = &config.subagents
+            {
+                let mut parent_harness = config.harness.clone();
+                parent_harness.run_id = Some(effective_run_id.clone());
+                let parent = crate::subagent::ParentContext {
+                    profile: config.profile.clone(),
+                    harness: parent_harness,
+                    phase,
+                    ai_mode: config.ai_mode,
+                    hub_project: config.hub_project.clone(),
+                    max_turns_override: None,
+                };
+                let answer = crate::subagent::execute_spawn_agents(
+                    &input,
+                    &parent,
+                    runtime.as_ref(),
+                    events,
+                    cancel,
+                );
+                let ok = answer["ok"] == true;
+                let mut body = if ok {
+                    answer["result"].clone()
+                } else {
+                    answer["error"].clone()
+                };
+                integers_as_text(&mut body);
+                let text = harness
+                    .reply_strategy()
+                    .render(&name, &input, body, reply_chars);
+                (
+                    name.clone(),
+                    ToolOutcome::Reply {
+                        text,
+                        error: !ok,
+                        step: None,
+                        images: Vec::new(),
+                    },
+                )
+            } else if malformed.is_none()
+                && name == crate::subagent::APPLY_CANDIDATE_TOOL
+                && let Some(runtime) = &config.subagents
+            {
+                let answer = crate::subagent::execute_apply_candidate_on_desk(
+                    &input,
+                    runtime.as_ref(),
+                    driver.context.desk,
+                    &driver.context.grant,
+                    driver.context.turn.as_deref(),
+                );
+                let ok = answer["ok"] == true;
+                inspect_dedupe.observe(&name, &input, ok, &answer["result"], None, None);
+                let step = (ok && answer["result"]["applied"] == true).then(|| {
+                    let after = answer["result"]["after_revision"].as_u64().unwrap_or(0);
+                    let label_text = answer["result"]["label"]
+                        .as_str()
+                        .unwrap_or("apply_candidate");
+                    format!("{name}: revision {after} ({label_text})")
+                });
+                let mut body = if ok {
+                    answer["result"].clone()
+                } else {
+                    answer["error"].clone()
+                };
+                integers_as_text(&mut body);
+                let text = harness
+                    .reply_strategy()
+                    .render(&name, &input, body, reply_chars);
+                (
+                    name.clone(),
+                    ToolOutcome::Reply {
+                        text,
+                        error: !ok,
+                        step,
+                        images: Vec::new(),
+                    },
+                )
+            } else {
+                dispatch_tool_call(
+                    driver.context,
+                    &name,
+                    &input,
+                    malformed.as_deref(),
+                    harness,
+                    reply_chars,
+                    &mut inspect_dedupe,
+                )
+            };
             if let Some(r) = logged {
                 let failed = matches!(outcome, ToolOutcome::Reply { error: true, .. });
                 r.tools.push(if failed {

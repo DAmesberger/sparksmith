@@ -478,6 +478,8 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
                     net: dp.positive,
                     pair_nets: Some([dp.positive, dp.negative]),
                     width: envelope,
+                    neck_width: None,
+                    neck_radius_mm: 0.0,
                     via_diameter: diam,
                     allowed_layers: allowed_layers.clone(),
                     prefer_layers: prefer_layers.clone(),
@@ -520,6 +522,13 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
         };
         let class = layout::net_class(project, net);
         let width = project.rules.track_width(class).value;
+        let min_width = project.rules.track_width_min(class).value;
+        let neck_width = (min_width + 1e-6 < width).then_some(min_width);
+        let neck_radius_mm = if neck_width.is_some() {
+            topo::DEFAULT_NECK_RADIUS_MM
+        } else {
+            0.0
+        };
         let (_, diam) = project.rules.via_size(class).value;
         let merged = merge_net_prefs(pref, guidance.net_hint(net), 0, profile.via_cost_mm);
         let prefer_layers = merged.prefer_layers;
@@ -572,6 +581,8 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
                 net,
                 pair_nets: None,
                 width,
+                neck_width,
+                neck_radius_mm,
                 via_diameter: diam,
                 allowed_layers,
                 prefer_layers,
@@ -593,9 +604,11 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
     }
 
     // Deterministic hierarchical staged ordering:
-    // Tier 0 (DiffPairs -> FastLanes) -> Tier 1 (IntraBlock) ->
-    // Tier 2 (IntraArea) -> Tier 3 (GlobalSignal), then optional L3a score,
-    // descending priority, ascending length.
+    // Differential pairs ALWAYS precede single-ended nets (so low-speed pins
+    // sharing a fine-pitch connector never box in diff-pair escapes), followed
+    // by Tier 0 (FastLanes) -> Tier 1 (IntraBlock) -> Tier 2 (IntraArea) ->
+    // Tier 3 (GlobalSignal), then optional L3a score, descending priority,
+    // ascending length.
     let mut order: Vec<usize> = (0..tasks.len()).collect();
     if let Some(l3a) = strategy.and_then(|s| s.l3a.as_ref()) {
         let feats = extract_l3a_features(&tasks, space, project.board_size);
@@ -603,9 +616,9 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            ta.tier
-                .cmp(&tb.tier)
-                .then(tb.is_pair.cmp(&ta.is_pair))
+            tb.is_pair
+                .cmp(&ta.is_pair)
+                .then(ta.tier.cmp(&tb.tier))
                 .then(keys[b].cmp(&keys[a]))
                 .then(tb.priority.cmp(&ta.priority))
                 .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
@@ -616,9 +629,9 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            ta.tier
-                .cmp(&tb.tier)
-                .then(tb.is_pair.cmp(&ta.is_pair))
+            tb.is_pair
+                .cmp(&ta.is_pair)
+                .then(ta.tier.cmp(&tb.tier))
                 .then(tb.priority.cmp(&ta.priority))
                 .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
                 .then(ta.net.cmp(&tb.net))
@@ -894,8 +907,7 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
                             space,
                             &rules,
                             tid,
-                            task.net,
-                            task.width,
+                            task,
                             if task.is_pair { 2 } else { 1 },
                             &tp,
                             &via_id_to_idx,
@@ -1195,8 +1207,7 @@ impl IncrementalDemand {
         space: &RouteSpace,
         rules: &BoardRules<'_>,
         tid: usize,
-        net: Id,
-        width: f64,
+        task: &GlobalTask,
         via_slots: usize,
         path: &TopoPath,
         via_id_to_idx: &BTreeMap<u32, usize>,
@@ -1205,14 +1216,30 @@ impl IncrementalDemand {
     ) {
         let mut touched_portals = BTreeSet::new();
         for leg in &path.legs {
+            let ls = space.layers.get(leg.layer_idx);
             for &pid in &leg.portals {
                 let p = pid as usize;
+                let portal_w = ls
+                    .and_then(|layer_s| {
+                        layer_s.portals.get(p).map(|portal| {
+                            topo::portal_effective_width(
+                                layer_s,
+                                portal,
+                                rules,
+                                task.start,
+                                task.end,
+                                &task.params,
+                            )
+                            .0
+                        })
+                    })
+                    .unwrap_or(task.width);
                 if let Some(slot) = self
                     .portal_users
                     .get_mut(leg.layer_idx)
                     .and_then(|v| v.get_mut(p))
                 {
-                    slot.push((tid, net, width));
+                    slot.push((tid, task.net, portal_w));
                     touched_portals.insert((leg.layer_idx, p));
                 }
             }
@@ -1224,7 +1251,7 @@ impl IncrementalDemand {
         let mut touched_vias = BTreeSet::new();
         for &(_, _, _, vid) in &path.vias {
             if let Some(&vi) = via_id_to_idx.get(&vid) {
-                self.via_users[vi].push((tid, net, via_slots));
+                self.via_users[vi].push((tid, task.net, via_slots));
                 touched_vias.insert(vi);
             }
         }

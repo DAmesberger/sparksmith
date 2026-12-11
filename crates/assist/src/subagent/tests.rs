@@ -892,3 +892,454 @@ fn structured_distillation_and_parent_trace_isolation_without_arbitrary_truncati
     );
     Ok(())
 }
+
+#[test]
+fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_dedupes_inspect()
+-> Fallible {
+    use crate::desk::{Called, Desk, Work};
+    use crate::profile::AssistLibrary;
+    use crate::run::RunConfig;
+    use crate::turn_metrics::TurnMetricsCollector;
+    use crate::workflow::control::{ControlAnswer, ControlCard};
+    use crate::workflow::event::{RunEnd, WorkflowEvent};
+    use crate::workflow::runner::{Person, WorkflowRun, run_workflow};
+    use crate::workflow::{Loaded, Source, Workflow};
+    use sparksmith_io::shipped::ShippedLibrary;
+
+    let wf_json = json!({
+        "format": 1,
+        "id": "subagent-wf-test",
+        "version": "1.0",
+        "title": "Subagent workflow test",
+        "summary": "Verify native parallel subagents in workflow::runner.",
+        "intents": ["test subagents", "fan out specialists", "apply winning candidate"],
+        "needs": [
+            {"module": "project", "major": 14, "minor": 0},
+            {"module": "layout", "major": 6, "minor": 0},
+            {"module": "assist", "major": 2, "minor": 6}
+        ],
+        "reach": {
+            "project": "edit",
+            "layout": "edit",
+            "assist": "edit"
+        },
+        "inputs": {},
+        "outputs": {
+            "done": {
+                "help": "Step summary",
+                "fields": {
+                    "summary": {"type": "text", "help": "One line summary"}
+                }
+            }
+        },
+        "steps": [
+            {
+                "id": "work",
+                "kind": "model",
+                "title": "Do work",
+                "goal": "Fan out subagents and apply winning candidate.",
+                "method": "method.md#work",
+                "output": "done"
+            },
+            {
+                "id": "finish",
+                "kind": "result",
+                "title": "Done",
+                "items": [{"title": "Summary", "from": "/steps/work/summary"}]
+            }
+        ]
+    });
+    let workflow = Workflow::parse(&wf_json.to_string(), "subagent-wf-test/workflow.json")
+        .map_err(|e| format!("parse workflow: {e}"))?;
+    let loaded = Loaded {
+        workflow,
+        method: "## Work\n\nUse spawn_agents and apply_candidate.\n".into(),
+        digest: "sha256:test000000000000".into(),
+        source: Source::Shipped,
+        folder: std::path::PathBuf::new(),
+        own_harnesses: None,
+        replaces: None,
+    };
+
+    struct SharedDesk(Arc<Mutex<Session>>);
+    impl Desk for SharedDesk {
+        fn verb(&mut self, grant: &Grant, turn: Option<&str>, verb: &str, input: Value) -> Called {
+            match self.0.lock() {
+                Ok(mut guard) => guard.verb(grant, turn, verb, input),
+                Err(_) => Called::refused(crate::verbs::failure(
+                    "lock.poisoned",
+                    "test session lock poisoned".into(),
+                )),
+            }
+        }
+        fn call(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+            match self.0.lock() {
+                Ok(mut guard) => guard.call(grant, turn, entry, params),
+                Err(_) => {
+                    crate::verbs::failure("lock.poisoned", "test session lock poisoned".into())
+                }
+            }
+        }
+        fn session(&mut self, work: Work) {
+            if let Ok(mut guard) = self.0.lock() {
+                work(&mut guard);
+            }
+        }
+    }
+
+    let shared_session = Arc::new(Mutex::new(Session::fixture(Engine::demo()?)));
+    let (start_rev, start_vias, demo_net) = {
+        let guard = shared_session.lock().map_err(|_| "session lock poisoned")?;
+        let proj = guard.engine().project();
+        (
+            guard.engine().revision(),
+            proj.vias.len(),
+            proj.nets.first().map(|n| n.id).ok_or("no demo net")?,
+        )
+    };
+    let grant = default_sandbox_grant();
+
+    // Subagent backend: asserts MAX_DEPTH = 1 (never receives spawn_agents or apply_candidate).
+    // If isolation is board_clone (tools include `apply`), adds a via; otherwise summarizes.
+    struct MockSubagent {
+        turn: u32,
+        rev: u64,
+        net: u64,
+        saw_forbidden_tool: Arc<AtomicBool>,
+    }
+    impl ModelBackend for MockSubagent {
+        fn label(&self) -> String {
+            "wf-mock-subagent".into()
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.turn += 1;
+            if request
+                .tools
+                .iter()
+                .any(|t| t.name == SPAWN_AGENTS_TOOL || t.name == APPLY_CANDIDATE_TOOL)
+            {
+                self.saw_forbidden_tool.store(true, Ordering::SeqCst);
+            }
+            let can_edit = request.tools.iter().any(|t| t.name == "apply");
+            if can_edit && self.turn == 1 {
+                Ok(make_reply(
+                    vec![tool_call_part(
+                        "sandbox-via",
+                        "apply",
+                        json!({
+                            "expected_revision": self.rev,
+                            "operations": [{
+                                "op": "layout.add_via",
+                                "params": {
+                                    "via": {
+                                        "net": self.net,
+                                        "position": [2.5, 2.5],
+                                        "drill": 0.3,
+                                        "diameter": 0.6,
+                                        "span": "through",
+                                        "tented": true
+                                    }
+                                }
+                            }]
+                        }),
+                    )],
+                    StopReason::ToolCalls,
+                ))
+            } else {
+                let msg = if can_edit {
+                    json!({
+                        "summary": "Added stitching via in sandbox candidate.",
+                        "findings": ["Sandbox edit succeeded cleanly."],
+                        "recommendations": ["Apply this candidate."]
+                    })
+                } else {
+                    json!({
+                        "summary": "Inspected board components in read-only mode.",
+                        "findings": ["Found demo parts."],
+                        "recommendations": ["Proceed with layout."]
+                    })
+                };
+                Ok(text_reply(&msg.to_string()))
+            }
+        }
+    }
+
+    let saw_forbidden_tool = Arc::new(AtomicBool::new(false));
+    let saw_forbidden_cb = Arc::clone(&saw_forbidden_tool);
+    let snap_session = Arc::clone(&shared_session);
+    let snap_grant = grant.clone();
+    let runtime = Arc::new(SubagentRuntime {
+        connect: Arc::new(move || {
+            Ok(Box::new(MockSubagent {
+                turn: 0,
+                rev: start_rev,
+                net: demo_net,
+                saw_forbidden_tool: Arc::clone(&saw_forbidden_cb),
+            }))
+        }),
+        snapshot: Arc::new(move || {
+            let guard = snap_session
+                .lock()
+                .map_err(|_| Error::Config("session lock poisoned".into()))?;
+            Ok(SubagentSnapshot {
+                engine: guard.engine().fork(),
+                grant: snap_grant.clone(),
+            })
+        }),
+        candidates: Arc::new(CandidateStore::new()),
+        apply_changeset: None,
+    });
+
+    // Coordinator backend drives:
+    // 1. project.inspect {}
+    // 2. redundant project.inspect {} -> expects cached: true
+    // 3. spawn_agents (1 read_only + 1 board_clone)
+    // 4. apply_candidate with returned changeset_id
+    // 5. project.inspect {} -> expects fresh (not cached) at incremented revision
+    // 6. assist.step_result
+    struct WorkflowCoord {
+        step: u32,
+        saw_subagent_tools: bool,
+        saw_cached_inspect: bool,
+        saw_fresh_inspect_after_apply: bool,
+    }
+    impl ModelBackend for WorkflowCoord {
+        fn label(&self) -> String {
+            "wf-coordinator".into()
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.step += 1;
+            let has_spawn = request.tools.iter().any(|t| t.name == SPAWN_AGENTS_TOOL);
+            let has_apply = request.tools.iter().any(|t| t.name == APPLY_CANDIDATE_TOOL);
+            self.saw_subagent_tools = has_spawn && has_apply;
+
+            let last_tool_result = || -> Option<Value> {
+                request
+                    .messages
+                    .last()?
+                    .content
+                    .iter()
+                    .find_map(|p| match p {
+                        Part::ToolResult { text, .. } => serde_json::from_str(text).ok(),
+                        _ => None,
+                    })
+            };
+
+            match self.step {
+                1 => Ok(make_reply(
+                    vec![tool_call_part(
+                        "wf-i1",
+                        "query",
+                        json!({"name": "project.inspect", "params": {}}),
+                    )],
+                    StopReason::ToolCalls,
+                )),
+                2 => Ok(make_reply(
+                    vec![tool_call_part(
+                        "wf-i2",
+                        "query",
+                        json!({"name": "project.inspect"}),
+                    )],
+                    StopReason::ToolCalls,
+                )),
+                3 => {
+                    if let Some(prev) = last_tool_result()
+                        && prev["cached"] == true
+                    {
+                        self.saw_cached_inspect = true;
+                    }
+                    Ok(make_reply(
+                        vec![tool_call_part(
+                            "wf-spawn",
+                            SPAWN_AGENTS_TOOL,
+                            json!({
+                                "tasks": [
+                                    {
+                                        "id": "res-1",
+                                        "role": "research",
+                                        "isolation": "read_only",
+                                        "goal": "List demo parts"
+                                    },
+                                    {
+                                        "id": "sb-1",
+                                        "role": "layout_sandbox",
+                                        "isolation": "board_clone",
+                                        "goal": "Rename board in sandbox"
+                                    }
+                                ]
+                            }),
+                        )],
+                        StopReason::ToolCalls,
+                    ))
+                }
+                4 => {
+                    let prev = last_tool_result()
+                        .ok_or_else(|| Error::Protocol("missing spawn_agents result".into()))?;
+                    let cid = prev["decisions"]
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find_map(|d| d["changeset_id"].as_str().map(str::to_owned))
+                        })
+                        .ok_or_else(|| {
+                            Error::Protocol(format!("missing changeset_id in {prev}"))
+                        })?;
+                    Ok(make_reply(
+                        vec![tool_call_part(
+                            "wf-apply",
+                            APPLY_CANDIDATE_TOOL,
+                            json!({"changeset_id": cid}),
+                        )],
+                        StopReason::ToolCalls,
+                    ))
+                }
+                5 => Ok(make_reply(
+                    vec![tool_call_part(
+                        "wf-i3",
+                        "query",
+                        json!({"name": "project.inspect", "params": {}}),
+                    )],
+                    StopReason::ToolCalls,
+                )),
+                _ => {
+                    if let Some(prev) = last_tool_result()
+                        && prev.get("cached").is_none()
+                    {
+                        self.saw_fresh_inspect_after_apply = true;
+                    }
+                    Ok(make_reply(
+                        vec![tool_call_part(
+                            "wf-done",
+                            "query",
+                            json!({
+                                "name": "assist.step_result",
+                                "params": {
+                                    "step": "work",
+                                    "result": {"summary": "Subagents ran and winner applied."}
+                                }
+                            }),
+                        )],
+                        StopReason::ToolCalls,
+                    ))
+                }
+            }
+        }
+    }
+
+    struct TestPerson {
+        model_events: Vec<Event>,
+        collector: TurnMetricsCollector,
+    }
+    impl Person for TestPerson {
+        fn event(&mut self, _: &WorkflowEvent) {}
+        fn model_event(&mut self, event: &Event) {
+            match event {
+                Event::SubagentGroupFinished { decisions, .. } => {
+                    self.collector.record_subagent_group_finished(decisions);
+                }
+                Event::Call {
+                    name,
+                    state: crate::CallState::Done { reply, .. },
+                    ..
+                } if name == APPLY_CANDIDATE_TOOL
+                    && serde_json::from_str::<Value>(reply)
+                        .ok()
+                        .and_then(|v| v.get("applied").and_then(Value::as_bool))
+                        .unwrap_or(false) =>
+                {
+                    self.collector.record_sandbox_winner_applied();
+                }
+                _ => {}
+            }
+            self.model_events.push(event.clone());
+        }
+        fn answer(&mut self, _: &str, _: &[ControlCard]) -> Option<ControlAnswer> {
+            None
+        }
+    }
+
+    let shipped = ShippedLibrary::locate()?;
+    let assist_lib = AssistLibrary::load(&shipped)?;
+    let cfg = RunConfig::new(
+        &assist_lib,
+        ModelProfile::openai_compatible("coordinator-model", 65_536),
+        None,
+        None,
+    )?
+    .with_subagents(runtime);
+
+    let mut coord = WorkflowCoord {
+        step: 0,
+        saw_subagent_tools: false,
+        saw_cached_inspect: false,
+        saw_fresh_inspect_after_apply: false,
+    };
+    let mut desk = SharedDesk(Arc::clone(&shared_session));
+    let mut person = TestPerson {
+        model_events: Vec::new(),
+        collector: TurnMetricsCollector::new(Some("run-wf-subagent".into()), 1),
+    };
+    let cancel = AtomicBool::new(false);
+
+    let outcome = run_workflow(
+        WorkflowRun {
+            loaded: &loaded,
+            inputs: serde_json::Map::new(),
+            grant,
+            config: &cfg,
+        },
+        &mut coord,
+        &mut desk,
+        &mut person,
+        &cancel,
+    )?;
+
+    assert_eq!(outcome.end, RunEnd::Done);
+    assert!(
+        coord.saw_subagent_tools,
+        "workflow model step must expose spawn_agents and apply_candidate"
+    );
+    assert!(
+        !saw_forbidden_tool.load(Ordering::SeqCst),
+        "subagent must never receive spawn_agents or apply_candidate (MAX_DEPTH = 1)"
+    );
+    assert!(
+        coord.saw_cached_inspect,
+        "identical project.inspect at same revision in workflow must return cached: true"
+    );
+    assert!(
+        coord.saw_fresh_inspect_after_apply,
+        "project.inspect after apply_candidate mutation must execute fresh"
+    );
+
+    let started_pos = person
+        .model_events
+        .iter()
+        .position(|e| matches!(e, Event::SubagentGroupStarted { .. }));
+    let updated_pos = person
+        .model_events
+        .iter()
+        .position(|e| matches!(e, Event::SubagentTaskUpdated { .. }));
+    let finished_pos = person
+        .model_events
+        .iter()
+        .position(|e| matches!(e, Event::SubagentGroupFinished { .. }));
+    assert!(started_pos.is_some() && updated_pos.is_some() && finished_pos.is_some());
+    assert!(started_pos < updated_pos && updated_pos < finished_pos);
+
+    let metrics = person.collector.finish(Some("converged".into()));
+    assert_eq!(metrics.subagent_count, Some(2));
+    assert!(metrics.subagent_decision_chars.unwrap_or(0) > 0);
+    assert_eq!(metrics.sandbox_winner_applied, Some(true));
+
+    let guard = shared_session.lock().map_err(|_| "session lock poisoned")?;
+    assert_eq!(guard.engine().project().vias.len(), start_vias + 1);
+    assert!(guard.engine().revision() > start_rev);
+    Ok(())
+}

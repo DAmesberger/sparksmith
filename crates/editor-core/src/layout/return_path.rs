@@ -373,7 +373,7 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
 
     // Collect local via and small through-hole pin antipads so standard thermal
     // reliefs and via antipads punched into reference pours do not cause false
-    // `ReferencePlaneGap` warnings (wide board cutouts, mounting holes, keepout
+    // `ReferencePlaneGap` errors (wide board cutouts, mounting holes, keepout
     // voids, and missing planes still trigger `ReferencePlaneGap`, and plane
     // net changes always trigger `ReferencePlaneSplit`).
     let default_fill_clear = project
@@ -714,10 +714,11 @@ mod tests {
         let graph = CopperGraph::of(&project);
         let split_findings = findings(&project, &graph);
         assert!(
-            split_findings
-                .iter()
-                .any(|f| f.code == FindingCode::ReferencePlaneSplit),
-            "expected ReferencePlaneSplit, got: {split_findings:?}"
+            split_findings.iter().any(|f| {
+                f.code == FindingCode::ReferencePlaneSplit
+                    && f.code.severity() == crate::diagnostics::Severity::Error
+            }),
+            "expected ReferencePlaneSplit error, got: {split_findings:?}"
         );
 
         // Track 2: runs purely over void on Inner(1) (same net on both fills so no split, only gap).
@@ -735,10 +736,11 @@ mod tests {
         let graph2 = CopperGraph::of(&project);
         let gap_findings = findings(&project, &graph2);
         assert!(
-            gap_findings
-                .iter()
-                .any(|f| f.code == FindingCode::ReferencePlaneGap),
-            "expected ReferencePlaneGap, got: {gap_findings:?}"
+            gap_findings.iter().any(|f| {
+                f.code == FindingCode::ReferencePlaneGap
+                    && f.code.severity() == crate::diagnostics::Severity::Error
+            }),
+            "expected ReferencePlaneGap error, got: {gap_findings:?}"
         );
 
         // Track 3: completely over solid fill_a -> 0 findings.

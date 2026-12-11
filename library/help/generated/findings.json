@@ -336,7 +336,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Acute copper angles",
       "fix": "",
@@ -981,7 +981,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Track ends joining nothing",
       "fix": "",
@@ -1086,7 +1086,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Vias joining nothing",
       "fix": "",
@@ -3096,7 +3096,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Impedance off target",
       "fix": "",
@@ -3441,7 +3441,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Length mismatch",
       "fix": "",
@@ -3816,7 +3816,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Pair gap",
       "fix": "",
@@ -3831,7 +3831,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Pair skew",
       "fix": "",
@@ -3846,7 +3846,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Pairs running uncoupled",
       "fix": "",
@@ -4296,7 +4296,7 @@
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Trace over reference plane gap",
       "fix": "",
@@ -4311,7 +4311,7 @@
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "finding",
-      "severity": "warning",
+      "severity": "error",
       "blocks": null,
       "group": "Trace crosses reference plane split",
       "fix": "",

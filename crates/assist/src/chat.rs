@@ -200,21 +200,7 @@ impl ChatConfig {
 
     /// Expose `spawn_agents` and `apply_candidate` in this coordinator turn's tool catalog.
     pub fn enable_subagent_tools(&mut self) {
-        if !self
-            .tools
-            .iter()
-            .any(|t| t.name == crate::subagent::SPAWN_AGENTS_TOOL)
-        {
-            self.tools.push(crate::subagent::spawn_agents_tool_spec());
-        }
-        if !self
-            .tools
-            .iter()
-            .any(|t| t.name == crate::subagent::APPLY_CANDIDATE_TOOL)
-        {
-            self.tools
-                .push(crate::subagent::apply_candidate_tool_spec());
-        }
+        crate::subagent::append_subagent_tools(&mut self.tools);
     }
 
     /// Attach a [`crate::subagent::SubagentRuntime`] and enable the coordinator's
@@ -471,6 +457,7 @@ pub fn turn_controlled(
         .unwrap_or_else(crate::model::new_harness_run_id);
     // Increment X-Sparksmith-Turn on every inner tool-loop LLM round-trip.
     let mut step_turn = config.harness.turn.unwrap_or(0);
+    let mut inspect_dedupe = InspectDedupe::default();
     let end = loop {
         if let Some(ctrl) = control {
             if !ctrl.wait_if_paused(cancel) {
@@ -517,12 +504,14 @@ pub fn turn_controlled(
             .history_strategy
             .condense(history, policy, context, &estimate)
         {
+            inspect_dedupe.clear();
             events(Event::Condensed(Condensed {
                 cleared: condensed.cleared + cleared,
                 before_tokens: before,
                 ..condensed
             }));
         } else if cleared > 0 {
+            inspect_dedupe.clear();
             events(Event::Condensed(Condensed {
                 cleared,
                 turns: 0,
@@ -674,8 +663,8 @@ pub fn turn_controlled(
             events(row(CallState::Running {
                 input: input.clone(),
             }));
-            let answer = if name == crate::subagent::SPAWN_AGENTS_TOOL {
-                if let Some(runtime) = &config.subagents {
+            let (answer, deduped) = if name == crate::subagent::SPAWN_AGENTS_TOOL {
+                let ans = if let Some(runtime) = &config.subagents {
                     let mut parent_harness = config.harness.clone();
                     parent_harness.run_id = Some(effective_run_id.clone());
                     let parent = crate::subagent::ParentContext {
@@ -695,18 +684,29 @@ pub fn turn_controlled(
                     )
                 } else {
                     tools.call(&name, &input)
-                }
+                };
+                (ans, false)
             } else if name == crate::subagent::APPLY_CANDIDATE_TOOL {
-                if let Some(runtime) = &config.subagents {
+                let ans = if let Some(runtime) = &config.subagents {
                     crate::subagent::execute_apply_candidate(&input, runtime.as_ref())
                 } else {
                     tools.call(&name, &input)
-                }
+                };
+                (ans, false)
+            } else if let Some(cached) = inspect_dedupe.check_cached(&name, &input, None) {
+                (cached, true)
             } else {
-                tools.call(&name, &input)
+                (tools.call(&name, &input), false)
             };
             let ok = answer["ok"] == true;
-            if ok && context::made_progress(&name, &input, &answer["result"]) {
+            if !deduped {
+                inspect_dedupe.observe(&name, &input, ok, &answer["result"], None, None);
+            }
+            if ok
+                && (context::made_progress(&name, &input, &answer["result"])
+                    || (name == crate::subagent::APPLY_CANDIDATE_TOOL
+                        && answer["result"]["applied"] == true))
+            {
                 changed_at = usage(&tally).tokens;
             }
             let mut body = if ok {
@@ -799,6 +799,135 @@ fn result(call_id: String, text: String, error: bool) -> Part {
         text,
         error,
         images: Vec::new(),
+    }
+}
+
+/// Deduplicates identical `query project.inspect` calls at the same document
+/// revision within a single chat turn or workflow model step, preventing
+/// redundant 10-30 KB snapshot payloads from repeatedly flooding context.
+#[derive(Default)]
+pub(crate) struct InspectDedupe {
+    revision: Option<u64>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl InspectDedupe {
+    /// Whether this call is a `query project.inspect` that matches an entry we
+    /// already served at our cached revision.
+    pub(crate) fn has_candidate(&self, verb: &str, input: &Value) -> bool {
+        self.revision.is_some()
+            && Self::canonical_inspect_args(verb, input).is_some_and(|key| self.seen.contains(&key))
+    }
+
+    /// Return a compact cached envelope if this `query project.inspect` matches
+    /// one already served at the same unchanged revision.
+    pub(crate) fn check_cached(
+        &self,
+        verb: &str,
+        input: &Value,
+        live_revision: Option<u64>,
+    ) -> Option<Value> {
+        let key = Self::canonical_inspect_args(verb, input)?;
+        let cached_rev = self.revision?;
+        if live_revision.is_some_and(|rev| rev != cached_rev) {
+            return None;
+        }
+        if !self.seen.contains(&key) {
+            return None;
+        }
+        Some(serde_json::json!({
+            "ok": true,
+            "result": {
+                "cached": true,
+                "revision": cached_rev,
+                "note": format!(
+                    "Unchanged since your previous project.inspect at revision {cached_rev}; proceed with your next edit or query a specific sub-path."
+                ),
+            }
+        }))
+    }
+
+    /// Update state after a real (non-deduped) tool call returns.
+    pub(crate) fn observe(
+        &mut self,
+        verb: &str,
+        input: &Value,
+        ok: bool,
+        result: &Value,
+        before_rev: Option<u64>,
+        after_rev: Option<u64>,
+    ) {
+        if before_rev.zip(after_rev).is_some_and(|(b, a)| b != a) {
+            self.clear();
+        }
+        let is_mutating_verb = matches!(
+            verb,
+            crate::verbs::APPLY | crate::verbs::ACT | crate::subagent::APPLY_CANDIDATE_TOOL
+        );
+        if is_mutating_verb {
+            let dry_run = input.get("dry_run") == Some(&Value::Bool(true))
+                || result.get("dry_run") == Some(&Value::Bool(true));
+            if ok && !dry_run {
+                self.clear();
+            }
+            return;
+        }
+        if !ok {
+            return;
+        }
+        let Some(key) = Self::canonical_inspect_args(verb, input) else {
+            return;
+        };
+        let rev = parse_revision(&result["revision"]).or(after_rev);
+        if let Some(rev) = rev {
+            if self.revision != Some(rev) {
+                self.seen.clear();
+                self.revision = Some(rev);
+            }
+            self.seen.insert(key);
+        }
+    }
+
+    /// Clear all cached inspect entries (e.g., after mutation or history condensing).
+    pub(crate) fn clear(&mut self) {
+        self.revision = None;
+        self.seen.clear();
+    }
+
+    fn canonical_inspect_args(verb: &str, input: &Value) -> Option<String> {
+        if verb != crate::verbs::QUERY {
+            return None;
+        }
+        if input.get("name").and_then(Value::as_str) != Some("project.inspect") {
+            return None;
+        }
+        let params = match input.get("params") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(other) => canonicalize_json(other),
+        };
+        serde_json::to_string(&params).ok()
+    }
+}
+
+fn parse_revision(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
     }
 }
 

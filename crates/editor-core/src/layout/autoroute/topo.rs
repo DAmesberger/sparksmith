@@ -38,6 +38,15 @@ pub struct CutReport {
     pub side_b: CutObstacle,
 }
 
+/// Default distance around a start or end pad within which a wide single-ended
+/// net may neck down to its legal `track_width_min` to escape fine-pitch SMD
+/// pad rows and locating holes before widening to full trunk width, mm.
+pub const DEFAULT_NECK_RADIUS_MM: f64 = 2.5;
+
+/// Small soft A* cost penalty (mm) added when traversing a portal that requires
+/// pad-escape neckdown, so full-width exits are always preferred when clear.
+const NECK_PORTAL_PENALTY_MM: f64 = 0.45;
+
 /// Parameters for one topological search.
 #[derive(Clone, Debug)]
 pub struct TopoParams {
@@ -47,6 +56,13 @@ pub struct TopoParams {
     pub pair_nets: Option<[Id; 2]>,
     /// Effective track width (or pair envelope `2*w + gap`), mm.
     pub width: f64,
+    /// Optional legal necked-down track width (`>= track_width_min(class)`)
+    /// allowed strictly within `neck_radius_mm` of start/end pads for wide
+    /// single-ended nets escaping fine-pitch SMD pin fields.
+    pub neck_width: Option<f64>,
+    /// Maximum distance from `start` or `end` (mm) where `neck_width` may be
+    /// applied (`0.0` disables pad-entry neckdown).
+    pub neck_radius_mm: f64,
     /// Required via pad diameter (or pair via pitch + via diameter), mm.
     pub via_diameter: f64,
     /// Hard-allowed routing layers (from net class / stackup).
@@ -335,12 +351,14 @@ pub fn portal_passable(
     portal_needed_width(oa, ob, rules, params) <= portal.clear_width_mm
 }
 
-/// Exact clear width (mm) required for `params` to pass between `oa` and `ob`.
-pub fn portal_needed_width(
+/// Exact clear width (mm) required for `params` to pass between `oa` and `ob`
+/// at `track_width`.
+fn portal_needed_for_width(
     oa: &SpaceObstacle,
     ob: &SpaceObstacle,
     rules: &BoardRules<'_>,
     params: &TopoParams,
+    track_width: f64,
 ) -> f64 {
     let ca = if params.own_net(oa.net) && !oa.is_keepout {
         0.0
@@ -352,7 +370,135 @@ pub fn portal_needed_width(
     } else {
         ob.clearance_to_track(rules, Some(params.net))
     };
-    ca + cb + params.width + 1e-4
+    ca + cb + track_width + 1e-4
+}
+
+/// Exact clear width (mm) required for `params` to pass between `oa` and `ob`.
+pub fn portal_needed_width(
+    oa: &SpaceObstacle,
+    ob: &SpaceObstacle,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+) -> f64 {
+    portal_needed_for_width(oa, ob, rules, params, params.width)
+}
+
+/// Returns true when `portal` lies inside the short pad-entry/escape neckdown
+/// zone around `start` or `end` for a wide single-ended net.
+pub fn portal_in_neck_zone(
+    portal: &SpacePortal,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+) -> bool {
+    if params.pair_nets.is_some() || params.neck_radius_mm <= 0.0 {
+        return false;
+    }
+    let Some(nw) = params.neck_width else {
+        return false;
+    };
+    if !nw.is_finite() || nw <= 0.0 || nw + 1e-6 >= params.width {
+        return false;
+    }
+    let d_start = crate::geometry::segment_distance(start, portal.a, portal.b);
+    let d_end = crate::geometry::segment_distance(end, portal.a, portal.b);
+    d_start <= params.neck_radius_mm || d_end <= params.neck_radius_mm
+}
+
+/// Effective track width `(width_mm, used_neck)` for crossing `portal` on a
+/// connection between `start` and `end`: uses full `params.width` whenever it
+/// fits, and necks down within `[neck_width, params.width]` ONLY when `portal`
+/// lies inside the start/end pad-escape zone and full width would not fit.
+pub fn portal_effective_width(
+    ls: &LayerSpace,
+    portal: &SpacePortal,
+    rules: &BoardRules<'_>,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+) -> (f64, bool) {
+    let (Some(oa), Some(ob)) = (
+        ls.obstacles.get(portal.obs_a as usize),
+        ls.obstacles.get(portal.obs_b as usize),
+    ) else {
+        return (params.width, false);
+    };
+    let full_need = portal_needed_for_width(oa, ob, rules, params, params.width);
+    if full_need <= portal.clear_width_mm {
+        return (params.width, false);
+    }
+    if portal_in_neck_zone(portal, start, end, params)
+        && let Some(nw) = params.neck_width
+    {
+        let neck_need = portal_needed_for_width(oa, ob, rules, params, nw);
+        if neck_need <= portal.clear_width_mm {
+            let clr_sum = full_need - params.width - 1e-4;
+            let fit = (portal.clear_width_mm - clr_sum - 0.005).clamp(nw, params.width);
+            return (fit, true);
+        }
+    }
+    (params.width, false)
+}
+
+/// Check if `portal` can be traversed on a connection between `start` and
+/// `end`, returning `(passable, used_neck)`.
+pub fn portal_passable_for_endpoints(
+    ls: &LayerSpace,
+    portal: &SpacePortal,
+    rules: &BoardRules<'_>,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+    allow_overuse: bool,
+) -> (bool, bool) {
+    if params.banned_portals.contains(&(ls.layer, portal.id)) {
+        return (false, false);
+    }
+    let (Some(oa), Some(ob)) = (
+        ls.obstacles.get(portal.obs_a as usize),
+        ls.obstacles.get(portal.obs_b as usize),
+    ) else {
+        return (false, false);
+    };
+    if portal.is_constraint {
+        let ok =
+            params.own_net(oa.net) && params.own_net(ob.net) && !oa.is_keepout && !ob.is_keepout;
+        return (ok, false);
+    }
+    let full_need = portal_needed_for_width(oa, ob, rules, params, params.width);
+    if full_need <= portal.clear_width_mm {
+        return (true, false);
+    }
+    if portal_in_neck_zone(portal, start, end, params)
+        && let Some(nw) = params.neck_width
+        && portal_needed_for_width(oa, ob, rules, params, nw) <= portal.clear_width_mm
+    {
+        return (true, true);
+    }
+    if allow_overuse {
+        return (portal.clear_width_mm > 0.0, false);
+    }
+    (false, false)
+}
+
+/// Exact clear width (mm) required for `params` to pass `portal` on a
+/// connection between `start` and `end`, accounting for legal pad-escape
+/// neckdown when inside `neck_radius_mm`.
+pub fn portal_needed_width_for_endpoints(
+    oa: &SpaceObstacle,
+    ob: &SpaceObstacle,
+    portal: &SpacePortal,
+    rules: &BoardRules<'_>,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+) -> f64 {
+    let eff_w = if portal_in_neck_zone(portal, start, end, params) {
+        params.neck_width.unwrap_or(params.width)
+    } else {
+        params.width
+    };
+    portal_needed_for_width(oa, ob, rules, params, eff_w)
 }
 
 fn region_traversable(ls: &LayerSpace, region_id: u32, params: &TopoParams) -> bool {
@@ -624,7 +770,16 @@ pub fn find_path(
             if !region_traversable(ls, next_reg, params) {
                 continue;
             }
-            if !portal_passable(ls, portal, rules, params, pricing.allow_overuse) {
+            let (passable, used_neck) = portal_passable_for_endpoints(
+                ls,
+                portal,
+                rules,
+                start,
+                end,
+                params,
+                pricing.allow_overuse,
+            );
+            if !passable {
                 continue;
             }
             if pricing.is_forbidden(ls.layer, pid) {
@@ -697,7 +852,12 @@ pub fn find_path(
             } else {
                 0.0
             };
-            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen + bend_pen;
+            let neck_pen = if used_neck {
+                NECK_PORTAL_PENALTY_MM
+            } else {
+                0.0
+            };
+            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen + bend_pen + neck_pen;
             let next_g = cur_g + step_dist * l_factor * portal_scale * axis_factor + congestion;
             let next_key = NodeKey {
                 layer_idx: cur.layer_idx,
@@ -924,7 +1084,7 @@ fn diagnose_cuts(
                 continue;
             };
             if region_traversable(ls, other, params)
-                && portal_passable(ls, p, rules, params, false)
+                && portal_passable_for_endpoints(ls, p, rules, start, end, params, false).0
                 && visited.insert((li, other))
             {
                 queue.push_back((li, other));
@@ -988,7 +1148,7 @@ fn diagnose_cuts(
             if p.is_constraint && oa.is_board_edge && ob.is_board_edge {
                 continue;
             }
-            let needed = portal_needed_width(oa, ob, rules, params);
+            let needed = portal_needed_width_for_endpoints(oa, ob, p, rules, start, end, params);
             let mid = p.midpoint();
             let dist_to_line = crate::geometry::segment_distance(mid, start, end);
             let report = CutReport {
