@@ -20,6 +20,11 @@ use std::time::Duration;
 pub use sparksmith_hub_contract::ai::{
     AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
 };
+pub use sparksmith_hub_contract::documents::GeneratorBundleReply;
+pub use sparksmith_hub_contract::issues::{
+    CreatePartIssueRequest, PartIssueCategory, PartIssueList, PartIssueSummary,
+};
+pub use sparksmith_hub_contract::publish::{EntryId, EntryRef, Page};
 pub use sparksmith_hub_contract::review::{
     CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DocAsset, DocAssetReply,
     DocSlug, NoteReply, NoteReplyEnvelope, NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView,
@@ -576,7 +581,11 @@ impl HubReviewClient {
         ai_mode: AiPrivacyMode,
     ) -> Result<AccountAiPreferences, HubError> {
         let route = Route::UpdateAccountAiPreferences;
-        let body = serde_json::to_vec(&AccountAiPreferences { ai_mode })
+        let body = serde_json::to_vec(&AccountAiPreferences {
+            ai_mode,
+            plan_locked_sovereign: false,
+            allowed_modes: Vec::new(),
+        })
             .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
         self.transport.json(&route, Some(&body))
     }
@@ -609,6 +618,60 @@ impl HubReviewClient {
             .map_err(|e| HubError::Config(format!("cannot encode project AI preferences: {e}")))?;
         self.transport.json(&route, Some(&body))
     }
+
+    // --- Part Issues & Out-of-Sync WASM Generator Bundles (1.10) ---
+
+    /// `POST /v1/entries/{publisher}/{name}/issues` (signed-in users only).
+    pub fn report_part_issue(
+        &self,
+        entry_id: &EntryId,
+        request: &CreatePartIssueRequest,
+    ) -> Result<PartIssueSummary, HubError> {
+        request
+            .check()
+            .map_err(|e| HubError::Config(e.to_string()))?;
+        let route = Route::CreateEntryIssue(entry_id.clone());
+        let body = serde_json::to_vec(request)
+            .map_err(|e| HubError::Config(format!("cannot encode part issue: {e}")))?;
+        self.transport.json(&route, Some(&body))
+    }
+
+    /// `GET /v1/entries/{publisher}/{name}/issues`
+    pub fn list_part_issues(
+        &self,
+        entry_id: &EntryId,
+        page: Page,
+    ) -> Result<PartIssueList, HubError> {
+        let route = Route::EntryIssues(entry_id.clone(), page);
+        self.transport.json(&route, None)
+    }
+
+    /// `GET /v1/entries/{publisher}/{name}/{version}/generator`
+    pub fn fetch_generator_bundle(
+        &self,
+        entry: &EntryRef,
+    ) -> Result<GeneratorBundleReply, HubError> {
+        let route = Route::GeneratorBundle(entry.clone());
+        self.transport.json(&route, None)
+    }
+}
+
+/// Submit a part issue against `POST /v1/entries/{publisher}/{name}/issues`,
+/// returning a clear message if the caller is signed out.
+pub fn submit_part_issue(
+    registry_url: &str,
+    token: Option<Secret>,
+    entry_id: &EntryId,
+    request: &CreatePartIssueRequest,
+) -> Result<PartIssueSummary, String> {
+    request.check().map_err(|e| e.to_string())?;
+    let Some(token) = token else {
+        return Err("Sign in on hub.sparksmith.io to report a part issue.".to_owned());
+    };
+    let client = HubReviewClient::new(registry_url, token).map_err(|e| e.to_string())?;
+    client
+        .report_part_issue(entry_id, request)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

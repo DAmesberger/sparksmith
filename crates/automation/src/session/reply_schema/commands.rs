@@ -19,7 +19,9 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
     let flag = cx.typed::<bool>();
     let sources = |cx: &mut Builder| cx.typed::<Vec<SourceInfo>>();
     match key {
-        Apply | ImportFrom | ImportFromProject | SetMarking => cx.edit(),
+        Apply | ImportFrom | ImportFromProject | InstantiateBlockFromLibrary | SetMarking => {
+            cx.edit()
+        }
         ApplyAll => {
             let mut r = cx.document();
             required(&mut r, "outcomes", cx.typed::<Vec<Outcome>>());

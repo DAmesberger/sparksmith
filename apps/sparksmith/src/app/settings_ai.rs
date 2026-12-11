@@ -695,6 +695,11 @@ pub(crate) struct AiPage {
     checker: Checker,
     account_fetcher: AccountAiFetcher,
     account: AccountSnapshot,
+    /// Optional account AI mode preferences (including `plan_locked_sovereign`
+    /// and `allowed_modes` from `GET /v1/account/ai/preferences`).
+    ai_prefs: Option<account::AccountAiPreferences>,
+    /// Newly chosen AI privacy mode to persist to Hub (claimed by the host).
+    pending_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     #[cfg(test)]
     account_override: bool,
     credit: AccountCredit,
@@ -724,6 +729,8 @@ impl Default for AiPage {
             #[cfg(test)]
             account_fetcher: test_keyring::fetch_account_ai,
             account: AccountSnapshot::default(),
+            ai_prefs: None,
+            pending_ai_mode: None,
             #[cfg(test)]
             account_override: false,
             credit: AccountCredit::Idle,
@@ -743,6 +750,19 @@ impl AiPage {
             config: Some(config),
             ..Self::default()
         }
+    }
+
+    /// Update the cached account AI mode preferences (`plan_locked_sovereign` /
+    /// `allowed_modes`) from `GET /v1/account/ai/preferences`.
+    #[allow(dead_code)]
+    pub fn set_ai_preferences(&mut self, prefs: Option<account::AccountAiPreferences>) {
+        self.ai_prefs = prefs;
+    }
+
+    /// Take an AI privacy mode change requested by the user in Settings › AI.
+    #[allow(dead_code)]
+    pub fn take_ai_mode_change(&mut self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
+        self.pending_ai_mode.take()
     }
 
     /// Read again when next shown: the window opened or closed. A key
@@ -980,6 +1000,12 @@ impl AiPage {
             false,
             None,
             |ui| {
+                if let Some(prefs) = &mut self.ai_prefs
+                    && let Some(chosen) = ai_mode_selector_ui(ui, prefs)
+                {
+                    prefs.ai_mode = chosen;
+                    self.pending_ai_mode = Some(chosen);
+                }
                 let mut enabled = settings.extended_telemetry;
                 kit::check(
                     ui,
@@ -999,6 +1025,67 @@ impl AiPage {
         );
         self.connected |= connected;
     }
+}
+
+/// Compact 3-way AI Mode selector honoring `plan_locked_sovereign` and
+/// `allowed_modes` without adding billing/ledger/expiry UI to Desktop.
+pub(crate) fn ai_mode_selector_ui(
+    ui: &mut egui::Ui,
+    prefs: &account::AccountAiPreferences,
+) -> Option<sparksmith_assist::model::AiPrivacyMode> {
+    use sparksmith_assist::model::AiPrivacyMode;
+    let mut chosen = None;
+    let any_locked = prefs.plan_locked_sovereign
+        || (!prefs.allowed_modes.is_empty()
+            && AiPrivacyMode::ALL
+                .iter()
+                .any(|&m| !prefs.is_mode_allowed(m)));
+    let mode_label = |m: AiPrivacyMode| match m {
+        AiPrivacyMode::EuSovereign => "EU Sovereign",
+        AiPrivacyMode::EuHybrid => "EU Hybrid",
+        AiPrivacyMode::Frontier => "Frontier",
+    };
+    kit::row(ui, "AI mode", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for mode in AiPrivacyMode::ALL {
+                let allowed = prefs.is_mode_allowed(mode);
+                let active = if prefs.plan_locked_sovereign {
+                    mode == AiPrivacyMode::EuSovereign
+                } else {
+                    prefs.ai_mode == mode
+                };
+                let style = if active {
+                    Button::Primary
+                } else {
+                    Button::Enabled(allowed)
+                };
+                let mut resp = ui_kit::button(ui, mode_label(mode), style);
+                if !allowed {
+                    resp = resp.on_disabled_hover_text(
+                        "Requires Personal or Team — manage on hub.sparksmith.io",
+                    );
+                }
+                if allowed && !active && resp.clicked() {
+                    chosen = Some(mode);
+                }
+            }
+        });
+    });
+    if any_locked {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Requires Personal or Team — manage on")
+                    .small()
+                    .weak(),
+            );
+            ui.hyperlink_to(
+                egui::RichText::new("hub.sparksmith.io").small(),
+                "https://hub.sparksmith.io/account",
+            );
+        });
+    }
+    ui.add_space(4.0);
+    chosen
 }
 
 /// Frames Connect a model… keeps Connection in view and the key field

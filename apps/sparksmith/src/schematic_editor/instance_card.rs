@@ -61,12 +61,28 @@ impl SchematicEditor {
             let offered = self
                 .updates
                 .iter()
-                .find(|u| u.local.id == instance.component.id && u.latest > u.origin.revision)
+                .find(|u| {
+                    u.local.id == instance.component.id
+                        && (u.latest > u.origin.revision || u.advisory.is_some())
+                })
                 .cloned();
+            if let Some(u) = &offered
+                && u.advisory.is_some()
+            {
+                let comp_name = project
+                    .library
+                    .component(instance.component)
+                    .map_or_else(String::new, |c| c.meta.name.clone());
+                if let Some(pick) = crate::issues::render_advisory_banner(ui, u, &comp_name) {
+                    self.library_update = Some((instance.id, pick));
+                }
+            }
             let text = match (newer, &offered) {
                 (Some(r), _) => Some(format!("{r} available in the project")),
-                (None, Some(u)) => Some(format!("{} available from {}", u.latest, u.source)),
-                (None, None) => None,
+                (None, Some(u)) if u.latest > u.origin.revision => {
+                    Some(format!("{} available from {}", u.latest, u.source))
+                }
+                _ => None,
             };
             if let Some(text) = text
                 && kit::summary_row(ui, &text, Some("Update…"))

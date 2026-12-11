@@ -1254,3 +1254,170 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
     );
     Ok(())
 }
+
+/// Cross-project `extract_library_block` + `block.instantiate_snapshot` imports
+/// all member definitions, de-duplicates designators, preserves internal wiring,
+/// `SheetBlockRegion`, PCB `outline`, and remaps `BlockBlueprint` so
+/// `block.apply_blueprint` stamps placements & internal copper in the target project.
+#[test]
+fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fallible {
+    use crate::layout::LayoutCommand;
+    use crate::model::block::SheetBlockRegion;
+    use crate::schematic::blocks::extract_library_block;
+    use crate::units::{Nm, PointNm};
+
+    let pt = |x: i64, y: i64| -> std::result::Result<PointNm, Box<dyn std::error::Error>> {
+        Ok(PointNm::new(Nm::new(x)?, Nm::new(y)?))
+    };
+
+    // Build a reference-layout library project with a 2-resistor block, internal
+    // wire, sheet_region, PCB outline, and captured BlockBlueprint.
+    let (mut src_engine, r1, r2) = pair()?;
+    let src_block = block(&mut src_engine, &[r1, r2], Some("BuckRef"))?;
+    let sheet_region = SheetBlockRegion {
+        sheet: crate::ids::SheetId::FIRST,
+        outline: vec![
+            pt(0, 0)?,
+            pt(20_000_000, 0)?,
+            pt(20_000_000, 15_000_000)?,
+            pt(0, 15_000_000)?,
+        ],
+    };
+    run(
+        &mut src_engine,
+        Operation::Block(B::SetSheetRegion {
+            id: src_block,
+            region: Some(sheet_region.clone()),
+        }),
+    )?;
+    let pcb_outline = vec![
+        pt(5_000_000, 5_000_000)?,
+        pt(25_000_000, 5_000_000)?,
+        pt(25_000_000, 20_000_000)?,
+        pt(5_000_000, 20_000_000)?,
+    ];
+    run(
+        &mut src_engine,
+        Operation::Block(B::SetOutline {
+            id: src_block,
+            outline: pcb_outline.clone(),
+        }),
+    )?;
+    run(
+        &mut src_engine,
+        Operation::Block(B::CaptureBlueprint {
+            id: src_block,
+            source: Some("datasheet-fig-12".into()),
+            sync_instances: false,
+        }),
+    )?;
+
+    let snapshot = extract_library_block(src_engine.project(), "buck-ref", Some("BuckRef"))?;
+    assert_eq!(snapshot.instances.len(), 2);
+    assert!(!snapshot.wires.is_empty(), "internal wire must be captured");
+    assert!(snapshot.block.blueprint.is_some());
+
+    // Instantiate into a fresh target project that ALREADY has R1 so refdes
+    // de-duplication is exercised!
+    let mut target = Engine::demo()?;
+    let existing_designators: std::collections::BTreeSet<String> = target
+        .project()
+        .instances
+        .iter()
+        .map(|i| i.designator.clone())
+        .collect();
+    let before_instances = target.project().instances.len();
+    let rev = target.revision();
+    let outcome = target.apply_hosted(
+        rev,
+        Operation::Block(B::InstantiateSnapshot {
+            snapshot: Box::new(snapshot.clone()),
+            sheet: crate::ids::SheetId::FIRST,
+            offset_nm: pt(30_000_000, 10_000_000)?,
+            board_offset_nm: Some(pt(10_000_000, 5_000_000)?),
+            name: None,
+        }),
+        crate::Evaluators::default(),
+    )?;
+    let Outcome::BlockAdded { block: new_block_id } = outcome else {
+        return Err("expected BlockAdded".into());
+    };
+    assert_eq!(target.project().instances.len(), before_instances + 2);
+    let blk = target
+        .project()
+        .block(new_block_id)
+        .ok_or("new block missing")?
+        .clone();
+    assert_eq!(blk.name, "BuckRef");
+    assert_eq!(blk.members.len(), 2);
+    // All newly placed member designators must not collide with pre-existing ones.
+    for &m in &blk.members {
+        let inst = target.project().instance(m).ok_or("member missing")?;
+        assert!(
+            !existing_designators.contains(&inst.designator),
+            "designator {} collided with existing project",
+            inst.designator
+        );
+    }
+    // Sheet region and PCB outline were shifted cleanly.
+    let reg = blk.sheet_region.as_ref().ok_or("sheet_region missing")?;
+    assert_eq!(reg.outline[0], pt(30_000_000, 10_000_000)?);
+    assert_eq!(blk.outline[0], pt(15_000_000, 10_000_000)?);
+    // Blueprint anchor & placements were remapped to the new member IDs.
+    let bp = blk.blueprint.as_ref().ok_or("blueprint missing")?;
+    assert_eq!(bp.source.as_deref(), Some("datasheet-fig-12"));
+    let anchor = bp.anchor.ok_or("anchor missing")?;
+    assert!(blk.members.contains(&anchor));
+    assert_eq!(bp.placements.len(), 2);
+    assert!(bp.placements.iter().all(|p| blk.members.contains(&p.instance)));
+    // Internal schematic wire connects the two new members on an internal net.
+    let has_internal_net = target.project().nets.iter().any(|n| {
+        n.terminals.len() >= 2
+            && n.terminals.iter().all(|ep| blk.members.contains(&ep.instance))
+    });
+    assert!(has_internal_net, "expected internal net between instantiated members");
+
+    // Place anchor on the board and verify `block.apply_blueprint` places the companion member!
+    run(
+        &mut target,
+        Operation::Layout(LayoutCommand::Place {
+            instance: anchor,
+            position: [20.0, 20.0],
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }),
+    )?;
+    run(
+        &mut target,
+        Operation::Block(B::ApplyBlueprint {
+            id: new_block_id,
+            apply_routes: true,
+        }),
+    )?;
+    for &m in &blk.members {
+        assert!(
+            target.project().placement_of(m).is_some(),
+            "member {m} should be placed by block.apply_blueprint"
+        );
+    }
+
+    // Instantiating a second time reuses imported definitions and creates "BuckRef 2".
+    let rev2 = target.revision();
+    let outcome2 = target.apply_hosted(
+        rev2,
+        Operation::Block(B::InstantiateSnapshot {
+            snapshot: Box::new(snapshot),
+            sheet: crate::ids::SheetId::FIRST,
+            offset_nm: pt(60_000_000, 10_000_000)?,
+            board_offset_nm: None,
+            name: None,
+        }),
+        crate::Evaluators::default(),
+    )?;
+    let Outcome::BlockAdded { block: second_id } = outcome2 else {
+        return Err("expected BlockAdded".into());
+    };
+    let blk2 = target.project().block(second_id).ok_or("second block")?;
+    assert_eq!(blk2.name, "BuckRef 2");
+    Ok(())
+}

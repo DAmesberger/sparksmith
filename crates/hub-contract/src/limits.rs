@@ -67,6 +67,14 @@ pub const MAX_ALIASES: usize = 32;
 pub const MAX_LABEL: usize = 128;
 /// Generators one manifest pins.
 pub const MAX_GENERATORS: usize = 16;
+/// Datasheet reference layout blocks one part manifest or shard entry may link (1.10).
+pub const MAX_REFERENCE_BLOCKS: usize = 16;
+/// Bytes of one revision advisory message (1.10).
+pub const MAX_ADVISORY_MESSAGE: usize = 1000;
+/// Bytes of a reported part issue title (1.10).
+pub const MAX_PART_ISSUE_TITLE: usize = 160;
+/// Bytes of a reported part issue description (1.10).
+pub const MAX_PART_ISSUE_DESCRIPTION: usize = 4000;
 /// Bytes of an SPDX licence expression.
 pub const MAX_SPDX: usize = 256;
 /// Characters of the reason a review or moderation gives.

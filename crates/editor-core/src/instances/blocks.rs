@@ -14,6 +14,7 @@ use crate::model::Project;
 use crate::model::block::{
     Block, BlockBlueprint, BlueprintRouteKind, BlueprintTerminal, MAX_BLOCK_NAME, SheetBlockRegion,
 };
+use crate::schematic::blocks::LibraryBlockSnapshot;
 use crate::units::PointNm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,19 @@ pub enum BlockCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Instantiate a saved reference-layout block snapshot (member definitions,
+    /// de-duplicated instances, strictly internal schematic wiring, `SheetBlockRegion`,
+    /// PCB `outline`, and remapped `BlockBlueprint`) in one atomic undo step.
+    #[serde(rename = "block.instantiate_snapshot")]
+    InstantiateSnapshot {
+        snapshot: Box<LibraryBlockSnapshot>,
+        sheet: SheetId,
+        offset_nm: PointNm,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board_offset_nm: Option<PointNm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 // A new command chooses its permission class here. Who may edit the board
@@ -148,6 +162,7 @@ declare_entries!(BlockCommand in project {
     CaptureBlueprint "block.capture_blueprint" Edit "Capture a block's blueprint" [in layout, since(6, 0)],
     ApplyBlueprint "block.apply_blueprint" Edit "Apply a block's blueprint" [in layout, since(6, 0)],
     InstanceSchematic "block.instance_schematic" Edit "Instance a block on the schematic" [since(14, 0), returns(block_added)],
+    InstantiateSnapshot "block.instantiate_snapshot" Edit "Instantiate a reference block snapshot" [since(14, 1), returns(block_added)],
 });
 
 /// The block `instance` is in.

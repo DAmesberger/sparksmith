@@ -77,6 +77,8 @@ fn fixture() -> std::result::Result<(Bundle, Shard), Box<dyn std::error::Error>>
             aml: Vec::new(),
             completeness: None,
             key_map: std::collections::BTreeMap::new(),
+            reference_blocks: Vec::new(),
+            advisory: None,
         })
         .collect();
     Ok((
@@ -671,6 +673,7 @@ fn publishing_vectors(
                 .collect(),
         },
         generators: Vec::new(),
+        reference_blocks: Vec::new(),
         licence: Spdx::parse("MIT OR Apache-2.0").ok_or("spdx")?,
         derived: None,
         review: None,
@@ -721,6 +724,8 @@ fn publishing_vectors(
         aml: Vec::new(),
         completeness: None,
         key_map: std::collections::BTreeMap::new(),
+        reference_blocks: Vec::new(),
+        advisory: None,
     };
     let project = ProjectRef {
         publisher: PublisherSlug::parse("maker").ok_or("slug")?,
@@ -1279,6 +1284,8 @@ fn publishing_vectors(
             "account-ai-prefs.json",
             json(&sparksmith_hub_contract::ai::AccountAiPreferences {
                 ai_mode: sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
+                plan_locked_sovereign: false,
+                allowed_modes: Vec::new(),
             }),
         ),
         (

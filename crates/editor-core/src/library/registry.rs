@@ -30,9 +30,11 @@ use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::SourceRevision;
 use sparksmith_hub_contract::limits::{
     MAX_ALIASES, MAX_ASSET_BYTES, MAX_ASSETS, MAX_BUNDLE_RECORDS, MAX_GENERATORS, MAX_LABEL,
-    MAX_MANIFEST_BYTES, MAX_MEDIA_TYPE, MAX_SUMMARY, MAX_TITLE,
+    MAX_MANIFEST_BYTES, MAX_MEDIA_TYPE, MAX_REFERENCE_BLOCKS, MAX_SUMMARY, MAX_TITLE,
 };
-pub use sparksmith_hub_contract::publish::{EntryId, EntryKind, EntryVersion, Spdx, Text, Trust};
+pub use sparksmith_hub_contract::publish::{
+    EntryId, EntryKind, EntryRef, EntryVersion, Spdx, Text, Trust,
+};
 use sparksmith_hub_contract::sign::{self, Ed25519Key, Ed25519Signature};
 use std::collections::BTreeSet;
 
@@ -64,6 +66,9 @@ pub struct Manifest {
     /// recipe names, so the gate and a client can make the content again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generators: Vec<GeneratorPin>,
+    /// Optional datasheet reference layout block entries linked to this part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_blocks: Vec<EntryRef>,
     /// The data's licence; a file may carry its own ([`ContentAsset`]).
     pub licence: Spdx,
     /// Previews the registry made; outside the publisher's signature.
@@ -216,6 +221,10 @@ impl Manifest {
             self.generators.len() <= MAX_GENERATORS,
             format!("an entry pins at most {MAX_GENERATORS} generators"),
         )?;
+        limit(
+            self.reference_blocks.len() <= MAX_REFERENCE_BLOCKS,
+            format!("an entry links at most {MAX_REFERENCE_BLOCKS} reference blocks"),
+        )?;
         for asset in &self.content.assets {
             limit(
                 asset.bytes <= MAX_ASSET_BYTES as u64,
@@ -243,6 +252,12 @@ impl Manifest {
         unique(
             self.generators.iter().map(|g| g.generator.to_string()),
             "generator",
+        )?;
+        unique(
+            self.reference_blocks
+                .iter()
+                .map(|r| format!("{}@{}", r.id, r.version)),
+            "reference_block",
         )
     }
 

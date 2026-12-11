@@ -282,10 +282,32 @@ impl AiPrivacyMode {
     }
 }
 
-/// `GET` / `PUT /v1/account/ai/preferences` document (1.8).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `GET` / `PUT /v1/account/ai/preferences` document (1.8; plan lock fields 1.10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountAiPreferences {
+    #[serde(default)]
     pub ai_mode: AiPrivacyMode,
+    /// True when the account's plan restricts AI routing to EU Sovereign only (1.10).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_locked_sovereign: bool,
+    /// Optional explicit allow-list of mode identifiers (`"eu-sovereign"`,
+    /// `"eu-hybrid"`, `"frontier"`) permitted by the account's plan (1.10).
+    /// Empty means all modes are permitted unless `plan_locked_sovereign` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_modes: Vec<String>,
+}
+
+impl AccountAiPreferences {
+    /// Whether `mode` is permitted under this account's plan lock and allow-list.
+    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
+        if self.plan_locked_sovereign && mode != AiPrivacyMode::EuSovereign {
+            return false;
+        }
+        if !self.allowed_modes.is_empty() {
+            return self.allowed_modes.iter().any(|m| m == mode.as_str());
+        }
+        true
+    }
 }
 
 /// `GET` / `PUT /v1/projects/{publisher}/{project}/ai/preferences` reply (1.8).

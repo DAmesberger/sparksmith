@@ -2428,6 +2428,16 @@ fn detail(entry: &CatalogEntry, rows: &RowContext) -> String {
 /// newer revision, or the copied revisions whose records changed on disk.
 fn update_chip(entry: &CatalogEntry) -> Option<(String, bool)> {
     let update = entry.update.as_ref()?;
+    if let Some(advisory) = &update.advisory {
+        let label = if advisory.yanked {
+            "Yanked"
+        } else if advisory.is_yanked_or_error() {
+            "Error advisory"
+        } else {
+            "Advisory"
+        };
+        return Some((label.to_owned(), true));
+    }
     if !update.modified.is_empty() {
         let revisions: Vec<String> = update.modified.iter().map(Revision::to_string).collect();
         return Some((format!("{} changed", revisions.join(", ")), true));
@@ -2438,6 +2448,13 @@ fn update_chip(entry: &CatalogEntry) -> Option<(String, bool)> {
 /// The tip of [`update_chip`].
 fn update_tip(entry: &CatalogEntry) -> Option<String> {
     let update = entry.update.as_ref()?;
+    if let Some(advisory) = &update.advisory {
+        let fixed = advisory
+            .fixed_in
+            .map(|v| format!(" Fixed in {v}."))
+            .unwrap_or_default();
+        return Some(format!("{}{fixed}", advisory.message.trim()));
+    }
     Some(if update.modified.is_empty() {
         format!(
             "{} has {}; this project has {}.",
@@ -2830,6 +2847,11 @@ fn online_row(
 fn library_row(ui: &mut Ui, update: &UpdateAvailable, name: &str) -> Option<FolderPick> {
     let mut pick = None;
     kit::section(ui, "palette-library", "Library", true, None, |ui| {
+        if update.advisory.is_some()
+            && let Some(advisory_pick) = crate::issues::render_advisory_banner(ui, update, name)
+        {
+            pick = Some(advisory_pick);
+        }
         if update.latest > update.origin.revision {
             let summary = format!("{} available from {}", update.latest, update.source);
             if kit::summary_row(ui, &summary, Some("Update…")) {
@@ -3673,6 +3695,7 @@ mod tests {
             source: "Team parts".into(),
             latest: sparksmith_core::Revision(2),
             modified: Vec::new(),
+            advisory: None,
         };
         entry.update = Some(update.clone());
         assert_eq!(update_chip(&entry), Some(("Update r2".into(), false)));

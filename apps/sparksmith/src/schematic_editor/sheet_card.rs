@@ -22,7 +22,9 @@ impl SchematicEditor {
                     .iter()
                     .find(|u| {
                         u.local.id == component.id
-                            && (u.latest > u.origin.revision || !u.modified.is_empty())
+                            && (u.latest > u.origin.revision
+                                || !u.modified.is_empty()
+                                || u.advisory.is_some())
                     })
                     .cloned()
                     .map(|u| {

@@ -41,6 +41,7 @@ use crate::library::{ComponentDefinition, DefinitionMeta, Drafts, Library, PartD
 use crate::model::Project;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use sparksmith_hub_contract::publish::{AdvisorySeverity, EntryRef, RevisionAdvisory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -138,15 +139,16 @@ pub struct EntryRating {
 }
 
 /// One record a source holds.
-#[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
-)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRecordInfo {
     pub lineage: SourceLineageId,
     pub revision: Revision,
     pub kind: DefinitionKind,
     pub content_hash: ContentHash,
+    /// Optional faulty-part advisory or yank notice attached to this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<RevisionAdvisory>,
 }
 
 /// Build a source's catalog from its revision records (pure; io calls it
@@ -174,6 +176,7 @@ pub fn source_catalog(
                 revision: r.revision,
                 kind: r.kind,
                 content_hash: content_hash(r)?,
+                advisory: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -277,6 +280,10 @@ pub struct UpdateAvailable {
     /// `library.source_modified`). Empty when every copied record matches.
     #[serde(default)]
     pub modified: Vec<Revision>,
+    /// Optional revision advisory or yank notice on a copied revision
+    /// (`library.advisory` / `library.yanked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<RevisionAdvisory>,
 }
 
 /// `library.updates_available`: every project lineage whose origin source
@@ -326,7 +333,18 @@ pub fn updates_available(
                 .collect();
             modified.sort();
             modified.dedup();
-            if latest > newest.revision || !modified.is_empty() {
+            // Pick the most severe advisory among any copied revision of this lineage
+            // (yanked/error outranks warning), even when `latest == newest.revision`.
+            let advisory = origins
+                .iter()
+                .filter_map(|o| {
+                    held.iter()
+                        .find(|r| r.revision == o.revision)
+                        .and_then(|r| r.advisory.as_ref())
+                })
+                .max_by_key(|a| (a.is_yanked_or_error(), a.severity))
+                .cloned();
+            if latest > newest.revision || !modified.is_empty() || advisory.is_some() {
                 out.push(UpdateAvailable {
                     local: DefinitionRef {
                         kind,
@@ -337,6 +355,7 @@ pub fn updates_available(
                     source: source.name.clone(),
                     latest,
                     modified,
+                    advisory,
                 });
             }
         }
@@ -344,9 +363,11 @@ pub fn updates_available(
     Ok(out)
 }
 
-/// Advisory findings of [`updates_available`]: `library.update_available`
-/// for a newer source revision and `library.source_modified` for a source
-/// record that no longer hashes to what the project copied.
+/// Advisory findings of [`updates_available`]: `library.yanked` /
+/// `library.advisory` for faulty-part revision advisories,
+/// `library.update_available` for a newer source revision, and
+/// `library.source_modified` for a source record that no longer hashes to what
+/// the project copied.
 pub fn update_findings(
     library: &Library,
     updates: &[UpdateAvailable],
@@ -357,6 +378,28 @@ pub fn update_findings(
         let objects = vec![ObjectRef::Definition {
             id: update.local.id,
         }];
+        if let Some(advisory) = &update.advisory {
+            let code = if advisory.is_yanked_or_error() {
+                FindingCode::LibraryYanked
+            } else {
+                FindingCode::LibraryAdvisory
+            };
+            let fixed = advisory
+                .fixed_in
+                .map(|v| format!(" Fixed in {v}."))
+                .unwrap_or_default();
+            out.push(Finding::new(
+                code,
+                format!(
+                    "{} ({} from ‘{}’): {}{fixed}",
+                    library.describe_lineage(update.local.kind, update.local.id),
+                    update.origin.revision,
+                    update.source,
+                    advisory.message.trim(),
+                ),
+                objects.clone(),
+            ));
+        }
         if update.latest > update.origin.revision {
             out.push(Finding::new(
                 FindingCode::LibraryUpdateAvailable,
@@ -536,6 +579,12 @@ pub struct CatalogEntry {
     /// `implements:` lists it for those components.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fits: Vec<ComponentRef>,
+    /// Optional datasheet reference layout blocks attached to this part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_blocks: Vec<EntryRef>,
+    /// Optional faulty-part advisory or yank notice on this entry's latest revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<RevisionAdvisory>,
 }
 
 /// How a generator made an entry's part.
@@ -702,6 +751,8 @@ fn entry_of(
         takes,
         recipe: None,
         fits: Vec::new(),
+        reference_blocks: Vec::new(),
+        advisory: None,
     };
     let recipe = revision.and_then(|revision| {
         crate::library::generated::recipe(
@@ -808,6 +859,8 @@ fn part_entry(
         takes: Vec::new(),
         recipe: None,
         fits: Vec::new(),
+        reference_blocks: Vec::new(),
+        advisory: None,
     }
 }
 

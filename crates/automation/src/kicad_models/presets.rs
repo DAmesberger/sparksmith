@@ -2206,6 +2206,7 @@ mod tests {
             let manifest = Manifest {
                 format: FORMAT,
                 name,
+                version: None,
                 module: ManifestFile {
                     file: "module.wasm".into(),
                     sha256: sparksmith_core::library::bundle::asset_hash(&[module]),

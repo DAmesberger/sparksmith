@@ -2022,3 +2022,85 @@ fn a_reused_component_keeps_its_unreviewed_pins_through_a_library_and_a_fresh_pr
     assert_eq!(review(&reopened), Some([pin].into()), "r1 keeps its own");
     Ok(())
 }
+
+/// Faulty-part advisories surface immediately as `library.yanked` (Error) or
+/// `library.advisory` (Warning) even when `latest == origin.revision` (no
+/// replacement revision published yet).
+#[test]
+fn revision_advisories_and_yanks_emit_error_or_warning_even_without_newer_revision() -> Result<()> {
+    use crate::catalog::{AdvisorySeverity, RevisionAdvisory};
+    use crate::diagnostics::{FindingCode, Severity};
+    use sparksmith_hub_contract::publish::EntryVersion;
+
+    let mut author = Engine::demo()?;
+    let root = component_root(&author.project().library)?;
+    let plan = promote(&mut author, root, &fresh(&mut Rng(101), 16))?;
+    let mut folder = Vec::new();
+    write(&mut folder, &plan.bundle)?;
+
+    let mut design = Engine::default();
+    place_from(&mut design, &plan.bundle, OtherRevision::Refuse)?;
+
+    // 1. Yanked revision with NO newer revision (`latest == origin.revision`).
+    let mut cat = catalog::source_catalog(FOLDER, "Team parts", &folder)?;
+    let rec = cat
+        .revisions
+        .iter_mut()
+        .find(|r| r.lineage == plan.bundle.root.lineage && r.revision == Revision(1))
+        .ok_or_else(|| Error::NotFound("r1 record".into()))?;
+    rec.advisory = Some(RevisionAdvisory {
+        severity: AdvisorySeverity::Warning,
+        yanked: true,
+        message: "Swapped VIN/GND pins; do not fabricate.".into(),
+        fixed_in: Some(EntryVersion {
+            major: 1,
+            minor: 1,
+            patch: 0,
+        }),
+    });
+    let found = catalog::updates_available(&design.project().library, &[Arc::new(cat.clone())])?;
+    assert_eq!(found.len(), 1, "yanked revision must be reported even when latest == origin");
+    assert_eq!(found[0].latest, found[0].origin.revision);
+    let findings = catalog::update_findings(&design.project().library, &found);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code, FindingCode::LibraryYanked);
+    assert_eq!(findings[0].code.severity(), Severity::Error);
+    assert!(findings[0].message.contains("Swapped VIN/GND pins"));
+    assert!(findings[0].message.contains("Fixed in 1.1.0."));
+
+    // 2. Non-yanked Error advisory also emits `library.yanked` (Error).
+    let rec = cat
+        .revisions
+        .iter_mut()
+        .find(|r| r.lineage == plan.bundle.root.lineage && r.revision == Revision(1))
+        .ok_or_else(|| Error::NotFound("r1 record".into()))?;
+    rec.advisory = Some(RevisionAdvisory {
+        severity: AdvisorySeverity::Error,
+        yanked: false,
+        message: "Thermal pad shorted to pin 4.".into(),
+        fixed_in: None,
+    });
+    let found = catalog::updates_available(&design.project().library, &[Arc::new(cat.clone())])?;
+    let findings = catalog::update_findings(&design.project().library, &found);
+    assert_eq!(findings[0].code, FindingCode::LibraryYanked);
+    assert_eq!(findings[0].code.severity(), Severity::Error);
+
+    // 3. Warning advisory emits `library.advisory` (Warning).
+    let rec = cat
+        .revisions
+        .iter_mut()
+        .find(|r| r.lineage == plan.bundle.root.lineage && r.revision == Revision(1))
+        .ok_or_else(|| Error::NotFound("r1 record".into()))?;
+    rec.advisory = Some(RevisionAdvisory {
+        severity: AdvisorySeverity::Warning,
+        yanked: false,
+        message: "Recommended stencil aperture updated to 70%.".into(),
+        fixed_in: None,
+    });
+    let found = catalog::updates_available(&design.project().library, &[Arc::new(cat)])?;
+    let findings = catalog::update_findings(&design.project().library, &found);
+    assert_eq!(findings[0].code, FindingCode::LibraryAdvisory);
+    assert_eq!(findings[0].code.severity(), Severity::Warning);
+    assert!(findings[0].message.contains("stencil aperture"));
+    Ok(())
+}

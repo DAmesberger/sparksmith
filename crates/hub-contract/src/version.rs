@@ -65,7 +65,13 @@ pub const MAJOR: u32 = 1;
 /// milestones, canonical `/p/{slug}` parts catalog metadata (`PartClass`,
 /// `AmlEntry`, `PartCompleteness`, `key_map`), AI category/phase ledger spend,
 /// and structurally anonymized SparkRoute stuck-route reproducers & turn metrics.
-pub const MINOR: u32 = 9;
+/// 10: First-class datasheet reference layout blocks (`EntryKind::Block`,
+/// `reference_blocks`), out-of-sync Hub WASM generator bundles (`GeneratorBundle`),
+/// faulty-part revision advisories (`RevisionAdvisory`, `AdvisorySeverity`),
+/// registered-user part issue reporting (`CreatePartIssueRequest`, `PartIssueSummary`,
+/// `POST`/`GET /v1/entries/{publisher}/{name}/issues`), and Desktop AI-mode plan
+/// lock fields (`plan_locked_sovereign`, `allowed_modes` on `AccountAiPreferences`).
+pub const MINOR: u32 = 10;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

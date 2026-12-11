@@ -146,3 +146,71 @@ fn dimensions_win_over_a_block() -> TestResult {
     assert_ne!(rows(&mut session)?[0]["board_border"], border);
     Ok(())
 }
+
+/// `block.instantiate_from_library` loads a saved reference-layout `.sparksmith`
+/// project file, imports its member definitions, de-duplicates designators, and
+/// creates the block with its `BlockBlueprint` in one undoable step.
+#[test]
+fn instantiate_from_library_loads_saved_block_project_in_one_undo_step() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let block_file = dir.path().join("ref-stage.sparksmith");
+
+    // Author and save a reference-layout block project.
+    let mut author = open()?;
+    let (r1, r2) = (id(&author, "R1")?, id(&author, "R2")?);
+    let made = block_op(
+        &mut author,
+        "block.add",
+        json!({"parts": [r1, r2], "name": "PowerStageRef"}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let src_block_id = made["result"]["outcome"]["block"].clone();
+    let cap = block_op(
+        &mut author,
+        "block.capture_blueprint",
+        json!({"id": src_block_id, "source": "datasheet-fig-4"}),
+    );
+    assert_eq!(cap["ok"], true, "{cap}");
+    let saved = author.dispatch(json!({
+        "command": "project.save",
+        "params": {"path": block_file.to_string_lossy()}
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    // Instantiate into a target session that already has R1 and R2.
+    let mut target = open()?;
+    let before = target.engine().document().clone();
+    let before_count = target.engine().project().instances.len();
+    let reply = target.dispatch(json!({
+        "command": "block.instantiate_from_library",
+        "params": {
+            "expected_revision": target.engine().revision(),
+            "path": block_file.to_string_lossy(),
+            "block": "PowerStageRef",
+            "offset_nm": {"x_nm": 40_000_000, "y_nm": 0}
+        }
+    }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(target.engine().project().instances.len(), before_count + 2);
+    let blk = target
+        .engine()
+        .project()
+        .blocks
+        .iter()
+        .find(|b| b.name == "PowerStageRef")
+        .ok_or("PowerStageRef missing")?;
+    assert_eq!(blk.members.len(), 2);
+    assert_eq!(
+        blk.blueprint.as_ref().and_then(|bp| bp.source.as_deref()),
+        Some("datasheet-fig-4")
+    );
+
+    // One undo reverts the entire instantiation cleanly.
+    let undone = target.dispatch(json!({
+        "command": "project.undo",
+        "params": {"expected_revision": target.engine().revision()}
+    }));
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert_eq!(target.engine().document(), &before);
+    Ok(())
+}

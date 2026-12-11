@@ -222,6 +222,21 @@ impl Session {
         self.descriptions = std::sync::OnceLock::new();
     }
 
+    /// Override the Hub-synced generator mirror directories scanned alongside
+    /// the shipped library (`Shelf::Generators`).
+    pub fn set_hub_generator_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.hub_generator_dirs = Some(dirs);
+        self.descriptions = std::sync::OnceLock::new();
+    }
+
+    /// Active Hub generator mirror directories for this session.
+    pub(super) fn hub_generator_dirs(&self) -> Vec<std::path::PathBuf> {
+        match &self.hub_generator_dirs {
+            Some(dirs) => dirs.clone(),
+            None => sparksmith_io::generator_bundle::default_hub_generator_dirs(),
+        }
+    }
+
     /// Give the engine a generator runtime when it has none:
     /// [`session_runtime`], a worker thread per call with the host's
     /// limits and no state.
@@ -245,7 +260,9 @@ impl Session {
     ) -> Result<ModuleBytes> {
         match (generator, module) {
             (Some(name), None) => {
-                let bundle = self.shipped()?.generator(name)?;
+                let shipped = self.shipped()?;
+                let hub_dirs = self.hub_generator_dirs();
+                let bundle = GeneratorBundle::load_named_merged(name, &shipped, &hub_dirs)?;
                 Ok(ModuleBytes {
                     hash: asset_hash(&bundle.module),
                     bytes: bundle.module.clone(),
@@ -508,13 +525,10 @@ impl Session {
         // returned, so a window's calls all run at once.
         let mut transient = None;
         let located = self.shipped();
-        let names = match &located {
-            Ok(found) => found.generators()?,
-            Err(_) => Vec::new(),
-        };
         if let Ok(found) = &located {
-            for name in names {
-                let bundle = found.generator(&name)?;
+            let hub_dirs = self.hub_generator_dirs();
+            let merged = GeneratorBundle::load_merged(found, &hub_dirs)?;
+            for (name, bundle) in merged {
                 let bundle_hash = bundle.hash;
                 let bytes = bundle.module;
                 let hash = asset_hash(&bytes);

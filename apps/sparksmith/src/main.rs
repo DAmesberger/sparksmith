@@ -52,6 +52,7 @@ mod pcb_renderer;
 mod pdn_heatmap;
 mod pin_mux;
 mod place_palette;
+mod part_issue_modal;
 mod program_hub_ui;
 mod recent_projects;
 mod refusal;

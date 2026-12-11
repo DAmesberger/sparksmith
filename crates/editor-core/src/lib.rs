@@ -199,7 +199,8 @@ impl Operation {
             ) => Area::Pcb,
             Self::Block(
                 instances::blocks::BlockCommand::SetSheetRegion { .. }
-                | instances::blocks::BlockCommand::InstanceSchematic { .. },
+                | instances::blocks::BlockCommand::InstanceSchematic { .. }
+                | instances::blocks::BlockCommand::InstantiateSnapshot { .. },
             ) => Area::Schematic,
             Self::Schematic(
                 schematic::SchematicCommand::SetProperties { .. }
@@ -2568,6 +2569,23 @@ impl Engine {
                             source_block,
                             sheet,
                             offset_nm,
+                            name.as_deref(),
+                        )?;
+                        outcome = Outcome::BlockAdded { block };
+                    }
+                    B::InstantiateSnapshot {
+                        snapshot,
+                        sheet,
+                        offset_nm,
+                        board_offset_nm,
+                        name,
+                    } => {
+                        let block = schematic::blocks::instantiate_from_library(
+                            project,
+                            &snapshot,
+                            sheet,
+                            offset_nm,
+                            board_offset_nm,
                             name.as_deref(),
                         )?;
                         outcome = Outcome::BlockAdded { block };

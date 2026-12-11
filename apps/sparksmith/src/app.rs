@@ -232,6 +232,7 @@ pub struct App {
     reproducer: hub2_windows::ReproducerHost,
     firmware_export: firmware_export::FirmwareExportWindow,
     hub_part_publish: part_publish::HubPartPublishWindow,
+    part_issue_modal: crate::part_issue_modal::PartIssueModal,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -514,6 +515,7 @@ impl App {
             reproducer: Default::default(),
             firmware_export: Default::default(),
             hub_part_publish: Default::default(),
+            part_issue_modal: Default::default(),
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -1455,7 +1457,9 @@ impl App {
             self.say(level, notice.text);
         }
         let updates = self.sources.updates(&self.engine);
-        self.schematic.set_updates(updates);
+        self.schematic.set_updates(Arc::clone(&updates));
+        self.pcb.set_updates(Arc::clone(&updates));
+        self.issues.set_updates(updates);
         // The online registry: its name, the palette's newest reply, and
         // the chat's and live MCP's sessions reaching it with src:online.
         if let Some(online) = self.sources.take_online_change() {
@@ -1501,7 +1505,11 @@ impl App {
         }
         let events = self.schematic.palette_mut().take_events();
         let action = library_sources::take_component_action(ctx);
-        let instance_update = self.schematic.take_library_update();
+        let instance_update = self
+            .schematic
+            .take_library_update()
+            .or_else(|| self.pcb.take_library_update());
+        let issues_library_update = self.issues.take_library_update();
         let mutating = events.iter().any(|e| {
             matches!(
                 e,
@@ -1510,6 +1518,7 @@ impl App {
                     | PaletteEvent::AssignFrom { .. }
             )
         }) || instance_update.is_some()
+            || issues_library_update.is_some()
             || matches!(
                 action,
                 Some(library_sources::ComponentAction::Duplicate { .. })
@@ -1551,6 +1560,10 @@ impl App {
                 pick,
                 BundlePurpose::Update(Some(vec![instance])),
             );
+        }
+        if let Some(pick) = issues_library_update {
+            self.sources
+                .read_bundle(&self.engine, pick, BundlePurpose::Update(None));
         }
         match action {
             Some(library_sources::ComponentAction::Promote { component, name }) => {
@@ -2005,6 +2018,7 @@ impl App {
             reproducer: _,
             firmware_export,
             hub_part_publish,
+            part_issue_modal: _,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -2745,6 +2759,17 @@ impl eframe::App for App {
         self.reproducer_window(&ctx);
         self.firmware_export_window(&ctx);
         self.hub_part_publish_window(&ctx);
+        {
+            let registry_url = sparksmith_io::settings::effective_registry_url(
+                self.sources
+                    .online()
+                    .map(|_| "")
+                    .unwrap_or(sparksmith_io::settings::DEFAULT_REGISTRY_URL),
+            );
+            let signed_in = self.project_sync.is_signed_in()
+                || sparksmith_assist::model::keys::account_token_has(&registry_url);
+            self.part_issue_modal.show(&ctx, signed_in, &registry_url);
+        }
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

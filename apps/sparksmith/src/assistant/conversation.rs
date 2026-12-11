@@ -434,6 +434,10 @@ pub struct Conversation {
     pub ai_privacy_mode: AiPrivacyMode,
     /// True when the linked Hub project hard-locks `eu-sovereign`.
     pub locked_sovereign: bool,
+    /// True when the signed-in account's plan locks AI routing to `eu-sovereign`.
+    pub plan_locked_sovereign: bool,
+    /// Optional explicit allow-list of mode slugs permitted by the account's plan.
+    pub allowed_ai_modes: Vec<String>,
     /// Optional `{publisher}/{project}` slug sent in `X-Sparksmith-Project`.
     pub hub_project: Option<String>,
     /// Active workflow id (for inferring step phases).
@@ -478,6 +482,8 @@ impl Default for Conversation {
             mission_checklist: Vec::new(),
             ai_privacy_mode: AiPrivacyMode::default(),
             locked_sovereign: false,
+            plan_locked_sovereign: false,
+            allowed_ai_modes: Vec::new(),
             hub_project: None,
             active_workflow_id: None,
             harness_run_id: sparksmith_assist::model::new_harness_run_id(),
