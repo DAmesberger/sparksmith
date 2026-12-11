@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "sma-edge-launch",
+  "title": "SMA RF connector, edge-launch",
+  "summary": "Edge-launch 50-ohm SMA female jack: gold-plated brass threaded cylindrical barrel with machined thread rings, square body flange, white PTFE dielectric insulator ring, gold slotted center pin with rear PCB solder tail, and straddling gold ground legs seated squarely on their lands.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the sma-coax generator gives every value. Proportions follow MIL-STD-348 SMA interface dimensions and standard PCB edge-launch footprints. No vendor CAD, image or EDA library data copied."
+}

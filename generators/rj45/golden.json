@@ -1,0 +1,20 @@
+{
+ "cases": [
+  {
+   "name": "RJ45 shielded 8P8C, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "variant": "shielded", "body_width": 16000000, "body_depth": 16000000, "body_height": 13500000, "pin_pitch": 1270000, "row_a_y": 1270000, "row_b_y": 3810000, "pin_drill": 900000, "pin_pad": 1550000, "tail_length": 3200000, "shield_x": 7850000, "shield_y": -2540000, "shield_drill": 1600000, "shield_pad": 2600000, "peg_x": 5715000, "peg_y": -2540000, "peg_hole": 3250000, "led_y": 8600000}},
+   "result": "d55369421fdf55374435da08b51eccb075b751a7409714698bf9a249cc7f8186"
+  },
+  {
+   "name": "RJ45 MagJack with LEDs, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "variant": "magjack_led", "body_width": 16000000, "body_depth": 21400000, "body_height": 13600000, "pin_pitch": 1270000, "row_a_y": 2800000, "row_b_y": 5340000, "pin_drill": 900000, "pin_pad": 1550000, "tail_length": 3200000, "shield_x": 7850000, "shield_y": -1800000, "shield_drill": 1600000, "shield_pad": 2600000, "peg_x": 5715000, "peg_y": -1800000, "peg_hole": 3250000, "led_y": 8600000}},
+   "result": "d1de6fcb32663457174d415bd59d8d78c709bfb83929b7052a20dcb39e6b622c"
+  },
+  {
+   "name": "RJ45 unshielded 8P8C, package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "variant": "unshielded", "body_width": 15240000, "body_depth": 15600000, "body_height": 13400000, "pin_pitch": 1270000, "row_a_y": 1270000, "row_b_y": 3810000, "pin_drill": 900000, "pin_pad": 1550000, "tail_length": 3200000, "shield_x": 7850000, "shield_y": -2540000, "shield_drill": 1600000, "shield_pad": 2600000, "peg_x": 5715000, "peg_y": -2540000, "peg_hole": 3250000, "led_y": 8600000}},
+   "result": "8fd4ba917fcfd801c4680086fb6749a08cfc36443fb3d7b8a9e928a62145915e"
+  }
+ ],
+ "outputs": "8ddd79cc60ce30e480d5758fc51d10fe569db0f48c709e4160cc49f82553e120"
+}

@@ -1,0 +1,1521 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "RJ45 8P8C MagJack with LEDs",
+  "units": "mm",
+  "params": [
+    {
+      "name": "body_w",
+      "expr": "16 mm",
+      "unit": "mm",
+      "comment": "overall width (x)",
+      "model": false
+    },
+    {
+      "name": "body_d",
+      "expr": "21.4 mm",
+      "unit": "mm",
+      "comment": "overall depth (y)",
+      "model": false
+    },
+    {
+      "name": "body_h",
+      "expr": "13.6 mm",
+      "unit": "mm",
+      "comment": "overall height above seating plane (z)",
+      "model": false
+    },
+    {
+      "name": "shield_t",
+      "expr": "0.3 mm",
+      "unit": "mm",
+      "comment": "EMI shield sheet thickness",
+      "model": false
+    },
+    {
+      "name": "pin_pitch",
+      "expr": "1.27 mm",
+      "unit": "mm",
+      "comment": "horizontal pitch across 8 signal pins",
+      "model": false
+    },
+    {
+      "name": "row_a_y",
+      "expr": "2.8 mm",
+      "unit": "mm",
+      "comment": "front odd-pin row y (pins 1,3,5,7)",
+      "model": false
+    },
+    {
+      "name": "row_b_y",
+      "expr": "5.34 mm",
+      "unit": "mm",
+      "comment": "rear even-pin row y (pins 2,4,6,8)",
+      "model": false
+    },
+    {
+      "name": "pin_w",
+      "expr": "0.46 mm",
+      "unit": "mm",
+      "comment": "signal pin square side",
+      "model": false
+    },
+    {
+      "name": "tail_len",
+      "expr": "3.2 mm",
+      "unit": "mm",
+      "comment": "THT pin length below seating plane",
+      "model": false
+    },
+    {
+      "name": "peg_x",
+      "expr": "5.715 mm",
+      "unit": "mm",
+      "comment": "alignment peg |x|",
+      "model": false
+    },
+    {
+      "name": "peg_y",
+      "expr": "-1.8 mm",
+      "unit": "mm",
+      "comment": "alignment peg y",
+      "model": false
+    },
+    {
+      "name": "peg_d",
+      "expr": "3.0 mm",
+      "unit": "mm",
+      "comment": "alignment peg diameter",
+      "model": false
+    },
+    {
+      "name": "peg_len",
+      "expr": "3.0 mm",
+      "unit": "mm",
+      "comment": "alignment peg length below seating plane",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "body_w * 0.65",
+      "unit": "mm",
+      "comment": "marking width",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "body_d * 0.55",
+      "unit": "mm",
+      "comment": "marking depth",
+      "model": false
+    },
+    {
+      "name": "sh_x",
+      "expr": "7.85 mm",
+      "unit": "mm",
+      "comment": "shield post |x|",
+      "model": false
+    },
+    {
+      "name": "sh_y",
+      "expr": "-1.8 mm",
+      "unit": "mm",
+      "comment": "shield post y",
+      "model": false
+    },
+    {
+      "name": "sh_wx",
+      "expr": "0.35 mm",
+      "unit": "mm",
+      "comment": "shield post thickness along x",
+      "model": false
+    },
+    {
+      "name": "sh_wy",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "shield post width along y",
+      "model": false
+    },
+    {
+      "name": "led_y",
+      "expr": "8.6 mm",
+      "unit": "mm",
+      "comment": "rear LED pin row y",
+      "model": false
+    },
+    {
+      "name": "led_x1",
+      "expr": "-5.715 mm",
+      "unit": "mm",
+      "comment": "LED pin 9 (G+) x",
+      "model": false
+    },
+    {
+      "name": "led_x2",
+      "expr": "-3.175 mm",
+      "unit": "mm",
+      "comment": "LED pin 10 (G-) x",
+      "model": false
+    },
+    {
+      "name": "led_x3",
+      "expr": "3.175 mm",
+      "unit": "mm",
+      "comment": "LED pin 11 (Y+) x",
+      "model": false
+    },
+    {
+      "name": "led_x4",
+      "expr": "5.715 mm",
+      "unit": "mm",
+      "comment": "LED pin 12 (Y-) x",
+      "model": false
+    },
+    {
+      "name": "d90",
+      "expr": "peg_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d93",
+      "expr": "peg_d",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "housing",
+      "suppressed": false,
+      "body_names": [
+        "housing"
+      ],
+      "requested_body_names": [
+        "housing"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 + shield_t",
+        "-body_d / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2 - shield_t) - (-body_w / 2 + shield_t)",
+      "width": "(body_d / 2 - shield_t) - (-body_d / 2)",
+      "height": "(body_h - shield_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "plug bay",
+      "suppressed": false,
+      "param_names": [
+        "d4",
+        "d5",
+        "d6"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-5.9 mm",
+        "-body_d / 2 - 0.5 mm",
+        "1.5 mm"
+      ],
+      "length": "(5.9 mm) - (-5.9 mm)",
+      "width": "(-body_d / 2 + 11.2 mm) - (-body_d / 2 - 0.5 mm)",
+      "height": "(8.3 mm) - (1.5 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 3,
+      "name": "latch step",
+      "suppressed": false,
+      "param_names": [
+        "d7",
+        "d8",
+        "d9"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-3.1 mm",
+        "-body_d / 2 - 0.5 mm",
+        "8.1 mm"
+      ],
+      "length": "(3.1 mm) - (-3.1 mm)",
+      "width": "(-body_d / 2 + 10.5 mm) - (-body_d / 2 - 0.5 mm)",
+      "height": "(10.3 mm) - (8.1 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 4,
+      "name": "latch keyway",
+      "suppressed": false,
+      "param_names": [
+        "d10",
+        "d11",
+        "d12"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-1.9 mm",
+        "-body_d / 2 - 0.5 mm",
+        "10.1 mm"
+      ],
+      "length": "(1.9 mm) - (-1.9 mm)",
+      "width": "(-body_d / 2 + 9.5 mm) - (-body_d / 2 - 0.5 mm)",
+      "height": "(11.7 mm) - (10.1 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 5,
+      "name": "shield",
+      "suppressed": false,
+      "body_names": [
+        "shield"
+      ],
+      "requested_body_names": [
+        "shield"
+      ],
+      "param_names": [
+        "d13",
+        "d14",
+        "d15"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2",
+        "-body_d / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2) - (-body_w / 2)",
+      "width": "(body_d / 2) - (-body_d / 2)",
+      "height": "(body_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 6,
+      "name": "shield hollow",
+      "suppressed": false,
+      "param_names": [
+        "d16",
+        "d17",
+        "d18"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 + shield_t",
+        "-body_d / 2 - 0.5 mm",
+        "-0.5 mm"
+      ],
+      "length": "(body_w / 2 - shield_t) - (-body_w / 2 + shield_t)",
+      "width": "(body_d / 2 - shield_t) - (-body_d / 2 - 0.5 mm)",
+      "height": "(body_h - shield_t) - (-0.5 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 7,
+      "name": "top emboss l",
+      "suppressed": false,
+      "param_names": [
+        "d19",
+        "d20",
+        "d21"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w * 0.36",
+        "-body_d / 2 + 1.8 mm",
+        "body_h - shield_t * 0.5"
+      ],
+      "length": "(-body_w * 0.14) - (-body_w * 0.36)",
+      "width": "(-body_d / 2 + 5.2 mm) - (-body_d / 2 + 1.8 mm)",
+      "height": "(body_h + 0.2 mm) - (body_h - shield_t * 0.5)",
+      "operation": "cut"
+    },
+    {
+      "id": 8,
+      "name": "top emboss r",
+      "suppressed": false,
+      "param_names": [
+        "d22",
+        "d23",
+        "d24"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "body_w * 0.14",
+        "-body_d / 2 + 1.8 mm",
+        "body_h - shield_t * 0.5"
+      ],
+      "length": "(body_w * 0.36) - (body_w * 0.14)",
+      "width": "(-body_d / 2 + 5.2 mm) - (-body_d / 2 + 1.8 mm)",
+      "height": "(body_h + 0.2 mm) - (body_h - shield_t * 0.5)",
+      "operation": "cut"
+    },
+    {
+      "id": 9,
+      "name": "emi tab l",
+      "suppressed": false,
+      "param_names": [
+        "d25",
+        "d26",
+        "d27"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w * 0.32 - 0.8 mm",
+        "-body_d / 2 + 1.0 mm",
+        "body_h - shield_t"
+      ],
+      "length": "(-body_w * 0.32 + 0.8 mm) - (-body_w * 0.32 - 0.8 mm)",
+      "width": "(-body_d / 2 + 1.6 mm) - (-body_d / 2 + 1.0 mm)",
+      "height": "(body_h) - (body_h - shield_t)",
+      "operation": "join"
+    },
+    {
+      "id": 10,
+      "name": "emi tab r",
+      "suppressed": false,
+      "param_names": [
+        "d28",
+        "d29",
+        "d30"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "body_w * 0.32 - 0.8 mm",
+        "-body_d / 2 + 1.0 mm",
+        "body_h - shield_t"
+      ],
+      "length": "(body_w * 0.32 + 0.8 mm) - (body_w * 0.32 - 0.8 mm)",
+      "width": "(-body_d / 2 + 1.6 mm) - (-body_d / 2 + 1.0 mm)",
+      "height": "(body_h) - (body_h - shield_t)",
+      "operation": "join"
+    },
+    {
+      "id": 11,
+      "name": "led pocket g",
+      "suppressed": false,
+      "param_names": [
+        "d31",
+        "d32",
+        "d33"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "-5.0 mm - 1.35 mm",
+        "-body_d / 2 - 0.3 mm",
+        "9.3 mm"
+      ],
+      "length": "(-5.0 mm + 1.35 mm) - (-5.0 mm - 1.35 mm)",
+      "width": "(-body_d / 2 + 2.2 mm) - (-body_d / 2 - 0.3 mm)",
+      "height": "(11.5 mm) - (9.3 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 12,
+      "name": "led pocket y",
+      "suppressed": false,
+      "param_names": [
+        "d34",
+        "d35",
+        "d36"
+      ],
+      "participants": [
+        "housing"
+      ],
+      "type": "box",
+      "corner": [
+        "5.0 mm - 1.35 mm",
+        "-body_d / 2 - 0.3 mm",
+        "9.3 mm"
+      ],
+      "length": "(5.0 mm + 1.35 mm) - (5.0 mm - 1.35 mm)",
+      "width": "(-body_d / 2 + 2.2 mm) - (-body_d / 2 - 0.3 mm)",
+      "height": "(11.5 mm) - (9.3 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 13,
+      "name": "led green",
+      "suppressed": false,
+      "body_names": [
+        "led green"
+      ],
+      "requested_body_names": [
+        "led green"
+      ],
+      "param_names": [
+        "d37",
+        "d38",
+        "d39"
+      ],
+      "type": "box",
+      "corner": [
+        "-5.0 mm - 1.25 mm",
+        "-body_d / 2 + 0.05 mm",
+        "9.4 mm"
+      ],
+      "length": "(-5.0 mm + 1.25 mm) - (-5.0 mm - 1.25 mm)",
+      "width": "(-body_d / 2 + 2.1 mm) - (-body_d / 2 + 0.05 mm)",
+      "height": "(11.4 mm) - (9.4 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 14,
+      "name": "led amber",
+      "suppressed": false,
+      "body_names": [
+        "led amber"
+      ],
+      "requested_body_names": [
+        "led amber"
+      ],
+      "param_names": [
+        "d40",
+        "d41",
+        "d42"
+      ],
+      "type": "box",
+      "corner": [
+        "5.0 mm - 1.25 mm",
+        "-body_d / 2 + 0.05 mm",
+        "9.4 mm"
+      ],
+      "length": "(5.0 mm + 1.25 mm) - (5.0 mm - 1.25 mm)",
+      "width": "(-body_d / 2 + 2.1 mm) - (-body_d / 2 + 0.05 mm)",
+      "height": "(11.4 mm) - (9.4 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 15,
+      "name": "spring sk",
+      "suppressed": false,
+      "param_names": [
+        "d43"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "YZ"
+        },
+        "distance": "-3.5 * pin_pitch - 0.22 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-7.699999999999999, 2.1],
+            "fixed": true,
+            "exprs": {
+              "x": "-body_d / 2 + 3.0 mm"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [-2.0999999999999996, 5.1],
+            "fixed": true,
+            "exprs": {
+              "x": "-body_d / 2 + 8.6 mm"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [-2.0999999999999996, 5.55],
+            "fixed": true,
+            "exprs": {
+              "x": "-body_d / 2 + 8.6 mm"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-7.699999999999999, 2.55],
+            "fixed": true,
+            "exprs": {
+              "x": "-body_d / 2 + 3.0 mm"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 1,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 4,
+          "p": 4
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "spring",
+      "suppressed": false,
+      "body_names": [
+        "spring"
+      ],
+      "requested_body_names": [
+        "spring"
+      ],
+      "param_names": [
+        "d44"
+      ],
+      "type": "extrude",
+      "sketch": 15,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "0.44 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 17,
+      "name": "spring pattern",
+      "suppressed": false,
+      "body_names": [
+        "spring (2)",
+        "spring (3)",
+        "spring (4)",
+        "spring (5)",
+        "spring (6)",
+        "spring (7)",
+        "spring (8)"
+      ],
+      "param_names": [
+        "d45",
+        "d46"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "8",
+        "spacing1": "pin_pitch"
+      },
+      "bodies": [
+        "spring"
+      ]
+    },
+    {
+      "id": 18,
+      "name": "pin 1",
+      "suppressed": false,
+      "body_names": [
+        "pin 1"
+      ],
+      "requested_body_names": [
+        "pin 1"
+      ],
+      "param_names": [
+        "d47",
+        "d48",
+        "d49"
+      ],
+      "type": "box",
+      "corner": [
+        "(-3.5) * pin_pitch - pin_w / 2",
+        "row_a_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((-3.5) * pin_pitch + pin_w / 2) - ((-3.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_a_y + pin_w / 2) - (row_a_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 19,
+      "name": "pin 2",
+      "suppressed": false,
+      "body_names": [
+        "pin 2"
+      ],
+      "requested_body_names": [
+        "pin 2"
+      ],
+      "param_names": [
+        "d50",
+        "d51",
+        "d52"
+      ],
+      "type": "box",
+      "corner": [
+        "(-2.5) * pin_pitch - pin_w / 2",
+        "row_b_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((-2.5) * pin_pitch + pin_w / 2) - ((-2.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_b_y + pin_w / 2) - (row_b_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 20,
+      "name": "pin 3",
+      "suppressed": false,
+      "body_names": [
+        "pin 3"
+      ],
+      "requested_body_names": [
+        "pin 3"
+      ],
+      "param_names": [
+        "d53",
+        "d54",
+        "d55"
+      ],
+      "type": "box",
+      "corner": [
+        "(-1.5) * pin_pitch - pin_w / 2",
+        "row_a_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((-1.5) * pin_pitch + pin_w / 2) - ((-1.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_a_y + pin_w / 2) - (row_a_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 21,
+      "name": "pin 4",
+      "suppressed": false,
+      "body_names": [
+        "pin 4"
+      ],
+      "requested_body_names": [
+        "pin 4"
+      ],
+      "param_names": [
+        "d56",
+        "d57",
+        "d58"
+      ],
+      "type": "box",
+      "corner": [
+        "(-0.5) * pin_pitch - pin_w / 2",
+        "row_b_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((-0.5) * pin_pitch + pin_w / 2) - ((-0.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_b_y + pin_w / 2) - (row_b_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 22,
+      "name": "pin 5",
+      "suppressed": false,
+      "body_names": [
+        "pin 5"
+      ],
+      "requested_body_names": [
+        "pin 5"
+      ],
+      "param_names": [
+        "d59",
+        "d60",
+        "d61"
+      ],
+      "type": "box",
+      "corner": [
+        "(0.5) * pin_pitch - pin_w / 2",
+        "row_a_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((0.5) * pin_pitch + pin_w / 2) - ((0.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_a_y + pin_w / 2) - (row_a_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 23,
+      "name": "pin 6",
+      "suppressed": false,
+      "body_names": [
+        "pin 6"
+      ],
+      "requested_body_names": [
+        "pin 6"
+      ],
+      "param_names": [
+        "d62",
+        "d63",
+        "d64"
+      ],
+      "type": "box",
+      "corner": [
+        "(1.5) * pin_pitch - pin_w / 2",
+        "row_b_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((1.5) * pin_pitch + pin_w / 2) - ((1.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_b_y + pin_w / 2) - (row_b_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 24,
+      "name": "pin 7",
+      "suppressed": false,
+      "body_names": [
+        "pin 7"
+      ],
+      "requested_body_names": [
+        "pin 7"
+      ],
+      "param_names": [
+        "d65",
+        "d66",
+        "d67"
+      ],
+      "type": "box",
+      "corner": [
+        "(2.5) * pin_pitch - pin_w / 2",
+        "row_a_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((2.5) * pin_pitch + pin_w / 2) - ((2.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_a_y + pin_w / 2) - (row_a_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 25,
+      "name": "pin 8",
+      "suppressed": false,
+      "body_names": [
+        "pin 8"
+      ],
+      "requested_body_names": [
+        "pin 8"
+      ],
+      "param_names": [
+        "d68",
+        "d69",
+        "d70"
+      ],
+      "type": "box",
+      "corner": [
+        "(3.5) * pin_pitch - pin_w / 2",
+        "row_b_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "((3.5) * pin_pitch + pin_w / 2) - ((3.5) * pin_pitch - pin_w / 2)",
+      "width": "(row_b_y + pin_w / 2) - (row_b_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 26,
+      "name": "shield 1",
+      "suppressed": false,
+      "body_names": [
+        "shield 1"
+      ],
+      "requested_body_names": [
+        "shield 1"
+      ],
+      "param_names": [
+        "d71",
+        "d72",
+        "d73"
+      ],
+      "type": "box",
+      "corner": [
+        "-sh_x - sh_wx / 2",
+        "sh_y - sh_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(-sh_x + sh_wx / 2) - (-sh_x - sh_wx / 2)",
+      "width": "(sh_y + sh_wy / 2) - (sh_y - sh_wy / 2)",
+      "height": "(2.0 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 27,
+      "name": "shield 2",
+      "suppressed": false,
+      "body_names": [
+        "shield 2"
+      ],
+      "requested_body_names": [
+        "shield 2"
+      ],
+      "param_names": [
+        "d74",
+        "d75",
+        "d76"
+      ],
+      "type": "box",
+      "corner": [
+        "sh_x - sh_wx / 2",
+        "sh_y - sh_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(sh_x + sh_wx / 2) - (sh_x - sh_wx / 2)",
+      "width": "(sh_y + sh_wy / 2) - (sh_y - sh_wy / 2)",
+      "height": "(2.0 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 28,
+      "name": "pin 9",
+      "suppressed": false,
+      "body_names": [
+        "pin 9"
+      ],
+      "requested_body_names": [
+        "pin 9"
+      ],
+      "param_names": [
+        "d77",
+        "d78",
+        "d79"
+      ],
+      "type": "box",
+      "corner": [
+        "led_x1 - pin_w / 2",
+        "led_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "(led_x1 + pin_w / 2) - (led_x1 - pin_w / 2)",
+      "width": "(led_y + pin_w / 2) - (led_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 29,
+      "name": "pin 10",
+      "suppressed": false,
+      "body_names": [
+        "pin 10"
+      ],
+      "requested_body_names": [
+        "pin 10"
+      ],
+      "param_names": [
+        "d80",
+        "d81",
+        "d82"
+      ],
+      "type": "box",
+      "corner": [
+        "led_x2 - pin_w / 2",
+        "led_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "(led_x2 + pin_w / 2) - (led_x2 - pin_w / 2)",
+      "width": "(led_y + pin_w / 2) - (led_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 30,
+      "name": "pin 11",
+      "suppressed": false,
+      "body_names": [
+        "pin 11"
+      ],
+      "requested_body_names": [
+        "pin 11"
+      ],
+      "param_names": [
+        "d83",
+        "d84",
+        "d85"
+      ],
+      "type": "box",
+      "corner": [
+        "led_x3 - pin_w / 2",
+        "led_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "(led_x3 + pin_w / 2) - (led_x3 - pin_w / 2)",
+      "width": "(led_y + pin_w / 2) - (led_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 31,
+      "name": "pin 12",
+      "suppressed": false,
+      "body_names": [
+        "pin 12"
+      ],
+      "requested_body_names": [
+        "pin 12"
+      ],
+      "param_names": [
+        "d86",
+        "d87",
+        "d88"
+      ],
+      "type": "box",
+      "corner": [
+        "led_x4 - pin_w / 2",
+        "led_y - pin_w / 2",
+        "-tail_len"
+      ],
+      "length": "(led_x4 + pin_w / 2) - (led_x4 - pin_w / 2)",
+      "width": "(led_y + pin_w / 2) - (led_y - pin_w / 2)",
+      "height": "(1.4 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 32,
+      "name": "peg 1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d89"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "-peg_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-5.715, -1.8],
+            "fixed": true,
+            "exprs": {
+              "x": "-peg_x",
+              "y": "peg_y"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 1.5,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 3.0,
+            "param": "d90"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 33,
+      "name": "peg 1",
+      "suppressed": false,
+      "body_names": [
+        "peg 1"
+      ],
+      "requested_body_names": [
+        "peg 1"
+      ],
+      "param_names": [
+        "d91"
+      ],
+      "type": "extrude",
+      "sketch": 32,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "peg_len + 0.5 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 34,
+      "name": "peg 2 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d92"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "-peg_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [5.715, -1.8],
+            "fixed": true,
+            "exprs": {
+              "x": "peg_x",
+              "y": "peg_y"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 1.5,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 3.0,
+            "param": "d93"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 35,
+      "name": "peg 2",
+      "suppressed": false,
+      "body_names": [
+        "peg 2"
+      ],
+      "requested_body_names": [
+        "peg 2"
+      ],
+      "param_names": [
+        "d94"
+      ],
+      "type": "extrude",
+      "sketch": 34,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "peg_len + 0.5 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 36,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d95"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "1.5 mm",
+            "body_h"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 37,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "housing": {
+        "name": "pbt",
+        "color": [48, 48, 50],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.5,
+          "dielectric_ior": 1.57
+        }
+      },
+      "led amber": {
+        "name": "polyimide",
+        "color": [170, 108, 39],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.7
+        }
+      },
+      "led green": {
+        "name": "solder-mask-over-copper",
+        "color": [72, 134, 74],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.2,
+          "dielectric_ior": 1.52
+        }
+      },
+      "peg 1": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "peg 2": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 1": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 10": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 11": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 12": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 2": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 3": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 4": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 5": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 6": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 7": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 8": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 9": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield 1": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield 2": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (2)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (3)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (4)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (5)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (6)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (7)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "spring (8)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

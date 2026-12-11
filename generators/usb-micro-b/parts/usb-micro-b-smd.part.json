@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "usb-micro-b-smd",
+  "title": "Micro-USB-B receptacle, SMD",
+  "summary": "Surface-mount Micro-USB-B receptacle: stamped trapezoidal brushed nickel-silver outer shell with rolled front lip and top retention windows, recessed matte-black LCP inner tongue and rear insulator, five rear gold gull-wing contacts at 0.65 mm pitch and four tin-plated surface-mount shield feet.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the usb-micro-b generator gives every value. Proportions follow USB 2.0 Micro-B interface geometry and standard SMD footprints. No vendor CAD, image or EDA library data copied."
+}

@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "rj45-shielded",
+  "title": "RJ45 8P8C modular jack, shielded",
+  "summary": "Shielded right-angle 8P8C RJ45 modular jack: stepped stamped nickel-silver EMI shield with top grounding features, matte-black PBT inner housing with T-keyed modular cavity, eight angled gold spring contacts, dual staggered rows of tin-plated through-hole signal pins, two shield posts and two alignment pegs.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the rj45 generator gives every value. Proportions follow IEC 60603-7 8P8C modular jack dimensions. No vendor CAD, image or EDA library data copied."
+}

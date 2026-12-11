@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "rj45-magjack-led",
+  "title": "RJ45 8P8C MagJack with LEDs",
+  "summary": "Shielded 8P8C RJ45 MagJack with integrated green and amber front LED windows: stepped stamped nickel-silver EMI shield, matte-black PBT inner housing with T-keyed modular cavity, eight angled gold spring contacts, dual staggered signal pin rows, four rear LED pins, two shield posts and two alignment pegs.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the rj45 generator gives every value. Proportions follow IEC 60603-7 and standard 10/100/1000BASE-T MagJack outlines. No vendor CAD, image or EDA library data copied."
+}

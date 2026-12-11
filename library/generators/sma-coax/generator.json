@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "module": {
+    "file": "sma-coax.wasm",
+    "sha256": "411c94690a324997efcc772fed944a243c5983644973f518e2d266055ffb33e1"
+  },
+  "name": "sma-coax",
+  "parts": [
+    {
+      "file": "parts/sma-edge-launch.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the sma-coax generator gives every value. Proportions follow MIL-STD-348 SMA interface dimensions and standard PCB edge-launch footprints. No vendor CAD, image or EDA library data copied.",
+      "sha256": "eaf2e1158367d2dfc866aefda3037b202d7625feb2a2683ad7938f96087669de",
+      "title": "SMA RF connector, edge-launch"
+    },
+    {
+      "file": "parts/sma-vertical-tht.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the sma-coax generator gives every value. Proportions follow MIL-STD-348 SMA interface dimensions and standard 5.08 mm 5-pin PCB footprints. No vendor CAD, image or EDA library data copied.",
+      "sha256": "a04528e3130d4a52bb1dc7d35082922d9d2d7feff8b1016345d31436d2742b6d",
+      "title": "SMA RF connector, vertical THT"
+    }
+  ]
+}

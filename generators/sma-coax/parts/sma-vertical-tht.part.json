@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "sma-vertical-tht",
+  "title": "SMA RF connector, vertical THT",
+  "summary": "Vertical PCB-mount 50-ohm SMA female jack: gold-plated brass square base flange with four through-hole ground posts on a 5.08 mm grid, threaded vertical cylindrical barrel with machined thread rings, white PTFE dielectric insulator ring, and gold center pin.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the sma-coax generator gives every value. Proportions follow MIL-STD-348 SMA interface dimensions and standard 5.08 mm 5-pin PCB footprints. No vendor CAD, image or EDA library data copied."
+}

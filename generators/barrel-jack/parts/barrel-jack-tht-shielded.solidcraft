@@ -1,0 +1,844 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "DC barrel jack, shielded THT",
+  "units": "mm",
+  "params": [
+    {
+      "name": "body_w",
+      "expr": "10 mm",
+      "unit": "mm",
+      "comment": "outer width across shield (x)",
+      "model": false
+    },
+    {
+      "name": "body_d",
+      "expr": "13 mm",
+      "unit": "mm",
+      "comment": "housing depth (y)",
+      "model": false
+    },
+    {
+      "name": "body_h",
+      "expr": "9 mm",
+      "unit": "mm",
+      "comment": "height above seating plane (z)",
+      "model": false
+    },
+    {
+      "name": "shield_t",
+      "expr": "0.35 mm",
+      "unit": "mm",
+      "comment": "EMI shield sheet thickness",
+      "model": false
+    },
+    {
+      "name": "bore_d",
+      "expr": "6.5 mm",
+      "unit": "mm",
+      "comment": "front entry bore diameter",
+      "model": false
+    },
+    {
+      "name": "bore_z",
+      "expr": "5 mm",
+      "unit": "mm",
+      "comment": "barrel axis height above board",
+      "model": false
+    },
+    {
+      "name": "bore_depth",
+      "expr": "8.3 mm",
+      "unit": "mm",
+      "comment": "insertion bore depth",
+      "model": false
+    },
+    {
+      "name": "pin_d",
+      "expr": "2 mm",
+      "unit": "mm",
+      "comment": "center pin diameter",
+      "model": false
+    },
+    {
+      "name": "pin_recess",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "center pin recess behind front face",
+      "model": false
+    },
+    {
+      "name": "tail_len",
+      "expr": "3 mm",
+      "unit": "mm",
+      "comment": "solder blade length below board",
+      "model": false
+    },
+    {
+      "name": "p1_x",
+      "expr": "0 mm",
+      "unit": "mm",
+      "comment": "pin 1 (VIN) center x",
+      "model": false
+    },
+    {
+      "name": "p1_y",
+      "expr": "6 mm",
+      "unit": "mm",
+      "comment": "pin 1 (VIN) center y",
+      "model": false
+    },
+    {
+      "name": "p1_wx",
+      "expr": "2.4 mm",
+      "unit": "mm",
+      "comment": "pin 1 blade width along x",
+      "model": false
+    },
+    {
+      "name": "p1_wy",
+      "expr": "0.45 mm",
+      "unit": "mm",
+      "comment": "pin 1 blade thickness along y",
+      "model": false
+    },
+    {
+      "name": "p2_x",
+      "expr": "0 mm",
+      "unit": "mm",
+      "comment": "pin 2 (GND) center x",
+      "model": false
+    },
+    {
+      "name": "p2_y",
+      "expr": "-0.5 mm",
+      "unit": "mm",
+      "comment": "pin 2 (GND) center y",
+      "model": false
+    },
+    {
+      "name": "p2_wx",
+      "expr": "1.8 mm",
+      "unit": "mm",
+      "comment": "pin 2 blade width along x",
+      "model": false
+    },
+    {
+      "name": "p2_wy",
+      "expr": "0.45 mm",
+      "unit": "mm",
+      "comment": "pin 2 blade thickness along y",
+      "model": false
+    },
+    {
+      "name": "sh_x",
+      "expr": "4.5 mm",
+      "unit": "mm",
+      "comment": "shield tab half-span x",
+      "model": false
+    },
+    {
+      "name": "sh_y",
+      "expr": "-1.5 mm",
+      "unit": "mm",
+      "comment": "shield tab center y",
+      "model": false
+    },
+    {
+      "name": "sh_wx",
+      "expr": "0.55 mm",
+      "unit": "mm",
+      "comment": "shield tab thickness along x",
+      "model": false
+    },
+    {
+      "name": "sh_wy",
+      "expr": "2 mm",
+      "unit": "mm",
+      "comment": "shield tab width along y",
+      "model": false
+    },
+    {
+      "name": "peg_y",
+      "expr": "-3.5 mm",
+      "unit": "mm",
+      "comment": "alignment peg center y",
+      "model": false
+    },
+    {
+      "name": "peg_d",
+      "expr": "1.4 mm",
+      "unit": "mm",
+      "comment": "alignment peg diameter",
+      "model": false
+    },
+    {
+      "name": "peg_len",
+      "expr": "1.8 mm",
+      "unit": "mm",
+      "comment": "alignment peg length below board",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "body_w * 0.6",
+      "unit": "mm",
+      "comment": "marking width",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "body_d * 0.55",
+      "unit": "mm",
+      "comment": "marking depth",
+      "model": false
+    },
+    {
+      "name": "d5",
+      "expr": "bore_d + 0.8 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d8",
+      "expr": "bore_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d17",
+      "expr": "pin_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d32",
+      "expr": "peg_d",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "housing",
+      "suppressed": false,
+      "body_names": [
+        "housing"
+      ],
+      "requested_body_names": [
+        "housing"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 + shield_t",
+        "-body_d / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2 - shield_t) - (-body_w / 2 + shield_t)",
+      "width": "(body_d / 2) - (-body_d / 2)",
+      "height": "(body_h - shield_t) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "collar recess sketch",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 - 0.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -5.0],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.65,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 7.3,
+            "param": "d5"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "collar recess",
+      "suppressed": false,
+      "param_names": [
+        "d6"
+      ],
+      "type": "extrude",
+      "sketch": 2,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "0.8 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "housing"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "plug bore sketch",
+      "suppressed": false,
+      "param_names": [
+        "d7"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 - 0.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -5.0],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.25,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.5,
+            "param": "d8"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "plug bore",
+      "suppressed": false,
+      "param_names": [
+        "d9"
+      ],
+      "type": "extrude",
+      "sketch": 4,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "bore_depth + 0.2 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "housing"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "shield",
+      "suppressed": false,
+      "body_names": [
+        "shield"
+      ],
+      "requested_body_names": [
+        "shield"
+      ],
+      "param_names": [
+        "d10",
+        "d11",
+        "d12"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2",
+        "-body_d / 2 + 1.2 mm",
+        "0.4 mm"
+      ],
+      "length": "(body_w / 2) - (-body_w / 2)",
+      "width": "(body_d / 2 - 0.6 mm) - (-body_d / 2 + 1.2 mm)",
+      "height": "(body_h) - (0.4 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 7,
+      "name": "shield hollow",
+      "suppressed": false,
+      "param_names": [
+        "d13",
+        "d14",
+        "d15"
+      ],
+      "participants": [
+        "shield"
+      ],
+      "type": "box",
+      "corner": [
+        "-body_w / 2 + shield_t",
+        "-body_d / 2",
+        "0 mm"
+      ],
+      "length": "(body_w / 2 - shield_t) - (-body_w / 2 + shield_t)",
+      "width": "(body_d / 2) - (-body_d / 2)",
+      "height": "(body_h - shield_t) - (0 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 8,
+      "name": "center pin sketch",
+      "suppressed": false,
+      "param_names": [
+        "d16"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-body_d / 2 + pin_recess"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -5.0],
+            "fixed": true,
+            "exprs": {
+              "y": "-(bore_z)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 1.0,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 2.0,
+            "param": "d17"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "center pin",
+      "suppressed": false,
+      "body_names": [
+        "center pin"
+      ],
+      "requested_body_names": [
+        "center pin"
+      ],
+      "param_names": [
+        "d18"
+      ],
+      "type": "extrude",
+      "sketch": 8,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "bore_depth - pin_recess",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 10,
+      "name": "pin 1",
+      "suppressed": false,
+      "body_names": [
+        "pin 1"
+      ],
+      "requested_body_names": [
+        "pin 1"
+      ],
+      "param_names": [
+        "d19",
+        "d20",
+        "d21"
+      ],
+      "type": "box",
+      "corner": [
+        "p1_x - p1_wx / 2",
+        "p1_y - p1_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(p1_x + p1_wx / 2) - (p1_x - p1_wx / 2)",
+      "width": "(p1_y + p1_wy / 2) - (p1_y - p1_wy / 2)",
+      "height": "(2.6 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 11,
+      "name": "pin 2",
+      "suppressed": false,
+      "body_names": [
+        "pin 2"
+      ],
+      "requested_body_names": [
+        "pin 2"
+      ],
+      "param_names": [
+        "d22",
+        "d23",
+        "d24"
+      ],
+      "type": "box",
+      "corner": [
+        "p2_x - p2_wx / 2",
+        "p2_y - p2_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(p2_x + p2_wx / 2) - (p2_x - p2_wx / 2)",
+      "width": "(p2_y + p2_wy / 2) - (p2_y - p2_wy / 2)",
+      "height": "(2.6 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 12,
+      "name": "shield 1",
+      "suppressed": false,
+      "body_names": [
+        "shield 1"
+      ],
+      "requested_body_names": [
+        "shield 1"
+      ],
+      "param_names": [
+        "d25",
+        "d26",
+        "d27"
+      ],
+      "type": "box",
+      "corner": [
+        "-sh_x - sh_wx / 2",
+        "sh_y - sh_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(-sh_x + sh_wx / 2) - (-sh_x - sh_wx / 2)",
+      "width": "(sh_y + sh_wy / 2) - (sh_y - sh_wy / 2)",
+      "height": "(3.0 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 13,
+      "name": "shield 2",
+      "suppressed": false,
+      "body_names": [
+        "shield 2"
+      ],
+      "requested_body_names": [
+        "shield 2"
+      ],
+      "param_names": [
+        "d28",
+        "d29",
+        "d30"
+      ],
+      "type": "box",
+      "corner": [
+        "sh_x - sh_wx / 2",
+        "sh_y - sh_wy / 2",
+        "-tail_len"
+      ],
+      "length": "(sh_x + sh_wx / 2) - (sh_x - sh_wx / 2)",
+      "width": "(sh_y + sh_wy / 2) - (sh_y - sh_wy / 2)",
+      "height": "(3.0 mm) - (-tail_len)",
+      "operation": "new_body"
+    },
+    {
+      "id": 14,
+      "name": "peg sketch",
+      "suppressed": false,
+      "param_names": [
+        "d31"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "-peg_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.5],
+            "fixed": true,
+            "exprs": {
+              "y": "peg_y"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.7,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 1.4,
+            "param": "d32"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "peg",
+      "suppressed": false,
+      "body_names": [
+        "peg"
+      ],
+      "requested_body_names": [
+        "peg"
+      ],
+      "param_names": [
+        "d33"
+      ],
+      "type": "extrude",
+      "sketch": 14,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "peg_len + 0.5 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 16,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d34"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0.3 mm",
+            "body_h"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 17,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "center pin": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "housing": {
+        "name": "pbt",
+        "color": [48, 48, 50],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.5,
+          "dielectric_ior": 1.57
+        }
+      },
+      "peg": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 1": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "pin 2": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield": {
+        "name": "nickel-silver",
+        "color": [211, 208, 202],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.25,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield 1": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      },
+      "shield 2": {
+        "name": "tin-bright",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.24,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

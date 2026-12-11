@@ -1,0 +1,1566 @@
+{
+  "format": "solidcraft/85",
+  "format_pending": [
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
+  ],
+  "name": "SMA RF connector, edge-launch",
+  "units": "mm",
+  "params": [
+    {
+      "name": "flange_w",
+      "expr": "6.35 mm",
+      "unit": "mm",
+      "comment": "square body flange width (x)",
+      "model": false
+    },
+    {
+      "name": "flange_h",
+      "expr": "6.35 mm",
+      "unit": "mm",
+      "comment": "square body flange height (z)",
+      "model": false
+    },
+    {
+      "name": "flange_d",
+      "expr": "1.6 mm",
+      "unit": "mm",
+      "comment": "square body flange depth (y)",
+      "model": false
+    },
+    {
+      "name": "barrel_od",
+      "expr": "6.25 mm",
+      "unit": "mm",
+      "comment": "threaded barrel major diameter",
+      "model": false
+    },
+    {
+      "name": "barrel_root",
+      "expr": "5.55 mm",
+      "unit": "mm",
+      "comment": "threaded barrel root diameter",
+      "model": false
+    },
+    {
+      "name": "barrel_len",
+      "expr": "9.5 mm",
+      "unit": "mm",
+      "comment": "threaded barrel length in -y",
+      "model": false
+    },
+    {
+      "name": "ptfe_od",
+      "expr": "4.1 mm",
+      "unit": "mm",
+      "comment": "PTFE dielectric outer diameter",
+      "model": false
+    },
+    {
+      "name": "pin_d",
+      "expr": "1.27 mm",
+      "unit": "mm",
+      "comment": "gold center pin outer diameter",
+      "model": false
+    },
+    {
+      "name": "sig_y0",
+      "expr": "0.2 mm",
+      "unit": "mm",
+      "comment": "signal tail start y",
+      "model": false
+    },
+    {
+      "name": "sig_y1",
+      "expr": "3.8 mm",
+      "unit": "mm",
+      "comment": "signal tail end y",
+      "model": false
+    },
+    {
+      "name": "sig_w",
+      "expr": "0.76 mm",
+      "unit": "mm",
+      "comment": "signal tail width",
+      "model": false
+    },
+    {
+      "name": "sig_t",
+      "expr": "0.35 mm",
+      "unit": "mm",
+      "comment": "signal tail thickness",
+      "model": false
+    },
+    {
+      "name": "leg_x",
+      "expr": "2.6 mm",
+      "unit": "mm",
+      "comment": "ground leg center |x|",
+      "model": false
+    },
+    {
+      "name": "leg_w",
+      "expr": "1.1 mm",
+      "unit": "mm",
+      "comment": "ground leg width (x)",
+      "model": false
+    },
+    {
+      "name": "leg_h",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "ground leg height (z)",
+      "model": false
+    },
+    {
+      "name": "leg_y0",
+      "expr": "0.2 mm",
+      "unit": "mm",
+      "comment": "front ground leg start y",
+      "model": false
+    },
+    {
+      "name": "leg_y1",
+      "expr": "4.0 mm",
+      "unit": "mm",
+      "comment": "rear ground leg end y",
+      "model": false
+    },
+    {
+      "name": "leg_split",
+      "expr": "0 mm",
+      "unit": "mm",
+      "comment": "gap between front/rear ground legs (0 = single rail)",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "flange_w * 0.7",
+      "unit": "mm",
+      "comment": "marking width",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "flange_d * 0.7",
+      "unit": "mm",
+      "comment": "marking depth",
+      "model": false
+    },
+    {
+      "name": "d5",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d8",
+      "expr": "barrel_root",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d9",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d12",
+      "expr": "barrel_od - 0.15 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d13",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d16",
+      "expr": "barrel_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d17",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d20",
+      "expr": "barrel_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d21",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d24",
+      "expr": "barrel_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d25",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d28",
+      "expr": "barrel_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d29",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d32",
+      "expr": "ptfe_od",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d33",
+      "expr": "pin_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d36",
+      "expr": "pin_d",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d39",
+      "expr": "pin_d * 0.52",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "flange",
+      "suppressed": false,
+      "body_names": [
+        "flange"
+      ],
+      "requested_body_names": [
+        "flange"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "-flange_w / 2",
+        "-flange_d",
+        "0 mm"
+      ],
+      "length": "(flange_w / 2) - (-flange_w / 2)",
+      "width": "(0 mm) - (-flange_d)",
+      "height": "(flange_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "flange bore sketch",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - 0.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 4.1,
+            "param": "d5"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "flange bore",
+      "suppressed": false,
+      "param_names": [
+        "d6"
+      ],
+      "type": "extrude",
+      "sketch": 2,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "flange_d + 0.4 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "flange"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "barrel sketch",
+      "suppressed": false,
+      "param_names": [
+        "d7"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 2.775,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 5.55,
+            "param": "d8"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d9"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "barrel",
+      "suppressed": false,
+      "body_names": [
+        "barrel"
+      ],
+      "requested_body_names": [
+        "barrel"
+      ],
+      "param_names": [
+        "d10"
+      ],
+      "type": "extrude",
+      "sketch": 4,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len + 0.05 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 6,
+      "name": "barrel rim sketch",
+      "suppressed": false,
+      "param_names": [
+        "d11"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.05,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.1,
+            "param": "d12"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d13"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "barrel rim",
+      "suppressed": false,
+      "param_names": [
+        "d14"
+      ],
+      "type": "extrude",
+      "sketch": 6,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len * 0.09",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "barrel"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "thread 0 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d15"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len * 0.1800"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.125,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.25,
+            "param": "d16"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d17"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "thread 0",
+      "suppressed": false,
+      "param_names": [
+        "d18"
+      ],
+      "type": "extrude",
+      "sketch": 8,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len * 0.08",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "barrel"
+      ]
+    },
+    {
+      "id": 10,
+      "name": "thread 1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d19"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len * 0.3600"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.125,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.25,
+            "param": "d20"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d21"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "thread 1",
+      "suppressed": false,
+      "param_names": [
+        "d22"
+      ],
+      "type": "extrude",
+      "sketch": 10,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len * 0.08",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "barrel"
+      ]
+    },
+    {
+      "id": 12,
+      "name": "thread 2 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d23"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len * 0.5400"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.125,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.25,
+            "param": "d24"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d25"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "thread 2",
+      "suppressed": false,
+      "param_names": [
+        "d26"
+      ],
+      "type": "extrude",
+      "sketch": 12,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len * 0.08",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "barrel"
+      ]
+    },
+    {
+      "id": 14,
+      "name": "thread 3 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d27"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len * 0.7200"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 3.125,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 2.05,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 6.25,
+            "param": "d28"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 4.1,
+            "param": "d29"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "thread 3",
+      "suppressed": false,
+      "param_names": [
+        "d30"
+      ],
+      "type": "extrude",
+      "sketch": 14,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "barrel_len * 0.08",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "join",
+      "targets": [
+        "barrel"
+      ]
+    },
+    {
+      "id": 16,
+      "name": "ptfe sketch",
+      "suppressed": false,
+      "param_names": [
+        "d31"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len + 0.8 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          },
+          {
+            "id": "p2",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 2.05,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 0.635,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 4.1,
+            "param": "d32"
+          },
+          {
+            "id": "k2",
+            "type": "diameter",
+            "c": 1,
+            "value": 1.27,
+            "param": "d33"
+          }
+        ],
+        "counters": {
+          "c": 2,
+          "k": 2,
+          "p": 2
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "ptfe",
+      "suppressed": false,
+      "body_names": [
+        "ptfe"
+      ],
+      "requested_body_names": [
+        "ptfe"
+      ],
+      "param_names": [
+        "d34"
+      ],
+      "type": "extrude",
+      "sketch": 16,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1"
+          ]
+        ],
+        "sides": [
+          [
+            {
+              "curve": "c1",
+              "side": "inside"
+            }
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "flange_d + barrel_len - 0.8 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 18,
+      "name": "center pin sketch",
+      "suppressed": false,
+      "param_names": [
+        "d35"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len + 1.4 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.635,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 1.27,
+            "param": "d36"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "center pin",
+      "suppressed": false,
+      "body_names": [
+        "center pin"
+      ],
+      "requested_body_names": [
+        "center pin"
+      ],
+      "param_names": [
+        "d37"
+      ],
+      "type": "extrude",
+      "sketch": 18,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "flange_d + barrel_len - 1.4 mm + sig_y0 + sig_t",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 20,
+      "name": "pin bore sketch",
+      "suppressed": false,
+      "param_names": [
+        "d38"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XZ"
+        },
+        "distance": "-flange_d - barrel_len + 1.2 mm"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.0, -3.175],
+            "fixed": true,
+            "exprs": {
+              "y": "-(flange_h / 2)"
+            }
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 0.3302,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "diameter",
+            "c": 0,
+            "value": 0.6604,
+            "param": "d39"
+          }
+        ],
+        "counters": {
+          "c": 1,
+          "k": 1,
+          "p": 1
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "pin bore",
+      "suppressed": false,
+      "param_names": [
+        "d40"
+      ],
+      "type": "extrude",
+      "sketch": 20,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "3.2 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "center pin"
+      ]
+    },
+    {
+      "id": 22,
+      "name": "pin stem",
+      "suppressed": false,
+      "param_names": [
+        "d41",
+        "d42",
+        "d43"
+      ],
+      "participants": [
+        "center pin"
+      ],
+      "type": "box",
+      "corner": [
+        "-sig_w / 2",
+        "sig_y0",
+        "0 mm"
+      ],
+      "length": "(sig_w / 2) - (-sig_w / 2)",
+      "width": "(sig_y0 + sig_t) - (sig_y0)",
+      "height": "(flange_h / 2) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 23,
+      "name": "pin foot",
+      "suppressed": false,
+      "param_names": [
+        "d44",
+        "d45",
+        "d46"
+      ],
+      "participants": [
+        "center pin"
+      ],
+      "type": "box",
+      "corner": [
+        "-sig_w / 2",
+        "sig_y0",
+        "0 mm"
+      ],
+      "length": "(sig_w / 2) - (-sig_w / 2)",
+      "width": "(sig_y1) - (sig_y0)",
+      "height": "(sig_t) - (0 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 24,
+      "name": "gnd left",
+      "suppressed": false,
+      "body_names": [
+        "gnd left"
+      ],
+      "requested_body_names": [
+        "gnd left"
+      ],
+      "param_names": [
+        "d47",
+        "d48",
+        "d49"
+      ],
+      "type": "box",
+      "corner": [
+        "-leg_x - leg_w / 2",
+        "leg_y0",
+        "0 mm"
+      ],
+      "length": "(-leg_x + leg_w / 2) - (-leg_x - leg_w / 2)",
+      "width": "(leg_y1) - (leg_y0)",
+      "height": "(leg_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 25,
+      "name": "gnd left upper",
+      "suppressed": false,
+      "param_names": [
+        "d50",
+        "d51",
+        "d52"
+      ],
+      "participants": [
+        "gnd left"
+      ],
+      "type": "box",
+      "corner": [
+        "-leg_x - leg_w / 2",
+        "leg_y0",
+        "flange_h - leg_h"
+      ],
+      "length": "(-leg_x + leg_w / 2) - (-leg_x - leg_w / 2)",
+      "width": "(leg_y1 * 0.85) - (leg_y0)",
+      "height": "(flange_h) - (flange_h - leg_h)",
+      "operation": "join"
+    },
+    {
+      "id": 26,
+      "name": "gnd right",
+      "suppressed": false,
+      "body_names": [
+        "gnd right"
+      ],
+      "requested_body_names": [
+        "gnd right"
+      ],
+      "param_names": [
+        "d53",
+        "d54",
+        "d55"
+      ],
+      "type": "box",
+      "corner": [
+        "leg_x - leg_w / 2",
+        "leg_y0",
+        "0 mm"
+      ],
+      "length": "(leg_x + leg_w / 2) - (leg_x - leg_w / 2)",
+      "width": "(leg_y1) - (leg_y0)",
+      "height": "(leg_h) - (0 mm)",
+      "operation": "new_body"
+    },
+    {
+      "id": 27,
+      "name": "gnd right upper",
+      "suppressed": false,
+      "param_names": [
+        "d56",
+        "d57",
+        "d58"
+      ],
+      "participants": [
+        "gnd right"
+      ],
+      "type": "box",
+      "corner": [
+        "leg_x - leg_w / 2",
+        "leg_y0",
+        "flange_h - leg_h"
+      ],
+      "length": "(leg_x + leg_w / 2) - (leg_x - leg_w / 2)",
+      "width": "(leg_y1 * 0.85) - (leg_y0)",
+      "height": "(flange_h) - (flange_h - leg_h)",
+      "operation": "join"
+    },
+    {
+      "id": 28,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d59"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "-flange_d / 2",
+            "flange_h"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 29,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "barrel": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "center pin": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "flange": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "gnd left": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "gnd right": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "ptfe": {
+        "name": "pom-white",
+        "color": [221, 221, 218],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.4,
+          "dielectric_ior": 1.48
+        }
+      }
+    }
+  }
+}

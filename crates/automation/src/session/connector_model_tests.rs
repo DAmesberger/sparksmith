@@ -250,3 +250,181 @@ fn lead_tips_stand_on_the_drawings_lands() -> TestResult {
     }
     Ok(())
 }
+
+/// Every Wave B connector preset (`barrel-jack`, `sma-coax`, `usb-micro-b`, `rj45`)
+/// generates from its shipped bundle, passes all host model checks (bounds on
+/// envelope, every lead contact bound to a lead body), places onto a single PCB
+/// board, and passes `layout::bodies::bodies` with `off_pads == 0`,
+/// `pin_one.agrees == checked`, `envelopes == 0`, and `without_leads == 0`.
+/// When `SPARKSMITH_WAVE_B_BOARD` is set, writes that `.sparksmith` board to disk.
+#[test]
+fn every_wave_b_preset_makes_a_part_passes_check_bodies() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("library");
+    std::fs::create_dir_all(root.join("generators"))?;
+    std::fs::write(root.join(MARKER), "{\"format\":1}\n")?;
+    for name in ["barrel-jack", "sma-coax", "usb-micro-b", "rj45"] {
+        copy_dir(
+            &Path::new(SHIPPED).join(name),
+            &root.join("generators").join(name),
+        )?;
+    }
+
+    let mut session = Session::fixture(Engine::default());
+    session.set_shipped(ShippedLibrary::at(&root)?);
+    let rev = session.engine().revision();
+    let resize = session.dispatch(json!({
+        "command": "project.apply",
+        "params": {
+            "expected_revision": rev,
+            "operation": {
+                "editor": "Layout",
+                "operation": {
+                    "command": "layout.set_board_size",
+                    "params": {
+                        "size": [140.0, 95.0]
+                    }
+                }
+            }
+        }
+    }));
+    if resize["ok"] != Value::Bool(true) {
+        return Err(format!("set_board_outline failed: {resize}").into());
+    }
+
+    // Place all 12 Wave B presets on a clean 4x3 grid (rows = families).
+    let placements: [(&str, &str, [f64; 2]); 12] = [
+        // Row 1 (y = 18 mm): barrel-jack
+        ("barrel-jack", "barrel-jack-pj102ah", [22.0, 18.0]),
+        ("barrel-jack", "barrel-jack-pj063ah", [54.0, 18.0]),
+        ("barrel-jack", "barrel-jack-smd-2p1", [86.0, 18.0]),
+        // Row 2 (y = 44 mm): sma-coax
+        ("sma-coax", "sma-edge-launch-std", [22.0, 44.0]),
+        ("sma-coax", "sma-edge-launch-wide", [54.0, 44.0]),
+        ("sma-coax", "sma-vertical-tht", [86.0, 44.0]),
+        // Row 3 (y = 64 mm): usb-micro-b
+        ("usb-micro-b", "usb-micro-b-hybrid", [22.0, 64.0]),
+        ("usb-micro-b", "usb-micro-b-smd", [54.0, 64.0]),
+        ("usb-micro-b", "usb-micro-b-deep", [86.0, 64.0]),
+        // Row 4 (y = 80 mm or column 4): rj45 spaced nicely
+        ("rj45", "rj45-shielded-8p8c", [118.0, 18.0]),
+        ("rj45", "rj45-magjack-led", [118.0, 48.0]),
+        ("rj45", "rj45-unshielded-8p8c", [118.0, 78.0]),
+    ];
+
+    for (idx, (generator, preset, pos)) in placements.iter().enumerate() {
+        let rev = session.engine().revision();
+        let reply = session.dispatch(json!({
+            "command": "library.generate_part",
+            "params": {
+                "generator": generator,
+                "scope": "component",
+                "preset": preset,
+                "params": {},
+                "expected_revision": rev
+            }
+        }));
+        if reply["ok"] != Value::Bool(true) {
+            return Err(format!("{generator} {preset} failed: {reply}").into());
+        }
+        let lib = &session.engine().project().library;
+        let comp = lib.components.last().ok_or("no component")?;
+        let sym = lib.symbols.last().ok_or("no symbol")?;
+        let fp = lib.footprints.last().ok_or("no footprint")?;
+        let bind = lib.bindings.last().ok_or("no binding")?;
+        let pkg = lib.packages.last().ok_or("no package")?;
+        let PackageModel::PartFile(part) = &pkg.definition.model else {
+            return Err(format!("{preset}: no part file").into());
+        };
+        let bound: std::collections::BTreeSet<&str> = part
+            .derived
+            .leads
+            .iter()
+            .map(|l| l.terminal.as_str())
+            .collect();
+        assert_eq!(
+            bound.len(),
+            pkg.definition.terminals.len(),
+            "{generator} {preset}: bound {:?} vs {} terminals",
+            bound,
+            pkg.definition.terminals.len()
+        );
+
+        let rev = session.engine().revision();
+        let designator = format!("J{}", idx + 1);
+        let placed = session.dispatch(json!({
+            "command": "project.apply",
+            "params": {
+                "expected_revision": rev,
+                "operation": {
+                    "editor": "Instance",
+                    "operation": {
+                        "command": "component.place",
+                        "params": {
+                            "component": {"id": comp.id, "revision": comp.revision},
+                            "designator": designator,
+                            "properties": [],
+                            "representation": sym.id,
+                            "unit": 1,
+                            "position": [20.0 + (idx as f64) * 25.0, 20.0],
+                            "physical": {"binding": bind.id, "footprint": fp.id}
+                        }
+                    }
+                }
+            }
+        }));
+        if placed["ok"] != Value::Bool(true) {
+            return Err(format!("component.place {preset} failed: {placed}").into());
+        }
+        let inst = placed["result"]["outcome"]["instance"].clone();
+        let rev = session.engine().revision();
+        let lp = session.dispatch(json!({
+            "command": "project.apply",
+            "params": {
+                "expected_revision": rev,
+                "operation": {
+                    "editor": "Layout",
+                    "operation": {
+                        "command": "layout.place",
+                        "params": {
+                            "instance": inst,
+                            "position": pos,
+                            "rotation_deg": 0.0,
+                            "layer": "Top"
+                        }
+                    }
+                }
+            }
+        }));
+        if lp["ok"] != Value::Bool(true) {
+            return Err(format!("layout.place {preset} failed: {lp}").into());
+        }
+    }
+
+    let report = sparksmith_core::layout::bodies::bodies(session.engine().project());
+    assert_eq!(report.parts.len(), placements.len(), "checked count");
+    assert_eq!(report.off_pads(), 0, "off_pads: {report:?}");
+    assert_eq!(report.without_leads.len(), 0, "without_leads: {report:?}");
+    assert_eq!(report.envelopes, 0, "envelopes: {report:?}");
+    let pin1_ok = report
+        .parts
+        .iter()
+        .filter(|p| matches!(p.pin_one, sparksmith_core::layout::bodies::PinOne::Agrees))
+        .count();
+    assert_eq!(pin1_ok, report.parts.len(), "pin_one disagrees: {report:?}");
+
+    if let Ok(out) = std::env::var("SPARKSMITH_WAVE_B_BOARD") {
+        let out_path = PathBuf::from(&out);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let saved = session.dispatch(json!({
+            "command": "project.save",
+            "params": {"path": out}
+        }));
+        if saved["ok"] != Value::Bool(true) {
+            return Err(format!("project.save failed: {saved}").into());
+        }
+    }
+    Ok(())
+}

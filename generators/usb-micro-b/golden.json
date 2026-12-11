@@ -1,0 +1,20 @@
+{
+ "cases": [
+  {
+   "name": "Micro-USB-B hybrid, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "mount": "hybrid", "shell_width": 7500000, "shell_bot_width": 5800000, "shell_depth": 5000000, "shell_height": 2450000, "shell_thickness": 250000, "bevel_height": 750000, "front_y": -2500000, "pitch": 650000, "sig_pad_y": 2400000, "sig_pad_w": 400000, "sig_pad_l": 1350000, "s_front_x": 3650000, "s_front_y": -600000, "s_front_pad_w": 1100000, "s_front_pad_l": 1900000, "s_front_slot_w": 550000, "s_front_slot_l": 1350000, "s_rear_x": 3650000, "s_rear_y": 1800000, "s_rear_pad_w": 1100000, "s_rear_pad_l": 1900000, "s_rear_slot_w": 550000, "s_rear_slot_l": 1350000, "stake_length": 850000}},
+   "result": "e55df8cc01d1651351308e9f1a6b5ef905bd7e8776ca6e2124c1e837f7f1c86c"
+  },
+  {
+   "name": "Micro-USB-B full SMD, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "mount": "smd", "shell_width": 7500000, "shell_bot_width": 5800000, "shell_depth": 5000000, "shell_height": 2450000, "shell_thickness": 250000, "bevel_height": 750000, "front_y": -2500000, "pitch": 650000, "sig_pad_y": 2400000, "sig_pad_w": 400000, "sig_pad_l": 1350000, "s_front_x": 4050000, "s_front_y": -600000, "s_front_pad_w": 1400000, "s_front_pad_l": 1800000, "s_front_slot_w": 550000, "s_front_slot_l": 1350000, "s_rear_x": 4050000, "s_rear_y": 1800000, "s_rear_pad_w": 1400000, "s_rear_pad_l": 1800000, "s_rear_slot_w": 550000, "s_rear_slot_l": 1350000, "stake_length": 250000}},
+   "result": "e102310bc735e24e24d6c914987d5ab39163cf8e2c011140a8a319a75ae8603f"
+  },
+  {
+   "name": "Micro-USB-B extended hybrid, package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "mount": "hybrid", "shell_width": 7500000, "shell_bot_width": 5800000, "shell_depth": 5600000, "shell_height": 2500000, "shell_thickness": 250000, "bevel_height": 750000, "front_y": -2800000, "pitch": 650000, "sig_pad_y": 2700000, "sig_pad_w": 400000, "sig_pad_l": 1400000, "s_front_x": 3650000, "s_front_y": -800000, "s_front_pad_w": 1200000, "s_front_pad_l": 2000000, "s_front_slot_w": 600000, "s_front_slot_l": 1450000, "s_rear_x": 3650000, "s_rear_y": 2000000, "s_rear_pad_w": 1200000, "s_rear_pad_l": 2000000, "s_rear_slot_w": 600000, "s_rear_slot_l": 1450000, "stake_length": 900000}},
+   "result": "5dcf3b5316d7de51b2f96bd911fd7b1b4835dc7f84d824b9569e62a8d959560b"
+  }
+ ],
+ "outputs": "ef4981b37a4d8d472d5fb25ab4768d0144b1da0cdd49d68ec2f0e7cb08460fa3"
+}

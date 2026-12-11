@@ -1,0 +1,109 @@
+[
+ {
+  "key": "sma-edge-launch-std",
+  "name": "SMA female jack, edge-launch 50 Ω (6.35 mm flange)",
+  "aliases": [
+   "SMA-Edge-Launch",
+   "Amphenol 132289",
+   "Molex 73251-1150",
+   "Johnson 142-0701-851"
+  ],
+  "description": "Edge-launch 50 Ω SMA female RF connector, 1/4-36 UNS gold-plated brass threaded barrel (9.5 mm), 6.35 mm square flange, PTFE dielectric, center RF pad and straddling ground legs.",
+  "params": {
+   "mount": "edge_launch",
+   "flange_width": 6350000,
+   "flange_height": 6350000,
+   "flange_depth": 1600000,
+   "barrel_od": 6250000,
+   "barrel_length": 9500000,
+   "ptfe_od": 4100000,
+   "pin_diameter": 1270000,
+   "sig_pad_w": 1100000,
+   "sig_pad_l": 3800000,
+   "sig_pad_y": 2100000,
+   "leg_x": 2600000,
+   "leg_pad_w": 1500000,
+   "leg_pad_l": 4200000,
+   "leg_pad_y": 2200000,
+   "post_pitch": 5080000,
+   "pin_drill": 1300000,
+   "pin_pad": 2100000,
+   "post_drill": 1500000,
+   "post_pad": 2300000,
+   "tail_length": 3800000
+  },
+  "basis": "estimated",
+  "note": "MIL-STD-348 SMA 1/4-36 UNS interface (Ø6.25 mm major barrel, Ø4.10 mm PTFE, Ø1.27 mm center contact) with 6.35 mm square flange and standard top-side RF/GND edge-launch lands."
+ },
+ {
+  "key": "sma-edge-launch-wide",
+  "name": "SMA female jack, edge-launch 50 Ω (7.92 mm wide flange)",
+  "aliases": [
+   "SMA-Edge-Launch-Wide",
+   "Johnson 142-0701-801",
+   "CONSMA003.062"
+  ],
+  "description": "Heavy-duty edge-launch 50 Ω SMA female RF connector with 7.92 mm square flange, 9.5 mm threaded gold-plated brass barrel, PTFE dielectric, and wide ground pads.",
+  "params": {
+   "mount": "edge_launch",
+   "flange_width": 7920000,
+   "flange_height": 7920000,
+   "flange_depth": 1800000,
+   "barrel_od": 6250000,
+   "barrel_length": 9500000,
+   "ptfe_od": 4100000,
+   "pin_diameter": 1270000,
+   "sig_pad_w": 1200000,
+   "sig_pad_l": 4000000,
+   "sig_pad_y": 2200000,
+   "leg_x": 3250000,
+   "leg_pad_w": 1700000,
+   "leg_pad_l": 4400000,
+   "leg_pad_y": 2300000,
+   "post_pitch": 5080000,
+   "pin_drill": 1300000,
+   "pin_pad": 2100000,
+   "post_drill": 1500000,
+   "post_pad": 2300000,
+   "tail_length": 3800000
+  },
+  "basis": "estimated",
+  "note": "Wide-flange (7.92 mm / 0.312 in) edge-launch SMA female jack with MIL-STD-348 barrel interface and 1.7 × 4.4 mm ground lands."
+ },
+ {
+  "key": "sma-vertical-tht",
+  "name": "SMA female jack, vertical 50 Ω THT (5.08 mm grid)",
+  "aliases": [
+   "SMA-Vertical-THT",
+   "Amphenol 132134",
+   "Molex 73251-1153",
+   "TE 5-1814832-1"
+  ],
+  "description": "Vertical PCB-mount 50 Ω SMA female RF connector, 6.35 mm square gold-plated brass flange, 7.9 mm threaded barrel, white PTFE dielectric, center RF pin and four through-hole ground posts on a 5.08 × 5.08 mm grid.",
+  "params": {
+   "mount": "vertical_tht",
+   "flange_width": 6350000,
+   "flange_height": 1600000,
+   "flange_depth": 1600000,
+   "barrel_od": 6250000,
+   "barrel_length": 7900000,
+   "ptfe_od": 4100000,
+   "pin_diameter": 1270000,
+   "sig_pad_w": 1100000,
+   "sig_pad_l": 3800000,
+   "sig_pad_y": 2100000,
+   "leg_x": 2600000,
+   "leg_pad_w": 1500000,
+   "leg_pad_l": 4200000,
+   "leg_pad_y": 2200000,
+   "post_pitch": 5080000,
+   "pin_drill": 1300000,
+   "pin_pad": 2100000,
+   "post_drill": 1500000,
+   "post_pad": 2300000,
+   "tail_length": 3800000
+  },
+  "basis": "estimated",
+  "note": "Standard straight vertical PCB-mount 5-pin SMA jack (6.35 mm square base, 5.08 mm ground-post grid, 9.5 mm total height above board, 3.8 mm tails)."
+ }
+]

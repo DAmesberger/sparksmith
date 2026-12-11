@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "module": {
+    "file": "usb-micro-b.wasm",
+    "sha256": "2eff24a079090b59ea2d40a1eb601ff6f1aaf8477d3c1a81b6bb1c7707c32992"
+  },
+  "name": "usb-micro-b",
+  "parts": [
+    {
+      "file": "parts/usb-micro-b-hybrid.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the usb-micro-b generator gives every value. Proportions follow USB 2.0 Micro-B interface geometry and standard hybrid SMD/THT footprints. No vendor CAD, image or EDA library data copied.",
+      "sha256": "9d2fdf3f9838bd5d194759e1feaab974b8b485a434df10cac0ff6ff3bbe7f232",
+      "title": "Micro-USB-B receptacle, hybrid"
+    },
+    {
+      "file": "parts/usb-micro-b-smd.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the usb-micro-b generator gives every value. Proportions follow USB 2.0 Micro-B interface geometry and standard SMD footprints. No vendor CAD, image or EDA library data copied.",
+      "sha256": "540918eae34bb3581c508e0c685637794bb49ac8e89d52adac3a2a66d313eca2",
+      "title": "Micro-USB-B receptacle, SMD"
+    }
+  ]
+}

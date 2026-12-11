@@ -1852,3 +1852,157 @@ fn capture_snapshot_png_produces_valid_png_for_top_and_iso()
     check_png(&clamped_png, SNAPSHOT_MIN_PX, 96)?;
     Ok(())
 }
+
+/// Render crisp top and isometric 3D PNGs for all Wave B connector presets and
+/// the combined Wave B verification board into `SPARKSMITH_WAVE_B_RENDERS`.
+#[test]
+#[ignore = "writes 3D render PNGs to SPARKSMITH_WAVE_B_RENDERS"]
+fn wave_b_connector_renders() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SPARKSMITH_WAVE_B_RENDERS")
+            .unwrap_or_else(|_| "/tmp/gen-wave-b-renders".into()),
+    );
+    std::fs::create_dir_all(&dir)?;
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+
+    // 1. Render the combined Wave B board (top + iso) if present.
+    if let Ok(board_path) = std::env::var("SPARKSMITH_WAVE_B_BOARD") {
+        let mut s = sparksmith_automation::Session::fixture(sparksmith_core::Engine::default());
+        let rev = s.engine().revision();
+        let opened = s.dispatch(serde_json::json!({
+            "command": "project.open",
+            "params": {"path": board_path, "expected_revision": rev}
+        }));
+        if opened["ok"] != true {
+            return Err(format!("project.open failed: {opened}").into());
+        }
+        let board = s.engine().project().clone();
+        let top = capture_snapshot_png(
+            &board,
+            SnapshotViewMode::Realistic3d,
+            SnapshotCameraPreset::Top,
+            1280,
+            960,
+        )?;
+        std::fs::write(dir.join("wave-b-board-top.png"), top)?;
+        let iso = capture_snapshot_png(
+            &board,
+            SnapshotViewMode::Realistic3d,
+            SnapshotCameraPreset::Iso,
+            1280,
+            960,
+        )?;
+        std::fs::write(dir.join("wave-b-board-iso.png"), iso)?;
+    }
+
+    // 2. Render close-up isometric & top views of hero presets from all 4 Wave B generators.
+    let shipped = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let cases: [(&str, &str, f64); 10] = [
+        ("barrel-jack", "barrel-jack-pj102ah", 26.0),
+        ("barrel-jack", "barrel-jack-pj063ah", 24.0),
+        ("barrel-jack", "barrel-jack-smd-2p1", 26.0),
+        ("sma-coax", "sma-edge-launch-std", 22.0),
+        ("sma-coax", "sma-vertical-tht", 20.0),
+        ("usb-micro-b", "usb-micro-b-hybrid", 14.0),
+        ("usb-micro-b", "usb-micro-b-smd", 14.0),
+        ("rj45", "rj45-shielded-8p8c", 32.0),
+        ("rj45", "rj45-magjack-led", 36.0),
+        ("rj45", "rj45-unshielded-8p8c", 32.0),
+    ];
+    let mut gpu = Gpu::new().ok_or("no GPU adapter available")?;
+    for (generator, preset, dist) in cases {
+        let mut session =
+            sparksmith_automation::Session::fixture(sparksmith_core::Engine::default());
+        session.set_shipped(sparksmith_io::shipped::ShippedLibrary::at(&shipped)?);
+        let rev = session.engine().revision();
+        let _ = session.dispatch(serde_json::json!({
+            "command": "project.apply",
+            "params": {
+                "expected_revision": rev,
+                "operation": {
+                    "editor": "Layout",
+                    "operation": {
+                        "command": "layout.set_board_size",
+                        "params": {"size": [34.0, 34.0]}
+                    }
+                }
+            }
+        }));
+        let rev = session.engine().revision();
+        let made = session.dispatch(serde_json::json!({
+            "command": "library.generate_part",
+            "params": {
+                "generator": generator,
+                "scope": "component",
+                "preset": preset,
+                "params": {},
+                "expected_revision": rev
+            }
+        }));
+        if made["ok"] != true {
+            return Err(format!("{preset}: {made}").into());
+        }
+        let lib = &session.engine().project().library;
+        let comp = lib.components.last().ok_or("no comp")?;
+        let sym = lib.symbols.last().ok_or("no sym")?;
+        let fp = lib.footprints.last().ok_or("no fp")?;
+        let bind = lib.bindings.last().ok_or("no bind")?;
+        let rev = session.engine().revision();
+        let placed = session.dispatch(serde_json::json!({
+            "command": "project.apply",
+            "params": {
+                "expected_revision": rev,
+                "operation": {
+                    "editor": "Instance",
+                    "operation": {
+                        "command": "component.place",
+                        "params": {
+                            "component": {"id": comp.id, "revision": comp.revision},
+                            "designator": "J1",
+                            "properties": [],
+                            "representation": sym.id,
+                            "unit": 1,
+                            "position": [20.0, 20.0],
+                            "physical": {"binding": bind.id, "footprint": fp.id}
+                        }
+                    }
+                }
+            }
+        }));
+        let inst = placed["result"]["outcome"]["instance"].clone();
+        let rev = session.engine().revision();
+        let _ = session.dispatch(serde_json::json!({
+            "command": "project.apply",
+            "params": {
+                "expected_revision": rev,
+                "operation": {
+                    "editor": "Layout",
+                    "operation": {
+                        "command": "layout.place",
+                        "params": {
+                            "instance": inst,
+                            "position": [17.0, 17.0],
+                            "rotation_deg": 0.0,
+                            "layer": "Top"
+                        }
+                    }
+                }
+            }
+        }));
+        let project = session.engine().project().clone();
+        let mut v = viewport(&project)?;
+        let at = centre(&v, BodyKind::ModelBody)
+            .or_else(|| centre(&v, BodyKind::ModelLead))
+            .ok_or("no model body")?;
+        let (w, h) = (1280, 960);
+        // Front-quarter isometric (shows recessed bore/barrel/tongue/LEDs!) + top view.
+        for (suffix, yaw, pitch) in [("iso", -35.0, 32.0), ("top", 0.0, 89.0)] {
+            aim(&mut v, Vec3::new(at.x, at.y, at.z * 0.55), dist, yaw, pitch);
+            let rgba = gpu.draw(&mut v, w, h, 2.0).ok_or("no render")?;
+            let png = sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
+                .ok_or("png encode failed")?;
+            std::fs::write(dir.join(format!("{preset}-{suffix}.png")), png)?;
+        }
+    }
+    Ok(())
+}

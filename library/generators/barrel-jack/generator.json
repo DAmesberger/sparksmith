@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "module": {
+    "file": "barrel-jack.wasm",
+    "sha256": "5c1e37cba7556a82c1d47b6b82671a119af881841fff486ac8c686a29a125eb3"
+  },
+  "name": "barrel-jack",
+  "parts": [
+    {
+      "file": "parts/barrel-jack-smd.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`; the barrel-jack generator gives every value. Proportions follow standard 2.1 x 5.5 mm SMD DC power jack outlines. No vendor CAD, image or EDA library data copied.",
+      "sha256": "e61d3dcefcc8459be1478805f75c8a5bc09f5eead4f3779aca3a4393807d1837",
+      "title": "DC barrel jack, SMD 3-pin"
+    },
+    {
+      "file": "parts/barrel-jack-tht.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at the Same Sky/CUI PJ-102AH starter row); the barrel-jack generator gives every value. Proportions follow Same Sky's public PJ-102AH datasheet (page 2, mechanical drawing and recommended PCB layout). No vendor CAD, image or EDA library data copied.",
+      "sha256": "cb59e047288e023696858124912dc7d39a4b5b3fc208da217413c9411ea016a2",
+      "title": "DC barrel jack, THT 3-pin"
+    },
+    {
+      "file": "parts/barrel-jack-tht-shielded.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at the Same Sky/CUI PJ-063AH starter row); the barrel-jack generator gives every value. Proportions follow Same Sky's public PJ-063AH datasheet (page 2, mechanical drawing and recommended PCB layout). No vendor CAD, image or EDA library data copied.",
+      "sha256": "5715f261588015c5d060073debab7831b68a6fa18e0baca0280b65bbb9e5401d",
+      "title": "DC barrel jack, shielded THT"
+    }
+  ]
+}
