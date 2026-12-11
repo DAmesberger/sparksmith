@@ -787,3 +787,86 @@ fn a_tie_is_made_with_the_lands_its_form_has_or_refused() -> TestResult {
     assert_eq!(component.definition.ties.len(), 1);
     Ok(())
 }
+
+/// Regression test for the `tabbed` `marking_pin1_dot` Y-flip bug:
+/// On SOT-23-5, SOT-23-6, and SOT-223 (with `marking_pin1_dot = true`),
+/// electrical Pad 1 sits in `(-x, -y)`. The laser Pin-1 dot MUST sit in
+/// `(-x, -y)` over Pad 1 (matching the silkscreen Pin-1 marker) — NOT `(-x, +y)`
+/// over Pad 5/6 — and `check-bodies` must report `PinOne::Agrees`.
+#[test]
+fn tabbed_marking_pin1_dot_sits_over_pad_1_not_opposite_y_corner() -> TestResult {
+    use sparksmith_core::layout::bodies::{self, PinOne};
+    use sparksmith_core::library::marking::{LaidElement, PolarityMark};
+    let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+    for (preset, overrides) in [
+        ("tabbed-sot-23-5", json!({"marking_pin1_dot": true})),
+        ("tabbed-sot-23-6", json!({"marking_pin1_dot": true})),
+        ("tabbed-sot-223", json!({"marking_pin1_dot": true})),
+    ] {
+        let mut session = made("tabbed", preset, &overrides)?;
+        let (comp_id, comp_rev, sym_id, bind_id, fp_id) = {
+            let lib = &session.engine().project().library;
+            let comp = lib.components.first().ok_or("no component")?;
+            let sym = lib.symbols.first().ok_or("no symbol")?;
+            let bind = lib.bindings.first().ok_or("no binding")?;
+            let fp = lib.footprints.first().ok_or("no footprint")?;
+            (comp.id, comp.revision, sym.id, bind.id, fp.id)
+        };
+        let placed = call(
+            &mut session,
+            "component.place",
+            json!({
+                "component": {"id": comp_id, "revision": comp_rev},
+                "designator": "U1",
+                "properties": [],
+                "representation": sym_id,
+                "unit": 1,
+                "position": [60.0, 40.0],
+                "physical": {"binding": bind_id, "footprint": fp_id}
+            }),
+        );
+        assert_eq!(placed["ok"], true, "{preset}: component.place: {placed}");
+        let inst_id = session
+            .engine()
+            .project()
+            .instances
+            .last()
+            .ok_or("no instance")?
+            .id;
+        let on_board = call(
+            &mut session,
+            "layout.place",
+            json!({"instance": inst_id, "position": [25.0, 20.0], "rotation_deg": 0.0, "layer": "Top"}),
+        );
+        assert_eq!(on_board["ok"], true, "{preset}: layout.place: {on_board}");
+
+        let project = session.engine().project();
+        let laid = sparksmith_core::commands::instance_marking(project, inst_id)?
+            .ok_or("expected marking layout")?;
+        let dot_origin = laid
+            .elements
+            .iter()
+            .find_map(|e| match *e {
+                LaidElement::Polarity {
+                    mark: PolarityMark::Dot,
+                    origin,
+                    ..
+                } => Some(origin),
+                _ => None,
+            })
+            .ok_or("expected Pin-1 marking dot")?;
+        assert!(
+            dot_origin[0] < 0.0 && dot_origin[1] < 0.0,
+            "{preset}: Pin-1 marking dot must sit in (-x, -y) over Pad 1, got {dot_origin:?}"
+        );
+        let report = bodies::bodies(project);
+        let body = report
+            .parts
+            .iter()
+            .find(|b| b.instance == inst_id)
+            .ok_or("expected placed body")?;
+        assert_eq!(body.off_pads, 0, "{preset}: {:?}", body.leads);
+        assert_eq!(body.pin_one, PinOne::Agrees, "{preset}: {:?}", body.pin_one);
+    }
+    Ok(())
+}

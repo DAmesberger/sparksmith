@@ -70,8 +70,18 @@ fn width(text: &str, height: f64) -> f64 {
 /// The flow rectangle: [x0, x1, y0, y1].
 type Rect = [f64; 4];
 
+/// Default Pin-1 corner in chart coordinates: `-x, -y` (IPC-7351B / JEDEC
+/// counter-clockwise leaded packages such as SOT-23, SOIC, QFP, QFN, DIP).
+const DEFAULT_PIN1_CORNER: [f64; 2] = [-1.0, -1.0];
+
 /// A polarity mark's size and centre.
-fn polarity(mark: PolarityMark, at: Anchor, area: [f64; 2], margin: f64) -> ([f64; 2], [f64; 2]) {
+fn polarity(
+    mark: PolarityMark,
+    at: Anchor,
+    area: [f64; 2],
+    margin: f64,
+    pin1_corner: [f64; 2],
+) -> ([f64; 2], [f64; 2]) {
     let [w, h] = area;
     let size = match mark {
         PolarityMark::Dot => {
@@ -87,11 +97,15 @@ fn polarity(mark: PolarityMark, at: Anchor, area: [f64; 2], margin: f64) -> ([f6
     } else {
         margin
     };
+    let [sx, sy] = pin1_corner;
     let start = -w / 2.0 + inset + size[0] / 2.0;
+    let pin1_x = sx * (w / 2.0 - inset - size[0] / 2.0);
+    let pin1_y = sy * (h / 2.0 - margin - size[1] / 2.0);
     let centre = match (mark, at) {
         (_, Anchor::Centre) => [0.0, 0.0],
-        (PolarityMark::Dot, Anchor::Pin1Corner) => [start, h / 2.0 - margin - size[1] / 2.0],
-        (_, Anchor::Pin1Corner | Anchor::Start) => [start, 0.0],
+        (PolarityMark::Dot, Anchor::Pin1Corner) => [pin1_x, pin1_y],
+        (_, Anchor::Pin1Corner) => [pin1_x, 0.0],
+        (_, Anchor::Start) => [start, 0.0],
         (_, Anchor::End) => [-start, 0.0],
     };
     (size, centre)
@@ -103,8 +117,15 @@ fn shrink(rect: &mut Rect, at: Anchor, origin: [f64; 2], size: [f64; 2], margin:
     match at {
         Anchor::Centre => {}
         Anchor::End => rect[1] = rect[1].min(origin[0] - size[0] / 2.0 - margin),
-        Anchor::Start | Anchor::Pin1Corner => {
+        Anchor::Start => {
             rect[0] = rect[0].max(origin[0] + size[0] / 2.0 + margin);
+        }
+        Anchor::Pin1Corner => {
+            if origin[0] >= 0.0 {
+                rect[1] = rect[1].min(origin[0] - size[0] / 2.0 - margin);
+            } else {
+                rect[0] = rect[0].max(origin[0] + size[0] / 2.0 + margin);
+            }
         }
     }
 }
@@ -250,7 +271,13 @@ fn stripe_element(
             }
         }
         Chart::Wrap { along_u: true, .. } | Chart::Flat => {
-            let (size, origin) = polarity(PolarityMark::Stripe, Anchor::End, area, margin);
+            let (size, origin) = polarity(
+                PolarityMark::Stripe,
+                Anchor::End,
+                area,
+                margin,
+                DEFAULT_PIN1_CORNER,
+            );
             rect[1] = rect[1].min(origin[0] - size[0] / 2.0 - margin);
             out.elements.push(LaidElement::Polarity {
                 mark: PolarityMark::Stripe,
@@ -261,11 +288,21 @@ fn stripe_element(
     }
 }
 
-fn anchored(at: Anchor, size: [f64; 2], area: [f64; 2], margin: f64) -> [f64; 2] {
+fn anchored(
+    at: Anchor,
+    size: [f64; 2],
+    area: [f64; 2],
+    margin: f64,
+    pin1_corner: [f64; 2],
+) -> [f64; 2] {
+    let [sx, sy] = pin1_corner;
     let x = -area[0] / 2.0 + margin + size[0] / 2.0;
     match at {
         Anchor::Centre => [0.0, 0.0],
-        Anchor::Pin1Corner => [x, area[1] / 2.0 - margin - size[1] / 2.0],
+        Anchor::Pin1Corner => [
+            sx * (area[0] / 2.0 - margin - size[0] / 2.0),
+            sy * (area[1] / 2.0 - margin - size[1] / 2.0),
+        ],
         Anchor::Start => [x, 0.0],
         Anchor::End => [-x, 0.0],
     }
@@ -446,18 +483,16 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
         h / 2.0 - margin,
     ];
 
+    let pin1_corner = cx.inputs.pin1_corner.unwrap_or(DEFAULT_PIN1_CORNER);
+
     // Marks that take room first: polarity at the ends.
     for item in &spec.items {
         if let MarkingItem::Polarity { mark, at } = *item {
-            let (size, origin) = polarity(mark, at, area, margin);
+            let (size, origin) = polarity(mark, at, area, margin, pin1_corner);
             let shrinks =
                 at != Anchor::Centre && !(mark == PolarityMark::Dot && at == Anchor::Pin1Corner);
             if shrinks {
-                if at == Anchor::End {
-                    rect[1] = rect[1].min(origin[0] - size[0] / 2.0 - margin);
-                } else {
-                    rect[0] = rect[0].max(origin[0] + size[0] / 2.0 + margin);
-                }
+                shrink(&mut rect, at, origin, size, margin);
             }
             out.elements.push(LaidElement::Polarity {
                 mark,
@@ -498,7 +533,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
                     if boxed[0] > w || boxed[1] > h {
                         cx.does_not_fit("The 2D code with its quiet zone");
                     } else {
-                        let origin = anchored(*anchor, boxed, area, 0.0);
+                        let origin = anchored(*anchor, boxed, area, 0.0, pin1_corner);
                         shrink(&mut rect, *anchor, origin, boxed, margin);
                         out.elements.push(LaidElement::Matrix {
                             symbol,
@@ -527,7 +562,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
                 if size_mm[0] > w - 2.0 * margin || size_mm[1] > h - 2.0 * margin {
                     cx.does_not_fit("The artwork");
                 } else {
-                    let origin = anchored(*anchor, size_mm, area, margin);
+                    let origin = anchored(*anchor, size_mm, area, margin, pin1_corner);
                     shrink(&mut rect, *anchor, origin, size_mm, margin);
                     out.elements.push(LaidElement::Artwork {
                         svg: *svg,

@@ -1,0 +1,222 @@
+//! Headless offscreen PNG snapshot renderer for Sparksmith projects.
+//!
+//! Renders the evaluated 3D PCB model (laminate, copper tracks/pads/pours,
+//! soldermask, silkscreen, 3D component bodies, and vector top markings)
+//! natively via `solidcraft_viewport`'s 2× supersampled CPU rasterizer.
+//! Requires no GPU, Vulkan ICD, X11/Wayland display server, or Xvfb — works
+//! identically in minimal sandboxes, CI containers, Parts Factory harnesses,
+//! headless `sparksmith stdio --operator`, and `sparksmith render`.
+use crate::geom::{Aabb3, Vec3, srgb};
+use crate::material::BodyKind;
+use crate::{Error, Result};
+use base64::Engine as _;
+use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
+use sparksmith_core::{CopperLayer, Project};
+
+/// Minimum and maximum snapshot dimensions supported by the headless renderer.
+pub const MIN_PX: u32 = 64;
+pub const MAX_PX: u32 = 2048;
+
+/// Rendering mode for headless offscreen snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotMode {
+    /// Full realistic 3D board, soldermask, silkscreen, 3D bodies & markings.
+    #[default]
+    ThreeD,
+    /// Top-copper layout view with top soldermask hidden so tracks, pads and
+    /// pours read crisply.
+    Layout,
+    /// Translucent X-ray floorplan view exposing inner copper, via barrels,
+    /// block borders and routing corridors.
+    Floorplan,
+}
+
+/// Camera viewpoint preset for headless offscreen snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotCamera {
+    #[default]
+    Iso,
+    Top,
+    Bottom,
+}
+
+fn surface_rgb(surface: solidcraft_viewport::surface::OpaqueSurface) -> Rgb {
+    let b = surface.base_color();
+    Rgb(srgb::encode8(b.x), srgb::encode8(b.y), srgb::encode8(b.z))
+}
+
+/// Render a crisp 2× supersampled offscreen PNG snapshot of `project`.
+pub fn render_project_png(
+    project: &Project,
+    mode: SnapshotMode,
+    camera: SnapshotCamera,
+    width_px: u32,
+    height_px: u32,
+) -> Result<Vec<u8>> {
+    let w = width_px.clamp(MIN_PX, MAX_PX);
+    let h = height_px.clamp(MIN_PX, MAX_PX);
+
+    let model = crate::project::build(project)?;
+    let mut markings = crate::marking::board::BoardMarkings::default();
+    let decals = markings.decals(project, &model.geometry, &model.sources);
+
+    let mut scene = Scene {
+        background: Some((Rgb(236, 240, 245), Rgb(205, 212, 222))),
+        ..Scene::default()
+    };
+
+    let mut bounds = Aabb3::EMPTY;
+    let mut top_z = 0.0_f64;
+
+    for g in model.geometry.iter().chain(&decals) {
+        if g.mesh.triangles.is_empty() {
+            continue;
+        }
+        let skip = match mode {
+            SnapshotMode::Layout => {
+                matches!(g.kind, BodyKind::MaskTop)
+                    || (g.kind == BodyKind::MaskCap && g.layer == Some(CopperLayer::Top))
+            }
+            SnapshotMode::ThreeD | SnapshotMode::Floorplan => false,
+        };
+        if skip {
+            continue;
+        }
+
+        let opacity = match mode {
+            SnapshotMode::Floorplan
+                if matches!(
+                    g.kind,
+                    BodyKind::Substrate
+                        | BodyKind::OpenLaminate
+                        | BodyKind::MaskTop
+                        | BodyKind::MaskBottom
+                        | BodyKind::MaskCap
+                ) =>
+            {
+                0.22_f32
+            }
+            _ => 1.0_f32,
+        };
+
+        bounds.add(Vec3::new(g.min[0], g.min[1], g.min[2]));
+        bounds.add(Vec3::new(g.max[0], g.max[1], g.max[2]));
+        top_z = top_z.max(g.max[2]);
+
+        let mesh = g.world_mesh();
+        let color = surface_rgb(g.surface);
+        let mut sm = SceneMesh::solid(mesh, color);
+        sm.finish = Some(g.surface);
+        sm.opacity = opacity;
+        scene.meshes.push(sm);
+    }
+
+    if mode == SnapshotMode::Floorplan {
+        let overlay_z = top_z + 0.15;
+        // Overlay block boundaries in crisp teal.
+        for (_, ring) in sparksmith_core::layout::blocks::borders(project) {
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut pts: Vec<Vec3> = ring
+                .iter()
+                .map(|p| Vec3::new(p[0], p[1], overlay_z))
+                .collect();
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            scene.lines.push(SceneLine {
+                points: pts,
+                color: Rgb(22, 163, 148),
+                alpha: 0.95,
+                width: 2.0,
+                on_top: true,
+                motion_slot: 0,
+            });
+        }
+        // Overlay floorplan routing corridors in amber.
+        for layer_map in &project.floorplan.layers {
+            for corr in &layer_map.corridors {
+                if corr.spine.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<Vec3> = corr
+                    .spine
+                    .iter()
+                    .map(|p| {
+                        let [x, y] = p.to_mm_f64();
+                        Vec3::new(x, y, overlay_z + 0.05)
+                    })
+                    .collect();
+                scene.lines.push(SceneLine {
+                    points: pts,
+                    color: Rgb(217, 119, 6),
+                    alpha: 0.95,
+                    width: 2.5,
+                    on_top: true,
+                    motion_slot: 0,
+                });
+            }
+        }
+    }
+
+    if bounds.is_empty() {
+        // Fallback to the board outline bounds so empty boards still frame cleanly.
+        let bb = project.board().bounds();
+        bounds.add(Vec3::new(bb.min[0], bb.min[1], -0.8));
+        bounds.add(Vec3::new(bb.max[0], bb.max[1], 0.8));
+    }
+
+    let view_bounds = crate::render::view_bounds(&bounds);
+    scene.radius = bounds.diagonal().max(10.0) * 2.0;
+
+    let mut cam = Camera::default();
+    cam.set_view(match camera {
+        SnapshotCamera::Iso => StandardView::Iso,
+        SnapshotCamera::Top => StandardView::Top,
+        SnapshotCamera::Bottom => StandardView::Bottom,
+    });
+    let aspect = f64::from(w) / f64::from(h);
+    cam.fit_aspect(&view_bounds, aspect);
+
+    solidcraft_viewport::render_png(&scene, &cam, w as usize, h as usize)
+        .ok_or_else(|| Error::Invalid("headless snapshot PNG encoding failed".into()))
+}
+
+/// Render a PNG snapshot of `project` and return it as standard base64 text.
+pub fn render_project_png_base64(
+    project: &Project,
+    mode: SnapshotMode,
+    camera: SnapshotCamera,
+    width_px: u32,
+    height_px: u32,
+) -> Result<String> {
+    let png = render_project_png(project, mode, camera, width_px, height_px)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_snapshot_renders_valid_png_for_3d_layout_and_floorplan()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let engine = sparksmith_core::Engine::demo()?;
+        let project = engine.project();
+        for (mode, cam) in [
+            (SnapshotMode::ThreeD, SnapshotCamera::Iso),
+            (SnapshotMode::Layout, SnapshotCamera::Top),
+            (SnapshotMode::Floorplan, SnapshotCamera::Top),
+        ] {
+            let png = render_project_png(project, mode, cam, 320, 240)?;
+            assert!(
+                png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "expected valid PNG header for {mode:?}/{cam:?}"
+            );
+            assert!(png.len() > 500, "expected non-trivial PNG for {mode:?}");
+        }
+        Ok(())
+    }
+}

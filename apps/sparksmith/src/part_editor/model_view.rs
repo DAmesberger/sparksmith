@@ -103,6 +103,15 @@ impl PartEditor {
             return;
         }
         let library = &engine.project().library;
+        let mut inputs = inputs;
+        if inputs.pin1_corner.is_none() {
+            inputs.pin1_corner = sparksmith_core::library::marking::package_pin1_corner(
+                library,
+                &package,
+                spec.area,
+                &spec.placement,
+            );
+        }
         type Regions = Vec<(MarkingSpec, Option<([f64; 2], Chart)>)>;
         let regions: Regions = spec
             .all()

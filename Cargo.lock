@@ -11054,6 +11054,7 @@ dependencies = [
  "sparksmith-update",
  "syn 2.0.119",
  "tempfile",
+ "toml 1.1.8+spec-1.1.0",
  "zip",
 ]
 

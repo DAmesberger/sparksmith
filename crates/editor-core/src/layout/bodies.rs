@@ -148,6 +148,7 @@ pub fn placed_body(
     let pads: Vec<_> = footprint.pads.iter().filter(|p| copper(p.kind)).collect();
     let mut leads = Vec::with_capacity(package.leads.len());
     let mut first = None;
+    let mut pad1_pos: Option<Point> = None;
     for lead in &package.leads {
         let [x, y] = lead.contact.to_mm_f64();
         let at = to_board.apply([x, y, 0.0]);
@@ -168,7 +169,10 @@ pub fn placed_body(
                 distance(a.position(), local).total_cmp(&distance(b.position(), local))
             });
             first = Some(match (best, nearest) {
-                (Some(_), Some(n)) if n.terminal == Some(lead.terminal) => PinOne::Agrees,
+                (Some((_, pad1)), Some(n)) if n.terminal == Some(lead.terminal) => {
+                    pad1_pos = Some(pad1.position());
+                    PinOne::Agrees
+                }
                 (Some(_), Some(n)) => PinOne::Disagrees {
                     nearest: n.number.clone(),
                 },
@@ -181,6 +185,14 @@ pub fn placed_body(
             miss_mm: best.map(|(m, _)| m),
             off_centre_mm: best.map(|(_, p)| distance(p.position(), local)),
         });
+    }
+    if first == Some(PinOne::Agrees)
+        && let Some(pad1) = pad1_pos
+        && let Some(disagree) = marking_pin1_dot_disagreement(
+            project, placement, package, &pads, pad1, &to_board, &back,
+        )
+    {
+        first = Some(disagree);
     }
     leads.sort_by(|a, b| {
         b.miss_mm
@@ -242,6 +254,153 @@ fn up(placement: &Placement) -> f64 {
 
 fn distance(a: Point, b: Point) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// If `placement` carries a Pin-1 marking dot (`Anchor::Pin1Corner`) on a
+/// planar top surface, verify its quadrant in footprint coordinates agrees with
+/// electrical `pad1`. Returns `Some(PinOne::Disagrees { nearest })` if the
+/// marking dot sits in the wrong quadrant (e.g. a Y-flip over Pad 5/6 on
+/// SOT-23-5/6).
+fn marking_pin1_dot_disagreement(
+    project: &Project,
+    placement: &Placement,
+    package: &PackageDefinition,
+    pads: &[&crate::library::Pad],
+    pad1: Point,
+    to_board: &crate::geometry::Transform3,
+    back: &crate::geometry::Transform2,
+) -> Option<PinOne> {
+    use crate::library::marking::{
+        self, Anchor, InstanceMarking, LaidElement, MarkingItem, PolarityMark,
+    };
+    if pads.len() < 2 {
+        return None;
+    }
+    let inst = project.instance(placement.instance)?;
+    let fitted = instances::variants::fitted(project, inst);
+    let component = project.library.component(fitted.component)?;
+    let part = fitted.part.and_then(|p| project.library.part(p));
+    let sub_marking;
+    let inst_marking = if fitted.substituted {
+        sub_marking = InstanceMarking {
+            replace: None,
+            ..inst.marking.clone()
+        };
+        &sub_marking
+    } else {
+        &inst.marking
+    };
+    let spec = marking::effective(
+        inst_marking,
+        part.and_then(|p| p.definition.top_mark.as_deref()),
+        component.definition.marking.as_deref(),
+    )?;
+    let laid = crate::commands::instance_marking(project, placement.instance)
+        .ok()
+        .flatten()?;
+
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm3 = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let l = dot3(v, v).sqrt();
+        (l.is_finite() && l > 1e-9).then_some([v[0] / l, v[1] / l, v[2] / l])
+    };
+
+    for (s, l) in spec.all().zip(laid.all()) {
+        let pin1_dot_indices: Vec<usize> = s
+            .items
+            .iter()
+            .filter_map(|item| match *item {
+                MarkingItem::Polarity { mark, at } => Some((mark, at)),
+                _ => None,
+            })
+            .enumerate()
+            .filter_map(|(idx, (mark, at))| {
+                (mark == PolarityMark::Dot && at == Anchor::Pin1Corner).then_some(idx)
+            })
+            .collect();
+        if pin1_dot_indices.is_empty() {
+            continue;
+        }
+        let Some(plane) = marking::surface_plane(&project.library, package, s.area, &s.placement)
+        else {
+            continue;
+        };
+        let Some(n) = norm3(plane.normal) else {
+            continue;
+        };
+        let u_proj = [
+            plane.u_axis[0] - n[0] * dot3(plane.u_axis, n),
+            plane.u_axis[1] - n[1] * dot3(plane.u_axis, n),
+            plane.u_axis[2] - n[2] * dot3(plane.u_axis, n),
+        ];
+        let Some(u) = norm3(u_proj) else {
+            continue;
+        };
+        let v = cross3(n, u);
+        let plane_origin = plane.origin();
+        // Compare dot and Pad 1 quadrants about the marking plane's own centre
+        // in footprint coordinates (invariant under unequal-side lead counts
+        // such as SOT-23-5 and SOT-223).
+        let center_world = to_board.apply(plane_origin);
+        let center_local = back.apply([center_world[0], center_world[1]]);
+        let pad1_rel = [pad1[0] - center_local[0], pad1[1] - center_local[1]];
+
+        for (pol_idx, elem) in l
+            .elements
+            .iter()
+            .filter(|e| matches!(e, LaidElement::Polarity { .. }))
+            .enumerate()
+        {
+            if !pin1_dot_indices.contains(&pol_idx) {
+                continue;
+            }
+            let LaidElement::Polarity {
+                mark: PolarityMark::Dot,
+                origin,
+                ..
+            } = *elem
+            else {
+                continue;
+            };
+            let [cu, cv] = l.placement.apply(origin);
+            let dot_model = [
+                plane_origin[0] + u[0] * cu + v[0] * cv,
+                plane_origin[1] + u[1] * cu + v[1] * cv,
+                plane_origin[2] + u[2] * cu + v[2] * cv,
+            ];
+            let dot_world = to_board.apply(dot_model);
+            let dot_local = back.apply([dot_world[0], dot_world[1]]);
+            let dot_rel = [
+                dot_local[0] - center_local[0],
+                dot_local[1] - center_local[1],
+            ];
+            let x_mismatch = pad1_rel[0].abs() > 1e-3
+                && dot_rel[0].abs() > 1e-3
+                && pad1_rel[0] * dot_rel[0] < 0.0;
+            let y_mismatch = pad1_rel[1].abs() > 1e-3
+                && dot_rel[1].abs() > 1e-3
+                && pad1_rel[1] * dot_rel[1] < 0.0;
+            if x_mismatch || y_mismatch {
+                let nearest = pads
+                    .iter()
+                    .min_by(|a, b| {
+                        distance(a.position(), dot_local)
+                            .total_cmp(&distance(b.position(), dot_local))
+                    })
+                    .map(|p| p.number.clone())
+                    .unwrap_or_else(|| "marking_dot".into());
+                return Some(PinOne::Disagrees { nearest });
+            }
+        }
+    }
+    None
 }
 
 /// Every placed body of `project` against its pads.
@@ -481,6 +640,104 @@ mod tests {
             place(&mut project, r1, 0.0, layer)?;
             assert!(r1_body(&project)?.off_pads > 0, "{layer:?}");
         }
+        Ok(())
+    }
+
+    /// A Pin-1 marking dot (`Anchor::Pin1Corner`) agrees when it sits in Pad 1's
+    /// quadrant (`-x, -y` on SOT-23-5 / asymmetric parts), and `check-bodies`
+    /// flags `PinOne::Disagrees` if the dot is shifted into the opposite Y
+    /// quadrant (catching Y-flip regressions automatically).
+    #[test]
+    fn pin_one_marking_dot_quadrant_agrees_with_pad_1_and_catches_y_flip() -> Result<()> {
+        use crate::library::marking::{
+            Anchor, MarkingItem, MarkingSpec, Placement as MarkPlacement, PolarityMark,
+        };
+        let (mut project, r1) = asymmetric(&ModelPlacement::default())?;
+        // Place pad 1 at (-0.8, -0.7) and pad 2 at (+0.8, +0.7) so pad 1 is
+        // cleanly in the (-x, -y) quadrant (like SOT-23-5/6).
+        let inst = project.instance(r1).ok_or_else(|| missing("R1"))?.clone();
+        let physical = instances::resolve(&project.library, &inst)?
+            .physical
+            .ok_or_else(|| missing("R1 physical"))?;
+        let (fp_id, pkg_id, comp_id) = (
+            physical.footprint.id,
+            physical.package.id,
+            inst.component.id,
+        );
+        for f in project.library.footprints.iter_mut() {
+            if f.id == fp_id {
+                f.definition.pads[0].position = PointNm::from_mm_f64_rounded([-0.8, -0.7])?;
+                f.definition.pads[1].position = PointNm::from_mm_f64_rounded([0.8, 0.7])?;
+            }
+        }
+        let fp = project
+            .library
+            .footprints
+            .iter()
+            .find(|f| f.id == fp_id)
+            .map(|f| f.definition.clone())
+            .ok_or_else(|| missing("fp"))?;
+        for p in project.library.packages.iter_mut() {
+            if p.id == pkg_id {
+                p.definition.leads = fp
+                    .pads
+                    .iter()
+                    .filter_map(|pad| {
+                        let c = crate::library::package_fit::to_datum(&fp.datum, pad.position());
+                        Some((pad.terminal?, c))
+                    })
+                    .map(|(terminal, c)| {
+                        Ok(PackageLead {
+                            terminal,
+                            contact: PointNm::from_mm_f64_rounded(c)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+            }
+        }
+        // Attach a Pin-1 dot marking to the component.
+        for c in project.library.components.iter_mut() {
+            if c.id == comp_id {
+                c.definition.marking = Some(Box::new(MarkingSpec {
+                    items: vec![MarkingItem::Polarity {
+                        mark: PolarityMark::Dot,
+                        at: Anchor::Pin1Corner,
+                    }],
+                    ..MarkingSpec::default()
+                }));
+            }
+        }
+        // Default layout places the dot in (-x, -y) matching Pad 1 on both sides & rotations.
+        for layer in [Layer::Top, Layer::Bottom] {
+            for rot in [0.0, 90.0, 180.0, 270.0] {
+                place(&mut project, r1, rot, layer)?;
+                let body = r1_body(&project)?;
+                assert_eq!(body.pin_one, PinOne::Agrees, "{layer:?} {rot}°");
+            }
+        }
+        // Sabotage: shift the marking dot into +y (simulating a Y-flip over Pad 2).
+        for c in project.library.components.iter_mut() {
+            if c.id == comp_id {
+                c.definition.marking = Some(Box::new(MarkingSpec {
+                    items: vec![MarkingItem::Polarity {
+                        mark: PolarityMark::Dot,
+                        at: Anchor::Pin1Corner,
+                    }],
+                    placement: MarkPlacement {
+                        offset: PointNm::from_mm_f64_rounded([0.0, 1.4])?,
+                        ..MarkPlacement::default()
+                    },
+                    ..MarkingSpec::default()
+                }));
+            }
+        }
+        place(&mut project, r1, 0.0, Layer::Top)?;
+        let bad = r1_body(&project)?;
+        assert!(
+            matches!(bad.pin_one, PinOne::Disagrees { .. }),
+            "expected Y-flipped Pin-1 marking dot to disagree, got {:?}",
+            bad.pin_one
+        );
         Ok(())
     }
 }

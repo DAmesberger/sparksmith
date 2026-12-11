@@ -11,6 +11,7 @@ mod part;
 mod pinout;
 mod plugin;
 mod plugin_bench;
+mod render;
 mod replay;
 mod review_diff;
 mod run_inspect;
@@ -102,6 +103,7 @@ fn usage() -> String {
         part::USAGE,
         plugin::USAGE,
         plugin_bench::USAGE,
+        render::USAGE,
         replay::USAGE,
         run_inspect::USAGE,
         sync::USAGE,
@@ -466,6 +468,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "part" => part::run(rest),
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),
         [command, rest @ ..] if command == "plugin-bench" => plugin_bench::run(rest),
+        [command, rest @ ..] if command == "render" => render::run(rest),
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         [command, rest @ ..] if command == "run-inspect" => run_inspect::inspect(rest),
         [command, rest @ ..] if command == "run-faults" => run_inspect::faults(rest),
@@ -528,11 +531,12 @@ fn stdio(
     mut output: impl Write,
 ) -> Result<()> {
     let caller = policy.map_or(Caller::Operator, Caller::Model);
+    let mut render_host = render::HeadlessRenderHost;
     while let Some(line) = lines::next(&mut input, MAX_REQUEST)? {
         let reply = match line {
             lines::Line::Text(text) if text.trim().is_empty() => continue,
             lines::Line::Text(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(request) => session.respond(caller, request),
+                Ok(request) => session.respond_with_window(caller, Some(&mut render_host), request),
                 Err(error) => failure("malformed_request", &error.to_string()),
             },
             lines::Line::TooLarge => failure("limit_exceeded", "request exceeds 4 MiB"),

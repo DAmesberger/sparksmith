@@ -976,10 +976,7 @@ fn marked_preview(
 ) -> Result<Viewport, Box<dyn std::error::Error>> {
     use sparksmith_core::library::marking;
     let model = sparksmith_solidcraft::project::preview(package)?;
-    let region = |s: &marking::MarkingSpec| {
-        marking::surface_region(library, Some(package), s.area, &s.placement)
-    };
-    let layout = marking::layout_with(spec, inputs, &region)?;
+    let layout = marking::layout_on_package(library, Some(package), spec, inputs)?;
     for f in &layout.findings {
         eprintln!("marking finding: {}", f.message);
     }

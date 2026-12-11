@@ -17,6 +17,7 @@ sparksmith-kicad.workspace = true
 sparksmith-fabcheck = { workspace = true, features = ["reference"] }
 serde_json.workspace = true
 serde.workspace = true
+toml = "1"
 tempfile.workspace = true
 schemars.workspace = true
 sparksmith-generators.workspace = true

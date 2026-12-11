@@ -340,9 +340,17 @@ pub trait WindowHost {
         let _ = ask;
         Err(unavailable("assist.ask"))
     }
+    /// Whether this host represents an interactive GUI window (`true` by
+    /// default). Headless snapshot-only hosts override this to `false` so
+    /// window-only commands (`view.context`, `view.select`, `view.open`,
+    /// `assist.offer`, `assist.ask`) continue to answer `host.unavailable`
+    /// while `view.render_snapshot` succeeds offscreen.
+    fn has_window(&self) -> bool {
+        true
+    }
     /// Render an offscreen PNG snapshot of the requested workspace/view
     /// (`view.render_snapshot`). A host without offscreen snapshot support
-    /// (including headless CLI/CI hosts) answers `host.unavailable`.
+    /// answers `host.unavailable`.
     fn render_snapshot(
         &mut self,
         _engine: &Engine,
@@ -391,6 +399,9 @@ pub fn run(
     request: Request,
 ) -> Result<serde_json::Value, Box<Error>> {
     let window = window.ok_or_else(|| unavailable(entry))?;
+    if !matches!(request, Request::RenderSnapshot(_)) && !window.has_window() {
+        return Err(unavailable(entry));
+    }
     let value = match request {
         Request::Context => serde_json::to_value(window.context(engine)),
         Request::Select(params) => {
