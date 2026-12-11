@@ -100,6 +100,9 @@
               case "$CARGO_TARGET_DIR" in /*) dirs="$dirs$CARGO_TARGET_DIR:" ;; esac
               export SCCACHE_BASEDIRS="''${dirs%:}"
             fi
+            # A machine can force every build through its shared build slots by putting a
+            # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
+            if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
             echo "sparksmith: $(rustc --version); run cargo xtask ci"
           '';
         };
@@ -125,6 +128,9 @@
             export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
             export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
             export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            # A machine can force every build through its shared build slots by putting a
+            # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
+            if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
             echo "sparksmith: $(rustc --version) for ${windowsTarget}; run cargo xtask windows-check"
           '';
         };
@@ -151,6 +157,9 @@
             export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
             export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
             export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            # A machine can force every build through its shared build slots by putting a
+            # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
+            if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
             echo "sparksmith: $(rustc --version) for ${macosTarget}"
           '';
         };
