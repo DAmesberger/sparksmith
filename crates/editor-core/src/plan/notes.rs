@@ -11,6 +11,10 @@
 //!   profile fields (`FieldBasis::Declared` / `FieldBasis::Derived` only).
 //! - Notes inform only: they are never findings and never enter `project.issues`
 //!   or `fabrication.preflight`.
+use super::companion::{
+    DECOUPLING_NOTE_LIMIT_MM, derive_companion_links, distance_to_target_pin_or_center,
+    target_local_pins_mm,
+};
 use super::geometry::{
     loop_polygon_on_board, polygon_area_mm2, polyline_length_mm, segments_conflict,
 };
@@ -67,6 +71,7 @@ pub enum NoteKind {
     Length,
     VoltageDrop,
     Height,
+    Decoupling,
 }
 
 /// Evaluation verdict for one [`PlanNote`].
@@ -146,13 +151,26 @@ impl PlanNotesReport {
     }
 }
 
-/// Evaluate all 9 floorplan note categories (`docs/design/autorouter.md` §3.4).
+/// Evaluate all floorplan note categories (`docs/design/autorouter.md` §3.4)
+/// plus decoupling capacitor proximity notes.
 ///
-/// Returns an empty report when `project.floorplan` has no elements.
+/// Returns an empty report when `project.floorplan` has no elements and no
+/// placed/rough-positioned decoupling capacitors are present.
 pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
     let fp = &*project.floorplan;
+    let placements_by_instance: BTreeMap<Id, &Placement> =
+        project.placements.iter().map(|p| (p.instance, p)).collect();
+    let rough_by_instance: BTreeMap<Id, &RoughPosition> =
+        fp.rough_positions.iter().map(|r| (r.instance, r)).collect();
+
     if fp.is_empty() {
-        return PlanNotesReport::default();
+        let decap_notes =
+            eval_decoupling_notes(project, &placements_by_instance, &rough_by_instance);
+        return if decap_notes.is_empty() {
+            PlanNotesReport::default()
+        } else {
+            PlanNotesReport::from_notes(decap_notes)
+        };
     }
 
     let profiles = compute_net_profiles(project);
@@ -209,10 +227,6 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
     // 6 & 8: Power rail branch notes (current width & voltage drop), sorted by rail net id.
     let mut rails: Vec<&PowerRailPlan> = fp.power.iter().collect();
     rails.sort_by_key(|r| r.net);
-    let placements_by_instance: BTreeMap<Id, &Placement> =
-        project.placements.iter().map(|p| (p.instance, p)).collect();
-    let rough_by_instance: BTreeMap<Id, &RoughPosition> =
-        fp.rough_positions.iter().map(|r| (r.instance, r)).collect();
 
     for rail in &rails {
         let mut seen_branch_names: BTreeMap<&str, usize> = BTreeMap::new();
@@ -293,7 +307,120 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
         }
     }
 
+    // 10: Decoupling capacitor proximity check (tagged or inferred bypass caps
+    //     placed > 6.0 mm from their parent IC).
+    notes.extend(eval_decoupling_notes(
+        project,
+        &placements_by_instance,
+        &rough_by_instance,
+    ));
+
     PlanNotesReport::from_notes(notes)
+}
+
+fn eval_decoupling_notes(
+    project: &Project,
+    placements_by_instance: &BTreeMap<Id, &Placement>,
+    rough_by_instance: &BTreeMap<Id, &RoughPosition>,
+) -> Vec<PlanNote> {
+    let links = derive_companion_links(project);
+    let mut out = Vec::new();
+    for link in links {
+        if !link.is_decoupling_check(project) {
+            continue;
+        }
+        let cap_pose = if let Some(pl) = placements_by_instance.get(&link.instance) {
+            Some((pl.position, pl.layer))
+        } else {
+            rough_by_instance
+                .get(&link.instance)
+                .map(|r| (r.position.to_mm_f64(), r.side))
+        };
+        let target_pose = if let Some(pl) = placements_by_instance.get(&link.target_instance) {
+            Some((
+                pl.position,
+                crate::units::Angle::normalized((pl.rotation_deg * 1000.0).round() as i64),
+                pl.layer,
+            ))
+        } else {
+            rough_by_instance
+                .get(&link.target_instance)
+                .map(|r| (r.position.to_mm_f64(), r.rotation, r.side))
+        };
+        let (Some((cap_pos, cap_side)), Some((target_pos, target_rot, target_side))) =
+            (cap_pose, target_pose)
+        else {
+            continue;
+        };
+
+        let local_pins = target_local_pins_mm(
+            project,
+            link.target_instance,
+            link.pin_hint.as_deref(),
+            link.shared_net,
+        );
+        let dist_mm = distance_to_target_pin_or_center(
+            cap_pos,
+            target_pos,
+            target_rot,
+            target_side,
+            &local_pins,
+        );
+        let limit_mm = DECOUPLING_NOTE_LIMIT_MM;
+        let margin_mm = limit_mm - dist_mm;
+        let status = if dist_mm <= limit_mm + EPS_MM {
+            NoteStatus::Fits
+        } else {
+            NoteStatus::Short
+        };
+        let cap_des = project
+            .instance(link.instance)
+            .map_or("capacitor", |i| i.designator.as_str());
+        let target_des = project
+            .instance(link.target_instance)
+            .map_or("IC", |i| i.designator.as_str());
+        let pin_desc = if local_pins.is_empty() {
+            target_des.to_owned()
+        } else {
+            match link.pin_hint.as_deref() {
+                Some(h) if !h.trim().is_empty() => format!("{target_des} ({})", h.trim()),
+                _ => format!("{target_des} supply pin"),
+            }
+        };
+        let reason = if status == NoteStatus::Fits {
+            format!(
+                "{cap_des} sits {} from {pin_desc} (limit {}, {}; {}).",
+                fmt_mm(dist_mm),
+                fmt_mm(limit_mm),
+                fmt_signed_mm(margin_mm),
+                link.source,
+            )
+        } else {
+            format!(
+                "{cap_des} sits {} from {pin_desc}, exceeding the {} decoupling limit by {} ({}). Move {cap_des} beside {target_des} before routing.",
+                fmt_mm(dist_mm),
+                fmt_mm(limit_mm),
+                fmt_mm(dist_mm - limit_mm),
+                link.source,
+            )
+        };
+        out.push(PlanNote {
+            id: format!("decoupling:{}", link.instance),
+            kind: NoteKind::Decoupling,
+            status,
+            element_id: Some(link.instance),
+            layer: Some(CopperLayer::from(cap_side)),
+            title: format!("{cap_des} → {target_des} — decoupling proximity"),
+            need: Some(format!("<= {}", fmt_mm(limit_mm))),
+            have: Some(fmt_mm(dist_mm)),
+            margin: Some(fmt_signed_mm(margin_mm)),
+            need_value: Some(limit_mm),
+            have_value: Some((dist_mm * 1000.0).round() / 1000.0),
+            unit: Some("mm".into()),
+            reason,
+        });
+    }
+    out
 }
 
 /// Evaluate all floorplan notes plus an optional `L4` `"learned"` routability

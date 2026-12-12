@@ -309,6 +309,71 @@ pub fn designator_valid(designator: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Parse a companion target string such as `"U1"` or `"U1:VDD"` into
+/// `(designator, optional_pin)`.
+pub fn parse_companion_target(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    match trimmed.split_once(':') {
+        Some((des, pin)) => {
+            let des = des.trim();
+            let pin = pin.trim();
+            if !designator_valid(des) || !designator_valid(pin) {
+                return None;
+            }
+            Some((des, Some(pin)))
+        }
+        None => designator_valid(trimmed).then_some((trimmed, None)),
+    }
+}
+
+/// Validate and normalize an optional companion target for `self_designator`.
+pub fn normalize_companion_target(
+    self_designator: &str,
+    target: Option<String>,
+) -> Result<Option<String>> {
+    let Some(raw) = target else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some((des, pin)) = parse_companion_target(trimmed) else {
+        return Err(invalid(
+            "Companion target must be a designator such as U1 or U1:VDD without spaces.".into(),
+        ));
+    };
+    if des.eq_ignore_ascii_case(self_designator.trim()) {
+        return Err(invalid(format!(
+            "{self_designator} cannot be a companion of itself."
+        )));
+    }
+    Ok(Some(match pin {
+        Some(p) => format!("{des}:{p}"),
+        None => des.to_owned(),
+    }))
+}
+
+fn check_companion(self_designator: &str, target: Option<&str>) -> Result<()> {
+    let Some(raw) = target else {
+        return Ok(());
+    };
+    let Some((des, _)) = parse_companion_target(raw) else {
+        return Err(invalid(format!(
+            "{self_designator}: companion target must be a designator such as U1 or U1:VDD without spaces."
+        )));
+    };
+    if des.eq_ignore_ascii_case(self_designator.trim()) {
+        return Err(invalid(format!(
+            "{self_designator} cannot be a companion of itself."
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an instance's marking variables, bounds, spec and artwork
 /// references. Enforced both on `instance.set_marking` and on document load.
 pub(crate) fn check_marking(
@@ -425,6 +490,7 @@ fn check_with<'a>(
     check_properties(&project.library, component, instance)?;
     part::check_part(&project.library, instance)?;
     check_marking(&project.library, instance.id, name, &instance.marking)?;
+    check_companion(name, instance.companion_of.as_deref())?;
     let mut placed = BTreeSet::new();
     for occurrence in occurrences {
         if symbol.unit(occurrence.unit).is_none() {
@@ -892,6 +958,7 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
         population,
         bom_excluded: false,
         placement_excluded: false,
+        companion_of: None,
     });
     let sheet = request.sheet.unwrap_or_else(|| project.sheets.first());
     let position = request.position.unwrap_or(PointNm::ORIGIN);
@@ -973,6 +1040,7 @@ pub fn place_off_sheet(
         population,
         bom_excluded: false,
         placement_excluded: false,
+        companion_of: None,
     });
     check_instance(project, id)?;
     check_designators(project)?;
@@ -1107,8 +1175,57 @@ pub(crate) fn retarget(project: &mut Project, id: Id, target: Retarget) -> Resul
 
 /// Reannotate. Every identity stays; only the label changes.
 pub fn set_designator(project: &mut Project, id: Id, designator: String) -> Result<()> {
-    instance_mut(project, id)?.designator = designator;
-    check_designators(project)
+    let old = instance_mut(project, id)?.designator.clone();
+    instance_mut(project, id)?.designator = designator.clone();
+    check_designators(project)?;
+    // Keep any companion_of references pointing at `old` in sync with the rename.
+    if !old.eq_ignore_ascii_case(&designator) {
+        for other in &mut project.instances {
+            if other.id == id {
+                continue;
+            }
+            if let Some(raw) = other.companion_of.as_deref()
+                && let Some((des, pin)) = parse_companion_target(raw)
+                && des.eq_ignore_ascii_case(&old)
+            {
+                other.companion_of = Some(match pin {
+                    Some(p) => format!("{designator}:{p}"),
+                    None => designator.clone(),
+                });
+            }
+        }
+    }
+    let self_companion = project
+        .instance(id)
+        .and_then(|i| i.companion_of.as_deref())
+        .map(str::to_owned);
+    check_companion(&designator, self_companion.as_deref())
+}
+
+/// Tag an instance as a physical companion / decoupling part of another
+/// designator (e.g. `"U1"` or `"U1:VDD"`), or clear the tag with `None`.
+pub fn set_companion(project: &mut Project, id: Id, target: Option<String>) -> Result<()> {
+    let self_des = project
+        .instance(id)
+        .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?
+        .designator
+        .clone();
+    let normalized = normalize_companion_target(&self_des, target)?;
+    instance_mut(project, id)?.companion_of = normalized;
+    Ok(())
+}
+
+/// Whether `instance.set_companion` restates the instance's current companion tag.
+pub(crate) fn companion_restated(
+    project: &Project,
+    id: Id,
+    target: &Option<String>,
+) -> Result<bool> {
+    let inst = project
+        .instance(id)
+        .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?;
+    let normalized = normalize_companion_target(&inst.designator, target.clone())?;
+    Ok(inst.companion_of == normalized)
 }
 
 /// Apply up to 64 field edits to one instance's overrides as one batch.

@@ -49,6 +49,8 @@ pub struct UnitReport {
 pub struct InstanceReport {
     pub instance: Id,
     pub designator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
     pub component: ComponentRef,
     pub representation: SymbolRef,
     pub physical: Option<PhysicalReport>,
@@ -313,6 +315,7 @@ pub fn instance(project: &Project, id: Id) -> Result<InstanceReport> {
     Ok(InstanceReport {
         instance: id,
         designator: item.designator.clone(),
+        companion_of: item.companion_of.clone(),
         component: item.component,
         representation: SymbolRef::new(resolved.symbol.id, resolved.symbol.revision),
         physical: resolved.physical.map(|p| PhysicalReport {

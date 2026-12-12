@@ -144,6 +144,15 @@ pub enum InstanceCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<TextPlacement>,
     },
+    /// Tag an instance as a decoupling / companion part of another designator
+    /// (such as `"U1"` or `"U1:VDD"`), or clear the tag with `None`. Placement
+    /// pulls tagged companions tightly beside their target's matching pin.
+    #[serde(rename = "instance.set_companion")]
+    SetCompanion {
+        instance: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
 }
 
 /// Where `component.place_board_only` puts the new part on the board: the
@@ -175,6 +184,7 @@ declare_entries!(InstanceCommand in schematic {
     SetPinConfig "instance.set_pin_config" Edit "Set pin configuration",
     SetMarking "instance.set_marking" Edit "Set an instance marking",
     SetTextPlacement "instance.set_text_placement" Edit "Place designator text",
+    SetCompanion "instance.set_companion" Edit "Set a companion target" [since(5, 1)],
 });
 
 impl InstanceCommand {
@@ -187,6 +197,9 @@ impl InstanceCommand {
                 graphic,
                 placement,
             } => instances::text::restated(project, *instance, *graphic, *placement),
+            Self::SetCompanion { instance, target } => {
+                instances::companion_restated(project, *instance, target)
+            }
             _ => Ok(false),
         }
     }
@@ -339,6 +352,9 @@ pub(crate) fn apply_instance(project: &mut Project, command: InstanceCommand) ->
             graphic,
             placement,
         } => instances::text::set(project, instance, graphic, placement)?,
+        InstanceCommand::SetCompanion { instance, target } => {
+            instances::set_companion(project, instance, target)?
+        }
     }
     Ok(Outcome::None)
 }

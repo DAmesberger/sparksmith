@@ -236,7 +236,8 @@ impl Operation {
                 | InstanceCommand::SetPhysical { instance, .. }
                 | InstanceCommand::SetPinConfig { instance, .. }
                 | InstanceCommand::SetMarking { instance, .. }
-                | InstanceCommand::SetTextPlacement { instance, .. },
+                | InstanceCommand::SetTextPlacement { instance, .. }
+                | InstanceCommand::SetCompanion { instance, .. },
             ) => Some(*instance),
             Self::Instance(InstanceCommand::AssignPart { instances, .. })
             | Self::Variant(instances::variants::VariantCommand::SetPopulation {

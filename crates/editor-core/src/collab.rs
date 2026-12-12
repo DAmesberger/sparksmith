@@ -986,6 +986,13 @@ fn compute_instance_inverse(
                 designator: old.designator.clone(),
             })]
         }
+        InstanceCommand::SetCompanion { instance, .. } => {
+            let old = before.instance(*instance)?;
+            vec![Operation::Instance(InstanceCommand::SetCompanion {
+                instance: *instance,
+                target: old.companion_of.clone(),
+            })]
+        }
         InstanceCommand::SetNoConnect {
             instance,
             terminals,

@@ -1924,6 +1924,7 @@ mod tests {
             population: Default::default(),
             bom_excluded: false,
             placement_excluded: false,
+            companion_of: None,
         });
         id
     }

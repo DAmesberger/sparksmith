@@ -1607,6 +1607,7 @@ impl BoardBuilder {
             population: Default::default(),
             bom_excluded: false,
             placement_excluded: false,
+            companion_of: None,
         });
 
         // Place each schematic symbol in its own non-overlapping grid cell.
