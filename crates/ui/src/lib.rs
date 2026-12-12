@@ -83,7 +83,7 @@ pub mod ui_kit {
 
     /// Menu rows and frames (SolidCraft's `ui-kit/src/menu.rs`).
     pub mod menu {
-        pub use crate::kit::menu::{list_row, menu_frame};
+        pub use crate::kit::menu::{list_row, menu_frame, submenu};
     }
 }
 

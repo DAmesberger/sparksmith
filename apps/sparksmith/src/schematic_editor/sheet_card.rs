@@ -50,11 +50,20 @@ impl SchematicEditor {
 }
 
 /// Instances whose purchasing is not resolved: no Part chosen yet, or a
-/// Part that disagrees with them.
+/// Part that disagrees with them. Only parts that are bought count, as in
+/// Issues (`project.issues`): one kept off the bill of materials (a
+/// fiducial, a mechanical part) or not fitted in the active variant needs
+/// no Part (beta.2 QA S1-10: the sheet said "3 unresolved" while Issues
+/// said "No issues").
 pub(super) fn unresolved_parts(project: &Project) -> usize {
     project
         .instances
         .iter()
-        .filter(|i| purchasing(project, i).state != PurchasingState::Resolved)
+        .filter(|i| {
+            let decision = sparksmith_core::completeness::assembly(project, i);
+            decision.purchasing
+                && decision.populated()
+                && purchasing(project, i).state != PurchasingState::Resolved
+        })
         .count()
 }

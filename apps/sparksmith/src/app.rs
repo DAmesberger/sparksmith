@@ -3027,6 +3027,10 @@ mod ax_tests;
 #[path = "app/update_tests.rs"]
 mod update_tests;
 
+#[cfg(test)]
+#[path = "app/qa_shard1_tests.rs"]
+mod qa_shard1_tests;
+
 // The font tests rely on macOS system fonts, so the module only exists there.
 #[cfg(all(test, target_os = "macos"))]
 mod font_tests {

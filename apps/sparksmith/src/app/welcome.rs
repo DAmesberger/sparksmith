@@ -21,6 +21,18 @@ const LOGO_SIZE: f32 = 44.0;
 const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
 const PROMPT_DATA_ID: &str = "sparksmith-welcome-prompt-text";
 const PROMPT_EDIT_ID: &str = "sparksmith-welcome-prompt-edit";
+const FIT_DATA_ID: &str = "sparksmith-welcome-fit";
+/// The most recent projects the card lists.
+const MAX_RECENT: usize = 4;
+
+/// The card's body as the last frame laid it out: everything but the
+/// recent list, the list's heading and one row's height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fit {
+    fixed: f32,
+    head: f32,
+    row: f32,
+}
 
 /// Starter prompt chips shown beneath the hero prompt bar.
 const STARTER_PROMPTS: [(&str, &str); 3] = [
@@ -113,15 +125,17 @@ pub(super) fn show(
         return None;
     }
     let width = (canvas.width() - 40.0).clamp(320.0, 720.0);
-    let max_h = if account.recent.is_empty() {
-        480.0
-    } else {
-        560.0
-    };
-    let height = (canvas.height() - 32.0).clamp(260.0, max_h);
-    let rect = Rect::from_center_size(canvas.center(), vec2(width, height));
     let t = Tokens::get();
+    // The card fits its content as the last frame measured it; the recent
+    // list gives up rows before the footer is cut (beta.2 QA S1-02).
+    let fit_id = egui::Id::unique(FIT_DATA_ID);
+    let fit = ctx.data(|d| d.get_temp::<Fit>(fit_id));
+    let room = (canvas.height() - 32.0).max(260.0);
+    let available = account.recent.iter().filter(|item| item.available).count();
+    let (recent_rows, height) = fit_card(fit, room, available.min(MAX_RECENT), card_overhead());
+    let rect = Rect::from_center_size(canvas.center(), vec2(width, height));
     let mut choice = None;
+    let mut measured = Fit::default();
 
     let prompt_data_id = egui::Id::unique(PROMPT_DATA_ID);
     let mut prompt_text: String = ctx
@@ -135,6 +149,7 @@ pub(super) fn show(
         None,
         |_| {},
         |ui| {
+            let top = ui.min_rect().top();
             let inner_w = ui.available_width().max(240.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
@@ -383,8 +398,9 @@ pub(super) fn show(
                 .recent
                 .iter()
                 .filter(|item| item.available)
-                .take(4)
+                .take(recent_rows)
                 .collect();
+            let before_recent = ui.cursor().top();
             if !recent_visible.is_empty() {
                 ui.add_space(t.space_10);
                 ui.add(egui::Label::new(
@@ -393,13 +409,17 @@ pub(super) fn show(
                         .color(t.text_dim),
                 ));
                 ui.add_space(t.space_4);
-                for item in recent_visible {
+                let head_end = ui.cursor().top();
+                measured.head = head_end - before_recent;
+                for item in &recent_visible {
                     let row = recent_row(ui, &item.label, &item.path);
                     if row.clicked() {
                         choice = Some(Choice::OpenRecent(item.path.clone()));
                     }
                 }
+                measured.row = (ui.cursor().top() - head_end) / recent_visible.len() as f32;
             }
+            let recent_h = ui.cursor().top() - before_recent;
 
             // 5. Subtle footer shortcuts + AI provider link.
             ui.add_space(t.space_10);
@@ -423,8 +443,19 @@ pub(super) fn show(
                     }
                 });
             });
+            measured.fixed = ui.min_rect().bottom() - top - recent_h;
         },
     );
+    if measured.fixed > 0.0 {
+        if measured.row <= 0.0 {
+            measured.head = fit.map_or(0.0, |f| f.head);
+            measured.row = fit.map_or(0.0, |f| f.row);
+        }
+        if fit != Some(measured) {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(fit_id, measured));
+    }
 
     if matches!(choice, Some(Choice::BuildBoardWithAi { .. })) {
         ctx.data_mut(|d| d.remove_temp::<String>(prompt_data_id));
@@ -433,6 +464,35 @@ pub(super) fn show(
     }
 
     choice
+}
+
+/// The card's own height around its body: the frame's margins and the
+/// scroll area's reserve in [`shell::card`] (it keeps room for a header).
+fn card_overhead() -> f32 {
+    let t = Tokens::get();
+    8.0 + t.form_header_height + t.space_8 + t.space_16 + t.space_4 + t.space_8 + t.space_4
+}
+
+/// How many recent rows show and how tall the card is: every row while the
+/// card fits in `room`, else as many as fit with the footer still shown. A
+/// card not measured yet takes the most rows and the most room.
+fn fit_card(fit: Option<Fit>, room: f32, recent: usize, overhead: f32) -> (usize, f32) {
+    let Some(fit) = fit else {
+        return (recent, room);
+    };
+    let total = |rows: usize| {
+        let list = if rows == 0 {
+            0.0
+        } else {
+            fit.head + fit.row * rows as f32
+        };
+        fit.fixed + list + overhead
+    };
+    let rows = (0..=recent)
+        .rev()
+        .find(|rows| total(*rows) <= room)
+        .unwrap_or(0);
+    (rows, total(rows).clamp(260.0_f32.min(room), room))
 }
 
 /// Bordered clickable visual action card with title + concise 1-line subtitle.
@@ -714,6 +774,69 @@ mod tests {
         assert!(ax.app.welcome.is_none());
         assert!(ax.app.project_sync.is_open());
         assert!(ax.app.project_sync.is_browsing_hub());
+        Ok(())
+    }
+    /// Beta.2 QA S1-02: with Recent populated, the footer and its "AI
+    /// Provider…" button stay inside the card; on a short canvas the recent
+    /// list shows fewer rows instead of pushing the footer out of view.
+    #[test]
+    fn welcome_footer_stays_inside_the_card_with_recent_projects() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let recent: Vec<crate::recent_projects::RecentItem> = (0..6)
+            .map(|i| crate::recent_projects::RecentItem {
+                path: PathBuf::from(format!("/tmp/qa-recent/board-{i}.sparksmith")),
+                label: format!("board-{i} · /tmp/qa-recent"),
+                available: true,
+            })
+            .collect();
+        let account = AccountState {
+            recent,
+            ..AccountState::default()
+        };
+        for canvas_h in [596.0_f32, 520.0, 900.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let canvas = Rect::from_min_size(egui::pos2(300.0, 160.0), vec2(900.0, canvas_h));
+            let mut last = None;
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1100.0))),
+                    ..Default::default()
+                };
+                last = Some(crate::test_frame::run(&ctx, input, |ui| {
+                    show(ui.ctx(), canvas, true, &account, AssistantMode::Guided);
+                }));
+            }
+            let update = last
+                .and_then(|out| out.platform_output.accesskit_update)
+                .ok_or("no accessibility tree")?;
+            let nodes = crate::app::ax_harness::nodes(&update);
+            let button = nodes
+                .iter()
+                .find(|n| n.role == Role::Button && n.name == "AI Provider…")
+                .ok_or("no AI Provider… button")?;
+            let card = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("welcome-start")))
+                .ok_or("no welcome card")?;
+            assert!(
+                button.rect.bottom() <= card.bottom() - 4.0,
+                "canvas {canvas_h}: AI Provider… {:?} is cut by the card {card:?}",
+                button.rect
+            );
+            assert!(
+                card.bottom() <= canvas.bottom(),
+                "canvas {canvas_h}: card {card:?}"
+            );
+            let rows = nodes
+                .iter()
+                .filter(|n| n.role == Role::Button && n.name.starts_with("board-"))
+                .count();
+            if canvas_h >= 900.0 {
+                assert_eq!(rows, MAX_RECENT, "a tall canvas lists every recent row");
+            } else {
+                assert!(rows >= 1, "canvas {canvas_h}: some recent rows still show");
+            }
+        }
         Ok(())
     }
 }

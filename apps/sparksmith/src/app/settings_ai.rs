@@ -1795,6 +1795,25 @@ fn context_rows(
 
 const TEST_TIP: &str = "One request of a few tokens (at most 16 in reply), with no tools and no reasoning, so it costs next to nothing. A model on this computer costs nothing. Then it asks the server what context it gives the model (vLLM, llama.cpp, a LiteLLM proxy and Anthropic say; others do not), which costs no tokens. Where the connection has a reasoning control, two more short requests (at most 64 tokens of reply each), one at off and one at high, check that it works: a few hundred tokens on a hosted model.";
 
+/// The empty key field's hint: the longest that fits the field whole
+/// (beta.2 QA S1-18: "Paste your A…" was cut).
+pub(super) fn key_hint(ui: &egui::Ui, width: f32) -> &'static str {
+    let t = sparksmith_ui::theme::Tokens::get();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let room = width - 2.0 * ui.spacing().button_padding.x - t.space_4;
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), t.text)
+            .size()
+            .x
+            <= room
+    };
+    ["Paste your API key", "Paste the key", "Key"]
+        .into_iter()
+        .find(|hint| fits(hint))
+        .unwrap_or("")
+}
+
 /// The masked API key field with Paste and Show (the typed key only).
 fn key_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
     let id = key_field_id();
@@ -1805,12 +1824,13 @@ fn key_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
             let shown = if quick.show { "Hide" } else { "Show" };
             // Room for the two buttons after the field.
             let buttons = 2.0 * (t.control_height * 2.2) + t.space_8;
+            let width = (ui.available_width() - buttons).max(t.control_height);
             let response = ui.add(
                 egui::TextEdit::singleline(&mut quick.key)
                     .id(id)
                     .password(!quick.show)
-                    .hint_text("Paste your API key")
-                    .desired_width((ui.available_width() - buttons).max(t.control_height)),
+                    .hint_text(key_hint(ui, width))
+                    .desired_width(width),
             );
             let response = kit::named_by_row(ui, response);
             if focus {
@@ -2614,7 +2634,7 @@ fn profiles(ui: &mut egui::Ui, state: &mut State) {
     let mut clicked = None;
     let shown = kit::list_frame(ui, rows.len(), max, |ui, index| {
         if let Some((name, text, action)) = rows.get(index)
-            && kit::summary_row(ui, text, *action)
+            && kit::summary_row_wrapped(ui, text, *action)
         {
             clicked = Some((name.clone(), *action));
         }

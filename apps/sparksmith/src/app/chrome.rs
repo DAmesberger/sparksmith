@@ -324,10 +324,18 @@ impl App {
             .show(|ui| {
                 chosen = menu_bar::show_rows(ui, &head);
                 if split < IN_WINDOW_FILE.len() {
-                    ui.menu_button(RECENT_TITLE, |ui| {
-                        open = recent_menu(ui, &projects);
-                        chosen = chosen.or(menu_bar::show_rows(ui, &clear));
-                    });
+                    // A kit row like its siblings (icon column, arrow),
+                    // with egui's flyout behaviour (beta.2 QA S1-03).
+                    sparksmith_ui::ui_kit::menu::submenu(
+                        ui,
+                        "file.open-recent",
+                        RECENT_TITLE,
+                        "open",
+                        |ui| {
+                            open = recent_menu(ui, &projects);
+                            chosen = chosen.or(menu_bar::show_rows(ui, &clear));
+                        },
+                    );
                 }
                 chosen = chosen.or(menu_bar::show_rows(ui, &tail));
             });
@@ -432,6 +440,7 @@ impl App {
                     && !self.project_sync.is_open()
                     && !self.firmware_export.is_open()
                     && !self.hub_part_publish.is_open()
+                    && !self.window_over_canvas()
                 {
                     let has_example = super::welcome::example_board_path().is_some();
                     let balance_label = self.assistant.account_ai.as_ref().map(|ai| {
@@ -857,6 +866,20 @@ impl App {
         }
     }
 
+    /// A system window shown over the canvas (Updates, Messages, …): the
+    /// welcome card stays away while one is, or, drawn again after it, it
+    /// would cover it (beta.2 QA S1-17: Settings › Check now opened Updates
+    /// under the welcome card). Help is not one: it is in the column.
+    fn window_over_canvas(&self) -> bool {
+        self.messages_open
+            || self.live.is_open()
+            || self.sources.card_open()
+            || self.part_publish.is_open()
+            || self.updater.is_open()
+            || self.hardware_diff.is_open()
+            || self.reproducer.is_open()
+    }
+
     /// Open a Browser row in its workspace and select it there.
     pub(super) fn pick(&mut self, pick: browser::Pick) {
         use browser::Pick;
@@ -1189,11 +1212,24 @@ pub(super) fn recent_menu(
 ) -> Option<std::path::PathBuf> {
     use sparksmith_ui::ui_kit::Item;
     use sparksmith_ui::ui_kit::menu::list_row;
-    ui.set_width(crate::menu_bar::MENU_WIDTH);
+    ui.set_width(RECENT_MENU_WIDTH);
     ui.spacing_mut().item_spacing.y = 0.0;
+    let t = Tokens::get();
+    // The label's room in a kit row: the icon column before it, the
+    // row's inset after it.
+    let room = (ui.available_width() - t.control_height - t.space_2 - t.space_8 - 2.0).max(40.0);
+    let font = egui::FontId::proportional(t.font_label);
+    let ctx = ui.ctx().clone();
+    let fits = |text: &str| {
+        ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), t.form_ink))
+            .size()
+            .x
+            <= room
+    };
     let mut chosen = None;
     for (index, project) in projects.iter().enumerate() {
-        let item = Item::action(&format!("file.open-recent.{index}"), &project.label, "open");
+        let label = recent_label(&project.label, &fits);
+        let item = Item::action(&format!("file.open-recent.{index}"), &label, "open");
         if list_row(ui, &item).is_some() {
             chosen = Some(project.path.clone());
         }
@@ -1202,6 +1238,39 @@ pub(super) fn recent_menu(
         list_row(ui, &Item::sep());
     }
     chosen
+}
+
+/// Open Recent's flyout: wider than the File menu, for the folders.
+const RECENT_MENU_WIDTH: f32 = 380.0;
+
+/// A recent project's menu label ("name · folder") as it fits: the name
+/// whole and the folder cut from the left ("name · …/work/board"), so the
+/// part that tells projects apart stays readable (beta.2 QA S1-03).
+pub(super) fn recent_label(label: &str, fits: &dyn Fn(&str) -> bool) -> String {
+    if fits(label) {
+        return label.to_owned();
+    }
+    let Some((name, folder)) = label.split_once(" · ") else {
+        return label.to_owned();
+    };
+    let ellipsis = sparksmith_ui::text::ELLIPSIS;
+    // Cut at a folder separator where one fits, else at any character.
+    let starts: Vec<usize> = folder
+        .char_indices()
+        .map(|(i, _)| i)
+        .filter(|i| *i > 0)
+        .collect();
+    let separators = starts
+        .iter()
+        .copied()
+        .filter(|i| folder[*i..].starts_with(['/', '\\']));
+    for start in separators.chain(starts.iter().copied()) {
+        let cut = format!("{name} · {ellipsis}{}", &folder[start..]);
+        if fits(&cut) {
+            return cut;
+        }
+    }
+    format!("{name} · {ellipsis}")
 }
 
 fn bar_text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

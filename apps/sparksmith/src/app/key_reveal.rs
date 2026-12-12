@@ -420,6 +420,7 @@ impl App {
     ) -> Rect {
         let active = self.active_contexts();
         let mut covered: Vec<&str> = Vec::with_capacity(targets.len());
+        let mut caps: Vec<(egui::Pos2, egui::Vec2, String)> = Vec::with_capacity(targets.len());
         for (target, rect) in targets {
             let Some(command) = command_of(&self.registry, self.workspace, *target) else {
                 continue;
@@ -432,8 +433,14 @@ impl App {
                 } else {
                     pos2(rect.right() - 4.0, rect.top() + 6.0)
                 };
-                reveal::paint_cap(painter, at, &key, false);
+                caps.push((at, reveal::cap_size(painter, &key), key));
             }
+        }
+        // Caps that would overlap step down instead (S1-08).
+        let wanted: Vec<(egui::Pos2, egui::Vec2)> =
+            caps.iter().map(|(at, size, _)| (*at, *size)).collect();
+        for (at, (_, _, key)) in reveal::place_caps(&wanted).into_iter().zip(&caps) {
+            reveal::paint_cap(painter, at, key, false);
         }
         let inner = active.first().copied().unwrap_or(Context::Global);
         let table = match inner {
