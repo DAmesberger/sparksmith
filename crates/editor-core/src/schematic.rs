@@ -1184,7 +1184,7 @@ pub fn detach_instance(project: &mut Project, instance: Id, policy: EditPolicy) 
 pub fn connect(project: &mut Project, from: WireTarget, to: WireTarget) -> Result<()> {
     if matches!(from, WireTarget::Free(_)) || matches!(to, WireTarget::Free(_)) {
         return Err(invalid(
-            "schematic.connect joins two connection points; draw a free end with wire.draw.",
+            "A wire joins two connection points; draw a wire that ends free with the Wire tool.",
         ));
     }
     if let (WireTarget::OnWire(a), WireTarget::OnWire(b)) = (&from, &to)
@@ -1353,19 +1353,30 @@ pub fn rename_net(project: &mut Project, net: Id, name: String) -> Result<()> {
 /// planner previews and applies such changes with explicit track removal.
 /// The refusal names the routed nets and the first pin that would join or
 /// leave one (a placed part's pin landing on a wire joins it).
+///
+/// Only pins of parts placed on the board count: a part not yet placed has
+/// no pads, so its pins join and leave a routed net without touching
+/// copper (a GND port on a new part). A routed net keeps its ID through a
+/// merge (`Project::routed_nets`), so the comparison is by net ID.
 pub fn protect_routed_nets(before: &Project, after: &Project) -> Result<()> {
     let routed = before.routed_nets();
+    let on_board = |t: &&Endpoint| {
+        before.placement_of(t.instance).is_some() || after.placement_of(t.instance).is_some()
+    };
+    let pads = |project: &Project, id: Id| -> Vec<Endpoint> {
+        project
+            .net(id)
+            .map(|net| net.terminals.iter().filter(on_board).copied().collect())
+            .unwrap_or_default()
+    };
     let mut names = Vec::new();
     let mut pin = None;
     for id in routed {
-        let a = before.net(id).map(|net| &net.terminals);
-        let b = after.net(id).map(|net| &net.terminals);
+        let (a, b) = (pads(before, id), pads(after, id));
         if a == b {
             continue;
         }
         let name = before.net_name(id).to_owned();
-        let empty: Vec<Endpoint> = Vec::new();
-        let (a, b) = (a.unwrap_or(&empty), b.unwrap_or(&empty));
         if pin.is_none() {
             let joins = b
                 .iter()

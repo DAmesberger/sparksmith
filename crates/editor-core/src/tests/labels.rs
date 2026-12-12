@@ -961,3 +961,116 @@ fn connect_net_label_is_idempotent_on_retry() -> Result<()> {
     assert_eq!(net_of(&engine, ep(u1, 4))?, net_of(&engine, ep(u1, 6))?);
     Ok(())
 }
+
+/// Beta.2 QA BUG-S2-02: a power port put on a wire's free end sits on that
+/// end and joins the wire, instead of being refused as a free end.
+#[test]
+fn a_port_on_a_free_wire_end_joins_the_wire() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [0.0, 0.0])?;
+    let pin = crate::schematic::pin_position(engine.project(), ep(u1, 5))
+        .ok_or_else(|| Error::Invalid("pin".into()))?;
+    let end = crate::model::FreeEnd::new([pin[0] + 10.0, pin[1]])
+        .ok_or_else(|| Error::Invalid("free".into()))?;
+    run(
+        &mut engine,
+        C::DrawWire {
+            sheet: None,
+            from: ep(u1, 5).into(),
+            corners: vec![],
+            to: WireTarget::Free(end),
+        },
+    )?;
+    let Outcome::LabelPlaced { label } = run(
+        &mut engine,
+        C::PlaceLabel {
+            sheet: None,
+            name: "GND".into(),
+            kind: LabelKind::Power {
+                style: PowerStyle::Ground,
+            },
+            position: pt([pin[0] + 10.0, pin[1]]),
+            rotation: Rotation::R0,
+            attach: Some(WireTarget::Free(end)),
+        },
+    )?
+    else {
+        return Err(Error::Invalid("no label".into()));
+    };
+    let project = engine.project();
+    assert_eq!(
+        project.label(label).map(|l| l.position),
+        Some(end.free),
+        "the port sits on the free end"
+    );
+    assert!(
+        project
+            .wires
+            .iter()
+            .all(|w| !matches!(w.from, crate::WireEnd::Free(_))
+                && !matches!(w.to, crate::WireEnd::Free(_))),
+        "the wire's free end is attached"
+    );
+    let net = net_of(&engine, ep(u1, 5))?;
+    assert_eq!(engine.project().net_name(net), "GND");
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-02: connecting to a free end is refused in plain
+/// words, without command names.
+#[test]
+fn a_connect_to_a_free_end_is_refused_in_plain_words() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [0.0, 0.0])?;
+    let end =
+        crate::model::FreeEnd::new([40.0, 0.0]).ok_or_else(|| Error::Invalid("free".into()))?;
+    let refused = engine
+        .apply(
+            engine.revision(),
+            Operation::Schematic(C::Connect {
+                from: ep(u1, 5).into(),
+                to: WireTarget::Free(end),
+            }),
+        )
+        .err()
+        .ok_or_else(|| Error::Invalid("connected to a free end".into()))?;
+    let text = refused.to_string();
+    assert!(
+        !text.contains("schematic.") && !text.contains("wire.draw"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-05: a bus entry's member name keeps clear of its
+/// 45-degree stroke, on either side of the bus.
+#[test]
+fn a_bus_entry_name_keeps_clear_of_its_stroke() -> Result<()> {
+    let m = TextMetric::default();
+    for dx in [2.54, -2.54] {
+        let entry = crate::model::BusEntry {
+            id: crate::model::BusEntryId(1),
+            sheet: SheetId::FIRST,
+            at: pt([0.0, 0.0]),
+            delta: pt([dx, 2.54]),
+            bus: crate::model::BusId(2),
+            member: "DATA[0]".into(),
+        };
+        let drawing = scene::bus_entry(&entry);
+        let text = drawing
+            .texts
+            .first()
+            .ok_or_else(|| Error::Invalid("no name".into()))?
+            .bounds(m);
+        // The stroke runs from x = 0 towards `dx`; the name lies the other
+        // way, with a gap.
+        if dx > 0.0 {
+            assert!(text.max[0] <= -0.4, "{text:?}");
+        } else {
+            assert!(text.min[0] >= 0.4, "{text:?}");
+        }
+    }
+    Ok(())
+}

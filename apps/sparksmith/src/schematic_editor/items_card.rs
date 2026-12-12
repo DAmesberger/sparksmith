@@ -55,7 +55,27 @@ pub(super) fn header(project: &Project, item: Item) -> Header {
             Some(SheetItem::Rect { .. }) => Header::new("rect", "Rectangle", "Drawing"),
             _ => Header::new("list", "Note", "Drawing"),
         },
+        Item::Bus(id) => Header::new(
+            "line",
+            project.bus(id).map_or_else(|| "Bus".to_owned(), bus_name),
+            "Bus",
+        ),
+        Item::BusEntry(id) => Header::new(
+            "line",
+            project
+                .bus_entry(id)
+                .map_or_else(|| "Bus entry".to_owned(), |e| e.member.clone()),
+            "Bus entry",
+        ),
     }
+}
+
+/// A bus as its badge names it: its label, else what it carries.
+fn bus_name(bus: &sparksmith_core::Bus) -> String {
+    bus.label
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| bus.kind.display_name(), str::to_owned)
 }
 
 const KINDS: [(&str, u8); 4] = [
@@ -241,6 +261,10 @@ impl SchematicEditor {
             Item::SheetSymbol(id) => self.symbol_section(ui, engine, id),
             Item::SheetPin(id) => self.pin_section(ui, engine, id),
             Item::Drawing(id) => self.drawing_section(ui, engine, id),
+            Item::Bus(_) | Item::BusEntry(_) => {
+                bus_section(ui, engine.project(), item);
+                None
+            }
         }
     }
 
@@ -1054,4 +1078,40 @@ fn renames_review(ui: &mut egui::Ui, changes: &[Renumbered], all: &mut bool) -> 
         }
     });
     answer
+}
+
+/// The read-only card of a selected bus or bus entry: what it carries.
+/// Delete removes it; no command moves or edits one.
+fn bus_section(ui: &mut egui::Ui, project: &Project, item: Item) {
+    let members = |bus: &sparksmith_core::Bus| {
+        sparksmith_core::nets::bus::expand_bus_kind(
+            &bus.kind,
+            bus.label.as_deref(),
+            &project.harnesses,
+        )
+        .map_or(0, |m| m.len())
+    };
+    match item {
+        Item::Bus(id) => {
+            let Some(bus) = project.bus(id) else { return };
+            kit::section(ui, "bus", "Bus", true, None, |ui| {
+                kit::value_row(ui, "Carries", &bus.kind.display_name());
+                kit::value_row(ui, "Members", &members(bus).to_string());
+                let entries = project.bus_entries.iter().filter(|e| e.bus == id).count();
+                kit::value_row(ui, "Entries", &entries.to_string());
+            });
+        }
+        Item::BusEntry(id) => {
+            let Some(entry) = project.bus_entry(id) else {
+                return;
+            };
+            kit::section(ui, "bus-entry", "Bus entry", true, None, |ui| {
+                kit::value_row(ui, "Member", &entry.member);
+                if let Some(bus) = project.bus(entry.bus) {
+                    kit::value_row(ui, "Bus", &bus_name(bus));
+                }
+            });
+        }
+        _ => {}
+    }
 }

@@ -1048,20 +1048,28 @@ impl SchematicEditor {
     }
 
     /// Open the review for a schematic `command` core refused because it
-    /// merges named nets (`UpdatePlan::merges_named`): a label or power
+    /// merges named nets (`UpdatePlan::merges_named`) or changes the pads a
+    /// routed net joins (`UpdatePlan::touches_routed`): a label or power
     /// port placed or renamed, a paste, a junction or a sheet pin. Whatever
-    /// tool sent it, the person sees both nets and what joins them, and
-    /// Apply merges them. False when the refusal had another cause.
-    pub(crate) fn review_named_merge(
+    /// tool sent it, the person sees the nets, what joins them and the
+    /// copper it removes, and Apply makes the change (Beta.2 QA
+    /// BUG-S2-01). A conflict the reviewed change does not block (a placed
+    /// pin joins a routed net, though no track meets its pad) opens the
+    /// review too, so a refusal that says to review it never dead-ends.
+    /// False when the refusal had another cause.
+    pub(crate) fn review_refused(
         &mut self,
         engine: &Engine,
         command: &SchematicCommand,
+        error: &sparksmith_core::Error,
     ) -> bool {
         let change = Change::Schematic {
             command: command.clone(),
         };
         let plan = engine.preview_update(change.clone());
-        if plan.merges_named.is_empty() || !plan.blockers.is_empty() {
+        let reviewable =
+            plan.needs_review() || matches!(error, sparksmith_core::Error::Conflict(_));
+        if !reviewable || !plan.blockers.is_empty() {
             return false;
         }
         let _ = self.stage_update(engine, change);
@@ -1711,7 +1719,7 @@ impl SchematicEditor {
                 )
                 .collect(),
             Some(Item::SheetPin(id)) => vec![ObjectRef::SheetPin { id }],
-            Some(Item::Drawing(_)) | None => Vec::new(),
+            Some(Item::Drawing(_) | Item::Bus(_) | Item::BusEntry(_)) | None => Vec::new(),
         }
     }
 
@@ -2679,7 +2687,12 @@ impl SchematicEditor {
             {
                 let end = world(pointer);
                 let width = (schematic::scene::BUS_MM as f32 * scale).max(3.0);
-                painter.line_segment([screen(from), screen(end)], Stroke::new(width, t.accent));
+                // The elbow the second click stores (`bus_tool_click`).
+                let elbow = [end[0], from[1]];
+                painter.add(egui::Shape::line(
+                    vec![screen(from), screen(elbow), screen(end)],
+                    Stroke::new(width, t.accent),
+                ));
             }
             if self.tool == Tool::BusEntry {
                 let spine = world(pointer);
@@ -2843,6 +2856,9 @@ impl SchematicEditor {
                     let landing = target_at(pointer)
                         .and_then(|(target, _)| Some((target, target_position(project, target)?)));
                     output = self.tool_click(world(pointer), landing);
+                    if let Some(op) = &output {
+                        label_action(ui.ctx(), op);
+                    }
                 }
                 Tool::SheetSymbol | Tool::Draw(_) => {
                     output = self.tool_click(world(pointer), None);
@@ -3134,6 +3150,22 @@ impl SchematicEditor {
             && let Some(op) = self.block_tool_pointer(ui, &painter, &response, engine, view, grid)
         {
             output = Some(op);
+        }
+        // A line or rectangle is drawn by dragging too, from where the
+        // press began to where it ends (Beta.2 QA BUG-S2-03).
+        if matches!(self.tool, Tool::Draw(DrawTool::Line | DrawTool::Rect))
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && self.draw_from.is_none()
+            && let Some(pointer) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.draw_from = Some(world(pointer));
+        }
+        if matches!(self.tool, Tool::Draw(DrawTool::Line | DrawTool::Rect))
+            && response.drag_stopped_by(egui::PointerButton::Primary)
+            && self.draw_from.is_some()
+            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+        {
+            output = self.tool_click(world(pointer), None);
         }
         // A line or rectangle being drawn follows the pointer.
         if let (Tool::Draw(kind), Some(from)) = (self.tool, self.draw_from)
@@ -3871,6 +3903,20 @@ pub(crate) fn sheet_nm(p: Point) -> Option<PointNm> {
     PointNm::from_mm_f64_rounded(p).ok()
 }
 
+/// Name a placing label tool's command for its refusal: "Can't place a
+/// power port" for a power port (Beta.2 QA BUG-S2-01).
+fn label_action(ctx: &egui::Context, operation: &Operation) {
+    if let Operation::Schematic(SchematicCommand::PlaceLabel { kind, .. }) = operation {
+        refusal::name_action(
+            ctx,
+            match kind {
+                sparksmith_core::LabelKind::Power { .. } => "place a power port",
+                _ => "place a label",
+            },
+        );
+    }
+}
+
 /// A sheet point a test writes in mm; test points lie within the range.
 #[cfg(test)]
 pub(crate) fn pt(p: Point) -> PointNm {
@@ -3965,6 +4011,8 @@ fn endpoint_label(project: &Project, endpoint: Endpoint) -> String {
     format!("{} pin {name}", instance.designator)
 }
 
+#[cfg(test)]
+mod bus_tests;
 #[cfg(test)]
 mod canvas_pictures;
 #[cfg(test)]

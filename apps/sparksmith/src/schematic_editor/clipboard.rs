@@ -35,6 +35,9 @@ impl SchematicEditor {
             Some(Item::SheetSymbol(_) | Item::SheetPin(_)) => {
                 Err("Sheet symbols and pins cannot be copied yet".into())
             }
+            Some(Item::Bus(_) | Item::BusEntry(_)) => {
+                Err("Buses and bus entries cannot be copied yet".into())
+            }
             None => Err("Select a symbol, label, drawing or wire first".into()),
         }
     }

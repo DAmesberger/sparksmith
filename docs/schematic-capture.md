@@ -61,7 +61,7 @@ Label, port and sheet-pin text is 1.0 mm, the pin name and number height (`libra
 
 A pin name or number longer than its pin reaches past the pin's end. A self-placing label starts beyond it, on a leader that continues the pin, so the number sits over a line and the port or flag starts after it.
 
-Net identity is unchanged: nets are terminal groups with persistent IDs (`nets::reconcile`); labels, power ports and sheet pins only add connections. The PCB sees the same `Net` objects, so net classes, explicit class assignments, board sync and routing protection work across sheets unchanged. A label edit that changes a routed net's membership is refused like any direct edit; preview it through `project.preview_update` (`Change::Schematic`).
+Net identity is unchanged: nets are terminal groups with persistent IDs (`nets::reconcile`); labels, power ports and sheet pins only add connections. The PCB sees the same `Net` objects, so net classes, explicit class assignments, board sync and routing protection work across sheets unchanged. A label edit that changes which placed parts' pins a routed net joins is refused like any direct edit; preview it through `project.preview_update` (`Change::Schematic`). A part not yet placed on the board has no pads, so its pins join and leave a routed net directly (a GND port on a new part). In the desktop, the refusal opens that review.
 
 ### Which name wins
 

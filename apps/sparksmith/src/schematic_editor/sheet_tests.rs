@@ -795,7 +795,10 @@ fn a_gnd_port_clicked_onto_a_vbus_wire_opens_the_merge_review() -> TestResult {
         "{refused:?}"
     );
     assert_eq!(engine.document(), &before);
-    assert!(editor.review_named_merge(&engine, command));
+    let Err(error) = refused else {
+        return Err("not refused".into());
+    };
+    assert!(editor.review_refused(&engine, command, &error));
     assert!(editor.update.is_open(), "no review");
     let Some(Change::Schematic { command: reviewed }) = editor.update.change() else {
         return Err("the review is not of the port".into());

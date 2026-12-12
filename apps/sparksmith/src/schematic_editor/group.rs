@@ -147,13 +147,13 @@ impl GroupDrag {
     }
 }
 
-/// A sheet item as a command names it; sheet symbols and pins cannot be in a
-/// group.
+/// A sheet item as a command names it; sheet symbols, pins, buses and bus
+/// entries cannot be in a group.
 pub(super) fn item_object(item: Item) -> Option<ClipObject> {
     match item {
         Item::Label(id) => Some(ClipObject::Label { id }),
         Item::Drawing(id) => Some(ClipObject::Drawing { id }),
-        Item::SheetSymbol(_) | Item::SheetPin(_) => None,
+        Item::SheetSymbol(_) | Item::SheetPin(_) | Item::Bus(_) | Item::BusEntry(_) => None,
     }
 }
 
@@ -339,7 +339,9 @@ impl SchematicEditor {
     }
 
     /// The objects a rectangle takes, by Solidcraft's rule; `m` measures text
-    /// as drawn and `wires` holds the drawn paths on screen.
+    /// as drawn and `wires` holds the drawn paths on screen. Buses and bus
+    /// entries it takes come apart: no group holds them, so one is
+    /// selected alone when the rectangle takes nothing else.
     pub(super) fn box_pick(
         &self,
         project: &Project,
@@ -347,7 +349,7 @@ impl SchematicEditor {
         m: TextMetric,
         bx: BoxSel,
         wires: &[(Id, path_edit::ScreenPath)],
-    ) -> Group {
+    ) -> (Group, Vec<Item>) {
         let on_screen = |b: Bounds| Rect::from_two_pos(view.screen(b.min), view.screen(b.max));
         let takes = |b: Bounds| {
             let r = on_screen(b);
@@ -358,6 +360,7 @@ impl SchematicEditor {
             }
         };
         let mut group = Group::default();
+        let mut buses = Vec::new();
         let mut outside = BTreeSet::new();
         for occurrence in project.occurrences.iter().filter(|o| o.sheet == self.sheet) {
             let hit = self
@@ -392,6 +395,8 @@ impl SchematicEditor {
                 };
                 if hit && let Some(object) = item_object(*item) {
                     group.insert(object);
+                } else if hit && matches!(item, Item::Bus(_) | Item::BusEntry(_)) {
+                    buses.push(*item);
                 }
             }
         }
@@ -400,12 +405,18 @@ impl SchematicEditor {
             .filter(|(_, path)| bx.takes(&path.drawn))
             .map(|(id, _)| *id)
             .collect();
-        group
+        (group, buses)
     }
 
     /// The rectangle was let go: it replaces the selection, or adds to it
-    /// with ⇧ held.
-    pub(super) fn finish_box(&mut self, project: &Project, picked: Group, add: bool) {
+    /// with ⇧ held. A rectangle that takes only buses and bus entries
+    /// selects one of them, the spine first (Beta.2 QA BUG-S2-04).
+    pub(super) fn finish_box(
+        &mut self,
+        project: &Project,
+        (picked, buses): (Group, Vec<Item>),
+        add: bool,
+    ) {
         let mut group = if add {
             self.selection(project)
         } else {
@@ -413,6 +424,15 @@ impl SchematicEditor {
         };
         for object in picked.objects() {
             group.insert(object);
+        }
+        if group.is_empty()
+            && let Some(bus) = buses
+                .iter()
+                .find(|i| matches!(i, Item::Bus(_)))
+                .or(buses.first())
+        {
+            self.select_item(Some(*bus), project);
+            return;
         }
         self.set_selection(group, project);
     }
