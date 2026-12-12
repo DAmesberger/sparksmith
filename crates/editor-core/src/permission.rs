@@ -34,7 +34,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "schematic",
-        (5, 0),
+        (5, 1),
         "Schematic",
         "Sheets, symbols, wires, labels, placed components and their pins.",
     ),

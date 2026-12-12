@@ -22,6 +22,7 @@
 //! - Mechanical anchors and locks (`Placement::locked`, locked layout blocks,
 //!   locked floorplan edges, keepouts, board outline) are strictly preserved:
 //!   locked components NEVER move by even 1 nm.
+use super::companion::target_world_pins_mm;
 use super::geometry::{area_polygon, interior_point};
 use super::notes::evaluate_notes_with_strategy;
 use super::place::{
@@ -127,6 +128,10 @@ pub struct FlowPartSpec {
     /// Optional target anchor (mm) derived from a floorplan area or edge intent.
     pub target_anchor_mm: Option<[f32; 2]>,
     pub target_anchor_weight: f32,
+    /// Optional index into `movable` (`0..movable.len()`) or `fixed`
+    /// (`movable.len()..`) of this part's primary `Near` parent target
+    /// (e.g. parent IC for a decoupling cap or crystal).
+    pub near_target_idx: Option<u32>,
 }
 
 /// One locked or non-targeted fixed component (NEVER moved during flow).
@@ -364,10 +369,17 @@ pub fn compute_particle_velocity(
                 density[i] += 1.0;
                 density[j] += 1.0;
             }
-            // Soft thermal spreading force across the board.
-            if weights.thermal_spread > 0.0 && norm < thermal_radius {
+            // Soft thermal spreading force across the board. Skip spreading
+            // between a `Near` companion and its parent target, and strongly
+            // damp spreading between sibling companions sharing one parent.
+            let is_near_pair =
+                si.near_target_idx == Some(j as u32) || sj.near_target_idx == Some(i as u32);
+            let same_near_parent =
+                si.near_target_idx.is_some() && si.near_target_idx == sj.near_target_idx;
+            if weights.thermal_spread > 0.0 && norm < thermal_radius && !is_near_pair {
                 let falloff = (1.0 - norm / thermal_radius).max(0.0);
-                let sp = weights.thermal_spread * falloff * 2.5;
+                let damp = if same_near_parent { 0.2 } else { 1.0 };
+                let sp = weights.thermal_spread * falloff * 2.5 * damp;
                 repulse[i][0] += ux * sp;
                 repulse[i][1] += uy * sp;
                 repulse[j][0] -= ux * sp;
@@ -929,6 +941,7 @@ fn build_flow_problem(
             half_h_mm: hh,
             target_anchor_mm: anchor,
             target_anchor_weight: weight,
+            near_target_idx: None,
         });
         idx_by_instance.insert(id, idx as u32);
     }
@@ -945,6 +958,70 @@ fn build_flow_problem(
                 half_h_mm: hh,
             });
             idx_by_instance.insert(id, (base + fi) as u32);
+        }
+    }
+
+    // Wire `Near` intents (both explicit and synthetic companions) into
+    // `FlowPartSpec::near_target_idx` and pin-aware fixed anchors.
+    let mut near_targets_by_node: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
+    let mut near_fixed_slots: BTreeMap<Id, usize> = BTreeMap::new();
+    for (m_idx, &id) in movable_ids.iter().enumerate() {
+        let Some(nears) = intents_idx.near_by_inst.get(&id) else {
+            continue;
+        };
+        for near in nears {
+            let Some(&t_idx) = idx_by_instance.get(&near.target_instance) else {
+                continue;
+            };
+            if t_idx == m_idx as u32 {
+                continue;
+            }
+            if movable[m_idx].near_target_idx.is_none() {
+                movable[m_idx].near_target_idx = Some(t_idx);
+            }
+            let spring_w = match near.max_distance_nm {
+                Some(d) if d.to_mm_f64() <= 4.5 => 4.5_f32,
+                Some(d) if d.to_mm_f64() <= 6.5 => 3.5_f32,
+                _ => 2.5_f32,
+            };
+            near_targets_by_node
+                .entry(m_idx as u32)
+                .or_default()
+                .push((t_idx, spring_w));
+
+            // When the parent IC/connector is fixed, pull directly to its
+            // matching supply/signal pin (offset slightly outward).
+            if (t_idx as usize) >= movable.len()
+                && movable[m_idx].target_anchor_mm.is_none()
+                && let Some(&target_pose) = fixed_poses.get(&near.target_instance)
+            {
+                let target_mm = target_pose.position.to_mm_f64();
+                let pins = target_world_pins_mm(
+                    target_mm,
+                    target_pose.rotation,
+                    target_pose.side,
+                    &near.target_local_pins_mm,
+                );
+                let slot = *near_fixed_slots.get(&near.target_instance).unwrap_or(&0);
+                near_fixed_slots.insert(near.target_instance, slot + 1);
+                let anchor_mm = if !pins.is_empty() {
+                    let pin = pins[slot % pins.len()];
+                    let dx = pin[0] - target_mm[0];
+                    let dy = pin[1] - target_mm[1];
+                    let len = dx.hypot(dy);
+                    let off =
+                        f64::from(movable[m_idx].half_w_mm.max(movable[m_idx].half_h_mm)) + 0.6;
+                    if len > 1e-4 {
+                        [pin[0] + (dx / len) * off, pin[1] + (dy / len) * off]
+                    } else {
+                        [pin[0] + off, pin[1]]
+                    }
+                } else {
+                    target_mm
+                };
+                movable[m_idx].target_anchor_mm = Some([anchor_mm[0] as f32, anchor_mm[1] as f32]);
+                movable[m_idx].target_anchor_weight = 3.2;
+            }
         }
     }
 
@@ -1006,12 +1083,37 @@ fn build_flow_problem(
             for j in (i + 1)..nodes.len() {
                 let a = nodes[i];
                 let b = nodes[j];
+                // Suppress global power/ground plane centroid pull on `Near`-constrained
+                // companions toward unrelated ICs/parts so bypass caps pull strictly to
+                // their assigned parent IC instead of the global +3V3/GND centroid.
+                if !net_weights.is_signal(net.id) {
+                    let a_has_other_near = near_targets_by_node
+                        .get(&a)
+                        .is_some_and(|ts| !ts.iter().any(|&(t, _)| t == b));
+                    let b_has_other_near = near_targets_by_node
+                        .get(&b)
+                        .is_some_and(|ts| !ts.iter().any(|&(t, _)| t == a));
+                    if a_has_other_near || b_has_other_near {
+                        continue;
+                    }
+                }
                 // Only edges touching at least one movable part affect flow.
                 if (a as usize) < movable.len() || (b as usize) < movable.len() {
                     let key = if a < b { (a, b) } else { (b, a) };
                     *edge_weights.entry(key).or_insert(0.0) += w;
                 }
             }
+        }
+    }
+    // Strong `Near` companion attraction springs (explicit + synthetic decaps/crystals/ESD).
+    for (&m_idx, targets) in &near_targets_by_node {
+        for &(t_idx, spring_w) in targets {
+            let key = if m_idx < t_idx {
+                (m_idx, t_idx)
+            } else {
+                (t_idx, m_idx)
+            };
+            *edge_weights.entry(key).or_insert(0.0) += spring_w;
         }
     }
     // Intra-block cohesion springs from `project.blocks`.
@@ -1235,6 +1337,7 @@ fn seed_initial_positions(
             ),
         };
 
+        let base_off = positions.len();
         for (i, part) in problem.movable.iter().enumerate() {
             let seq = (p as u64)
                 .wrapping_mul(n as u64 + 17)
@@ -1245,8 +1348,13 @@ fn seed_initial_positions(
             let uy = halton(seq, 3);
 
             let raw = if let Some(anchor) = part.target_anchor_mm {
-                let jitter_x = (ux - 0.5) * bw * 0.25 * span_scale;
-                let jitter_y = (uy - 0.5) * bh * 0.25 * span_scale;
+                let jitter_scale = if part.near_target_idx.is_some() {
+                    0.06
+                } else {
+                    0.25 * span_scale
+                };
+                let jitter_x = (ux - 0.5) * bw * jitter_scale;
+                let jitter_y = (uy - 0.5) * bh * jitter_scale;
                 [anchor[0] + jitter_x, anchor[1] + jitter_y]
             } else {
                 let cx = problem.board_min_mm[0] + bw * (0.5 + center_shift_x);
@@ -1257,6 +1365,32 @@ fn seed_initial_positions(
                 ]
             };
             positions.push(clamp_to_board(problem, i, raw));
+        }
+
+        // Second pass: seed movable `Near` companions right beside their
+        // parent target's seeded position so they converge beside their parent
+        // IC immediately instead of starting across the board.
+        for (i, part) in problem.movable.iter().enumerate() {
+            if part.target_anchor_mm.is_some() {
+                continue;
+            }
+            let Some(t_idx) = part.near_target_idx else {
+                continue;
+            };
+            let parent_pos = if (t_idx as usize) < n {
+                Some(positions[base_off + t_idx as usize])
+            } else {
+                problem
+                    .fixed
+                    .get((t_idx as usize) - n)
+                    .map(|f| f.position_mm)
+            };
+            if let Some(pp) = parent_pos {
+                let angle = ((p * 11 + i * 29) as f32) * 0.618_034 * std::f32::consts::TAU;
+                let r = (part.half_w_mm.max(part.half_h_mm) + 1.8).min(3.0);
+                let raw = [pp[0] + angle.cos() * r, pp[1] + angle.sin() * r];
+                positions[base_off + i] = clamp_to_board(problem, i, raw);
+            }
         }
     }
     positions
@@ -1371,6 +1505,28 @@ fn deterministic_diversity_seeds(problem: &FlowPlacementProblem, seed: u64) -> V
             let x = problem.board_min_mm[0] + bw * (cx_f + (frac - 0.5) * sx_f);
             let y = problem.board_min_mm[1] + bh * (cy_f + (hy - 0.5) * sy_f);
             coords.push(clamp_to_board(problem, i, [x, y]));
+        }
+        for (i, part) in problem.movable.iter().enumerate() {
+            let Some(t_idx) = part.near_target_idx else {
+                continue;
+            };
+            let parent_pos = if (t_idx as usize) < n {
+                Some(coords[t_idx as usize])
+            } else {
+                problem
+                    .fixed
+                    .get((t_idx as usize) - n)
+                    .map(|f| f.position_mm)
+            };
+            if let Some(pp) = parent_pos {
+                let angle = ((p_idx * 13 + i * 23) as f32) * 0.618_034 * std::f32::consts::TAU;
+                let r = (part.half_w_mm.max(part.half_h_mm) + 1.8).min(3.0);
+                coords[i] = clamp_to_board(
+                    problem,
+                    i,
+                    [pp[0] + angle.cos() * r, pp[1] + angle.sin() * r],
+                );
+            }
         }
         seeds.push(coords);
     }
@@ -2178,6 +2334,7 @@ mod tests {
                 half_h_mm: 1.0,
                 target_anchor_mm: None,
                 target_anchor_weight: 0.0,
+                near_target_idx: None,
             }],
             fixed: vec![FlowFixedPart {
                 instance: 2,

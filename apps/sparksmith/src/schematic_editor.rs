@@ -309,6 +309,7 @@ pub struct SchematicEditor {
     /// The picked corner's Radius field while it is edited.
     corner_radius: Option<((Id, usize), f64)>,
     draft_reference: String,
+    draft_companion: String,
     draft_fields: Vec<FieldBuffer>,
     draft_position: Point,
     draft_rotation: Rotation,
@@ -461,6 +462,7 @@ impl Default for SchematicEditor {
             wire_radius: wire_tool::DEFAULT_RADIUS_MM,
             corner_radius: None,
             draft_reference: String::new(),
+            draft_companion: String::new(),
             draft_fields: Vec::new(),
             draft_position: [0.0; 2],
             draft_rotation: Rotation::R0,
@@ -1781,6 +1783,7 @@ impl SchematicEditor {
         if self.draft_id != id {
             if let Some(instance) = id.and_then(|id| project.instance(id)) {
                 self.draft_reference = instance.designator.clone();
+                self.draft_companion = instance.companion_of.clone().unwrap_or_default();
                 self.draft_fields = shown_fields(project, instance);
             }
             self.draft_id = id;

@@ -144,6 +144,7 @@ pub(super) fn extract_occurrence_parts(project: &mut Project) -> Vec<PhysicalPar
                 population,
                 bom_excluded,
                 placement_excluded,
+                companion_of,
                 // Drawing-shared fields come from the sheet definition's local instance.
                 component: _,
                 properties: _,
@@ -165,6 +166,7 @@ pub(super) fn extract_occurrence_parts(project: &mut Project) -> Vec<PhysicalPar
                 population: *population,
                 bom_excluded: *bom_excluded,
                 placement_excluded: *placement_excluded,
+                companion_of: companion_of.clone(),
             });
             false
         });
@@ -220,6 +222,7 @@ pub(super) fn unpack_occurrence_parts(
         i.population = part.population;
         i.bom_excluded = part.bom_excluded;
         i.placement_excluded = part.placement_excluded;
+        i.companion_of = part.companion_of;
         project.instances.push(i);
     }
     Ok(())

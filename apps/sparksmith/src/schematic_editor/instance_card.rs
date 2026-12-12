@@ -90,6 +90,7 @@ impl SchematicEditor {
                 update_clicked = Some((newer, offered.clone()));
             }
             output = output.take().or(self.placement_rows(ui, project));
+            output = output.take().or(self.companion_row(ui, instance));
             // Unit rows only when the component has several.
             if units.len() > 1 {
                 for (label, state) in &units {
@@ -200,6 +201,48 @@ impl SchematicEditor {
             }
             Live::Revert => {
                 self.draft_reference = instance.designator.clone();
+                None
+            }
+            Live::Idle => None,
+        }
+    }
+
+    /// The companion / decoupling target field (`"U1"` or `"U1:VDD"`):
+    /// `instance.set_companion` on Enter or focus loss; empty clears it.
+    fn companion_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        instance: &sparksmith_core::ComponentInstance,
+    ) -> Option<Operation> {
+        let trimmed = self.draft_companion.trim();
+        let error = if trimmed.is_empty() {
+            None
+        } else {
+            instances::normalize_companion_target(&instance.designator, Some(trimmed.to_owned()))
+                .err()
+                .map(|e| e.to_string())
+        };
+        let response = kit::checked_text_row(
+            ui,
+            "Companion of",
+            &mut self.draft_companion,
+            "e.g. U1 or U1:VDD",
+            error.is_some(),
+        );
+        crate::app::help_sheet::region(ui, response.rect, "entry/instance.set_companion", 3);
+        let current = instance.companion_of.as_deref().unwrap_or("");
+        let changed = trimmed != current;
+        match live(ui, &response, &mut self.refused, changed, error.as_deref()) {
+            Live::Commit => {
+                refusal::mark(ui.ctx(), Origin::Field(response.id));
+                let target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                Some(Operation::Instance(InstanceCommand::SetCompanion {
+                    instance: instance.id,
+                    target,
+                }))
+            }
+            Live::Revert => {
+                self.draft_companion = instance.companion_of.clone().unwrap_or_default();
                 None
             }
             Live::Idle => None,

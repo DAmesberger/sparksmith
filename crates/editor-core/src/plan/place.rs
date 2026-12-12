@@ -5,6 +5,10 @@
 //! Both solvers are pure, 100% deterministic functions of `Project` and their
 //! typed request: no clocks, no randomness, no hash-map iteration order, and
 //! every tie is broken canonically by object ID or integer nanometre coordinate.
+use super::companion::{
+    derive_companion_links, distance_to_target_pin_or_center, target_local_pins_mm,
+    target_world_pins_mm,
+};
 use super::geometry::{
     area_polygon, interior_point, loop_polygon_on_board, point_inside_board,
     polygon_contains_inclusive, polygon_signed_area2, region_contains_strict,
@@ -448,6 +452,14 @@ pub(crate) struct EdgeIntentRef {
 pub(crate) struct NearIntentRef {
     pub(crate) target_instance: Id,
     pub(crate) max_distance_nm: Option<Nm>,
+    /// Matching pad coordinates on `target_instance` in its datum-local mm frame
+    /// (e.g. matching VDD / XTAL / USB pads). Empty when targeting part center.
+    pub(crate) target_local_pins_mm: Vec<Point>,
+    /// True when synthesized from schematic companion metadata or topology rather
+    /// than authored explicitly in `project.floorplan.intents`.
+    pub(crate) synthetic: bool,
+    /// Human-readable provenance / citation string.
+    pub(crate) source: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -543,7 +555,7 @@ impl IntentIndex {
                     instance,
                     target_instance,
                     max_distance_nm,
-                    ..
+                    source,
                 } => {
                     idx.near_by_inst
                         .entry(instance)
@@ -551,6 +563,9 @@ impl IntentIndex {
                         .push(NearIntentRef {
                             target_instance,
                             max_distance_nm,
+                            target_local_pins_mm: Vec::new(),
+                            synthetic: false,
+                            source,
                         });
                     idx.referenced_instances.insert(instance);
                 }
@@ -577,6 +592,33 @@ impl IntentIndex {
                     idx.referenced_instances.insert(instance);
                 }
             }
+        }
+
+        // 3. Synthesize `Near` intents from schematic companion tags and
+        //    topology (decoupling caps, crystals, ESD diodes). Never overwrite
+        //    an explicit user/floorplan `PlacementIntent::Near` or locked part.
+        for link in derive_companion_links(project) {
+            if idx.near_by_inst.contains_key(&link.instance)
+                || is_placement_locked(project, link.instance)
+            {
+                continue;
+            }
+            let pins = target_local_pins_mm(
+                project,
+                link.target_instance,
+                link.pin_hint.as_deref(),
+                link.shared_net,
+            );
+            idx.near_by_inst
+                .entry(link.instance)
+                .or_default()
+                .push(NearIntentRef {
+                    target_instance: link.target_instance,
+                    max_distance_nm: Some(link.max_distance_nm),
+                    target_local_pins_mm: pins,
+                    synthetic: true,
+                    source: link.source,
+                });
         }
         idx
     }
@@ -1521,9 +1563,16 @@ fn solve_rough_poses(
             let slot_idx = *near_slot_count.get(&near.target_instance).unwrap_or(&0);
             near_slot_count.insert(near.target_instance, slot_idx + 1);
 
+            let target_pins = target_world_pins_mm(
+                target_pose.position.to_mm_f64(),
+                target_pose.rotation,
+                target_pose.side,
+                &near.target_local_pins_mm,
+            );
             let pos = compute_near_rough_point(
                 board,
                 target_pose.position.to_mm_f64(),
+                &target_pins,
                 footprints.get(&id),
                 footprints.get(&near.target_instance),
                 near.max_distance_nm,
@@ -1568,9 +1617,16 @@ fn solve_rough_poses(
         let pos = if let Some((near, target_pose)) = near_anchor {
             let slot_idx = *near_slot_count.get(&near.target_instance).unwrap_or(&0);
             near_slot_count.insert(near.target_instance, slot_idx + 1);
+            let target_pins = target_world_pins_mm(
+                target_pose.position.to_mm_f64(),
+                target_pose.rotation,
+                target_pose.side,
+                &near.target_local_pins_mm,
+            );
             compute_near_rough_point(
                 board,
                 target_pose.position.to_mm_f64(),
+                &target_pins,
                 footprints.get(&id),
                 footprints.get(&near.target_instance),
                 near.max_distance_nm,
@@ -1616,9 +1672,10 @@ fn compact_cluster_offsets(count: usize, step: f64) -> Vec<Point> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_near_rough_point(
+pub(crate) fn compute_near_rough_point(
     board: &SolvedBoard,
     target_mm: Point,
+    target_pins_world: &[Point],
     part_fp: Option<&LocalPartFootprint>,
     target_fp: Option<&LocalPartFootprint>,
     max_distance_nm: Option<Nm>,
@@ -1628,6 +1685,66 @@ fn compute_near_rough_point(
 ) -> Option<PointNm> {
     let part_r = part_fp.map_or(FALLBACK_HALF_MM, LocalPartFootprint::radius_mm);
     let target_r = target_fp.map_or(FALLBACK_HALF_MM, LocalPartFootprint::radius_mm);
+
+    // When the parent IC exposes matching supply/signal pin(s), place the
+    // companion directly outside the matching pin along the outward normal.
+    if !target_pins_world.is_empty() {
+        let pin = target_pins_world[slot_idx % target_pins_world.len()];
+        let pin_slot = slot_idx / target_pins_world.len();
+        let dx = pin[0] - target_mm[0];
+        let dy = pin[1] - target_mm[1];
+        let len = dx.hypot(dy);
+        let (ux, uy) = if len > 1e-4 {
+            (dx / len, dy / len)
+        } else {
+            (1.0, 0.0)
+        };
+        let (tx, ty) = (-uy, ux);
+        let pin_offset = match max_distance_nm {
+            Some(limit) => (part_r + 0.55)
+                .min(limit.to_mm_f64() * 0.70)
+                .max(0.25_f64.min(limit.to_mm_f64())),
+            None => part_r + 0.55,
+        };
+        let step_lat = (part_r * 2.0 + 0.4).min(2.0);
+        let laterals: [f64; 5] = [0.0, step_lat, -step_lat, 2.0 * step_lat, -2.0 * step_lat];
+        for k in 0..laterals.len() {
+            let lat = laterals[(pin_slot + k) % laterals.len()];
+            let cand_mm = [
+                pin[0] + ux * pin_offset + tx * lat,
+                pin[1] + uy * pin_offset + ty * lat,
+            ];
+            if let Ok(cand) = PointNm::from_mm_f64_rounded(cand_mm)
+                && point_inside_board(board, cand)
+                && !used_points.contains(&(side, cand))
+            {
+                return Some(cand);
+            }
+        }
+        // Fallback around the pin itself in 8 directions.
+        const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const DIRS: [[f64; 2]; 8] = [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [0.0, -1.0],
+            [D, D],
+            [-D, D],
+            [-D, -D],
+            [D, -D],
+        ];
+        for k in 0..DIRS.len() {
+            let dir = DIRS[(slot_idx + k) % DIRS.len()];
+            let cand_mm = [pin[0] + dir[0] * pin_offset, pin[1] + dir[1] * pin_offset];
+            if let Ok(cand) = PointNm::from_mm_f64_rounded(cand_mm)
+                && point_inside_board(board, cand)
+                && !used_points.contains(&(side, cand))
+            {
+                return Some(cand);
+            }
+        }
+    }
+
     let natural_dist = part_r + target_r + 0.5;
     let base_dist = match max_distance_nm {
         Some(limit) => {
@@ -2978,6 +3095,7 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
     let mut initial_anchors: BTreeMap<Id, PointNm> = BTreeMap::new();
     let mut legally_placed_ids: Vec<Id> = Vec::new();
     let mut inline_spines: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+    let mut near_slot_counts: BTreeMap<Id, usize> = BTreeMap::new();
 
     for id in ordered_targets {
         let Some(fp) = footprints.get(&id) else {
@@ -3013,6 +3131,7 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
             &final_poses,
             &footprints,
             project,
+            &mut near_slot_counts,
         );
         let inline_spine = if let Some((spine_pt, spine)) = inline_corridor_target_for(
             project,
@@ -3219,6 +3338,7 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_anchor_for_placed_neighbors(
     id: Id,
     base: Pose,
@@ -3227,27 +3347,57 @@ fn refine_anchor_for_placed_neighbors(
     final_poses: &BTreeMap<Id, Pose>,
     footprints: &BTreeMap<Id, LocalPartFootprint>,
     project: &Project,
+    near_slot_counts: &mut BTreeMap<Id, usize>,
 ) -> Pose {
-    // Only pull dynamically when the part has a `Near` intent (and no fixed Edge).
+    // Pull dynamically when the part has a `Near` intent (and no fixed Edge).
     if !intents.has_fixed_edge(id)
         && let Some(nears) = intents.near_by_inst.get(&id)
         && let Some(first_near) = nears.first()
         && let Some(&target_pose) = final_poses.get(&first_near.target_instance)
     {
-        let cur_dist = distance(base.position.to_mm_f64(), target_pose.position.to_mm_f64());
-        let needs_pull = match first_near.max_distance_nm {
-            Some(limit) => cur_dist > limit.to_mm_f64() * 0.9,
-            None => cur_dist > 10.0,
+        let target_mm = target_pose.position.to_mm_f64();
+        let cur_dist = if first_near.synthetic {
+            distance_to_target_pin_or_center(
+                base.position.to_mm_f64(),
+                target_mm,
+                target_pose.rotation,
+                target_pose.side,
+                &first_near.target_local_pins_mm,
+            )
+        } else {
+            distance(base.position.to_mm_f64(), target_mm)
+        };
+        let needs_pull = if first_near.synthetic {
+            match first_near.max_distance_nm {
+                Some(limit) => cur_dist > limit.to_mm_f64() * 0.75,
+                None => cur_dist > 5.0,
+            }
+        } else {
+            match first_near.max_distance_nm {
+                Some(limit) => cur_dist > limit.to_mm_f64() * 0.9,
+                None => cur_dist > 10.0,
+            }
         };
         if needs_pull {
+            let slot_idx = *near_slot_counts
+                .get(&first_near.target_instance)
+                .unwrap_or(&0);
+            near_slot_counts.insert(first_near.target_instance, slot_idx + 1);
+            let target_pins = target_world_pins_mm(
+                target_mm,
+                target_pose.rotation,
+                target_pose.side,
+                &first_near.target_local_pins_mm,
+            );
             let empty_used = BTreeSet::new();
             if let Some(pulled) = compute_near_rough_point(
                 board,
-                target_pose.position.to_mm_f64(),
+                target_mm,
+                &target_pins,
                 footprints.get(&id),
                 footprints.get(&first_near.target_instance),
                 first_near.max_distance_nm,
-                0,
+                slot_idx,
                 &empty_used,
                 base.side,
             ) {
@@ -3414,11 +3564,25 @@ fn score_candidate(
         }
     }
 
-    // 3. Near intents
+    // 3. Near intents (explicit center-to-center; synthetic prefers target matching pin)
+    let mut synthetic_near_pull_mm = 0.0_f64;
     if let Some(nears) = ctx.intents.near_by_inst.get(&ctx.instance) {
         for near in nears {
             if let Some(target_pose) = ctx.final_poses.get(&near.target_instance) {
-                let actual = distance(pos_mm, target_pose.position.to_mm_f64());
+                let target_mm = target_pose.position.to_mm_f64();
+                let actual = if near.synthetic {
+                    let d = distance_to_target_pin_or_center(
+                        pos_mm,
+                        target_mm,
+                        target_pose.rotation,
+                        target_pose.side,
+                        &near.target_local_pins_mm,
+                    );
+                    synthetic_near_pull_mm += d;
+                    d
+                } else {
+                    distance(pos_mm, target_mm)
+                };
                 if let Some(limit) = near.max_distance_nm {
                     let excess = actual - limit.to_mm_f64();
                     if excess > EPS_MM {
@@ -3500,7 +3664,10 @@ fn score_candidate(
     }
     let hpwl_um = (hpwl_mm * 1000.0).round() as i64;
     let anchor_dist_um = (distance(pos_mm, ctx.anchor.to_mm_f64()) * 1000.0).round() as i64;
-    let anchor_and_hpwl_um = anchor_dist_um.saturating_add(hpwl_um / 3);
+    let near_pull_um = (synthetic_near_pull_mm * 1500.0).round() as i64;
+    let anchor_and_hpwl_um = anchor_dist_um
+        .saturating_add(hpwl_um / 3)
+        .saturating_add(near_pull_um);
 
     CandidateScore {
         intent_violations: violations,
@@ -3660,6 +3827,76 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
         }
     }
 
+    // Phase 2b: Dedicated tight pin-neighborhood scan for parts with `Near`
+    //           intents so companions snuggle tightly beside their target's
+    //           matching supply/XTAL/ESD pin even when the anchor was offset.
+    if let Some(nears) = ctx.intents.near_by_inst.get(&ctx.instance) {
+        for near in nears {
+            let Some(&target_pose) = ctx.final_poses.get(&near.target_instance) else {
+                continue;
+            };
+            let target_mm = target_pose.position.to_mm_f64();
+            let mut pin_centers = target_world_pins_mm(
+                target_mm,
+                target_pose.rotation,
+                target_pose.side,
+                &near.target_local_pins_mm,
+            );
+            if pin_centers.is_empty() {
+                pin_centers.push(target_mm);
+            }
+            let max_r_mm = near
+                .max_distance_nm
+                .map_or(5.0, |d| d.to_mm_f64().clamp(2.5, 6.5));
+            let ring_limit = ((max_r_mm / TIGHT_STEP_MM).ceil() as i32).clamp(6, 16);
+            for center in pin_centers {
+                for ring in 1..=ring_limit {
+                    let mut ring_pts: Vec<PointNm> = Vec::with_capacity((ring * 8) as usize);
+                    for dy in -ring..=ring {
+                        for dx in -ring..=ring {
+                            if dx.abs() != ring && dy.abs() != ring {
+                                continue;
+                            }
+                            let p = [
+                                center[0] + f64::from(dx) * TIGHT_STEP_MM,
+                                center[1] + f64::from(dy) * TIGHT_STEP_MM,
+                            ];
+                            if p[0] < ctx.board_bounds.min[0]
+                                || p[0] > ctx.board_bounds.max[0]
+                                || p[1] < ctx.board_bounds.min[1]
+                                || p[1] > ctx.board_bounds.max[1]
+                            {
+                                continue;
+                            }
+                            if let Ok(pt_nm) = PointNm::from_mm_f64_rounded(p) {
+                                ring_pts.push(pt_nm);
+                            }
+                        }
+                    }
+                    let center_nm = PointNm::from_mm_f64_rounded(center).unwrap_or(ctx.anchor);
+                    ring_pts.sort_by(|a, b| {
+                        dist2(*a, center_nm)
+                            .cmp(&dist2(*b, center_nm))
+                            .then_with(|| a.y_nm.cmp(&b.y_nm))
+                            .then_with(|| a.x_nm.cmp(&b.x_nm))
+                    });
+                    for pt_nm in ring_pts {
+                        let _ = try_candidate_point(ctx, pt_nm, &mut best);
+                    }
+                    if ring >= 8
+                        && best.is_some_and(|(s, _, _)| {
+                            s.intent_violations == 0
+                                && s.keep_clear_hits == 0
+                                && s.airwire_crossings == 0
+                        })
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Phase 3: Local expanding spiral around anchor (no premature dist2 cutoff
     //          when airwire crossings or HPWL can still improve!).
     let anchor_mm = ctx.anchor.to_mm_f64();
@@ -3669,7 +3906,7 @@ fn find_best_legal_pose(ctx: &SearchContext<'_>) -> Option<(PointNm, Angle)> {
         .get(&ctx.instance)
         .is_some_and(|v| {
             v.iter()
-                .any(|n| n.max_distance_nm.is_some_and(|d| d.to_mm_f64() <= 4.0))
+                .any(|n| n.max_distance_nm.is_some_and(|d| d.to_mm_f64() <= 6.0))
         });
     let spiral_step = if has_tight_near {
         TIGHT_STEP_MM
@@ -4099,6 +4336,59 @@ fn evaluate_all_intents(
                         ),
                     });
                 }
+            }
+        }
+    }
+
+    // Also evaluate synthetic companion `Near` intents on evaluated instances so
+    // callers (including `sample_placements` scoring) detect drifted companions.
+    for (&instance, nears) in &intents.near_by_inst {
+        if !evaluated_instances.contains(&instance) && !poses.contains_key(&instance) {
+            continue;
+        }
+        for near in nears {
+            if !near.synthetic {
+                continue;
+            }
+            let Some(limit) = near.max_distance_nm else {
+                continue;
+            };
+            let (Some(&pose), Some(&target_pose)) =
+                (poses.get(&instance), poses.get(&near.target_instance))
+            else {
+                continue;
+            };
+            let max_mm = limit.to_mm_f64();
+            let actual_mm = distance_to_target_pin_or_center(
+                pose.position.to_mm_f64(),
+                target_pose.position.to_mm_f64(),
+                target_pose.rotation,
+                target_pose.side,
+                &near.target_local_pins_mm,
+            );
+            let excess = actual_mm - max_mm;
+            if excess > EPS_MM {
+                let name = part_label(project, instance);
+                let target_name = part_label(project, near.target_instance);
+                let cite = if near.source.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", near.source.trim())
+                };
+                out.push(UnmetIntent {
+                    instance,
+                    intent_summary: format!(
+                        "Keep {name} within {} mm of {target_name}",
+                        mm(max_mm)
+                    ),
+                    shortfall_mm: excess,
+                    reason: format!(
+                        "{name} is {} mm from {target_name}, exceeding the {} mm limit by {} mm{cite}",
+                        mm(actual_mm),
+                        mm(max_mm),
+                        mm(excess)
+                    ),
+                });
             }
         }
     }

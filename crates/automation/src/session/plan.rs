@@ -1001,6 +1001,7 @@ fn note_kind_label(kind: NoteKind) -> &'static str {
         NoteKind::Length => "length",
         NoteKind::VoltageDrop => "voltage_drop",
         NoteKind::Height => "height",
+        NoteKind::Decoupling => "decoupling",
     }
 }
 

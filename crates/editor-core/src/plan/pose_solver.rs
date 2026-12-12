@@ -8,6 +8,7 @@
 //! Pure, 100% deterministic (SplitMix64 PRNG, zero wall-clock or hash-map
 //! non-determinism, zero `unsafe` or panics), and strictly preserves
 //! [`PlacedObstacles::is_legal`] and all existing placement intents.
+use super::companion::distance_to_target_pin_or_center;
 use super::place::{
     IntentIndex, LocalPartFootprint, NetWeights, PlacedObstacles, Pose, build_signal_mst_segments,
     candidate_rotations_for, edge_shortfall_mm, existing_poses, inline_corridor_target_for,
@@ -459,7 +460,7 @@ impl<'a> SolverCtx<'a> {
 
             // Check placement intents for this movable instance.
             if let Some(fp) = self.footprints.get(&id) {
-                let (v, sf) = instance_intent_penalty(
+                let (v, sf, near_pull) = instance_intent_penalty(
                     id,
                     pose,
                     fp,
@@ -470,6 +471,7 @@ impl<'a> SolverCtx<'a> {
                 );
                 intent_violations += v;
                 intent_shortfall += sf;
+                align_cost += near_pull;
             }
         }
 
@@ -610,10 +612,11 @@ fn instance_intent_penalty(
     intents: &IntentIndex,
     poses: &BTreeMap<Id, Pose>,
     pad_edge_clearance: f64,
-) -> (u32, f64) {
+) -> (u32, f64, f64) {
     let pos_mm = pose.position.to_mm_f64();
     let mut violations = 0_u32;
     let mut shortfall = 0.0_f64;
+    let mut near_pull = 0.0_f64;
 
     if let Some(edges) = intents.edge_by_inst.get(&id) {
         for edge_ref in edges {
@@ -649,7 +652,20 @@ fn instance_intent_penalty(
     if let Some(nears) = intents.near_by_inst.get(&id) {
         for near in nears {
             if let Some(target_pose) = poses.get(&near.target_instance) {
-                let actual = distance(pos_mm, target_pose.position.to_mm_f64());
+                let target_mm = target_pose.position.to_mm_f64();
+                let actual = if near.synthetic {
+                    let d = distance_to_target_pin_or_center(
+                        pos_mm,
+                        target_mm,
+                        target_pose.rotation,
+                        target_pose.side,
+                        &near.target_local_pins_mm,
+                    );
+                    near_pull += d * 3.0;
+                    d
+                } else {
+                    distance(pos_mm, target_mm)
+                };
                 if let Some(limit) = near.max_distance_nm {
                     let excess = actual - limit.to_mm_f64();
                     if excess > 1e-6 {
@@ -660,7 +676,7 @@ fn instance_intent_penalty(
             }
         }
     }
-    (violations, shortfall)
+    (violations, shortfall, near_pull)
 }
 
 /// Core joint symbolic pose & pin-alignment optimizer called by both

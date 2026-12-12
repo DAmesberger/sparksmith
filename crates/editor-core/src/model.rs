@@ -123,6 +123,11 @@ pub struct ComponentInstance {
     /// population and purchasing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placement_excluded: bool,
+    /// Optional companion / decoupling parent designator (e.g. `"U1"` or
+    /// `"U1:VDD"`), tagging this part (decoupling capacitor, crystal, ESD
+    /// diode, or bias passive) to be placed tightly beside that parent part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
 }
 
 impl ComponentInstance {
@@ -155,6 +160,7 @@ impl ComponentInstance {
             population,
             bom_excluded,
             placement_excluded,
+            companion_of,
         } = self;
         ComponentInstance {
             // A copied part has no board placement yet. An anchor refers to
@@ -188,6 +194,7 @@ impl ComponentInstance {
             population: *population,
             bom_excluded: *bom_excluded,
             placement_excluded: *placement_excluded,
+            companion_of: companion_of.clone(),
         }
     }
 }
