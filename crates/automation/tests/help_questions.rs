@@ -308,3 +308,67 @@ fn the_audience_changes_only_the_weight_of_a_kind() -> Fallible {
     assert!(!only.hits.is_empty());
     Ok(())
 }
+
+/// Beta.2 QA BUG-S1-13: the palette's command search for "privacy" listed
+/// eleven "Show or hide …" commands: once one topic was close by meaning,
+/// every one of the fifty nearest counted as an answer. A topic found by
+/// meaning alone now answers only when it is itself close, and the AI mode
+/// command is found by its words.
+#[test]
+fn privacy_finds_the_ai_mode_command_and_no_show_or_hide() -> Fallible {
+    use sparksmith_core::help::HelpKind;
+    let shipped = library()?;
+    let index = sparksmith_io::help::load(&shipped)?;
+    let files = sparksmith_io::help::model(&shipped)?.ok_or("the shipped model")?;
+    let model = Model::read(&files.tokenizer, &files.weights, &files.config)?;
+    let both = Search::new(&index, Some(&model))?;
+    let text = Search::new(&index, None)?;
+    for search in [&both, &text] {
+        let hits = search
+            .search("privacy", Audience::People, &[HelpKind::Command], 200)
+            .hits;
+        assert_eq!(
+            hits.first().map(HelpId::as_str),
+            Some("command/app.ai-mode"),
+            "model {}: {hits:?}",
+            search.by_meaning()
+        );
+        let titles: Vec<&str> = hits
+            .iter()
+            .filter_map(|id| index.get(id))
+            .map(|e| e.title.as_str())
+            .collect();
+        assert!(
+            !titles.iter().any(|t| t.starts_with("Show or hide")),
+            "model {}: {titles:?}",
+            search.by_meaning()
+        );
+    }
+    Ok(())
+}
+
+/// Prints what "privacy" finds among the commands (a measurement).
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_privacy() -> Fallible {
+    use sparksmith_core::help::HelpKind;
+    let shipped = library()?;
+    let index = sparksmith_io::help::load(&shipped)?;
+    let files = sparksmith_io::help::model(&shipped)?.ok_or("the shipped model")?;
+    let model = Model::read(&files.tokenizer, &files.weights, &files.config)?;
+    let both = Search::new(&index, Some(&model))?;
+    for q in ["privacy", "hide", "talk to the AI", "units", "imperial"] {
+        let hits = both
+            .search(q, Audience::People, &[HelpKind::Command], 200)
+            .hits;
+        println!(
+            "{q}: hits {:?}",
+            hits.iter().map(HelpId::as_str).collect::<Vec<_>>()
+        );
+        println!(
+            "{q}: near {:?}",
+            both.nearest_by_meaning(q, &[HelpKind::Command], 15)
+        );
+    }
+    Ok(())
+}

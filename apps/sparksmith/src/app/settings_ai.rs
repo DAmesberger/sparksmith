@@ -700,6 +700,14 @@ pub(crate) struct AiPage {
     ai_prefs: Option<account::AccountAiPreferences>,
     /// Newly chosen AI privacy mode to persist to Hub (claimed by the host).
     pending_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
+    /// The account's preferences were asked of the Hub since the window
+    /// opened or the sign-in changed.
+    ai_prefs_asked: bool,
+    /// The asking failed (offline, or the Hub refused).
+    ai_prefs_failed: bool,
+    /// Frames AI mode is still to show, opened and in view (the
+    /// palette's AI mode…).
+    ai_mode_focus: u8,
     #[cfg(test)]
     account_override: bool,
     credit: AccountCredit,
@@ -731,6 +739,9 @@ impl Default for AiPage {
             account: AccountSnapshot::default(),
             ai_prefs: None,
             pending_ai_mode: None,
+            ai_prefs_asked: false,
+            ai_prefs_failed: false,
+            ai_mode_focus: 0,
             #[cfg(test)]
             account_override: false,
             credit: AccountCredit::Idle,
@@ -754,13 +765,35 @@ impl AiPage {
 
     /// Update the cached account AI mode preferences (`plan_locked_sovereign` /
     /// `allowed_modes`) from `GET /v1/account/ai/preferences`.
-    #[allow(dead_code)]
     pub fn set_ai_preferences(&mut self, prefs: Option<account::AccountAiPreferences>) {
+        self.ai_prefs_failed = false;
         self.ai_prefs = prefs;
     }
 
+    /// Whether the host should ask the Hub for the account's AI mode
+    /// preferences: signed in, not known yet and not asked since the window
+    /// opened. True once per asking.
+    pub fn wants_ai_preferences(&mut self) -> bool {
+        let signed_in = matches!(self.account.view, Some(AccountView::SignedIn(_)));
+        if signed_in && self.ai_prefs.is_none() && !self.ai_prefs_asked {
+            self.ai_prefs_asked = true;
+            return true;
+        }
+        false
+    }
+
+    /// The Hub did not answer the preferences asked for: say so rather
+    /// than reading on.
+    pub fn ai_preferences_unavailable(&mut self) {
+        self.ai_prefs_failed = self.ai_prefs_asked && self.ai_prefs.is_none();
+    }
+
+    /// Show AI mode, opened and in view, when the page next draws.
+    pub fn focus_ai_mode(&mut self) {
+        self.ai_mode_focus = FOCUS_FRAMES;
+    }
+
     /// Take an AI privacy mode change requested by the user in Settings › AI.
-    #[allow(dead_code)]
     pub fn take_ai_mode_change(&mut self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
         self.pending_ai_mode.take()
     }
@@ -773,6 +806,8 @@ impl AiPage {
             cancel.set();
         }
         self.credit = AccountCredit::Idle;
+        self.ai_prefs_asked = false;
+        self.ai_prefs_failed = false;
     }
 
     /// Updates the current online account sign-in snapshot for built-in AI.
@@ -814,6 +849,10 @@ impl AiPage {
                 cancel.set();
             }
             self.credit = AccountCredit::Idle;
+            // Another account, or none: its AI mode is read again.
+            self.ai_prefs = None;
+            self.ai_prefs_asked = false;
+            self.ai_prefs_failed = false;
         }
         self.account = AccountSnapshot { registry_url, view };
     }
@@ -846,9 +885,10 @@ impl AiPage {
         self.focus = FOCUS_FRAMES;
     }
 
-    /// Whether Connection is to be brought into view this frame.
+    /// Whether the AI section is to be brought into view this frame
+    /// (Connection, or AI mode).
     pub fn wants_focus(&self) -> bool {
-        self.focus > 0
+        self.focus > 0 || self.ai_mode_focus > 0
     }
 
     /// Whether Connection saved what the chat uses since the last ask.
@@ -958,6 +998,26 @@ impl AiPage {
                 focus,
             );
         });
+        // The privacy routing of the Sparksmith account (Beta.2 QA S1-12):
+        // always shown, so the choice and its plan lock can be found.
+        let signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
+        if self.ai_mode_focus > 0 {
+            self.ai_mode_focus -= 1;
+            kit::open_section(ui, AI_MODE);
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        kit::section(ui, AI_MODE, "AI mode", true, None, |ui| {
+            match &mut self.ai_prefs {
+                Some(prefs) => {
+                    if let Some(chosen) = ai_mode_selector_ui(ui, prefs) {
+                        prefs.ai_mode = chosen;
+                        self.pending_ai_mode = Some(chosen);
+                    }
+                }
+                None => ai_mode_unknown_ui(ui, signed_in, self.ai_prefs_failed),
+            }
+            kit::note(ui, AI_MODE_SCOPE);
+        });
         // Everything else is folded until the person opens it.
         let count = settings.endpoints.len() + settings.agents.len();
         kit::section(
@@ -1000,12 +1060,6 @@ impl AiPage {
             false,
             None,
             |ui| {
-                if let Some(prefs) = &mut self.ai_prefs
-                    && let Some(chosen) = ai_mode_selector_ui(ui, prefs)
-                {
-                    prefs.ai_mode = chosen;
-                    self.pending_ai_mode = Some(chosen);
-                }
                 let mut enabled = settings.extended_telemetry;
                 kit::check(
                     ui,
@@ -1040,11 +1094,6 @@ pub(crate) fn ai_mode_selector_ui(
             && AiPrivacyMode::ALL
                 .iter()
                 .any(|&m| !prefs.is_mode_allowed(m)));
-    let mode_label = |m: AiPrivacyMode| match m {
-        AiPrivacyMode::EuSovereign => "EU Sovereign",
-        AiPrivacyMode::EuHybrid => "EU Hybrid",
-        AiPrivacyMode::Frontier => "Frontier",
-    };
     kit::row(ui, "AI mode", |ui| {
         ui.horizontal_wrapped(|ui| {
             for mode in AiPrivacyMode::ALL {
@@ -1059,7 +1108,7 @@ pub(crate) fn ai_mode_selector_ui(
                 } else {
                     Button::Enabled(allowed)
                 };
-                let mut resp = ui_kit::button(ui, mode_label(mode), style);
+                let mut resp = ui_kit::button(ui, ai_mode_label(mode), style);
                 if !allowed {
                     resp = resp.on_disabled_hover_text(
                         "Requires Personal or Team — manage on hub.sparksmith.io",
@@ -1086,6 +1135,53 @@ pub(crate) fn ai_mode_selector_ui(
     }
     ui.add_space(4.0);
     chosen
+}
+
+/// AI mode's section id.
+pub(crate) const AI_MODE: &str = "settings-ai-mode";
+
+/// What AI mode governs, and what it does not.
+pub(crate) const AI_MODE_SCOPE: &str = "AI mode chooses where the requests the assistant sends \
+     through your Sparksmith account are processed; EU Sovereign keeps them on EU Sovereign \
+     infrastructure. With your own API key or a local model, requests go straight to that \
+     provider and AI mode does not apply.";
+
+/// Why the modes cannot be chosen yet, signed out or not yet read.
+pub(crate) const AI_MODE_SIGNED_OUT: &str = "Sign in to your Sparksmith account to choose. The \
+     Free plan uses EU Sovereign; EU Hybrid and Frontier require Personal or Team.";
+pub(crate) const AI_MODE_READING: &str = "Reading your account's AI mode…";
+pub(crate) const AI_MODE_UNREAD: &str = "Your account's AI mode could not be read from \
+     Sparksmith Hub. Check the connection, then open Settings again.";
+
+/// AI mode before the account's preferences are known: the three modes,
+/// none choosable, and why.
+fn ai_mode_unknown_ui(ui: &mut egui::Ui, signed_in: bool, failed: bool) {
+    use sparksmith_assist::model::AiPrivacyMode;
+    kit::row(ui, "AI mode", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for mode in AiPrivacyMode::ALL {
+                ui_kit::button(ui, ai_mode_label(mode), Button::Enabled(false));
+            }
+        });
+    });
+    kit::note(
+        ui,
+        match (signed_in, failed) {
+            (false, _) => AI_MODE_SIGNED_OUT,
+            (true, false) => AI_MODE_READING,
+            (true, true) => AI_MODE_UNREAD,
+        },
+    );
+}
+
+/// A mode as the selector names it.
+fn ai_mode_label(mode: sparksmith_assist::model::AiPrivacyMode) -> &'static str {
+    use sparksmith_assist::model::AiPrivacyMode;
+    match mode {
+        AiPrivacyMode::EuSovereign => "EU Sovereign",
+        AiPrivacyMode::EuHybrid => "EU Hybrid",
+        AiPrivacyMode::Frontier => "Frontier",
+    }
 }
 
 /// Frames Connect a model… keeps Connection in view and the key field

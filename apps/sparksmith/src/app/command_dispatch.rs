@@ -393,6 +393,12 @@ impl App {
             AppCommand::Settings => self.settings_window.toggle(),
             AppCommand::ConnectAssistants => self.live.toggle_window(),
             AppCommand::CheckUpdates => self.check_updates(),
+            AppCommand::AiMode => {
+                self.settings_window.ai.focus_ai_mode();
+                if !self.settings_window.is_open() {
+                    self.settings_window.toggle();
+                }
+            }
             AppCommand::ToggleAssistant => self.toggle_assistant(ctx),
             AppCommand::LibrarySources => self.sources.open_card(),
             AppCommand::ClearRecent => self.sources.forget_projects(None),

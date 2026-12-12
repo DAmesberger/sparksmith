@@ -397,6 +397,9 @@ impl SettingsWindow {
                 kit::section(ui, "settings-browser", "Browser", true, None, |ui| {
                     self.lists_changed |= browser_rows(ui, &mut self.lists);
                 });
+                kit::section(ui, "settings-units", "Units", true, None, |ui| {
+                    units_rows(ui)
+                });
                 kit::section(ui, "settings-reveal", "Key reveal", true, None, |ui| {
                     reveal_changed |= reveal_rows(ui, reveal);
                 });
@@ -875,6 +878,7 @@ impl super::App {
         self.settings_window
             .ai
             .set_account(reg_url, account_view, may_sign_in);
+        self.ask_account_ai_preferences(ctx);
         let (action, reveal_changed, waiver_changed, profile_changed) = self.settings_window.show(
             ctx,
             &self.registry,
@@ -1415,6 +1419,18 @@ fn account_rows(
         }
     }
     action
+}
+
+/// What lengths show in. Beta.2 QA BUG-S1-15: there was no word of units
+/// in Settings. Lengths show in millimetres only; inch and mil display is
+/// deferred (every length label and field would read the choice), so the
+/// section says so and how to type an inch value meanwhile.
+pub(crate) const UNITS_NOTE: &str = "Inch and mil display is not available yet. Dimensions \
+     and parameters take an inch value typed with its unit, such as 1 in or 100 mil.";
+
+fn units_rows(ui: &mut egui::Ui) {
+    kit::value_row(ui, "Lengths", "Millimetres");
+    kit::note(ui, UNITS_NOTE);
 }
 
 #[cfg(test)]

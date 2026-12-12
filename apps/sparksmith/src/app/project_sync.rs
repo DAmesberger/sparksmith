@@ -3013,10 +3013,14 @@ impl App {
                         self.assistant.conversation.plan_locked_sovereign =
                             prefs.plan_locked_sovereign;
                         self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
-                        if prefs.plan_locked_sovereign {
-                            self.assistant.conversation.ai_privacy_mode =
-                                sparksmith_assist::model::AiPrivacyMode::EuSovereign;
-                        }
+                        // The account's mode is the one the assistant's
+                        // runs ask for (a plan lock makes it EU Sovereign).
+                        self.assistant.conversation.ai_privacy_mode = if prefs.plan_locked_sovereign
+                        {
+                            sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                        } else {
+                            model_ai_mode(prefs.ai_mode)
+                        };
                         self.settings_window.ai.set_ai_preferences(Some(
                             sparksmith_assist::model::account::AccountAiPreferences {
                                 ai_mode: match prefs.ai_mode {
@@ -3034,6 +3038,8 @@ impl App {
                                 allowed_modes: prefs.allowed_modes,
                             },
                         ));
+                    } else {
+                        self.settings_window.ai.ai_preferences_unavailable();
                     }
                     self.project_sync.program_state.project_ai_prefs = project_ai_prefs;
                 }
@@ -3086,9 +3092,22 @@ impl App {
                         Some("Project AI privacy preference updated.".into());
                 }
                 ProgramJobDone::Failed(why) => {
+                    self.settings_window.ai.ai_preferences_unavailable();
                     self.project_sync.program_state.error_message = Some(why);
                 }
             }
+        }
+    }
+
+    /// Ask the Hub for the account's AI mode preferences when Settings ›
+    /// AI mode wants them (signed in, not yet known) and no Hub program job
+    /// is running. Tests reach no Hub: they hand the page its preferences.
+    pub(super) fn ask_account_ai_preferences(&mut self, ctx: &egui::Context) {
+        if cfg!(test) || self.project_sync.program_job.is_some() {
+            return;
+        }
+        if self.settings_window.ai.wants_ai_preferences() {
+            self.dispatch_program_action(ctx, ProgramHubAction::RefreshOrgs);
         }
     }
 
@@ -3968,6 +3987,15 @@ fn run_upload_job(
             }
         }
         Err(e) => JobDone::Failed(e.to_string()),
+    }
+}
+
+/// The Hub contract's AI mode as the assistant's model names it.
+fn model_ai_mode(mode: AiPrivacyMode) -> sparksmith_assist::model::AiPrivacyMode {
+    match mode {
+        AiPrivacyMode::EuSovereign => sparksmith_assist::model::AiPrivacyMode::EuSovereign,
+        AiPrivacyMode::EuHybrid => sparksmith_assist::model::AiPrivacyMode::EuHybrid,
+        AiPrivacyMode::Frontier => sparksmith_assist::model::AiPrivacyMode::Frontier,
     }
 }
 

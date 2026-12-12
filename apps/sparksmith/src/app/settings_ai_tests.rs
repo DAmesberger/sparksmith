@@ -1319,3 +1319,124 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
     );
     Ok(())
 }
+
+/// Beta.2 QA BUG-S1-12: Settings had no AI mode to find: the selector sat
+/// in the folded Privacy section and drew nothing until the Hub had sent
+/// the account's preferences. AI mode is now its own open section: signed
+/// out it lists the three modes, none choosable, and says why (the Free
+/// plan's EU Sovereign lock included); signed in it reads, then says when
+/// the Hub did not answer; with a plan lock the GUI-21 lock copy shows
+/// without unfolding anything.
+#[test]
+fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
+    use sparksmith_assist::model::AiPrivacyMode;
+    use sparksmith_assist::model::account::AccountAiPreferences;
+    let mut ax = settings_at(SMALL)?;
+    ax.app.settings_window.ai.set_test_account(
+        "https://hub.sparksmith.io".into(),
+        Some(AccountView::SignedOut),
+        true,
+    );
+    ax.settle();
+    assert!(ax.texts.iter().any(|t| t == "AI MODE"), "{:?}", ax.texts);
+    for mode in ["EU Sovereign", "EU Hybrid", "Frontier"] {
+        assert!(scroll_to(&mut ax, Role::Button, mode)?.disabled, "{mode}");
+    }
+    scroll_to_text(&mut ax, AI_MODE_SIGNED_OUT)?;
+    scroll_to_text(&mut ax, AI_MODE_SCOPE)?;
+    // Signed out, nothing is asked of the Hub.
+    assert!(!ax.app.settings_window.ai.wants_ai_preferences());
+
+    // Signed in: asked once, read, and said when it failed.
+    ax.app.settings_window.ai.set_test_account(
+        "https://hub.sparksmith.io".into(),
+        Some(AccountView::SignedIn(Some("ada@example.com".into()))),
+        true,
+    );
+    ax.settle();
+    assert!(ax.app.settings_window.ai.wants_ai_preferences());
+    assert!(!ax.app.settings_window.ai.wants_ai_preferences());
+    scroll_to_text(&mut ax, AI_MODE_READING)?;
+    ax.app.settings_window.ai.ai_preferences_unavailable();
+    ax.settle();
+    scroll_to_text(&mut ax, AI_MODE_UNREAD)?;
+
+    // A Free plan's lock: EU Sovereign only, and the lock copy, unfolded.
+    ax.app
+        .settings_window
+        .ai
+        .set_ai_preferences(Some(AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuSovereign,
+            plan_locked_sovereign: true,
+            allowed_modes: Vec::new(),
+        }));
+    ax.settle();
+    assert!(!scroll_to(&mut ax, Role::Button, "EU Sovereign")?.disabled);
+    assert!(ax.find(Role::Button, "EU Hybrid")?.disabled);
+    assert!(ax.find(Role::Button, "Frontier")?.disabled);
+    scroll_to_text(&mut ax, "Requires Personal or Team — manage on")?;
+    assert!(
+        !ax.has(
+            Role::CheckBox,
+            "Help improve Sparksmith AI (opt-in, 30-day max retention)"
+        ),
+        "Privacy & AI Diagnostics stays folded"
+    );
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S1-13: Ctrl+P "privacy" listed eleven unrelated "Show
+/// or hide …" commands and no way to the AI mode. It now lists AI mode
+/// (privacy)… and no Show or hide command; Enter opens Settings at AI mode.
+/// (The test app listed no Show or hide command even before the fix: the
+/// ranking by meaning that listed them is held by the shipped-model test
+/// `help_questions::privacy_finds_the_ai_mode_command_and_no_show_or_hide`.)
+#[test]
+fn the_palette_finds_ai_mode_by_privacy_and_nothing_unrelated() -> Fallible {
+    let mut ax = app_at(LARGE)?;
+    ax.app
+        .engine
+        .set_context(sparksmith_io::standards::shipped_context()?);
+    // Whatever else on screen is named "Show or hide …" (not a row).
+    let show_or_hide = |ax: &Ax| ax.dump().matches("Show or hide").count();
+    let before = show_or_hide(&ax);
+    ax.app.run_command(&ax.ctx, "app.palette");
+    ax.settle();
+    // The help search is made off the window's thread; until it is, the
+    // palette ranks by letters. Wait for the search itself.
+    let started = std::time::Instant::now();
+    while ax.app.help.commands(&ax.app.engine, "privacy").is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            return Err("the help search was never made".into());
+        }
+        ax.frame(vec![]);
+    }
+    ax.type_text("privacy");
+    ax.settle();
+    let dump = ax.dump();
+    assert!(dump.contains("AI mode (privacy)…"), "{dump}");
+    assert_eq!(show_or_hide(&ax), before, "{dump}");
+    ax.key(egui::Key::Enter);
+    ax.settle();
+    assert!(ax.app.settings_window.is_open());
+    assert!(ax.texts.iter().any(|t| t == "AI MODE"), "{:?}", ax.texts);
+    scroll_to(&mut ax, Role::Button, "EU Sovereign")?;
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S1-15: Settings had no word of units. Inch and mil
+/// display is deferred; Settings › Units says lengths are in millimetres
+/// and how to type an inch value meanwhile.
+#[test]
+fn settings_say_what_units_lengths_are_in() -> Fallible {
+    let mut ax = settings_at(SMALL)?;
+    scroll_to_text(&mut ax, "UNITS")?;
+    scroll_to(&mut ax, Role::Label, "Lengths")?;
+    assert!(
+        ax.texts.iter().any(|t| t == "Millimetres"),
+        "{:?}",
+        ax.texts
+    );
+    scroll_to_text(&mut ax, crate::app::settings_window::UNITS_NOTE)?;
+    Ok(())
+}
