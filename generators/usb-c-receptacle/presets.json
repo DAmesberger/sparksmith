@@ -20,7 +20,7 @@
    "row_b_y": 0,
    "land_width": 300000,
    "power_land_width": 600000,
-   "land_length": 1150000,
+   "land_length": 1050000,
    "hole_diameter": 0,
    "shield_x": 4320000,
    "front_shield_y": -1075000,
@@ -44,7 +44,7 @@
    "page": 1
   },
   "basis": "cited",
-  "note": "Outline 8.94 × 7.35 × 3.31 mm, 8.34 × 2.56 mm mating opening centred at 1.73 mm, 12 single-row SMD lands (0.30/0.60 × 1.15 mm at y = 3.68 mm), 4 plated shield slots (0.60 × 1.40 / 1.70 mm in 1.00 × 1.80 / 2.10 mm pads at ±4.32 mm) and 2 Ø0.65 mm NPTH locating holes at (±2.89, 2.605 mm) directly from GCT usb4105.pdf sheet 1."
+  "note": "Outline 8.94 × 7.35 × 3.31 mm, 8.34 × 2.56 mm mating opening centred at 1.73 mm, 12 single-row SMD lands (0.30/0.60 × 1.05 mm at y = 3.68 mm, trimmed 0.10 mm from GCT's 1.15 mm nominal land length so A1B12/B1A12 maintain 0.225 mm >= 0.20 mm pad-to-NPTH clearance under standard/JLCPCB/PCBWay rules), 4 plated shield slots (0.60 × 1.40 / 1.70 mm in 1.00 × 1.80 / 2.10 mm pads at ±4.32 mm) and 2 Ø0.65 mm NPTH locating holes at (±2.89, 2.605 mm)."
  },
  {
   "key": "usbc-16p-smd-usb4110",

@@ -685,3 +685,103 @@ fn mid_step_folding_keeps_300_round_autonomous_step_below_window_across_sizes_wi
     }
     Ok(())
 }
+
+#[test]
+fn mid_step_folding_hysteresis_keeps_prefix_immutable_for_next_20_turns() -> Fallible {
+    let context_tokens = 131_072u64;
+    let policy = Policy {
+        window_tokens: u64::MAX,
+        ..crate::chat::tests::config()?.policy
+    };
+    // Simulate a realistic calibrated estimator (1.35x raw char estimate + fixed overhead).
+    let estimate = |h: &[Message]| -> u64 {
+        let raw = crate::usage::estimated_tokens(
+            h.iter()
+                .map(|m| crate::model::appended_chars(&m.content))
+                .sum::<u64>(),
+        );
+        ((raw as f64) * 1.35) as u64 + 6_000
+    };
+
+    let mut history = vec![user(
+        "Build a dense 4-layer USB-C wearable board with PMIC, IMU, BLE, and ESD protection.",
+    )];
+    let mut round = 0usize;
+    let mut first_fold_round = None;
+
+    // Grow conversation until mid-step folding fires at >= 80% of window.
+    while first_fold_round.is_none() && round < 400 {
+        round += 1;
+        let apply_input = json!({
+            "expected_revision": round - 1,
+            "operations": [{
+                "op": "component.place",
+                "params": {
+                    "designator": format!("U{round}"),
+                    "notes": "subcircuit placement batch ".repeat(40),
+                }
+            }]
+        });
+        let small_reply = json!({
+            "revision": round,
+            "changes": {"added": {"instances": [round]}},
+            "outcomes": [{"instance_placed": {"instance": round, "designator": format!("U{round}")}}]
+        })
+        .to_string();
+        let call_id = format!("r_{round}");
+        history.push(calls(&[(&call_id, "apply", apply_input)]));
+        history.push(results(&[(&call_id, small_reply)]));
+
+        if let Some(condensed) = condense(&mut history, &policy, context_tokens, &estimate) {
+            first_fold_round = Some(round);
+            let target_tokens = (MID_STEP_FOLD_TARGET * context_tokens as f64) as u64;
+            assert!(
+                condensed.after_tokens <= target_tokens,
+                "fold at round {round} must drop to <= 55% ({target_tokens}), got {}",
+                condensed.after_tokens
+            );
+        }
+    }
+
+    let fold_round = first_fold_round.ok_or("mid-step folding never triggered at 80%")?;
+    let frozen_prefix = history.clone();
+    let frozen_len = frozen_prefix.len();
+
+    // The next 20 turns must NOT trigger another fold or mutate the frozen prefix,
+    // preserving 100% KV-cache prefix immutability.
+    for delta in 1usize..=20 {
+        let r = fold_round + delta;
+        let apply_input = json!({
+            "expected_revision": r - 1,
+            "operations": [{
+                "op": "component.place",
+                "params": {
+                    "designator": format!("C{r}"),
+                    "notes": "decoupling capacitor placement ".repeat(30),
+                }
+            }]
+        });
+        let reply = json!({
+            "revision": r,
+            "changes": {"added": {"instances": [r]}},
+            "outcomes": [{"instance_placed": {"instance": r, "designator": format!("C{r}")}}],
+            "summary": "placed cleanly ".repeat(35),
+        })
+        .to_string();
+        let call_id = format!("r_{r}");
+        history.push(calls(&[(&call_id, "apply", apply_input)]));
+        history.push(results(&[(&call_id, reply)]));
+
+        let res = condense(&mut history, &policy, context_tokens, &estimate);
+        assert_eq!(
+            res, None,
+            "turn +{delta} after fold must NOT re-trigger condense/fold (KV-cache thrash)"
+        );
+        assert_eq!(
+            &history[..frozen_len],
+            frozen_prefix.as_slice(),
+            "turn +{delta} mutated the frozen KV-cache prefix"
+        );
+    }
+    Ok(())
+}

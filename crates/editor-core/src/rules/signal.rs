@@ -76,6 +76,25 @@ pub enum RoutingStage {
     Cleanup = 4,
 }
 
+impl RoutingStage {
+    /// Snake-case display label matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Power => "power",
+            Self::Escapes => "escapes",
+            Self::Critical => "critical",
+            Self::Slow => "slow",
+            Self::Cleanup => "cleanup",
+        }
+    }
+}
+
+impl std::fmt::Display for RoutingStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl SignalClass {
     /// Every signal class in canonical priority order.
     pub const ALL: [Self; 6] = [

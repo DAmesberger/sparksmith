@@ -142,14 +142,71 @@ struct LivePerson {
     events_path: std::path::PathBuf,
     collector: TurnMetricsCollector,
     step_count: u32,
+    /// The run's session and output folder, for the per-stage checkpoints.
+    session: Arc<Mutex<Session>>,
+    out: std::path::PathBuf,
+}
+
+/// The checkpoint file a finished `build-board` step is saved as, if any
+/// (`checkpoints/00-requirements.sparksmith` .. `06-visual-fab`; the run writes
+/// `07-final` after the workflow ends).
+fn checkpoint_name(step: &str) -> Option<&'static str> {
+    match step {
+        "requirements_and_parts" => Some("00-requirements"),
+        "schematic_and_erc" => Some("01-schematic"),
+        "floorplan_anchor_lock" => Some("02-floorplan"),
+        "placement_picker" => Some("03-placement"),
+        "autoroute_repair" => Some("04-routing"),
+        "route_report" => Some("05-route-report"),
+        "visual_critique_fab" => Some("06-visual-fab"),
+        _ => None,
+    }
 }
 
 impl LivePerson {
-    fn new(events_path: std::path::PathBuf, run_id: String) -> Self {
+    fn new(
+        events_path: std::path::PathBuf,
+        run_id: String,
+        session: Arc<Mutex<Session>>,
+        out: std::path::PathBuf,
+    ) -> Self {
         Self {
             events_path,
             collector: TurnMetricsCollector::new(Some(run_id), 1),
             step_count: 0,
+            session,
+            out,
+        }
+    }
+
+    /// Save the board as it stands after `step`; a failure is logged, never fatal.
+    fn save_checkpoint(&self, step: &str) {
+        let Some(name) = checkpoint_name(step) else {
+            return;
+        };
+        let dir = self.out.join("checkpoints");
+        let saved = fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let file = self
+                    .session
+                    .try_lock()
+                    .map_err(|_| "session busy".to_owned())?
+                    .engine()
+                    .to_file();
+                let path = dir.join(format!("{name}.sparksmith"));
+                sparksmith_io::write_project(&path, &file).map_err(|e| e.to_string())?;
+                Ok(path)
+            });
+        match saved {
+            Ok(path) => {
+                append_jsonl(
+                    &self.events_path,
+                    &json!({"kind": "checkpoint", "step": step, "file": path.to_string_lossy()}),
+                );
+                eprintln!("[workflow-live] checkpoint {}", path.display());
+            }
+            Err(why) => eprintln!("[workflow-live] checkpoint after {step} failed: {why}"),
         }
     }
 }
@@ -173,6 +230,7 @@ impl Person for LivePerson {
                     &json!({"kind": "step_finished", "step": step, "summary": summary}),
                 );
                 eprintln!("[workflow-live] step finished: {step} — {summary}");
+                self.save_checkpoint(step);
             }
             WorkflowEvent::Ended { end, .. } => {
                 append_jsonl(
@@ -406,7 +464,12 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     inputs.insert("profile".into(), Value::String("default".into()));
 
     let mut desk = SharedSessionDesk(Arc::clone(&shared_session));
-    let mut person = LivePerson::new(events_path, run_id.clone());
+    let mut person = LivePerson::new(
+        events_path,
+        run_id.clone(),
+        Arc::clone(&shared_session),
+        out.clone(),
+    );
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
     let outcome = run_workflow(
@@ -429,6 +492,9 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     let saved_path = out.join("final.sparksmith");
     let file = session.engine().to_file();
     sparksmith_io::write_project(&saved_path, &file)?;
+    let checkpoints = out.join("checkpoints");
+    fs::create_dir_all(&checkpoints)?;
+    sparksmith_io::write_project(&checkpoints.join("07-final.sparksmith"), &file)?;
     dump_timelapse_snapshots(&mut session, &out)?;
 
     let project = session.engine().project();

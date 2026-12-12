@@ -292,7 +292,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     let end_stage = brief.through_stage.unwrap_or(RoutingStage::Cleanup);
     if start_stage > end_stage {
         return Err(Error::Invalid(format!(
-            "autoroute.stage_range: from_stage ({start_stage:?}) must not follow through_stage ({end_stage:?})"
+            "autoroute.stage_range: from_stage ({start_stage}) must not follow through_stage ({end_stage})"
         )));
     }
     let run_stage = |stage: RoutingStage| -> bool { stage >= start_stage && stage <= end_stage };
@@ -4622,149 +4622,146 @@ mod tests {
         // Build a synthetic 4-pin fine-pitch (0.5 mm pitch) connector footprint
         // with pads [VBUS, DP, DN, GND] in a single 0.5 mm row, and a matching
         // coarse-pitch (2.54 mm) companion connector without fine pitch.
-        let mut make_conn = |pitch_mm: f64,
-                             pos: Point,
-                             base_id: u64,
-                             inst_id: Id|
-         -> (Id, [Id; 4]) {
-            let pkg_id = DefinitionId(base_id);
-            let fp_id = DefinitionId(base_id + 1);
-            let sym_id = DefinitionId(base_id + 2);
-            let bind_id = DefinitionId(base_id + 3);
-            let comp_id = DefinitionId(base_id + 4);
-            let terms = [1u32, 2, 3, 4];
-            let pkg = PackageDefinition {
-                next_local: 5,
-                terminals: terms
-                    .iter()
-                    .map(|&t| PackageTerminal {
-                        id: PackageTerminalId(t),
-                        designation: t.to_string(),
-                    })
-                    .collect(),
-                envelope_nm: [
-                    crate::units::Nm::from_mm_f64_rounded(3.0).unwrap(),
-                    crate::units::Nm::from_mm_f64_rounded(2.0).unwrap(),
-                    crate::units::Nm::from_mm_f64_rounded(1.0).unwrap(),
-                ],
-                model: PackageModel::NoBody,
-                placement: Default::default(),
-                mechanical: None,
-                datums: Vec::new(),
-                leads: Vec::new(),
-                joints: None,
-            };
-            let pads: Vec<Pad> = terms
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| {
-                    Pad::smd_rect(
+        let mut make_conn =
+            |pitch_mm: f64,
+             pos: Point,
+             base_id: u64,
+             inst_id: Id|
+             -> std::result::Result<(Id, [Id; 4]), Box<dyn std::error::Error>> {
+                let pkg_id = DefinitionId(base_id);
+                let fp_id = DefinitionId(base_id + 1);
+                let sym_id = DefinitionId(base_id + 2);
+                let bind_id = DefinitionId(base_id + 3);
+                let comp_id = DefinitionId(base_id + 4);
+                let terms = [1u32, 2, 3, 4];
+                let pkg = PackageDefinition {
+                    next_local: 5,
+                    terminals: terms
+                        .iter()
+                        .map(|&t| PackageTerminal {
+                            id: PackageTerminalId(t),
+                            designation: t.to_string(),
+                        })
+                        .collect(),
+                    envelope_nm: [
+                        crate::units::Nm::from_mm_f64_rounded(3.0)?,
+                        crate::units::Nm::from_mm_f64_rounded(2.0)?,
+                        crate::units::Nm::from_mm_f64_rounded(1.0)?,
+                    ],
+                    model: PackageModel::NoBody,
+                    placement: Default::default(),
+                    mechanical: None,
+                    datums: Vec::new(),
+                    leads: Vec::new(),
+                    joints: None,
+                };
+                let mut pads = Vec::with_capacity(terms.len());
+                for (i, &t) in terms.iter().enumerate() {
+                    pads.push(Pad::smd_rect(
                         PadId(t),
                         PackageTerminalId(t),
                         t.to_string(),
-                        crate::units::PointNm::from_mm_f64_rounded([(i as f64) * pitch_mm, 0.0])
-                            .unwrap(),
-                        crate::units::PointNm::from_mm_f64_rounded([0.28, 0.8]).unwrap(),
-                    )
-                })
-                .collect();
-            let fp = FootprintDefinition {
-                package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
-                pads,
-                next_local: 5,
-                ..FootprintDefinition::default()
+                        crate::units::PointNm::from_mm_f64_rounded([(i as f64) * pitch_mm, 0.0])?,
+                        crate::units::PointNm::from_mm_f64_rounded([0.28, 0.8])?,
+                    ));
+                }
+                let fp = FootprintDefinition {
+                    package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
+                    pads,
+                    next_local: 5,
+                    ..FootprintDefinition::default()
+                };
+                let comp = ComponentDefinition {
+                    designator_prefix: "J".into(),
+                    next_local: 5,
+                    terminals: terms
+                        .iter()
+                        .map(|&t| Terminal {
+                            id: TerminalId(t),
+                            name: t.to_string(),
+                            class: template_term_class.clone(),
+                        })
+                        .collect(),
+                    representations: vec![crate::ids::SymbolRef::new(sym_id, Revision::FIRST)],
+                    implementations: vec![crate::ids::BindingRef::new(bind_id, Revision::FIRST)],
+                    ..ComponentDefinition::default()
+                };
+                let sym = SymbolDefinition {
+                    component: comp_id,
+                    ..SymbolDefinition::default()
+                };
+                let bind = BindingDefinition {
+                    component: comp_id,
+                    package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
+                    footprints: vec![crate::ids::FootprintRef::new(fp_id, Revision::FIRST)],
+                    mappings: terms
+                        .iter()
+                        .map(|&t| TerminalMap {
+                            terminal: TerminalId(t),
+                            package_terminal: PackageTerminalId(t),
+                            pin_delay: None,
+                        })
+                        .collect(),
+                    unavailable: Vec::new(),
+                    swap_groups: Vec::new(),
+                };
+                let meta = |id: DefinitionId| DefinitionMeta {
+                    name: format!("conn_{id}"),
+                    ..Default::default()
+                };
+                p.library.packages.push(Published {
+                    id: pkg_id,
+                    revision: Revision::FIRST,
+                    meta: meta(pkg_id),
+                    definition: pkg,
+                });
+                p.library.footprints.push(Published {
+                    id: fp_id,
+                    revision: Revision::FIRST,
+                    meta: meta(fp_id),
+                    definition: fp,
+                });
+                p.library.symbols.push(Published {
+                    id: sym_id,
+                    revision: Revision::FIRST,
+                    meta: meta(sym_id),
+                    definition: sym,
+                });
+                p.library.bindings.push(Published {
+                    id: bind_id,
+                    revision: Revision::FIRST,
+                    meta: meta(bind_id),
+                    definition: bind,
+                });
+                p.library.components.push(Published {
+                    id: comp_id,
+                    revision: Revision::FIRST,
+                    meta: meta(comp_id),
+                    definition: comp,
+                });
+                let mut inst = template_inst.clone();
+                inst.id = inst_id;
+                inst.designator = format!("J{inst_id}");
+                inst.component = ComponentRef::new(comp_id, Revision::FIRST);
+                inst.representation = sym_id;
+                inst.physical = Some(crate::model::PhysicalChoice {
+                    binding: bind_id,
+                    footprint: fp_id,
+                });
+                p.instances.push(inst);
+                let mut pl = template_pl.clone();
+                pl.instance = inst_id;
+                pl.position = pos;
+                pl.rotation_deg = 0.0;
+                pl.layer = crate::model::Layer::Top;
+                pl.locked = false;
+                p.placements.push(pl);
+                Ok((inst_id, [1, 2, 3, 4]))
             };
-            let comp = ComponentDefinition {
-                designator_prefix: "J".into(),
-                next_local: 5,
-                terminals: terms
-                    .iter()
-                    .map(|&t| Terminal {
-                        id: TerminalId(t),
-                        name: t.to_string(),
-                        class: template_term_class.clone(),
-                    })
-                    .collect(),
-                representations: vec![crate::ids::SymbolRef::new(sym_id, Revision::FIRST)],
-                implementations: vec![crate::ids::BindingRef::new(bind_id, Revision::FIRST)],
-                ..ComponentDefinition::default()
-            };
-            let sym = SymbolDefinition {
-                component: comp_id,
-                ..SymbolDefinition::default()
-            };
-            let bind = BindingDefinition {
-                component: comp_id,
-                package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
-                footprints: vec![crate::ids::FootprintRef::new(fp_id, Revision::FIRST)],
-                mappings: terms
-                    .iter()
-                    .map(|&t| TerminalMap {
-                        terminal: TerminalId(t),
-                        package_terminal: PackageTerminalId(t),
-                        pin_delay: None,
-                    })
-                    .collect(),
-                unavailable: Vec::new(),
-                swap_groups: Vec::new(),
-            };
-            let meta = |id: DefinitionId| DefinitionMeta {
-                name: format!("conn_{id}"),
-                ..Default::default()
-            };
-            p.library.packages.push(Published {
-                id: pkg_id,
-                revision: Revision::FIRST,
-                meta: meta(pkg_id),
-                definition: pkg,
-            });
-            p.library.footprints.push(Published {
-                id: fp_id,
-                revision: Revision::FIRST,
-                meta: meta(fp_id),
-                definition: fp,
-            });
-            p.library.symbols.push(Published {
-                id: sym_id,
-                revision: Revision::FIRST,
-                meta: meta(sym_id),
-                definition: sym,
-            });
-            p.library.bindings.push(Published {
-                id: bind_id,
-                revision: Revision::FIRST,
-                meta: meta(bind_id),
-                definition: bind,
-            });
-            p.library.components.push(Published {
-                id: comp_id,
-                revision: Revision::FIRST,
-                meta: meta(comp_id),
-                definition: comp,
-            });
-            let mut inst = template_inst.clone();
-            inst.id = inst_id;
-            inst.designator = format!("J{inst_id}");
-            inst.component = ComponentRef::new(comp_id, Revision::FIRST);
-            inst.representation = sym_id;
-            inst.physical = Some(crate::model::PhysicalChoice {
-                binding: bind_id,
-                footprint: fp_id,
-            });
-            p.instances.push(inst);
-            let mut pl = template_pl.clone();
-            pl.instance = inst_id;
-            pl.position = pos;
-            pl.rotation_deg = 0.0;
-            pl.layer = crate::model::Layer::Top;
-            pl.locked = false;
-            p.placements.push(pl);
-            (inst_id, [1, 2, 3, 4])
-        };
 
-        let (fine_inst, _) = make_conn(0.5, [15.0, 8.0], 9100, 9101);
-        let (coarse_inst, _) = make_conn(2.54, [15.0, 28.0], 9200, 9201);
-        let (other_inst, _) = make_conn(2.54, [32.0, 28.0], 9300, 9301);
+        let (fine_inst, _) = make_conn(0.5, [15.0, 8.0], 9100, 9101)?;
+        let (coarse_inst, _) = make_conn(2.54, [15.0, 28.0], 9200, 9201)?;
+        let (other_inst, _) = make_conn(2.54, [32.0, 28.0], 9300, 9301)?;
 
         let vbus_id = 9401;
         let dp_id = 9402;

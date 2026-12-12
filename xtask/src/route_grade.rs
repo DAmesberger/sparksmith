@@ -3074,16 +3074,27 @@ fn draw_som_pill_skia(
     let max_x = (pix.width() as f32 - pill_w - 4.0).max(4.0);
     let max_y = (pix.height() as f32 - pill_h - 4.0).max(4.0);
 
-    let offsets: [(f32, f32); 9] = [
+    // Short-nudge adjacent offsets first (N, S, E, W, diagonals, then outer
+    // ring) before falling back to `(0.0, 0.0)`, keeping badges right beside
+    // vias/bends instead of covering them.
+    let nudge_y = (0.5 * pill_h + 6.0).max(12.0);
+    let nudge_x = (0.5 * pill_w + 6.0).max(12.0);
+    let diag_x = (0.5 * pill_w + 4.0).max(11.0);
+    let diag_y = (0.5 * pill_h + 4.0).max(11.0);
+    let offsets: [(f32, f32); 13] = [
+        (0.0, -nudge_y),
+        (0.0, nudge_y),
+        (nudge_x, 0.0),
+        (-nudge_x, 0.0),
+        (diag_x, -diag_y),
+        (-diag_x, -diag_y),
+        (diag_x, diag_y),
+        (-diag_x, diag_y),
+        (0.0, -(pill_h + 10.0)),
+        (0.0, pill_h + 10.0),
+        (pill_w + 10.0, 0.0),
+        (-(pill_w + 10.0), 0.0),
         (0.0, 0.0),
-        (0.0, -(pill_h + 6.0)),
-        (0.0, pill_h + 6.0),
-        (pill_w + 6.0, 0.0),
-        (-(pill_w + 6.0), 0.0),
-        (pill_w + 4.0, -(pill_h + 4.0)),
-        (-(pill_w + 4.0), -(pill_h + 4.0)),
-        (pill_w + 4.0, pill_h + 4.0),
-        (-(pill_w + 4.0), pill_h + 4.0),
     ];
 
     let mut chosen = (
@@ -3106,10 +3117,10 @@ fn draw_som_pill_skia(
     }
 
     let (x, y) = chosen;
-    let cx = x + 0.5 * pill_w;
-    let cy = y + 0.5 * pill_h;
-    if (cx - target_x).hypot(cy - target_y) > 4.0 {
-        stroke_line(pix, target_x, target_y, cx, cy, border, 1.1);
+    let anchor_x = target_x.clamp(x, x + pill_w);
+    let anchor_y = target_y.clamp(y, y + pill_h);
+    if (anchor_x - target_x).hypot(anchor_y - target_y) > 1.5 {
+        stroke_line(pix, target_x, target_y, anchor_x, anchor_y, border, 1.0);
     }
 
     fill_rect(
@@ -3118,12 +3129,12 @@ fn draw_som_pill_skia(
         y,
         pill_w,
         pill_h,
-        Color::from_rgba8(10, 12, 16, 238),
+        Color::from_rgba8(10, 12, 16, 165),
     );
-    stroke_line(pix, x, y, x + pill_w, y, border, 1.4);
-    stroke_line(pix, x + pill_w, y, x + pill_w, y + pill_h, border, 1.4);
-    stroke_line(pix, x + pill_w, y + pill_h, x, y + pill_h, border, 1.4);
-    stroke_line(pix, x, y + pill_h, x, y, border, 1.4);
+    stroke_line(pix, x, y, x + pill_w, y, border, 1.0);
+    stroke_line(pix, x + pill_w, y, x + pill_w, y + pill_h, border, 1.0);
+    stroke_line(pix, x + pill_w, y + pill_h, x, y + pill_h, border, 1.0);
+    stroke_line(pix, x, y + pill_h, x, y, border, 1.0);
     draw_text(
         pix,
         (x + pad_x) as i32,

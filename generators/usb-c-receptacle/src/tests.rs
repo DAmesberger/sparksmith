@@ -72,6 +72,45 @@ fn usb4105_preset_matches_gct_drawing() -> Result<(), Vec<Problem>> {
         .ok_or_else(Vec::new)?;
     assert_eq!(s1.at, [-4_320_000, -1_075_000]);
     assert!(s1.hole.as_ref().is_some_and(|h| h.plated));
+
+    // Every NPTH locating hole must maintain >= 0.20 mm clearance to every SMD pad
+    // so standard / JLCPCB / PCBWay pad-to-NPTH DRC passes with 0 errors.
+    let npths: Vec<&Pad> = g
+        .footprint
+        .pads
+        .iter()
+        .filter(|p| p.hole.as_ref().is_some_and(|h| !h.plated))
+        .collect();
+    assert_eq!(npths.len(), 2);
+    for npth in &npths {
+        let Some(Hole {
+            shape: HoleShape::Round { diameter_nm },
+            ..
+        }) = npth.hole
+        else {
+            return Err(Vec::new());
+        };
+        let r = (diameter_nm as f64) * 0.5e-6;
+        let (hx, hy) = (npth.at[0] as f64 * 1e-6, npth.at[1] as f64 * 1e-6);
+        for pad in &g.footprint.pads {
+            if pad.hole.is_some() {
+                continue;
+            }
+            if let PadShape::Rect { size } = pad.shape {
+                let (px, py) = (pad.at[0] as f64 * 1e-6, pad.at[1] as f64 * 1e-6);
+                let (hw, hl) = (size[0] as f64 * 0.5e-6, size[1] as f64 * 0.5e-6);
+                let dx = ((hx - px).abs() - hw).max(0.0);
+                let dy = ((hy - py).abs() - hl).max(0.0);
+                let clearance_mm = dx.hypot(dy) - r;
+                assert!(
+                    clearance_mm >= 0.20,
+                    "NPTH {} to pad {} clearance {clearance_mm:.4} mm < 0.20 mm",
+                    npth.key,
+                    pad.key
+                );
+            }
+        }
+    }
     Ok(())
 }
 

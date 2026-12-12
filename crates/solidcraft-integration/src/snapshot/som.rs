@@ -877,17 +877,28 @@ fn draw_badge_pill(
     let max_x = (canvas.w as f32 - pill_w - 4.0).max(4.0);
     let max_y = (canvas.h as f32 - pill_h - 4.0).max(4.0);
 
-    // Deterministic candidate offsets to prevent pill collisions.
-    let offsets: [(f32, f32); 9] = [
+    // Deterministic short-nudge offsets (10-14+ px adjacent: N, S, E, W,
+    // diagonals, then outer ring) BEFORE falling back to `(0.0, 0.0)` so
+    // badges stay immediately next to the target feature without covering
+    // vias or bends.
+    let nudge_y = (0.5 * pill_h + 6.0).max(12.0);
+    let nudge_x = (0.5 * pill_w + 6.0).max(12.0);
+    let diag_x = (0.5 * pill_w + 4.0).max(11.0);
+    let diag_y = (0.5 * pill_h + 4.0).max(11.0);
+    let offsets: [(f32, f32); 13] = [
+        (0.0, -nudge_y),
+        (0.0, nudge_y),
+        (nudge_x, 0.0),
+        (-nudge_x, 0.0),
+        (diag_x, -diag_y),
+        (-diag_x, -diag_y),
+        (diag_x, diag_y),
+        (-diag_x, diag_y),
+        (0.0, -(pill_h + 10.0)),
+        (0.0, pill_h + 10.0),
+        (pill_w + 10.0, 0.0),
+        (-(pill_w + 10.0), 0.0),
         (0.0, 0.0),
-        (0.0, -(pill_h + 6.0)),
-        (0.0, pill_h + 6.0),
-        (pill_w + 6.0, 0.0),
-        (-(pill_w + 6.0), 0.0),
-        (pill_w + 4.0, -(pill_h + 4.0)),
-        (-(pill_w + 4.0), -(pill_h + 4.0)),
-        (pill_w + 4.0, pill_h + 4.0),
-        (-(pill_w + 4.0), pill_h + 4.0),
     ];
 
     let mut chosen = (
@@ -910,14 +921,14 @@ fn draw_badge_pill(
     }
 
     let (x, y) = chosen;
-    let center_x = x + 0.5 * pill_w;
-    let center_y = y + 0.5 * pill_h;
-    if (center_x - target_x).hypot(center_y - target_y) > 4.0 {
-        canvas.stroke_line(target_x, target_y, center_x, center_y, border, 1.1);
+    let anchor_x = target_x.clamp(x, x + pill_w);
+    let anchor_y = target_y.clamp(y, y + pill_h);
+    if (anchor_x - target_x).hypot(anchor_y - target_y) > 1.5 {
+        canvas.stroke_line(target_x, target_y, anchor_x, anchor_y, border, 1.0);
     }
 
-    canvas.fill_rect(x, y, pill_w, pill_h, [10, 12, 16, 238]);
-    canvas.stroke_rect(x, y, pill_w, pill_h, border, 1.3);
+    canvas.fill_rect(x, y, pill_w, pill_h, [10, 12, 16, 165]);
+    canvas.stroke_rect(x, y, pill_w, pill_h, border, 1.0);
     canvas.draw_text(
         (x + pad_x) as i32,
         (y + pad_y) as i32,

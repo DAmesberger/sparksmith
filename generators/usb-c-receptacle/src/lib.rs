@@ -267,7 +267,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "land_length",
             "Signal land length (y)",
             [400 * UM, 3 * MM],
-            1_150_000,
+            1_050_000,
             "lands",
         ),
         length(

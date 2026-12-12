@@ -719,8 +719,31 @@ const SMALL_REPLY: usize = 400;
 /// autonomous steps never hit the context ceiling from accumulated assistant
 /// `apply` payloads).
 const MID_STEP_FOLD_TRIGGER: f64 = 0.80;
+/// Hysteresis target share for mid-step folding: once triggered at
+/// `>= MID_STEP_FOLD_TRIGGER`, fold oldest completed rounds in ONE batch all
+/// the way down until estimated tokens `<= MID_STEP_FOLD_TARGET * window`,
+/// keeping the prompt prefix immutable for the next ~40–80 turns so KV-cache
+/// hit rates stay high.
+const MID_STEP_FOLD_TARGET: f64 = 0.55;
 /// Compact carry-forward summary prefix for overflowed older kept facts.
 const EARLIER_ITEMS_PREFIX: &str = "Earlier kept items: ";
+
+/// Bytes of un-stubbed replies strictly before `from` that `clear_before`
+/// would replace with stubs.
+fn clearable_reply_bytes(history: &[Message], from: usize) -> u64 {
+    let mut bytes = 0u64;
+    for message in history.iter().take(from) {
+        for part in &message.content {
+            if let Part::ToolResult { text, .. } = part
+                && !text.starts_with(STUB)
+                && text.len() > SMALL_REPLY
+            {
+                bytes = bytes.saturating_add(text.len() as u64);
+            }
+        }
+    }
+    bytes
+}
 
 /// Valid `(Assistant, User)` completed round cut boundaries strictly inside
 /// `1..from` (preserving `history[0]`, the initial user prompt + `[Kept record]`).
@@ -742,12 +765,14 @@ fn foldable_round_cuts(history: &[Message], from: usize) -> Vec<usize> {
 }
 
 /// Condense when the estimated prompt passes the trigger: clear every
-/// earlier reply that is not small (an edit's stub keeps its ids). If the
-/// estimated prompt STILL exceeds `0.80 * policy.window(context_tokens)` after
-/// clearing replies, deterministically fold the oldest complete tool-call /
-/// tool-result rounds strictly before `keep_rounds` into `[Kept record]` and
-/// drop those folded messages cleanly (never injecting synthetic keys into
-/// assistant tool-call arguments).
+/// earlier reply that is not small (an edit's stub keeps its ids), batched by
+/// `policy.batch_chars` when still below `MID_STEP_FOLD_TRIGGER` so single
+/// replies do not churn the KV cache on every turn. If the estimated prompt
+/// reaches `>= 0.80 * policy.window(context_tokens)` after clearing replies,
+/// deterministically fold the oldest complete tool-call / tool-result rounds
+/// strictly before `keep_rounds` into `[Kept record]` in ONE batch down to
+/// `<= 0.55 * policy.window(context_tokens)` (never injecting synthetic keys
+/// into assistant tool-call arguments).
 pub fn condense(
     history: &mut Vec<Message>,
     policy: &Policy,
@@ -756,26 +781,71 @@ pub fn condense(
 ) -> Option<Condensed> {
     let window = policy.window(context_tokens);
     let before = estimate(history);
+    let trigger_tokens = (policy.trigger * window as f64) as u64;
     if (before as f64) <= policy.trigger * window as f64 {
         return None;
     }
     let from = kept_from(history, policy.keep_rounds);
-    let (cleared, _) = clear_before(history, from, |text| text.len() > SMALL_REPLY);
+    let fold_threshold = (MID_STEP_FOLD_TRIGGER * window as f64) as u64;
+
+    // Below the 80% fold threshold, avoid rewriting the prefix for a single
+    // small reply unless clearing drops below `trigger` or a full `batch_chars`
+    // batch has accumulated.
+    let should_clear = if before >= fold_threshold {
+        true
+    } else {
+        let clearable = clearable_reply_bytes(history, from);
+        clearable > 0
+            && (clearable >= policy.batch_chars as u64
+                || before.saturating_sub(crate::usage::estimated_tokens(clearable))
+                    <= trigger_tokens)
+    };
+    let cleared = if should_clear {
+        clear_before(history, from, |text| text.len() > SMALL_REPLY).0
+    } else {
+        0
+    };
 
     let after_clear = estimate(history);
-    let fold_threshold = (MID_STEP_FOLD_TRIGGER * window as f64) as u64;
     let mut folded_rounds = 0usize;
     let mut kept_record: Option<String> = None;
 
-    if after_clear > fold_threshold && from > 1 {
-        let cuts = foldable_round_cuts(history, from);
-        if !cuts.is_empty() {
-            let fold_target = (policy.target.clamp(0.35, 0.65) * window as f64) as u64;
-            let need_bytes = crate::usage::estimated_bytes(after_clear.saturating_sub(fold_target));
-            let max_record_chars =
-                (crate::usage::estimated_bytes(window / 10) as usize).clamp(3_000, 16_000);
-            // Accumulate dropped character counts across complete rounds to pick a
-            // single clean cut without cloning history per round.
+    if after_clear >= fold_threshold && from > 1 {
+        let fold_target = (MID_STEP_FOLD_TARGET * window as f64) as u64;
+        let max_record_chars =
+            (crate::usage::estimated_bytes(window / 10) as usize).clamp(3_000, 16_000);
+        // Hysteresis batch fold: fold oldest completed rounds in ONE call until
+        // estimated tokens are `<= 0.55 * window` (or no foldable rounds remain
+        // before `keep_rounds`).
+        loop {
+            let cur_tokens = estimate(history);
+            if cur_tokens <= fold_target {
+                break;
+            }
+            let cur_from = kept_from(history, policy.keep_rounds);
+            if cur_from <= 1 {
+                break;
+            }
+            let cuts = foldable_round_cuts(history, cur_from);
+            if cuts.is_empty() {
+                break;
+            }
+            let existing_record_bytes = history
+                .first()
+                .and_then(|m| {
+                    m.content.iter().find_map(|p| match p {
+                        Part::Text { text, .. } if text.starts_with(RECORD) => {
+                            Some(text.len() as u64)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or(0);
+            let record_growth_bytes =
+                (max_record_chars as u64).saturating_sub(existing_record_bytes);
+            let need_bytes = crate::usage::estimated_bytes(cur_tokens.saturating_sub(fold_target))
+                .saturating_add(record_growth_bytes);
+
             let mut dropped_bytes = 0u64;
             let mut prev = 1usize;
             let mut chosen_cut = *cuts.last().unwrap_or(&1);
@@ -790,13 +860,14 @@ pub fn condense(
                     break;
                 }
             }
-            if chosen_cut > 1 {
-                let kept = record_bounded(&history[..chosen_cut], max_record_chars);
-                folded_rounds = (chosen_cut - 1) / 2;
-                history.drain(1..chosen_cut);
-                put_record(history, &kept);
-                kept_record = Some(kept);
+            if chosen_cut <= 1 {
+                break;
             }
+            let kept = record_bounded(&history[..chosen_cut], max_record_chars);
+            folded_rounds += (chosen_cut - 1) / 2;
+            history.drain(1..chosen_cut);
+            put_record(history, &kept);
+            kept_record = Some(kept);
         }
     }
 
