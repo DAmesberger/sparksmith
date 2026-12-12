@@ -684,6 +684,7 @@ fn generate_top_k_corridors(
             penalties: vec![0.0; space.via_sites.len()],
         },
         allow_overuse: false,
+        via_multipliers: Vec::new(),
     };
     let mut banned_portals: BTreeSet<(CopperLayer, u32)> = BTreeSet::new();
 

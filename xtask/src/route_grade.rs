@@ -11,6 +11,14 @@
 //!     [--save-rerouted <path.sparksmith>]
 //!     [--profile <id>]
 //!     [--strict-exit]
+//!     [--prior-model <none|auto|DIR>] [--prior-config <prior-tuning.json>]
+//!     [--prior-strength <f64>] [--prior-waves <1|2>]
+//!
+//! The `--prior-*` flags run `--reroute` with the learned routing prior
+//! (`sparksmith-route-infer`, GPU only): `none` (default) routes classically,
+//! `auto` uses `$SPARKROUTE_PRIOR_DIR` or `~/.config/sparksmith/models/routing-prior`,
+//! anything else is a model folder. The folder's tuning is overlaid by
+//! `--prior-config`, then by single flags; every value is recorded in the JSON.
 //! ```
 //!
 //! Tier 1 computes zero-overfitting geometric and electrical craftsmanship
@@ -26,6 +34,7 @@ use sparksmith_core::format::{EditorFile, FILE_VERSION};
 use sparksmith_core::geometry::{Bounds, Point, Shape, polygon_contains, segment_distance};
 use sparksmith_core::ids::Id;
 use sparksmith_core::issues::{self, IssueArea, IssueReport, IssueScope};
+use sparksmith_core::layout::autoroute::PriorTuningConfig;
 use sparksmith_core::layout::autoroute::board::{AutorouteHooks, plan_autoroute_with_hooks};
 use sparksmith_core::layout::autoroute::global::AutorouteBrief;
 use sparksmith_core::layout::autoroute::profile::RoutingProfile;
@@ -39,6 +48,7 @@ use sparksmith_core::layout::{
 use sparksmith_core::library::Drafts;
 use sparksmith_core::model::fill::FillRegion;
 use sparksmith_core::model::{CopperLayer, Project, Track, Via};
+use sparksmith_route_infer::{HotSwapPriorBackend, resolve_model_dir};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -60,6 +70,16 @@ struct CliOptions {
     save_rerouted: Option<PathBuf>,
     profile: Option<String>,
     strict_exit: bool,
+    prior: PriorCli,
+}
+
+/// `--prior-*` flags.
+#[derive(Clone, Debug, Default)]
+struct PriorCli {
+    model: Option<String>,
+    config: Option<PathBuf>,
+    strength: Option<f64>,
+    waves: Option<u8>,
 }
 
 fn parse_args(args: &[String]) -> Result<CliOptions> {
@@ -71,6 +91,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut save_rerouted: Option<PathBuf> = None;
     let mut profile: Option<String> = None;
     let mut strict_exit = false;
+    let mut prior = PriorCli::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -112,6 +133,42 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                         .clone(),
                 );
             }
+            "--prior-model" => {
+                i += 1;
+                prior.model = Some(
+                    args.get(i)
+                        .ok_or("--prior-model requires none, auto or a model folder")?
+                        .clone(),
+                );
+            }
+            "--prior-config" => {
+                i += 1;
+                prior.config = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--prior-config requires a JSON file path")?,
+                ));
+            }
+            "--prior-strength" => {
+                i += 1;
+                let v: f64 = args
+                    .get(i)
+                    .ok_or("--prior-strength requires a number")?
+                    .parse()
+                    .map_err(|e| format!("--prior-strength: {e}"))?;
+                prior.strength = Some(v);
+            }
+            "--prior-waves" => {
+                i += 1;
+                let v: u8 = args
+                    .get(i)
+                    .ok_or("--prior-waves requires 1 or 2")?
+                    .parse()
+                    .map_err(|e| format!("--prior-waves: {e}"))?;
+                if !(1..=2).contains(&v) {
+                    return Err("--prior-waves must be 1 or 2".into());
+                }
+                prior.waves = Some(v);
+            }
             "--strict-exit" => {
                 strict_exit = true;
             }
@@ -120,7 +177,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                     "unknown route-grade flag '{other}'; usage: cargo xtask route-grade \
                      <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] \
                      [--reroute] [--save-import PATH] [--save-rerouted PATH] \
-                     [--profile ID] [--strict-exit]"
+                     [--profile ID] [--strict-exit] [--prior-model none|auto|DIR] \
+                     [--prior-config PATH] [--prior-strength F] [--prior-waves 1|2]"
                 )
                 .into());
             }
@@ -137,7 +195,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let input = input.ok_or(
         "usage: cargo xtask route-grade <board.sparksmith|board.kicad_pcb> \
          [--out-dir DIR] [--json PATH] [--reroute] [--save-import PATH] \
-         [--save-rerouted PATH] [--profile ID] [--strict-exit]",
+         [--save-rerouted PATH] [--profile ID] [--strict-exit] [--prior-model none|auto|DIR] \
+         [--prior-config PATH] [--prior-strength F] [--prior-waves 1|2]",
     )?;
 
     Ok(CliOptions {
@@ -149,6 +208,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         save_rerouted,
         profile,
         strict_exit,
+        prior,
     })
 }
 
@@ -199,7 +259,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // --reroute mode: strip copper on a copy, run SparkRoute headless, refill
     // stale pours, and grade side-by-side.
     let t0 = Instant::now();
-    let (rerouted_project, route_summary) = strip_and_reroute(&original_project)?;
+    let (rerouted_project, route_summary) = strip_and_reroute(&original_project, &opts.prior)?;
     let reroute_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if let Some(ref save_path) = opts.save_rerouted {
@@ -357,9 +417,50 @@ pub struct AutorouteSummary {
     pub vias_added: usize,
     pub open_connections: usize,
     pub status: String,
+    /// `--prior-model` as given (`none` when absent).
+    pub prior_model: String,
+    /// Backend, device, precision and model of the learned prior, when it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_infer_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_nets: Option<usize>,
+    /// The effective (sanitized) tuning, when a prior was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_tuning: Option<PriorTuningConfig>,
+    /// Why a requested prior did not run (no model, no GPU adapter, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_error: Option<String>,
 }
 
-fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> {
+/// The backend and tuning `--prior-*` asks for: `None` routes classically.
+fn prior_setup(cli: &PriorCli) -> Result<Option<(HotSwapPriorBackend, PriorTuningConfig)>> {
+    let spec = cli.model.as_deref().unwrap_or("none");
+    let Some(dir) = resolve_model_dir(spec) else {
+        if spec.trim().eq_ignore_ascii_case("auto") {
+            eprintln!("  [prior] auto: no model folder found; routing classically");
+        }
+        return Ok(None);
+    };
+    let backend = HotSwapPriorBackend::headless(&dir);
+    let mut tuning = sparksmith_route_infer::tuning::folder_tuning_checked(&dir)?;
+    if let Some(cfg) = &cli.config {
+        tuning = sparksmith_route_infer::tuning::overlay_file(&tuning, cfg)?;
+    }
+    if let Some(s) = cli.strength {
+        tuning.strength = s;
+    }
+    if let Some(w) = cli.waves {
+        tuning.waves = w;
+    }
+    Ok(Some((backend, tuning.sanitized())))
+}
+
+fn strip_and_reroute(
+    original: &Project,
+    prior_cli: &PriorCli,
+) -> Result<(Project, AutorouteSummary)> {
     let mut stripped = original.clone();
     stripped.tracks.clear();
     stripped.vias.clear();
@@ -368,7 +469,12 @@ fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> 
     }
 
     let profile = load_routing_profile()?;
-    let brief = AutorouteBrief::default();
+    let prior = prior_setup(prior_cli)?;
+    let brief = AutorouteBrief {
+        prior_model: prior_cli.model.clone(),
+        prior_tuning: prior.as_ref().map(|(_, t)| t.clone()),
+        ..AutorouteBrief::default()
+    };
     // Print elapsed time at every stage transition so slow stages on dense
     // boards are visible in the benchmark log.
     let started = std::time::Instant::now();
@@ -388,6 +494,9 @@ fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> 
     let hooks = AutorouteHooks {
         cancel: None,
         progress: Some(&on_progress),
+        prior: prior
+            .as_ref()
+            .map(|(b, _)| b as &dyn sparksmith_core::layout::autoroute::PortalPriorBackend),
     };
     let plan = plan_autoroute_with_hooks(&stripped, &brief, &profile, &hooks)?;
     for row in plan.report.nets.iter().filter(|r| r.open_connections > 0) {
@@ -407,6 +516,17 @@ fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> 
         tracks_added: plan.edits.add.len(),
         vias_added: plan.edits.vias.len(),
         open_connections: plan.report.open_connections,
+        prior_model: prior_cli.model.clone().unwrap_or_else(|| "none".into()),
+        prior_backend: plan.report.prior_backend.clone(),
+        prior_infer_ms: plan.report.prior_infer_ms,
+        prior_nets: plan.report.prior_nets,
+        prior_tuning: prior.as_ref().map(|(_, t)| t.clone()),
+        prior_error: prior.as_ref().and_then(|(b, _)| {
+            plan.report.prior_backend.is_none().then(|| {
+                b.error()
+                    .unwrap_or_else(|| "the prior predicted no nets".into())
+            })
+        }),
         status: if plan.report.clean_pass {
             "clean_pass".into()
         } else {

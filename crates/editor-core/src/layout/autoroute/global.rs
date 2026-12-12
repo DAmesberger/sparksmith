@@ -11,6 +11,10 @@ use super::connect::{
     resolve_corridor_portals,
 };
 use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
+use super::prior::{
+    NetPortalPrior, PriorTuningConfig, ProjectedPrior, combine_multipliers, merge_projections,
+    project_prior,
+};
 use super::profile::RoutingProfile;
 use super::strategy::{
     CostScheduleAction, L6_NUM_FEATURES, RoutingStrategy, build_l3b_portal_graph, build_l6_state,
@@ -93,6 +97,15 @@ pub struct AutorouteBrief {
     /// Detailed routing mode passed to `router::plan` / `pair_plan`.
     #[serde(default)]
     pub mode: RouteMode,
+    /// Learned routing prior (`route.portal_prior`): `"none"` turns it off;
+    /// `"auto"` or a model folder is resolved by the caller that supplies the
+    /// GPU backend. Without a backend routing is classical whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_model: Option<String>,
+    /// Tuning of the learned prior for this run (the model folder's own
+    /// tuning otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_tuning: Option<PriorTuningConfig>,
 }
 
 fn default_profile_id() -> String {
@@ -115,6 +128,8 @@ impl Default for AutorouteBrief {
             refill_pours: true,
             prefer_floorplan: true,
             mode: RouteMode::Shove,
+            prior_model: None,
+            prior_tuning: None,
         }
     }
 }
@@ -387,10 +402,56 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
     extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
     extra_via_history: &BTreeMap<u32, f64>,
     strategy: Option<&RoutingStrategy>,
+    round_log: Option<&mut Vec<RoundTelemetry>>,
+    wavefront_backend: Option<&dyn WavefrontBackend>,
+    force_wavefront: bool,
+    cancel: Option<&AtomicBool>,
+) -> GlobalPlan {
+    solve_global_with_prior(
+        project,
+        brief,
+        profile,
+        space,
+        aux,
+        guidance,
+        extra_portal_history,
+        extra_via_history,
+        strategy,
+        round_log,
+        wavefront_backend,
+        force_wavefront,
+        cancel,
+        None,
+    )
+}
+
+/// Learned routing priors handed to PathFinder v2 (`prior.rs`): per-net
+/// predicted copper fields and the tuning that projects them.
+#[derive(Clone, Copy)]
+pub struct GlobalPrior<'a> {
+    pub priors: &'a BTreeMap<Id, NetPortalPrior>,
+    pub tuning: &'a PriorTuningConfig,
+}
+
+/// [`solve_global_with_context_strategy_wavefront_and_cancel`] with optional
+/// learned priors. `None`, an inert tuning or no prior for a task's net leave
+/// that task's pricing exactly classical.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_prior(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
+    extra_via_history: &BTreeMap<u32, f64>,
+    strategy: Option<&RoutingStrategy>,
     mut round_log: Option<&mut Vec<RoundTelemetry>>,
     wavefront_backend: Option<&dyn WavefrontBackend>,
     force_wavefront: bool,
     cancel: Option<&AtomicBool>,
+    prior: Option<GlobalPrior<'_>>,
 ) -> GlobalPlan {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let rules = BoardRules::of(project);
@@ -765,6 +826,39 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
         }
     }
 
+    // Optional learned routing prior (`prior.rs`): per-task portal multipliers
+    // combined into the floorplan / L3b ones and per-task via-site multipliers.
+    let mut task_via_multipliers: Vec<Vec<f64>> = vec![Vec::new(); tasks.len()];
+    if let Some(gp) = prior.filter(|gp| !gp.tuning.is_inert() && !gp.priors.is_empty()) {
+        let mut projected: BTreeMap<Id, Option<ProjectedPrior>> = BTreeMap::new();
+        let mut project_net = |net: Id| -> Option<ProjectedPrior> {
+            projected
+                .entry(net)
+                .or_insert_with(|| {
+                    gp.priors
+                        .get(&net)
+                        .and_then(|p| project_prior(p, space, gp.tuning))
+                })
+                .clone()
+        };
+        for (tid, task) in tasks.iter().enumerate() {
+            let proj = match task.params.pair_nets {
+                Some([p, n]) => match (project_net(p), project_net(n)) {
+                    (Some(a), Some(b)) => Some(merge_projections(&a, &b)),
+                    (a, b) => a.or(b),
+                },
+                None => project_net(task.net),
+            };
+            let Some(proj) = proj else { continue };
+            if let Some(mults) = task_multipliers.get_mut(tid) {
+                combine_multipliers(mults, &proj.portal_multipliers, gp.tuning.mult_floor());
+            }
+            if let Some(v) = task_via_multipliers.get_mut(tid) {
+                *v = proj.via_multipliers;
+            }
+        }
+    }
+
     // Record immutable base task costs so optional L6 per-round multipliers
     // scale cleanly without drift.
     let base_via_costs: Vec<f64> = tasks.iter().map(|t| t.params.via_cost).collect();
@@ -883,6 +977,7 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
                         penalties: std::mem::take(&mut demand.via_penalties),
                     },
                     allow_overuse,
+                    via_multipliers: std::mem::take(&mut task_via_multipliers[tid]),
                 };
                 let outcome = topo::find_path(
                     space,
@@ -901,6 +996,7 @@ pub fn solve_global_with_context_strategy_wavefront_and_cancel(
                 demand.via_penalties = pricing.via_pricing.penalties;
                 task_multipliers[tid] = pricing.multipliers;
                 task_forbidden[tid] = pricing.forbidden_portals;
+                task_via_multipliers[tid] = pricing.via_multipliers;
                 match outcome {
                     TopoOutcome::Found(tp) => {
                         demand.add_path(

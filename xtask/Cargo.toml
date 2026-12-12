@@ -25,6 +25,8 @@ sparksmith-generators.workspace = true
 sha2.workspace = true
 # `update-signing`: whether the app carries a release key.
 sparksmith-update.workspace = true
+# `route-grade --prior-model`: the learned routing prior on a headless GPU.
+sparksmith-route-infer.workspace = true
 # `release-version`: the release's version against the published ones (MIT OR Apache-2.0).
 semver = "1"
 # Parses Rust for the UI container gate (MIT OR Apache-2.0; already in the tree).

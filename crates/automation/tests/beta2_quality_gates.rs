@@ -1371,6 +1371,7 @@ fn gate_2b_sparkroute_2_0_cancellation_latency_under_50ms() -> Fallible {
     let hooks = AutorouteHooks {
         cancel: Some(&cancel),
         progress: Some(&progress_cb),
+        ..Default::default()
     };
     let res =
         plan_autoroute_with_strategy_and_hooks(&bare, &brief, &profile, strategy.as_ref(), &hooks);

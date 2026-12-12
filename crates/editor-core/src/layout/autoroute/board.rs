@@ -37,10 +37,11 @@ use super::diagnostics::{RouteDiagnostics, build_diagnostics};
 use super::escape;
 use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
 use super::funnel::SiblingOrderTable;
-use super::global::{
-    AutorouteBrief, GlobalConnKind, solve_global_with_context_strategy_wavefront_and_cancel,
-};
+use super::global::{AutorouteBrief, GlobalConnKind, GlobalPrior, solve_global_with_prior};
 use super::polish;
+use super::prior::{
+    PortalPriorBackend, PriorRunState, PriorTuningConfig, prior_enabled, prior_target_nets,
+};
 use super::profile::RoutingProfile;
 use super::repair;
 use super::report::{NetRouteRow, RouteReport, route_report_with_diagnostics};
@@ -141,6 +142,8 @@ const MAX_IMPROVEMENT_VICTIMS: usize = 3;
 pub struct AutorouteHooks<'a> {
     pub cancel: Option<&'a AtomicBool>,
     pub progress: Option<&'a dyn Fn(AutorouteProgress)>,
+    /// Learned routing prior (`prior.rs`); `None` routes classically.
+    pub prior: Option<&'a dyn PortalPriorBackend>,
 }
 
 impl AutorouteHooks<'_> {
@@ -181,6 +184,15 @@ pub struct AutorouteReport {
     pub summary_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<RouteDiagnostics>,
+    /// The learned routing prior's backend and model, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_backend: Option<String>,
+    /// Total prior inference time over all waves, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_infer_ms: Option<f64>,
+    /// Nets that received a prior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_nets: Option<usize>,
 }
 
 /// Complete planned atomic edit for `layout.autoroute` (applied as one undo step).
@@ -193,6 +205,17 @@ pub struct AutoroutePlan {
     /// Whether pours should be refilled in the same transaction.
     pub refill_pours: bool,
     pub report: AutorouteReport,
+}
+
+/// The priors of `state` for PathFinder v2, `None` when there are none.
+fn global_prior<'a>(
+    state: &'a PriorRunState,
+    tuning: &'a PriorTuningConfig,
+) -> Option<GlobalPrior<'a>> {
+    (!state.priors.is_empty()).then_some(GlobalPrior {
+        priors: &state.priors,
+        tuning,
+    })
 }
 
 /// Pure, deterministic whole-board autorouter (`plan_autoroute`): computes the
@@ -408,9 +431,36 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         open_connections: count_total_open(&work, &scope),
         pass: 1,
     });
+    // Learned routing prior, wave 1 (`prior.rs`): predicted on the
+    // plane-stitched board for every in-scope signal net before global
+    // routing. Off without a backend, with `prior_model = "none"`, an inert
+    // tuning or more than four copper layers: then routing is classical.
+    let prior_tuning = brief
+        .prior_tuning
+        .clone()
+        .or_else(|| hooks.prior.and_then(|b| b.default_tuning()))
+        .unwrap_or_default()
+        .sanitized();
+    let prior_backend = hooks
+        .prior
+        .filter(|_| prior_enabled(&work, brief.prior_model.as_deref(), true, &prior_tuning));
+    let mut prior_state = PriorRunState::default();
+    if let Some(backend) = prior_backend {
+        let plane_set: BTreeSet<Id> = plane_nets.iter().copied().collect();
+        let candidates: Vec<Id> = work
+            .nets
+            .iter()
+            .filter(|n| in_scope(n.id) && n.terminals.len() >= 2 && !plane_set.contains(&n.id))
+            .map(|n| n.id)
+            .collect();
+        let nets = prior_target_nets(&work, &candidates, prior_tuning.min_manhattan_mm);
+        prior_state.predict(backend, &work, &space, &nets, &prior_tuning, hooks.cancel);
+        check_cancel(0, total_nets_count, 0, 0)?;
+    }
+
     let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
     let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
-    let mut global = solve_global_with_context_strategy_wavefront_and_cancel(
+    let mut global = solve_global_with_prior(
         &work,
         brief,
         profile,
@@ -424,6 +474,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         None,
         false,
         hooks.cancel,
+        global_prior(&prior_state, &prior_tuning),
     );
     check_cancel(0, total_nets_count, count_total_open(&work, &scope), 1)?;
 
@@ -778,7 +829,21 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         let mut reneg_profile = profile.clone();
         reneg_profile.max_negotiation_rounds = reneg_profile.max_negotiation_rounds.min(6);
         reneg_profile.max_priority_retries = reneg_profile.max_priority_retries.min(2);
-        let reneg = solve_global_with_context_strategy_wavefront_and_cancel(
+        // Learned routing prior, wave 2: re-predict the still-open nets on the
+        // board with the copper committed so far (obstacles and partner copper
+        // now show it). Wave 1 priors are reprojected onto the rebuilt space.
+        if let Some(backend) = prior_backend
+            && prior_tuning.waves >= 2
+        {
+            let open: Vec<Id> = failed_tasks
+                .iter()
+                .map(|f| f.net)
+                .collect::<BTreeSet<Id>>()
+                .into_iter()
+                .collect();
+            prior_state.predict(backend, &work, &space, &open, &prior_tuning, hooks.cancel);
+        }
+        let reneg = solve_global_with_prior(
             &work,
             brief,
             &reneg_profile,
@@ -792,6 +857,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             None,
             false,
             hooks.cancel,
+            global_prior(&prior_state, &prior_tuning),
         );
         check_cancel(
             routed_nets_stage3.len(),
@@ -1874,6 +1940,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             findings_resolved,
             summary_lines,
             diagnostics: Some(diag),
+            prior_backend: prior_state.backend.clone(),
+            prior_infer_ms: prior_state.infer_ms,
+            prior_nets: prior_state
+                .backend
+                .as_ref()
+                .map(|_| prior_state.priors.len()),
         },
     })
 }
@@ -2823,6 +2895,7 @@ mod tests {
         let hooks = AutorouteHooks {
             cancel: Some(&cancel),
             progress: Some(&progress),
+            ..Default::default()
         };
         let res = plan_autoroute_with_hooks(
             &p,
@@ -2858,6 +2931,7 @@ mod tests {
         let hooks = AutorouteHooks {
             cancel: Some(&cancel),
             progress: Some(&progress),
+            ..Default::default()
         };
         let res = plan_autoroute_with_hooks(
             &p,

@@ -391,6 +391,7 @@ impl App {
                 0.0,
             );
         }
+        let routing_prior = sources.routing_prior().clone();
         let mut app = Self::with_parts(
             &cc.egui_ctx,
             viewport::Viewport::new(render_state, &cc.egui_ctx),
@@ -407,6 +408,16 @@ impl App {
             },
         );
         app.welcome = welcome.then(|| app.engine.revision());
+        // The learned routing prior runs on the renderer's device (Settings › Routing).
+        app.autoroute.set_gpu(
+            std::sync::Arc::new(render_state.device.clone()),
+            std::sync::Arc::new(render_state.queue.clone()),
+        );
+        app.autoroute
+            .set_prior(crate::autoroute_worker::PriorConfig {
+                enabled: routing_prior.enabled,
+                folder: routing_prior.folder,
+            });
         Ok(app)
     }
 

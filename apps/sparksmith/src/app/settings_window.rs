@@ -77,10 +77,24 @@ pub(crate) struct SettingsWindow {
     /// The Updates section: the app sets it before [`Self::show`] and
     /// applies it after.
     pub updates: UpdatesPage,
+    pub routing_prior: RoutingPriorPage,
 }
 
 /// Settings › Updates: the automatic check and Check now.
 #[derive(Clone, Debug, Default)]
+/// Settings › Routing: the learned routing prior (GPU).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RoutingPriorPage {
+    pub enabled: bool,
+    /// The model folder as typed; empty: the default folder.
+    pub folder: String,
+    /// What the default folder resolves to, for the hint.
+    pub default_folder: String,
+    /// Whether a model is installed in the folder in use.
+    pub installed: bool,
+    pub changed: bool,
+}
+
 pub(crate) struct UpdatesPage {
     /// Check for updates automatically.
     pub automatic: bool,
@@ -154,6 +168,7 @@ impl Default for SettingsWindow {
             ai: Default::default(),
             libraries: LibrariesPage::default(),
             updates: UpdatesPage::default(),
+            routing_prior: RoutingPriorPage::default(),
         }
     }
 }
@@ -359,6 +374,9 @@ impl SettingsWindow {
                             );
                         }
                     }
+                });
+                kit::section(ui, "settings-routing", "Routing", true, None, |ui| {
+                    routing_prior_rows(ui, &mut self.routing_prior);
                 });
                 kit::section(ui, "settings-libraries", "Libraries", true, None, |ui| {
                     libraries_rows(ui, &mut self.libraries);
@@ -859,6 +877,22 @@ impl super::App {
             .impedance_tolerance()
             .map_err(|e| e.to_string());
         self.settings_window.impedance_changed = false;
+        let prior = self.sources.routing_prior().clone();
+        let default_folder = sparksmith_route_infer::default_model_dir();
+        let in_use = prior.folder.clone().or_else(|| default_folder.clone());
+        self.settings_window.routing_prior = super::settings_window::RoutingPriorPage {
+            enabled: prior.enabled,
+            folder: prior
+                .folder
+                .as_ref()
+                .map(|f| f.display().to_string())
+                .unwrap_or_default(),
+            default_folder: default_folder
+                .map(|f| f.display().to_string())
+                .unwrap_or_else(|| "none (no home folder)".into()),
+            installed: in_use.is_some_and(|d| d.join("model.json").is_file()),
+            changed: false,
+        };
         self.libraries_page();
         let updates = self.sources.update_settings();
         self.settings_window.updates = super::settings_window::UpdatesPage {
@@ -1013,6 +1047,20 @@ impl super::App {
         }
         if reveal_changed && let Err(reason) = self.sources.set_keyboard(keyboard) {
             self.say(crate::kit::severity::Level::Warning, reason);
+        }
+        if self.settings_window.routing_prior.changed {
+            let page = &self.settings_window.routing_prior;
+            let folder = page.folder.trim();
+            let setting = sparksmith_io::settings::RoutingPriorSetting {
+                enabled: page.enabled,
+                folder: (!folder.is_empty()).then(|| std::path::PathBuf::from(folder)),
+            };
+            self.autoroute
+                .set_prior(crate::autoroute_worker::PriorConfig {
+                    enabled: setting.enabled,
+                    folder: setting.folder.clone(),
+                });
+            self.sources.set_routing_prior(setting);
         }
         if waiver_changed {
             // The engine refuses a waiver without a reason in every path of
@@ -1875,5 +1923,39 @@ mod tests {
             "expected to observe Settings > Key reveal checkbox label"
         );
         Ok(())
+    }
+}
+
+/// The learned routing prior rows: on/off and the model folder.
+fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
+    page.changed |= super::help_sheet::setting(
+        ui,
+        "setting/routing_prior.enabled",
+        "Learned Routing Prior (GPU)",
+        |ui| kit::check_row(ui, "Learned Routing Prior (GPU)", &mut page.enabled),
+    );
+    let folder = kit::text_row(ui, "Model folder", &mut page.folder);
+    if folder.lost_focus() || (folder.changed() && !folder.has_focus()) {
+        page.changed = true;
+    }
+    kit::hint(
+        ui,
+        "Auto: SparkRoute uses the model when one is installed",
+        &format!(
+            "Empty folder: {}. A new model.json, weights or prior-tuning.json there \
+             takes effect on the next autoroute. Without a GPU or a model, routing is classical.",
+            page.default_folder
+        ),
+    );
+    if page.enabled {
+        let (text, tone) = if page.installed {
+            ("Model installed", kit::Tone::Dim)
+        } else {
+            (
+                "No model.json in the folder: routing stays classical",
+                kit::Tone::Warning,
+            )
+        };
+        kit::status(ui, text, tone);
     }
 }

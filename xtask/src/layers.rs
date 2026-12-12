@@ -16,6 +16,9 @@
 //!   the live channel into the open window over `solidcraft-control`.
 //! - 4 `sparksmith-assist`: AI-assisted part design over the automation session
 //!   (the HTTP client of the models and registries; `sparksmith-update` has its own, for GitHub).
+//! - 4 `sparksmith-route-infer`: GPU inference of the learned routing prior
+//!   (`wgpu` compute and `pollster` only, no window or UI crates), behind the
+//!   core's `PortalPriorBackend`.
 //! - 4 `sparksmith-ui`: the UI toolkit, seeded from SolidCraft's MIT/Apache interface code (kit, tokens, icons,
 //!   fonts) as of `a34756830`, vendored for the desktop app only.
 //! - 5 apps: `sparksmith` (desktop UI) and `sparksmith-cli`.
@@ -58,6 +61,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("sparksmith-automation", 3),
     ("sparksmith-assist", 4),
     ("sparksmith-ui", 4),
+    ("sparksmith-route-infer", 4),
     ("sparksmith-cli", 5),
     ("sparksmith-agent-bench", 5),
     ("sparksmith", 5),
@@ -80,6 +84,16 @@ const UI_CRATES: &[&str] = &[
 
 /// The crates that may depend on UI crates: the desktop app and its UI toolkit (sparksmith-ui).
 const UI_USERS: &[&str] = &["sparksmith", "sparksmith-ui"];
+
+/// Headless GPU compute: these crates may use `wgpu` and `pollster` (and no
+/// other UI crate) for compute shaders.
+const GPU_COMPUTE_USERS: &[&str] = &["sparksmith-route-infer"];
+const GPU_COMPUTE_CRATES: &[&str] = &["wgpu", "pollster"];
+
+fn ui_allowed(name: &str, dep: &str) -> bool {
+    UI_USERS.contains(&name)
+        || (GPU_COMPUTE_USERS.contains(&name) && GPU_COMPUTE_CRATES.contains(&dep))
+}
 
 /// The core stays pure so it compiles and runs unchanged on wasm.
 const CORE_FORBIDDEN: &[&str] = &["tempfile"];
@@ -287,7 +301,7 @@ fn check_metadata(data: &serde_json::Value) -> Result<Vec<String>> {
                     "{name} (layer {own}) depends on {dep} (layer {other}); depend only on lower layers"
                 ));
             }
-            if UI_CRATES.contains(&dep) && !UI_USERS.contains(&name) {
+            if UI_CRATES.contains(&dep) && !ui_allowed(name, dep) {
                 violations.push(format!(
                     "{name} depends on UI crate {dep}; only the desktop app and its UI toolkit (sparksmith-ui) may"
                 ));
@@ -322,7 +336,7 @@ fn check_metadata(data: &serde_json::Value) -> Result<Vec<String>> {
             // direct dependency of non-UI crates above.
             if UI_CRATES.contains(&dep_name)
                 && dep_name != "solidcraft-ui-text"
-                && !UI_USERS.contains(&name)
+                && !ui_allowed(name, dep_name)
             {
                 violations.push(format!(
                     "{name} transitively depends on UI crate {dep_name}; only the desktop app and its UI toolkit (sparksmith-ui) may"

@@ -887,6 +887,7 @@ impl FloorplanGuidance {
             via_cost_override,
             via_pricing: Default::default(),
             allow_overuse: false,
+            via_multipliers: Vec::new(),
         }
     }
 

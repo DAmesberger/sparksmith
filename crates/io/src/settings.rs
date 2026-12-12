@@ -198,6 +198,10 @@ pub struct UserSettings {
     /// The main window as last left; `None`: the default frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowState>,
+    /// Learned routing prior for SparkRoute (Settings › Routing): off by
+    /// default; a machine's own model folder, so kept per user.
+    #[serde(default, skip_serializing_if = "RoutingPriorSetting::is_default")]
+    pub routing_prior: RoutingPriorSetting,
     /// Online parts registries (Settings › Libraries); none by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registries: Vec<RegistrySetting>,
@@ -458,6 +462,25 @@ pub struct ProductionFolder {
     pub folder: PathBuf,
 }
 
+/// The learned routing prior (GPU) for SparkRoute.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingPriorSetting {
+    /// Use the prior when a model is installed (`Auto`); off otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// The model folder; `None`: `$SPARKROUTE_PRIOR_DIR`, else
+    /// `~/.config/sparksmith/models/routing-prior`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+}
+
+impl RoutingPriorSetting {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -476,6 +499,7 @@ impl Default for UserSettings {
             selection_filter: SelectionFilter::default(),
             lists: ListSettings::default(),
             window: None,
+            routing_prior: RoutingPriorSetting::default(),
             registries: Vec::new(),
             updates: UpdateSettings::default(),
         }

@@ -123,3 +123,7 @@ The core issue types and message-style checker (`crates/editor-core/src/issues.r
 IBM Plex Sans and IBM Plex Mono are bundled in `crates/ui/assets/fonts`, each beside its `OFL.txt`. Their SIL Open Font License notices are also preserved in `licenses/ibm-plex-sans-OFL.txt` and `licenses/ibm-plex-mono-OFL.txt`. The installed Solidcraft 0.26.1 app was also inspected for visual comparison; implementation references remain pinned to the source revision above.
 
 The help search ships the embedding model potion-base-8M by the Minish Lab (MIT) in `library/help/model`, its weights as 8-bit integers; source, revision and notice are in `licenses/potion-base-8M-MIT.txt`.
+
+## Learned routing prior runtime
+
+`crates/route-infer` (`sparksmith-route-infer`) folds in the inference-only parts of the SparkRoute Learn raster workspace (same authors, MIT OR Apache-2.0): its neutral board model and net semantics, the contract v1/v2 rasteriser, and the `wgpu` WGSL inference engine (manifest, op graph, kernels, tiled prior blending, and the CPU reference used by tests only). Its board-file readers, dataset formats and training code were not copied; the `Project` adapter and hot-swap backend are new.

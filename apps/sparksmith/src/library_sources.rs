@@ -1246,6 +1246,19 @@ impl LibrarySources {
         }
     }
 
+    /// The learned routing prior setting (Settings › Routing).
+    pub fn routing_prior(&self) -> &settings::RoutingPriorSetting {
+        &self.settings.routing_prior
+    }
+
+    /// Keep the learned routing prior setting per user.
+    pub fn set_routing_prior(&mut self, prior: settings::RoutingPriorSetting) {
+        if prior != self.settings.routing_prior {
+            self.settings.routing_prior = prior;
+            self.persist();
+        }
+    }
+
     /// Keep the waiver-reason setting per user.
     pub fn set_require_waiver_reason(&mut self, required: bool) {
         if required != self.settings.require_waiver_reason {
