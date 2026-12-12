@@ -152,7 +152,7 @@ pub fn inner_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSe
     let mut foreign = BTreeSet::new();
     for fill in &project.fills {
         if matches!(fill.layer, CopperLayer::Inner(_))
-            && is_plane_fill(fill)
+            && is_plane_fill(project, fill)
             && fill.net.is_some_and(|n| !own_nets.contains(&n))
         {
             foreign.insert(fill.layer);
@@ -163,7 +163,7 @@ pub fn inner_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSe
     // plane for everyone, since a track there would cut the neighbour's area.
     for fill in &project.fills {
         if fill.net.is_some_and(|n| own_nets.contains(&n))
-            && is_plane_fill(fill)
+            && is_plane_fill(project, fill)
             && !foreign.contains(&fill.layer)
         {
             planes.remove(&fill.layer);
@@ -220,18 +220,47 @@ pub fn net_constraints_with_inner_planes(
     Ok((allowed_layers, budget))
 }
 
-/// Whether `fill` acts as a copper reference/power plane: either a board-wide
-/// fill (`FillRegion::Board`) on any copper layer or a non-empty drawn polygon
-/// fill (`FillRegion::Drawn`) on an inner copper layer.
-pub(crate) fn is_plane_fill(fill: &Fill) -> bool {
+/// Minimum fraction of board area an outer-layer drawn copper pour must cover
+/// to be treated as a plane fill (distinguishes real power/ground pours from
+/// small local guard rings or thermal islands).
+const OUTER_PLANE_MIN_BOARD_FRACTION: f64 = 0.25;
+
+/// Whether `fill` acts as a copper reference/power plane:
+/// - a board-wide fill (`FillRegion::Board`) on any copper layer,
+/// - any non-empty drawn polygon fill (`FillRegion::Drawn`) on an inner layer, or
+/// - a board-scale drawn polygon fill on an outer layer covering at least
+///   `OUTER_PLANE_MIN_BOARD_FRACTION` of the board area (as imported from
+///   KiCad/EDA board pours).
+pub(crate) fn is_plane_fill(project: &Project, fill: &Fill) -> bool {
     if fill.region == FillRegion::Board {
         return true;
     }
-    if !matches!(fill.layer, CopperLayer::Inner(_)) || fill.outline.segments.is_empty() {
+    if fill.outline.segments.is_empty() {
         return false;
     }
     let ring = fill.outline.flatten(FILL_CHORD_MM);
-    ring.len() >= 3 && signed_area2(&ring).abs() > 1e-9
+    if ring.len() < 3 {
+        return false;
+    }
+    let fill_area2 = signed_area2(&ring).abs();
+    if matches!(fill.layer, CopperLayer::Inner(_)) {
+        return fill_area2 > 1e-9;
+    }
+    if fill_area2 <= 1e-6 {
+        return false;
+    }
+    let board_ring = project.board().outer.flatten(FILL_CHORD_MM);
+    let board_area2 = if board_ring.len() >= 3 {
+        let a2 = signed_area2(&board_ring).abs();
+        if a2 > 1e-6 {
+            a2
+        } else {
+            2.0 * project.board_size[0] * project.board_size[1]
+        }
+    } else {
+        2.0 * project.board_size[0] * project.board_size[1]
+    };
+    board_area2 > 1e-6 && fill_area2 >= OUTER_PLANE_MIN_BOARD_FRACTION * board_area2
 }
 
 /// Exact geometric point-in-fill check: `true` if `fill` is board-wide or if
@@ -252,13 +281,13 @@ fn net_plane_covers_point(project: &Project, net: Id, layer: CopperLayer, pt: Po
     project.fills.iter().any(|f| {
         f.net == Some(net)
             && f.layer == layer
-            && is_plane_fill(f)
+            && is_plane_fill(project, f)
             && fill_covers_point(project, f, pt)
     })
 }
 
 /// Copper layers marked as reference planes in the stackup or carrying a
-/// board-wide or inner drawn plane fill of another net (routing signals on
+/// board-wide or plane-scale drawn fill of another net (routing signals on
 /// them carries a penalty).
 pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
     let mut planes = BTreeSet::new();
@@ -270,7 +299,7 @@ pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLa
     }
     let mut outer_pours: BTreeSet<CopperLayer> = BTreeSet::new();
     for fill in &project.fills {
-        if is_plane_fill(fill) && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
+        if is_plane_fill(project, fill) && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
             if matches!(fill.layer, CopperLayer::Inner(_)) {
                 planes.insert(fill.layer);
             } else {
@@ -289,13 +318,12 @@ pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLa
     planes
 }
 
-/// Plane fill layers belonging to `net` (board-wide fills on any layer, or
-/// non-empty drawn polygon fills on inner copper layers, e.g. GND on Inner 1
-/// or +3V3 on Inner 2).
+/// Plane fill layers belonging to `net` (board-wide fills on any layer, inner
+/// drawn polygon fills, or board-scale outer drawn pours).
 pub fn own_plane_layers(project: &Project, net: Id) -> Vec<CopperLayer> {
     let mut layers = Vec::new();
     for fill in &project.fills {
-        if fill.net == Some(net) && is_plane_fill(fill) && !layers.contains(&fill.layer) {
+        if fill.net == Some(net) && is_plane_fill(project, fill) && !layers.contains(&fill.layer) {
             layers.push(fill.layer);
         }
     }
@@ -781,7 +809,7 @@ fn pad_reaches_any_layer(
     project.fills.iter().any(|fill| {
         fill.net == Some(pad.net)
             && target_layers.contains(&fill.layer)
-            && is_plane_fill(fill)
+            && is_plane_fill(project, fill)
             && pad_reaches_fill(project, graph, pad, fill)
     })
 }
@@ -798,7 +826,7 @@ fn pads_share_own_plane_fill(
     project.fills.iter().any(|fill| {
         fill.net == Some(pad_a.net)
             && target_layers.contains(&fill.layer)
-            && is_plane_fill(fill)
+            && is_plane_fill(project, fill)
             && pad_reaches_fill(project, graph, pad_a, fill)
             && pad_reaches_fill(project, graph, pad_b, fill)
     })
@@ -893,6 +921,102 @@ pub(crate) fn fanout_specific_pads_to_plane(
         let g_now = CopperGraph::of(work);
         if pad_reaches_any_layer(work, &g_now, pad, &pad_planes) {
             continue;
+        }
+        // Before drilling a brand-new via, try tying this SMD pad with a short
+        // 0-via, 0-shove trace on `pad_layer` to an existing same-net via or
+        // through-hole pad that already reaches `pad_planes` (avoids drilling
+        // redundant adjacent ground/power fanout vias).
+        let is_two_layer = work.stackup.layers().len() <= 2;
+        let share_radius = if is_two_layer { 2.8 } else { 1.5 };
+        let stack_layers = work.stackup.layers();
+        let mut anchors: Vec<(f64, Point)> = Vec::new();
+        for v in &work.vias {
+            if v.net != net || !v.on(pad_layer, &stack_layers) {
+                continue;
+            }
+            let d = euclid(pad.position, v.position);
+            if d > 1e-3
+                && d <= share_radius
+                && pad_planes.iter().any(|&pl| {
+                    v.on(pl, &stack_layers) && net_plane_covers_point(work, net, pl, v.position)
+                })
+            {
+                anchors.push((d, v.position));
+            }
+        }
+        for other in g_now.pads() {
+            if other.net != net || !other.through {
+                continue;
+            }
+            let d = euclid(pad.position, other.position);
+            if d > 1e-3
+                && d <= share_radius
+                && pad_planes
+                    .iter()
+                    .any(|&pl| net_plane_covers_point(work, net, pl, other.position))
+            {
+                anchors.push((d, other.position));
+            }
+        }
+        if !anchors.is_empty() {
+            anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let share_index = RouteIndex::of(work);
+            let share_widths: &[f64] = if min_width + 1e-6 < fan_w {
+                &[fan_w, min_width]
+            } else {
+                &[fan_w]
+            };
+            let mut tied_existing = false;
+            'share_tie: for &(_, anchor_pt) in anchors.iter().take(4) {
+                if fp_guidance.segment_violates_forbid_corridor(
+                    net,
+                    pad_layer,
+                    pad.position,
+                    anchor_pt,
+                ) {
+                    continue;
+                }
+                for &try_w in share_widths {
+                    for &flipped in &[false, true] {
+                        let step_req = RouteStepRequest {
+                            net,
+                            width: try_w,
+                            layer: pad_layer,
+                            head: pad.position,
+                            to: anchor_pt,
+                            posture: Posture::Diagonal,
+                            flipped,
+                            via: None,
+                            via_layer: None,
+                            mode: RouteMode::Ignore,
+                            move_vias: false,
+                            max_detour: Some(1.35),
+                        };
+                        let plan = router::plan(work, &share_index, &step_req);
+                        if plan.reached
+                            && !plan.edits.add.is_empty()
+                            && edits_length(&plan.edits, net) <= share_radius * 1.35
+                        {
+                            let len = edits_length(&plan.edits, net);
+                            let mut probe = work.clone();
+                            if apply_routes(&mut probe, plan.edits).is_ok()
+                                && !adds_drc_defect(&before_drc, &probe)
+                            {
+                                before_drc = drc_defect_counts(&probe);
+                                *work = probe;
+                                connected += 1;
+                                length_mm += len;
+                                layers_used.insert(pad_layer);
+                                tied_existing = true;
+                                break 'share_tie;
+                            }
+                        }
+                    }
+                }
+            }
+            if tied_existing {
+                continue;
+            }
         }
         // Check net-class via allowance before placing a via.
         let Some(&target_plane) = pad_planes
@@ -1027,6 +1151,72 @@ pub(crate) fn fanout_specific_pads_to_plane(
     (connected, length_mm, layers_used.into_iter().collect())
 }
 
+/// Cap single-ended track width when either endpoint is a fine-pitch SMD pad
+/// (`min_pitch < 0.55 mm` and `pad_narrow < nominal_width`) so traces exiting
+/// a dense QFN/USON/QFP pin row never exceed the pad width or seal off adjacent
+/// pins on 45° escapes (`w * sqrt(2) + clearance <= pitch`).
+pub(crate) fn fine_pitch_pad_width_cap(
+    project: &Project,
+    net: Id,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    nominal_width: f64,
+    min_width: f64,
+) -> f64 {
+    if min_width + 1e-6 >= nominal_width {
+        return nominal_width;
+    }
+    let needs_check = [pad_a, pad_b]
+        .iter()
+        .any(|p| !p.through && p.size[0].min(p.size[1]) + 1e-6 < nominal_width);
+    if !needs_check {
+        return nominal_width;
+    }
+    let all_pads = layout::pads(project);
+    let rules = BoardRules::of(project);
+    let clr = rules.clearance(CopperObject::Track, Some(net), CopperObject::Track, None);
+    fine_pitch_pad_width_cap_in_pads(&all_pads, clr, pad_a, pad_b, nominal_width, min_width)
+}
+
+pub(crate) fn fine_pitch_pad_width_cap_in_pads(
+    all_pads: &[WorldPad],
+    clr: f64,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    nominal_width: f64,
+    min_width: f64,
+) -> f64 {
+    if min_width + 1e-6 >= nominal_width {
+        return nominal_width;
+    }
+    let mut capped = nominal_width;
+    for pad in [pad_a, pad_b] {
+        if pad.through {
+            continue;
+        }
+        let pad_narrow = pad.size[0].min(pad.size[1]);
+        if pad_narrow + 1e-6 >= capped {
+            continue;
+        }
+        let mut min_pitch = f64::INFINITY;
+        for other in all_pads {
+            if other.instance != pad.instance {
+                continue;
+            }
+            let d = euclid(pad.position, other.position);
+            if d > 1e-3 && d < min_pitch {
+                min_pitch = d;
+            }
+        }
+        if min_pitch < 0.55 {
+            let diag_fit = (min_pitch - clr) / std::f64::consts::SQRT_2 - 0.04;
+            let safe_w = diag_fit.min(pad_narrow).clamp(min_width, nominal_width);
+            capped = capped.min(safe_w);
+        }
+    }
+    capped
+}
+
 /// Outcome of routing one single-ended pad-to-pad connection.
 #[derive(Clone, Debug)]
 pub enum SingleOutcome {
@@ -1142,6 +1332,7 @@ pub(crate) fn connect_pad_pair_cached(
 
     let class = layout::net_class(work, net);
     let min_width = work.rules.track_width_min(class).value;
+    let width = fine_pitch_pad_width_cap(work, net, pad_a, pad_b, width, min_width);
     let neck_width = (min_width + 1e-6 < width).then_some(min_width);
     let neck_radius_mm = if neck_width.is_some() {
         topo::DEFAULT_NECK_RADIUS_MM
@@ -1509,57 +1700,68 @@ pub(crate) fn connect_pad_pair_cached(
             None
         };
         let base_index = RouteIndex::of(work);
-        for layer in shared {
-            for &try_mode in &[mode, RouteMode::Walkaround] {
-                for &flipped in &[false, true] {
-                    let req = RouteStepRequest {
-                        net,
-                        width,
-                        layer,
-                        head: pad_a.position,
-                        to: pad_b.position,
-                        posture: Posture::Diagonal,
-                        flipped,
-                        via: None,
-                        via_layer: None,
-                        mode: try_mode,
-                        move_vias: true,
-                        max_detour,
-                    };
-                    let plan = router::plan(work, &base_index, &req);
-                    if plan.reached {
-                        let violates_forbid = fp_guard.as_ref().is_some_and(|g| {
-                            plan.edits.add.iter().any(|r| {
-                                g.segment_violates_forbid_corridor(r.net, r.layer, r.start, r.end)
-                            })
-                        });
-                        if violates_forbid {
-                            continue;
-                        }
-                        let len = edits_length(&plan.edits, net);
-                        let shoved = plan.shoved.len();
-                        let mut cand = work.clone();
-                        if apply_routes(&mut cand, plan.edits).is_ok()
-                            && !adds_drc_defect(&before_drc, &cand)
+        let mut try_widths = vec![width];
+        if straight_mm <= topo::DEFAULT_NECK_RADIUS_MM * 2.0
+            && let Some(nw) = neck_width
+            && nw + 1e-6 < width
+        {
+            try_widths.extend(neck_width_candidates(width, nw));
+        }
+        for &try_w in &try_widths {
+            for &layer in &shared {
+                for &try_mode in &[mode, RouteMode::Walkaround] {
+                    for &flipped in &[false, true] {
+                        let req = RouteStepRequest {
+                            net,
+                            width: try_w,
+                            layer,
+                            head: pad_a.position,
+                            to: pad_b.position,
+                            posture: Posture::Diagonal,
+                            flipped,
+                            via: None,
+                            via_layer: None,
+                            mode: try_mode,
+                            move_vias: true,
+                            max_detour,
+                        };
+                        let plan = router::plan(work, &base_index, &req);
+                        if plan.reached {
+                            let violates_forbid = fp_guard.as_ref().is_some_and(|g| {
+                                plan.edits.add.iter().any(|r| {
+                                    g.segment_violates_forbid_corridor(
+                                        r.net, r.layer, r.start, r.end,
+                                    )
+                                })
+                            });
+                            if violates_forbid {
+                                continue;
+                            }
+                            let len = edits_length(&plan.edits, net);
+                            let shoved = plan.shoved.len();
+                            let mut cand = work.clone();
+                            if apply_routes(&mut cand, plan.edits).is_ok()
+                                && !adds_drc_defect(&before_drc, &cand)
+                            {
+                                *work = cand;
+                                return (
+                                    SingleOutcome::Routed {
+                                        length_mm: len,
+                                        straight_mm,
+                                        shoved,
+                                        layers: vec![layer],
+                                    },
+                                    failed_portals,
+                                    failed_vias,
+                                );
+                            }
+                        } else if last_reason.is_empty()
+                            && let Some(msg) = plan.blocked
                         {
-                            *work = cand;
-                            return (
-                                SingleOutcome::Routed {
-                                    length_mm: len,
-                                    straight_mm,
-                                    shoved,
-                                    layers: vec![layer],
-                                },
-                                failed_portals,
-                                failed_vias,
-                            );
+                            last_reason = msg;
+                            last_blocker = plan.blocker;
+                            last_blocker_net = None;
                         }
-                    } else if last_reason.is_empty()
-                        && let Some(msg) = plan.blocked
-                    {
-                        last_reason = msg;
-                        last_blocker = plan.blocker;
-                        last_blocker_net = None;
                     }
                 }
             }
@@ -3540,10 +3742,11 @@ fn join_duplicate_pair_pads(
                         };
                         let adj_lo = pos.checked_sub(1).and_then(|i| stack.get(i).copied());
                         let adj_hi = stack.get(pos + 1).copied();
-                        [adj_lo, adj_hi]
-                            .into_iter()
-                            .flatten()
-                            .any(|al| work.fills.iter().any(|f| is_plane_fill(f) && f.layer == al))
+                        [adj_lo, adj_hi].into_iter().flatten().any(|al| {
+                            work.fills
+                                .iter()
+                                .any(|f| is_plane_fill(work, f) && f.layer == al)
+                        })
                     };
                     let mut non_pad_layers: Vec<CopperLayer> = allowed_layers
                         .iter()

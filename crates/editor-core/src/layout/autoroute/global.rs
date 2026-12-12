@@ -7,8 +7,8 @@
 //! `ViaSitePricing` (present + history), reference-plane split awareness, and
 //! priority-search net-order retry on stall.
 use super::connect::{
-    net_constraints, open_pair_instance_edges, own_plane_layers, plane_layers_for,
-    resolve_corridor_portals,
+    fine_pitch_pad_width_cap, net_constraints, open_pair_instance_edges, own_plane_layers,
+    plane_layers_for, resolve_corridor_portals,
 };
 use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
 use super::prior::{
@@ -603,8 +603,9 @@ pub fn solve_global_with_prior(
             continue;
         };
         let class = layout::net_class(project, net);
-        let width = project.rules.track_width(class).value;
+        let base_width = project.rules.track_width(class).value;
         let min_width = project.rules.track_width_min(class).value;
+        let width = fine_pitch_pad_width_cap(project, net, &pad_a, &pad_b, base_width, min_width);
         let neck_width = (min_width + 1e-6 < width).then_some(min_width);
         let neck_radius_mm = if neck_width.is_some() {
             topo::DEFAULT_NECK_RADIUS_MM

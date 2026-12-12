@@ -111,7 +111,7 @@ const HAIRPIN_MAX_SPAN_MM: f64 = 10.0;
 /// Rip-up-and-reroute trials (each re-routes the blocked net plus up to six
 /// victims) across all Stage 4 rounds. Bounds dense boards where every round
 /// retries every open net.
-const MAX_RIPUP_TRIALS: usize = 16;
+const MAX_RIPUP_TRIALS: usize = 32;
 /// Consecutive rip-up rounds that close nothing before stage 4 gives up and
 /// hands the remaining opens to window repair. One stall is normal (the
 /// victim budget escalates and the next round often succeeds); a second in a
@@ -352,11 +352,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         let _ = unroute::apply_preserving_stitching(&mut work, &req);
     }
 
-    // Stash standalone plane-to-plane stitching vias on outer-only drawn-pour
-    // nets (e.g. 2L perimeter GND stitching rings) while routing Stages 1-4 so
-    // stale pours never generate point-to-point tracks out to perimeter
-    // stitching vias; restore every DRC-clean stitching via before Stage 5
+    // Stash standalone plane-to-plane stitching vias on outer-only pour nets
+    // (e.g. 2L perimeter GND stitching rings without inner planes) while
+    // routing Stages 1-4 so they do not obstruct signal routing or generate
+    // spurious tracks; restore every DRC-clean stitching via before Stage 5
     // refill (or at pipeline exit when stopping before Stage 5).
+    let is_two_layer = work.stackup.layers().len() <= 2;
     let routing_stages_active = run_stage(RoutingStage::Power)
         || run_stage(RoutingStage::Escapes)
         || run_stage(RoutingStage::Critical)
@@ -366,7 +367,9 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             .iter()
             .filter(|v| {
                 !v.locked
-                    && own_plane_layers(&work, v.net).is_empty()
+                    && !own_plane_layers(&work, v.net)
+                        .iter()
+                        .any(|l| matches!(l, CopperLayer::Inner(_)))
                     && unroute::is_plane_stitching_via(&work, v)
             })
             .cloned()
@@ -465,6 +468,25 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     let fine_pitch_pair_instances = fine_pitch_diff_pair_instances(&work, &pair_nets);
     let deferred_power_nets =
         deferred_fine_pitch_power_nets(&work, &non_poured_power_nets, &fine_pitch_pair_instances);
+    // On 2-layer boards (no inner routing layers), dense fine-pitch SMD packages
+    // (>= 8 pads at < 0.65 mm pitch, e.g. QFN/TSSOP/USB-C) need their critical
+    // signals to break out before non-poured power rails or adjacent plane-stitch
+    // vias wall off the pin row. Defer those non-poured rails until right after
+    // Stage 3b critical routing (only when Stage 3 is active in this run).
+    let two_layer_fine_pitch_instances: BTreeSet<Id> =
+        if is_two_layer && run_stage(RoutingStage::Critical) {
+            fine_pitch_dense_instances(&work)
+        } else {
+            BTreeSet::new()
+        };
+    let two_layer_deferred_power_nets: BTreeSet<Id> = deferred_fine_pitch_power_nets(
+        &work,
+        &non_poured_power_nets,
+        &two_layer_fine_pitch_instances,
+    )
+    .into_iter()
+    .filter(|n| !deferred_power_nets.contains(n))
+    .collect();
 
     let mut failed_tasks: Vec<FailedTask> = Vec::new();
 
@@ -492,6 +514,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     .filter(|p| p.net == net && !p.through)
                     .filter(|p| {
                         !pair_instances.contains(&p.instance)
+                            && !two_layer_fine_pitch_instances.contains(&p.instance)
                             && !pair_pad_positions
                                 .iter()
                                 .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
@@ -513,11 +536,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
         // Stage 1c: Route non-poured `PowerGround` rails FIRST so wide power trunks
         // claim clean direct paths before signal routing begins, EXCEPT rails
-        // connected to fine-pitch (< 0.85 mm) differential-pair components, which
-        // are deferred until right after Stage 3a diff-pair breakout so wide
-        // power tracks never wall off fine-pitch differential-pair escape rows.
+        // connected to fine-pitch (< 0.85 mm) differential-pair components (or
+        // dense < 0.65 mm packages on 2-layer boards), which are deferred until
+        // right after Stage 3 breakout so wide power tracks never wall off
+        // fine-pitch escape rows.
         for &net in &non_poured_power_nets {
-            if deferred_power_nets.contains(&net) {
+            if deferred_power_nets.contains(&net) || two_layer_deferred_power_nets.contains(&net) {
                 continue;
             }
             check_cancel(0, total_nets_count, 0, 0)?;
@@ -1071,6 +1095,32 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 );
             }
         }
+        // Finish 2-layer deferred dense fine-pitch power rails & SMD plane
+        // fanouts now that Stage 3 critical signals have broken out cleanly.
+        if !two_layer_fine_pitch_instances.is_empty() {
+            for &net in &plane_nets {
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                let mut own_planes = own_plane_layers(&work, net);
+                if use_floorplan {
+                    prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+                }
+                let class = layout::net_class(&work, net);
+                let width = work.rules.track_width(class).value;
+                let _ = fanout_smd_pads_to_plane(&mut work, net, width, &own_planes, brief.mode);
+            }
+            for &net in &two_layer_deferred_power_nets {
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                route_power_rail_net(
+                    &mut work,
+                    net,
+                    brief,
+                    profile,
+                    use_floorplan,
+                    &mut failed_tasks,
+                    &mut blockers,
+                );
+            }
+        }
         stage_grades.push(compute_stage_grade(
             &work,
             RoutingStage::Critical,
@@ -1434,7 +1484,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     .get(&net)
                     .copied()
                     .unwrap_or(RoutingStage::Slow);
-                let victim_nets = choose_ripup_victims(
+                let mut victim_nets = choose_ripup_victims(
                     &work,
                     net,
                     target_stage,
@@ -1450,6 +1500,33 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     &l3a_victim_rank,
                     max_victims,
                 );
+                // On 2-layer boards (no inner routing layers), if a signal net
+                // is stalled or directly blocked by a non-poured Stage 1 power
+                // track, allow ripping up unlocked non-poured power victims as
+                // a fallback; the trial is kept only if total open connections
+                // strictly decrease (so the power rail also re-routes cleanly).
+                if is_two_layer && (victim_nets.is_empty() || victim_budget >= 4) {
+                    let expanded = choose_ripup_victims_inner(
+                        &work,
+                        net,
+                        target_stage,
+                        target_tier,
+                        pa.position,
+                        pb.position,
+                        blocker_obj,
+                        &cut_slice,
+                        &pair_nets,
+                        &bp_commit.protected.nets,
+                        &effective_net_stages,
+                        &net_tiers,
+                        &l3a_victim_rank,
+                        max_victims,
+                        Some(&plane_net_set),
+                    );
+                    if !expanded.is_empty() {
+                        victim_nets = expanded;
+                    }
+                }
                 if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
                     continue;
                 }
@@ -1633,12 +1710,17 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             check_cancel(0, total_nets_count, open_before_repair, ripup_rounds + 1)?;
             // Always rebuild a fresh RouteSpace before Stage 4b window repair!
             // Protect Stages 1, 2, 3 and exact blueprints so Stage 4 window repair
-            // strictly obeys the monotonic `victim_stage >= target_stage` invariant.
+            // strictly obeys the monotonic `victim_stage >= target_stage` invariant
+            // (on 2-layer boards, non-poured power rails may be shifted locally
+            // when blocking a fine-pitch escape, still gated on non-regression).
             space = RouteSpace::of(&work);
             let mut protected_repair_nets = pair_nets.clone();
             protected_repair_nets.extend(bp_commit.protected.nets.iter().copied());
+            protected_repair_nets.extend(plane_net_set.iter().copied());
             for (&nid, &st) in &effective_net_stages {
-                if st < RoutingStage::Slow {
+                if st < RoutingStage::Slow
+                    && !(is_two_layer && st == RoutingStage::Power && !plane_net_set.contains(&nid))
+                {
                     protected_repair_nets.insert(nid);
                 }
             }
@@ -1986,16 +2068,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
         // Restore any stashed 2L outer-pour standalone stitching vias that remain
         // DRC-clean after routing, right before Stage 5 pour refill joins them.
+        let mut restored_stitch_ids: BTreeSet<Id> = BTreeSet::new();
         if !stashed_stitch_vias.is_empty() {
             let anchor = super::connect::drc_defect_counts(&work);
             for sv in stashed_stitch_vias {
                 if work.vias.iter().any(|v| v.id == sv.id) {
                     continue;
                 }
+                let sv_id = sv.id;
                 let mut trial = work.clone();
                 trial.vias.push(sv);
                 if !super::connect::adds_drc_defect(&anchor, &trial) {
                     work = trial;
+                    restored_stitch_ids.insert(sv_id);
                 }
             }
         }
@@ -2015,7 +2100,8 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
             // Stage 5b: Stitch stranded pads of plane-filled nets (e.g. Top SMD
             // GND pads whose outer pour island got split by signal tracks) down to
-            // their inner reference plane or main island, then refill again.
+            // an opposite-layer pour or inner reference plane, then bridge any
+            // still-open islands explicitly and refill again.
             let mut stitched_any = false;
             for &net in &plane_nets {
                 check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
@@ -2035,6 +2121,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 };
                 let class = layout::net_class(&work, net);
                 let width = work.rules.track_width(class).value;
+                let min_width = work.rules.track_width_min(class).value;
 
                 let g_now = CopperGraph::of(&work);
                 if !g_now.airwires().iter().any(|(a, _)| a.net == net) {
@@ -2047,38 +2134,64 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     .max_by_key(|isl| isl.pads.len())
                     .map(|isl| isl.pads.into_iter().collect())
                     .unwrap_or_default();
-                let stranded_smd: Vec<WorldPad> = g_now
-                    .pads()
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, p)| {
-                        p.net == net && !p.through && !main_island_pads.contains(idx)
-                    })
-                    .map(|(_, p)| p.clone())
-                    .collect();
-                if !stranded_smd.is_empty() {
+                // Group stranded SMD pads by their own layer so each pad targets
+                // ONLY plane layers *other* than its own stranded outer layer
+                // (otherwise `pad_reaches_any_layer` would see the stranded
+                // same-layer pour outline and skip stitching!).
+                let mut stranded_by_layer: BTreeMap<CopperLayer, Vec<WorldPad>> = BTreeMap::new();
+                for (idx, p) in g_now.pads().iter().enumerate() {
+                    if p.net == net && !p.through && !main_island_pads.contains(&idx) {
+                        stranded_by_layer
+                            .entry(CopperLayer::from(p.layer))
+                            .or_default()
+                            .push(p.clone());
+                    }
+                }
+                let mut net_stitched = false;
+                for (pad_layer, stranded_smd) in stranded_by_layer {
+                    let other_planes: Vec<CopperLayer> = target_planes
+                        .iter()
+                        .copied()
+                        .filter(|&pl| pl != pad_layer)
+                        .collect();
+                    if other_planes.is_empty() {
+                        continue;
+                    }
                     let (n_conn, _, _) = fanout_specific_pads_to_plane(
                         &mut work,
                         net,
                         width,
                         &stranded_smd,
-                        &target_planes,
+                        &other_planes,
                         brief.mode,
                     );
                     if n_conn > 0 {
+                        net_stitched = true;
                         stitched_any = true;
-                        refill_stale_pours_in_place(&mut work);
                     }
                 }
+                if net_stitched {
+                    refill_stale_pours_in_place(&mut work);
+                }
 
-                // Connect any still-open plane-net airwires explicitly via `connect_pad_pair`,
-                // continuing across remaining open pads if one airwire is blocked!
+                // Connect any still-open plane-net airwires explicitly via
+                // `connect_pad_pair` (with legal neckdown retry and 2-layer
+                // Slow-signal rip-up fallback if blocked by a Stage 4 track).
+                // Batch airwires per fresh pour snapshot (max 4 refill passes)
+                // instead of refilling all pours after every single segment.
                 let Ok((allowed_layers, via_budget)) = net_constraints(&work, net, brief.max_vias)
                 else {
                     continue;
                 };
+                let real_open_in_scope = |p: &Project| -> usize {
+                    CopperGraph::of(p)
+                        .airwires()
+                        .into_iter()
+                        .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
+                        .count()
+                };
                 let mut failed_rem: BTreeSet<(usize, usize)> = BTreeSet::new();
-                for _ in 0..32 {
+                for _pass in 0..4 {
                     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
                     let g_rem = CopperGraph::of(&work);
                     let airwires: Vec<(WorldPad, WorldPad)> = g_rem
@@ -2089,42 +2202,154 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     if airwires.is_empty() {
                         break;
                     }
-                    let mut progressed = false;
+                    let mut pass_progressed = false;
                     for (pa, pb) in airwires {
                         let key = pad_pair_key(&pa, &pb);
                         if failed_rem.contains(&key) {
                             continue;
                         }
-                        match connect_pad_pair(
-                            &mut work,
-                            net,
-                            width,
-                            &pa,
-                            &pb,
-                            &allowed_layers,
-                            &target_planes,
-                            &[],
-                            via_budget,
-                            brief.max_detour,
-                            brief.mode,
-                            &PortalPricing::default(),
-                            None,
-                        ) {
-                            SingleOutcome::Routed { .. } => {
-                                stitched_any = true;
-                                progressed = true;
-                                refill_stale_pours_in_place(&mut work);
-                                break;
-                            }
-                            SingleOutcome::Blocked { reason, cuts, .. } => {
-                                failed_rem.insert(key);
-                                blockers.insert(net, (Some(reason), cuts));
+                        if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
+                            continue;
+                        }
+                        let mut try_widths = vec![width];
+                        if min_width + 1e-6 < width {
+                            try_widths.push(min_width);
+                        }
+                        let mut routed_direct = false;
+                        let mut last_blocked: Option<(String, Option<ObjectRef>, Vec<CutReport>)> =
+                            None;
+                        for &try_w in &try_widths {
+                            match connect_pad_pair(
+                                &mut work,
+                                net,
+                                try_w,
+                                &pa,
+                                &pb,
+                                &allowed_layers,
+                                &target_planes,
+                                &[],
+                                via_budget,
+                                brief.max_detour,
+                                brief.mode,
+                                &PortalPricing::default(),
+                                None,
+                            ) {
+                                SingleOutcome::Routed { .. } => {
+                                    stitched_any = true;
+                                    pass_progressed = true;
+                                    routed_direct = true;
+                                    last_blocked = None;
+                                    break;
+                                }
+                                SingleOutcome::Blocked {
+                                    reason,
+                                    blocker,
+                                    cuts,
+                                    ..
+                                } => {
+                                    last_blocked = Some((reason, blocker, cuts));
+                                }
                             }
                         }
+                        if routed_direct {
+                            continue;
+                        }
+                        // On 2-layer boards, if Stage 4 Slow signal tracks wall
+                        // off a stranded pour island, try ripping up 2..=4
+                        // blocking Slow nets, bridging the pour island, and
+                        // rerouting them — checking REAL fresh-fill airwires!
+                        let mut routed_via_ripup = false;
+                        if is_two_layer && let Some((_, blocker_obj, ref cuts)) = last_blocked {
+                            // Ensure `work` has fresh fills before measuring baseline real airwires.
+                            if pass_progressed {
+                                refill_stale_pours_in_place(&mut work);
+                            }
+                            let real_open_before = real_open_in_scope(&work);
+                            let findings_before_5b = copper_finding_keys(&work);
+                            for &v_budget in &[2usize, 4usize] {
+                                let victims = choose_ripup_victims(
+                                    &work,
+                                    net,
+                                    RoutingStage::Slow,
+                                    RoutingTier::GlobalSignal,
+                                    pa.position,
+                                    pb.position,
+                                    blocker_obj,
+                                    cuts,
+                                    &pair_nets,
+                                    &bp_commit.protected.nets,
+                                    &effective_net_stages,
+                                    &net_tiers,
+                                    &l3a_victim_rank,
+                                    v_budget,
+                                );
+                                if victims.is_empty() {
+                                    continue;
+                                }
+                                let mut trial = work.clone();
+                                let _ = unroute::apply_preserving_stitching(
+                                    &mut trial,
+                                    &UnrouteRequest {
+                                        nets: victims.clone(),
+                                        ..Default::default()
+                                    },
+                                );
+                                let bridged = try_widths.iter().any(|&try_w| {
+                                    matches!(
+                                        connect_pad_pair(
+                                            &mut trial,
+                                            net,
+                                            try_w,
+                                            &pa,
+                                            &pb,
+                                            &allowed_layers,
+                                            &target_planes,
+                                            &[],
+                                            via_budget,
+                                            brief.max_detour,
+                                            brief.mode,
+                                            &PortalPricing::default(),
+                                            None,
+                                        ),
+                                        SingleOutcome::Routed { .. }
+                                    )
+                                });
+                                if !bridged {
+                                    continue;
+                                }
+                                let _ = reroute_victims(
+                                    &mut trial,
+                                    &victims,
+                                    brief,
+                                    profile,
+                                    use_floorplan,
+                                    &bp_guides,
+                                    &bp_plan.barriers,
+                                );
+                                refill_stale_pours_in_place(&mut trial);
+                                let trial_findings = copper_finding_keys(&trial);
+                                let no_new_drc = !trial_findings
+                                    .keys()
+                                    .any(|k| !findings_before_5b.contains_key(k));
+                                if no_new_drc && real_open_in_scope(&trial) < real_open_before {
+                                    work = trial;
+                                    stitched_any = true;
+                                    pass_progressed = true;
+                                    routed_via_ripup = true;
+                                    blockers.remove(&net);
+                                    break;
+                                }
+                            }
+                        }
+                        if !routed_via_ripup && let Some((reason, _, cuts)) = last_blocked {
+                            failed_rem.insert(key);
+                            blockers.insert(net, (Some(reason), cuts));
+                        }
                     }
-                    if !progressed {
+                    if !pass_progressed {
                         break;
                     }
+                    refill_stale_pours_in_place(&mut work);
                 }
             }
             if stitched_any {
@@ -2136,6 +2361,65 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             // whose primary reference plane changed between two GND planes.
             if insert_stage3_return_stitching_vias(&mut work, &signal_classes, &scope) > 0 {
                 refill_stale_pours_in_place(&mut work);
+            }
+        }
+
+        // Stage 5d: Prune any unlocked, in-scope dangling dead-end tracks or
+        // vias (including restored outer-pour stitching vias left disconnected
+        // after pour refill), strictly gated so open connections never increase.
+        {
+            let findings_5d = CopperGraph::of(&work).findings(&work);
+            let mut dead_tracks: BTreeSet<Id> = BTreeSet::new();
+            let mut dead_vias: BTreeSet<Id> = BTreeSet::new();
+            for f in findings_5d {
+                let code = f.code.as_str();
+                if code != "board.track_dangling" && code != "board.via_dangling" {
+                    continue;
+                }
+                for o in f.objects {
+                    match o {
+                        ObjectRef::Track { id } => {
+                            if let Some(t) = work.tracks.iter().find(|t| t.id == id)
+                                && !t.locked
+                                && in_scope(t.net)
+                                && !bp_commit.protected.tracks.contains(&id)
+                            {
+                                dead_tracks.insert(id);
+                            }
+                        }
+                        ObjectRef::Via { id } => {
+                            if let Some(v) = work.vias.iter().find(|v| v.id == id)
+                                && !v.locked
+                                && (in_scope(v.net) || restored_stitch_ids.contains(&id))
+                                && !bp_commit.protected.vias.contains(&id)
+                            {
+                                dead_vias.insert(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !dead_tracks.is_empty() || !dead_vias.is_empty() {
+                let open_before_5d = CopperGraph::of(&work)
+                    .airwires()
+                    .into_iter()
+                    .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
+                    .count();
+                let mut trial = work.clone();
+                trial.tracks.retain(|t| !dead_tracks.contains(&t.id));
+                trial.vias.retain(|v| !dead_vias.contains(&v.id));
+                if do_refill {
+                    refill_stale_pours_in_place(&mut trial);
+                }
+                let open_after_5d = CopperGraph::of(&trial)
+                    .airwires()
+                    .into_iter()
+                    .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
+                    .count();
+                if open_after_5d <= open_before_5d {
+                    work = trial;
+                }
             }
         }
         stage_grades.push(compute_stage_grade(
@@ -3741,6 +4025,43 @@ fn choose_ripup_victims(
     l3a_victim_rank: &BTreeMap<Id, i64>,
     max_victims: usize,
 ) -> Vec<Id> {
+    choose_ripup_victims_inner(
+        project,
+        net,
+        target_stage,
+        target_tier,
+        a,
+        b,
+        blocker,
+        cuts,
+        pair_nets,
+        protected_blueprint_nets,
+        net_stages,
+        net_tiers,
+        l3a_victim_rank,
+        max_victims,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_ripup_victims_inner(
+    project: &Project,
+    net: Id,
+    target_stage: RoutingStage,
+    target_tier: RoutingTier,
+    a: Point,
+    b: Point,
+    blocker: Option<ObjectRef>,
+    cuts: &[CutReport],
+    pair_nets: &BTreeSet<Id>,
+    protected_blueprint_nets: &BTreeSet<Id>,
+    net_stages: &BTreeMap<Id, RoutingStage>,
+    net_tiers: &BTreeMap<Id, RoutingTier>,
+    l3a_victim_rank: &BTreeMap<Id, i64>,
+    max_victims: usize,
+    two_layer_poured_planes: Option<&BTreeSet<Id>>,
+) -> Vec<Id> {
     let victim_eligible = |candidate: Id| -> bool {
         if candidate == net
             || pair_nets.contains(&candidate)
@@ -3748,13 +4069,20 @@ fn choose_ripup_victims(
         {
             return false;
         }
-        // Hard monotonic rip-up invariant: a later stage may NEVER rip an earlier stage.
+        // Hard monotonic rip-up invariant: a later stage may NEVER rip an
+        // earlier stage, EXCEPT on 2-layer fallback when an unlocked
+        // non-poured power rail directly walls off a signal.
         let cand_stage = net_stages
             .get(&candidate)
             .copied()
             .unwrap_or(RoutingStage::Slow);
         if cand_stage < target_stage {
-            return false;
+            let allow_2l_power = two_layer_poured_planes.is_some_and(|planes| {
+                cand_stage == RoutingStage::Power && !planes.contains(&candidate)
+            });
+            if !allow_2l_power {
+                return false;
+            }
         }
         let cand_tier = net_tiers
             .get(&candidate)
@@ -3906,6 +4234,34 @@ pub(super) fn refill_stale_pours_in_place(work: &mut Project) {
             }
         }
     }
+}
+
+/// Detect dense fine-pitch SMD packages (`>= 8` SMD pads with any distinct
+/// pad pair closer than `0.65 mm`, ignoring coincident stacked pads) — matching
+/// `escape::escapable`'s fine-pitch threshold.
+fn fine_pitch_dense_instances(project: &Project) -> BTreeSet<Id> {
+    let mut smd_by_inst: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+    for p in layout::pads(project) {
+        if !p.through {
+            smd_by_inst.entry(p.instance).or_default().push(p.position);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (inst, pts) in smd_by_inst {
+        if pts.len() < 8 {
+            continue;
+        }
+        let has_fine_pitch = pts.iter().enumerate().any(|(i, &a)| {
+            pts.iter().skip(i + 1).any(|&b| {
+                let d = crate::geometry::distance(a, b);
+                d > 1e-3 && d < 0.65
+            })
+        });
+        if has_fine_pitch {
+            out.insert(inst);
+        }
+    }
+    out
 }
 
 /// Detect component instances that own BOTH a fine-pitch pad row (any pair of
@@ -4986,6 +5342,340 @@ mod tests {
             stage4_trial_non_regressing(open_before, &findings_before, &base, &scope).is_some(),
             "non-regressing DRC-clean trial should be accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn outer_drawn_pour_plane_recognition_distinguishes_planes_from_small_guard_zones()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::library::{Outline, Segment};
+        use crate::model::fill::{FillRegion, FillSettings};
+        use crate::model::{Fill, Stackup};
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Outline {
+            start: [x0, y0],
+            segments: vec![
+                Segment::Line { to: [x1, y0] },
+                Segment::Line { to: [x1, y1] },
+                Segment::Line { to: [x0, y1] },
+                Segment::Line { to: [x0, y0] },
+            ],
+        };
+
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.board_size = [40.0, 30.0];
+        p.stackup = Stackup::preset(2)?;
+        p.fills.clear();
+        let gnd_id = p.nets[0].id;
+        let guard_id = p.nets[1].id;
+        let sig_id = p.nets[2].id;
+
+        // Board-scale drawn Bottom GND pour (90% of board area) -> plane fill.
+        p.fills.push(Fill {
+            id: 99001,
+            net: Some(gnd_id),
+            layer: CopperLayer::Bottom,
+            region: FillRegion::Drawn,
+            outline: rect(1.0, 1.0, 39.0, 29.0),
+            name: "GND_BOT".into(),
+            priority: 0,
+            settings: FillSettings::default(),
+            locked: false,
+            computed: None,
+        });
+        // Small Top local guard patch (2% of board area) -> NOT a plane fill.
+        p.fills.push(Fill {
+            id: 99002,
+            net: Some(guard_id),
+            layer: CopperLayer::Top,
+            region: FillRegion::Drawn,
+            outline: rect(5.0, 5.0, 10.0, 10.0),
+            name: "GUARD".into(),
+            priority: 0,
+            settings: FillSettings::default(),
+            locked: false,
+            computed: None,
+        });
+
+        assert_eq!(own_plane_layers(&p, gnd_id), vec![CopperLayer::Bottom]);
+        assert!(
+            own_plane_layers(&p, guard_id).is_empty(),
+            "small outer guard patch must not be classified as a board-scale plane"
+        );
+        let foreign = super::super::connect::plane_layers_for(&p, &[sig_id]);
+        assert!(foreign.contains(&CopperLayer::Bottom));
+        assert!(!foreign.contains(&CopperLayer::Top));
+        Ok(())
+    }
+
+    #[test]
+    fn two_layer_ripup_fallback_allows_non_poured_power_but_protects_poured_planes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+
+        let slow_net = p.nets[0].id;
+        let pwr_rail_net = p.nets[1].id;
+        let poured_gnd_net = p.nets[2].id;
+        let crit_net = 99904;
+
+        p.tracks.push(crate::model::Track {
+            id: 99101,
+            net: pwr_rail_net,
+            start: [10.0, 10.0],
+            end: [20.0, 10.0],
+            width: 0.25,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+        p.tracks.push(crate::model::Track {
+            id: 99102,
+            net: poured_gnd_net,
+            start: [10.0, 10.5],
+            end: [20.0, 10.5],
+            width: 0.25,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+        p.tracks.push(crate::model::Track {
+            id: 99103,
+            net: crit_net,
+            start: [10.0, 11.0],
+            end: [20.0, 11.0],
+            width: 0.25,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+
+        let mut stages = BTreeMap::new();
+        stages.insert(pwr_rail_net, RoutingStage::Power);
+        stages.insert(poured_gnd_net, RoutingStage::Power);
+        stages.insert(crit_net, RoutingStage::Critical);
+        stages.insert(slow_net, RoutingStage::Slow);
+
+        let tiers = BTreeMap::new();
+        let ranks = BTreeMap::new();
+        let pair_nets = BTreeSet::new();
+        let protected = BTreeSet::new();
+        let poured_planes = BTreeSet::from([poured_gnd_net]);
+
+        // Strict monotonic call refuses all earlier stages.
+        let strict = choose_ripup_victims(
+            &p,
+            slow_net,
+            RoutingStage::Slow,
+            RoutingTier::GlobalSignal,
+            [15.0, 9.5],
+            [15.0, 11.5],
+            Some(ObjectRef::Track { id: 99101 }),
+            &[],
+            &pair_nets,
+            &protected,
+            &stages,
+            &tiers,
+            &ranks,
+            4,
+        );
+        assert!(strict.is_empty());
+
+        // 2-layer fallback allows the unlocked non-poured power rail ONLY,
+        // still protecting poured planes and Stage 3 critical signals.
+        let fallback = choose_ripup_victims_inner(
+            &p,
+            slow_net,
+            RoutingStage::Slow,
+            RoutingTier::GlobalSignal,
+            [15.0, 9.5],
+            [15.0, 11.5],
+            Some(ObjectRef::Track { id: 99101 }),
+            &[],
+            &pair_nets,
+            &protected,
+            &stages,
+            &tiers,
+            &ranks,
+            4,
+            Some(&poured_planes),
+        );
+        assert_eq!(fallback, vec![pwr_rail_net]);
+        assert!(!fallback.contains(&poured_gnd_net));
+        assert!(!fallback.contains(&crit_net));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_plane_fanout_ties_nearby_smd_pad_to_existing_via_without_drilling_second_via()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::model::fill::{FillRegion, FillSettings};
+        use crate::model::{Fill, Stackup, Via, ViaFill, ViaSpan};
+
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+        p.stackup = Stackup::preset(2)?;
+        let smd_pad = layout::pads(&p)
+            .into_iter()
+            .find(|pad| !pad.through && pad.net != 0)
+            .ok_or("demo project must have at least one connected SMD pad")?;
+        let net = smd_pad.net;
+        let pad_layer = CopperLayer::from(smd_pad.layer);
+        let plane_layer = if pad_layer == CopperLayer::Top {
+            CopperLayer::Bottom
+        } else {
+            CopperLayer::Top
+        };
+        let board_outer = p.board().outer.clone();
+        p.next_id = p.next_id.max(99210);
+        p.fills.push(Fill {
+            id: 99201,
+            net: Some(net),
+            layer: plane_layer,
+            region: FillRegion::Drawn,
+            outline: board_outer,
+            name: "PLANE".into(),
+            priority: 0,
+            settings: FillSettings::default(),
+            locked: false,
+            computed: None,
+        });
+        assert_eq!(
+            own_plane_layers(&p, net),
+            vec![plane_layer],
+            "drawn outer fill must be recognized as own plane layer"
+        );
+        // Place a single existing same-net plane via cleanly outside the SMD
+        // pad (so it does not already touch the pad) and within share_radius.
+        let (drill, diameter) = p.rules.via_size(layout::net_class(&p, net)).value;
+        let pad_half = 0.5 * smd_pad.size[0].max(smd_pad.size[1]);
+        let step = (pad_half + diameter * 0.5 + 0.6).min(2.4);
+        let mut placed_anchor = false;
+        for off in [[step, 0.0], [-step, 0.0], [0.0, step], [0.0, -step]] {
+            let mut probe = p.clone();
+            probe.vias.push(Via {
+                id: 99202,
+                net,
+                position: [smd_pad.position[0] + off[0], smd_pad.position[1] + off[1]],
+                drill,
+                diameter,
+                span: ViaSpan::Through,
+                tented: true,
+                fill: ViaFill::None,
+                locked: false,
+            });
+            if !super::super::connect::adds_drc_defect(
+                &super::super::connect::drc_defect_counts(&p),
+                &probe,
+            ) {
+                p = probe;
+                placed_anchor = true;
+                break;
+            }
+        }
+        assert!(placed_anchor, "expected clean nearby anchor via site");
+        let vias_before = p.vias.len();
+        let (connected, _, _) = fanout_specific_pads_to_plane(
+            &mut p,
+            net,
+            0.25,
+            &[smd_pad],
+            &[plane_layer],
+            crate::layout::router::RouteMode::Shove,
+        );
+        assert_eq!(connected, 1, "SMD pad should connect to the plane");
+        assert_eq!(
+            p.vias.len(),
+            vias_before,
+            "nearby SMD pad should tie to existing same-net via instead of drilling a second via"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fine_pitch_pad_width_cap_scales_04mm_qfn_below_pad_width_and_leaves_wide_pads_unchanged()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::super::connect::{fine_pitch_pad_width_cap, fine_pitch_pad_width_cap_in_pads};
+
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.rules = crate::rules::ProjectRules {
+            profile: Some(crate::rules::fixtures::jlcpcb_example()?),
+            ..Default::default()
+        };
+        let net = p.nets[0].id;
+        // Standard demo pad (size ~1.0x1.4 mm >= 0.25 mm nominal): stays at 0.25 mm.
+        let wide_pad = layout::pads(&p)
+            .into_iter()
+            .find(|pad| !pad.through)
+            .ok_or("demo project must have an SMD pad")?;
+        let wide_w = fine_pitch_pad_width_cap(&p, net, &wide_pad, &wide_pad, 0.25, 0.10);
+        assert!((wide_w - 0.25).abs() < 1e-6);
+
+        // 0.40 mm pitch QFN with 0.20 mm wide pads (0.10 mm clearance):
+        // caps cleanly below pad width (~0.172 mm) so adjacent 45° escapes fit.
+        let qfn_a = WorldPad {
+            position: [10.0, 10.0],
+            size: [0.875, 0.20],
+            ..wide_pad.clone()
+        };
+        let qfn_neighbor = WorldPad {
+            position: [10.0, 10.40],
+            size: [0.875, 0.20],
+            ..wide_pad.clone()
+        };
+        let qfn_w = fine_pitch_pad_width_cap_in_pads(
+            &[qfn_a.clone(), qfn_neighbor],
+            0.10,
+            &qfn_a,
+            &wide_pad,
+            0.25,
+            0.10,
+        );
+        assert!(
+            (0.15..=0.18).contains(&qfn_w),
+            "expected 0.40 mm QFN escape width in [0.15, 0.18], got {qfn_w}"
+        );
+
+        // 0.50 mm pitch USON-8 with 0.20 mm wide pads -> capped to 0.20 mm pad width.
+        let uson_neighbor = WorldPad {
+            position: [10.0, 10.50],
+            size: [0.875, 0.20],
+            ..wide_pad.clone()
+        };
+        let uson_w = fine_pitch_pad_width_cap_in_pads(
+            &[qfn_a.clone(), uson_neighbor],
+            0.10,
+            &qfn_a,
+            &wide_pad,
+            0.25,
+            0.10,
+        );
+        assert!((uson_w - 0.20).abs() < 1e-6, "expected 0.20, got {uson_w}");
+
+        // 0.50 mm pitch USB-C with 0.30 mm wide pads (>= 0.25 mm nominal) -> unchanged!
+        let usb_a = WorldPad {
+            position: [10.0, 10.0],
+            size: [0.30, 1.00],
+            ..wide_pad.clone()
+        };
+        let usb_neighbor = WorldPad {
+            position: [10.50, 10.0],
+            size: [0.30, 1.00],
+            ..wide_pad.clone()
+        };
+        let usb_w = fine_pitch_pad_width_cap_in_pads(
+            &[usb_a.clone(), usb_neighbor],
+            0.10,
+            &usb_a,
+            &wide_pad,
+            0.25,
+            0.10,
+        );
+        assert!((usb_w - 0.25).abs() < 1e-6, "expected 0.25, got {usb_w}");
         Ok(())
     }
 }
