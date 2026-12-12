@@ -1302,3 +1302,24 @@ fn floorplan_compare_3_options_renders_cards_and_applies_in_one_undo_step() -> T
     }
     Ok(())
 }
+
+/// Beta.2 QA: a floorplan corner or edge reads by the areas it belongs
+/// to, never by its internal id ("Corner #742").
+#[test]
+fn floorplan_corners_and_edges_are_named_by_their_areas() -> TestResult {
+    let fixture = floorplan_engine()?;
+    let project = fixture.engine.project();
+    let lm = project
+        .floorplan
+        .layer(CopperLayer::Top)
+        .ok_or("the Top floorplan")?;
+    let edge = lm.edge(fixture.shared_edge).ok_or("the shared edge")?;
+    let corner = super::plan_card::corner_name(lm, edge.start);
+    assert_eq!(corner, "Corner of Power stage · Analog front end");
+    assert_eq!(
+        super::plan_card::edge_name(lm, edge),
+        "Edge of Power stage · Analog front end"
+    );
+    assert!(!corner.contains('#'));
+    Ok(())
+}

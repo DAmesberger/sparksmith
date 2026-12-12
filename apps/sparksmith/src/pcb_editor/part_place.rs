@@ -3,7 +3,8 @@
 //! places the pick at the view centre on the side being viewed, with the
 //! core `layout.place_part` built by the automation builder; the placed
 //! part is then selected and moves, turns and changes side like any
-//! footprint. The Placement card of a mechanical part gains a 3D part
+//! footprint. A part placed over others moves, in the same undo step, to
+//! the nearest spot where its courtyard is clear. The Placement card of a mechanical part gains a 3D part
 //! section: its source, its parameters (each committed edit one
 //! `layout.set_part`), the pad use and the BOM and pick-and-place flags.
 //!
@@ -47,6 +48,10 @@ fn chooser_source(source: &PartSource) -> PartFileSource {
         PartSource::Model(model) => PartFileSource::Model(*model),
     }
 }
+
+/// The grid a just-placed part is moved clear of other parts on (mm): the
+/// placement grid of the view centre it is placed at.
+const CLEAR_STEP_MM: f64 = 0.5;
 
 /// The core `layout.place_part` of a chooser pick at `at` on `layer`.
 pub(super) fn place_operation(
@@ -145,6 +150,40 @@ impl PcbEditor {
         }))
     }
 
+    /// The part just placed at the view centre, moved to the nearest spot
+    /// where its courtyard is clear of the parts already there, the frame
+    /// after it was placed: a `layout.move` the app joins to the placement,
+    /// so one undo takes back both (QA BUG-S3-11). `None` when it is clear
+    /// already, no clear spot is near, or the document changed since.
+    pub(super) fn clear_placed_move(&mut self, engine: &Engine) -> Option<Operation> {
+        let (instance, at) = self.clear_placed.take()?;
+        if !engine.still_at(at) {
+            return None;
+        }
+        let project = engine.project();
+        let placement = project.placement_of(instance)?;
+        let spot = sparksmith_core::layout::courtyard::clear_spot(
+            project,
+            instance,
+            CLEAR_STEP_MM,
+            sparksmith_core::layout::courtyard::CLEAR_SPOT_MAX_RINGS,
+        )?;
+        self.place_join = Some(engine.revision());
+        Some(Operation::Layout(LayoutCommand::Move {
+            instance,
+            position: spot,
+            rotation_deg: placement.rotation_deg,
+            layer: placement.layer,
+        }))
+    }
+
+    /// The board point at the centre of the Layout view, where a part is
+    /// placed (app tests).
+    #[cfg(test)]
+    pub fn view_centre(&self) -> Option<Point> {
+        self.view_centre
+    }
+
     /// Place 3D part…: open the chooser in Place mode.
     pub(super) fn open_part_chooser(&mut self) {
         self.end_route();
@@ -176,6 +215,7 @@ impl PcbEditor {
             self.select_placed = None;
             if let Some(last) = engine.project().instances.last() {
                 self.instance = Some(last.id);
+                self.clear_placed = Some((last.id, engine.revision()));
             }
         }
         let pick = self.part_chooser.show(ctx, engine)?;

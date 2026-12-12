@@ -134,3 +134,39 @@ fn courtyard_bounds_report_a_limit_finding() -> Result<()> {
     assert!(unbudgeted.iter().all(|f| f.code != COURTYARD_OVERLAP));
     Ok(())
 }
+
+/// Beta.2 QA BUG-S3-11: a part placed over another moves to the nearest
+/// spot where its courtyard is clear; one clear already stays where it is.
+#[test]
+fn clear_spot_moves_an_overlapping_part_to_the_nearest_clear_spot() -> Result<()> {
+    let (mut project, r1, r2) = board(1.0, [Layer::Top, Layer::Top])?;
+    let spot = clear_spot(&project, r2, 0.5, CLEAR_SPOT_MAX_RINGS)
+        .ok_or_else(|| Error::NotFound("a clear spot".into()))?;
+    let before = project
+        .placement_of(r2)
+        .ok_or_else(|| Error::NotFound("R2 placed".into()))?
+        .position;
+    apply(
+        &mut project,
+        LayoutCommand::Move {
+            instance: r2,
+            position: spot,
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        },
+    )?;
+    assert!(
+        overlaps(&project)
+            .iter()
+            .all(|f| !f.objects.contains(&ObjectRef::Instance { id: r2 })),
+        "{:?}",
+        overlaps(&project)
+    );
+    // Nearest: the courtyards are 4 × 2 mm, so 2 mm up or down clears R1
+    // sooner than 3 mm along x.
+    let moved = (spot[0] - before[0]).hypot(spot[1] - before[1]);
+    assert!(moved <= 2.0 + 1e-9, "moved {moved} mm to {spot:?}");
+    assert_eq!(clear_spot(&project, r2, 0.5, CLEAR_SPOT_MAX_RINGS), None);
+    assert_eq!(clear_spot(&project, r1, 0.5, CLEAR_SPOT_MAX_RINGS), None);
+    Ok(())
+}

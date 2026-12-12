@@ -245,6 +245,74 @@ fn effective_courtyard_rings(project: &Project) -> Vec<(Id, Layer, Vec<Point>, B
     yards
 }
 
+/// The most rings [`clear_spot`] looks out to.
+pub const CLEAR_SPOT_MAX_RINGS: u32 = 40;
+
+/// The spot nearest `instance`'s position where its courtyards overlap no
+/// other part's on the same side, as a just-placed part is moved clear of
+/// the parts already there. Looked for on a `step` mm grid around it, at
+/// most `rings` cells (bounded by [`CLEAR_SPOT_MAX_RINGS`]) out each way,
+/// keeping the courtyard inside the board's bounds. `None` when it
+/// overlaps nothing already, has no courtyard, or no spot in reach is
+/// clear.
+pub fn clear_spot(project: &Project, instance: Id, step: f64, rings: u32) -> Option<Point> {
+    if !(step.is_finite() && step > 0.0) {
+        return None;
+    }
+    let at = project.placement_of(instance)?.position;
+    let yards = effective_courtyard_rings(project);
+    let (mine, others): (Vec<_>, Vec<_>) = yards.iter().partition(|y| y.0 == instance);
+    let mine_bounds = Bounds::of(mine.iter().flat_map(|y| y.2.iter().copied()))?;
+    let board = project.board();
+    let outline =
+        std::iter::once(board.outer.start).chain(board.outer.segments.iter().map(|s| s.to()));
+    let board_bounds = Bounds::of(outline);
+    let clear = |dx: f64, dy: f64| {
+        let shift = |b: &Bounds| Bounds {
+            min: [b.min[0] + dx, b.min[1] + dy],
+            max: [b.max[0] + dx, b.max[1] + dy],
+        };
+        let whole = shift(&mine_bounds);
+        if let Some(board) = &board_bounds
+            && (whole.min[0] < board.min[0]
+                || whole.min[1] < board.min[1]
+                || whole.max[0] > board.max[0]
+                || whole.max[1] > board.max[1])
+        {
+            return false;
+        }
+        mine.iter().all(|(_, side, ring, bounds)| {
+            let moved = shift(bounds);
+            let mut shifted: Option<Vec<Point>> = None;
+            others.iter().all(|(_, other_side, other, other_bounds)| {
+                if side != other_side || !moved.intersects(other_bounds) {
+                    return true;
+                }
+                let ring = shifted
+                    .get_or_insert_with(|| ring.iter().map(|p| [p[0] + dx, p[1] + dy]).collect());
+                !polygons_overlap(ring, other)
+            })
+        })
+    };
+    if clear(0.0, 0.0) {
+        return None;
+    }
+    let rings = i32::try_from(rings.min(CLEAR_SPOT_MAX_RINGS)).unwrap_or(0);
+    // Every grid cell in reach, nearest first.
+    let mut cells: Vec<(i32, i32)> = (-rings..=rings)
+        .flat_map(|i| (-rings..=rings).map(move |j| (i, j)))
+        .filter(|&cell| cell != (0, 0))
+        .collect();
+    cells.sort_by_key(|&(i, j)| (i * i + j * j, i, j));
+    for (i, j) in cells {
+        let (dx, dy) = (f64::from(i) * step, f64::from(j) * step);
+        if clear(dx, dy) {
+            return Some([at[0] + dx, at[1] + dy]);
+        }
+    }
+    None
+}
+
 /// Check whether placing or moving `instance` to `(position, rotation_deg, layer)`
 /// would cause a courtyard or SMD/through-hole pad overlap with any other placed
 /// part on `project`. Returns a human-readable conflict description if so.

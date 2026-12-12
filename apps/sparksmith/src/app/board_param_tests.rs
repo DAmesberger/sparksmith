@@ -577,3 +577,92 @@ fn a_listed_constraint_shows_its_key() -> Fallible {
     assert!(ax.texts.contains(&key), "{key}: {:?}", ax.texts);
     Ok(())
 }
+
+/// The Board shape mode, from a sketched board.
+fn shape_mode() -> Fallible<Ax> {
+    let mut ax = sketched()?;
+    let _ = ax.app.pcb.on_tool("board-shape", &ax.app.engine);
+    ax.settle();
+    assert!(ax.app.pcb.shape_active(), "Board shape mode is open");
+    Ok(ax)
+}
+
+/// QA BUG-S3-08 (GUI-21): Esc in a Board parameter's value cancels that
+/// field only; the Board shape editor stays open, and the next Esc is the
+/// editor's again.
+#[test]
+fn esc_in_a_parameter_field_leaves_the_board_shape_editor_open() -> Fallible {
+    let mut ax = shape_mode()?;
+    let stored = width(&ax)?;
+    retype(&mut ax, "width", "6H")?;
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(ax.app.pcb.shape_active(), "Esc closed the editor");
+    assert!(!ax.ctx.text_edit_focused(), "the field let go");
+    assert_eq!(width(&ax)?, stored, "Esc commits nothing");
+    // The value shows its stored text, not what was typed.
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("6H")),
+        "a stale value stays: {:?}",
+        ax.texts
+    );
+    // Reopened, the field starts from the stored value.
+    let row = ax.find_prefix(Role::ListBoxOption, "width")?;
+    ax.click_at(row.center());
+    if !ax.ctx.text_edit_focused() {
+        ax.key(Key::Enter);
+    }
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("6H")),
+        "the reopened field is stale: {:?}",
+        ax.texts
+    );
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(
+        ax.app.pcb.shape_active(),
+        "the second Esc closed the editor"
+    );
+    Ok(())
+}
+
+/// QA BUG-S3-09: a parameter's value left open when the Board shape editor
+/// closes around it (no frame drew it losing the keyboard) ends as Esc
+/// would. Layout's Board card shows the stored value, with no field and no
+/// focus ring holding the typed text, and the keys are the canvas's again.
+#[test]
+fn a_parameter_left_open_by_a_closed_editor_shows_its_stored_value() -> Fallible {
+    let mut ax = shape_mode()?;
+    let stored = width(&ax)?;
+    retype(&mut ax, "width", "6H")?;
+    // Done from the ribbon, without the frame that clicks it.
+    let _ = ax.app.pcb.on_tool("bs-done", &ax.app.engine);
+    ax.settle();
+    assert!(!ax.app.pcb.shape_active(), "Done left the editor");
+    assert_eq!(width(&ax)?, stored, "nothing was committed");
+    assert!(!ax.ctx.text_edit_focused(), "no field holds the keyboard");
+    let stale: Vec<_> = ax
+        .all_prefix(Role::TextInput, "width")
+        .into_iter()
+        .map(|n| n.rect)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "a field stays open on the Board card: {stale:?}"
+    );
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("6H")),
+        "the typed text stays: {:?}",
+        ax.texts
+    );
+    // Back in the editor, the row is closed too.
+    let _ = ax.app.pcb.on_tool("board-shape", &ax.app.engine);
+    ax.settle();
+    assert!(ax.app.pcb.shape_active());
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("6H")),
+        "the typed text came back: {:?}",
+        ax.texts
+    );
+    Ok(())
+}

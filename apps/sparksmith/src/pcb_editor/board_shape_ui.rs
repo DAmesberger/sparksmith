@@ -117,6 +117,10 @@ pub(super) struct ShapeMode {
     /// Constraint glyphs drawn last frame, for picking.
     pub(super) glyphs: Vec<sketch_glyphs::Placed>,
     errors: std::collections::BTreeMap<&'static str, String>,
+    /// A text field had the keyboard when the canvas last ran. egui drops
+    /// focus on Esc before the frame runs, so this decides whether that
+    /// Esc was the field's (it only leaves the field) or the editor's.
+    typing: bool,
 }
 
 impl Default for ShapeMode {
@@ -143,6 +147,7 @@ impl Default for ShapeMode {
             labels: Vec::new(),
             glyphs: Vec::new(),
             errors: Default::default(),
+            typing: false,
         }
     }
 }
@@ -177,6 +182,9 @@ pub(super) struct ParamRows {
     /// The parameter whose value is being edited in its row, and whether
     /// its field takes the keyboard this frame.
     editing: Option<(ParamName, bool)>,
+    /// The value field drawn last, and in which pass: one not drawn the
+    /// pass before was left while hidden.
+    drawn: Option<(egui::Id, u64)>,
 }
 
 fn field_id(name: Option<&ParamName>) -> egui::Id {
@@ -565,6 +573,9 @@ impl PcbEditor {
             .or_else(|| ui.input(|i| i.pointer.hover_pos()));
         let cursor = pointer.map(|p| view.world(p));
         let text_focused = ui.ctx().text_edit_focused();
+        // A key that took the keyboard from a field this frame (Esc, Enter)
+        // stays the field's (QA BUG-S3-08): the next one is the editor's.
+        let typed = std::mem::replace(&mut self.shape.typing, text_focused);
         let popup = ui.ctx().any_popup_open();
         let mut operation = None;
         let mut refused = None;
@@ -577,7 +588,7 @@ impl PcbEditor {
         // opens its value on Enter, a ribbon button presses), so they act
         // on the sketch only while nothing holds the keyboard; the tools'
         // single-letter keys work beside a focused button.
-        if ui.is_enabled() && !text_focused && !popup {
+        if ui.is_enabled() && !text_focused && !typed && !popup {
             let ctx = ui.ctx().clone();
             if crate::keys::pressed(&ctx, "shape.cancel") {
                 self.shape.escape();
@@ -1823,19 +1834,26 @@ impl PcbEditor {
                             .as_ref()
                             .is_some_and(|(n, _)| n.as_ref() == Some(&name));
                         let mut start = start;
-                        let edit = list::edit::field(
-                            ui,
-                            list_id.with(&name.0),
-                            *rect,
-                            text,
-                            failed,
-                            &mut start,
-                            &name.0,
-                        );
+                        let field_id = list_id.with(&name.0);
+                        // Not drawn last frame (Esc closed the Board shape
+                        // editor around it, another card took its place):
+                        // the edit ended as Esc would. Never a field with a
+                        // focus ring and no keyboard (QA BUG-S3-09).
+                        let pass = ui.ctx().cumulative_pass_nr();
+                        let last = rows.drawn.replace((field_id, pass));
+                        let stale =
+                            !start && last.is_none_or(|(id, at)| id != field_id || at + 1 < pass);
+                        let edit = if stale {
+                            list::edit::Edit::Cancel
+                        } else {
+                            list::edit::field(
+                                ui, field_id, *rect, text, failed, &mut start, &name.0,
+                            )
+                        };
                         if let Some(e) = &mut rows.editing {
                             e.1 = start;
                         }
-                        if edit != list::edit::Edit::Open {
+                        if edit != list::edit::Edit::Open && !stale {
                             // The rows take the keyboard back.
                             view.request_focus(ui.ctx());
                         }

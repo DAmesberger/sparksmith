@@ -920,3 +920,100 @@ fn a_definition_in_the_dimension_field_makes_the_parameter() -> Fallible {
     assert_eq!(named(&h), None, "one ⌘Z undoes both");
     Ok(())
 }
+
+/// Beta.2 QA BUG-S3-10: the Dimension tool's hint offers holes, and a
+/// board mounting hole is one in Layout: a click inside it picks its
+/// centre (the hole's sketch point, which the parts solve holds), read as
+/// the board's mounting hole. With a part's origin it makes a dimension
+/// that holds the part and draws from the hole's centre.
+#[test]
+fn a_layout_pick_on_a_mounting_hole_dimensions_a_part_to_its_centre() -> Fallible {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let _serial = serial();
+    let engine = esp32()?;
+    let project = engine.project();
+    let (point, centre) = view::board_hole_centres(project)
+        .into_iter()
+        .next()
+        .ok_or("the board has a mounting hole")?;
+    // R5, freed of its dimensions, so the new one does not conflict.
+    let free = part(project, "R5")?;
+    let holds = |d: &sparksmith_core::model::dimension::PartDimension| {
+        d.refs.iter().any(|r| {
+            matches!(r, BoardRef::Part(f)
+                if f.target() == sparksmith_core::model::board::ConstraintTarget::Placement(free))
+        })
+    };
+    let ids: Vec<Id> = project
+        .part_dimensions
+        .iter()
+        .filter(|d| holds(d))
+        .map(|d| d.id)
+        .collect();
+    let mut engine = engine;
+    for id in ids {
+        engine.apply_hosted(
+            engine.revision(),
+            Operation::Dimension(DimensionCommand::Delete { id }),
+            sparksmith_core::Evaluators {
+                footprint: None,
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            },
+        )?;
+    }
+    let origin = engine
+        .project()
+        .placement_of(free)
+        .ok_or("R5 placed")?
+        .position;
+    let mut h = Harness::new(engine)?;
+    h.arm()?;
+    let revision = h.app.engine.revision();
+
+    // Inside the hole, off its centre: still the hole.
+    h.click(h.screen([centre[0] + 0.4, centre[1]])?);
+    let picks = h.app.pcb.dimension_picks();
+    let [(BoardRef::Board(SketchRef::Point(picked)), words)] = picks.as_slice() else {
+        return Err(format!("{picks:?} {:?}", h.app.pcb.dimension_draft()).into());
+    };
+    assert_eq!(picked, &point);
+    assert_eq!(words, "Board · mounting hole");
+
+    h.click(h.screen(origin)?);
+    let (n, value, error) = h.app.pcb.dimension_draft();
+    assert_eq!((n, error), (2, None));
+    assert!(value.is_some(), "the value opened");
+    assert_eq!(h.app.engine.revision(), revision, "nothing committed yet");
+    h.frame(vec![]);
+    assert!(h.ctx.text_edit_focused(), "the value takes the keyboard");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.frame(vec![]);
+
+    let project = h.app.engine.project();
+    let hole = BoardRef::Board(SketchRef::Point(point));
+    let added = project
+        .part_dimensions
+        .iter()
+        .find(|d| d.refs.contains(&hole))
+        .ok_or_else(|| {
+            format!(
+                "the new dimension: {:?} {:?} {:?}",
+                h.app.pcb.dimension_draft(),
+                h.app.pcb.dimension_picks(),
+                h.app.engine.revision() - revision
+            )
+        })?;
+    let (geometry, _) = view::reference_geometry(project, None, &hole).ok_or("drawn")?;
+    assert_eq!(geometry, FeatureGeometry::Point { at: centre });
+    assert!(
+        added
+            .refs
+            .iter()
+            .any(|r| matches!(r, BoardRef::Part(f) if f.target()
+                == sparksmith_core::model::board::ConstraintTarget::Placement(free))),
+        "{:?}",
+        added.refs
+    );
+    assert_eq!(h.app.pcb.selected_dimension(), Some(added.id));
+    Ok(())
+}

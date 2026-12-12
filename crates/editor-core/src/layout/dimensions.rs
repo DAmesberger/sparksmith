@@ -1252,6 +1252,9 @@ fn reference_words(project: &Project, board: &BoardSketch, r: &BoardRef) -> Stri
         BoardRef::Board(SketchRef::Curve(c)) => {
             edge_name(board, c).map_or_else(|| "a board curve".into(), edge_words)
         }
+        BoardRef::Board(SketchRef::Point(p)) if board.holes.iter().any(|h| h.center == *p) => {
+            "a mounting hole".into()
+        }
         BoardRef::Board(_) => "a board point".into(),
         BoardRef::FollowedFace(_) => "the linked design".into(),
         BoardRef::Part(f) => {

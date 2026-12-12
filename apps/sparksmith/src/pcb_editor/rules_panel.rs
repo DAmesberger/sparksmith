@@ -236,9 +236,6 @@ pub(super) struct RulesPanel {
     job: Option<Receiver<Job>>,
     /// Every user profile instead of the first eight.
     all_profiles: bool,
-    /// A field had keyboard focus last frame (Esc reverts it rather than
-    /// closing the panel).
-    typing: bool,
     /// What was refused because the board has no profile, shown until it
     /// has one.
     refused: Option<String>,
@@ -258,7 +255,6 @@ impl RulesPanel {
             mode: Mode::Table,
             job: None,
             all_profiles: false,
-            typing: false,
             refused: None,
         };
         panel.refresh();
@@ -726,6 +722,18 @@ impl PcbEditor {
         self.open_rules_in(library, topic);
     }
 
+    /// The Design rules panel, without a profile library (app tests).
+    #[cfg(test)]
+    pub fn open_design_rules(&mut self) {
+        self.open_rules_in(None, None);
+    }
+
+    /// Whether the Design rules panel is open.
+    #[cfg(test)]
+    pub fn design_rules_open(&self) -> bool {
+        self.rules.is_some()
+    }
+
     /// [`Self::open_rules`] over a given library folder (tests).
     pub(super) fn open_rules_in(
         &mut self,
@@ -873,41 +881,44 @@ fn table_card(
         footer: true,
         issues: editor.issue_slot(engine, Inspected::Board),
     };
-    let typing = panel.typing;
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let mut focused = false;
-    let response = kit::card::card(ui, &inspector, |ui, region| match region {
-        Region::Body => {
-            let (op, any_focus) = body(panel, ui, engine);
-            focused = any_focus;
-            op
-        }
-        Region::Footer => {
-            if kit::primary(ui, "Done", true).clicked() {
-                *close = true;
+    // A docked card like Net classes and High speed: the header's × and
+    // Esc (once no field holds the keyboard) close it. Its fields commit
+    // live, each one undo step (as every card's; staged Apply is only a
+    // dialog's, such as Stackup and Board setup), so Esc closes the card
+    // and drops only a value still being typed.
+    let (response, dismissed) =
+        kit::card::closable_card(ui, &inspector, |ui, region| match region {
+            Region::Body => {
+                let (op, any_focus) = body(panel, ui, engine);
+                focused = any_focus;
+                op
             }
-            let profiled = engine.project().rules.profile.is_some();
-            if ui_kit::button(
-                ui,
-                "Save as fab profile…",
-                Button::Enabled(panel.library.is_some() && profiled),
-            )
-            .on_disabled_hover_text(if profiled {
-                "No user config folder: profiles cannot be saved"
-            } else {
-                "Choose a fab profile first"
-            })
-            .clicked()
-            {
-                panel.mode = Mode::Save(Box::new(save_form(&engine.project().rules)));
+            Region::Footer => {
+                if kit::primary(ui, "Done", true).clicked() {
+                    *close = true;
+                }
+                let profiled = engine.project().rules.profile.is_some();
+                if ui_kit::button(
+                    ui,
+                    "Save as fab profile…",
+                    Button::Enabled(panel.library.is_some() && profiled),
+                )
+                .on_disabled_hover_text(if profiled {
+                    "No user config folder: profiles cannot be saved"
+                } else {
+                    "Choose a fab profile first"
+                })
+                .clicked()
+                {
+                    panel.mode = Mode::Save(Box::new(save_form(&engine.project().rules)));
+                }
+                None
             }
-            None
-        }
-    });
-    if escape && !typing && !focused && matches!(panel.mode, Mode::Table) {
+        });
+    if dismissed && !focused && matches!(panel.mode, Mode::Table) {
         *close = true;
     }
-    panel.typing = focused;
     response
 }
 

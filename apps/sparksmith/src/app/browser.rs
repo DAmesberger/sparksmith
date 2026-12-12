@@ -233,6 +233,18 @@ struct Filtered {
     result: Result<Option<Matches>, String>,
 }
 
+/// The components of the parts whose designator is `text` (any case).
+fn designated(engine: &Engine, text: &str) -> Vec<DefinitionId> {
+    let text = text.trim();
+    let mut out = Vec::new();
+    for instance in &engine.project().instances {
+        if instance.designator.eq_ignore_ascii_case(text) && !out.contains(&instance.component.id) {
+            out.push(instance.component.id);
+        }
+    }
+    out
+}
+
 /// The lineages a filter text keeps, ranked by the engine's
 /// `library.search` (drafts included); `None` for an empty filter.
 fn filtered(ctx: &egui::Context, engine: &Engine, text: &str) -> Result<Option<Matches>, String> {
@@ -253,10 +265,20 @@ fn filtered(ctx: &egui::Context, engine: &Engine, text: &str) -> Result<Option<M
         filters: Vec::new(),
         natural_language: false,
     }) {
-        Ok(QueryResult::Search(report)) => Ok(Some(Matches {
-            order: report.results.iter().map(|h| h.entry.lineage).collect(),
-            total: report.total,
-        })),
+        Ok(QueryResult::Search(report)) => {
+            // A designator ("H1", "r5") finds the component its part is
+            // placed from, first: the library search reads definitions,
+            // never the project's parts (QA BUG-S3-11).
+            let mut order: Vec<DefinitionId> = designated(engine, text);
+            let named = order.len();
+            for hit in &report.results {
+                if !order.contains(&hit.entry.lineage) {
+                    order.push(hit.entry.lineage);
+                }
+            }
+            let total = report.total + named;
+            Ok(Some(Matches { order, total }))
+        }
         Ok(_) => Err("unexpected report".into()),
         Err(error) => Err(error.to_string()),
     };
@@ -1304,6 +1326,37 @@ mod tests {
         assert!(shown.iter().any(|t| t == "No components match."));
         assert_eq!(shown.iter().filter(|t| t.starts_with("EX-")).count(), 0);
         assert!(shown.iter().any(|t| t == "0 of 24"), "{shown:?}");
+        Ok(())
+    }
+
+    /// Beta.2 QA BUG-S3-11: a part's designator, in any case, finds the
+    /// component it is placed from (the library search alone reads only
+    /// definitions, so "H1" found nothing).
+    #[test]
+    fn the_components_filter_finds_a_component_by_its_parts_designator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::showcase()?;
+        let project = engine.project();
+        let instance = project.instances.first().ok_or("a part")?;
+        let name = project
+            .library
+            .component(instance.component)
+            .ok_or("its component")?
+            .meta
+            .name
+            .clone();
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        publish_grouping(&ctx, false);
+        let _ = frame(&ctx, &engine, vec![]);
+        let text = instance.designator.to_lowercase();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FILTER), text.clone()));
+        let shown = frame(&ctx, &engine, vec![]);
+        assert!(
+            !shown.iter().any(|t| t == "No components match."),
+            "{text}: {shown:?}"
+        );
+        assert!(shown.contains(&name), "{name}: {shown:?}");
         Ok(())
     }
 
