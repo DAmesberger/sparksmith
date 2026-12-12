@@ -4,9 +4,10 @@ use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
     DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_BUNDLE_BYTES,
-    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES,
-    MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
-    MAX_REPRO_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
+    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_FEEDBACK_REPLY_BYTES,
+    MAX_FEEDBACK_REQUEST_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES, MAX_MANIFEST_BYTES,
+    MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES, MAX_REPRO_BYTES,
+    MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
     MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
 use crate::org::{BomFormat, OrgSlug, ProgramSlug};
@@ -357,7 +358,16 @@ pub enum Route {
     /// `GET /v1/entries/{publisher}/{name}/issues?limit=&offset=`:
     /// [`crate::issues::PartIssueList`] (1.10).
     EntryIssues(EntryId, Page),
+
+    // Unified in-app feedback issue reporting (1.11).
+    /// `POST /v1/feedback/issues`:
+    /// [`crate::feedback::CreateFeedbackIssueRequest`], replies
+    /// [`crate::feedback::FeedbackIssueReceipt`] (`Auth::WhenSignedIn`, 1.11).
+    CreateFeedbackIssue,
 }
+
+/// Constant alias for [`Route::CreateFeedbackIssue`] (`POST /v1/feedback/issues`, 1.11).
+pub const CREATE_FEEDBACK_ISSUE: Route = Route::CreateFeedbackIssue;
 
 /// Why a request is no route of the contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +414,8 @@ impl Route {
             | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
-            | Self::CreateEntryIssue(_) => Method::Post,
+            | Self::CreateEntryIssue(_)
+            | Self::CreateFeedbackIssue => Method::Post,
             Self::CollabAssetPut(..)
             | Self::UpsertProjectDoc(..)
             | Self::UpsertProgramDoc(..)
@@ -597,6 +608,7 @@ impl Route {
             Self::CreateEntryIssue(id) | Self::EntryIssues(id, _) => {
                 format!("/v1/entries/{}/{}/issues", id.publisher, id.name)
             }
+            Self::CreateFeedbackIssue => "/v1/feedback/issues".into(),
         }
     }
 
@@ -636,7 +648,8 @@ impl Route {
             Self::Bundle(_)
             | Self::Manifest(_)
             | Self::GeneratorBundle(_)
-            | Self::EntryIssues(..) => Auth::WhenSignedIn,
+            | Self::EntryIssues(..)
+            | Self::CreateFeedbackIssue => Auth::WhenSignedIn,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -768,6 +781,7 @@ impl Route {
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
             Self::Manifest(_) => MAX_MANIFEST_BYTES,
+            Self::CreateFeedbackIssue => MAX_FEEDBACK_REPLY_BYTES,
             Self::DeviceCode
             | Self::DeviceToken
             | Self::Account
@@ -834,6 +848,7 @@ impl Route {
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
             Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
             Self::SparkrouteReproducers => MAX_REPRO_BYTES,
+            Self::CreateFeedbackIssue => MAX_FEEDBACK_REQUEST_BYTES,
             Self::Notice | Self::DataReport | Self::CreateEntryIssue(_) => MAX_REPORT_BYTES,
             _ => match self.method() {
                 Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
@@ -922,6 +937,7 @@ impl Route {
             "account/projects" => Self::MyProjects(page(query)?),
             "reports" => Self::Notice,
             "reports/data" => Self::DataReport,
+            "feedback/issues" => Self::CreateFeedbackIssue,
             "account/export" => Self::Export,
             other => item(method, other, query)?.ok_or(Refused::NotFound)?,
         };

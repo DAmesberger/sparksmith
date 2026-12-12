@@ -21,6 +21,9 @@ pub use sparksmith_hub_contract::ai::{
     AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
 };
 pub use sparksmith_hub_contract::documents::GeneratorBundleReply;
+pub use sparksmith_hub_contract::feedback::{
+    CreateFeedbackIssueRequest, FeedbackCategory, FeedbackEntryPoint, FeedbackIssueReceipt,
+};
 pub use sparksmith_hub_contract::issues::{
     CreatePartIssueRequest, PartIssueCategory, PartIssueList, PartIssueSummary,
 };
@@ -674,6 +677,170 @@ pub fn submit_part_issue(
         .map_err(|e| e.to_string())
 }
 
+/// Submit an in-app feedback / bug report against `POST /v1/feedback/issues`
+/// (`Auth::WhenSignedIn`, contract 1.11).
+///
+/// Attaches `Authorization: Bearer <token>` only when `token.is_some()`; when
+/// signed out (`token.is_none()`), submits anonymously under Hub per-IP rate
+/// limits. Maps HTTP `429` cleanly to an actionable message.
+pub fn submit_feedback_issue(
+    registry_url: &str,
+    token: Option<Secret>,
+    req: &CreateFeedbackIssueRequest,
+) -> Result<FeedbackIssueReceipt, String> {
+    req.check().map_err(|e| e.to_string())?;
+    let endpoint = Endpoint::parse(registry_url).map_err(|e| e.to_string())?;
+    if token.is_some() {
+        endpoint.check_key_allowed().map_err(|e| e.to_string())?;
+    }
+    let route = Route::CreateFeedbackIssue;
+    let body =
+        serde_json::to_vec(req).map_err(|e| format!("cannot encode feedback report: {e}"))?;
+    let max_req = route.max_request();
+    if max_req > 0 && (body.len() as u64) > max_req {
+        return Err(format!(
+            "feedback report ({} bytes) exceeds maximum size ({max_req} bytes)",
+            body.len()
+        ));
+    }
+
+    let clean_ver: String = req
+        .app_version
+        .chars()
+        .filter(|c| !c.is_control() && *c != ' ')
+        .take(64)
+        .collect();
+    let client_header = if clean_ver.is_empty() {
+        "desktop/unknown".to_owned()
+    } else {
+        format!("desktop/{clean_ver}")
+    };
+
+    let url = format!("{}{}", endpoint.base(), route.target());
+    let agents = Agents::new(endpoint.is_loopback());
+    let is_anonymous = token.is_none();
+    let limit = route.max_reply();
+    let silence = Silence {
+        after: Some(DEFAULT_HUB_TIMEOUT),
+        set_in: "Sparksmith Hub",
+    };
+
+    let running = agents
+        .start(move |agent, said| {
+            let res = send_feedback_once(
+                agent,
+                &url,
+                token.as_ref(),
+                &client_header,
+                &body,
+                limit,
+                silence,
+            );
+            let _ = said.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+
+    let raw = match running.next() {
+        Next::Step(res) => {
+            running.done();
+            res
+        }
+        Next::Cancelled => Err(HubError::Http("Feedback submission was cancelled".into())),
+        Next::Gone => Err(HubError::Http(
+            "Feedback submission ended without a reply".into(),
+        )),
+    }
+    .map_err(|err| format_feedback_error(err, is_anonymous))?;
+
+    sparksmith_hub_contract::decode_reply(&route, &raw)
+        .map_err(|e| format!("invalid reply from Sparksmith Hub: {e}"))
+}
+
+fn format_feedback_error(err: HubError, is_anonymous: bool) -> String {
+    match err {
+        HubError::Api {
+            status: 429,
+            message,
+            ..
+        } => {
+            if is_anonymous {
+                "Anonymous report limit reached — sign in to Sparksmith Hub for higher limits, or use Copy Markdown / Save .zip offline.".to_owned()
+            } else if message.trim().is_empty() || message.starts_with("Hub returned HTTP") {
+                "Report rate limit reached — please wait before submitting again, or use Copy Markdown / Save .zip offline.".to_owned()
+            } else {
+                format!("{message} You can also use Copy Markdown or Save .zip offline.")
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn send_feedback_once(
+    agent: &ureq::Agent,
+    url: &str,
+    token: Option<&Secret>,
+    client_header: &str,
+    body: &[u8],
+    limit: u64,
+    silence: Silence,
+) -> Result<Vec<u8>, HubError> {
+    let after = silence.after;
+    let redact = |text: &str| match token {
+        Some(secret) => secret.redact(text),
+        None => text.to_owned(),
+    };
+    let map_err = |e: ureq::Error| {
+        if crate::http::silent(&e) {
+            HubError::Http(silence.why("Sparksmith Hub"))
+        } else {
+            HubError::Http(redact(&e.to_string()))
+        }
+    };
+    let mut req = agent
+        .post(url)
+        .config()
+        .timeout_per_read(after)
+        .timeout_connect(after)
+        .timeout_resolve(after)
+        .build()
+        .header("content-type", "application/json")
+        .header("x-sparksmith-client", client_header);
+    if let Some(secret) = token {
+        req = req.header("authorization", &format!("Bearer {}", secret.expose()));
+    }
+    let mut response = req.send(body).map_err(map_err)?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(HubError::Api {
+            status,
+            code: None,
+            message: "Sparksmith Hub redirected the request".into(),
+        });
+    }
+    let read_limit = limit.max(64 * 1024);
+    let raw = response
+        .body_mut()
+        .with_config()
+        .limit(read_limit)
+        .read_to_vec()
+        .map_err(|e| HubError::Http(redact(&e.to_string())))?;
+    if status >= 400 {
+        let parsed = ErrorBody::read(&raw);
+        let code = (!parsed.error.code.is_empty()).then_some(parsed.error.code);
+        let message = parsed
+            .error
+            .message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| format!("Hub returned HTTP {status}"));
+        return Err(HubError::Api {
+            status,
+            code,
+            message,
+        });
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,5 +1188,103 @@ mod tests {
     fn offline_optional_constructor_is_silent() {
         assert!(HubReviewClient::from_keychain_optional("").is_none());
         assert!(HubReviewClient::from_keychain_optional("not-a-url").is_none());
+    }
+
+    #[test]
+    fn submit_feedback_issue_handles_signed_in_anonymous_and_rate_limited() -> TestResult {
+        let req = CreateFeedbackIssueRequest {
+            category: FeedbackCategory::UiUx,
+            entry_point: FeedbackEntryPoint::HelpMenu,
+            title: "Clipped panel header".into(),
+            description: "Header text clips at 1280px.".into(),
+            app_version: "0.1.0-beta.2".into(),
+            git_sha: "728857ac".into(),
+            os: "linux".into(),
+            gpu_backend: Some("Vulkan".into()),
+            workspace: "pcb".into(),
+            open_panels: vec!["browser".into()],
+            recent_actions: vec!["workspace:pcb".into()],
+            ai_run_id: None,
+            ai_privacy_mode: None,
+            chat_log_json: None,
+            screenshot_png_b64: None,
+            repro_bundle_json: None,
+        };
+
+        let (base, handle) = run_mock_server(vec![
+            (
+                201,
+                "application/json",
+                br#"{"id":"FB-0001","status":"new","created_at":"2026-12-12T10:00:00Z","anonymous":false}"#.to_vec(),
+            ),
+            (
+                201,
+                "application/json",
+                br#"{"id":"FB-0002","status":"new","created_at":"2026-12-12T10:01:00Z","anonymous":true}"#.to_vec(),
+            ),
+            (
+                429,
+                "application/json",
+                br#"{"error":{"code":"feedback.rate_limited","message":"Too many anonymous reports"}}"#.to_vec(),
+            ),
+        ])?;
+
+        // 1. Signed-in sends Authorization + X-Sparksmith-Client.
+        let r1 =
+            submit_feedback_issue(&base, Some(Secret::new("ssp_tok_123").ok_or("tok")?), &req)?;
+        assert_eq!(r1.id, "FB-0001");
+        assert!(!r1.anonymous);
+
+        // 2. Anonymous omits Authorization completely.
+        let r2 = submit_feedback_issue(&base, None, &req)?;
+        assert_eq!(r2.id, "FB-0002");
+        assert!(r2.anonymous);
+
+        // 3. HTTP 429 maps to friendly anonymous rate-limit guidance.
+        let err = submit_feedback_issue(&base, None, &req)
+            .err()
+            .ok_or("expected 429 error")?;
+        assert!(err.contains("Anonymous report limit reached"), "{err}");
+        assert!(err.contains("Copy Markdown"), "{err}");
+        assert!(err.contains(".zip"), "{err}");
+
+        // 4. Local validation rejects empty title before hitting network.
+        let mut bad = req.clone();
+        bad.title = "  ".into();
+        let bad_err = submit_feedback_issue(&base, None, &bad)
+            .err()
+            .ok_or("expected local check error")?;
+        assert!(bad_err.contains("title"), "{bad_err}");
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].target, "/v1/feedback/issues");
+        assert!(
+            recorded[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer ssp_tok_123")
+        );
+        assert!(
+            recorded[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-sparksmith-client" && v == "desktop/0.1.0-beta.2")
+        );
+        assert!(
+            !recorded[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "authorization"),
+            "anonymous request must not send Authorization header"
+        );
+        assert!(
+            recorded[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-sparksmith-client" && v == "desktop/0.1.0-beta.2")
+        );
+        Ok(())
     }
 }

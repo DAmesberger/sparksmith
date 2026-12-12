@@ -178,8 +178,46 @@ pub const MAX_REPRO_DIAGNOSTIC_CODES: usize = 256;
 /// Bytes of one machine diagnostic code or verb key.
 pub const MAX_REPRO_DIAGNOSTIC_CODE_LEN: usize = 64;
 
+// Unified in-app feedback issue reporting (contract 1.11).
+
+/// Bytes of a feedback report title.
+pub const MAX_FEEDBACK_TITLE: usize = 160;
+/// Bytes of a feedback report description.
+pub const MAX_FEEDBACK_DESCRIPTION: usize = 8_000;
+/// Bytes of short environment / panel / action metadata fields.
+pub const MAX_FEEDBACK_META_SHORT: usize = 64;
+/// Bytes of the optional GPU backend description.
+pub const MAX_FEEDBACK_GPU_BACKEND: usize = 128;
+/// Bytes of an optional hosted AI run identifier.
+pub const MAX_FEEDBACK_RUN_ID: usize = 128;
+/// Maximum open panel names attached to a feedback report.
+pub const MAX_FEEDBACK_PANELS: usize = 16;
+/// Maximum recent safe UI action tokens attached to a feedback report.
+pub const MAX_FEEDBACK_ACTIONS: usize = 12;
+/// Bytes of an opt-in redacted AI chat & tool log JSON payload (512 KiB).
+pub const MAX_FEEDBACK_CHAT_LOG_BYTES: usize = 512 * 1024;
+/// Bytes of a decoded opt-in annotated PNG screenshot (2 MiB).
+pub const MAX_FEEDBACK_SCREENSHOT_PNG_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes of a base64-encoded opt-in annotated PNG screenshot (~2.75 MiB).
+pub const MAX_FEEDBACK_SCREENSHOT_B64_BYTES: usize = 2_800_000;
+/// Bytes of an opt-in anonymized board geometry reproducer JSON payload (1 MiB).
+pub const MAX_FEEDBACK_REPRO_BYTES: usize = 1_024 * 1024;
+/// Bytes of a `POST /v1/feedback/issues` request body.
+pub const MAX_FEEDBACK_REQUEST_BYTES: u64 = 4_500_000;
+/// Bytes of a `POST /v1/feedback/issues` reply body (16 KiB).
+pub const MAX_FEEDBACK_REPLY_BYTES: u64 = 16 * 1024;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =
     assert!(MAX_BUNDLE_RECORDS * 67 + MAX_ASSETS * 512 + 64 * 1024 < MAX_MANIFEST_BYTES as usize);
 const _: () = assert!(MAX_LIST_ROWS >= DEFAULT_LIST_ROWS);
+const _: () =
+    assert!(MAX_FEEDBACK_SCREENSHOT_PNG_BYTES.div_ceil(3) * 4 <= MAX_FEEDBACK_SCREENSHOT_B64_BYTES);
+const _: () = assert!(
+    ((MAX_FEEDBACK_CHAT_LOG_BYTES
+        + MAX_FEEDBACK_SCREENSHOT_B64_BYTES
+        + MAX_FEEDBACK_REPRO_BYTES
+        + MAX_FEEDBACK_DESCRIPTION) as u64)
+        < MAX_FEEDBACK_REQUEST_BYTES
+);

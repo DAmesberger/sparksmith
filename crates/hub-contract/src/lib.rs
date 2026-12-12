@@ -21,6 +21,7 @@
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | project revisions, ECO metadata, signed milestones, previews, BOM, share page |
 //! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys |
+//! | [`feedback`] | unified in-app feedback & bug reporting (`POST /v1/feedback/issues`, contract 1.11) |
 //! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
 //! | [`sign`] | Ed25519 keys and signature verification |
@@ -34,6 +35,7 @@ pub mod ai;
 pub mod collab;
 pub mod documents;
 pub mod e2ee;
+pub mod feedback;
 pub mod hash;
 pub mod ids;
 pub mod issues;

@@ -36,6 +36,7 @@ pub mod desk;
 pub mod documents;
 pub mod e2ee;
 pub mod engine;
+pub mod feedback;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod hardware_diff;

@@ -155,6 +155,7 @@ pub const HELP: &[Entry] = &[
     C("app.shortcuts", "Keyboard Shortcuts"),
     C("app.connect-assistants", "Connect AI Assistants…"),
     Sep,
+    C("app.report_issue", "Report UI Issue…"),
     C("app.check-updates", "Check for Updates…"),
 ];
 
@@ -194,6 +195,7 @@ pub const IN_WINDOW_FILE: &[Entry] = &[
     C("app.help", "Help…"),
     C("app.shortcuts", "Keyboard shortcuts…"),
     C("app.connect-assistants", "Connect AI assistants…"),
+    C("app.report_issue", "Report UI Issue…"),
     C("app.check-updates", "Check for updates…"),
     C("view.messages", "Messages…"),
     Sep,

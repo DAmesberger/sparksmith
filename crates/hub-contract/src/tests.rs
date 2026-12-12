@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -897,7 +897,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1218,7 +1218,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 10));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1445,5 +1445,141 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
         Route::parse("GET", &gen_route.target()).map_err(|e| format!("{e:?}"))?,
         gen_route
     );
+    Ok(())
+}
+
+#[test]
+fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
+    use crate::feedback::{
+        CreateFeedbackIssueRequest, FeedbackCategory, FeedbackEntryPoint, FeedbackIssueReceipt,
+        PNG_MAGIC,
+    };
+    use crate::limits::{
+        MAX_FEEDBACK_ACTIONS, MAX_FEEDBACK_CHAT_LOG_BYTES, MAX_FEEDBACK_DESCRIPTION,
+        MAX_FEEDBACK_GPU_BACKEND, MAX_FEEDBACK_META_SHORT, MAX_FEEDBACK_PANELS,
+        MAX_FEEDBACK_REPLY_BYTES, MAX_FEEDBACK_REPRO_BYTES, MAX_FEEDBACK_REQUEST_BYTES,
+        MAX_FEEDBACK_SCREENSHOT_B64_BYTES, MAX_FEEDBACK_TITLE,
+    };
+    use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
+    use crate::status::codes;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
+    assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
+
+    // Enum wire spelling & labels.
+    assert_eq!(FeedbackCategory::ALL.len(), 6);
+    assert_eq!(FeedbackCategory::UiUx.as_str(), "ui_ux");
+    assert_eq!(FeedbackCategory::AiAssistant.as_str(), "ai_assistant");
+    assert_eq!(
+        FeedbackCategory::RoutingDrc.display_label(),
+        "Routing / DRC"
+    );
+    assert_eq!(FeedbackEntryPoint::ALL.len(), 6);
+    assert_eq!(FeedbackEntryPoint::AiChatTurn.as_str(), "ai_chat_turn");
+
+    // Route registration & uniqueness.
+    let route = CREATE_FEEDBACK_ISSUE;
+    assert_eq!(route, Route::CreateFeedbackIssue);
+    assert_eq!(route.method(), Method::Post);
+    assert_eq!(route.path(), "/v1/feedback/issues");
+    assert_eq!(route.target(), "/v1/feedback/issues");
+    assert_eq!(route.auth(), Auth::WhenSignedIn);
+    assert_eq!(route.caching(), Caching::Never);
+    assert_eq!(route.max_request(), MAX_FEEDBACK_REQUEST_BYTES);
+    assert_eq!(route.max_reply(), MAX_FEEDBACK_REPLY_BYTES);
+    assert_eq!(route.max_reply(), 16 * 1024);
+    assert_eq!(
+        Route::parse("POST", "/v1/feedback/issues").map_err(|e| format!("{e:?}"))?,
+        Route::CreateFeedbackIssue
+    );
+    assert!(Route::parse("GET", "/v1/feedback/issues").is_err());
+
+    // Valid PNG magic payload round-trips cleanly.
+    let mut fake_png = PNG_MAGIC.to_vec();
+    fake_png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+    let valid_req = CreateFeedbackIssueRequest {
+        category: FeedbackCategory::UiUx,
+        entry_point: FeedbackEntryPoint::HelpMenu,
+        title: "Toolbar wraps awkwardly at 1280px".into(),
+        description: "The right-hand chip overlaps the document tab on narrow windows.".into(),
+        app_version: "0.1.0-beta.2".into(),
+        git_sha: "728857ac".into(),
+        os: "linux".into(),
+        gpu_backend: Some("Vulkan / Mesa".into()),
+        workspace: "pcb".into(),
+        open_panels: vec!["browser".into(), "assistant".into()],
+        recent_actions: vec!["workspace:pcb".into(), "cmd:app.report_issue".into()],
+        ai_run_id: Some("run_01abc".into()),
+        ai_privacy_mode: Some("eu-hybrid".into()),
+        chat_log_json: Some(r#"{"turns":[]}"#.into()),
+        screenshot_png_b64: Some(base64_encode(&fake_png)),
+        repro_bundle_json: Some(r#"{"schema_version":1}"#.into()),
+    };
+    valid_req.check()?;
+    let encoded = serde_json::to_vec(&valid_req)?;
+    let decoded: CreateFeedbackIssueRequest =
+        crate::decode_request(&CREATE_FEEDBACK_ISSUE, &encoded)?;
+    assert_eq!(decoded, valid_req);
+
+    // Receipt round-trip.
+    let receipt = FeedbackIssueReceipt {
+        id: "FB-0042".into(),
+        status: "new".into(),
+        created_at: "2026-12-12T10:00:00Z".into(),
+        anonymous: true,
+    };
+    let receipt_bytes = serde_json::to_vec(&receipt)?;
+    let receipt_back: FeedbackIssueReceipt =
+        crate::decode_reply(&CREATE_FEEDBACK_ISSUE, &receipt_bytes)?;
+    assert_eq!(receipt_back, receipt);
+
+    // Non-PNG magic bytes rejected.
+    let mut bad_png = valid_req.clone();
+    bad_png.screenshot_png_b64 = Some(base64_encode(b"GIF89a\x01\x00\x01\x00"));
+    assert!(matches!(bad_png.check(), Err(Error::Invalid(_))));
+
+    // Invalid base64 rejected.
+    bad_png.screenshot_png_b64 = Some("not!valid!base64".into());
+    assert!(matches!(bad_png.check(), Err(Error::Invalid(_))));
+
+    // Oversized screenshot rejected.
+    bad_png.screenshot_png_b64 = Some("A".repeat(MAX_FEEDBACK_SCREENSHOT_B64_BYTES + 4));
+    assert!(matches!(bad_png.check(), Err(Error::TooLarge(_))));
+
+    // Empty / oversized title & description rejected.
+    let mut bad = valid_req.clone();
+    bad.title = "   ".into();
+    assert!(matches!(bad.check(), Err(Error::Invalid(_))));
+    bad.title = "t".repeat(MAX_FEEDBACK_TITLE + 1);
+    assert!(matches!(bad.check(), Err(Error::TooLarge(_))));
+    bad.title = "ok".into();
+    bad.description = "\t\n ".into();
+    assert!(matches!(bad.check(), Err(Error::Invalid(_))));
+    bad.description = "d".repeat(MAX_FEEDBACK_DESCRIPTION + 1);
+    assert!(matches!(bad.check(), Err(Error::TooLarge(_))));
+
+    // Oversized metadata & collections rejected.
+    let mut meta = valid_req.clone();
+    meta.gpu_backend = Some("g".repeat(MAX_FEEDBACK_GPU_BACKEND + 1));
+    assert!(matches!(meta.check(), Err(Error::TooLarge(_))));
+
+    let mut panels = valid_req.clone();
+    panels.open_panels = vec!["p".into(); MAX_FEEDBACK_PANELS + 1];
+    assert!(matches!(panels.check(), Err(Error::TooLarge(_))));
+    panels.open_panels = vec!["p".repeat(MAX_FEEDBACK_META_SHORT + 1)];
+    assert!(matches!(panels.check(), Err(Error::TooLarge(_))));
+
+    let mut actions = valid_req.clone();
+    actions.recent_actions = vec!["a".into(); MAX_FEEDBACK_ACTIONS + 1];
+    assert!(matches!(actions.check(), Err(Error::TooLarge(_))));
+
+    let mut logs = valid_req.clone();
+    logs.chat_log_json = Some("x".repeat(MAX_FEEDBACK_CHAT_LOG_BYTES + 1));
+    assert!(matches!(logs.check(), Err(Error::TooLarge(_))));
+
+    let mut repro = valid_req;
+    repro.repro_bundle_json = Some("r".repeat(MAX_FEEDBACK_REPRO_BYTES + 1));
+    assert!(matches!(repro.check(), Err(Error::TooLarge(_))));
+
     Ok(())
 }

@@ -236,6 +236,21 @@ impl App {
                     // then let `document_tab` fill and truncate the remaining middle.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(t.space_4);
+                        let report_tip =
+                            self.with_shortcut("Report UI Issue…", AppCommand::ReportIssue);
+                        let report_btn = bar_icon(ui, "help", &report_tip, true);
+                        reveal::register(
+                            &ctx,
+                            Target::App(AppCommand::ReportIssue),
+                            report_btn.rect,
+                        );
+                        if report_btn.clicked() {
+                            self.open_feedback_modal(
+                                &ctx,
+                                sparksmith_assist::hub_review::FeedbackEntryPoint::StatusBar,
+                                None,
+                            );
+                        }
                         self.hub_status_chip(ui);
                         self.collab_presence_bar(ui);
                         self.update_pill(ui);

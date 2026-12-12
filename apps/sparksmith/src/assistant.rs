@@ -105,6 +105,11 @@ pub enum Action {
     /// Go on after the person's limit the turn of summary `id` stopped at:
     /// one more turn within the same limits.
     Continue(u64),
+    /// Open the unified in-app feedback modal pre-populated from an AI turn
+    /// (`Some(turn_id)`) or from the Assistant header (`None`).
+    ReportIssue {
+        turn_id: Option<u64>,
+    },
     Fold(bool),
     Dock(Dock),
     Close,
@@ -805,6 +810,9 @@ impl Assistant {
                 };
                 if icon_button(ui, "display", tip).clicked() {
                     actions.push(Action::Dock(other));
+                }
+                if icon_button(ui, "help", "Report an issue with this AI session").clicked() {
+                    actions.push(Action::ReportIssue { turn_id: None });
                 }
                 // Compact Guided / Full Auto mode pill selector.
                 for mode in AssistantMode::ALL.into_iter().rev() {
@@ -2843,26 +2851,32 @@ fn summary(ui: &mut Ui, card: &TurnSummary, now: &Now, last: bool, actions: &mut
             && (now.content_revision..=now.revision).contains(&card.after)
             && now.undo_label.as_deref() == Some(card.label.as_str());
         let has_show = !card.show.is_empty();
-        if changed || has_show || card.limit.is_some() {
-            kit::actions(ui, |ui| {
-                if changed && ui_kit::button(ui, "Undo turn", Button::Enabled(undoable)).clicked() {
-                    actions.push(Action::UndoTurn(card.id));
-                }
-                if has_show && ui_kit::button(ui, "Show", Button::Enabled(true)).clicked() {
-                    actions.push(Action::Show(card.id));
-                }
-                if let Some(limit) = &card.limit
-                    && ui_kit::button(
-                        ui,
-                        if limit.silence { TRY_AGAIN } else { CONTINUE },
-                        Button::Enabled(last && !limit.continued),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::Continue(card.id));
-                }
-            });
-        }
+        kit::actions(ui, |ui| {
+            if changed && ui_kit::button(ui, "Undo turn", Button::Enabled(undoable)).clicked() {
+                actions.push(Action::UndoTurn(card.id));
+            }
+            if has_show && ui_kit::button(ui, "Show", Button::Enabled(true)).clicked() {
+                actions.push(Action::Show(card.id));
+            }
+            if let Some(limit) = &card.limit
+                && ui_kit::button(
+                    ui,
+                    if limit.silence { TRY_AGAIN } else { CONTINUE },
+                    Button::Enabled(last && !limit.continued),
+                )
+                .clicked()
+            {
+                actions.push(Action::Continue(card.id));
+            }
+            if ui_kit::button(ui, "Report issue", Button::Small)
+                .on_hover_text("Report an issue with this assistant turn")
+                .clicked()
+            {
+                actions.push(Action::ReportIssue {
+                    turn_id: Some(card.id),
+                });
+            }
+        });
     });
 }
 

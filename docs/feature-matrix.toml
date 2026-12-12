@@ -1007,6 +1007,7 @@ unique_differentiator = false
 commands = [
     "app.check-updates",
     "app.help",
+    "app.report_issue",
     "app.settings",
     "help.back",
     "help.forward",

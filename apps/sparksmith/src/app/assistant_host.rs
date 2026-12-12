@@ -266,6 +266,180 @@ pub(super) struct ChatChoice {
 }
 
 impl App {
+    /// Extract [`sparksmith_assist::feedback::ChatTurnSignals`], a secret-redacted
+    /// chat log JSON string, and the hosted `ai_run_id` (if connected to hosted
+    /// Sparksmith AI) for the requested assistant turn or latest turn.
+    pub(super) fn extract_chat_feedback_context(
+        &self,
+        turn_id: Option<u64>,
+    ) -> (
+        Option<sparksmith_assist::feedback::ChatTurnSignals>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let items = &self.assistant.conversation.items;
+        if items.is_empty() {
+            return (None, None, None);
+        }
+        let range = if let Some(target_id) = turn_id {
+            if let Some(end_idx) = items
+                .iter()
+                .position(|item| matches!(item, Item::Summary(s) if s.id == target_id))
+            {
+                let start_idx = items[..end_idx]
+                    .iter()
+                    .rposition(|item| matches!(item, Item::Summary(_)))
+                    .map_or(0, |prev| prev + 1);
+                start_idx..=end_idx
+            } else {
+                0..=items.len() - 1
+            }
+        } else {
+            let start_idx = items
+                .iter()
+                .rposition(|item| matches!(item, Item::You { .. }))
+                .unwrap_or(0);
+            start_idx..=items.len() - 1
+        };
+
+        let slice = &items[range];
+        let mut signals = sparksmith_assist::feedback::ChatTurnSignals::default();
+        let mut serialized_items = Vec::with_capacity(slice.len());
+
+        for item in slice {
+            match item {
+                Item::You {
+                    text,
+                    context,
+                    attachments,
+                } => {
+                    serialized_items.push(json!({
+                        "kind": "you",
+                        "text": text,
+                        "context": context,
+                        "attachments": attachments,
+                    }));
+                }
+                Item::Reply(text) => {
+                    serialized_items.push(json!({
+                        "kind": "reply",
+                        "text": text,
+                    }));
+                }
+                Item::Call(call) => {
+                    signals.tool_names.push(call.line.clone());
+                    let state_str = match &call.state {
+                        crate::assistant::RowState::Writing => "writing",
+                        crate::assistant::RowState::Running => "running",
+                        crate::assistant::RowState::Done => "done",
+                        crate::assistant::RowState::Refused => {
+                            signals.tool_error_count += 1;
+                            "refused"
+                        }
+                        crate::assistant::RowState::NotRun(_) => {
+                            signals.tool_error_count += 1;
+                            "not_run"
+                        }
+                    };
+                    serialized_items.push(json!({
+                        "kind": "call",
+                        "line": call.line,
+                        "state": state_str,
+                        "input": call.input,
+                        "reply": call.reply,
+                    }));
+                }
+                Item::Summary(summary) => {
+                    for issue in &summary.new_issues {
+                        let lower = issue.to_ascii_lowercase();
+                        if lower.contains("drc") || lower.contains("clearance") {
+                            signals.drc_errors += 1;
+                        }
+                        if lower.contains("erc") {
+                            signals.erc_errors += 1;
+                        }
+                    }
+                    serialized_items.push(json!({
+                        "kind": "summary",
+                        "id": summary.id,
+                        "label": summary.label,
+                        "changes": summary.changes,
+                        "issues_new": summary.issues_new,
+                        "issues_resolved": summary.issues_resolved,
+                        "new_issues": summary.new_issues,
+                        "end": summary.end,
+                    }));
+                }
+                Item::PlacementPicker(card) => {
+                    signals.has_placement_card = true;
+                    serialized_items.push(json!({
+                        "kind": "placement_picker",
+                        "title": card.title,
+                        "summary": card.summary,
+                        "options": card.options.len(),
+                    }));
+                }
+                Item::AutorouteRepair(card) => {
+                    signals.has_repair_card = true;
+                    signals.open_nets = signals.open_nets.max(card.open_nets as usize);
+                    signals.drc_errors = signals.drc_errors.max(card.drc_errors as usize);
+                    serialized_items.push(json!({
+                        "kind": "autoroute_repair",
+                        "title": card.title,
+                        "open_nets": card.open_nets,
+                        "drc_errors": card.drc_errors,
+                        "portal_overflows": card.portal_overflows,
+                        "return_path_breaks": card.return_path_breaks,
+                    }));
+                }
+                Item::VisualCritiqueFab(card) => {
+                    signals.has_visual_card = true;
+                    serialized_items.push(json!({
+                        "kind": "visual_critique_fab",
+                        "title": card.title,
+                        "blocking_count": card.blocking_count,
+                        "fab_summary": card.fab_summary,
+                    }));
+                }
+                Item::Ask(card) => {
+                    serialized_items.push(json!({
+                        "kind": "ask",
+                        "command": card.command,
+                        "why": card.why,
+                    }));
+                }
+                Item::Condensed { line, .. } => {
+                    serialized_items.push(json!({
+                        "kind": "condensed",
+                        "line": line,
+                    }));
+                }
+                Item::Reasoning(_)
+                | Item::Question(_)
+                | Item::Workflow(_)
+                | Item::Run(_)
+                | Item::Proposal(_)
+                | Item::AnchorLock(_)
+                | Item::SubagentGroup(_) => {}
+            }
+        }
+
+        let ai_run_id = self
+            .assistant
+            .conversation
+            .relay_telemetry
+            .as_ref()
+            .map(|_| self.assistant.conversation.harness_run_id.clone());
+
+        let raw_log = json!({
+            "turn_id": turn_id,
+            "ai_run_id": ai_run_id,
+            "items": serialized_items,
+        });
+        let redacted = sparksmith_assist::feedback::redact_chat_log_json(&raw_log);
+        (Some(signals), Some(redacted), ai_run_id)
+    }
+
     /// The chat's grant and reach: the shipped reach profile, with the
     /// open project's folder the only one a path may name.
     pub(super) fn chat_grant(&mut self) -> Result<(Grant, ReachProfile), String> {
@@ -739,6 +913,14 @@ impl App {
                     self.assistant.conversation.last_turn_undone = true;
                     self.history(false);
                 }
+            }
+            Action::ReportIssue { turn_id } => {
+                let entry_point = if turn_id.is_some() {
+                    sparksmith_assist::hub_review::FeedbackEntryPoint::AiChatTurn
+                } else {
+                    sparksmith_assist::hub_review::FeedbackEntryPoint::AiChatHeader
+                };
+                self.open_feedback_modal(ctx, entry_point, turn_id);
             }
             Action::Fold(folded) => self.assistant.folded = folded,
             Action::Dock(dock) => self.assistant.dock = dock,
