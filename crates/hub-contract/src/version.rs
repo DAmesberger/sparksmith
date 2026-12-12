@@ -71,7 +71,10 @@ pub const MAJOR: u32 = 1;
 /// registered-user part issue reporting (`CreatePartIssueRequest`, `PartIssueSummary`,
 /// `POST`/`GET /v1/entries/{publisher}/{name}/issues`), and Desktop AI-mode plan
 /// lock fields (`plan_locked_sovereign`, `allowed_modes` on `AccountAiPreferences`).
-pub const MINOR: u32 = 10;
+/// 11: Unified in-app feedback issue reporting (`POST /v1/feedback/issues`,
+/// signed-in + rate-limited anonymous via `Auth::WhenSignedIn`,
+/// `CreateFeedbackIssueRequest`, `FeedbackIssueReceipt`, `feedback.rate_limited`).
+pub const MINOR: u32 = 11;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

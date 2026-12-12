@@ -99,6 +99,12 @@ impl SheetWork {
     }
 }
 
+struct PendingFeedbackCapture {
+    context: crate::feedback_ui::FeedbackContext,
+    rx: std::sync::mpsc::Receiver<Arc<egui::ColorImage>>,
+    frames_waited: u8,
+}
+
 pub struct App {
     ctx: egui::Context,
     engine: Engine,
@@ -237,6 +243,14 @@ pub struct App {
     firmware_export: firmware_export::FirmwareExportWindow,
     hub_part_publish: part_publish::HubPartPublishWindow,
     part_issue_modal: crate::part_issue_modal::PartIssueModal,
+    /// Unified in-app feedback & bug reporting modal (`POST /v1/feedback/issues`).
+    feedback_modal: crate::feedback_ui::FeedbackModal,
+    /// 12-item safe UI navigation/command breadcrumb ring buffer (zero PII/paths).
+    ui_action_trail: crate::feedback_ui::UiActionTrail,
+    /// Pre-modal framebuffer screenshot handshake waiting for egui's screenshot callback.
+    pending_feedback_capture: Option<PendingFeedbackCapture>,
+    /// Optional GPU backend/adapter label captured once at startup.
+    gpu_backend_label: Option<String>,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -393,6 +407,11 @@ impl App {
                 0.0,
             );
         }
+        let adapter_info = render_state.adapter.get_info();
+        let gpu_backend_label = Some(format!(
+            "{:?} / {}",
+            adapter_info.backend, adapter_info.name
+        ));
         let mut app = Self::with_parts(
             &cc.egui_ctx,
             viewport::Viewport::new(render_state, &cc.egui_ctx),
@@ -408,6 +427,7 @@ impl App {
                 native_menu,
             },
         );
+        app.gpu_backend_label = gpu_backend_label;
         app.welcome = welcome.then(|| app.engine.revision());
         Ok(app)
     }
@@ -522,6 +542,10 @@ impl App {
             firmware_export: Default::default(),
             hub_part_publish: Default::default(),
             part_issue_modal: Default::default(),
+            feedback_modal: Default::default(),
+            ui_action_trail: Default::default(),
+            pending_feedback_capture: None,
+            gpu_backend_label: None,
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -2060,6 +2084,10 @@ impl App {
             firmware_export,
             hub_part_publish,
             part_issue_modal: _,
+            feedback_modal: _,
+            ui_action_trail: _,
+            pending_feedback_capture: _,
+            gpu_backend_label: _,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -2106,6 +2134,157 @@ impl App {
         #[cfg(target_os = "macos")]
         menu_runs.clear();
         forget_in_memory(ctx);
+    }
+
+    /// Snapshot the current window context and begin pre-modal framebuffer
+    /// capture before opening the unified feedback modal. Under NDA lock
+    /// (`locked_sovereign`), opens immediately without capturing a screenshot.
+    pub(super) fn open_feedback_modal(
+        &mut self,
+        ctx: &egui::Context,
+        entry_point: sparksmith_assist::hub_review::FeedbackEntryPoint,
+        chat_turn_id: Option<u64>,
+    ) {
+        self.ui_action_trail.record("modal:open(feedback)");
+        let (privacy_mode, locked_sovereign) = self.effective_sovereign_policy();
+        let is_chat = matches!(
+            entry_point,
+            sparksmith_assist::hub_review::FeedbackEntryPoint::AiChatTurn
+                | sparksmith_assist::hub_review::FeedbackEntryPoint::AiChatHeader
+        );
+        let default_category = if is_chat {
+            sparksmith_assist::hub_review::FeedbackCategory::AiAssistant
+        } else {
+            sparksmith_assist::hub_review::FeedbackCategory::UiUx
+        };
+        let workspace = match self.workspace {
+            Workspace::Part => "part",
+            Workspace::Schematic => "schematic",
+            Workspace::Pcb => "pcb",
+        }
+        .to_owned();
+        let mut open_panels = Vec::new();
+        if self.browser_visible {
+            open_panels.push("browser".to_owned());
+        }
+        if self.assistant.shown() {
+            open_panels.push("assistant".to_owned());
+        }
+        if self.issues.expanded() {
+            open_panels.push("issues".to_owned());
+        }
+        if self.parts_band {
+            open_panels.push("parts_band".to_owned());
+        }
+        if self.settings_window.is_open() {
+            open_panels.push("settings".to_owned());
+        }
+        if self.help.open {
+            open_panels.push("help".to_owned());
+        }
+        if self.messages_open {
+            open_panels.push("messages".to_owned());
+        }
+
+        let (chat_signals, chat_log_json, ai_run_id) = if locked_sovereign {
+            (None, None, None)
+        } else {
+            self.extract_chat_feedback_context(chat_turn_id)
+        };
+
+        let repro_bundle_json = if !locked_sovereign
+            && sparksmith_assist::reproducer::check_reproducer_upload_allowed(
+                privacy_mode,
+                locked_sovereign,
+            )
+            .is_ok()
+        {
+            let report = self.last_autoroute_report.as_ref();
+            let diagnostics = report.and_then(|r| r.diagnostics.as_ref());
+            sparksmith_assist::reproducer::build_anonymized_reproducer(
+                self.engine.project(),
+                report,
+                diagnostics,
+            )
+            .ok()
+            .map(|b| b.json_preview)
+            .filter(|j| j.len() <= sparksmith_hub_contract::limits::MAX_FEEDBACK_REPRO_BYTES)
+        } else {
+            None
+        };
+
+        let context = crate::feedback_ui::FeedbackContext {
+            entry_point,
+            default_category,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            git_sha: option_env!("SPARKSMITH_SOURCE_COMMIT")
+                .unwrap_or("dev")
+                .to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            gpu_backend: self.gpu_backend_label.clone(),
+            workspace,
+            open_panels,
+            recent_actions: self.ui_action_trail.snapshot(),
+            ai_run_id,
+            ai_privacy_mode: privacy_mode,
+            locked_sovereign,
+            chat_signals,
+            chat_log_json,
+            repro_bundle_json,
+            screenshot: None,
+        };
+
+        if locked_sovereign {
+            self.pending_feedback_capture = None;
+            self.feedback_modal.open(context);
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let _ = tx.send(image);
+            wake.request_repaint();
+        });
+        self.pending_feedback_capture = Some(PendingFeedbackCapture {
+            context,
+            rx,
+            frames_waited: 0,
+        });
+        ctx.request_repaint();
+    }
+
+    fn poll_feedback_capture(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.pending_feedback_capture.take() else {
+            return;
+        };
+        if let Ok(image) = pending.rx.try_recv() {
+            pending.context.screenshot = Some((*image).clone());
+            self.feedback_modal.open(pending.context);
+            return;
+        }
+        if pending.frames_waited >= 2 {
+            // Headless / fallback path when no screenshot callback arrives.
+            self.feedback_modal.open(pending.context);
+            return;
+        }
+        pending.frames_waited = pending.frames_waited.saturating_add(1);
+        self.pending_feedback_capture = Some(pending);
+        ctx.request_repaint();
+    }
+
+    fn feedback_modal_window(&mut self, ctx: &egui::Context) {
+        let registry_url = sparksmith_io::settings::effective_registry_url(
+            self.sources
+                .online()
+                .map(|_| "")
+                .unwrap_or(sparksmith_io::settings::DEFAULT_REGISTRY_URL),
+        );
+        let signed_in = self.project_sync.is_signed_in()
+            || sparksmith_assist::model::keys::account_token_has(&registry_url);
+        if let Some(toast) = self.feedback_modal.show(ctx, signed_in, &registry_url) {
+            self.say(Level::Ok, toast);
+        }
     }
 
     /// Take on what a session lent the window's engine did to its file
@@ -2814,6 +2993,8 @@ impl eframe::App for App {
                 || sparksmith_assist::model::keys::account_token_has(&registry_url);
             self.part_issue_modal.show(&ctx, signed_in, &registry_url);
         }
+        self.poll_feedback_capture(&ctx);
+        self.feedback_modal_window(&ctx);
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

@@ -142,6 +142,28 @@
     ]
   },
   {
+    "id": "command/app.report_issue",
+    "title": "Report UI Issue…",
+    "summary": "Report UI Issue from any workspace.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": "Ctrl+Shift+B",
+      "reaches": "panel/help"
+    },
+    "keywords": [
+      "feedback",
+      "bug",
+      "issue",
+      "report",
+      "screenshot",
+      "problem",
+      "crash",
+      "ux"
+    ]
+  },
+  {
     "id": "command/app.settings",
     "title": "Settings…",
     "summary": "Settings from any workspace.",

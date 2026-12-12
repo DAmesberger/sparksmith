@@ -519,6 +519,8 @@ pub enum AppCommand {
     AiMode,
     /// Help › Check for updates…: check now and show the Update window.
     CheckUpdates,
+    /// Help › Report UI Issue…: capture screenshot and open the feedback modal.
+    ReportIssue,
     Workspace(Workspace),
     FitView,
     /// Switch the PCB between its Layout and 3D views.
@@ -709,6 +711,7 @@ impl Command {
                 A::ToggleAssistant | A::ConnectAssistants => "panel/assistant",
                 A::CheckUpdates => "guide/updates",
                 A::AiMode => "guide/ai-setup",
+                A::ReportIssue => "panel/help",
                 A::Workspace(workspace) => workspace_page(workspace),
                 A::View3d(_) | A::ToggleFollowNet | A::ToggleRealistic | A::TogglePcb3d => {
                     "panel/model-3d"
@@ -1561,6 +1564,10 @@ fn defaults() -> Vec<Command> {
         app("app.check-updates", "Check for updates…", A::CheckUpdates)
             .icon("update")
             .keywords("update upgrade new version release download install"),
+        app("app.report_issue", "Report UI Issue…", A::ReportIssue)
+            .chord(Chord::cmd(K::B).with_shift())
+            .icon("help")
+            .keywords("feedback bug issue report screenshot problem crash ux"),
         app("library.sources", "Library sources…", A::LibrarySources)
             .icon("component")
             .keywords("folders libraries rescan"),

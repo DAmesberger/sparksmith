@@ -151,6 +151,11 @@ pub mod codes {
     pub const COLLAB_NOT_FOUND: &str = "collab.not_found";
     /// 413: the binary asset exceeds the allowed size.
     pub const COLLAB_ASSET_TOO_LARGE: &str = "collab.asset_too_large";
+
+    // Unified in-app feedback issue reporting (contract 1.11).
+
+    /// 429: anonymous or signed-in feedback submission rate limit reached.
+    pub const FEEDBACK_RATE_LIMITED: &str = "feedback.rate_limited";
 }
 
 impl ErrorBody {

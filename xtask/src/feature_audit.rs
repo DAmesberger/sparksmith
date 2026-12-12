@@ -980,9 +980,8 @@ fn feature_for_command(id: &str) -> &'static str {
 
         "assistant.toggle" | "app.connect-assistants" | "app.ai-mode" => "ai-assistant-and-mcp",
 
-        "app.settings" | "app.help" | "help.back" | "help.forward" | "app.check-updates" => {
-            "settings-units-and-updates"
-        }
+        "app.settings" | "app.help" | "help.back" | "help.forward" | "app.check-updates"
+        | "app.report_issue" => "settings-units-and-updates",
 
         _ => "settings-units-and-updates",
     }

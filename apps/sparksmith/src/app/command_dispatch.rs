@@ -289,6 +289,7 @@ impl App {
             self.say(Level::Info, reason);
             return;
         }
+        self.ui_action_trail.record(format!("cmd:{}", command.id));
         match command.action {
             Action::App(app) => self.app_command(ctx, app),
             Action::Ribbon(workspace, event) => {
@@ -321,6 +322,12 @@ impl App {
 
     fn enter(&mut self, workspace: Workspace) {
         self.welcome = None;
+        let ws_token = match workspace {
+            Workspace::Part => "workspace:part",
+            Workspace::Schematic => "workspace:schematic",
+            Workspace::Pcb => "workspace:pcb",
+        };
+        self.ui_action_trail.record(ws_token);
         self.window().show_workspace(workspace);
     }
 
@@ -399,6 +406,14 @@ impl App {
                 if !self.settings_window.is_open() {
                     self.settings_window.toggle();
                 }
+            }
+            AppCommand::ReportIssue => {
+                let entry_point = if self.palette.is_open() {
+                    sparksmith_assist::hub_review::FeedbackEntryPoint::CommandPalette
+                } else {
+                    sparksmith_assist::hub_review::FeedbackEntryPoint::HelpMenu
+                };
+                self.open_feedback_modal(ctx, entry_point, None);
             }
             AppCommand::ToggleAssistant => self.toggle_assistant(ctx),
             AppCommand::LibrarySources => self.sources.open_card(),
