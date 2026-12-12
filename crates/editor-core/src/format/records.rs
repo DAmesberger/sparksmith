@@ -112,6 +112,7 @@ pub const INSTANCES: Collection = Collection {
         "bom_excluded",
         "placement_excluded",
         "ties",
+        "companion_of",
     ]),
     numbers: Numbers::FloatsAllowed,
 };
@@ -303,6 +304,7 @@ pub const OCCURRENCE_PARTS: Collection = Collection {
         "bom_excluded",
         "placement_excluded",
         "ties",
+        "companion_of",
     ]),
     numbers: Numbers::FloatsAllowed,
 };

@@ -581,3 +581,22 @@ fn import_review_and_board_texts_round_trip() -> Fallible {
     assert!(tree.get("board/import-review.json").is_some());
     Ok(())
 }
+
+#[test]
+fn companion_of_round_trip() -> Fallible {
+    let mut file = Engine::demo()?.to_file();
+    file.project.instances[0].companion_of = Some("U1:VDD".into());
+    let tree = round_trip(&file)?;
+    let raw = std::str::from_utf8(
+        tree.get("circuit/instances.jsonl")
+            .ok_or("circuit/instances.jsonl")?
+            .as_slice(),
+    )?;
+    assert!(raw.contains("\"companion_of\":\"U1:VDD\""), "{raw}");
+    let decoded = decode_tree(&tree, LoadMode::Full)?;
+    assert_eq!(
+        decoded.project.instances[0].companion_of.as_deref(),
+        Some("U1:VDD")
+    );
+    Ok(())
+}
