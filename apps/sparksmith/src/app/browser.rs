@@ -20,6 +20,7 @@ pub struct Lit {
     pub net: Option<Id>,
     pub track: Option<Id>,
     pub block: Option<Id>,
+    pub fill: Option<Id>,
     pub board: bool,
     /// The schematic's active sheet.
     pub sheet: Option<SheetId>,
@@ -39,6 +40,8 @@ pub enum Pick {
     Net(Id),
     Placement(Id),
     Track(Id),
+    /// A copper fill: select it in PCB.
+    Fill(Id),
     /// A layout block: select it and bring it into view.
     Block(Id),
     Board,
@@ -117,6 +120,7 @@ pub fn menu_rows(ctx: &egui::Context, target: MenuTarget) -> crate::context_menu
             ],
             "placements" => vec![command("pcb.update", "Update PCB")],
             "tracks" => vec![command("pcb.route", "Route")],
+            "fills" => vec![command("pcb.fill", "Fill"), command("pcb.refill", "Refill")],
             _ => Vec::new(),
         },
     }
@@ -942,8 +946,11 @@ fn tree(
         }
     }
 
-    let pcb_lit =
-        lit.board || lit.track.is_some() || lit.placement.is_some() || lit.block.is_some();
+    let pcb_lit = lit.board
+        || lit.track.is_some()
+        || lit.placement.is_some()
+        || lit.block.is_some()
+        || lit.fill.is_some();
     if folder(ui, menu, "pcb", 1, "PCB", "", pcb_lit, true) {
         let size = format!(
             "{} × {} mm",
@@ -1080,6 +1087,48 @@ fn tree(
                 .clicked
                 {
                     pick = Some(Pick::Track(track.id));
+                }
+            }
+        }
+        // Beta.2 QA (shard 4): fills were not listed. Only a design with
+        // fills has the folder.
+        if !project.fills.is_empty()
+            && folder(
+                ui,
+                menu,
+                "fills",
+                2,
+                "Fills",
+                &project.fills.len().to_string(),
+                lit.fill.is_some(),
+                lit.fill.is_some(),
+            )
+        {
+            for fill in &project.fills {
+                let label = if fill.name.trim().is_empty() {
+                    format!("Fill {}", fill.id)
+                } else {
+                    fill.name.clone()
+                };
+                let net = fill.net.map_or("No net", |n| project.net_name(n));
+                let secondary = format!("{net} · {}", fill.layer.name());
+                if kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-fill", fill.id)),
+                    &Row {
+                        depth: 3,
+                        icon: "plane",
+                        label: &label,
+                        secondary: &secondary,
+                        selected: lit.fill == Some(fill.id),
+                        dim: fill.locked,
+                        tip: if fill.locked { "Locked" } else { "" },
+                        ..Default::default()
+                    },
+                )
+                .clicked
+                {
+                    pick = Some(Pick::Fill(fill.id));
                 }
             }
         }

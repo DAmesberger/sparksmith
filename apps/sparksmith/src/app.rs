@@ -3027,6 +3027,9 @@ pub(crate) mod ax_harness;
 #[cfg(test)]
 #[path = "app/variants_tests.rs"]
 mod variants_tests;
+#[cfg(test)]
+#[path = "app/view3d_qa_tests.rs"]
+mod view3d_qa_tests;
 
 #[cfg(test)]
 #[path = "app/hover_card_tests.rs"]

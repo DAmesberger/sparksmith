@@ -429,6 +429,29 @@ pub fn number_row(
     input.changed
 }
 
+/// One labelled slider row over `range`, its value drawn by `format`
+/// beside it, named by its label for the accessibility tree. Returns
+/// whether the value changed. For a display setting dragged live (the 3D
+/// view's explode), where typing a number would be the wrong control.
+pub fn slider_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    format: fn(f64) -> String,
+) -> bool {
+    row(ui, label, |ui| {
+        let t = Tokens::get();
+        ui.spacing_mut().slider_width = (ui.available_width() - 6.0 * t.space_8).max(t.space_24);
+        let response = ui.add(
+            egui::Slider::new(value, range)
+                .show_value(true)
+                .custom_formatter(move |v, _| format(v)),
+        );
+        named_by_row(ui, response).changed()
+    })
+}
+
 /// X and Y of one point in one row, each half of the control column.
 pub fn pair_row(
     ui: &mut Ui,

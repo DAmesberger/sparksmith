@@ -137,8 +137,13 @@ pub struct PathParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportNativeParams {
-    /// A new `.solidcraft` file.
+    /// A new file, its extension the format's (`.solidcraft`, `.step`, `.glb`).
     pub path: FilePath,
+    /// `solidcraft` (default: the native, parametric design), `step` (a
+    /// STEP assembly for other CAD tools) or `glb` (meshes for viewers).
+    /// Each is the same exact model, checked against the board plan.
+    #[serde(default)]
+    pub format: sparksmith_solidcraft::export::Format,
     /// `mechanical` (default: laminate, pads, parts) or `full` (all copper
     /// too); the interface tier goes through `interface.publish`.
     #[serde(default)]
@@ -2251,9 +2256,10 @@ impl Session {
             }
             Request::ExportNative(params) => {
                 let watch = sparksmith_solidcraft::export::Watch::new();
-                let report = sparksmith_solidcraft::export::board(
+                let report = sparksmith_solidcraft::export::board_as(
                     self.engine.project(),
                     params.tier,
+                    params.format,
                     crate::native_files::new_file(&params.path),
                     &watch,
                     if params.write_anyway {

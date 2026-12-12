@@ -76,7 +76,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "model3d",
-        (7, 0),
+        (7, 1),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),

@@ -466,7 +466,7 @@ fn the_in_window_file_menu_is_rows_with_keys() -> TestResult {
     at(&Chord::cmd(K::S).with_shift().shown())?;
     at(&Chord::cmd(K::Comma).shown())?;
     // A separator between Save as… and Export: a wider gap.
-    let export = at("Export to Solidcraft…")?;
+    let export = at("Export 3D model…")?;
     assert!(export.center().y - save_as.center().y > pitch + 5.0);
     let menu_width = texts
         .iter()

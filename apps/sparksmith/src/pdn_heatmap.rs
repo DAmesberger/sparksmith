@@ -102,6 +102,9 @@ pub struct PdnLegend {
     pub current_a: f64,
     pub is_reference_current: bool,
     pub layer_name: String,
+    /// The layer is inner copper: the heatmap is drawn on that foil only,
+    /// under the laminate above it, so the layers over it must be peeled.
+    pub buried: bool,
 }
 
 impl PdnLegend {
@@ -314,9 +317,11 @@ impl PdnHeatmapState {
             return;
         }
 
-        // Launch off-thread solve for `wanted`.
-        let b = viewport.scene_bounds();
-        self.spawn_solve(ctx, wanted, project, (b.min.z, b.max.z));
+        // Launch off-thread solve for `wanted`, drawn on its copper layer only.
+        let rail_plan = project.floorplan.power.iter().find(|r| r.net == rail_net);
+        let layer = pick_rail_layer(project, rail_net, rail_plan);
+        let band = copper_z_band(project, layer);
+        self.spawn_solve(ctx, wanted, project, band);
     }
 
     fn poll_worker(
@@ -368,7 +373,7 @@ impl PdnHeatmapState {
         ctx: &egui::Context,
         key: SolveKey,
         project: &Project,
-        scene_z: (f64, f64),
+        band: (f32, f32),
     ) {
         if let Some(prev) = self.in_flight.take() {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -381,14 +386,7 @@ impl PdnHeatmapState {
         let project_owned = project.clone();
         let wake = ctx.clone();
 
-        // Compute world Z band covering the board copper in 3D scene coordinates.
-        let (z_min, z_max) =
-            if scene_z.0.is_finite() && scene_z.1.is_finite() && scene_z.1 >= scene_z.0 {
-                (scene_z.0 as f32 - 0.2, scene_z.1 as f32 + 0.2)
-            } else {
-                let half = (project.stackup.thickness_mm() as f32).max(1.6) + 0.5;
-                (-half, half)
-            };
+        let (z_min, z_max) = band;
 
         if !self.gpu_probed {
             self.gpu_probed = true;
@@ -607,8 +605,37 @@ fn solve_rail_overlay(
         current_a,
         is_reference_current,
         layer_name: target_layer.name(),
+        buried: !matches!(target_layer, CopperLayer::Top | CopperLayer::Bottom),
     };
     Ok((overlay, legend))
+}
+
+/// How far past an outer foil's free face the heatmap still draws: the
+/// solder mask conforming over the copper and the finish plated on its
+/// pads, which is what a person sees of outer copper. Thicker than any
+/// mask the stackup allows, far thinner than a component standing there.
+const OUTER_COVER_MM: f64 = 0.06;
+/// Slack either side of a foil, for the mesh's float rounding.
+const BAND_SLACK_MM: f64 = 0.002;
+
+/// The world z band the heatmap of `layer` colours: that foil (in the 3D
+/// scene's frame, z = 0 at the laminate's bottom face, as
+/// [`sparksmith_core::Stackup::copper_span`] gives it) and, on an outer
+/// layer, the mask and finish over it. Beta.2 QA BUG-S4-08: the band was
+/// the whole model's height, so the colours draped over the component
+/// bodies too.
+pub(crate) fn copper_z_band(project: &Project, layer: CopperLayer) -> (f32, f32) {
+    let (low, high) = project
+        .stackup
+        .copper_span(layer)
+        .filter(|(a, b)| a.is_finite() && b.is_finite())
+        .unwrap_or((0.0, DEFAULT_FOIL_MM));
+    let (low, high) = match layer {
+        CopperLayer::Top => (low, high + OUTER_COVER_MM),
+        CopperLayer::Bottom => (low - OUTER_COVER_MM, high),
+        _ => (low, high),
+    };
+    ((low - BAND_SLACK_MM) as f32, (high + BAND_SLACK_MM) as f32)
 }
 
 fn stackup_foil_thickness_mm(project: &Project, layer: CopperLayer) -> f64 {
@@ -848,7 +875,14 @@ pub fn show_legend_pill(ui: &mut Ui, canvas_rect: Rect, state: &PdnHeatmapState)
                 legend.mode.label(),
                 legend.layer_name
             ),
-            format!("{}  ·  {cur}", legend.range_text()),
+            if legend.buried {
+                format!(
+                    "{}  ·  {cur}  ·  peel the layers over it to see it",
+                    legend.range_text()
+                )
+            } else {
+                format!("{}  ·  {cur}", legend.range_text())
+            },
             true,
         )
     } else if let Some(err) = state.last_error() {
@@ -1076,6 +1110,68 @@ mod tests {
         );
         assert!(!viewport.pdn_heatmap_active());
         assert!(pdn.legend().is_none());
+        Ok(())
+    }
+
+    /// Beta.2 QA BUG-S4-08: the heatmap's z band was the whole model's
+    /// height, so its colours draped over the component bodies. The band of
+    /// an outer layer now holds that layer's copper whole and leaves every
+    /// component body standing above it outside, but for a sliver no
+    /// thicker than the mask.
+    #[test]
+    fn the_heatmap_band_holds_its_copper_and_no_component_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_solidcraft::material::BodyKind;
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let project = crate::model_scene::tests::demo_project()?;
+        let model = sparksmith_solidcraft::project::build(&project)?;
+        for layer in [CopperLayer::Top, CopperLayer::Bottom] {
+            let (low, high) = copper_z_band(&project, layer);
+            let copper: Vec<_> = model
+                .geometry
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.kind,
+                        BodyKind::CopperTrack | BodyKind::PadCopper | BodyKind::FillCopper
+                    ) && g.layer == Some(layer)
+                })
+                .collect();
+            if copper.is_empty() && layer == CopperLayer::Bottom {
+                continue;
+            }
+            assert!(!copper.is_empty(), "no {layer:?} copper in the demo");
+            for g in copper {
+                assert!(
+                    g.min[2] as f32 >= low && g.max[2] as f32 <= high,
+                    "{layer:?} copper {:?}..{:?} outside {low}..{high}",
+                    g.min[2],
+                    g.max[2]
+                );
+            }
+            let bodies: Vec<_> = model
+                .geometry
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.kind,
+                        BodyKind::PackageBody
+                            | BodyKind::ModelBody
+                            | BodyKind::ChipResistor
+                            | BodyKind::ChipCapacitor
+                    )
+                })
+                .collect();
+            assert!(!bodies.is_empty(), "no component bodies in the demo");
+            for g in bodies {
+                let inside = (g.max[2] as f32).min(high) - (g.min[2] as f32).max(low);
+                let tall = (g.max[2] - g.min[2]) as f32;
+                assert!(
+                    inside < 0.07 && inside < tall * 0.5,
+                    "{layer:?} band {low}..{high} covers {inside} mm of a {tall} mm body"
+                );
+            }
+        }
         Ok(())
     }
 

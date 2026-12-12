@@ -1472,10 +1472,10 @@ fn defaults() -> Vec<Command> {
         app("project.check-bodies", "Check bodies", A::CheckBodies)
             .icon("component")
             .keywords("check bodies leads pads 3d model lead fit off land pin 1 footprint package"),
-        app("file.export", "Export to Solidcraft…", A::Export)
+        app("file.export", "Export 3D model…", A::Export)
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")
-            .keywords("solidcraft 3d model native parametric"),
+            .keywords("solidcraft step stp glb gltf 3d model native parametric export"),
         app(
             "file.export-schematic-pdf",
             "Export schematic PDF…",

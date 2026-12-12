@@ -188,6 +188,19 @@ impl NativeModel {
         }
     }
 
+    /// Write the exact model to a new exchange file at `path` (STEP or GLB)
+    /// through Solidcraft's own exporter (`file.export`); a meshed model
+    /// ([`Flat::Meshed`]) has no design of the board and is refused.
+    pub(crate) fn export_exchange(&mut self, path: &str, format: &str) -> Result<()> {
+        match (&mut self.native, self.flat) {
+            (Some(native), Flat::Native) => native.export_exchange(path, format),
+            _ => Err(Error::Invalid(
+                "a model with meshed board bodies is drawn, never exported; build the exact model"
+                    .into(),
+            )),
+        }
+    }
+
     /// How the model holds the board's flat bodies.
     pub fn flat(&self) -> Flat {
         self.flat

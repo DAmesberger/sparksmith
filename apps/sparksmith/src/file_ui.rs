@@ -1362,10 +1362,12 @@ impl FileUi {
         let (folder, filename) = self.save_proposal();
         let dialog = self.picker.clone().set_directory(folder);
         let dialog = if kind == Kind::Export {
+            let format = self.model_export.format;
+            let extension = format.extension();
             dialog
-                .set_title("Export PCB to Solidcraft")
-                .set_file_name("board.solidcraft")
-                .add_filter("Solidcraft model", &["solidcraft"])
+                .set_title(format!("Export PCB as {}", format.label()))
+                .set_file_name(format!("board.{extension}"))
+                .add_filter(format!("{} model", format.label()), &[extension])
         } else if kind == Kind::SchematicPdf {
             dialog
                 .set_title("Export schematic PDF")
