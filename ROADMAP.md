@@ -92,3 +92,19 @@ At the user's request, execute in this order:
 3. **Performance:** measure representative boards, then remove whole-model reconstruction from local edits. Keep timings and remaining limits explicit.
 
 Parametric design is an additional user requirement: author footprints and board geometry using Solidcraft's parameter/expression facilities. Placement references must support board edges and other components, with independently selectable placement origin, body center and pad-center anchors. Rotation and bottom-side transforms must be explicit. Persist dependencies and stable electrical identities, reject cycles/missing references, and preview footprint-driven routing changes. This follows the hardening sequence; numeric editor fields alone do not satisfy it.
+
+## v0.1.0-beta.3 roadmap (planned)
+
+Features and research tracks scoped for `v0.1.0-beta.3` after `v0.1.0-beta.2` ships:
+
+- [ ] **Multi-board parametric assemblies, FFC/FPC flat-flex & cable harnesses:**
+  - Local multi-board assembly workspace built on SolidCraft parametric B-rep mates (stacked board-to-board connectors, right-angle headers, enclosure mounting bosses) with live 3D collision and clearance checks.
+  - Cross-board electrical connectivity & ERC across board-to-board connectors, FFC/FPC flat-flex ribbons (catching top/bottom-contact `pin 1 ↔ pin N` flips, voltage-domain mismatches, and missing return paths), and multi-conductor wire harnesses.
+  - Parametric 3D FFC bend-radius validation and wire-harness routing with exact cut lengths rolled into the unified multi-board BOM.
+- [ ] **Mixed-board smart panelization:** Extend `PanelSpec`, `fab.panel_suggest`, `fabcheck::panel`, Gerber V-score, and native ODB++ `STEP-REPEAT` to combine multiple distinct boards (e.g. mainboard + daughterboard + UI board from an assembly) onto one shared fab panel with automatic overhang-aware V-score / mouse-bite tabs, rail fiducials, and unified pick-and-place.
+- [ ] **SparkRoute neural placement & v3 routing prior:**
+  - Trained Graph-Diffusion `L5` component placement model (handling IC/decoupling/crystal/connector proximity and thermal separation natively alongside `companion_of`).
+  - Contract v3 distilled (`base-32`, ~4 s/board) learned routing prior trained with `SignalClass` and return-path supervision, coupled deeper into detailed routing and promoted to default-ON once clean A/B beats classical on both per-class return-path and blind visual metrics.
+- [ ] **Parts library scale-out (10,000+ priority parts):** Scale the verified datasheet-to-part factory (prioritizing non-jellybean ICs, modules, sensors, connectors, and power devices not covered by the 26 parametric generators) with mandatory photorealistic 3D bodies and datasheet reference layout blueprints (with Rhai parametric value checks) published to `hub.sparksmith.io`.
+- [ ] **Advanced HDI routing & live mechanical sync:** Blind, buried, and stacked microvias (`ViaSpan`), 8L+ dense BGA inner-ball fanout continuation, interactive corner drag, and live auto-reload of linked SolidCraft mechanical enclosures.
+- [ ] **Manufacturing, updater & team polish:** IPC-2581 export alongside ODB++ v8.1 and Gerber X2, single-click multi-variant production archive export, richer in-app Updater changelog/progress UI, and pooled Team AI wallets on Hub.
