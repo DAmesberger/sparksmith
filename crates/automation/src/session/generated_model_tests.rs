@@ -215,6 +215,22 @@ fn every_tabbed_preset_makes_a_part_with_its_model() -> TestResult {
     Ok(())
 }
 
+/// Every net tie and jumper preset is made from the shipped bundle. The
+/// open solder jumper's one body is its bead, so its part file at the
+/// module's values lies on the generation's envelope (0.7 × 1 × 0.15 mm,
+/// the land centres' span by the bridge width, not the 1.2 mm lands).
+#[test]
+fn every_tie_preset_makes_a_part_with_its_model() -> TestResult {
+    for preset in ["open-jumper", "cut-trace", "zero-ohm-resistor-0603"] {
+        let session = made("tie", preset, &json!({}))?;
+        let library = &session.engine().project().library;
+        let package = library.packages.first().ok_or("no package")?;
+        let has_body = matches!(package.definition.model, PackageModel::PartFile(_));
+        assert_eq!(has_body, preset != "cut-trace", "{preset}");
+    }
+    Ok(())
+}
+
 /// The electromechanical families and the module's ESP32-S3-WROOM-1 are
 /// made through the session from their shipped bundles at every preset
 /// (and each part-file variant): each part file at the module's values

@@ -70,7 +70,7 @@
      "resistor_style": "iec"
     }
    },
-   "result": "5d03c5bdc5cae92a97473a151c7b01f5e79b54e1c3890cbc24c626d85adc1544"
+   "result": "fbaddd5e88fe16cda65820ad43b0146000a8c3ec80db9e295988e26a7203ad6a"
   },
   {
    "name": "Cuttable lands 2 and 3",
@@ -118,8 +118,8 @@
      "resistor_style": "iec"
     }
    },
-   "result": "a7759fc4c86ae63afb1655db20c773c5ac088c86d0d10ed896c94a6ee802e90f"
+   "result": "3be97d1246281aa518bd00dbe64cf409d21316599d43adc6e29ce5571bca0159"
   }
  ],
- "outputs": "b50e86573345905677e1a80d7ffd5320062a3f25e6dc77edf7ff2e352a9bdc9d"
+ "outputs": "4b731996f4061cd0de4e6223786e8a2cc6da70a5282a4a0ad65f16c937438f8b"
 }

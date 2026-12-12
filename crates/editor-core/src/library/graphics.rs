@@ -890,6 +890,26 @@ impl Pin {
         [p[0] + d[0] * length, p[1] + d[1] * length]
     }
 
+    /// Change the length keeping the end that meets the body: the
+    /// connection end moves out (or in) along the pin, so a longer pin
+    /// grows away from the body, never across it.
+    pub fn set_length_keeping_body(&mut self, length: Nm) -> Result<()> {
+        let delta = length.checked_sub(self.length_nm)?;
+        let zero = Nm::new(0)?;
+        let (x, y) = match self.direction {
+            PinDirection::Right => (zero.checked_sub(delta)?, zero),
+            PinDirection::Left => (delta, zero),
+            PinDirection::Up => (zero, zero.checked_sub(delta)?),
+            PinDirection::Down => (zero, delta),
+        };
+        self.position = PointNm {
+            x_nm: self.position.x_nm.checked_add(x)?,
+            y_nm: self.position.y_nm.checked_add(y)?,
+        };
+        self.length_nm = length;
+        Ok(())
+    }
+
     /// Diameter of the inversion bubble and size of the clock wedge.
     pub fn decoration_size() -> f64 {
         0.4 * SYMBOL_MODULE_MM

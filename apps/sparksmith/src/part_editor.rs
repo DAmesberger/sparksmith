@@ -3636,11 +3636,13 @@ mod draft_tests {
         editor.on_tab("symbol");
         let shown = canvas_frame(&mut editor, &engine, &ctx, vec![]);
         // The designator placeholder reads prefix + "?"; the value slot
-        // reads the shown field's name (no default), never the component
-        // name. A two-terminal passive hides its pin numbers.
-        for text in ["R?", "Resistance"] {
+        // reads the fixed placeholder (no default), never the shown field's
+        // name (BUG-S5-01) nor the component name. A two-terminal passive
+        // hides its pin numbers.
+        for text in ["R?", schematic::VALUE_PLACEHOLDER] {
             assert!(shown.iter().any(|t| t == text), "{text} in {shown:?}");
         }
+        assert!(!shown.iter().any(|t| t == "Resistance"), "{shown:?}");
         assert!(!shown.iter().any(|t| t == "Resistor"), "{shown:?}");
         assert!(!shown.iter().any(|t| t == "1" || t == "2"), "{shown:?}");
         // The view fits the drawn bounds about the origin (3 mm margin).
