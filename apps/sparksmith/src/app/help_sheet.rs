@@ -1036,9 +1036,12 @@ impl App {
             self.help
                 .open_topic(crate::commands::workspace_page(self.workspace))
         };
-        if !opened {
-            self.help
-                .open_topic(crate::commands::workspace_page(self.workspace));
+        if (!opened || !self.help.open)
+            && !self
+                .help
+                .open_topic(crate::commands::workspace_page(self.workspace))
+        {
+            self.help.open = true;
         }
         self.palette.close();
         self.settings_window.close();

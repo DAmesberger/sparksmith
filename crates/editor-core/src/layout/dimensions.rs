@@ -697,8 +697,13 @@ fn solve_component(
             p.pose = stored;
         }
     }
+    let previous_board = match &before.board_shape {
+        BoardShape::Sketch(prev) if prev.as_ref() != board => Some(prev.as_ref()),
+        _ => None,
+    };
     let solution = evaluator.solve_parts(&PartsRequest {
         board,
+        previous_board,
         parts: &parts,
         dimensions: &c.dimensions,
         drags: &drags,
@@ -1476,6 +1481,10 @@ pub struct PartsRequest<'a> {
     /// The board after its solve; a rectangle board as the evaluator's
     /// rectangle sketch. Its points and curves are held fixed.
     pub board: &'a BoardSketch,
+    /// The board before this edit, when the board sketch changed, so parts
+    /// held to a moved edge stay on the same side of that edge even when the
+    /// edge moves past their previous position in one step.
+    pub previous_board: Option<&'a BoardSketch>,
     pub parts: &'a [SolvePart],
     /// The dimensions among them, with their values unevaluated (the host
     /// evaluates expressions against the board parameters). Only resolving

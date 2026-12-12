@@ -953,7 +953,11 @@ pub fn show_legend_pill(ui: &mut Ui, canvas_rect: Rect, state: &PdnHeatmapState)
         ),
         vec2(close_size, close_size),
     );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(close_rect));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pdn-legend-close")
+            .max_rect(close_rect),
+    );
     let (_, close_resp) = child.allocate_exact_size(vec2(close_size, close_size), Sense::click());
     if close_resp.hovered() {
         painter.rect_filled(close_rect, CornerRadius::same(4), t.hover);

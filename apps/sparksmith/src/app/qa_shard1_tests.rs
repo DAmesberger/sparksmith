@@ -245,3 +245,39 @@ fn settings_rows_show_their_words_whole() -> Fallible {
     assert!(!hint.is_empty() && hint != "Paste your API key", "{hint}");
     Ok(())
 }
+
+/// Beta.2 QA P1-12: double-clicking the Production Path text field focuses it
+/// reliably and prevents subsequent keystrokes from leaking into PCB canvas
+/// hotkeys (like Board shape or Rectangle).
+#[test]
+fn double_clicking_production_path_focuses_and_blocks_canvas_hotkeys() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.button("Production")?;
+    ax.settle();
+    let path = ax.find(Role::TextInput, "Path")?;
+    ax.click_at(path.center());
+    ax.click_at(path.center());
+    ax.frame(vec![
+        egui::Event::Text("/tmp/out".into()),
+        egui::Event::Key {
+            key: Key::B,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Key {
+            key: Key::R,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    ax.settle();
+    assert!(
+        !ax.app.pcb.shape_active(),
+        "typing after double-clicking Production Path must not enter Board shape mode"
+    );
+    Ok(())
+}

@@ -53,12 +53,18 @@ const MAX_COLUMNS: i64 = 64;
 
 /// The drill: the post's diagonal plus this.
 const DRILL_EXTRA_NM: i64 = 100_000;
+/// Minimum drill clearance over the post's diagonal when fine pitch requires
+/// trimming the drill to preserve a manufacturable annular ring.
+const MIN_DRILL_EXTRA_NM: i64 = 50_000;
 /// The land: the post's diagonal plus this…
 const LAND_EXTRA_NM: i64 = 800_000;
 /// …leaving this much copper between neighbouring lands…
 const LAND_GAP_NM: i64 = 250_000;
-/// …but never less ring than this on the drill (both sides together).
-const MIN_RING_NM: i64 = 200_000;
+/// Minimum copper gap between neighbouring lands at fine pitch (0.15 mm).
+const MIN_LAND_GAP_NM: i64 = 150_000;
+/// Minimum radial annular ring on each side of a plated drill (0.205 mm per
+/// side, satisfying JLCPCB / default fab 0.20 mm rules with rounding margin).
+const MIN_ANNULAR_RING_NM: i64 = 205_000;
 
 /// The pin-1 dot: a filled silkscreen circle of this radius beyond pad 1's
 /// −x edge, clear of its mask opening by the silkscreen clearance (as the
@@ -677,10 +683,25 @@ fn drill_and_land(d: &Dims) -> (i64, i64) {
 /// `pitch`.
 fn drill_and_land_at(pin_side: i64, pitch: i64) -> (i64, i64) {
     let diagonal = diagonal(pin_side);
-    let drill = diagonal + DRILL_EXTRA_NM;
-    let land = (diagonal + LAND_EXTRA_NM)
-        .min(pitch - LAND_GAP_NM)
-        .max(drill + MIN_RING_NM);
+    let mut drill = diagonal + DRILL_EXTRA_NM;
+    let preferred_land = (diagonal + LAND_EXTRA_NM).min(pitch - LAND_GAP_NM);
+    let min_land = drill + 2 * MIN_ANNULAR_RING_NM;
+    let land = if preferred_land >= min_land {
+        preferred_land
+    } else {
+        // Fine pitch (e.g. 1.27 mm): grow the land up to pitch - MIN_LAND_GAP_NM
+        // and trim drill excess if needed so the radial annular ring meets
+        // MIN_ANNULAR_RING_NM (>= 0.20 mm JLCPCB/default fab rule).
+        let max_land = (pitch - MIN_LAND_GAP_NM).max(0);
+        if min_land <= max_land {
+            min_land
+        } else {
+            let trimmed_drill =
+                (max_land - 2 * MIN_ANNULAR_RING_NM).max(diagonal + MIN_DRILL_EXTRA_NM);
+            drill = drill.min(trimmed_drill);
+            max_land.max(drill + 2 * MIN_ANNULAR_RING_NM)
+        }
+    };
     (drill, land)
 }
 

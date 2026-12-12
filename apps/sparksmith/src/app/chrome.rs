@@ -1024,6 +1024,7 @@ impl App {
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
+                .scope_id(ui.scope_id().with("navigation-bar"))
                 .max_rect(rect.shrink(t.space_4))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );

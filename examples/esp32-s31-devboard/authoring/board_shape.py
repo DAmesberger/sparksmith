@@ -61,7 +61,7 @@ PARAMETERS = [
     ("win_off", 7.0, "Pass-through window centre, left of the board's centre line"),
     ("win_x", "width / 2 - win_off - win_w / 2", "Pass-through window from the left edge"),
     ("win_y", 19.0, "Pass-through window from the bottom edge"),
-    ("header_span", 34.92, "Spacing of the two header rows"),
+    ("header_inset", 2.54, "Header centres from the side edges"),
     ("header_y", 21.0, "Header centres from the bottom edge"),
     ("fid_off", 14.0, "Fiducials from the board's centre line"),
 ]
@@ -76,7 +76,7 @@ ANTENNA_END = ("board", "F1:+y", [0.0, 15.0, 0.5])
 # Parts held at their offset from the part they serve.
 BESIDE = {
     "J1": ("U3", "R4", "R5", "U2", "C1", "C2", "R2", "D1"),
-    "U1": ("C3", "R1", "C4", "R3", "D2", "SW1", "SW2", "J4"),
+    "U1": ("C3", "R1", "C4"),
 }
 # The first run of part dimensions keeps its place in the replay: the
 # receptacle's two and these parts' offsets from it.
@@ -309,13 +309,22 @@ def parts(s):
         for part in served:
             if part not in EARLY:
                 beside(s, ids, at, anchor, part)
-    # Along x every part is measured from the left edge, which stands on
-    # the sketch's origin and so never passes a part when the width
-    # changes; a distance does not say which side of its edge it is on.
-    for header, sign in (("J2", "-"), ("J3", "+")):
-        hold(s, "distance", [origin(ids[header]), edges["left"]], {"expr": f"(width {sign} header_span) / 2"})
-        hold(s, "distance", [origin(ids[header]), edges["bottom"]], {"expr": "header_y"})
+    # Side-edge headers and edge controls follow their own named edges so
+    # widening or narrowing the board carries them cleanly with the left/right
+    # edges (and Named Edges lists every edge-held part).
+    hold(s, "distance", [origin(ids["J2"]), edges["left"]], {"expr": "header_inset"})
+    hold(s, "distance", [origin(ids["J2"]), edges["bottom"]], {"expr": "header_y"})
+    hold(s, "distance", [origin(ids["J3"]), edges["right"]], {"expr": "header_inset"})
+    hold(s, "distance", [origin(ids["J3"]), edges["bottom"]], {"expr": "header_y"})
     v = values()
+    for part in ("SW1", "D2", "R3"):
+        x, y = at[part]
+        hold(s, "distance", [origin(ids[part]), edges["left"]], {"fixed": round(x, 6)})
+        hold(s, "distance", [origin(ids[part]), edges["top"]], {"fixed": round(v["height"] - y, 6)})
+    for part in ("J4", "SW2"):
+        x, y = at[part]
+        hold(s, "distance", [origin(ids[part]), edges["right"]], {"fixed": round(v["width"] - x, 6)})
+        hold(s, "distance", [origin(ids[part]), edges["top"]], {"fixed": round(v["height"] - y, 6)})
     fiducials = sorted((d for d in ids if d.startswith("FID")), key=lambda d: int(d[3:]))
     for fiducial in fiducials:
         x, y = at[fiducial]

@@ -1632,10 +1632,36 @@ impl Surface {
         pill.clicked.then(|| self.show(&report.rows[order[at]]))
     }
 
-    /// The canvas count badge, top right: the workspace's counts, To do
-    /// hidden while errors exist. A click expands or collapses Issues. It
-    /// is left out while nothing is counted or nothing is open. Returns
-    /// where it is drawn.
+    /// Counts for the canvas badge and ribbon Issues toggle: workspace counts
+    /// plus any blocking errors in other workspaces (e.g. Schematic errors
+    /// when viewing PCB) so the error badge reconciles with Production check
+    /// (Beta.2 QA S1-10).
+    fn badge_counts(
+        &mut self,
+        engine: &Engine,
+        workspace: Workspace,
+    ) -> Option<(IssueCounts, bool)> {
+        let whole = self.whole(engine);
+        let answer = self.area.get(
+            engine,
+            &whole,
+            IssueScope::Area {
+                area: area(workspace),
+            },
+        );
+        let report = answer.report()?;
+        let mut counts = report.counts;
+        let elsewhere_blocking: usize = report.elsewhere.iter().map(|a| a.blocking).sum();
+        counts.error = counts.error.saturating_add(elsewhere_blocking);
+        let checking = !self.has_current_report(engine);
+        Some((counts, checking))
+    }
+
+    /// The canvas count badge, top right: the workspace's counts (with
+    /// project-wide blocking errors included so it never undercounts
+    /// Production), To do hidden while errors exist. A click expands or
+    /// collapses Issues. It is left out while nothing is counted or nothing is
+    /// open. Returns where it is drawn.
     pub fn badge(
         &mut self,
         ui: &mut Ui,
@@ -1643,8 +1669,7 @@ impl Surface {
         engine: &Engine,
         workspace: Workspace,
     ) -> Option<Rect> {
-        let summary = self.summary(engine, workspace);
-        let counts = summary.counts()?;
+        let (counts, checking) = self.badge_counts(engine, workspace)?;
         if counts.error + counts.warning + counts.to_do == 0 {
             return None;
         }
@@ -1665,7 +1690,7 @@ impl Surface {
         if badge.clicked() {
             self.toggle();
         }
-        let rect = if summary.checking_changes() {
+        let rect = if checking {
             badge.rect.union(child.label(CHECKING_CHANGES).rect)
         } else {
             badge.rect
@@ -1673,18 +1698,28 @@ impl Surface {
         Some(rect)
     }
 
-    /// The ribbon's Issues toggle: the workspace's counts, lit while the
-    /// card is expanded.
+    /// The ribbon's Issues toggle: the workspace's counts (including
+    /// project-wide blocking errors so it matches Production check), lit while
+    /// the card is expanded.
     pub fn ribbon_toggle(
         &mut self,
         engine: &Engine,
         workspace: Workspace,
     ) -> crate::shell::IssuesToggle {
-        let summary = self.summary(engine, workspace);
-        crate::shell::IssuesToggle {
-            checking: summary.checking_changes(),
-            counts: summary.counts(),
-            expanded: self.expanded,
+        match self.badge_counts(engine, workspace) {
+            Some((counts, checking)) => crate::shell::IssuesToggle {
+                checking,
+                counts: Some(counts),
+                expanded: self.expanded,
+            },
+            None => {
+                let summary = self.summary(engine, workspace);
+                crate::shell::IssuesToggle {
+                    checking: summary.checking_changes(),
+                    counts: None,
+                    expanded: self.expanded,
+                }
+            }
         }
     }
 

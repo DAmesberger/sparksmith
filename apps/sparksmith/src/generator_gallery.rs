@@ -51,11 +51,11 @@ const NO_MATCH: &str = "No generator makes this; try a package or size: qfn 16, 
 /// Frames a submit waits for the engine's answer before the sheet is
 /// usable again (the app may drop an operation while a file is busy).
 const ANSWER_FRAMES: u64 = 3;
-const KEYS_NEW: &str = "↑↓ move   ⏎ create   esc close";
-const KEYS_PLACE: &str = "↑↓ move   ⏎ create and place   esc close";
+const KEYS_NEW: &str = "↑↓ move   Enter create   Esc close";
+const KEYS_PLACE: &str = "↑↓ move   Enter create and place   Esc close";
 /// Opened on the open component's package: Enter still makes a new
 /// component, and says so (BUG-S5-10).
-const KEYS_PACKAGE: &str = "↑↓ move   ⏎ create new component   esc close";
+const KEYS_PACKAGE: &str = "↑↓ move   Enter create new component   Esc close";
 const KEYS_REVIEW: &str = "esc close";
 /// A search list's group of generator presets, below its real components.
 pub const SEARCH_HEADING: &str = "From generator";

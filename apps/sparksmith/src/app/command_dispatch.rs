@@ -61,7 +61,8 @@ pub(super) fn dispatchable(command: &Command, chord: Chord, typing: bool, popup:
     if command.handler != Handler::Registry || !command.runnable() {
         return false;
     }
-    if !chord.command && (typing || popup) {
+    let is_help = matches!(command.action, Action::App(AppCommand::Help));
+    if !chord.command && !is_help && (typing || popup) {
         return false;
     }
     !(typing
@@ -520,10 +521,12 @@ impl App {
             "app.shortcuts",
             "app.help",
         ] {
-            let chord = self.registry.get(id).and_then(|c| self.registry.chord(c));
-            if let Some(chord) = chord
-                && chord.consume(ctx)
-            {
+            let chords = self
+                .registry
+                .get(id)
+                .map(|c| self.registry.chords(c))
+                .unwrap_or_default();
+            if chords.into_iter().any(|chord| chord.consume(ctx)) {
                 self.run_command(ctx, id);
             }
         }
@@ -545,7 +548,8 @@ impl App {
         // row, after its value committed) keeps plain keys only, so ⌘Z there
         // undoes the project.
         let text = ctx.text_edit_focused();
-        let focused = ctx.egui_wants_keyboard_input();
+        let focused =
+            ctx.egui_wants_keyboard_input() || crate::kit::text_field_recently_interacted(ctx);
         let popup = ctx.any_popup_open();
         let active = self.active_contexts();
         for chord in presses(ctx) {

@@ -95,9 +95,9 @@ def build(s, L, S, PCB):
     R.drop("GND", pad("D2", "1"), (2.0, 46.175))
     R.path("LED_USR_A", [pad("R3", "2"), pad("D2", "2")], SIG)
     R.drop("LED_USR", pad("U1", "6"), (8.4, 51.95))
-    R.path("LED_USR", [(8.4, 51.95), (4.0, 52.0)], SIG, BOT, note="under EN")
-    R.via("LED_USR", (4.0, 52.0))
-    R.path("LED_USR", [(4.0, 52.0), pad("R3", "1")], SIG)
+    R.path("LED_USR", [(8.4, 51.95), (4.0, 51.95)], SIG, BOT, note="under EN")
+    R.via("LED_USR", (4.0, 51.95))
+    R.path("LED_USR", [(4.0, 51.95), pad("R3", "1")], SIG)
 
     # --- EN, BOOT, UART ---------------------------------------------------
     R.path("EN", [pad("U1", "5"), pad("R1", "2"), pad("C4", "1"), (5.4, 50.925), (5.4, 45.5), (6.2, 44.7), (6.2, 40.3),

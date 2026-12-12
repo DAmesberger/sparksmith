@@ -294,16 +294,32 @@ impl Chord {
     /// stale global modifier state never suppresses a clean key press.
     pub fn consume(self, ctx: &egui::Context) -> bool {
         ctx.input_mut(|i| {
+            let is_fn = matches!(
+                self.key,
+                egui::Key::F1
+                    | egui::Key::F2
+                    | egui::Key::F3
+                    | egui::Key::F4
+                    | egui::Key::F5
+                    | egui::Key::F6
+                    | egui::Key::F7
+                    | egui::Key::F8
+                    | egui::Key::F9
+                    | egui::Key::F10
+                    | egui::Key::F11
+                    | egui::Key::F12
+            );
             let pos = i.events.iter().position(|event| {
                 matches!(
                     event,
                     egui::Event::Key {
                         key,
+                        physical_key,
                         pressed: true,
                         repeat: false,
                         modifiers,
-                        ..
-                    } if *key == self.key && self.matches(*modifiers)
+                    } if (*key == self.key || (is_fn && *physical_key == Some(self.key)))
+                        && self.matches(*modifiers)
                 )
             });
             pos.map(|idx| i.events.remove(idx)).is_some()

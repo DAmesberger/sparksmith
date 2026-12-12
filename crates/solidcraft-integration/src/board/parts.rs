@@ -67,6 +67,9 @@ struct Frame {
     target: ConstraintTarget,
     /// The pose it starts from and keeps where nothing moves it.
     stored: PartPose,
+    /// Initial origin position in the scratch sketch (may be shifted along
+    /// moved board edges to keep the part on the same side of an edge).
+    seed_origin: Vec2,
     /// Where the operation put it, for a moved target.
     dragged: Option<PartPose>,
     mirrored: bool,
@@ -98,12 +101,11 @@ impl Frame {
         if self.mirrored { -1.0 } else { 1.0 }
     }
 
-    /// A part-frame point at the stored pose.
+    /// A part-frame point at the initial seed pose.
     fn world(&self, at: [f64; 2]) -> Vec2 {
         let (sin, cos) = self.rotation().sin_cos();
         let u = Vec2::new(cos, sin);
-        let o = Vec2::new(self.stored.position[0], self.stored.position[1]);
-        o + u * at[0] + u.perp() * (self.sign() * at[1])
+        self.seed_origin + u * at[0] + u.perp() * (self.sign() * at[1])
     }
 }
 
@@ -267,6 +269,7 @@ fn frame(
     zero: usize,
     part: &sparksmith_core::layout::dimensions::SolvePart,
     dragged: Option<PartPose>,
+    seed_shift: Vec2,
 ) -> Outcome<Frame> {
     if part.features.len() > MAX_PART_FEATURES {
         return Err(err(format!(
@@ -276,7 +279,7 @@ fn frame(
     if !part.pose.valid() {
         return Err(err("a dimensioned part's pose is out of range"));
     }
-    let o = vec2(part.pose.position)?;
+    let o = vec2(part.pose.position)? + seed_shift;
     let (sin, cos) = part.pose.rotation_deg.to_radians().sin_cos();
     let u = Vec2::new(cos, sin);
     let origin = add_point(sk, o)?;
@@ -327,6 +330,7 @@ fn frame(
     let mut f = Frame {
         target: part.target,
         stored: part.pose,
+        seed_origin: o,
         dragged,
         mirrored: part.mirrored,
         turns,
@@ -597,6 +601,79 @@ fn same_angle(a: f64, b: f64) -> bool {
     d <= SAME || 360.0 - d <= SAME
 }
 
+/// Compute an initial seed translation for `target` when a straight board edge
+/// it is dimensioned to **crossed over** the part's previous position during a
+/// board resize (e.g. shrinking `width` 50 → 40 moves `right` past a part at
+/// x = 47.46). Only triggers on an actual side-crossing so expanding a board
+/// never shifts one part in a connected component past its neighbours.
+fn edge_seed_shift(
+    prev_sk: &Sketch,
+    sk: &Sketch,
+    part_pos: Vec2,
+    target: ConstraintTarget,
+    dimensions: &[PartDimension],
+) -> Vec2 {
+    let line_endpoints = |sketch: &Sketch, id: &str| -> Option<(Vec2, Vec2)> {
+        let idx = sketch.curve_index(id)?;
+        let CurveKind::Line { a, b } = sketch.curves.get(idx)?.kind else {
+            return None;
+        };
+        Some((sketch.point(a)?, sketch.point(b)?))
+    };
+    let mut shift = Vec2::ZERO;
+    let mut axes: Vec<Vec2> = Vec::new();
+    for d in dimensions {
+        if d.reference || !matches!(d.kind, PartRelation::Dim(_)) {
+            continue;
+        }
+        let touches_target = d
+            .refs
+            .iter()
+            .any(|r| matches!(r, BoardRef::Part(f) if f.target() == target));
+        if !touches_target {
+            continue;
+        }
+        for r in &d.refs {
+            let BoardRef::Board(SketchRef::Curve(cid)) = r else {
+                continue;
+            };
+            let (Some((old_a, old_b)), Some((new_a, new_b))) =
+                (line_endpoints(prev_sk, &cid.0), line_endpoints(sk, &cid.0))
+            else {
+                continue;
+            };
+            let old_dir = old_b - old_a;
+            let new_dir = new_b - new_a;
+            let (old_len, new_len) = (old_dir.length(), new_dir.length());
+            if old_len <= 1e-9 || new_len <= 1e-9 {
+                continue;
+            }
+            let old_n = (old_dir / old_len).perp();
+            let new_n = (new_dir / new_len).perp();
+            if old_n.dot(new_n).abs() < 0.99 {
+                continue;
+            }
+            let n = if old_n.dot(new_n) >= 0.0 {
+                new_n
+            } else {
+                -new_n
+            };
+            if axes.iter().any(|a| a.dot(n).abs() > 0.9) {
+                continue;
+            }
+            let old_signed = (part_pos - old_a).dot(n);
+            let new_signed = (part_pos - new_a).dot(n);
+            // Only shift if the moved edge actually crossed over the part's side!
+            if old_signed.abs() > 1e-6 && old_signed * new_signed < 0.0 {
+                let delta = (new_a - old_a).dot(n);
+                shift += n * delta;
+                axes.push(n);
+            }
+        }
+    }
+    shift
+}
+
 /// Solve one component of dimensioned parts.
 pub(super) fn solve(request: &PartsRequest<'_>) -> Result<PartsSolution> {
     Ok(solve_outcome(request)?)
@@ -626,6 +703,9 @@ fn solve_outcome(request: &PartsRequest<'_>) -> Outcome<PartsSolution> {
     for c in &mut sk.curves {
         c.fixed = true;
     }
+    let prev_sk = request
+        .previous_board
+        .and_then(|b| check::check_board_sketch(&b.sketch.0).ok());
     let zero = match sk.point_index("origin") {
         Some(z) => z,
         None => add_fixed(&mut sk, Vec2::ZERO)?,
@@ -637,7 +717,15 @@ fn solve_outcome(request: &PartsRequest<'_>) -> Outcome<PartsSolution> {
             .iter()
             .find(|d| d.target == part.target)
             .map(|d| d.to);
-        frames.push(frame(&mut sk, zero, part, dragged)?);
+        let seed_shift = if dragged.is_none()
+            && let Some(prev) = prev_sk.as_ref()
+            && let Ok(part_pos) = vec2(part.pose.position)
+        {
+            edge_seed_shift(prev, &sk, part_pos, part.target, request.dimensions)
+        } else {
+            Vec2::ZERO
+        };
+        frames.push(frame(&mut sk, zero, part, dragged, seed_shift)?);
     }
     // A part no direction relation names keeps its rotation: pin it now,
     // so the dimensions solve for its position alone and two distances only

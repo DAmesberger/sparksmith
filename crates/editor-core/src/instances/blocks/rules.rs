@@ -857,7 +857,7 @@ fn apply_si_value_to_instance(
         .map(|f| f.definition.value_type.clone())
         .ok_or_else(|| Error::Invalid(format!("field {field_ref} missing from library")))?;
 
-    match value_type {
+    let updated = match value_type {
         ValueType::Quantity { .. } => {
             // Try clean engineering text first (sets canonical display_unit too),
             // falling back to direct SI Decimal assignment.
@@ -866,18 +866,19 @@ fn apply_si_value_to_instance(
                 input: PropertyInput::Text(suggestion.suggested_text.clone()),
             };
             if instances::set_properties(project, inst_id, &[text_edit]).is_ok() {
-                return Ok(true);
+                true
+            } else {
+                let dec = Decimal::from_f64(suggestion.suggested_si)?;
+                let val_edit = PropertyEdit {
+                    field: field_ref.id,
+                    input: PropertyInput::Value(FieldValue::Quantity {
+                        si: dec,
+                        display_unit: None,
+                    }),
+                };
+                instances::set_properties(project, inst_id, &[val_edit])?;
+                true
             }
-            let dec = Decimal::from_f64(suggestion.suggested_si)?;
-            let val_edit = PropertyEdit {
-                field: field_ref.id,
-                input: PropertyInput::Value(FieldValue::Quantity {
-                    si: dec,
-                    display_unit: None,
-                }),
-            };
-            instances::set_properties(project, inst_id, &[val_edit])?;
-            Ok(true)
         }
         ValueType::Text { .. } => {
             let edit = PropertyEdit {
@@ -885,10 +886,53 @@ fn apply_si_value_to_instance(
                 input: PropertyInput::Text(suggestion.suggested_text.clone()),
             };
             instances::set_properties(project, inst_id, &[edit])?;
-            Ok(true)
+            true
         }
-        _ => Ok(false),
+        _ => false,
+    };
+
+    if updated {
+        // Clear any stale bound Part MPN or instance-level MPN/manufacturer
+        // overrides that were tied to the previous component value so the BOM
+        // never carries a conflicting part number (e.g. a 470 Ω MPN on a 240 Ω
+        // resistor).
+        clear_stale_part_binding(project, inst_id)?;
     }
+
+    Ok(updated)
+}
+
+fn clear_stale_part_binding(project: &mut Project, inst_id: Id) -> Result<()> {
+    let has_bound_part = project.instance(inst_id).is_some_and(|i| i.part.is_some());
+    if has_bound_part {
+        instances::part::assign_part(project, &[inst_id], None)?;
+    }
+    let Some(inst) = project.instance(inst_id).cloned() else {
+        return Ok(());
+    };
+    let effective = instances::effective_fields(&project.library, &inst)?;
+    const STALE_KEYS: &[&str] = &[
+        "mpn",
+        "part_number",
+        "manufacturer_part_number",
+        "manufacturer",
+        "mfr",
+    ];
+    let clears: Vec<PropertyEdit> = effective
+        .iter()
+        .filter(|ef| {
+            STALE_KEYS.contains(&normalize_key(&ef.label).as_str())
+                && inst.properties.contains_key(&ef.field.id)
+        })
+        .map(|ef| PropertyEdit {
+            field: ef.field.id,
+            input: PropertyInput::Unset,
+        })
+        .collect();
+    if !clears.is_empty() {
+        instances::set_properties(project, inst_id, &clears)?;
+    }
+    Ok(())
 }
 
 /// Emit ERC findings for every block with an effective [`BlockBlueprint`]:

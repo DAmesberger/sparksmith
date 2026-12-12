@@ -888,6 +888,11 @@
               "string",
               "null"
             ]
+          },
+          "strength": {
+            "description": "Prior guidance strength (`0.0..=1.0`, default `1.0`).",
+            "format": "float",
+            "type": "number"
           }
         },
         "type": "object"
@@ -926,6 +931,23 @@
           "string",
           "null"
         ]
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/routing_prior.strength",
+    "title": "Strength",
+    "summary": "Prior guidance strength (`0.0..=1.0`, default `1.0`).",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "description": "Prior guidance strength (`0.0..=1.0`, default `1.0`).",
+        "format": "float",
+        "type": "number"
       },
       "unit": null,
       "default": null,

@@ -53,12 +53,15 @@ if !has_value("r_series") {
     let i = (param("v_supply") - param("v_f")) / value("r_series");
     let target = param("i_led");
     let ma = round(i * 10000.0) / 10.0;
+    let target_ma = round(target * 10000.0) / 10.0;
     if i > param("i_max") {
         forbid("LED current " + ma + " mA is over the LED's limit of " + round(param("i_max") * 10000.0) / 10.0 + " mA.", ["r_series", "led"])
     } else if i < 0.5 * target {
-        require("LED current " + ma + " mA is under half the target: the LED will be dim. Lower the resistance.", ["r_series"])
-    } else if i > 1.5 * target {
-        warn("LED current " + ma + " mA is over 1.5 times the target. Raise the resistance to save power.", ["r_series"])
+        require("LED current " + ma + " mA is under half the target (" + target_ma + " mA): the LED will be dim. Lower the resistance.", ["r_series"])
+    } else if i < 0.75 * target {
+        warn("LED current " + ma + " mA is below target (" + target_ma + " mA). Lower the resistance.", ["r_series"])
+    } else if i > 1.3 * target {
+        warn("LED current " + ma + " mA is over target (" + target_ma + " mA). Raise the resistance to save power.", ["r_series"])
     } else {
         ok()
     }

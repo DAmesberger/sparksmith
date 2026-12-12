@@ -33,5 +33,7 @@ mod tool;
 mod view_2d;
 mod view_3d;
 
+pub(super) use edit::field_keys;
+
 pub(super) use draw::{Surface, arc_points};
 pub(super) use state::Dimensions;

@@ -320,17 +320,9 @@ pub fn button(
     }
     let mut changed = false;
     let (anchor, max_height) = popover_place(canvas);
-    // The popover keeps its own open state rather than egui's one shared
-    // popup slot: its Mode and Power rail dropdowns open popups of their
-    // own, which would take that slot and close the popover, and a click
-    // on a dropdown's item lands outside the popover (Beta.2 QA BUG-S4-07).
-    let ctx = ui.ctx().clone();
-    let open_id = response.id.with("layer-popover-open");
-    let rect_id = response.id.with("layer-popover-rect");
-    let open = Container::nested_popover_open(&ctx, &response, open_id, rect_id);
-    let shown = Container::new(ui.ctx(), Surface::Popup)
+    Container::new(ui.ctx(), Surface::Popup)
         .menu(&response)
-        .open(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .anchor(anchor)
         .align(egui::RectAlign::TOP_START)
         .align_alternatives(&[])
@@ -338,10 +330,12 @@ pub fn button(
         .show(|ui| {
             egui::ScrollArea::vertical()
                 .id_salt("layer-popover")
+                .min_scrolled_height(max_height)
                 .max_height(max_height)
                 .show(ui, |ui| {
                     crate::kit::form(ui, |ui| {
                         ui.set_width(POPOVER_WIDTH);
+                        ui.set_max_width(POPOVER_WIDTH);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
                         explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
@@ -351,12 +345,6 @@ pub fn button(
                     });
                 });
         });
-    match shown {
-        Some(shown) => ctx.data_mut(|d| {
-            d.insert_temp(rect_id, shown.response.rect);
-        }),
-        None => ctx.data_mut(|d| d.remove::<egui::Rect>(rect_id)),
-    }
     changed
 }
 
@@ -409,7 +397,53 @@ fn follow_row(ui: &mut Ui, follow: &mut bool, label: &str) -> bool {
     changed
 }
 
-/// The popover's PDN Heatmap caption, mode selector, and power-rail selector.
+/// A crisp inline toggle pill for the Layers popover that never triggers
+/// `Popup::menu`'s automatic menu-item close on click.
+fn popover_pill(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let font = FontId::proportional(t.font_small);
+    let color = if selected { t.text } else { t.text_dim };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let pad = vec2(t.space_8, t.space_4);
+    let size = vec2(
+        galley.size().x + 2.0 * pad.x,
+        (galley.size().y + 2.0 * pad.y).max(22.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, true, label);
+        info.selected = Some(selected);
+        info
+    });
+    let fill = if selected {
+        t.selected_bg
+    } else if response.hovered() {
+        t.nav_hover
+    } else {
+        t.control_fill
+    };
+    let stroke = if selected {
+        egui::Stroke::new(1.0, t.accent)
+    } else {
+        t.control_border_stroke(t.control_border)
+    };
+    ui.painter()
+        .rect(rect, t.radius_sm, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+    response
+}
+
+/// The popover's PDN Heatmap caption, inline mode selector, and inline
+/// power-rail selector. Inline toggle pills avoid nested popups inside
+/// the Layers popover (Beta.2 QA S4-07), so switching mode or rail always
+/// works in a single click on every platform/compositor.
 fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
     use crate::pdn_heatmap::PdnOverlayMode;
     let t = Tokens::get();
@@ -422,26 +456,59 @@ fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
         t.text_dim,
     );
     let mode_options = [
-        (PdnOverlayMode::Off, PdnOverlayMode::Off.label().to_owned()),
+        (PdnOverlayMode::Off, PdnOverlayMode::Off.label()),
         (
             PdnOverlayMode::VoltageDrop,
-            PdnOverlayMode::VoltageDrop.label().to_owned(),
+            PdnOverlayMode::VoltageDrop.label(),
         ),
         (
             PdnOverlayMode::CurrentDensity,
-            PdnOverlayMode::CurrentDensity.label().to_owned(),
+            PdnOverlayMode::CurrentDensity.label(),
         ),
     ];
-    crate::kit::choice_row(ui, "Mode", pdn.mode, &mode_options);
+    ui.label(
+        egui::RichText::new("Mode")
+            .font(FontId::proportional(t.font_small))
+            .color(t.text_dim),
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        for (mode, label) in &mode_options[..2] {
+            if popover_pill(ui, *pdn.mode == *mode, label).clicked() {
+                *pdn.mode = *mode;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        let (mode, label) = mode_options[2];
+        if popover_pill(ui, *pdn.mode == mode, label).clicked() {
+            *pdn.mode = mode;
+        }
+    });
     if *pdn.mode != PdnOverlayMode::Off && !pdn.rails.is_empty() {
-        let mut current = pdn
+        let current = pdn
             .selected_rail
             .filter(|id| pdn.rails.iter().any(|(r, _)| r == id))
             .unwrap_or(pdn.rails[0].0);
-        if crate::kit::choice_row(ui, "Power rail", &mut current, pdn.rails)
-            || pdn.selected_rail.is_none()
-        {
+        if pdn.selected_rail.is_none() {
             *pdn.selected_rail = Some(current);
+        }
+        ui.add_space(t.space_4);
+        ui.label(
+            egui::RichText::new("Power rail")
+                .font(FontId::proportional(t.font_small))
+                .color(t.text_dim),
+        );
+        for chunk in pdn.rails.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+                for (rail_id, rail_name) in chunk {
+                    if popover_pill(ui, current == *rail_id, rail_name).clicked() {
+                        *pdn.selected_rail = Some(*rail_id);
+                    }
+                }
+            });
         }
     }
     crate::kit::hint(

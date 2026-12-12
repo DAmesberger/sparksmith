@@ -2274,3 +2274,130 @@ fn a_bare_numbers_parameter_shows_its_unit() -> Fallible {
     assert_eq!(units(&mut d), before + 1);
     Ok(())
 }
+
+/// Beta.2 QA S3-09 (P1-1): clicking Done while a board parameter holds an
+/// invalid uncommitted edit discards that edit and clears its error so neither
+/// the Board card nor a reopened Board shape editor shows stale invalid text.
+#[test]
+fn done_discards_invalid_board_parameter_edit_and_error() -> Fallible {
+    let mut d = Drawn::new()?;
+    // Start editing `height` by clicking its value ("28"), then commit an
+    // invalid expression ("6H").
+    slot(&mut d.editor, &d.engine, &d.ctx, vec![]);
+    let height_val = click_text(&mut d.editor, &d.engine, &d.ctx, "28");
+    assert!(height_val.is_ok());
+    // Let the inline editor take focus, then type "6H" and press Enter.
+    slot(&mut d.editor, &d.engine, &d.ctx, vec![]);
+    let (invalid_out, _) = slot(
+        &mut d.editor,
+        &d.engine,
+        &d.ctx,
+        vec![
+            egui::Event::Text("6H".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = invalid_out;
+    let (err_out, _) = slot(&mut d.editor, &d.engine, &d.ctx, vec![]);
+    let err_texts = painted(&err_out);
+    assert!(
+        err_texts.iter().any(|(t, _)| t.contains("6H")),
+        "expected invalid text '6H' before Done: {err_texts:?}"
+    );
+    // Click Done via ribbon tool (`bs-done`) to leave Board shape mode.
+    let _ = d.editor.shape_tool("bs-done", &d.engine);
+    assert!(!d.editor.shape_active());
+    let (board_card_out, _) = slot(&mut d.editor, &d.engine, &d.ctx, vec![]);
+    let board_texts = painted(&board_card_out);
+    assert!(
+        !board_texts
+            .iter()
+            .any(|(t, _)| t.contains("6H") || t.contains("unknown parameter")),
+        "invalid parameter survived Done on Board card: {board_texts:?}"
+    );
+    // Reopen Edit shape… and verify the invalid text and error are completely gone.
+    let _ = d.editor.enter_shape(&d.engine);
+    assert!(d.editor.shape_active());
+    let (reopened_out, _) = slot(&mut d.editor, &d.engine, &d.ctx, vec![]);
+    let reopened_texts = painted(&reopened_out);
+    assert!(
+        !reopened_texts
+            .iter()
+            .any(|(t, _)| t.contains("6H") || t.contains("unknown parameter")),
+        "invalid parameter survived reopening Edit shape: {reopened_texts:?}"
+    );
+    Ok(())
+}
+
+/// Beta.2 QA P1-2: double-clicking a drawn board-sketch dimension callout (or
+/// pressing Enter while selected) opens an inline editor over the label;
+/// committing a new value updates the driving board parameter directly.
+#[test]
+fn inline_board_sketch_dimension_edit_updates_driving_parameter() -> Fallible {
+    let mut d = Drawn::new()?;
+    // Render one canvas frame so dimension labels are laid out.
+    let _ = d.frame(vec![]);
+    let board = d.board()?;
+    let width_dim = d
+        .editor
+        .shape
+        .loaded
+        .as_ref()
+        .and_then(|l| {
+            l.view
+                .constraints
+                .iter()
+                .find(|k| k.param.as_deref() == Some("width"))
+                .map(|k| k.id.clone())
+        })
+        .ok_or("no width dimension in board sketch")?;
+    // Select the width dimension and press Enter to open inline editing.
+    d.editor.shape.dimension = Some(width_dim.clone());
+    let _ = d.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let inline = d
+        .editor
+        .shape
+        .dim_inline
+        .as_ref()
+        .ok_or("Enter on selected width dimension did not open inline editor")?;
+    assert_eq!(inline.id, width_dim);
+    assert_eq!(
+        inline.param.as_ref().map(|(n, _)| n.0.as_str()),
+        Some("width")
+    );
+    // Focus settles over a frame, then type "55" and commit with Enter.
+    let _ = d.frame(vec![]);
+    let op = d.frame(vec![
+        egui::Event::Text("55".into()),
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let op = op.ok_or("committing inline board dimension did not emit Operation")?;
+    d.apply(Some(op))?;
+    let updated = d.board()?;
+    let width_after = updated
+        .parameters
+        .iter()
+        .find(|p| p.name.0 == "width")
+        .map(|p| p.expr.0.as_str());
+    assert_eq!(width_after, Some("55 mm"));
+    assert_ne!(board.solved.outer, updated.solved.outer);
+    Ok(())
+}

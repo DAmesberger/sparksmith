@@ -52,11 +52,23 @@ pub struct FinishedAutoroute {
 }
 
 /// The learned routing prior (Settings › Routing).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PriorConfig {
     pub enabled: bool,
     /// `None`: the default model folder.
     pub folder: Option<std::path::PathBuf>,
+    /// Prior guidance strength (`0.0..=1.0`).
+    pub strength: f32,
+}
+
+impl Default for PriorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder: None,
+            strength: 1.0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -87,6 +99,7 @@ impl AutorouteWorker {
         brief: &mut AutorouteBrief,
     ) -> Option<Arc<sparksmith_route_infer::HotSwapPriorBackend>> {
         if !self.prior.enabled
+            || self.prior.strength <= 0.0
             || brief
                 .prior_model
                 .as_deref()

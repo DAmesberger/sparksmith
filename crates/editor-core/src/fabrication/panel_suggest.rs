@@ -314,13 +314,105 @@ fn edge_overhang_nm(hazards: &[EdgeHazard], edge: PanelEdge) -> i64 {
         .map_or(0, |h| h.max_overhang_nm.get())
 }
 
+/// Returns `true` when `outline` evaluates to an axis-aligned rectangle within
+/// `tol` mm — including a solved board sketch whose segments form a plain
+/// rectangle (even if an edge is subdivided into collinear line segments).
+/// Arcs, rounded corners, notches, or non-orthogonal edges return `false`.
+pub(crate) fn outline_is_axis_aligned_rectangle(
+    outline: &crate::library::Outline,
+    tol: f64,
+) -> bool {
+    use crate::library::Segment;
+    if outline.segments.len() < 4 {
+        return false;
+    }
+    let mut pts = Vec::with_capacity(outline.segments.len() + 1);
+    pts.push(outline.start);
+    for seg in &outline.segments {
+        match *seg {
+            Segment::Line { to } => pts.push(to),
+            Segment::Arc { bulge, .. } if bulge.abs() > 1e-6 => return false,
+            Segment::Arc { to, .. } => pts.push(to),
+        }
+    }
+    // Remove closing duplicate if closed back onto start.
+    if pts.len() > 1
+        && (pts[0][0] - pts[pts.len() - 1][0]).abs() <= tol
+        && (pts[0][1] - pts[pts.len() - 1][1]).abs() <= tol
+    {
+        pts.pop();
+    }
+    // Deduplicate consecutive identical points.
+    let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if dedup
+            .last()
+            .is_none_or(|q| (p[0] - q[0]).abs() > tol || (p[1] - q[1]).abs() > tol)
+        {
+            dedup.push(p);
+        }
+    }
+    if dedup.len() < 4 {
+        return false;
+    }
+    // Collapse collinear intermediate vertices (horizontal or vertical runs).
+    let n = dedup.len();
+    let mut corners = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = dedup[(i + n - 1) % n];
+        let curr = dedup[i];
+        let next = dedup[(i + 1) % n];
+        let same_x = (prev[0] - curr[0]).abs() <= tol && (curr[0] - next[0]).abs() <= tol;
+        let same_y = (prev[1] - curr[1]).abs() <= tol && (curr[1] - next[1]).abs() <= tol;
+        if !(same_x || same_y) {
+            corners.push(curr);
+        }
+    }
+    if corners.len() != 4 {
+        return false;
+    }
+    let min_x = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = corners
+        .iter()
+        .map(|p| p[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    if max_x - min_x <= tol || max_y - min_y <= tol {
+        return false;
+    }
+    // Every consecutive edge must be strictly horizontal or vertical, and every
+    // corner must sit on one of the 4 bounding-box corners.
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        let horiz = (a[1] - b[1]).abs() <= tol;
+        let vert = (a[0] - b[0]).abs() <= tol;
+        if !(horiz || vert) {
+            return false;
+        }
+        let on_x = (a[0] - min_x).abs() <= tol || (a[0] - max_x).abs() <= tol;
+        let on_y = (a[1] - min_y).abs() <= tol || (a[1] - max_y).abs() <= tol;
+        if !(on_x && on_y) {
+            return false;
+        }
+    }
+    true
+}
+
 fn analyze_edges(
     project: &Project,
     unit_bounds: Bounds,
     overhangs: &[UnitOverhang],
     vscore_clear_nm: i64,
 ) -> Result<Vec<EdgeHazard>> {
-    let curved = !matches!(project.board_shape, BoardShape::Rectangle);
+    let curved = match &project.board_shape {
+        BoardShape::Rectangle => false,
+        BoardShape::Sketch(_) => !outline_is_axis_aligned_rectangle(&project.board().outer, 1e-3),
+    };
     let min_cu_gaps = min_copper_edge_gaps_mm(project, unit_bounds);
     let keepout_edges = keepouts_touching_edges(project, unit_bounds);
     let clear_mm = vscore_clear_nm as f64 / 1e6;
@@ -884,4 +976,110 @@ fn place_rail_features(
         }
     }
     Ok((tooling, fiducials))
+}
+
+#[cfg(test)]
+mod rectangular_vscore_tests {
+    use super::*;
+    use crate::library::footprint_source::{EvaluatorRef, SketchBlob, SolveSummary};
+    use crate::library::{Outline, Segment};
+    use crate::model::NewBoard;
+    use crate::model::board::{BoardSketch, SolvedBoard};
+
+    #[test]
+    fn sketched_35x25_rectangle_is_recognized_for_vscore() -> Result<()> {
+        let mut project = Project::new(&NewBoard {
+            size: [35.0, 25.0],
+            ..NewBoard::fixture()
+        });
+        let outer = Outline {
+            start: [0.0, 0.0],
+            segments: vec![
+                Segment::Line { to: [35.0, 0.0] },
+                Segment::Line { to: [35.0, 25.0] },
+                Segment::Line { to: [0.0, 25.0] },
+                Segment::Line { to: [0.0, 0.0] },
+            ],
+        };
+        assert!(outline_is_axis_aligned_rectangle(&outer, 1e-3));
+        let evaluator = EvaluatorRef {
+            engine: "test".into(),
+            rev: "0".into(),
+        };
+        let mut solved = SolvedBoard::rectangle([35.0, 25.0]);
+        solved.outer = outer;
+        project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
+            evaluator: evaluator.clone(),
+            sketch: SketchBlob("{}".into()),
+            parameters: Vec::new(),
+            cutouts: Vec::new(),
+            holes: Vec::new(),
+            edges: Vec::new(),
+            next_feature: 1,
+            solve: SolveSummary {
+                evaluator,
+                status: Default::default(),
+                dof: 0,
+                result_hash: String::new(),
+            },
+            solved,
+            current: true,
+            outline_fit: 0.01,
+            fault: None,
+            idle: Vec::new(),
+        }));
+
+        let req = PanelSuggestRequest {
+            prefer_method: DepanelPreference::VScore,
+            cols: Some(2),
+            rows: Some(2),
+            ..PanelSuggestRequest::default()
+        };
+        let report = suggest(&project, &req)?;
+        assert!(
+            report.edge_hazards.iter().all(|h| !h.vscore_forbidden),
+            "sketched 35x25 rectangle must allow V-score on all edges: {:?}",
+            report.edge_hazards
+        );
+        assert_eq!(report.spec.depanel, DepanelMethod::VScore);
+        Ok(())
+    }
+
+    #[test]
+    fn sketched_rounded_or_notched_outline_still_refuses_vscore() -> Result<()> {
+        let rounded = Outline {
+            start: [2.0, 0.0],
+            segments: vec![
+                Segment::Line { to: [33.0, 0.0] },
+                Segment::Arc {
+                    to: [35.0, 2.0],
+                    bulge: 0.41421356,
+                },
+                Segment::Line { to: [35.0, 25.0] },
+                Segment::Line { to: [0.0, 25.0] },
+                Segment::Line { to: [0.0, 2.0] },
+                Segment::Arc {
+                    to: [2.0, 0.0],
+                    bulge: 0.41421356,
+                },
+            ],
+        };
+        assert!(!outline_is_axis_aligned_rectangle(&rounded, 1e-3));
+
+        let notched = Outline {
+            start: [0.0, 0.0],
+            segments: vec![
+                Segment::Line { to: [35.0, 0.0] },
+                Segment::Line { to: [35.0, 25.0] },
+                Segment::Line { to: [25.0, 25.0] },
+                Segment::Line { to: [25.0, 20.0] },
+                Segment::Line { to: [10.0, 20.0] },
+                Segment::Line { to: [10.0, 25.0] },
+                Segment::Line { to: [0.0, 25.0] },
+                Segment::Line { to: [0.0, 0.0] },
+            ],
+        };
+        assert!(!outline_is_axis_aligned_rectangle(&notched, 1e-3));
+        Ok(())
+    }
 }

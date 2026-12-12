@@ -698,8 +698,66 @@ fn follow(
             .filter(|j| j.end.is_none() && j.meets != Meets::Fill)
             .map(|j| j.at)
             .collect();
+        let at_far: Vec<_> = joints
+            .iter()
+            .filter(|j| j.end == Some(other(end)) && j.meets != Meets::Fill)
+            .collect();
+        // A pad's fanout stub into a via should carry its via with the pad and
+        // stretch the continuing segment on the other layer when that segment
+        // can take the stretch cleanly, rather than dragging the component-layer
+        // stub across neighbouring parts on growth.
+        let defer_past_fanout_via = pins.is_empty()
+            && at_near
+                .iter()
+                .any(|m| matches!(m, Meets::Pad { index } if moved(*index)))
+            && matches!(
+                at_far.as_slice(),
+                [j] if matches!(
+                    j.meets,
+                    Meets::Via { index: v } if island.vias.contains(&v) && !slid.contains(&v)
+                )
+            )
+            && match at_far[0].meets {
+                Meets::Via { index: v } => {
+                    let mut saw_other = false;
+                    let ok = graph.joints_of_via(v).iter().all(|m| match *m {
+                        Meets::Track { index: n, .. } if n == k => true,
+                        Meets::Track {
+                            index: n,
+                            end: Some(n_end),
+                            ..
+                        } if island.tracks.contains(&n) && !fate.contains_key(&n) => {
+                            saw_other = true;
+                            before.tracks.get(n).is_some_and(|nt| {
+                                if nt.layer == t.layer {
+                                    return false;
+                                }
+                                let (n_near, n_far) = ends(nt, n_end);
+                                let n_along = sub(n_far, n_near);
+                                let n_len = distance(n_near, n_far);
+                                let n_moved = add(n_near, d);
+                                let n_pins = graph.joints_on(n).into_iter().all(|nj| {
+                                    nj.end.is_some()
+                                        || nj.meets == Meets::Fill
+                                        || keeps_joint(&[n_moved, n_far], nj.at)
+                                });
+                                n_len > 0.0
+                                    && cross(n_along, d).abs()
+                                        <= PARALLEL * n_len * distance([0.0, 0.0], d)
+                                    && keeps_way(n_moved, n_far, n_along)
+                                    && n_pins
+                            })
+                        }
+                        Meets::Fill => true,
+                        _ => false,
+                    });
+                    ok && saw_other
+                }
+                _ => false,
+            };
         // A segment running along the move stretches.
-        if cross(along, d).abs() <= PARALLEL * length * distance([0.0, 0.0], d)
+        if !defer_past_fanout_via
+            && cross(along, d).abs() <= PARALLEL * length * distance([0.0, 0.0], d)
             && keeps_way(moved_near, far, along)
             && pins.iter().all(|p| keeps_joint(&[moved_near, far], *p))
         {
@@ -711,10 +769,6 @@ fn follow(
         }
         // At a plain corner, the neighbour stretches along its own line to
         // meet this segment slid.
-        let at_far: Vec<_> = joints
-            .iter()
-            .filter(|j| j.end == Some(other(end)) && j.meets != Meets::Fill)
-            .collect();
         let bend = match at_far.as_slice() {
             [j] if j.end_to_end && pins.is_empty() => match j.meets {
                 Meets::Track {

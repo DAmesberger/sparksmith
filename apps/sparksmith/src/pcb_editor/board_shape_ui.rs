@@ -40,14 +40,14 @@ const GLYPH_REACH_PX: f32 = 10.0;
 const CHORD_MM: f64 = 0.02;
 
 /// The loaded board sketch of one revision.
-struct Loaded {
+pub(super) struct Loaded {
     /// When the sketch came to be shown: the opening and revision.
     key: (u64, u64),
     /// The last revision it was found unchanged at.
     seen: (u64, u64),
     /// The sketch and parameters shown.
     shown: (SketchBlob, Vec<FootprintParam>),
-    view: SketchView,
+    pub(super) view: SketchView,
     live: Option<LiveSketch>,
     report: Option<SolveReport>,
     values: Vec<ParamEvaluation>,
@@ -79,6 +79,25 @@ pub(super) struct Draft {
     focus: bool,
 }
 
+/// A board-sketch dimension edited directly over its canvas callout label.
+pub(super) struct DimInlineEdit {
+    pub(super) id: SketchConstraintId,
+    /// When the dimension binds a named board parameter (e.g. `width`),
+    /// editing a numeric value/expression updates that driving parameter directly.
+    pub(super) param: Option<(
+        ParamName,
+        sparksmith_core::library::footprint_source::ParamUnit,
+    )>,
+    original: String,
+    pub(super) text: String,
+    /// Frames left to request focus while opening or after a refusal.
+    fresh: u8,
+    /// True once the user typed or edited, so select-all stops overriding the cursor.
+    owned: bool,
+    pub(super) error: Option<String>,
+    sent: Option<u64>,
+}
+
 /// The Board shape mode's state (editor state, never the document).
 pub(super) struct ShapeMode {
     pub(super) active: bool,
@@ -98,13 +117,15 @@ pub(super) struct ShapeMode {
     dim_text: Option<(SketchConstraintId, String)>,
     /// That text was sent and not refused.
     dim_sent: bool,
+    /// In-place text box over a drawn board-sketch dimension label.
+    pub(super) dim_inline: Option<DimInlineEdit>,
     /// The dimension placed whose value is being typed.
     pub(super) draft: Option<Draft>,
     drag: Option<Drag>,
     /// The opening and the revision of its last change other than fill
     /// copper stored in the background, when the sketch was last looked at.
     document: (u64, u64),
-    loaded: Option<Loaded>,
+    pub(super) loaded: Option<Loaded>,
     /// The host sketch engine (`board_shape::host_evaluator`).
     pub(super) evaluator: Option<&'static dyn BoardShapeEvaluator>,
     /// `board.start_sketch` was sent at this revision: the mode opens once
@@ -137,6 +158,7 @@ impl Default for ShapeMode {
             dimension: None,
             dim_text: None,
             dim_sent: false,
+            dim_inline: None,
             draft: None,
             drag: None,
             document: (0, 0),
@@ -192,6 +214,31 @@ fn field_id(name: Option<&ParamName>) -> egui::Id {
 }
 
 const DIM_FIELD: &str = "board-dimension";
+const DIM_INLINE_FIELD: &str = "board-shape-dim-inline";
+const DIM_INLINE_W: f32 = 128.0;
+
+fn dim_inline_id() -> egui::Id {
+    egui::Id::unique(DIM_INLINE_FIELD)
+}
+
+impl ParamRows {
+    /// Discard any uncommitted or invalid parameter edit state and force a clean
+    /// reload from the document's stored parameters on the next frame (S3-09).
+    pub(super) fn cancel_edit(&mut self) {
+        self.editing = None;
+        self.error = None;
+        self.failed = None;
+        self.refused = None;
+        self.sent = None;
+        self.adding = false;
+        self.add_sent = None;
+        self.new_name.clear();
+        self.new_expr.clear();
+        self.exprs.clear();
+        self.key = None;
+        self.drawn = None;
+    }
+}
 
 impl ShapeMode {
     /// The sketch the drag in progress shows.
@@ -206,11 +253,24 @@ impl ShapeMode {
         self.drag = None;
     }
 
-    /// Esc: the gesture (or the dimension waiting for its value), then the
-    /// selection, then the tool, then the mode.
+    /// Leave Board shape mode cleanly, discarding any uncommitted/invalid edits.
+    pub(super) fn close(&mut self) {
+        self.active = false;
+        self.reset_gesture();
+        self.dim_inline = None;
+        self.dim_text = None;
+        self.dim_sent = false;
+        self.errors.clear();
+        self.params.cancel_edit();
+    }
+
+    /// Esc: inline dimension edit, then the gesture (or the dimension waiting
+    /// for its value), then the selection, then the tool, then the mode.
     /// Returns whether the mode stays open.
     pub(super) fn escape(&mut self) -> bool {
-        if !self.gesture.is_empty() || self.drag.is_some() || self.draft.is_some() {
+        if self.dim_inline.is_some() {
+            self.dim_inline = None;
+        } else if !self.gesture.is_empty() || self.drag.is_some() || self.draft.is_some() {
             self.reset_gesture();
         } else if !self.selection.is_empty() || self.dimension.is_some() {
             self.selection.clear();
@@ -218,13 +278,14 @@ impl ShapeMode {
         } else if self.tool != ShapeTool::Select {
             self.tool = ShapeTool::Select;
         } else {
-            self.active = false;
+            self.close();
         }
         self.active
     }
 
     pub(super) fn arm(&mut self, tool: ShapeTool) {
         self.reset_gesture();
+        self.dim_inline = None;
         self.tool = tool;
         if matches!(tool, ShapeTool::Constrain(_)) {
             self.last_constraint = Some(tool);
@@ -268,6 +329,13 @@ impl ShapeMode {
             .is_some_and(|d| !view.constraints.iter().any(|k| &k.id == d))
         {
             self.dimension = None;
+        }
+        if self
+            .dim_inline
+            .as_ref()
+            .is_some_and(|d| !view.constraints.iter().any(|k| k.id == d.id))
+        {
+            self.dim_inline = None;
         }
         // A dimension whose value was accepted is in this revision:
         // selected. One still typed stays while what it measures does.
@@ -368,6 +436,9 @@ impl PcbEditor {
     pub(super) fn enter_shape(&mut self, engine: &Engine) -> Option<Operation> {
         self.end_route();
         self.cancel_drag();
+        self.shape.params.cancel_edit();
+        self.shape.dim_inline = None;
+        self.shape.errors.clear();
         self.shape.arm(ShapeTool::Select);
         if sketch_of(engine.project()).is_some() {
             self.shape.active = true;
@@ -512,8 +583,7 @@ impl PcbEditor {
             return Some(self.enter_shape(engine));
         }
         if id == "bs-done" {
-            self.shape.active = false;
-            self.shape.reset_gesture();
+            self.shape.close();
             return Some(None);
         }
         if id == shape::CONSTRAINTS_TOOL {
@@ -579,21 +649,32 @@ impl PcbEditor {
         let popup = ui.ctx().any_popup_open();
         let mut operation = None;
         let mut refused = None;
+        self.shape_dim_inline_answered(ui.ctx(), engine);
         // Enter, a double-click on the last point or a right-click ends a
         // spline (Solidcraft's spline tools).
         let mut finish = false;
+        let mut open_inline_dim: Option<SketchConstraintId> = None;
         // Dispatch Board Shape hotkeys whenever no text field or popup is open,
         // even when the pointer rests over the ribbon (matching GUI-5). Esc,
         // Enter and Backspace stay with a focused widget (a parameter row
         // opens its value on Enter, a ribbon button presses), so they act
         // on the sketch only while nothing holds the keyboard; the tools'
         // single-letter keys work beside a focused button.
-        if ui.is_enabled() && !text_focused && !typed && !popup {
+        if ui.is_enabled() && !text_focused && !typed && !popup && self.shape.dim_inline.is_none() {
             let ctx = ui.ctx().clone();
             if crate::keys::pressed(&ctx, "shape.cancel") {
                 self.shape.escape();
             }
-            finish = crate::keys::pressed(&ctx, "shape.finish");
+            if let Some(dim_id) = self.shape.dimension.clone()
+                && matches!(self.shape.tool, ShapeTool::Select | ShapeTool::Dimension)
+                && self.shape.gesture.is_empty()
+                && self.shape.draft.is_none()
+                && crate::keys::pressed(&ctx, "list.activate")
+            {
+                open_inline_dim = Some(dim_id);
+            } else {
+                finish = crate::keys::pressed(&ctx, "shape.finish");
+            }
             let delete = crate::keys::pressed(&ctx, "shape.delete");
             // Backspace (or Delete) takes back the spline's last point.
             if delete && self.shape.tool == ShapeTool::Spline {
@@ -677,9 +758,11 @@ impl PcbEditor {
                 self.shape.reset_gesture();
             }
         }
-        if response.clicked_by(PointerButton::Primary)
+        if (response.clicked_by(PointerButton::Primary)
+            || response.double_clicked_by(PointerButton::Primary))
             && let Some(at) = cursor
         {
+            let double = response.double_clicked_by(PointerButton::Primary);
             let additive = ui.input(|i| i.modifiers.shift || i.modifiers.command);
             let at_pointer = |drawn: &[sketch_glyphs::Placed]| {
                 let at = pointer?;
@@ -695,8 +778,11 @@ impl PcbEditor {
                 if !additive {
                     self.shape.selection.clear();
                 }
-                self.shape.dimension = Some(id);
+                self.shape.dimension = Some(id.clone());
                 self.shape.dim_text = None;
+                if double {
+                    open_inline_dim = Some(id);
+                }
             } else if self.shape.tool == ShapeTool::Select {
                 let pick = glyph
                     .map(SketchRef::Constraint)
@@ -785,6 +871,9 @@ impl PcbEditor {
             .filter(|_| points)
             .and_then(|at| dims::pick(&loaded.view, at, tolerance));
         self.shape.loaded = Some(loaded);
+        if let Some(dim_id) = open_inline_dim {
+            self.open_shape_dim_inline(board, dim_id);
+        }
         if let Some(error) = refused {
             kit::toast::post(
                 ui.ctx(),
@@ -796,6 +885,9 @@ impl PcbEditor {
         let painter = ui.painter().with_clip_rect(surface);
         self.paint_board(&painter, view, project);
         self.paint_sketch(&painter, view, board, cursor, pointer);
+        if let Some(inline_op) = self.shape_dim_inline_field(ui, engine, board) {
+            operation = Some(inline_op);
+        }
         let tool = self.shape.tool;
         let status = self
             .shape
@@ -1206,8 +1298,7 @@ impl PcbEditor {
             })
             .inner;
         if response.done {
-            self.shape.active = false;
-            self.shape.reset_gesture();
+            self.shape.close();
         }
         if response.cancel {
             self.shape.reset_gesture();
@@ -1594,7 +1685,7 @@ impl PcbEditor {
         let document = self.shape.document;
         let rows = &mut self.shape.params;
         let key = self.shape.loaded.as_ref().map(|l| l.key);
-        if rows.key != key {
+        if rows.key != key || rows.exprs.is_empty() {
             rows.key = key;
             let stored: std::collections::BTreeMap<ParamName, String> = board
                 .parameters
@@ -2039,6 +2130,197 @@ impl PcbEditor {
         operation
     }
 
+    /// Open an inline text editor directly over a drawn board-sketch dimension
+    /// label. When the dimension binds a named board parameter (e.g. `width`),
+    /// pre-populates with that parameter's current expression so typing `50` or
+    /// `50 mm` resizes the board directly.
+    pub(super) fn open_shape_dim_inline(&mut self, board: &BoardSketch, id: SketchConstraintId) {
+        let Some(loaded) = &self.shape.loaded else {
+            return;
+        };
+        let Some(shown) = loaded.view.constraints.iter().find(|k| k.id == id) else {
+            return;
+        };
+        let (param, original) = if let Some(param_name) = shown.param.as_deref()
+            && let Some(p) = board.parameters.iter().find(|p| p.name.0 == param_name)
+        {
+            (Some((p.name.clone(), p.unit)), p.expr.0.clone())
+        } else {
+            (None, dims::field_text(shown))
+        };
+        self.shape.dimension = Some(id.clone());
+        self.shape.selection.clear();
+        self.shape.dim_text = None;
+        self.shape.dim_inline = Some(DimInlineEdit {
+            id,
+            param,
+            text: original.clone(),
+            original,
+            fresh: 3,
+            owned: false,
+            error: None,
+            sent: None,
+        });
+    }
+
+    /// Reconcile a committed inline board-sketch dimension edit with the engine.
+    fn shape_dim_inline_answered(&mut self, ctx: &egui::Context, engine: &Engine) {
+        let Some(edit) = self.shape.dim_inline.as_mut() else {
+            return;
+        };
+        let Some(revision) = edit.sent else {
+            return;
+        };
+        if let Some(text) = refusal::claim(ctx, Origin::Field(dim_inline_id())) {
+            edit.error = Some(text);
+            edit.sent = None;
+            edit.fresh = 2;
+            edit.owned = false;
+        } else if !engine.still_at(revision) {
+            self.shape.dim_inline = None;
+        }
+    }
+
+    /// Render the inline text box over the active board-sketch dimension label:
+    /// Enter commits, Esc or click-outside cancels, refusals stay inline.
+    fn shape_dim_inline_field(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Engine,
+        board: &BoardSketch,
+    ) -> Option<Operation> {
+        let edit = self.shape.dim_inline.as_mut()?;
+        if edit.sent.is_some() {
+            return None;
+        }
+        let Some(label) = self
+            .shape
+            .labels
+            .iter()
+            .find(|(id, _)| *id == edit.id)
+            .map(|(_, r)| *r)
+        else {
+            self.shape.dim_inline = None;
+            return None;
+        };
+        let t = Tokens::get();
+        let r = Rect::from_center_size(
+            label.center(),
+            vec2(
+                DIM_INLINE_W.max(label.width() + t.space_8),
+                t.control_height,
+            ),
+        );
+        let mut text = edit.text.clone();
+        let invalid = edit.error.is_some();
+        let hint = if let Some((name, _)) = &edit.param {
+            format!("{} value, e.g. 50 mm", name.0)
+        } else {
+            "number, parameter, or name = expr".to_owned()
+        };
+        let response = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(r).id_salt(dim_inline_id()),
+                |ui| kit::text_field(ui, DIM_INLINE_FIELD, &mut text, &hint, invalid),
+            )
+            .inner;
+        if text != edit.text {
+            edit.error = None;
+        }
+        edit.text = text;
+        let lost = response.lost_focus();
+        if edit.fresh > 0 {
+            edit.fresh -= 1;
+            if !lost {
+                response.request_focus();
+            }
+        }
+        let typed = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        });
+        edit.owned |= response.changed() || (response.has_focus() && typed);
+        if !edit.owned {
+            let n = edit.text.chars().count();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(ui.ctx(), response.id);
+        }
+        if let Some(why) = &edit.error {
+            let painter = ui.painter();
+            let galley = painter.layout(
+                why.clone(),
+                egui::FontId::proportional(t.font_small),
+                t.error,
+                DIM_INLINE_W * 2.5,
+            );
+            let at = Pos2::new(r.left(), r.bottom() + t.space_2);
+            let back = Rect::from_min_size(at, galley.size() + vec2(t.space_8, t.space_4));
+            painter.rect_filled(back, t.radius_sm, t.panel);
+            painter.rect_stroke(
+                back,
+                t.radius_sm,
+                Stroke::new(1.0, t.error),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(at + vec2(t.space_4, t.space_2), galley, t.error);
+        }
+        let (enter, escape) = super::dimensions::field_keys(ui);
+        if escape || (lost && !enter && edit.fresh == 0) {
+            self.shape.dim_inline = None;
+            return None;
+        }
+        if !(lost && enter) {
+            return None;
+        }
+        let trimmed = edit.text.trim();
+        if trimmed == edit.original.trim() {
+            self.shape.dim_inline = None;
+            return None;
+        }
+        // When the dimension binds a named board parameter (e.g. `width`),
+        // typing a value or expression (like `50` or `50 mm`) updates that
+        // driving parameter directly; typing `name = expr` or another existing
+        // parameter name rebinds the dimension instead.
+        let view = self.shape.loaded.as_ref().map(|l| l.view.clone())?;
+        let rebind_other_param = edit.param.as_ref().is_some_and(|(name, _)| {
+            trimmed.contains('=')
+                || (trimmed != name.0 && board.parameters.iter().any(|p| p.name.0 == trimmed))
+        });
+        let result = if let Some((param_name, unit)) = &edit.param
+            && !rebind_other_param
+        {
+            shape::parameter_edit(board, param_name, trimmed, *unit).map(|e| vec![e])
+        } else {
+            shape::dimension_value_edits(board, &view, &edit.id, trimmed)
+        };
+        match result {
+            Ok(edits) => {
+                edit.sent = Some(engine.revision());
+                edit.error = None;
+                refusal::mark(ui.ctx(), Origin::Field(dim_inline_id()));
+                Some(shape::operation(edits))
+            }
+            Err(why) => {
+                edit.error = Some(why);
+                edit.fresh = 2;
+                edit.owned = false;
+                None
+            }
+        }
+    }
+
     fn claim_shape_refusals(&mut self, ctx: &egui::Context) {
         if let Some(text) = refusal::claim(ctx, Origin::Field(egui::Id::unique(DIM_FIELD))) {
             self.shape.dim_sent = false;
@@ -2046,6 +2328,14 @@ impl PcbEditor {
             if let Some(draft) = &mut self.shape.draft {
                 draft.focus = true;
             }
+        }
+        if let Some(edit) = self.shape.dim_inline.as_mut()
+            && let Some(text) = refusal::claim(ctx, Origin::Field(dim_inline_id()))
+        {
+            edit.error = Some(text);
+            edit.sent = None;
+            edit.fresh = 2;
+            edit.owned = false;
         }
         if let Some(row) = self.shape.params.sent.clone()
             && let Some(text) = refusal::claim(ctx, Origin::Field(field_id(row.as_ref())))

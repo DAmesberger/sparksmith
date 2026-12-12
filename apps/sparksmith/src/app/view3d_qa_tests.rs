@@ -5,16 +5,6 @@ use super::ax_harness::{Ax, Fallible};
 use super::*;
 use egui::accesskit::Role;
 
-/// The dropdown on the row labelled `label`.
-fn combo_on(ax: &Ax, label: &str) -> Fallible<super::ax_harness::Node> {
-    let caption = ax.find(Role::Label, label)?;
-    ax.all_prefix(Role::ComboBox, "")
-        .into_iter()
-        .find(|n| (n.center().y - caption.center().y).abs() < 6.0)
-        .cloned()
-        .ok_or_else(|| format!("no {label} dropdown in:\n{}", ax.dump()).into())
-}
-
 /// Scroll the Layers popover (at the 3D view's bottom left) until the
 /// node of `role` named `name` lies inside it, as a person scrolls a long
 /// popover; that node.
@@ -42,12 +32,6 @@ fn reveal(ax: &mut Ax, role: Role, name: &str) -> Fallible<super::ax_harness::No
     Err(format!("{name} never scrolled into the popover").into())
 }
 
-/// The dropdown on the row labelled `label`, scrolled into the popover.
-fn combo_shown(ax: &mut Ax, label: &str) -> Fallible<super::ax_harness::Node> {
-    reveal(ax, Role::Label, label)?;
-    combo_on(ax, label)
-}
-
 /// PCB 3D with its Layers popover open.
 fn layers_open(engine: Engine) -> Fallible<Ax> {
     let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
@@ -64,11 +48,9 @@ fn layers_open(engine: Engine) -> Fallible<Ax> {
     Ok(ax)
 }
 
-/// Beta.2 QA BUG-S4-07: the PDN heatmap's Mode and Power rail dropdowns
-/// inside the 3D Layers popover closed the popover when clicked (both
-/// took egui's one popup slot, and a click on a dropdown's item counted
-/// as outside the popover), so the rail stayed on the first one. Now a
-/// mode and then a later rail are chosen and the popover stays open.
+/// Beta.2 QA BUG-S4-07: the PDN heatmap's Mode and Power rail controls
+/// inside the 3D Layers popover switch mode and power rail directly in one
+/// click without closing the popover or tripping nested popup bugs.
 #[test]
 fn the_pdn_dropdowns_in_the_layers_popover_choose_mode_and_rail() -> Fallible {
     let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
@@ -82,14 +64,9 @@ fn the_pdn_dropdowns_in_the_layers_popover_choose_mode_and_rail() -> Fallible {
         return Err("the showcase needs two power rails for this test".into());
     }
 
-    let mode = combo_shown(&mut ax, "Mode")?;
-    ax.click_at(mode.center());
-    ax.settle();
-    assert!(
-        ax.has(Role::Label, "Mode"),
-        "opening Mode closed the popover"
-    );
-    ax.button("Voltage drop (IR)")?;
+    reveal(&mut ax, Role::Label, "Mode")?;
+    let mode_btn = reveal(&mut ax, Role::Button, "Voltage drop (IR)")?;
+    ax.click_at(mode_btn.center());
     ax.settle();
     assert_eq!(
         ax.app.pdn_heatmap.mode(),
@@ -100,14 +77,9 @@ fn the_pdn_dropdowns_in_the_layers_popover_choose_mode_and_rail() -> Fallible {
         "choosing a mode closed the popover"
     );
 
-    let rail = combo_shown(&mut ax, "Power rail")?;
-    ax.click_at(rail.center());
-    ax.settle();
-    assert!(
-        ax.has(Role::Label, "Power rail"),
-        "opening Power rail closed the popover"
-    );
-    ax.button(&last_name)?;
+    reveal(&mut ax, Role::Label, "Power rail")?;
+    let rail_btn = reveal(&mut ax, Role::Button, &last_name)?;
+    ax.click_at(rail_btn.center());
     ax.settle();
     assert_eq!(ax.app.pdn_heatmap.selected_rail(), Some(last_rail));
     assert!(

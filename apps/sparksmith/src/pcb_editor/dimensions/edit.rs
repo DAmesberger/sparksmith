@@ -16,7 +16,7 @@ use sparksmith_ui::theme::Tokens;
 
 /// Enter and Esc this frame, for a value field over the view: Enter
 /// commits the value typed, Esc drops it.
-pub(super) fn field_keys(ui: &Ui) -> (bool, bool) {
+pub(in crate::pcb_editor) fn field_keys(ui: &Ui) -> (bool, bool) {
     ui.input(|i| {
         (
             i.key_pressed(egui::Key::Enter),

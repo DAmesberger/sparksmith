@@ -1410,3 +1410,27 @@ fn the_component_scopes_say_what_they_list() {
             .all(|(_, l)| l != "Component only")
     );
 }
+
+/// Beta.2 QA S1-10 (P1-9): the Issues ribbon toggle and canvas badge include
+/// blocking errors in other workspaces (e.g. Schematic) so their error count
+/// reconciles with Production check rather than undercounting.
+#[test]
+fn ribbon_toggle_includes_blocking_errors_elsewhere() -> Fallible<()> {
+    let engine = Engine::demo()?;
+    let pcb_report = report(
+        &engine,
+        IssueScope::Area {
+            area: area(Workspace::Pcb),
+        },
+    )?;
+    let elsewhere_blocking: usize = pcb_report.elsewhere.iter().map(|a| a.blocking).sum();
+    let mut surface = Surface::default();
+    let toggle = surface.ribbon_toggle(&engine, Workspace::Pcb);
+    let counts = toggle.counts.ok_or("expected counted ribbon toggle")?;
+    assert_eq!(
+        counts.error,
+        pcb_report.counts.error + elsewhere_blocking,
+        "ribbon Issues badge must include blocking errors from other workspaces"
+    );
+    Ok(())
+}

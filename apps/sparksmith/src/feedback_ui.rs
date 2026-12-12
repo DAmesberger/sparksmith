@@ -30,6 +30,7 @@ use sparksmith_hub_contract::limits::{
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, type_face};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 const MAX_SCREENSHOT_WIDTH: u32 = 1600;
@@ -361,6 +362,13 @@ pub struct FeedbackModal {
     pub submitted: Option<FeedbackIssueReceipt>,
     pending_submit: Option<Receiver<Result<FeedbackIssueReceipt, String>>>,
     pending_zip: Option<Receiver<Result<Option<String>, String>>>,
+    /// Late-arriving window screenshot from `egui::Context::request_screenshot`
+    /// (e.g. slow software Vulkan / Lavapipe readback on Xvfb).
+    pending_screenshot: Option<Receiver<Arc<egui::ColorImage>>>,
+    /// Async image file picker fallback ("Attach image…").
+    pending_attach_image: Option<Receiver<Result<Option<egui::ColorImage>, String>>>,
+    /// Set when the user clicks "Capture screenshot" to request a fresh window capture.
+    recapture_requested: bool,
 }
 
 impl FeedbackModal {
@@ -430,6 +438,63 @@ impl FeedbackModal {
         self.submitted = None;
         self.pending_submit = None;
         self.pending_zip = None;
+        self.pending_screenshot = None;
+        self.pending_attach_image = None;
+        self.recapture_requested = false;
+    }
+
+    /// Attach a still-in-flight screenshot receiver so slow GPU/Lavapipe
+    /// readbacks populate the modal live as soon as the frame arrives.
+    pub fn attach_pending_screenshot(&mut self, rx: Receiver<Arc<egui::ColorImage>>) {
+        if !self.locked_sovereign {
+            self.pending_screenshot = Some(rx);
+        }
+    }
+
+    /// Populate or replace the screenshot directly and enable it for annotation.
+    pub fn set_screenshot(&mut self, image: egui::ColorImage) {
+        if self.locked_sovereign {
+            return;
+        }
+        self.screenshot = Some(FeedbackScreenshot::new(image));
+        self.include_screenshot = true;
+        self.pending_screenshot = None;
+        self.error = None;
+    }
+
+    /// Take a pending "Capture screenshot" request once.
+    pub fn take_recapture_request(&mut self) -> bool {
+        std::mem::take(&mut self.recapture_requested)
+    }
+
+    /// Spawn a background file picker to attach a PNG/JPEG/WebP screenshot.
+    fn start_attach_image(&mut self, ctx: &egui::Context) {
+        if self.locked_sovereign || self.pending_attach_image.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.pending_attach_image = Some(rx);
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file();
+            let result = match picked {
+                None => Ok(None),
+                Some(path) => image::open(&path)
+                    .map(|img| {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        Some(egui::ColorImage::from_rgba_unmultiplied(
+                            size,
+                            rgba.as_raw(),
+                        ))
+                    })
+                    .map_err(|e| format!("Could not read image {}: {e}", path.display())),
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
     }
 
     /// Compute live context-aware attachment recommendations for the current
@@ -730,6 +795,39 @@ impl FeedbackModal {
             }
         }
 
+        if let Some(rx) = &self.pending_screenshot {
+            match rx.try_recv() {
+                Ok(image) => {
+                    self.set_screenshot((*image).clone());
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_screenshot = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(rx) = &self.pending_attach_image {
+            match rx.try_recv() {
+                Ok(Ok(Some(image))) => {
+                    self.pending_attach_image = None;
+                    self.set_screenshot(image);
+                }
+                Ok(Ok(None)) => {
+                    self.pending_attach_image = None;
+                }
+                Ok(Err(why)) => {
+                    self.pending_attach_image = None;
+                    self.error = Some(why);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_attach_image = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         if !self.open {
             return toast;
         }
@@ -742,40 +840,43 @@ impl FeedbackModal {
         let mut copy_markdown = false;
         let mut save_zip = false;
         let mut apply_recs = false;
+        let mut attach_image = false;
 
+        let scroll_max_h = (ctx.content_rect().height() - 260.0).clamp(240.0, 560.0);
         let closed = ui_kit::Window::new(
             egui::Id::unique("app-feedback-issue-modal"),
             "help",
             "Report Issue",
         )
         .show_body(ctx, |ui| {
+            if let Some(receipt) = &self.submitted {
+                kit::status(
+                    ui,
+                    &format!(
+                        "Report {} submitted — thank you!{}",
+                        receipt.id,
+                        if receipt.anonymous {
+                            " (submitted anonymously)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    kit::Tone::Note,
+                );
+                ui.add_space(8.0);
+                kit::actions(ui, |ui| {
+                    if kit::primary(ui, "Done", true).clicked() {
+                        self.open = false;
+                    }
+                });
+                return;
+            }
+
             egui::ScrollArea::vertical()
                 .id_salt("feedback-modal-scroll")
-                .max_height(620.0)
+                .max_height(scroll_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    if let Some(receipt) = &self.submitted {
-                        kit::status(
-                            ui,
-                            &format!(
-                                "Report {} submitted — thank you!{}",
-                                receipt.id,
-                                if receipt.anonymous {
-                                    " (submitted anonymously)"
-                                } else {
-                                    ""
-                                }
-                            ),
-                            kit::Tone::Note,
-                        );
-                        ui.add_space(8.0);
-                        kit::actions(ui, |ui| {
-                            if kit::primary(ui, "Done", true).clicked() {
-                                self.open = false;
-                            }
-                        });
-                        return;
-                    }
 
                     if self.locked_sovereign {
                         kit::warning_row(
@@ -906,7 +1007,35 @@ impl FeedbackModal {
                                 render_screenshot_editor(ui, ctx, shot, &mut self.tool);
                             }
                         } else {
-                            kit::note(ui, "No window screenshot captured for this frame.");
+                            let msg = if self.pending_screenshot.is_some() {
+                                "Capturing window screenshot…"
+                            } else {
+                                "No window screenshot captured yet."
+                            };
+                            kit::note(ui, msg);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui_kit::button(ui, "Capture screenshot", Button::Small)
+                                    .on_hover_text("Hide this dialog briefly and capture the window framebuffer")
+                                    .clicked()
+                                {
+                                    self.recapture_requested = true;
+                                }
+                                let attach_label = if self.pending_attach_image.is_some() {
+                                    "Choosing image…"
+                                } else {
+                                    "Attach image…"
+                                };
+                                if ui_kit::button(
+                                    ui,
+                                    attach_label,
+                                    Button::Enabled(self.pending_attach_image.is_none()),
+                                )
+                                .on_hover_text("Attach a PNG, JPEG, or WebP screenshot from disk")
+                                .clicked()
+                                {
+                                    attach_image = true;
+                                }
+                            });
                         }
 
                         // Redacted AI chat & tool log opt-in.
@@ -996,50 +1125,54 @@ impl FeedbackModal {
                             "Unsigned — anonymous reports are rate-limited per IP. Sign in to Sparksmith Hub for higher limits and follow-up.",
                         );
                     }
-
-                    if let Some(note) = &self.status_note {
-                        ui.add_space(4.0);
-                        kit::status(ui, note, kit::Tone::Note);
-                    }
-                    if let Some(why) = &self.error {
-                        ui.add_space(4.0);
-                        kit::refusal_wrapped(ui, why);
-                    }
-
-                    ui.add_space(8.0);
-                    let ready = !self.submitting
-                        && !self.title.trim().is_empty()
-                        && !self.description.trim().is_empty();
-                    let send_label = if self.submitting {
-                        "Sending…"
-                    } else if signed_in {
-                        "Send Report"
-                    } else {
-                        "Send Anonymously"
-                    };
-                    kit::actions(ui, |ui| {
-                        if kit::primary(ui, send_label, ready).clicked() {
-                            start_submit = true;
-                        }
-                        if ui_kit::button(ui, "Copy Markdown", Button::Normal).clicked() {
-                            copy_markdown = true;
-                        }
-                        let zip_label = if self.saving_zip {
-                            "Saving .zip…"
-                        } else {
-                            "Save Local .zip"
-                        };
-                        if ui_kit::button(ui, zip_label, Button::Enabled(!self.saving_zip))
-                            .clicked()
-                        {
-                            save_zip = true;
-                        }
-                        if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
-                            self.open = false;
-                        }
-                    });
                 });
+
+            // Pinned footer outside the ScrollArea so expanding "Inspect payload…"
+            // never pushes primary actions off-screen (Beta.2 QA P1-11 / P2-7).
+            kit::rule(ui);
+            if let Some(note) = &self.status_note {
+                ui.add_space(4.0);
+                kit::status(ui, note, kit::Tone::Note);
+            }
+            if let Some(why) = &self.error {
+                ui.add_space(4.0);
+                kit::refusal_wrapped(ui, why);
+            }
+            ui.add_space(6.0);
+            let ready = !self.submitting
+                && !self.title.trim().is_empty()
+                && !self.description.trim().is_empty();
+            let send_label = if self.submitting {
+                "Sending…"
+            } else if signed_in {
+                "Send Report"
+            } else {
+                "Send Anonymously"
+            };
+            kit::actions(ui, |ui| {
+                if kit::primary(ui, send_label, ready).clicked() {
+                    start_submit = true;
+                }
+                if ui_kit::button(ui, "Copy Markdown", Button::Normal).clicked() {
+                    copy_markdown = true;
+                }
+                let zip_label = if self.saving_zip {
+                    "Saving .zip…"
+                } else {
+                    "Save Local .zip"
+                };
+                if ui_kit::button(ui, zip_label, Button::Enabled(!self.saving_zip)).clicked() {
+                    save_zip = true;
+                }
+                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                    self.open = false;
+                }
+            });
         });
+
+        if attach_image {
+            self.start_attach_image(ctx);
+        }
 
         if closed {
             self.open = false;
@@ -1542,6 +1675,29 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("NDA / EU Sovereign lock")),
             "expected NDA lock banner: {texts:?}"
+        );
+
+        // 4. Late-arriving screenshot through pending receiver populates live
+        //    even after the modal opened without a screenshot (Beta.2 QA P1-11).
+        let mut late_modal = FeedbackModal::default();
+        let mut ctx_no_shot = sample_context(FeedbackEntryPoint::HelpMenu, false);
+        ctx_no_shot.screenshot = None;
+        late_modal.open(ctx_no_shot);
+        assert!(late_modal.screenshot.is_none());
+        let (tx, rx) = mpsc::channel();
+        late_modal.attach_pending_screenshot(rx);
+        let _ = crate::test_frame::run(&ctx, input(), |_| {
+            let _ = late_modal.show(&ctx, false, "https://hub.sparksmith.io");
+        });
+        assert!(late_modal.screenshot.is_none());
+        let delayed_img = Arc::new(egui::ColorImage::filled([32, 24], egui::Color32::DARK_BLUE));
+        tx.send(delayed_img).map_err(|e| e.to_string())?;
+        let _ = crate::test_frame::run(&ctx, input(), |_| {
+            let _ = late_modal.show(&ctx, false, "https://hub.sparksmith.io");
+        });
+        assert!(
+            late_modal.screenshot.is_some() && late_modal.include_screenshot,
+            "late-arriving screenshot must populate modal live and enable annotation"
         );
         Ok(())
     }

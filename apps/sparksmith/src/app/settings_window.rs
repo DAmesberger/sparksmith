@@ -81,16 +81,34 @@ pub(crate) struct SettingsWindow {
 }
 
 /// Settings › Routing: the learned routing prior (GPU).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RoutingPriorPage {
     pub enabled: bool,
     /// The model folder as typed; empty: the default folder.
     pub folder: String,
+    /// Prior blending strength (`0.0..=1.0`).
+    pub strength: f32,
     /// What the default folder resolves to, for the hint.
     pub default_folder: String,
     /// Whether a model is installed in the folder in use.
     pub installed: bool,
     pub changed: bool,
+    /// Pending async folder picker ("Browse…").
+    pending_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+}
+
+impl Default for RoutingPriorPage {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder: String::new(),
+            strength: 1.0,
+            default_folder: String::new(),
+            installed: false,
+            changed: false,
+            pending_pick: None,
+        }
+    }
 }
 
 /// Settings › Updates: the automatic check and Check now.
@@ -885,6 +903,7 @@ impl super::App {
         let prior = self.sources.routing_prior().clone();
         let default_folder = sparksmith_route_infer::default_model_dir();
         let in_use = prior.folder.clone().or_else(|| default_folder.clone());
+        let pending_pick = self.settings_window.routing_prior.pending_pick.take();
         self.settings_window.routing_prior = super::settings_window::RoutingPriorPage {
             enabled: prior.enabled,
             folder: prior
@@ -892,11 +911,13 @@ impl super::App {
                 .as_ref()
                 .map(|f| f.display().to_string())
                 .unwrap_or_default(),
+            strength: prior.strength.clamp(0.0, 1.0),
             default_folder: default_folder
                 .map(|f| f.display().to_string())
                 .unwrap_or_else(|| "none (no home folder)".into()),
             installed: in_use.is_some_and(|d| d.join("model.json").is_file()),
             changed: false,
+            pending_pick,
         };
         self.libraries_page();
         let updates = self.sources.update_settings();
@@ -1060,11 +1081,13 @@ impl super::App {
             let setting = sparksmith_io::settings::RoutingPriorSetting {
                 enabled: page.enabled,
                 folder: (!folder.is_empty()).then(|| std::path::PathBuf::from(folder)),
+                strength: page.strength.clamp(0.0, 1.0),
             };
             self.autoroute
                 .set_prior(crate::autoroute_worker::PriorConfig {
                     enabled: setting.enabled,
                     folder: setting.folder.clone(),
+                    strength: setting.strength,
                 });
             self.sources.set_routing_prior(setting);
         }
@@ -1483,17 +1506,94 @@ fn units_rows(ui: &mut egui::Ui) {
     kit::note(ui, UNITS_NOTE);
 }
 
-/// The learned routing prior rows: on/off and the model folder.
+/// The learned routing prior rows: on/off with live status pill, strength
+/// slider (0.0–1.0), and model folder with "Browse…" folder picker.
 fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
+    if let Some(rx) = &page.pending_pick {
+        match rx.try_recv() {
+            Ok(Some(dir)) => {
+                page.pending_pick = None;
+                page.folder = dir.display().to_string();
+                page.installed = dir.join("model.json").is_file();
+                page.changed = true;
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                page.pending_pick = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
     page.changed |= super::help_sheet::setting(
         ui,
         "setting/routing_prior.enabled",
         "Learned Routing Prior (GPU)",
-        |ui| kit::check_row(ui, "Learned Routing Prior (GPU)", &mut page.enabled),
+        |ui| {
+            let mut toggled = false;
+            ui.horizontal(|ui| {
+                toggled = ui
+                    .checkbox(&mut page.enabled, "Learned Routing Prior (GPU)")
+                    .changed();
+                let (pill_level, pill_text) = if !page.enabled {
+                    (None, "Off")
+                } else if page.installed {
+                    (Some(kit::severity::Level::Ok), "Model ready")
+                } else {
+                    (Some(kit::severity::Level::Warning), "No model")
+                };
+                kit::status_chip(ui, pill_level, pill_text);
+            });
+            toggled
+        },
     );
-    let folder = kit::text_row(ui, "Model folder", &mut page.folder);
+    page.changed |= kit::slider_row(ui, "Prior strength", &mut page.strength, 0.0..=1.0, |v| {
+        format!("{v:.2}")
+    });
+    page.strength = page.strength.clamp(0.0, 1.0);
+    let mut browse = false;
+    let folder = kit::row(ui, "Model folder", |ui| {
+        let t = sparksmith_ui::theme::Tokens::get();
+        let browse_w = 72.0;
+        let field_w = (ui.available_width() - browse_w - t.space_4).max(40.0);
+        let resp = ui
+            .allocate_ui(egui::vec2(field_w, t.control_height), |ui| {
+                kit::text_field(
+                    ui,
+                    "routing-prior-folder",
+                    &mut page.folder,
+                    &page.default_folder,
+                    false,
+                )
+            })
+            .inner;
+        let picking = page.pending_pick.is_some();
+        if ui_kit::button(ui, "Browse…", ui_kit::Button::Enabled(!picking))
+            .on_hover_text("Choose a folder containing model.json")
+            .clicked()
+        {
+            browse = true;
+        }
+        resp
+    });
     if folder.lost_focus() || (folder.changed() && !folder.has_focus()) {
         page.changed = true;
+    }
+    if browse {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ui.ctx().clone();
+        let start = if page.folder.trim().is_empty() {
+            std::path::PathBuf::from(&page.default_folder)
+        } else {
+            std::path::PathBuf::from(page.folder.trim())
+        };
+        page.pending_pick = Some(rx);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if start.is_dir() {
+                dialog = dialog.set_directory(&start);
+            }
+            let _ = tx.send(dialog.pick_folder());
+            wake.request_repaint();
+        });
     }
     kit::hint(
         ui,

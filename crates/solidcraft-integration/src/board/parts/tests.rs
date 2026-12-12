@@ -166,6 +166,12 @@ fn a_part_dimensioned_to_an_edge_moves_with_the_board() -> Fallible<()> {
     let (p, r, _) = pose(&engine, part)?;
     assert!(close(p, [76.0, p0[1]]), "{p:?}");
     assert_eq!(r, r0);
+    // Shrinking back past the part's previous x (76 > 60) keeps it inside
+    // the right edge at x = 56 rather than flipping it outside to x = 64.
+    edit(&mut engine, vec![set("width", "60 mm")])?;
+    let (p, r, _) = pose(&engine, part)?;
+    assert!(close(p, [56.0, p0[1]]), "shrunk back inside: {p:?}");
+    assert_eq!(r, r0);
     Ok(())
 }
 
@@ -983,6 +989,7 @@ fn parts_solve_timing() -> Fallible<()> {
         }
         let request = PartsRequest {
             board: &board,
+            previous_board: None,
             parts: &parts,
             dimensions: &dims,
             drags: &[],

@@ -1000,6 +1000,137 @@ fn a_part_of_the_wrong_kind_in_a_slot_is_warned_about() -> Fallible {
     Ok(())
 }
 
+/// Beta.2 QA P1-4 & P1-5: when Apply Suggested Values mutates a component's
+/// primary value (e.g. 31.6 kΩ → 52.3 kΩ), any stale bound Part MPN or MPN
+/// property override is cleared so the BOM never carries a conflicting part
+/// number; and changing a blueprint parameter immediately updates Datasheet
+/// Check verdicts.
+#[test]
+fn apply_suggested_values_clears_stale_mpn_and_param_edit_updates_checks() -> Fallible {
+    let mut f = build_ap6320x_buck()?;
+    support::apply(
+        &mut f.engine,
+        Operation::Block(B::MatchBlueprint { id: f.block_id }),
+    )?;
+    // Assign a concrete Part (with MPN) matching the initial 31.6 kΩ R11.
+    let r11_inst = f.engine.project().instance(f.r11).ok_or("r11")?;
+    let comp_ref = r11_inst.component;
+    let binding = crate::ids::BindingRef::new(
+        r11_inst.physical.as_ref().ok_or("r11 physical")?.binding,
+        crate::ids::Revision::FIRST,
+    );
+    let Some(crate::fields::FieldOverride::Assigned(r11_val)) =
+        r11_inst.properties.get(&f.res_field.id).cloned()
+    else {
+        return Err("r11 resistance value".into());
+    };
+    let Outcome::DraftCreated { id: part_id } = support::apply(
+        &mut f.engine,
+        Operation::Library(crate::LibraryCommand::NewDraft {
+            meta: crate::library::DefinitionMeta {
+                name: "RC0603FR-0731K6L".into(),
+                ..crate::library::DefinitionMeta::default()
+            },
+            definition: crate::library::Definition::Part(Box::new(
+                crate::library::PartDefinition {
+                    next_local: 1,
+                    component: comp_ref,
+                    binding,
+                    manufacturer: "Yageo".into(),
+                    mpn: "RC0603FR-0731K6L".into(),
+                    specs: vec![crate::fields::RatedSpec {
+                        field: f.res_field,
+                        value: r11_val,
+                        meaning: crate::fields::SpecMeaning::ExactNominal,
+                    }],
+                    references: Vec::new(),
+                    offers: Vec::new(),
+                    provenance: crate::library::Provenance::default(),
+                    top_mark: None,
+                },
+            )),
+        }),
+    )?
+    else {
+        return Err("expected Part draft".into());
+    };
+    let Outcome::Published { revisions } = support::apply(
+        &mut f.engine,
+        Operation::Library(crate::LibraryCommand::Publish {
+            drafts: vec![part_id],
+            close: true,
+        }),
+    )?
+    else {
+        return Err("expected Published".into());
+    };
+    let part_ref = crate::ids::PartRef::new(revisions[0].id, revisions[0].revision);
+    support::apply(
+        &mut f.engine,
+        Operation::Instance(crate::InstanceCommand::AssignPart {
+            instances: vec![f.r11],
+            part: Some(part_ref),
+        }),
+    )?;
+    assert!(
+        f.engine
+            .project()
+            .instance(f.r11)
+            .ok_or("r11")?
+            .part
+            .is_some(),
+        "R11 should start bound to the 31.6 kΩ Part"
+    );
+
+    // Change v_out from 3.3 V -> 5.0 V: datasheet check verdict must flip
+    // immediately from Ok to Forbid/Require (never stale Pass!).
+    support::apply(
+        &mut f.engine,
+        Operation::Block(B::SetParam {
+            id: f.block_id,
+            name: "v_out".into(),
+            value_si: Some(5.0),
+        }),
+    )?;
+    let block = f.engine.project().block(f.block_id).ok_or("block")?;
+    let eval_before_apply = crate::instances::blocks::evaluate_blueprint(f.engine.project(), block);
+    assert!(
+        eval_before_apply
+            .rules
+            .iter()
+            .any(|r| r.kind != BlueprintVerdictKind::Ok),
+        "datasheet check must fail immediately after param change: {:?}",
+        eval_before_apply.rules
+    );
+
+    // Explicit Apply Suggested Values updates R11 to 52.3 kΩ and MUST clear
+    // the stale 31.6 kΩ bound Part so the BOM doesn't ship a wrong MPN!
+    support::apply(
+        &mut f.engine,
+        Operation::Block(B::ApplySuggestedValues {
+            id: f.block_id,
+            slots: Vec::new(),
+        }),
+    )?;
+    let r11 = f.engine.project().instance(f.r11).ok_or("r11")?;
+    assert!(
+        r11.part.is_none(),
+        "Apply Suggested Values must clear stale bound Part MPN when value changes"
+    );
+    let block_after = f.engine.project().block(f.block_id).ok_or("block")?;
+    let eval_after_apply =
+        crate::instances::blocks::evaluate_blueprint(f.engine.project(), block_after);
+    assert!(
+        eval_after_apply
+            .rules
+            .iter()
+            .all(|r| r.kind == BlueprintVerdictKind::Ok),
+        "datasheet checks must pass after Apply Suggested Values: {:?}",
+        eval_after_apply.rules
+    );
+    Ok(())
+}
+
 #[test]
 fn rhai_blueprint_sandbox_rejects_infinite_loops_eval_imports_and_bad_returns_cleanly() -> Fallible
 {

@@ -100,7 +100,9 @@ impl SheetWork {
 }
 
 struct PendingFeedbackCapture {
-    context: crate::feedback_ui::FeedbackContext,
+    /// Initial modal context, or `None` when recapturing a screenshot for an
+    /// already-initialized modal (preserving title/description).
+    context: Option<crate::feedback_ui::FeedbackContext>,
     rx: std::sync::mpsc::Receiver<Arc<egui::ColorImage>>,
     frames_waited: u8,
 }
@@ -439,6 +441,7 @@ impl App {
             .set_prior(crate::autoroute_worker::PriorConfig {
                 enabled: routing_prior.enabled,
                 folder: routing_prior.folder,
+                strength: routing_prior.strength,
             });
         Ok(app)
     }
@@ -1120,7 +1123,7 @@ impl App {
                                     let r = &plan.report;
                                     let msg = if r.nets_open > 0 || r.open_connections > 0 {
                                         format!(
-                                            "SparkRoute routed {}/{} nets ({} open, {} vias) in {:.1}s — run 'Report Stuck Route…' from Command Palette if stuck",
+                                            "Autoroute finished: {}/{} nets routed ({} open) · {} vias ({:.1}s)",
                                             r.nets_routed,
                                             r.nets_total,
                                             r.nets_open,
@@ -1129,7 +1132,7 @@ impl App {
                                         )
                                     } else {
                                         format!(
-                                            "SparkRoute routed {}/{} nets ({} vias) in {:.1}s",
+                                            "Autoroute finished: {}/{} nets routed · {} vias ({:.1}s)",
                                             r.nets_routed,
                                             r.nets_total,
                                             r.total_vias,
@@ -1138,6 +1141,7 @@ impl App {
                                     };
                                     self.last_autoroute_report = Some(plan.report);
                                     self.say_with(Level::Ok, msg, vec![ToastAction::Undo]);
+                                    ctx.request_repaint();
                                 }
                                 Err(err) => {
                                     self.say(Level::Warning, crate::refusal::shown_error(&err));
@@ -1508,7 +1512,23 @@ impl App {
                     other => other,
                 }
             }
-            request => part_editor::run(&mut self.engine, request),
+            request @ part_editor::Request::Draft(_) => {
+                // Opening a published component creates its working draft quietly
+                // in Messages without popping an intrusive "Draft created" toast
+                // when zero edits were made (Beta.2 QA S1-06).
+                match part_editor::run(&mut self.engine, request) {
+                    Ok(Some(created)) => {
+                        self.messages.push(Level::Info, &created, self.now);
+                        self.clear_error();
+                        return;
+                    }
+                    other => other,
+                }
+            }
+            #[cfg(test)]
+            request @ part_editor::Request::Create(_) => {
+                part_editor::run(&mut self.engine, request)
+            }
         };
         match result {
             Ok(None) => self.clear_error(),
@@ -2258,7 +2278,7 @@ impl App {
             wake.request_repaint();
         });
         self.pending_feedback_capture = Some(PendingFeedbackCapture {
-            context,
+            context: Some(context),
             rx,
             frames_waited: 0,
         });
@@ -2270,13 +2290,30 @@ impl App {
             return;
         };
         if let Ok(image) = pending.rx.try_recv() {
-            pending.context.screenshot = Some((*image).clone());
-            self.feedback_modal.open(pending.context);
+            let shot = (*image).clone();
+            match pending.context {
+                Some(mut context) => {
+                    context.screenshot = Some(shot);
+                    self.feedback_modal.open(context);
+                }
+                None => {
+                    self.feedback_modal.set_screenshot(shot);
+                    self.feedback_modal.open = true;
+                }
+            }
+            ctx.request_repaint();
             return;
         }
-        if pending.frames_waited >= 2 {
-            // Headless / fallback path when no screenshot callback arrives.
-            self.feedback_modal.open(pending.context);
+        // Allow up to 15 frames for slower software Vulkan / Lavapipe readback
+        // before opening the modal, and keep `rx` attached so a late screenshot
+        // still populates the modal live once readback completes.
+        if pending.frames_waited >= 15 {
+            match pending.context {
+                Some(context) => self.feedback_modal.open(context),
+                None => self.feedback_modal.open = true,
+            }
+            self.feedback_modal.attach_pending_screenshot(pending.rx);
+            ctx.request_repaint();
             return;
         }
         pending.frames_waited = pending.frames_waited.saturating_add(1);
@@ -2295,6 +2332,22 @@ impl App {
             || sparksmith_assist::model::keys::account_token_has(&registry_url);
         if let Some(toast) = self.feedback_modal.show(ctx, signed_in, &registry_url) {
             self.say(Level::Ok, toast);
+        }
+        if self.feedback_modal.take_recapture_request() {
+            // Briefly hide the modal so the framebuffer captures the editor behind it.
+            self.feedback_modal.open = false;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+                wake.request_repaint();
+            });
+            self.pending_feedback_capture = Some(PendingFeedbackCapture {
+                context: None,
+                rx,
+                frames_waited: 0,
+            });
+            ctx.request_repaint();
         }
     }
 

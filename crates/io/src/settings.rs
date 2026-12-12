@@ -462,8 +462,16 @@ pub struct ProductionFolder {
     pub folder: PathBuf,
 }
 
+fn default_prior_strength() -> f32 {
+    1.0
+}
+
+fn is_default_prior_strength(v: &f32) -> bool {
+    (*v - 1.0).abs() < 1e-6
+}
+
 /// The learned routing prior (GPU) for SparkRoute.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPriorSetting {
     /// Use the prior when a model is installed (`Auto`); off otherwise.
@@ -473,11 +481,27 @@ pub struct RoutingPriorSetting {
     /// `~/.config/sparksmith/models/routing-prior`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// Prior guidance strength (`0.0..=1.0`, default `1.0`).
+    #[serde(
+        default = "default_prior_strength",
+        skip_serializing_if = "is_default_prior_strength"
+    )]
+    pub strength: f32,
+}
+
+impl Default for RoutingPriorSetting {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder: None,
+            strength: default_prior_strength(),
+        }
+    }
 }
 
 impl RoutingPriorSetting {
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        !self.enabled && self.folder.is_none() && is_default_prior_strength(&self.strength)
     }
 }
 

@@ -47,7 +47,7 @@ fn take(ctx: &egui::Context, registry: &Registry, command: &Command, repeats: bo
         registry,
         command,
         repeats,
-        ctx.egui_wants_keyboard_input(),
+        ctx.egui_wants_keyboard_input() || crate::kit::text_field_recently_interacted(ctx),
     )
 }
 
@@ -169,7 +169,7 @@ pub fn hold_modal(ctx: &egui::Context, own: &[egui::Key], pass: &[&str]) -> bool
 /// focused list): plain keys count unless a text field has the keyboard.
 pub fn pressed_focused(ctx: &egui::Context, id: &str) -> bool {
     let registry = registry(ctx);
-    let typing = ctx.text_edit_focused();
+    let typing = ctx.text_edit_focused() || crate::kit::text_field_recently_interacted(ctx);
     registry
         .get(id)
         .is_some_and(|command| take_while(ctx, &registry, command, true, typing))
@@ -207,7 +207,7 @@ pub fn pressed_tool(ctx: &egui::Context, prefix: &str, name: &str) -> bool {
 /// focus: plain keys count unless a text field has the keyboard.
 pub fn pressed_tool_focused(ctx: &egui::Context, prefix: &str, name: &str) -> bool {
     let registry = registry(ctx);
-    let typing = ctx.text_edit_focused();
+    let typing = ctx.text_edit_focused() || crate::kit::text_field_recently_interacted(ctx);
     registry
         .get_parts(prefix, name)
         .is_some_and(|command| take_while(ctx, &registry, command, true, typing))

@@ -212,6 +212,15 @@ pub fn checked_text_row(
     row(ui, label, |ui| text_field(ui, label, value, hint, invalid))
 }
 
+/// Temp memory key storing the last frame time a text field was clicked or
+/// double-clicked, so single-letter canvas hotkeys never fire while focus is
+/// settling onto a text field (Beta.2 QA P1-12).
+pub fn text_field_recently_interacted(ctx: &egui::Context) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<f64>(egui::Id::unique("sparksmith-text-field-click-time")))
+        .is_some_and(|t| now >= t && (now - t) <= 0.35)
+}
+
 /// The upstream cell editor (monospace text in the control fill).
 pub fn text_field(
     ui: &mut Ui,
@@ -221,7 +230,28 @@ pub fn text_field(
     invalid: bool,
 ) -> Response {
     let id = ui.scope_id().with(("text", id));
+    let was_focused = ui.memory(|m| m.has_focus(id));
     let response = ui_kit::cell_editor(ui, id, value, hint, invalid);
+    if response.clicked() || response.double_clicked() {
+        let now = ui.input(|i| i.time);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("sparksmith-text-field-click-time"), now);
+        });
+        if !response.has_focus() {
+            response.request_focus();
+        }
+        if response.double_clicked() && !was_focused {
+            let n = value.chars().count();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(ui.ctx(), response.id);
+        }
+    }
     let response = named_by_row(ui, response);
     if invalid {
         not_stored(response)

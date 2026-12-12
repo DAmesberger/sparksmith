@@ -43,7 +43,7 @@ const EXAMPLE: &str = concat!(
 
 /// The parts held at their offset from the receptacle, and from the module.
 const BESIDE_J1: [&str; 8] = ["U3", "R4", "R5", "U2", "C1", "C2", "R2", "D1"];
-const BESIDE_U1: [&str; 8] = ["C3", "R1", "C4", "R3", "D2", "SW1", "SW2", "J4"];
+const BESIDE_U1: [&str; 3] = ["C3", "R1", "C4"];
 
 fn ok(session: &mut Session, request: Value) -> Fallible<Value> {
     let reply = session.dispatch(request);
@@ -501,16 +501,26 @@ fn changing_the_driving_parameters_moves_everything_that_follows_them() -> Falli
     };
     assert!(near(now["J1"], [w / 2.0, 3.675]), "{:?}", now["J1"]);
     assert!(near(now["U1"], [w / 2.0, h - 15.0]), "{:?}", now["U1"]);
+    // J2/SW1/D2/R3 track the left edge; J3/J4/SW2 track the right edge.
+    assert!(near(now["J2"], [2.54, 21.0]), "{:?}", now["J2"]);
     assert!(
-        near(now["J2"], [(w - 34.92) / 2.0, 21.0]),
+        near(now["SW1"], [was["SW1"][0], was["SW1"][1] + dy]),
         "{:?}",
-        now["J2"]
+        now["SW1"]
     );
     assert!(
-        near(now["J3"], [w - (w - 34.92) / 2.0, 21.0]),
+        near(now["D2"], [was["D2"][0], was["D2"][1] + dy]),
         "{:?}",
-        now["J3"]
+        now["D2"]
     );
+    assert!(
+        near(now["R3"], [was["R3"][0], was["R3"][1] + dy]),
+        "{:?}",
+        now["R3"]
+    );
+    assert!(near(now["J3"], [w - 2.54, 21.0]), "{:?}", now["J3"]);
+    assert!(near(now["J4"], [w - 2.5, h - 12.0]), "{:?}", now["J4"]);
+    assert!(near(now["SW2"], [w - 7.0, h - 7.0]), "{:?}", now["SW2"]);
     assert!(near(now["FID1"], [w / 2.0 + 14.0, 6.0]));
     assert!(near(now["FID2"], [w / 2.0 - 14.0, 32.0]));
     assert!(near(now["FID3"], [w / 2.0 + 14.0, h - 19.0]));
@@ -691,12 +701,12 @@ fn a_parameter_change_that_breaks_the_design_is_reported() -> Fallible {
         assert!(session.engine().to_file() == before, "{name} = {expr}");
         Ok(())
     };
-    // The header rows closer together than their routed buses allow: the
+    // The header rows pushed inward closer than their routed buses allow: the
     // copper on their pads cannot follow.
     refused(
         &mut session,
-        "header_span",
-        "32.92 mm",
+        "header_inset",
+        "3.54 mm",
         &["Cannot keep connected copper on", "IO5", "board.carry"],
     )?;
     // An inside corner radius larger than the tab stands out.
@@ -719,8 +729,14 @@ fn a_parameter_change_that_breaks_the_design_is_reported() -> Fallible {
         "20 mm",
         &["cannot be satisfied", "board.shape_unsolved"],
     )?;
-    // A board narrower than the header rows are apart.
-    refused(&mut session, "width", "30 mm", &["out of range"])?;
+    // A board narrowed so the ears cannot hold the mounting hole inset turns
+    // the shape inside out.
+    refused(
+        &mut session,
+        "width",
+        "28 mm",
+        &["turn the shape inside out", "board.shape_unsolved"],
+    )?;
 
     // A notch 0.8 mm wider still solves, and reaches the BOOT switch: the
     // production check blocks on the pad it leaves too close to the edge.
