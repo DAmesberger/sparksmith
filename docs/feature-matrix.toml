@@ -11,7 +11,7 @@ walked_core_queries = 53
 walked_automation_verbs = 99
 walked_generators = 26
 walked_finding_domains = 40
-walked_guides = 36
+walked_guides = 46
 walked_media_shots = 17
 
 [[feature]]
@@ -257,8 +257,8 @@ finding_domains = [
     "rule",
 ]
 automation_families = []
-guide_topic = "TODO:guides/pin-mux"
-help_context_id = "panel/pin-mux"
+guide_topic = "guides/pin-mux"
+help_context_id = "guides/pin-mux"
 media_shot = "TODO:pin-mux-solver"
 qa_shard = "shard-1"
 qa_status = "pending"
@@ -356,7 +356,7 @@ finding_domains = [
     "pinout",
 ]
 automation_families = []
-guide_topic = "TODO:guides/pinout-editor"
+guide_topic = "guides/pinout-editor"
 help_context_id = "panel/component"
 media_shot = "datasheet-to-part"
 qa_shard = "shard-2"
@@ -385,7 +385,7 @@ generators = [
 ]
 finding_domains = []
 automation_families = []
-guide_topic = "TODO:guides/generators-ic"
+guide_topic = "guides/generators-ic"
 help_context_id = "panel/component"
 media_shot = "TODO:generators-ic-showcase"
 qa_shard = "shard-2"
@@ -418,7 +418,7 @@ generators = [
 ]
 finding_domains = []
 automation_families = []
-guide_topic = "TODO:guides/generators-connectors"
+guide_topic = "guides/generators-connectors"
 help_context_id = "panel/component"
 media_shot = "TODO:generators-connectors-showcase"
 qa_shard = "shard-2"
@@ -439,7 +439,7 @@ finding_domains = [
     "package",
 ]
 automation_families = []
-guide_topic = "TODO:guides/markings-3d"
+guide_topic = "guides/markings-3d"
 help_context_id = "panel/model-3d"
 media_shot = "visual-3d-review"
 qa_shard = "shard-2"
@@ -548,7 +548,7 @@ panels = []
 generators = []
 finding_domains = []
 automation_families = ["plan"]
-guide_topic = "TODO:guides/floorplan"
+guide_topic = "guides/floorplan"
 help_context_id = "panel/layout"
 media_shot = "floorplan-live"
 qa_shard = "shard-3"
@@ -704,7 +704,7 @@ panels = []
 generators = []
 finding_domains = []
 automation_families = []
-guide_topic = "TODO:guides/autorouter"
+guide_topic = "guides/autorouter"
 help_context_id = "panel/layout"
 media_shot = "guided-build"
 qa_shard = "shard-4"
@@ -857,7 +857,7 @@ panels = []
 generators = []
 finding_domains = []
 automation_families = []
-guide_topic = "TODO:guides/pdn-heatmap"
+guide_topic = "guides/pdn-heatmap"
 help_context_id = "panel/model-3d"
 media_shot = "TODO:pdn-heatmap-3d"
 qa_shard = "shard-4"
@@ -934,7 +934,7 @@ panels = []
 generators = []
 finding_domains = []
 automation_families = ["firmware"]
-guide_topic = "TODO:guides/firmware-export"
+guide_topic = "guides/firmware-export"
 help_context_id = "guides/automation"
 media_shot = "TODO:firmware-pinmap"
 qa_shard = "shard-5"
@@ -954,7 +954,7 @@ panels = []
 generators = []
 finding_domains = ["import"]
 automation_families = ["kicad"]
-guide_topic = "TODO:guides/kicad-import"
+guide_topic = "guides/kicad-import"
 help_context_id = "panel/files"
 media_shot = "kicad-import"
 qa_shard = "shard-5"
