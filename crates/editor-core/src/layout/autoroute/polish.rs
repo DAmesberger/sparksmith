@@ -1483,16 +1483,37 @@ fn try_shortcut_chain(
     for span in (2..=max_span).rev() {
         for i in 0..=(n - 1 - span) {
             let j = i + span;
-            let sub_old = poly_len(&pts[i..=j]);
-            for bridge in [
-                octilinear_bridge(pts[i], pts[j]),
-                octilinear_bridge_alt(pts[i], pts[j]),
-            ] {
+            let sub = &pts[i..=j];
+            let sub_old = poly_len(sub);
+            let old_max_diag = max_diagonal_seg_len(sub);
+            let sub_monotonic_clean = span <= 3
+                && sub.windows(2).all(|w| distance(w[0], w[1]) >= JOG_MM)
+                && sub.windows(3).all(|w| {
+                    unit(w[0], w[1])
+                        .zip(unit(w[1], w[2]))
+                        .is_some_and(|(u1, u2)| dot(u1, u2) > 0.0)
+                });
+            let mut bridges: Vec<Vec<Point>> = Vec::with_capacity(4);
+            if let Some(b) = chamfered_ortho_bridge(pts[i], pts[j], false) {
+                bridges.push(b);
+            }
+            if let Some(b) = chamfered_ortho_bridge(pts[i], pts[j], true) {
+                bridges.push(b);
+            }
+            bridges.push(octilinear_bridge(pts[i], pts[j]));
+            bridges.push(octilinear_bridge_alt(pts[i], pts[j]));
+            for bridge in bridges {
                 if span == 2 && bridge.len() >= 3 {
                     continue;
                 }
+                let new_max_diag = max_diagonal_seg_len(&bridge);
+                // Never degrade a clean monotonic chamfered orthogonal corner
+                // (`H-45°-V` or `V-45°-H`) back into a giant diagonal sweep.
+                if sub_monotonic_clean && new_max_diag > old_max_diag.max(4.5) + 0.5 {
+                    continue;
+                }
                 let sub_new = poly_len(&bridge);
-                let has_short_seg = pts[i..=j]
+                let has_short_seg = sub
                     .windows(2)
                     .any(|w| distance(w[0], w[1]) < (2.5 * chain.width).max(0.8));
                 let fewer_bends = (span >= 4 || (span == 3 && has_short_seg))
@@ -2834,6 +2855,39 @@ fn octilinear_bridge(a: Point, b: Point) -> Vec<Point> {
         [a[0], a[1] + dy.signum() * (ady - adx)]
     };
     vec![a, mid, b]
+}
+
+/// Maximum length (mm) of any diagonal (non-H/V) segment in `pts`.
+fn max_diagonal_seg_len(pts: &[Point]) -> f64 {
+    pts.windows(2)
+        .filter(|w| (w[1][0] - w[0][0]).abs() > 1e-3 && (w[1][1] - w[0][1]).abs() > 1e-3)
+        .map(|w| distance(w[0], w[1]))
+        .fold(0.0_f64, f64::max)
+}
+
+/// Clean 3-segment chamfered orthogonal bridge (`H -> 45° -> V` or `V -> 45° -> H`)
+/// with a 1.5 mm 45° corner chamfer when `min(|dx|, |dy|) > 3.5 mm`, keeping all
+/// legs `>= 0.85 mm` so no micro-jogs are introduced.
+fn chamfered_ortho_bridge(a: Point, b: Point, v_first: bool) -> Option<Vec<Point>> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let adx = dx.abs();
+    let ady = dy.abs();
+    if adx.min(ady) <= 3.5 {
+        return None;
+    }
+    let c = 1.5_f64.min(adx - 0.85).min(ady - 0.85);
+    if c < 0.85 {
+        return None;
+    }
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let (p1, p2) = if v_first {
+        ([a[0], b[1] - sy * c], [a[0] + sx * c, b[1]])
+    } else {
+        ([b[0] - sx * c, a[1]], [b[0], a[1] + sy * c])
+    };
+    Some(vec![a, p1, p2, b])
 }
 
 /// Alternate octilinear 45°/90° bridge from `a` to `b` (45° leg first, then ortho).
