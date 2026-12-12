@@ -220,6 +220,8 @@ pub struct Viewport {
     focus: Vec<u64>,
     /// The follow-the-net look drawn now: on, with a focus.
     fade: Option<Arc<model_scene::Fade>>,
+    /// The exploded view: how far apart the layers are drawn ([`explode`]).
+    explode: explode::Explode,
 }
 
 impl Viewport {
@@ -348,6 +350,7 @@ impl Viewport {
             follow: false,
             focus: Vec::new(),
             fade: None,
+            explode: Default::default(),
         };
         result.fit();
         result
@@ -445,9 +448,21 @@ impl Viewport {
     /// A model of another size (the board made wider) that would leave the
     /// view where the last one was framed in it is fitted again; any other
     /// new model keeps the camera, and nothing else moves it.
-    pub fn set_model(&mut self, mut model: ModelScene) {
-        let board =
-            self.model.is_some() && self.display == sparksmith_core::geometry::Transform3::IDENTITY;
+    pub fn set_model(&mut self, model: ModelScene) {
+        // Kept as built for the exploded view, which is packed from it.
+        self.keep_as_built(&model.geometry, &model.stack);
+        self.install_model(model, true);
+        if self.explodes() {
+            self.start_explode();
+        }
+    }
+
+    /// Show `model` (as built, or the exploded view's packing of it); a
+    /// model of another size is fitted again only when `may_fit`.
+    pub(super) fn install_model(&mut self, mut model: ModelScene, may_fit: bool) {
+        let board = may_fit
+            && self.model.is_some()
+            && self.display == sparksmith_core::geometry::Transform3::IDENTITY;
         let framed = board && self.frames(&self.bounds);
         let before = self.model_bounds;
         if !model.bounds.is_empty() {
@@ -1180,8 +1195,13 @@ impl Viewport {
     }
 
     /// Update or clear the live 3D PDN heatmap overlay without rebuilding any
-    /// board geometry or material streams.
+    /// board geometry or material streams; while the view is exploded it is
+    /// drawn moved with its copper layer.
     pub fn set_pdn_heatmap(&mut self, overlay: Option<PdnHeatmapOverlay>) {
+        self.keep_heatmap(overlay);
+    }
+
+    fn publish_pdn_heatmap(&mut self, overlay: Option<PdnHeatmapOverlay>) {
         if let Ok(mut slot) = self.pdn_heatmap_slot.lock() {
             match overlay {
                 Some(ov) => {
@@ -1237,7 +1257,9 @@ impl Viewport {
         }
         // Received decals may start a repack (`publish_instanced`): look
         // again until it lands.
-        if self.receive_repack() | self.receive_decals() || self.repack.is_some() {
+        if self.receive_repack() | self.receive_decals() | self.receive_explode()
+            || self.repack.is_some()
+        {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -1857,6 +1879,8 @@ fn box_hit(g: &Geometry, origin: Vec3, direction: Vec3) -> bool {
 
 mod decals;
 mod display;
+mod explode;
+pub use explode::EXPLODE_GAP_MM;
 mod follow;
 pub mod nav_cube;
 pub mod pictures;

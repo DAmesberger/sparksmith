@@ -269,6 +269,27 @@ fn native_export_writes_a_new_solidcraft_file_only() -> TestResult {
     Ok(())
 }
 
+/// Beta.2 QA gap: `project.export_native {format: step}` writes the board
+/// as a STEP assembly through Solidcraft's exporter, after the same plan
+/// check; a path of another extension is refused, writing nothing.
+#[test]
+fn native_export_writes_step_when_asked() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.step").display().to_string();
+    let mut session = Session::new(Engine::demo()?);
+    let reply = session.dispatch(json!({"command": "project.export_native",
+        "params": {"path": path, "format": "step"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let bytes = std::fs::read(&path)?;
+    assert!(bytes.starts_with(b"ISO-10303-21;"));
+    let wrong = dir.path().join("other.solidcraft").display().to_string();
+    let refused = session.dispatch(json!({"command": "project.export_native",
+        "params": {"path": wrong, "format": "step"}}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(!std::path::Path::new(&wrong).exists());
+    Ok(())
+}
+
 /// `project.export_native` exports the mechanical tier unless asked for
 /// the full one, and reports the board's bodies checked against the board
 /// plan (A5); the interface tier is refused, writing nothing.

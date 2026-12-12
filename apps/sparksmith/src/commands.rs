@@ -1461,10 +1461,10 @@ fn defaults() -> Vec<Command> {
         )
         .icon("export")
         .keywords("stuck route reproducer anonymized telemetry diagnostics autoroute"),
-        app("file.export", "Export to Solidcraft…", A::Export)
+        app("file.export", "Export 3D model…", A::Export)
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")
-            .keywords("solidcraft 3d model native parametric"),
+            .keywords("solidcraft step stp glb gltf 3d model native parametric export"),
         app(
             "file.export-schematic-pdf",
             "Export schematic PDF…",

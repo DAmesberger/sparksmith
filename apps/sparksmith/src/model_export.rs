@@ -1,6 +1,11 @@
-//! File › Export to SolidCraft…: the tier choice, the export off the UI
-//! thread with its progress and Stop, and what it found (slice A5 of
+//! File › Export 3D model…: the format and tier choice, the export off the
+//! UI thread with its progress and Stop, and what it found (slice A5 of
 //! docs/architecture/board-plan-and-interface.md).
+//!
+//! The format is the native, parametric SolidCraft design (the default),
+//! or for other tools a STEP assembly or a GLB of the meshes (Beta.2 QA:
+//! the board had no STEP or GLB export), each written by Solidcraft's own
+//! exporter from the same exact model and the same fit check.
 //!
 //! The window asks for the tier first: *mechanical* (the laminate, the pads
 //! and the parts; the default, as the founder chose) or *full* (with every
@@ -20,7 +25,7 @@
 //! such a model all the same (`write_anyway` of `project.export_native`).
 use crate::kit::severity::Level;
 use sparksmith_core::Project;
-use sparksmith_solidcraft::export::{self, Report, Tier, Unfit, Watch};
+use sparksmith_solidcraft::export::{self, Format, Report, Tier, Unfit, Watch};
 use sparksmith_ui::ui_kit::{self, Button};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +35,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 const NAMED: usize = 3;
 
 /// The window's title.
-pub(crate) const TITLE: &str = "Export to SolidCraft";
+pub(crate) const TITLE: &str = "Export 3D model";
 /// The choice's and the running export's buttons.
 pub(crate) const EXPORT: &str = "Export…";
 pub(crate) const STOP: &str = "Stop";
@@ -44,6 +49,13 @@ enum Failure {
     Unfit(Box<Report>),
     Other(String),
 }
+
+/// The formats the window offers, as it names them.
+const FORMATS: [(Format, &str); 3] = [
+    (Format::Solidcraft, "SolidCraft design (.solidcraft)"),
+    (Format::Step, "STEP assembly (.step)"),
+    (Format::Glb, "GLB meshes (.glb)"),
+];
 
 /// The tiers the window offers, as it names them.
 const TIERS: [(Tier, &str, &str); 2] = [
@@ -63,6 +75,7 @@ struct Running {
     watch: Arc<Watch>,
     receiver: Receiver<Result<Report, Failure>>,
     path: PathBuf,
+    format: Format,
     /// The document exported.
     project: Arc<Project>,
     /// Seconds (the app's clock) when it started.
@@ -76,6 +89,8 @@ pub(crate) struct ModelExport {
     choosing: Option<Tier>,
     /// The tier of the export whose file is being chosen.
     pub(crate) chosen: Tier,
+    /// The format of that export.
+    pub(crate) format: Format,
     /// Whether that export writes a model whose bodies do not fit the
     /// board; off each time the window opens.
     pub(crate) write_anyway: bool,
@@ -97,6 +112,7 @@ impl ModelExport {
             ctx: ctx.clone(),
             choosing: None,
             chosen: Tier::Mechanical,
+            format: Format::Solidcraft,
             write_anyway: false,
             running: None,
             status: None,
@@ -104,13 +120,10 @@ impl ModelExport {
         }
     }
 
-    /// File › Export to SolidCraft…: open the choice, unless an export runs.
+    /// File › Export 3D model…: open the choice, unless an export runs.
     pub(crate) fn open(&mut self) {
         if self.running.is_some() {
-            self.status = Some((
-                Level::Warning,
-                "An export to SolidCraft is still running".into(),
-            ));
+            self.status = Some((Level::Warning, "A 3D model export is still running".into()));
             return;
         }
         self.choosing = Some(self.chosen);
@@ -148,17 +161,19 @@ impl ModelExport {
     }
 
     /// Export `project` at the chosen tier to `path` on a thread of its own.
-    pub(crate) fn start(&mut self, project: Arc<Project>, path: PathBuf) {
+    pub(crate) fn start(&mut self, project: Arc<Project>, mut path: PathBuf) {
+        // A name typed without its extension gets the format's.
+        if path.extension().is_none() {
+            path.set_extension(self.format.extension());
+        }
         if self.running.is_some() {
-            self.status = Some((
-                Level::Warning,
-                "An export to SolidCraft is still running".into(),
-            ));
+            self.status = Some((Level::Warning, "A 3D model export is still running".into()));
             return;
         }
         let watch = Watch::new();
         let (sender, receiver) = mpsc::channel();
         let tier = self.chosen;
+        let format = self.format;
         let unfit = if self.write_anyway {
             Unfit::Write
         } else {
@@ -175,9 +190,10 @@ impl ModelExport {
                     .to_str()
                     .ok_or_else(|| Failure::Other("The export path must be UTF-8".to_owned()))
                     .and_then(|path| {
-                        export::board(
+                        export::board_as(
                             &thread_project,
                             tier,
+                            format,
                             sparksmith_automation::native_files::new_file(path),
                             &thread_watch,
                             unfit,
@@ -198,6 +214,7 @@ impl ModelExport {
                     watch,
                     receiver,
                     path,
+                    format,
                     project,
                     started: self.now,
                 });
@@ -251,6 +268,7 @@ impl ModelExport {
                 .show_body(ctx, |ui| {
                     super::file_ui::dialog_body(ui, |ui| {
                         crate::kit::value_row(ui, "File", &file);
+                        crate::kit::value_row(ui, "Format", self.format.label());
                         crate::kit::value_row(ui, "Tier", tier_name(self.chosen));
                         if self.write_anyway {
                             crate::kit::value_row(ui, "Bodies that do not fit", "Written anyway");
@@ -284,12 +302,22 @@ impl ModelExport {
             return None;
         }
         let mut tier = self.choosing?;
+        let mut format = self.format;
         let mut anyway = self.write_anyway;
         let mut answer = None;
         let mut cancel = false;
         let closed = ui_kit::Window::new(egui::Id::unique("model-export"), "export", TITLE)
             .show_body(ctx, |ui| {
                 super::file_ui::dialog_body(ui, |ui| {
+                    let formats = FORMATS.map(|(f, label)| (f, label.to_owned()));
+                    crate::kit::choice_row(ui, "Format", &mut format, &formats);
+                    if format != Format::Solidcraft {
+                        crate::kit::note(
+                            ui,
+                            "For other CAD tools and viewers: the same bodies, without the \
+                             parameters and placement relationships the SolidCraft design keeps.",
+                        );
+                    }
                     for (option, label, note) in TIERS {
                         let mut on = tier == option;
                         if crate::kit::check_row(ui, label, &mut on) && on {
@@ -318,6 +346,7 @@ impl ModelExport {
                 });
             });
         self.chosen = tier;
+        self.format = format;
         self.write_anyway = anyway;
         if answer.is_some() || cancel || closed {
             self.choosing = None;
@@ -377,7 +406,7 @@ fn outcome(
         Err(_) if stopped => {
             return (
                 Level::Info,
-                "Export to SolidCraft stopped; nothing was written".into(),
+                "The 3D model export stopped; nothing was written".into(),
             );
         }
         Err(Failure::Unfit(report)) => {
@@ -418,7 +447,11 @@ fn outcome(
     (
         Level::Ok,
         format!(
-            "Exported {path} ({}, {} bodies; all {checked} board bodies as planned){captured}",
+            "Exported {path} ({}{}, {} bodies; all {checked} board bodies as planned){captured}",
+            match running.format {
+                Format::Solidcraft => String::new(),
+                other => format!("{} ", other.label()),
+            },
             tier_name(report.tier).to_lowercase(),
             report.bodies
         ),

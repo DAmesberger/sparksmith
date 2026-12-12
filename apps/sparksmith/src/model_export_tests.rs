@@ -1,4 +1,4 @@
-//! Export to SolidCraft in headless egui frames: the tier choice, an
+//! Export 3D model in headless egui frames: the tier choice, an
 //! export running off the UI thread with its progress, Stop, and the
 //! result's message.
 use super::*;
@@ -169,7 +169,7 @@ fn stop_ends_the_export_and_writes_nothing() -> Fallible {
     h.export.wait(&project);
     let (level, message) = h.export.take_status().ok_or("a result")?;
     assert_eq!(level, Level::Info, "{message}");
-    assert_eq!(message, "Export to SolidCraft stopped; nothing was written");
+    assert_eq!(message, "The 3D model export stopped; nothing was written");
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
     Ok(())
 }
@@ -226,6 +226,7 @@ fn a_differing_body_is_named_in_the_message() -> Fallible {
         watch: Watch::new(),
         receiver,
         path: PathBuf::from("/x/board.solidcraft"),
+        format: Format::Solidcraft,
         project: Arc::clone(&h.project),
         started: 0.0,
     };
@@ -307,6 +308,7 @@ fn a_refused_export_names_the_body_and_the_option() -> Fallible {
         watch: Watch::new(),
         receiver,
         path: PathBuf::from("/x/board.solidcraft"),
+        format: Format::Solidcraft,
         project: Arc::clone(&h.project),
         started: 0.0,
     };
@@ -328,5 +330,50 @@ fn a_refused_export_names_the_body_and_the_option() -> Fallible {
             track.id
         )
     );
+    Ok(())
+}
+
+/// Beta.2 QA gap: the board had no STEP or GLB export, only SolidCraft.
+/// The window's Format writes the same checked model as a STEP assembly
+/// or a GLB through Solidcraft's exporter, each a real file of its kind.
+#[test]
+fn the_board_exports_as_step_and_glb() -> Fallible {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let mut h = Harness::new()?;
+    let dir = tempfile::tempdir()?;
+    for (format, name, magic) in [
+        (Format::Step, "board.step", &b"ISO-10303-21;"[..]),
+        (Format::Glb, "board.glb", &b"glTF"[..]),
+    ] {
+        let path = dir.path().join(name);
+        h.export.format = format;
+        h.export.chosen = Tier::Mechanical;
+        h.export.start(Arc::clone(&h.project), path.clone());
+        let project = Arc::clone(&h.project);
+        h.export.wait(&project);
+        let (level, message) = h.export.take_status().ok_or("a result")?;
+        assert_eq!(level, Level::Ok, "{message}");
+        assert!(
+            message.contains(&format!("({} mechanical, ", format.label())),
+            "{message}"
+        );
+        let bytes = std::fs::read(&path)?;
+        assert!(
+            bytes.starts_with(magic),
+            "{name} starts {:?}",
+            &bytes[..bytes.len().min(16)]
+        );
+        assert!(bytes.len() > 1000, "{name} is {} bytes", bytes.len());
+    }
+    // A path of another format's extension is refused, writing nothing.
+    let wrong = dir.path().join("board.solidcraft");
+    h.export.format = Format::Step;
+    h.export.start(Arc::clone(&h.project), wrong.clone());
+    let project = Arc::clone(&h.project);
+    h.export.wait(&project);
+    let (level, message) = h.export.take_status().ok_or("a result")?;
+    assert_eq!(level, Level::Error, "{message}");
+    assert!(message.contains(".step"), "{message}");
+    assert!(!wrong.exists());
     Ok(())
 }

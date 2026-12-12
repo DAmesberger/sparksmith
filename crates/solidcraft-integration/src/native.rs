@@ -1195,6 +1195,24 @@ impl Native {
         })
     }
 
+    /// Write the design to a new exchange file at `path` with Solidcraft's
+    /// `file.export` in `format` (`step`: an assembly of the parts' own
+    /// designs and the board's bodies; `glb`: their meshes). Counted on the
+    /// export's watch like every command.
+    pub(crate) fn export_exchange(&mut self, path: &str, format: &str) -> Result<()> {
+        if path.len() > 4095
+            || Path::new(path)
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case(format))
+        {
+            return Err(Error::Invalid(format!(
+                "use a .{format} path shorter than 4096 bytes"
+            )));
+        }
+        self.call("file.export", json!({"path": path, "format": format}))
+            .map(|_| ())
+    }
+
     /// Escape hatch for commands without a typed builder yet (test fixtures).
     pub(crate) fn call(&mut self, command: &str, params: Value) -> Result<Value> {
         if self

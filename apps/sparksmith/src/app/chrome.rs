@@ -848,10 +848,12 @@ impl App {
                 placement: self.pcb.selected_instance(),
                 track: self.pcb.selected_track(),
                 block: self.pcb.selected_block(),
+                fill: self.pcb.selected_fill(),
                 net: self.pcb.highlighted_net(),
                 board: self.pcb.selected_instance().is_none()
                     && self.pcb.selected_track().is_none()
-                    && self.pcb.selected_block().is_none(),
+                    && self.pcb.selected_block().is_none()
+                    && self.pcb.selected_fill().is_none(),
                 ..Default::default()
             },
         }
@@ -908,6 +910,11 @@ impl App {
                     .find(|t| t.id == id)
                     .map(|t| t.net);
                 self.pcb.set_selection(None, Some(id), net);
+            }
+            Pick::Fill(id) => {
+                self.workspace = Workspace::Pcb;
+                let net = self.engine.project().fill(id).and_then(|f| f.net);
+                self.pcb.select_fill(id, net);
             }
             Pick::Block(id) => {
                 if self.workspace == Workspace::Schematic {
@@ -1079,6 +1086,7 @@ impl App {
             let pdn_rails = crate::pdn_heatmap::discover_power_rails(project);
             let mut pdn_mode = self.pdn_heatmap.mode();
             let mut pdn_rail = self.pdn_heatmap.selected_rail();
+            let mut explode = self.scene.viewport.explode();
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
@@ -1087,6 +1095,7 @@ impl App {
                 Some(&mut plan_overlays),
                 &mut follow,
                 &follow_label,
+                &mut explode,
                 Some(crate::layer_view::PdnPopoverControls {
                     mode: &mut pdn_mode,
                     selected_rail: &mut pdn_rail,
@@ -1097,6 +1106,7 @@ impl App {
                 self.scene.viewport.set_layers(view.clone());
                 self.pcb.set_layer_view(view);
             }
+            self.scene.viewport.set_explode(explode);
             self.pdn_heatmap.set_mode(pdn_mode);
             self.pdn_heatmap.set_rail(pdn_rail);
             self.pcb.set_pdn_mode_mirror(self.pdn_heatmap.mode());

@@ -225,6 +225,11 @@ pub(super) fn without_vertex(outline: &Outline, i: usize) -> Option<Outline> {
 }
 
 impl PcbEditor {
+    /// The selected fill, if any.
+    pub fn selected_fill(&self) -> Option<Id> {
+        self.fill
+    }
+
     /// Select fill `id` and light its net, as a 2D or 3D pick does.
     pub fn select_fill(&mut self, id: Id, net: Option<Id>) {
         self.set_selection(None, None, net);

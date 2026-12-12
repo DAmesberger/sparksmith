@@ -64,7 +64,7 @@ const USAGE: &str = concat!(
                                    from the fab profile library (else the default)
   parts NEW_FILE.sparksmith          write a synthetic catalog of 24 invented EX- parts
   sample-library NEW_DIR [NAME]    write the synthetic catalog as a library folder
-  export FILE.sparksmith NEW_FILE.solidcraft [--tier mechanical|full] [--write-anyway]
+  export FILE.sparksmith NEW_FILE.solidcraft|.step|.glb [--tier mechanical|full] [--write-anyway]
                                    export the board as a native Solidcraft model:
                                    laminate, pads and parts (the default), or with
                                    every copper body; its bodies are checked
@@ -431,11 +431,23 @@ fn run() -> Result<()> {
                     }
                 }
             }
+            // The new file's extension names its format.
+            let format = match std::path::Path::new(target)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("step") => "step",
+                Some("glb") => "glb",
+                _ => "solidcraft",
+            };
             let mut session = open(Some(source))?;
             print(&execute(
                 &mut session,
                 json!({"command": "project.export_native",
-                       "params": {"path": target, "tier": tier, "write_anyway": write_anyway}}),
+                       "params": {"path": target, "tier": tier, "format": format,
+                                  "write_anyway": write_anyway}}),
             )?)
         }
         [command, source, target, rest @ ..] if command == "export-schematic-pdf" => {

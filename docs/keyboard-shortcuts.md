@@ -46,7 +46,7 @@ On macOS the menu bar (`native_menu.rs`, built with muda as in Solidcraft) repla
 | Menu | Items |
 |---|---|
 | Sparksmith | About · Settings… ⌘, · Services · Hide, Hide Others, Show All · Quit ⌘Q |
-| File | New Project ⌘N · Open… ⌘O · Save ⌘S · Save As… ⇧⌘S · Export to Solidcraft… ⇧⌘E · Export Schematic PDF… · Library Sources… · Close Window ⌘W |
+| File | New Project ⌘N · Open… ⌘O · Save ⌘S · Save As… ⇧⌘S · Export 3D model… ⇧⌘E · Export Schematic PDF… · Library Sources… · Close Window ⌘W |
 | Edit | Undo ⌘Z · Redo ⇧⌘Z · Cut ⌘X · Copy ⌘C · Paste ⌘V · Delete · Select All ⌘A |
 | View | Component ⌘1 · Schematic ⌘2 · PCB ⌘3 · Switch Layout and 3D · Fit View · Show/Hide Browser ⌘B · Show/Hide Issues ⇧⌘I · Show/Hide Assistant ⇧⌘A · Command Palette… ⌘P |
 | Window | Minimize, Zoom, Enter Full Screen · Messages… ⇧⌘M · Bring All to Front |

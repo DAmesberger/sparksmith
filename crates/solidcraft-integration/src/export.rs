@@ -46,6 +46,45 @@ pub const MAX_REPORTED: usize = 200;
 /// Differing bodies a refusal's message names; the rest are counted.
 pub const NAMED_IN_REFUSAL: usize = 5;
 
+/// The file an export writes. The model is the same exact build, checked
+/// against the board plan the same way, whatever the format.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    /// The native, parametric `.solidcraft` design.
+    #[default]
+    Solidcraft,
+    /// A STEP (ISO 10303-21) assembly written by Solidcraft's exporter:
+    /// the board's bodies and each part as a component. Exchange only:
+    /// it keeps no parameters.
+    Step,
+    /// A binary glTF (`.glb`) of the same bodies' meshes, for viewers and
+    /// renderers. Exchange only.
+    Glb,
+}
+
+impl Format {
+    /// The extension of the file the format writes, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Solidcraft => "solidcraft",
+            Self::Step => "step",
+            Self::Glb => "glb",
+        }
+    }
+
+    /// How the format reads in the window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solidcraft => "SolidCraft",
+            Self::Step => "STEP",
+            Self::Glb => "GLB",
+        }
+    }
+}
+
 /// What an export does with a model that does not fit the board plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unfit {
@@ -481,7 +520,22 @@ pub fn board(
     watch: &Arc<Watch>,
     unfit: Unfit,
 ) -> Result<Report> {
-    let result = board_inner(project, tier, output, watch, unfit);
+    board_as(project, tier, Format::Solidcraft, output, watch, unfit)
+}
+
+/// [`board`] written as `format`: the same build and fit check, then the
+/// native file, or a STEP or GLB file through Solidcraft's exporter
+/// (Beta.2 QA: the board had no STEP or GLB export). The output's
+/// extension must be the format's.
+pub fn board_as(
+    project: &Project,
+    tier: Tier,
+    format: Format,
+    output: crate::native::files::NewFile<'_>,
+    watch: &Arc<Watch>,
+    unfit: Unfit,
+) -> Result<Report> {
+    let result = board_inner(project, tier, format, output, watch, unfit);
     watch.finish();
     result
 }
@@ -489,15 +543,24 @@ pub fn board(
 fn board_inner(
     project: &Project,
     tier: Tier,
+    format: Format,
     output: crate::native::files::NewFile<'_>,
     watch: &Arc<Watch>,
     unfit: Unfit,
 ) -> Result<Report> {
-    crate::native::validate_path(output.path())?;
+    let extension = format.extension();
+    let named = Path::new(output.path())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+    if output.path().len() > 4095 || !named {
+        return Err(Error::Invalid(format!(
+            "use a .{extension} path shorter than 4096 bytes"
+        )));
+    }
     if Path::new(output.path()).try_exists()? {
-        return Err(Error::Invalid(
-            "output exists; choose a new .solidcraft filename".into(),
-        ));
+        return Err(Error::Invalid(format!(
+            "output exists; choose a new .{extension} filename"
+        )));
     }
     let board = section(project, tier).ok_or_else(|| {
         Error::Invalid(
@@ -514,11 +577,19 @@ fn board_inner(
     }
     watch.enter(Stage::Building)?;
     let started = clock();
-    let model = project::build_watched(&board, Arc::clone(watch))?;
+    let mut model = project::build_watched(&board, Arc::clone(watch))?;
     let build = since(started);
     watch.enter(Stage::Checking)?;
     let plan = plan::of(&board)?;
-    write(&board, &plan, &model, tier, output, watch, (build, unfit))
+    write(
+        &board,
+        &plan,
+        &mut model,
+        (tier, format),
+        output,
+        watch,
+        (build, unfit),
+    )
 }
 
 /// Check `model` against `plan`, the plan of `board` (the board it was
@@ -527,8 +598,8 @@ fn board_inner(
 fn write(
     board: &Project,
     plan: &plan::BoardPlan,
-    model: &NativeModel,
-    tier: Tier,
+    model: &mut NativeModel,
+    (tier, format): (Tier, Format),
     output: crate::native::files::NewFile<'_>,
     watch: &Watch,
     (build, unfit): (Option<f64>, Unfit),
@@ -549,7 +620,10 @@ fn write(
     )?;
     watch.enter(Stage::Saving)?;
     let started = clock();
-    save_whole(model, output, watch)?;
+    match format {
+        Format::Solidcraft => save_whole(model, output, watch)?,
+        Format::Step | Format::Glb => save_exchange(model, format, output, watch)?,
+    }
     let save = since(started);
     let bodies = model.native_geometry()?.len();
     Ok(report(
@@ -620,6 +694,24 @@ fn save_whole(
         })
     };
     model.save(crate::native::files::NewFile::new(output.path(), &writer))
+}
+
+/// Have the host publish `model` written as the exchange `format` by
+/// Solidcraft's exporter, once it is written whole and the export was not
+/// cancelled meanwhile. The host owns staging and cleanup.
+fn save_exchange(
+    model: &mut NativeModel,
+    format: Format,
+    output: crate::native::files::NewFile<'_>,
+    watch: &Watch,
+) -> Result<()> {
+    output.writer.write_new(output.path(), &mut |staged| {
+        model.export_exchange(staged, format.extension())?;
+        if watch.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -298,6 +298,7 @@ pub fn button(
     plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
     follow: &mut bool,
     follow_label: &str,
+    explode: &mut f32,
     mut pdn: Option<PdnPopoverControls<'_>>,
     canvas: egui::Rect,
 ) -> bool {
@@ -309,7 +310,7 @@ pub fn button(
     let pdn_active = pdn
         .as_ref()
         .is_some_and(|p| *p.mode != crate::pdn_heatmap::PdnOverlayMode::Off);
-    if view.hides_any() || *follow || any_plan || pdn_active {
+    if view.hides_any() || *follow || any_plan || pdn_active || *explode > 0.0 {
         ui.painter().rect_stroke(
             response.rect,
             t.radius_sm,
@@ -319,13 +320,56 @@ pub fn button(
     }
     let mut changed = false;
     let (anchor, max_height) = popover_place(canvas);
-    Container::new(ui.ctx(), Surface::Popup)
+    // The popover keeps its own open state rather than egui's one shared
+    // popup slot: its Mode and Power rail dropdowns open popups of their
+    // own, which would take that slot and close the popover, and a click
+    // on a dropdown's item lands outside the popover (Beta.2 QA BUG-S4-07).
+    let ctx = ui.ctx().clone();
+    let open_id = response.id.with("layer-popover-open");
+    let rect_id = response.id.with("layer-popover-rect");
+    // Open as the last frame left it; a popover not drawn last frame (the
+    // view was left meanwhile) is closed.
+    let pass = ctx.cumulative_pass_nr();
+    let was_open = ctx
+        .data(|d| d.get_temp::<(bool, u64)>(open_id))
+        .is_some_and(|(open, at)| open && at.saturating_add(1) >= pass);
+    // Another popup in egui's slot at the start of the frame is one of the
+    // popover's dropdowns: this frame's click or Esc is that dropdown's.
+    let nested = was_open && ctx.any_popup_open() && !egui::Popup::is_id_open(&ctx, open_id);
+    let last_rect = ctx.data(|d| d.get_temp::<egui::Rect>(rect_id));
+    let (click_at, escape) = ctx.input(|i| {
+        let click = i
+            .pointer
+            .any_click()
+            .then(|| i.pointer.interact_pos())
+            .flatten();
+        (click, i.key_pressed(egui::Key::Escape))
+    });
+    let mut open = was_open;
+    if response.clicked() {
+        open = !was_open;
+    } else if was_open && !nested {
+        let outside = click_at.is_some_and(|at| last_rect.is_none_or(|r| !r.contains(at)));
+        if outside || escape {
+            open = false;
+        }
+    }
+    eprintln!("DBG pass={pass} was={was_open} nested={nested} click={click_at:?} rect={last_rect:?} esc={escape} btn={} open={open} any={}", response.clicked(), ctx.any_popup_open());
+    ctx.data_mut(|d| d.insert_temp(open_id, (open, pass)));
+    // While no dropdown holds egui's popup slot the popover holds it, so
+    // the window's keys and the view's gestures still see a popup open.
+    if open && !nested {
+        egui::Popup::open_id(&ctx, open_id);
+    } else if !open && egui::Popup::is_id_open(&ctx, open_id) {
+        egui::Popup::close_id(&ctx, open_id);
+    }
+    let shown = Container::new(ui.ctx(), Surface::Popup)
         .menu(&response)
+        .open(open)
         .anchor(anchor)
         .align(egui::RectAlign::TOP_START)
         .align_alternatives(&[])
         .gap(0.0)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             egui::ScrollArea::vertical()
                 .id_salt("layer-popover")
@@ -334,6 +378,7 @@ pub fn button(
                     crate::kit::form(ui, |ui| {
                         ui.set_width(POPOVER_WIDTH);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
+                        explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
                         if let Some(pdn_controls) = pdn.as_mut() {
                             pdn_heatmap_rows(ui, pdn_controls);
@@ -341,6 +386,12 @@ pub fn button(
                     });
                 });
         });
+    match shown {
+        Some(shown) => ctx.data_mut(|d| {
+            d.insert_temp(rect_id, shown.response.rect);
+        }),
+        None => ctx.data_mut(|d| d.remove::<egui::Rect>(rect_id)),
+    }
     changed
 }
 
@@ -357,6 +408,23 @@ fn popover_place(canvas: egui::Rect) -> (egui::Rect, f32) {
     let padding = 4.0 * t.space_8;
     let height = (bottom - canvas.top() - margin - padding).max(t.control_height);
     (egui::Rect::from_min_max(corner, corner), height)
+}
+
+/// The popover's Explode slider: how far apart the layers are drawn,
+/// from flat (0) to [`crate::viewport::EXPLODE_GAP_MM`] between
+/// neighbouring layers (1). Beta.2 QA BUG-S4-06: the stack peeled only by
+/// its checks. A view setting, as the layer toggles are: it moves the
+/// cached meshes and never rebuilds the model.
+fn explode_row(ui: &mut Ui, explode: &mut f32) -> bool {
+    let changed = crate::kit::slider_row(ui, "Explode", explode, 0.0..=1.0, |v| {
+        if v <= 0.0 {
+            "Off".to_owned()
+        } else {
+            format!("{:.1} mm", v * crate::viewport::EXPLODE_GAP_MM)
+        }
+    });
+    *explode = explode.clamp(0.0, 1.0);
+    changed
 }
 
 /// The popover's View caption and the follow-the-net check. Returns
@@ -927,6 +995,7 @@ mod tests {
                     None,
                     &mut follow,
                     "Follow",
+                    &mut 0.0,
                     None,
                     canvas,
                 );
