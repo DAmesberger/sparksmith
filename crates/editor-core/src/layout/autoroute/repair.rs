@@ -327,7 +327,7 @@ fn solve_local_window_cancellable(
     // so Stage A and Stage B realize cleanly into the freed window.
     let window_net_ids: Vec<Id> = window.nets.iter().map(|n| n.net).collect();
     let mut base_project = work.clone();
-    let _ = unroute::apply(
+    let _ = unroute::apply_preserving_stitching(
         &mut base_project,
         &UnrouteRequest {
             nets: window_net_ids.clone(),
@@ -566,7 +566,7 @@ fn extract_window(
     // generate top-K diverse corridors per net and measure exact portal specs!
     let mut clean_proj = project.clone();
     let w_ids: Vec<Id> = window_nets.iter().map(|n| n.net).collect();
-    let _ = unroute::apply(
+    let _ = unroute::apply_preserving_stitching(
         &mut clean_proj,
         &UnrouteRequest {
             nets: w_ids,

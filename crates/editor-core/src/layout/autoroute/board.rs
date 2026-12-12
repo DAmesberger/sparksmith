@@ -275,14 +275,35 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     });
     check_cancel(0, total_nets_count, 0, 0)?;
 
-    // Optional fresh rip-up of unlocked copper on targeted nets before routing.
+    // Optional fresh rip-up of unlocked copper on targeted nets before routing,
+    // preserving standalone plane-to-plane stitching vias (e.g. perimeter GND
+    // stitching rings on 2L/4L boards).
     if brief.rip_up_existing {
         let req = UnrouteRequest {
             nets: brief.nets.clone(),
             all: brief.nets.is_empty(),
             ..Default::default()
         };
-        let _ = unroute::apply(&mut work, &req);
+        let _ = unroute::apply_preserving_stitching(&mut work, &req);
+    }
+
+    // Stash standalone plane-to-plane stitching vias on outer-only drawn-pour
+    // nets (e.g. 2L perimeter GND stitching rings) while routing so stale pours
+    // during Stages 1-4 never generate point-to-point tracks out to perimeter
+    // stitching vias; restore every DRC-clean stitching via before Stage 5 refill.
+    let stashed_stitch_vias: Vec<crate::model::Via> = work
+        .vias
+        .iter()
+        .filter(|v| {
+            !v.locked
+                && own_plane_layers(&work, v.net).is_empty()
+                && unroute::is_plane_stitching_via(&work, v)
+        })
+        .cloned()
+        .collect();
+    if !stashed_stitch_vias.is_empty() {
+        let stash_ids: BTreeSet<Id> = stashed_stitch_vias.iter().map(|v| v.id).collect();
+        work.vias.retain(|v| !stash_ids.contains(&v.id));
     }
 
     let mut blockers: BTreeMap<Id, (Option<String>, Vec<CutReport>)> = BTreeMap::new();
@@ -1058,7 +1079,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             }
             ripup_trials += 1;
             let mut trial = work.clone();
-            let _ = unroute::apply(
+            let _ = unroute::apply_preserving_stitching(
                 &mut trial,
                 &UnrouteRequest {
                     nets: victim_nets.clone(),
@@ -1198,7 +1219,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             ripup_trials += 1;
 
             let mut trial = work.clone();
-            let _ = unroute::apply(
+            let _ = unroute::apply_preserving_stitching(
                 &mut trial,
                 &UnrouteRequest {
                     nets: victim_nets.clone(),
@@ -1455,7 +1476,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
             let mut trial = work.clone();
             if !seed.is_empty() {
-                let _ = unroute::apply(
+                let _ = unroute::apply_preserving_stitching(
                     &mut trial,
                     &UnrouteRequest {
                         nets: seed.clone(),
@@ -1584,14 +1605,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         });
         victims.truncate(MAX_IMPROVEMENT_VICTIMS);
         let open_now = count_total_open(&work, &scope);
-        // Smallest rip first: one victim, then two, then three.
-        for k in 1..=victims.len() {
+        // Smallest rip first: try 0 victims first (reroute only `net` itself),
+        // then 1, 2, 3 victims.
+        for k in 0..=victims.len() {
             check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
             let used = &victims[..k];
             let mut ripped = used.to_vec();
             ripped.insert(0, net);
             let mut trial = work.clone();
-            let _ = unroute::apply(
+            let _ = unroute::apply_preserving_stitching(
                 &mut trial,
                 &UnrouteRequest {
                     nets: ripped.clone(),
@@ -1651,6 +1673,22 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         hooks.cancel,
     );
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+
+    // Restore any stashed 2L outer-pour standalone stitching vias that remain
+    // DRC-clean after routing, right before Stage 5 pour refill joins them.
+    if !stashed_stitch_vias.is_empty() {
+        let anchor = super::connect::drc_defect_counts(&work);
+        for sv in stashed_stitch_vias {
+            if work.vias.iter().any(|v| v.id == sv.id) {
+                continue;
+            }
+            let mut trial = work.clone();
+            trial.vias.push(sv);
+            if !super::connect::adds_drc_defect(&anchor, &trial) {
+                work = trial;
+            }
+        }
+    }
 
     // Stage 5: Optional pour refill on the candidate so connectivity and
     // findings reflect fresh power/ground planes, followed by stitching any
@@ -1979,7 +2017,7 @@ fn plane_fallback_route_net(
                 };
                 victims.push(victim);
                 queue.push(victim);
-                let _ = unroute::apply(
+                let _ = unroute::apply_preserving_stitching(
                     work,
                     &UnrouteRequest {
                         nets: vec![victim],
@@ -2398,7 +2436,10 @@ fn ripup_improvement_candidates(
                 }
             }
         }
-        if blockers.is_empty()
+        let open_space_short_hop = hops
+            .iter()
+            .any(|&(a, b, _)| crate::geometry::distance(a, b) <= 3.5);
+        if (blockers.is_empty() && !open_space_short_hop)
             || blockers.len() > MAX_IMPROVEMENT_VICTIMS
             || !blockers.iter().all(|&b| eligible(b))
         {

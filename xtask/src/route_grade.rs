@@ -361,8 +361,16 @@ pub struct AutorouteSummary {
 
 fn strip_and_reroute(original: &Project) -> Result<(Project, AutorouteSummary)> {
     let mut stripped = original.clone();
+    let keep_stitch: std::collections::BTreeSet<_> = original
+        .vias
+        .iter()
+        .filter(|v| {
+            sparksmith_core::layout::autoroute::unroute::is_plane_stitching_via(original, v)
+        })
+        .map(|v| v.id)
+        .collect();
     stripped.tracks.clear();
-    stripped.vias.clear();
+    stripped.vias.retain(|v| keep_stitch.contains(&v.id));
     for fill in &mut stripped.fills {
         fill.computed = None;
     }

@@ -1685,7 +1685,7 @@ fn try_direct_octilinear_fast_path(
             last_dir: Option<Point>,
             seg_count: usize,
         }
-        let mut candidate_edits: Vec<FastPathCandidate> = Vec::with_capacity(3);
+        let mut candidate_edits: Vec<FastPathCandidate> = Vec::with_capacity(5);
 
         // Candidates 1 & 2: exact 1- or 2-segment 45°/90° octilinear path (`flipped = false / true`).
         for &flipped in &[false, true] {
@@ -1717,7 +1717,34 @@ fn try_direct_octilinear_fast_path(
             }
         }
 
-        // Candidate 3: symmetric 3-segment ortho-45°-ortho Z-path (gives clean
+        // Candidates 3 & 4: disciplined 3-segment chamfered orthogonal trunks
+        // (`H -> 45° chamfer -> V` and `V -> 45° chamfer -> H`) so open-space
+        // runs form clean parallel H/V buses instead of sweeping diagonal ladders.
+        for &v_first in &[false, true] {
+            if let Some(pts) = chamfered_ortho_points(pad_a.position, pad_b.position, v_first) {
+                let mut edits = layout::RouteEditSet::default();
+                for w in pts.windows(2) {
+                    edits.add.push(layout::RouteRequest {
+                        net,
+                        start: w[0],
+                        end: w[1],
+                        width,
+                        layer,
+                    });
+                }
+                let len = edits_length(&edits, net);
+                let (first_dir, last_dir, seg_count) = edit_segment_dirs(&edits, net);
+                candidate_edits.push(FastPathCandidate {
+                    edits,
+                    len,
+                    first_dir,
+                    last_dir,
+                    seg_count,
+                });
+            }
+        }
+
+        // Candidate 5: symmetric 3-segment ortho-45°-ortho Z-path (gives clean
         // orthogonal centerline exits at BOTH SMD pads when L-paths exit one
         // pad diagonally or clip an obstacle near a corner).
         if let Some(pts) = symmetric_octilinear_z_points(pad_a.position, pad_b.position) {
@@ -1782,12 +1809,13 @@ fn try_direct_octilinear_fast_path(
                 continue;
             }
 
+            let bus_cost = bus_geometry_cost(work, net, layer, &edits.add);
             let mut cand = work.clone();
             if apply_routes(&mut cand, edits).is_err() || adds_drc_defect(before_drc, &cand) {
                 continue;
             }
 
-            let mut score = len + (seg_count as f64) * 0.35;
+            let mut score = len + (seg_count as f64) * 0.35 + bus_cost;
             if gpath_single_layer == Some(layer) {
                 score -= 0.2;
             }
@@ -1811,6 +1839,184 @@ fn try_direct_octilinear_fast_path(
     }
 
     best.map(|(_, cand, len, layer)| (cand, len, layer))
+}
+
+/// Disciplined 3-segment chamfered orthogonal polyline (`H -> 45° -> V` when
+/// `!v_first`, `V -> 45° -> H` when `v_first`) with a bounded 1.5 mm 45°
+/// corner chamfer, keeping every leg `>= 0.85 mm` so no micro-jogs are emitted.
+fn chamfered_ortho_points(a: Point, b: Point, v_first: bool) -> Option<[Point; 4]> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let adx = dx.abs();
+    let ady = dy.abs();
+    if adx.min(ady) < 1.75 {
+        return None;
+    }
+    let c = 1.5_f64.min(adx - 0.85).min(ady - 0.85);
+    if c < 0.85 {
+        return None;
+    }
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let (p1, p2) = if v_first {
+        ([a[0], b[1] - sy * c], [a[0] + sx * c, b[1]])
+    } else {
+        ([b[0] - sx * c, a[1]], [b[0], a[1] + sy * c])
+    };
+    Some([a, p1, p2, b])
+}
+
+/// Evaluate a candidate polyline's bus-topology cost delta (mm):
+/// - penalises sweeping open-space diagonals longer than 2.5 mm (`0.62` per
+///   excess mm, chosen above `√2 - 1 ≈ 0.414` so chamfered H/V trunks win over
+///   diagonal ladders once `min(|dx|, |dy|) >= ~3.8 mm`, while short 45°
+///   corners stay crisp 2-segment elbows);
+/// - rewards orthogonal segments running parallel within 2.5 mm of neighbouring
+///   same-layer tracks of other nets (coherent parallel buses);
+/// - penalises long diagonals that cut obliquely across nearby orthogonal
+///   same-layer neighbours.
+fn bus_geometry_cost(
+    project: &Project,
+    net: Id,
+    layer: CopperLayer,
+    segments: &[layout::RouteRequest],
+) -> f64 {
+    const LONG_DIAG_FREE_MM: f64 = 3.2;
+    const LONG_DIAG_PENALTY: f64 = 0.58;
+    const BUS_BAND_MM: f64 = 2.5;
+
+    let mut cost = 0.0_f64;
+    let mut parallel_bonus = 0.0_f64;
+    let mut oblique_pen = 0.0_f64;
+
+    for seg in segments {
+        if seg.net != net || seg.layer != layer {
+            continue;
+        }
+        let dx = seg.end[0] - seg.start[0];
+        let dy = seg.end[1] - seg.start[1];
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        let is_h = dy.abs() <= 1e-3 * len.max(1.0);
+        let is_v = dx.abs() <= 1e-3 * len.max(1.0);
+        let is_diag = !is_h && !is_v;
+        if is_diag {
+            cost += (len - LONG_DIAG_FREE_MM).max(0.0) * LONG_DIAG_PENALTY;
+        }
+
+        if len < 1.5 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let smin_x = seg.start[0].min(seg.end[0]) - BUS_BAND_MM;
+        let smax_x = seg.start[0].max(seg.end[0]) + BUS_BAND_MM;
+        let smin_y = seg.start[1].min(seg.end[1]) - BUS_BAND_MM;
+        let smax_y = seg.start[1].max(seg.end[1]) + BUS_BAND_MM;
+
+        for t in &project.tracks {
+            if t.layer != layer || t.net == net {
+                continue;
+            }
+            if t.start[0].max(t.end[0]) < smin_x
+                || t.start[0].min(t.end[0]) > smax_x
+                || t.start[1].max(t.end[1]) < smin_y
+                || t.start[1].min(t.end[1]) > smax_y
+            {
+                continue;
+            }
+            let tdx = t.end[0] - t.start[0];
+            let tdy = t.end[1] - t.start[1];
+            let tlen = (tdx * tdx + tdy * tdy).sqrt();
+            if tlen < 1.5 {
+                continue;
+            }
+            let tux = tdx / tlen;
+            let tuy = tdy / tlen;
+            let align = (ux * tux + uy * tuy).abs();
+            if !is_diag && align > 0.98 {
+                // Parallel orthogonal neighbour: measure lateral gap and longitudinal overlap.
+                let lat =
+                    ((t.start[0] - seg.start[0]) * (-uy) + (t.start[1] - seg.start[1]) * ux).abs();
+                if lat > 0.05 && lat <= BUS_BAND_MM {
+                    let p0 = (t.start[0] - seg.start[0]) * ux + (t.start[1] - seg.start[1]) * uy;
+                    let p1 = (t.end[0] - seg.start[0]) * ux + (t.end[1] - seg.start[1]) * uy;
+                    let ov = p0.max(p1).min(len) - p0.min(p1).max(0.0);
+                    if ov >= 1.0 {
+                        parallel_bonus += ov * 0.12;
+                    }
+                }
+            } else if is_diag && len > 3.5 && (tdx.abs() <= 1e-3 || tdy.abs() <= 1e-3) {
+                let gap = crate::geometry::segments_gap(seg.start, seg.end, t.start, t.end);
+                if gap <= 2.0 {
+                    oblique_pen += 0.35;
+                }
+            }
+        }
+    }
+
+    cost - parallel_bonus.min(1.5) + oblique_pen.min(1.0)
+}
+
+/// Build and clearance-verify a 0-shove 3-segment chamfered orthogonal route
+/// (`H -> 45° -> V` or `V -> 45° -> H`) through `router::plan` in `Ignore` mode.
+#[allow(clippy::too_many_arguments)]
+fn plan_chamfered_ortho_ignore(
+    cand: &Project,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    from: Point,
+    to: Point,
+    v_first: bool,
+) -> Option<(Project, layout::RouteEditSet, f64)> {
+    let pts = chamfered_ortho_points(from, to, v_first)?;
+    // Keep the chamfered corner well inside the board outline so an open-space
+    // H-45°-V box never hugs the board edge and starves perimeter nets.
+    let [bw, bh] = cand.board_size;
+    if bw > 4.0 && bh > 4.0 {
+        const EDGE_MARGIN_MM: f64 = 0.8;
+        if pts[1..3].iter().any(|p| {
+            p[0] < EDGE_MARGIN_MM
+                || p[0] > bw - EDGE_MARGIN_MM
+                || p[1] < EDGE_MARGIN_MM
+                || p[1] > bh - EDGE_MARGIN_MM
+        }) {
+            return None;
+        }
+    }
+    let mut trial = cand.clone();
+    let mut all_edits = layout::RouteEditSet::default();
+    let mut total_len = 0.0_f64;
+    for w in pts.windows(2) {
+        let index = RouteIndex::of(&trial);
+        let req = RouteStepRequest {
+            net,
+            width,
+            layer,
+            head: w[0],
+            to: w[1],
+            posture: Posture::Diagonal,
+            flipped: false,
+            via: None,
+            via_layer: None,
+            mode: RouteMode::Ignore,
+            move_vias: false,
+            max_detour: None,
+        };
+        let plan = router::plan(&trial, &index, &req);
+        if !plan.reached || !plan.shoved.is_empty() || plan.edits.add.is_empty() {
+            return None;
+        }
+        total_len += edits_length(&plan.edits, net);
+        all_edits.add.extend(plan.edits.add.iter().cloned());
+        if apply_routes(&mut trial, plan.edits).is_err() {
+            return None;
+        }
+    }
+    Some((trial, all_edits, total_len))
 }
 
 /// Symmetric 3-segment ortho-45°-ortho Z-path between `a` and `b`, or `None`
@@ -1978,12 +2184,13 @@ fn try_direct_ignore_step(
             // Never introduce an acute fold back against the incoming segment.
             continue;
         }
+        let bus_cost = bus_geometry_cost(cand, net, layer, &plan.edits.add);
         let end = plan.end;
         let mut trial = cand.clone();
         if apply_routes(&mut trial, plan.edits).is_err() || adds_drc_defect(before_drc, &trial) {
             continue;
         }
-        let mut score = len + (seg_count as f64) * 0.45;
+        let mut score = len + (seg_count as f64) * 0.45 + bus_cost;
         if let (Some(pd), Some(fd)) = (prev_dir, first_dir) {
             let align = (pd[0] * fd[0] + pd[1] * fd[1]).clamp(-1.0, 1.0);
             score += (1.0 - align) * 0.9;
@@ -1996,6 +2203,50 @@ fn try_direct_ignore_step(
         }
         if best.as_ref().is_none_or(|(bs, ..)| score + 1e-6 < *bs) {
             best = Some((score, trial, end, last_dir, len));
+        }
+    }
+    // Also evaluate disciplined 3-segment chamfered orthogonal trunks
+    // (`H-45°-V` / `V-45°-H`) on open-space runs (`min(|dx|, |dy|) >= 4.5 mm`),
+    // allowing Manhattan/chamfer slack when a raw 45° shortcut would otherwise
+    // sweep diagonally across open space.
+    let ortho_max_len = (max_len * 1.28 + 0.5).max(max_len);
+    if (to[0] - from[0]).abs().min((to[1] - from[1]).abs()) >= 4.5 {
+        for &v_first in &[false, true] {
+            let Some((trial, edits, len)) =
+                plan_chamfered_ortho_ignore(cand, net, width, layer, from, to, v_first)
+            else {
+                continue;
+            };
+            if len > ortho_max_len {
+                continue;
+            }
+            if super::floorplan::edits_outside_corridor_mm(cand, &edits, &[net]) > 1e-6 {
+                continue;
+            }
+            let (first_dir, last_dir, seg_count) = edit_segment_dirs(&edits, net);
+            if let (Some(pd), Some(fd)) = (prev_dir, first_dir)
+                && pd[0] * fd[0] + pd[1] * fd[1] < -1e-6
+            {
+                continue;
+            }
+            if adds_drc_defect(before_drc, &trial) {
+                continue;
+            }
+            let bus_cost = bus_geometry_cost(cand, net, layer, &edits.add);
+            let mut score = len + (seg_count as f64) * 0.45 + bus_cost;
+            if let (Some(pd), Some(fd)) = (prev_dir, first_dir) {
+                let align = (pd[0] * fd[0] + pd[1] * fd[1]).clamp(-1.0, 1.0);
+                score += (1.0 - align) * 0.9;
+            }
+            if let (Some(nt), Some(ld)) = (next_target, last_dir)
+                && let Some(to_next) = unit_vec(to, nt)
+            {
+                let align = (ld[0] * to_next[0] + ld[1] * to_next[1]).clamp(-1.0, 1.0);
+                score += (1.0 - align) * 0.6;
+            }
+            if best.as_ref().is_none_or(|(bs, ..)| score + 1e-6 < *bs) {
+                best = Some((score, trial, to, last_dir, len));
+            }
         }
     }
     best.map(|(_, trial, end, dir, len)| (trial, end, dir, len))
@@ -2399,8 +2650,12 @@ fn step_same_layer(
                 let (first_dir, last_dir, seg_count) = edit_segment_dirs(&plan.edits, net);
                 let out_corridor =
                     super::floorplan::edits_outside_corridor_mm(cand, &plan.edits, &[net]);
-                let mut score =
-                    len + (seg_count as f64) * 0.45 + (shoved as f64) * 0.35 + out_corridor * 50.0;
+                let bus_cost = bus_geometry_cost(cand, net, layer, &plan.edits.add);
+                let mut score = len
+                    + (seg_count as f64) * 0.45
+                    + (shoved as f64) * 0.35
+                    + out_corridor * 50.0
+                    + bus_cost;
                 if let (Some(pd), Some(fd)) = (prev_dir, first_dir) {
                     let align = pd[0] * fd[0] + pd[1] * fd[1];
                     score += (1.0 - align.clamp(-1.0, 1.0)) * 0.9;
@@ -2423,6 +2678,37 @@ fn step_same_layer(
                 }
                 if plan.blocker.is_some() {
                     last_blocker = plan.blocker;
+                }
+            }
+        }
+        // Also evaluate 0-shove chamfered orthogonal trunks (`H-45°-V` / `V-45°-H`)
+        // on open-space runs (`min(|dx|, |dy|) >= 4.5 mm`) so long legs prefer
+        // clean parallel H/V buses over diagonal sweeps without widening tight
+        // pin-field escapes on dense boards.
+        if (to[0] - from[0]).abs().min((to[1] - from[1]).abs()) >= 4.5 {
+            for &v_first in &[false, true] {
+                if let Some((trial, edits, len)) =
+                    plan_chamfered_ortho_ignore(cand, net, width, layer, from, to, v_first)
+                {
+                    let (first_dir, last_dir, seg_count) = edit_segment_dirs(&edits, net);
+                    let out_corridor =
+                        super::floorplan::edits_outside_corridor_mm(cand, &edits, &[net]);
+                    let bus_cost = bus_geometry_cost(cand, net, layer, &edits.add);
+                    let mut score =
+                        len + (seg_count as f64) * 0.45 + out_corridor * 50.0 + bus_cost;
+                    if let (Some(pd), Some(fd)) = (prev_dir, first_dir) {
+                        let align = pd[0] * fd[0] + pd[1] * fd[1];
+                        score += (1.0 - align.clamp(-1.0, 1.0)) * 0.9;
+                    }
+                    if let (Some(nt), Some(ld)) = (next_target, last_dir)
+                        && let Some(to_next) = unit_vec(to, nt)
+                    {
+                        let align = ld[0] * to_next[0] + ld[1] * to_next[1];
+                        score += (1.0 - align.clamp(-1.0, 1.0)) * 0.6;
+                    }
+                    if best.as_ref().is_none_or(|(bs, ..)| score + 1e-6 < *bs) {
+                        best = Some((score, trial, to, last_dir, len, 0));
+                    }
                 }
             }
         }
@@ -4148,6 +4434,45 @@ fn connect_pair_endpoints_with_profile(
     let before_outside = super::floorplan::tracks_outside_corridor_mm(work, &nets);
     let mut corridor_fallback: Option<(f64, Project, f64, usize, Vec<CopperLayer>)> = None;
 
+    // 0. Symmetric wide-pad / tap-pad routing: whenever either endpoint's
+    //    `[pos, neg]` pad span exceeds the coupled pair pitch (ESD diodes,
+    //    series resistors, AC-coupling caps, wide connectors), converge/diverge
+    //    both halves with exact mirror-symmetric 45° fans before connecting the
+    //    coupled trunk. This eliminates asymmetric side-stub kinks and prevents
+    //    artificial exit skew that would otherwise trigger mid-run V-notches.
+    if let Some((out_delta, cand, len, shoved, layers)) = try_pair_symmetric_wide_pad_route(
+        work,
+        pair,
+        start_pads,
+        end_pads,
+        &start_layers,
+        &end_layers,
+        prefer_layers,
+        &style_on,
+        &space,
+        &aux,
+        &rules,
+        &params,
+        &fresh_pricing,
+        drill,
+        diameter,
+        mode,
+        &before_drc,
+        before_pair_imp,
+        before_outside,
+    ) {
+        if out_delta <= 1e-6 {
+            *work = cand;
+            return SingleOutcome::Routed {
+                length_mm: len,
+                straight_mm,
+                shoved,
+                layers,
+            };
+        }
+        corridor_fallback = Some((out_delta, cand, len, shoved, layers));
+    }
+
     // Try precomputed global path (A4a/A4c) first when its portal/region IDs
     // match `space`, then up to 4 blocker-banning topological attempts in both
     // directions so pairs stay coupled instead of falling back to single-ended.
@@ -4627,6 +4952,443 @@ fn apply_pair_escape_stubs(
         return None;
     }
     Some((trial, to, len))
+}
+
+/// Build exact mirror-symmetric 45° fan-out / fan-in polylines for a wide
+/// `[pos, neg]` pad pair (`span > pair_pitch + 0.15 mm`) converging toward
+/// `toward_pt` at coupled half-pitch `half_pitch`. Both legs have identical
+/// length (`stub_mm + fan_d * √2 + launch_mm`) so intrinsic skew is zero.
+fn symmetric_wide_pad_fan(
+    pts: [Point; 2],
+    toward_pt: Point,
+    half_pitch: f64,
+    stub_mm: f64,
+    launch_mm: f64,
+) -> Option<([Vec<Point>; 2], [Point; 2], f64)> {
+    let span = euclid(pts[0], pts[1]);
+    if span <= 2.0 * half_pitch + 0.15 {
+        return None;
+    }
+    let axis = [
+        (pts[0][0] - pts[1][0]) / span,
+        (pts[0][1] - pts[1][1]) / span,
+    ];
+    // Require octilinear pad-row axis (H, V, or 45°) so every fan segment is
+    // strictly octilinear.
+    let octilinear = axis[0].abs() < 1e-3
+        || axis[1].abs() < 1e-3
+        || (axis[0].abs() - axis[1].abs()).abs() < 1e-3;
+    if !octilinear {
+        return None;
+    }
+    let center = midpoint(pts[0], pts[1]);
+    let mut n = [-axis[1], axis[0]];
+    if (toward_pt[0] - center[0]) * n[0] + (toward_pt[1] - center[1]) * n[1] < 0.0 {
+        n = [-n[0], -n[1]];
+    }
+    let fan_d = 0.5 * span - half_pitch;
+    if fan_d < 0.05 {
+        return None;
+    }
+    let mut polys: [Vec<Point>; 2] = [Vec::new(), Vec::new()];
+    let mut tips = [pts[0], pts[1]];
+    for i in 0..2 {
+        let sign = if i == 0 { 1.0 } else { -1.0 };
+        let mut poly = vec![pts[i]];
+        if stub_mm > 0.02 {
+            poly.push([pts[i][0] + n[0] * stub_mm, pts[i][1] + n[1] * stub_mm]);
+        }
+        let conv = [
+            center[0] + n[0] * (stub_mm + fan_d) + axis[0] * (sign * half_pitch),
+            center[1] + n[1] * (stub_mm + fan_d) + axis[1] * (sign * half_pitch),
+        ];
+        poly.push(conv);
+        let tip = if launch_mm > 0.02 {
+            let lpt = [conv[0] + n[0] * launch_mm, conv[1] + n[1] * launch_mm];
+            poly.push(lpt);
+            lpt
+        } else {
+            conv
+        };
+        polys[i] = poly;
+        tips[i] = tip;
+    }
+    let leg_len = stub_mm + fan_d * std::f64::consts::SQRT_2 + launch_mm;
+    Some((polys, tips, leg_len))
+}
+
+/// Route a differential-pair link whose start and/or end pads sit wider than
+/// the coupled pair pitch (e.g. ESD diodes, series resistors, wide headers) by
+/// placing exact mirror-symmetric 45° fans at the wide end(s) first and joining
+/// the converged coupled heads with `router::pair_plan` (or `realize_pair_topo_path`).
+#[allow(clippy::too_many_arguments)]
+fn try_pair_symmetric_wide_pad_route(
+    work: &Project,
+    pair: &DiffPair,
+    start_pads: &[WorldPad; 2],
+    end_pads: &[WorldPad; 2],
+    start_layers: &[CopperLayer],
+    end_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    style_on: &dyn Fn(&Project, CopperLayer) -> PairStyle,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    pricing: &PortalPricing,
+    drill: f64,
+    diameter: f64,
+    mode: RouteMode,
+    before_drc: &LocalDrcAnchor,
+    before_pair_imp: usize,
+    before_outside: f64,
+) -> Option<(f64, Project, f64, usize, Vec<CopperLayer>)> {
+    let nets = [pair.positive, pair.negative];
+    let start_pts = [start_pads[0].position, start_pads[1].position];
+    let end_pts = [end_pads[0].position, end_pads[1].position];
+    let start_center = midpoint(start_pts[0], start_pts[1]);
+    let end_center = midpoint(end_pts[0], end_pts[1]);
+    let straight_mm = euclid(start_center, end_center);
+    if straight_mm < 0.8 {
+        return None;
+    }
+    let mut shared: Vec<CopperLayer> = start_layers
+        .iter()
+        .copied()
+        .filter(|l| end_layers.contains(l))
+        .collect();
+    if shared.is_empty() {
+        return None;
+    }
+    if !prefer_layers.is_empty() {
+        shared.sort_by_key(|l| if prefer_layers.contains(l) { 0 } else { 1 });
+    }
+
+    const STUB_TRIES: &[f64] = &[0.0, 0.4, 0.8, 1.4, 2.0, 2.4, 2.6, 3.0];
+    // Detect whether either endpoint sits on a component carrying duplicate
+    // pair pads (e.g. a USB-C receptacle's A6/B6 & A7/B7). Keeping the coupled
+    // pair straight for >= 1.1 mm out of such a pad row leaves the duplicate
+    // U-bridge zone unobstructed so no via bridge is ever forced.
+    let all_pads = layout::pads(work);
+    let has_dup_pads = |inst: Id| -> bool {
+        let p_cnt = all_pads
+            .iter()
+            .filter(|p| p.instance == inst && p.net == nets[0])
+            .count();
+        let n_cnt = all_pads
+            .iter()
+            .filter(|p| p.instance == inst && p.net == nets[1])
+            .count();
+        p_cnt >= 2 || n_cnt >= 2
+    };
+    let start_has_dup = has_dup_pads(start_pads[0].instance);
+    let end_has_dup = has_dup_pads(end_pads[0].instance);
+    let dup_exit_clear = |cand_proj: &Project, pads: &[WorldPad; 2]| -> bool {
+        pads.iter().all(|pad| {
+            cand_proj.tracks.iter().any(|t| {
+                t.net == pad.net
+                    && (euclid(t.start, pad.position) <= 0.25
+                        || euclid(t.end, pad.position) <= 0.25)
+                    && {
+                        let dx = (t.end[0] - t.start[0]).abs();
+                        let dy = (t.end[1] - t.start[1]).abs();
+                        (dx < 1e-3 || dy < 1e-3) && dx.max(dy) >= 1.1
+                    }
+            })
+        })
+    };
+    struct SymBest {
+        out_delta: f64,
+        dup_clear: bool,
+        edge_skew: f64,
+        uncoupled: f64,
+        tot_len: f64,
+        cand: Project,
+        shoved: usize,
+        layers: Vec<CopperLayer>,
+    }
+    let mut best: Option<SymBest> = None;
+
+    for &layer in &shared {
+        let style = style_on(work, layer);
+        let pair_pitch = style.width + style.gap;
+        let half_pitch = 0.5 * pair_pitch;
+        let start_span = euclid(start_pts[0], start_pts[1]);
+        let end_span = euclid(end_pts[0], end_pts[1]);
+        // Only treat an endpoint as a wide tap pad (ESD diode, series R/C,
+        // header, wider-pitch IC) when its pad span materially exceeds both
+        // the coupled pair pitch and fine-pitch connector spacing (`0.70 mm`).
+        let wide_min = (pair_pitch + 0.25).max(0.70);
+        let start_wide = start_span > wide_min;
+        let end_wide = end_span > wide_min;
+        if !start_wide && !end_wide {
+            continue;
+        }
+        let s_stubs: &[f64] = if start_wide { STUB_TRIES } else { &[0.0] };
+        let e_stubs: &[f64] = if end_wide { STUB_TRIES } else { &[0.0] };
+
+        let mut width_tries = vec![style.width];
+        if style.fan_width + 1e-6 < style.width {
+            width_tries.push(style.fan_width);
+        }
+
+        for &s_stub in s_stubs {
+            for &e_stub in e_stubs {
+                let s_fan_d = if start_wide {
+                    (0.5 * start_span - half_pitch).max(0.0)
+                } else {
+                    0.0
+                };
+                let e_fan_d = if end_wide {
+                    (0.5 * end_span - half_pitch).max(0.0)
+                } else {
+                    0.0
+                };
+                let room = straight_mm - (s_stub + s_fan_d + e_stub + e_fan_d);
+                if room < 0.35 {
+                    continue;
+                }
+                let launch = if room >= 1.2 { 0.25 } else { 0.0 };
+
+                let s_fan = if start_wide {
+                    match symmetric_wide_pad_fan(start_pts, end_center, half_pitch, s_stub, launch)
+                    {
+                        Some(f) => Some(f),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                let e_fan = if end_wide {
+                    match symmetric_wide_pad_fan(end_pts, start_center, half_pitch, e_stub, launch)
+                    {
+                        Some(f) => Some(f),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+
+                let trunk_start = s_fan.as_ref().map_or(start_pts, |f| f.1);
+                let trunk_end = e_fan.as_ref().map_or(end_pts, |f| f.1);
+                let fan_len =
+                    s_fan.as_ref().map_or(0.0, |f| f.2) + e_fan.as_ref().map_or(0.0, |f| f.2);
+
+                // Commit the symmetric fan(s) on a trial board, choosing the
+                // widest legal width (`style.width`, then `style.fan_width`).
+                let mut seeded_trial: Option<Project> = None;
+                for &fw in &width_tries {
+                    let mut edits = layout::RouteEditSet::default();
+                    for fan in [s_fan.as_ref(), e_fan.as_ref()].into_iter().flatten() {
+                        for half in 0..2 {
+                            for w in fan.0[half].windows(2) {
+                                if euclid(w[0], w[1]) >= 0.01 {
+                                    edits.add.push(layout::RouteRequest {
+                                        net: nets[half],
+                                        start: w[0],
+                                        end: w[1],
+                                        width: fw,
+                                        layer,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let mut trial = work.clone();
+                    if apply_routes(&mut trial, edits).is_ok()
+                        && !adds_drc_defect(before_drc, &trial)
+                    {
+                        seeded_trial = Some(trial);
+                        break;
+                    }
+                }
+                let Some(seeded) = seeded_trial else {
+                    continue;
+                };
+
+                let modes: &[RouteMode] = if mode == RouteMode::Shove {
+                    &[RouteMode::Shove, RouteMode::Walkaround]
+                } else {
+                    &[mode]
+                };
+                let trunk_end_center = midpoint(trunk_end[0], trunk_end[1]);
+                let trunk_start_center = midpoint(trunk_start[0], trunk_start[1]);
+                let head_fwd = PairHead::at(trunk_start[0], trunk_start[1]);
+                let last_fwd = find_last_pair_tracks(&seeded, nets, head_fwd);
+                let head_rev = PairHead::at(trunk_end[0], trunk_end[1]);
+                let last_rev = find_last_pair_tracks(&seeded, nets, head_rev);
+
+                // Try forward (`trunk_start -> trunk_end`) first; on short tap
+                // hops (`<= 12 mm`, e.g. connector -> ESD/series-R), also try
+                // reverse (`trunk_end -> trunk_start`) when a duplicate-pin
+                // endpoint lacked a clear straight departure (`!dup_clear`) or
+                // forward could not reach.
+                for (dir_idx, (head_try, last_try, to_try, fin_try)) in [
+                    (head_fwd, last_fwd.clone(), trunk_end_center, trunk_end),
+                    (head_rev, last_rev.clone(), trunk_start_center, trunk_start),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if dir_idx == 1
+                        && (straight_mm > 12.0
+                            || best
+                                .as_ref()
+                                .is_some_and(|b| b.out_delta <= 1e-6 && b.dup_clear))
+                    {
+                        break;
+                    }
+                    for &try_mode in modes {
+                        for &flipped in &[false, true] {
+                            let mut cand = seeded.clone();
+                            let index = RouteIndex::of(&cand);
+                            let req = PairStepRequest {
+                                nets,
+                                layer,
+                                style: style_on(&cand, layer),
+                                posture: Posture::Diagonal,
+                                flipped,
+                                head: head_try,
+                                last: last_try.clone(),
+                                via: None,
+                                to: to_try,
+                                finish: Some(fin_try),
+                            };
+                            let plan = router::pair_plan(&cand, &index, &req, try_mode, true);
+                            if !plan.reached {
+                                continue;
+                            }
+                            let lp = edits_length(&plan.step.edits, nets[0]);
+                            let ln = edits_length(&plan.step.edits, nets[1]);
+                            let shoved = plan.shoved.len();
+                            if apply_routes(&mut cand, plan.step.edits).is_err()
+                                || adds_drc_defect(before_drc, &cand)
+                                || pair_impedance_defects(&cand, pair) > before_pair_imp
+                            {
+                                continue;
+                            }
+                            if !pads_connected_in_graph(
+                                &cand,
+                                nets[0],
+                                &start_pads[0],
+                                &end_pads[0],
+                            ) || !pads_connected_in_graph(
+                                &cand,
+                                nets[1],
+                                &start_pads[1],
+                                &end_pads[1],
+                            ) {
+                                continue;
+                            }
+                            let out_delta =
+                                (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
+                                    - before_outside)
+                                    .max(0.0);
+                            let dup_clear = (!start_has_dup || dup_exit_clear(&cand, start_pads))
+                                && (!end_has_dup || dup_exit_clear(&cand, end_pads));
+                            let c = layout::length::coupling(&cand, pair);
+                            let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                            let edge_skew = (lp - ln).abs();
+                            let tot_len = fan_len + 0.5 * (lp + ln);
+                            let better = best.as_ref().is_none_or(|b| {
+                                out_delta + 1e-6 < b.out_delta
+                                    || ((out_delta - b.out_delta).abs() <= 1e-6
+                                        && ((dup_clear && !b.dup_clear)
+                                            || (dup_clear == b.dup_clear
+                                                && (edge_skew + 0.02 < b.edge_skew
+                                                    || ((edge_skew - b.edge_skew).abs() <= 0.02
+                                                        && (uncoupled + 0.1 < b.uncoupled
+                                                            || ((uncoupled - b.uncoupled)
+                                                                .abs()
+                                                                <= 0.1
+                                                                && tot_len < b.tot_len)))))))
+                            });
+                            if better {
+                                best = Some(SymBest {
+                                    out_delta,
+                                    dup_clear,
+                                    edge_skew,
+                                    uncoupled,
+                                    tot_len,
+                                    cand,
+                                    shoved,
+                                    layers: vec![layer],
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // If direct pair_plan couldn't bridge an obstacle between the
+                // converged heads, try topological routing between them.
+                if best.is_none()
+                    && let TopoOutcome::Found(tp) = topo::find_path(
+                        space,
+                        aux,
+                        rules,
+                        trunk_start_center,
+                        &[layer],
+                        None,
+                        trunk_end_center,
+                        &[layer],
+                        None,
+                        params,
+                        pricing,
+                    )
+                    && let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
+                        &seeded,
+                        space,
+                        rules,
+                        params,
+                        &tp,
+                        nets,
+                        trunk_start,
+                        trunk_end,
+                        style_on,
+                        drill,
+                        diameter,
+                        mode,
+                    )
+                    && !adds_drc_defect(before_drc, &cand)
+                    && pair_impedance_defects(&cand, pair) <= before_pair_imp
+                    && pads_connected_in_graph(&cand, nets[0], &start_pads[0], &end_pads[0])
+                    && pads_connected_in_graph(&cand, nets[1], &start_pads[1], &end_pads[1])
+                {
+                    let out_delta = (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
+                        - before_outside)
+                        .max(0.0);
+                    let dup_clear = (!start_has_dup || dup_exit_clear(&cand, start_pads))
+                        && (!end_has_dup || dup_exit_clear(&cand, end_pads));
+                    let c = layout::length::coupling(&cand, pair);
+                    let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                    let tot_len = fan_len + len;
+                    best = Some(SymBest {
+                        out_delta,
+                        dup_clear,
+                        edge_skew: 0.05,
+                        uncoupled,
+                        tot_len,
+                        cand,
+                        shoved,
+                        layers,
+                    });
+                }
+
+                // Stop trying longer stubs once a clean zero-corridor-violation,
+                // low-skew symmetric fan with unobstructed duplicate-pad exit succeeds!
+                if let Some(ref b) = best
+                    && b.out_delta <= 1e-6
+                    && b.dup_clear
+                    && b.edge_skew <= 0.08
+                {
+                    let b = best?;
+                    return Some((b.out_delta, b.cand, b.tot_len, b.shoved, b.layers));
+                }
+            }
+        }
+    }
+
+    best.map(|b| (b.out_delta, b.cand, b.tot_len, b.shoved, b.layers))
 }
 
 /// Routes a coupled differential pair to a normal-approach staging point in
@@ -6885,5 +7647,91 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn chamfered_ortho_beats_long_diagonal_sweep_and_aligns_parallel_bus()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut p = Engine::demo()?.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+
+        let a = [0.0, 0.0];
+        let b = [10.0, 26.0];
+        let pts_v = chamfered_ortho_points(a, b, true).expect("must emit V-45-H");
+        let pts_h = chamfered_ortho_points(a, b, false).expect("must emit H-45-V");
+        for pts in [pts_v, pts_h] {
+            for w in pts.windows(2) {
+                assert!(
+                    euclid(w[0], w[1]) >= 0.84,
+                    "chamfered ortho leg must avoid micro-jogs: {pts:?}"
+                );
+            }
+        }
+        let mk_reqs = |pts: &[Point]| -> Vec<layout::RouteRequest> {
+            pts.windows(2)
+                .map(|w| layout::RouteRequest {
+                    net: 99,
+                    start: w[0],
+                    end: w[1],
+                    width: 0.25,
+                    layer: CopperLayer::Bottom,
+                })
+                .collect()
+        };
+        let diag_reqs = mk_reqs(&[a, [0.0, 16.0], b]);
+        let ortho_v_reqs = mk_reqs(&pts_v);
+        let ortho_h_reqs = mk_reqs(&pts_h);
+        let len_of = |rs: &[layout::RouteRequest]| -> f64 {
+            rs.iter().map(|r| euclid(r.start, r.end)).sum()
+        };
+        let score_diag = len_of(&diag_reqs)
+            + 2.0 * 0.35
+            + bus_geometry_cost(&p, 99, CopperLayer::Bottom, &diag_reqs);
+        let score_ortho_v = len_of(&ortho_v_reqs)
+            + 3.0 * 0.35
+            + bus_geometry_cost(&p, 99, CopperLayer::Bottom, &ortho_v_reqs);
+        assert!(
+            score_ortho_v < score_diag,
+            "chamfered H/V trunk ({score_ortho_v:.2}) must beat 14 mm diagonal sweep ({score_diag:.2})"
+        );
+
+        // Add an existing parallel vertical neighbour on Bottom near x = 0.8:
+        // `V-45-H` (running vertically at x = 0.0) must now beat `H-45-V`!
+        p.tracks.push(Track {
+            id: 9001,
+            net: 42,
+            start: [0.8, 0.0],
+            end: [0.8, 22.0],
+            width: 0.25,
+            layer: CopperLayer::Bottom,
+            locked: false,
+        });
+        let cost_v = bus_geometry_cost(&p, 99, CopperLayer::Bottom, &ortho_v_reqs);
+        let cost_h = bus_geometry_cost(&p, 99, CopperLayer::Bottom, &ortho_h_reqs);
+        assert!(
+            cost_v + 0.2 < cost_h,
+            "parallel V-45-H ({cost_v:.2}) must beat non-parallel H-45-V ({cost_h:.2})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_wide_pad_fan_has_zero_skew_and_octilinear_legs() {
+        let pads = [[20.95, 13.55], [19.05, 13.55]];
+        let (polys, tips, leg_len) =
+            symmetric_wide_pad_fan(pads, [25.0, 34.0], 0.19, 0.0, 0.25).expect("wide ESD fan");
+        let poly_len = |pts: &[Point]| -> f64 { pts.windows(2).map(|w| euclid(w[0], w[1])).sum() };
+        let lp = poly_len(&polys[0]);
+        let ln = poly_len(&polys[1]);
+        assert!(
+            (lp - ln).abs() < 1e-9 && (lp - leg_len).abs() < 1e-9,
+            "symmetric fan must have zero intrinsic skew: lp={lp}, ln={ln}"
+        );
+        assert!(
+            (euclid(tips[0], tips[1]) - 0.38).abs() < 1e-9,
+            "converged tips must sit at exact coupled pitch"
+        );
+        assert!((0.5 * (tips[0][0] + tips[1][0]) - 20.0).abs() < 1e-9);
     }
 }

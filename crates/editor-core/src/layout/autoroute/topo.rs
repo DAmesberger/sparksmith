@@ -589,7 +589,8 @@ const SHORT_EXCURSION_MM: f64 = 4.0;
 /// Extra cost for leaving `cur`'s layer by a via at `via_pt` when `cur` was
 /// itself entered by a via less than [`SHORT_EXCURSION_MM`] of copper ago:
 /// a back-to-back via pair or short single-layer excursion. Ramps linearly
-/// from one full `via_cost` (vias touching) to zero at the threshold.
+/// from `1.2 * via_cost` (vias touching) to zero at the threshold, deterring
+/// isolated `< 3.5 mm` open-space via jumpers without starving dense pin fields.
 fn short_excursion_penalty(
     parent: &BTreeMap<NodeKey, (ParentEdge, Point)>,
     cur: NodeKey,
@@ -613,7 +614,7 @@ fn short_excursion_penalty(
         match edge {
             ParentEdge::Start => return 0.0,
             ParentEdge::Via { .. } => {
-                return via_cost * (1.0 - run / SHORT_EXCURSION_MM);
+                return 1.2 * via_cost * (1.0 - run / SHORT_EXCURSION_MM);
             }
             ParentEdge::Portal { prev, .. } => {
                 pt = *entry;
@@ -820,7 +821,12 @@ pub fn find_path(
         .collect();
     let straight_len = euclid(start, end);
     let axis_bias = if signal_layer_order.len() >= 2 && params.via_cost.is_finite() {
-        0.08_f64.min((0.35 * params.via_cost.max(0.0)) / straight_len.max(1.0))
+        0.10_f64.min((0.38 * params.via_cost.max(0.0)) / straight_len.max(1.0))
+    } else {
+        0.0
+    };
+    let diag_bias = if signal_layer_order.len() >= 2 && params.via_cost.is_finite() {
+        0.04_f64.min((0.15 * params.via_cost.max(0.0)) / straight_len.max(1.0))
     } else {
         0.0
     };
@@ -1031,9 +1037,10 @@ pub fn find_path(
             } else {
                 base_portal_scale.max(ic_mult)
             };
-            // Gentle, bounded H/V preferred-axis tie-breaker over paired non-plane
-            // signal layers (disabled inside explicit corridors and never large
-            // enough to force gratuitous vias on an open layer).
+            // Disciplined, bounded H/V preferred-axis + long-diagonal penalty over
+            // paired non-plane signal layers (disabled inside explicit corridors
+            // and strictly bounded so open layers never force gratuitous vias,
+            // while remaining >= 1.0 to keep A* heuristic admissibility intact).
             let dx = cross_pt[0] - cur_pt[0];
             let dy = cross_pt[1] - cur_pt[1];
             let d2 = dx * dx + dy * dy;
@@ -1045,7 +1052,17 @@ pub fn find_path(
                 } else {
                     (dx * dx) / d2
                 };
-                1.0 + axis_bias * cross_ratio
+                // `diag_ratio = 2*|dx|*|dy|/d2` is 0 on pure H/V steps and 1 on
+                // 45° diagonal sweeps; penalise long open-space diagonal chords
+                // (> 4.0 mm) so A* prefers H/V preferred-axis trunks without
+                // disturbing dense pin-field escapes.
+                let diag_pen = if step_dist > 4.0 && diag_bias > 0.0 {
+                    let diag_ratio = (2.0 * dx.abs() * dy.abs()) / d2;
+                    diag_bias * diag_ratio
+                } else {
+                    0.0
+                };
+                1.0 + axis_bias * cross_ratio + diag_pen
             } else {
                 1.0
             };
@@ -1474,5 +1491,40 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn short_excursion_penalty_ramps_strongly_below_threshold() {
+        let mut parent = BTreeMap::new();
+        let k0 = NodeKey {
+            layer_idx: 0,
+            region: 0,
+            vias: 0,
+        };
+        let k1 = NodeKey {
+            layer_idx: 1,
+            region: 1,
+            vias: 1,
+        };
+        parent.insert(k0, (ParentEdge::Start, [0.0, 0.0]));
+        parent.insert(
+            k1,
+            (
+                ParentEdge::Via {
+                    prev: k0,
+                    via_idx: 0,
+                },
+                [5.0, 0.0],
+            ),
+        );
+        let p_short = short_excursion_penalty(&parent, k1, [6.5, 0.0], 8.0);
+        let p_med = short_excursion_penalty(&parent, k1, [8.0, 0.0], 8.0);
+        let p_long = short_excursion_penalty(&parent, k1, [10.0, 0.0], 8.0);
+        assert!(
+            p_short >= 5.5,
+            "1.5 mm hop must carry heavy penalty, got {p_short}"
+        );
+        assert!(p_med > 2.0 && p_med < p_short);
+        assert_eq!(p_long, 0.0);
     }
 }
