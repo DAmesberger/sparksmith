@@ -1,0 +1,27 @@
+[package]
+name = "sparksmith-route-infer"
+description = "GPU inference of the learned routing prior: board adapter, contract v1/v2 rasteriser, wgpu engine and the hot-swappable PortalPriorBackend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sparksmith-core.workspace = true
+half = "2.7"
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+safetensors = "0.5"
+pollster = "0.4"
+wgpu.workspace = true
+
+[dev-dependencies]
+sparksmith-core = { workspace = true, features = ["test-fixtures"] }
+sparksmith-io.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

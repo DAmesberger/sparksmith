@@ -40,6 +40,8 @@ sparksmith-hub-contract.workspace = true
 sparksmith-generator-abi = { workspace = true, features = ["step"] }
 sparksmith-items.workspace = true
 sparksmith-ui.workspace = true
+# The learned routing prior on the app's GPU (Settings › Routing).
+sparksmith-route-infer.workspace = true
 solidcraft-viewport-gpu.workspace = true
 solidcraft-viewport-egui.workspace = true
 egui.workspace = true

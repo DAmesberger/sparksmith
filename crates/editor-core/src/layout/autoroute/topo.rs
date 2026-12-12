@@ -160,9 +160,18 @@ pub struct PortalPricing {
     /// their static single-net capacity is tight (negotiated congestion
     /// resolves overuse across rounds).
     pub allow_overuse: bool,
+    /// Per-via-site via-cost multipliers from the learned routing prior
+    /// (`prior.rs`), indexed like `RouteSpace::via_sites`; empty = `1.0`.
+    pub via_multipliers: Vec<f64>,
 }
 
 impl PortalPricing {
+    /// Via-cost multiplier of via site `via_idx` (`1.0` when unset).
+    pub fn via_multiplier(&self, via_idx: usize) -> f64 {
+        let m = self.via_multipliers.get(via_idx).copied().unwrap_or(1.0);
+        if m.is_finite() && m > 0.0 { m } else { 1.0 }
+    }
+
     pub fn is_forbidden(&self, layer: CopperLayer, portal_id: u32) -> bool {
         self.forbidden_portals.contains(&(layer, portal_id))
     }
@@ -1111,6 +1120,7 @@ pub fn find_path(
                     continue;
                 }
                 let step_to_via = euclid(cur_pt, site.position) * l_factor;
+                let via_mult = pricing.via_multiplier(vi);
                 let via_congestion = pricing.via_pricing.penalty(vi)
                     + short_excursion_penalty(&parent, cur, site.position, params.via_cost);
                 for (&target_layer, &target_region) in &site.region_by_layer {
@@ -1126,7 +1136,7 @@ pub fn find_path(
                     if !region_traversable(target_ls, target_region, params) {
                         continue;
                     }
-                    let next_g = cur_g + step_to_via + params.via_cost + via_congestion;
+                    let next_g = cur_g + step_to_via + params.via_cost * via_mult + via_congestion;
                     let next_key = NodeKey {
                         layer_idx: target_li,
                         region: target_region,

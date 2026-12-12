@@ -14,6 +14,7 @@ pub mod floorplan;
 pub mod funnel;
 pub mod global;
 pub mod polish;
+pub mod prior;
 pub mod profile;
 pub mod repair;
 pub mod report;
@@ -48,6 +49,10 @@ pub use global::{
     solve_global_with_wavefront,
 };
 pub use polish::{PolishReport, gloss_board};
+pub use prior::{
+    NetPortalPrior, PortalPriorBackend, PriorBatch, PriorField, PriorLayer, PriorPrecision,
+    PriorTuningConfig,
+};
 pub use profile::RoutingProfile;
 pub use repair::{
     BoardRepairSummary, BottleneckPortalCore, UnsatCore, WindowRepairOutcome,

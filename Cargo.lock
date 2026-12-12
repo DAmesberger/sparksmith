@@ -7969,6 +7969,7 @@ dependencies = [
  "sparksmith-hub-contract",
  "sparksmith-io",
  "sparksmith-items",
+ "sparksmith-route-infer",
  "sparksmith-solidcraft",
  "sparksmith-ui",
  "sparksmith-update",
@@ -8446,6 +8447,23 @@ dependencies = [
  "serde_json",
  "sparksmith-core",
  "sparksmith-fabcheck",
+]
+
+[[package]]
+name = "sparksmith-route-infer"
+version = "0.1.0-beta.1"
+dependencies = [
+ "half",
+ "pollster 0.4.0",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sparksmith-core",
+ "sparksmith-io",
+ "tempfile",
+ "wgpu",
 ]
 
 [[package]]
@@ -11100,6 +11118,7 @@ dependencies = [
  "sparksmith-generators",
  "sparksmith-io",
  "sparksmith-kicad",
+ "sparksmith-route-infer",
  "sparksmith-solidcraft",
  "sparksmith-update",
  "syn 2.0.119",

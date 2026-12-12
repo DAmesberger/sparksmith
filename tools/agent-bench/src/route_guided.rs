@@ -291,6 +291,9 @@ fn run_board(
         findings_resolved: 0,
         summary_lines: rr.lines,
         diagnostics: rr.diagnostics,
+        prior_backend: None,
+        prior_infer_ms: None,
+        prior_nets: None,
     };
     let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&final_project, &synth_report);
 

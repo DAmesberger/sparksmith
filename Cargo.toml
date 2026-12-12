@@ -22,6 +22,7 @@ members = [
     "crates/help-search",
     "crates/kicad",
     "crates/update",
+    "crates/route-infer",
     "generators/barrel-jack",
     "generators/board-to-board",
     "generators/buzzer",
@@ -79,6 +80,7 @@ sparksmith-fabcheck = { path = "crates/fabcheck" }
 sparksmith-help-search = { path = "crates/help-search" }
 sparksmith-kicad = { path = "crates/kicad" }
 sparksmith-update = { path = "crates/update" }
+sparksmith-route-infer = { path = "crates/route-infer" }
 tempfile = "3"
 rayon = "1.12"
 sha2 = "0.10"
@@ -101,6 +103,7 @@ spade = "2.15.1"
 rhai = { version = "=1.27.0", default-features = false, features = ["std", "sync", "no_time"] }
 egui = "0.37"
 egui-wgpu = "0.37"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
 # `clipboard`: egui's copies (Copy report, a BOM, ⌘C) reach the system
 # clipboard; without it egui-winit drops them.
 eframe ={ version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "accesskit", "clipboard"] }

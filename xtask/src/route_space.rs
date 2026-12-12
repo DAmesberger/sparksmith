@@ -15,6 +15,9 @@ use syn::visit::{self, Visit};
 const FILES: &[&str] = &[
     "crates/editor-core/src/layout/route_space.rs",
     "crates/editor-core/src/layout/route_space/",
+    // The learned prior's projection onto portals: derived pricing only, and
+    // deterministic algebra (doubled angles from coordinate differences).
+    "crates/editor-core/src/layout/autoroute/prior.rs",
 ];
 
 const FORBIDDEN_IDENTS: &[&str] = &[

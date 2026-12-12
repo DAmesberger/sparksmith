@@ -6,6 +6,7 @@
 //! streaming live [`AutorouteProgress`] updates, and allowing cooperative
 //! cancellation via an `Arc<AtomicBool>` token (`< 50 ms` worker halt).
 use crate::assistant::worker::ToolRequest;
+use egui_wgpu::wgpu;
 use sparksmith_core::layout::autoroute::escape::{FanoutPlan, FanoutRequest, plan_fanout};
 use sparksmith_core::layout::autoroute::strategy::plan_autoroute_with_strategy_and_hooks;
 use sparksmith_core::layout::autoroute::tune::{TunePairsPlan, TunePairsRequest, plan_tune_pairs};
@@ -50,12 +51,64 @@ pub struct FinishedAutoroute {
     pub outcome: Result<AutoroutePlan, String>,
 }
 
+/// The learned routing prior (Settings › Routing).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PriorConfig {
+    pub enabled: bool,
+    /// `None`: the default model folder.
+    pub folder: Option<std::path::PathBuf>,
+}
+
 #[derive(Default)]
 pub struct AutorouteWorker {
     active: Option<ActiveJob>,
+    prior: PriorConfig,
+    /// The app's device and queue, shared with the prior's compute kernels.
+    gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)>,
+    /// Loaded models survive between runs (and reload when their files change).
+    priors: Arc<sparksmith_route_infer::PriorRegistry>,
 }
 
 impl AutorouteWorker {
+    /// Use the learned routing prior as Settings say.
+    pub fn set_prior(&mut self, prior: PriorConfig) {
+        self.prior = prior;
+    }
+
+    /// Run the prior on the app's own GPU device.
+    pub fn set_gpu(&mut self, device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) {
+        self.gpu = Some((device, queue));
+    }
+
+    /// The prior's backend for a run of `brief`, when Settings enable it, a
+    /// model is installed and the app has a GPU; `None` routes classically.
+    fn prior_backend(
+        &self,
+        brief: &mut AutorouteBrief,
+    ) -> Option<Arc<sparksmith_route_infer::HotSwapPriorBackend>> {
+        if !self.prior.enabled
+            || brief
+                .prior_model
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("none"))
+        {
+            return None;
+        }
+        let dir = match &self.prior.folder {
+            Some(f) => Some(f.clone()),
+            None => sparksmith_route_infer::resolve_model_dir("auto"),
+        }
+        .filter(|d| d.join("model.json").is_file())?;
+        let (device, queue) = self.gpu.clone()?;
+        if brief.prior_model.is_none() {
+            brief.prior_model = Some(dir.display().to_string());
+        }
+        self.priors.get(
+            &dir,
+            &sparksmith_route_infer::DeviceSource::Shared { device, queue },
+        )
+    }
+
     /// Whether any background autoroute job is currently running.
     pub fn is_running(&self) -> bool {
         self.active.is_some()
@@ -99,12 +152,13 @@ impl AutorouteWorker {
         opening: u64,
         base_revision: u64,
         project: Project,
-        brief: AutorouteBrief,
+        mut brief: AutorouteBrief,
         origin: AutorouteOrigin,
     ) -> Result<(), (String, AutorouteOrigin)> {
         if self.active.is_some() {
             return Err(("SparkRoute is already running".to_owned(), origin));
         }
+        let prior = self.prior_backend(&mut brief);
         let (tx, rx) = mpsc::channel();
         let (prog_tx, progress_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -123,6 +177,9 @@ impl AutorouteWorker {
                 let hooks = AutorouteHooks {
                     cancel: Some(&cancel_worker),
                     progress: Some(&progress_cb),
+                    prior: prior
+                        .as_deref()
+                        .map(|b| b as &dyn sparksmith_core::layout::autoroute::PortalPriorBackend),
                 };
                 let result = plan_autoroute_with_strategy_and_hooks(
                     &project,
