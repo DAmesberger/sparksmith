@@ -1204,7 +1204,9 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
 fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::ai::{AccountAiPreferences, AiPrivacyMode};
     use crate::documents::{GeneratorBundleReply, ShardEntry};
-    use crate::issues::{CreatePartIssueRequest, PartIssueCategory, PartIssueList, PartIssueSummary};
+    use crate::issues::{
+        CreatePartIssueRequest, PartIssueCategory, PartIssueList, PartIssueSummary,
+    };
     use crate::limits::{
         MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_LIST_BYTES, MAX_PART_ISSUE_DESCRIPTION,
         MAX_PART_ISSUE_TITLE, MAX_REPORT_BYTES,
@@ -1220,10 +1222,22 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
-    assert_eq!(serde_json::from_str::<EntryKind>("\"block\"")?, EntryKind::Block);
-    assert_eq!(serde_json::from_str::<EntryKind>("\"part\"")?, EntryKind::Part);
-    assert_eq!(serde_json::from_str::<EntryKind>("\"package\"")?, EntryKind::Package);
-    assert_eq!(serde_json::from_str::<EntryKind>("\"generator\"")?, EntryKind::Generator);
+    assert_eq!(
+        serde_json::from_str::<EntryKind>("\"block\"")?,
+        EntryKind::Block
+    );
+    assert_eq!(
+        serde_json::from_str::<EntryKind>("\"part\"")?,
+        EntryKind::Part
+    );
+    assert_eq!(
+        serde_json::from_str::<EntryKind>("\"package\"")?,
+        EntryKind::Package
+    );
+    assert_eq!(
+        serde_json::from_str::<EntryKind>("\"generator\"")?,
+        EntryKind::Generator
+    );
 
     // 2. RevisionAdvisory & AdvisorySeverity round-trip and validation.
     let adv = RevisionAdvisory {
@@ -1241,8 +1255,9 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     let adv_json = serde_json::to_string(&adv)?;
     assert_eq!(serde_json::from_str::<RevisionAdvisory>(&adv_json)?, adv);
 
-    let warn_adv: RevisionAdvisory =
-        serde_json::from_str(r#"{"severity":"warning","message":"Thermal pad paste aperture updated."}"#)?;
+    let warn_adv: RevisionAdvisory = serde_json::from_str(
+        r#"{"severity":"warning","message":"Thermal pad paste aperture updated."}"#,
+    )?;
     assert!(!warn_adv.yanked);
     assert!(!warn_adv.is_yanked_or_error());
     assert_eq!(warn_adv.fixed_in, None);
@@ -1393,7 +1408,10 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     };
     let create_issue = Route::CreateEntryIssue(entry_id.clone());
     assert_eq!(create_issue.method(), Method::Post);
-    assert_eq!(create_issue.target(), "/v1/entries/sparksmith/ap63203/issues");
+    assert_eq!(
+        create_issue.target(),
+        "/v1/entries/sparksmith/ap63203/issues"
+    );
     assert_eq!(create_issue.auth(), Auth::Required);
     assert_eq!(create_issue.caching(), Caching::Never);
     assert_eq!(create_issue.max_request(), MAX_REPORT_BYTES);

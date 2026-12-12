@@ -164,7 +164,13 @@ impl GeneratorBundle {
         }
         let module_limit = u64::try_from(sparksmith_core::library::generated::MAX_MODULE_BYTES)
             .unwrap_or(u64::MAX);
-        let module = read_checked_file(&bundle_dir, name, &manifest.module, module_limit, &mut remaining)?;
+        let module = read_checked_file(
+            &bundle_dir,
+            name,
+            &manifest.module,
+            module_limit,
+            &mut remaining,
+        )?;
         let mut parts = Vec::with_capacity(manifest.parts.len());
         for entry in &manifest.parts {
             let file = ManifestFile {
@@ -294,8 +300,8 @@ fn read_checked_file(
     let rel = check_bundle_rel_path(&file.file)?;
     let full = bundle_dir.join(rel);
     let cap = limit.min(*remaining);
-    let bytes = read_bounded(&full, usize::try_from(cap).unwrap_or(usize::MAX)).map_err(|e| {
-        match e {
+    let bytes =
+        read_bounded(&full, usize::try_from(cap).unwrap_or(usize::MAX)).map_err(|e| match e {
             Error::TooLarge(_) if *remaining < limit => Error::TooLarge(format!(
                 "The generator payload budget was exceeded reading {name}/{}.",
                 file.file
@@ -305,8 +311,7 @@ fn read_checked_file(
                 file.file
             )),
             other => other,
-        }
-    })?;
+        })?;
     let actual = asset_hash(&bytes);
     if actual != file.sha256 {
         return Err(Error::Invalid(format!(
@@ -628,16 +633,9 @@ mod tests {
         // 1. Newer version of `chip` (1.2.0) -> wins over shipped 1.0.0
         // 2. Brand-new `usb-c-receptacle` (1.0.0) -> added out-of-sync with app release
         // 3. Corrupted `bad-gen` -> skipped cleanly without breaking load_merged
-        let hub_gens = temp
-            .path()
-            .join("cache/registry/origins/abc123/generators");
+        let hub_gens = temp.path().join("cache/registry/origins/abc123/generators");
         write_bundle_dir(&hub_gens, "chip", Some("1.2.0"), b"\0asm-hub-v12")?;
-        write_bundle_dir(
-            &hub_gens,
-            "usb-c-receptacle",
-            Some("1.0.0"),
-            b"\0asm-usbc",
-        )?;
+        write_bundle_dir(&hub_gens, "usb-c-receptacle", Some("1.0.0"), b"\0asm-usbc")?;
         write_bundle_dir(&hub_gens, "bad-gen", Some("1.0.0"), b"\0asm-good")?;
         std::fs::write(hub_gens.join("bad-gen/bad-gen.wasm"), b"\0asm-tampered")?;
 

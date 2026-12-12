@@ -91,6 +91,14 @@
     {
       "change": 657,
       "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets (+372 bytes in describe), new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries in find, and build-board workflow"
+    },
+    {
+      "change": 923,
+      "paid_by": "70c04c98 and 0c271f42: library.generators lists the six Wave A/B generators (usb-c-receptacle, smd-crystal, barrel-jack, sma-coax, usb-micro-b, rj45), 917 bytes of entries and 6 separators, measured entry by entry at the beta2-smart-blueprints merge"
+    },
+    {
+      "change": -9,
+      "paid_by": "merge of beta2-smart-blueprints into m1: the reference-block and smart-blueprint catalog entries change the help corpus, and find's hits for \"place a component on the schematic\" come out 9 bytes shorter; every other reply is byte-equal to m1's"
     }
   ]
 }

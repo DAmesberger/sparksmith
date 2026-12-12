@@ -826,8 +826,9 @@ impl App {
                         Ok(snapshot) => {
                             let sheet = self.engine.project().sheets.first();
                             let pt = self.schematic.place_point();
-                            let offset_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(pt)
-                                .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
+                            let offset_nm =
+                                sparksmith_core::units::PointNm::from_mm_f64_rounded(pt)
+                                    .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
                             let rev = self.engine.revision();
                             let op = sparksmith_core::Operation::Block(
                                 sparksmith_core::instances::blocks::BlockCommand::InstantiateSnapshot {

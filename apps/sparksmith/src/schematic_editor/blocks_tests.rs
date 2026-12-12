@@ -526,11 +526,19 @@ fn instance_block_creates_linked_second_block_in_one_undo_step() -> TestResult {
         .template
         .as_ref()
         .ok_or("expected BlockTemplateLink on instanced block")?;
+    let src_block = s
+        .engine
+        .project()
+        .block(source_id)
+        .ok_or("source block missing")?;
     assert_eq!(link.template_block, source_id);
     assert!(link.auto_sync);
-    assert_eq!(link.member_map.len(), 2);
-    assert!(link.member_map.contains_key(&s.r1));
-    assert!(link.member_map.contains_key(&s.r2));
+    assert_eq!(src_block.slot_bindings.len(), 2);
+    assert_eq!(inst_block.slot_bindings.len(), 2);
+    assert_eq!(
+        src_block.slot_bindings.keys().collect::<Vec<_>>(),
+        inst_block.slot_bindings.keys().collect::<Vec<_>>()
+    );
     assert!(inst_block.sheet_region.is_some());
 
     // 1 single undo step restores the project completely.
@@ -753,5 +761,192 @@ fn border_click_syncs_selection_and_redraw_and_delete_work() -> TestResult {
         instances_before,
         "parts stay on sheet after deleting block"
     );
+    Ok(())
+}
+
+#[test]
+fn block_inspector_shows_smart_blueprint_sections_and_applies_suggestions_only_on_click()
+-> TestResult {
+    use sparksmith_core::model::block::{
+        BlockBlueprint, BlueprintCompute, BlueprintParam, BlueprintRule, BlueprintSlot,
+        BlueprintTopologyEdge, SlotRole,
+    };
+
+    let mut s = Sheet::new()?;
+    let mut grp = super::super::group::Group::default();
+    grp.instances.insert(s.r1);
+    grp.instances.insert(s.r2);
+    s.editor.set_selection(grp, s.engine.project());
+    let op = s.editor.on_tool("block", &s.engine).ok_or("no add op")?;
+    let Outcome::BlockAdded { block: block_id } = s.apply_like_app(op)? else {
+        return Err("expected BlockAdded".into());
+    };
+
+    let bp = BlockBlueprint {
+        source: Some("Synthetic UI Spec".into()),
+        anchor_slot: Some("r_top".into()),
+        slots: vec![
+            BlueprintSlot {
+                name: "r_top".into(),
+                role: SlotRole::Resistor,
+                optional: false,
+                mpn_prefix: None,
+                nominal_si: Some(10_000.0),
+                package_hint: None,
+            },
+            BlueprintSlot {
+                name: "r_bot".into(),
+                role: SlotRole::Resistor,
+                optional: false,
+                mpn_prefix: None,
+                nominal_si: Some(10_000.0),
+                package_hint: None,
+            },
+        ],
+        topology: vec![BlueprintTopologyEdge {
+            from_slot: "r_top".into(),
+            from_pin: "*".into(),
+            to_slot: "r_bot".into(),
+            to_pin: "*".into(),
+            net_tag: Some("mid".into()),
+        }],
+        params: vec![BlueprintParam {
+            name: "v_out".into(),
+            label: "Output voltage".into(),
+            unit: "V".into(),
+            default_si: 5.0,
+            min_si: Some(0.8),
+            max_si: Some(12.0),
+        }],
+        rules: vec![BlueprintRule {
+            id: "check_val".into(),
+            summary: "Resistor ratio matches target".into(),
+            script: r#"if bound("r_top") && value("r_top") < 40000.0 { forbid("Too low", ["r_top"]) } else { ok() }"#
+                .into(),
+            source: Some("p.14, Eq. 1".into()),
+        }],
+        computes: vec![BlueprintCompute {
+            slot: "r_top".into(),
+            label: "Top resistor".into(),
+            unit: "Ω".into(),
+            script: r#"snap_e96(param("v_out") * 10500.0)"#.into(),
+            source: Some("p.14, Table 2".into()),
+        }],
+        ..Default::default()
+    };
+    s.apply_like_app(Operation::Block(BlockCommand::SetBlueprint {
+        id: block_id,
+        blueprint: Some(bp),
+    }))?;
+
+    s.ctx.enable_accesskit();
+    let find_button =
+        |editor: &mut SchematicEditor, engine: &Engine, ctx: &egui::Context, label: &str| {
+            let out = crate::test_frame::run(
+                ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = editor.inspector(ui, engine);
+                },
+            );
+            let mut rect = None;
+            if let Some(update) = out.platform_output.accesskit_update {
+                for (_, node) in update.nodes {
+                    if node.label() == Some(label)
+                        && let Some(b) = node.bounds()
+                    {
+                        rect = Some(Rect::from_min_max(
+                            pos2(b.x0 as f32, b.y0 as f32),
+                            pos2(b.x1 as f32, b.y1 as f32),
+                        ));
+                    }
+                }
+            }
+            rect
+        };
+
+    // 1. Click "Match from Schematic" button in Slot Bindings section.
+    let match_rect = find_button(&mut s.editor, &s.engine, &s.ctx, "Match from Schematic")
+        .ok_or("Match from Schematic button missing")?;
+    let mut emitted = None;
+    let center = match_rect.center();
+    for ev in [
+        vec![Event::PointerMoved(center)],
+        vec![button(
+            center,
+            PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        )],
+        vec![button(
+            center,
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )],
+    ] {
+        let _ = crate::test_frame::run(
+            &s.ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1200.0))),
+                events: ev,
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(op) = s.editor.inspector(ui, &s.engine) {
+                    emitted = Some(op);
+                }
+            },
+        );
+    }
+    let match_op = emitted.ok_or("clicking Match from Schematic should emit MatchBlueprint")?;
+    assert!(matches!(
+        match_op,
+        Operation::Block(BlockCommand::MatchBlueprint { id }) if id == block_id
+    ));
+    s.apply_like_app(match_op)?;
+    assert_eq!(
+        s.engine
+            .project()
+            .block(block_id)
+            .ok_or("block")?
+            .slot_bindings
+            .len(),
+        2
+    );
+
+    // 2. Verify "Apply Suggested Values" button exists and emits explicit ApplySuggestedValues.
+    let apply_rect = find_button(&mut s.editor, &s.engine, &s.ctx, "Apply Suggested Values")
+        .ok_or("Apply Suggested Values button missing")?;
+    let mut apply_emitted = None;
+    let ac = apply_rect.center();
+    for ev in [
+        vec![Event::PointerMoved(ac)],
+        vec![button(ac, PointerButton::Primary, true, Modifiers::NONE)],
+        vec![button(ac, PointerButton::Primary, false, Modifiers::NONE)],
+    ] {
+        let _ = crate::test_frame::run(
+            &s.ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1200.0))),
+                events: ev,
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(op) = s.editor.inspector(ui, &s.engine) {
+                    apply_emitted = Some(op);
+                }
+            },
+        );
+    }
+    let apply_op =
+        apply_emitted.ok_or("clicking Apply Suggested Values should emit ApplySuggestedValues")?;
+    assert!(matches!(
+        apply_op,
+        Operation::Block(BlockCommand::ApplySuggestedValues { id, .. }) if id == block_id
+    ));
     Ok(())
 }

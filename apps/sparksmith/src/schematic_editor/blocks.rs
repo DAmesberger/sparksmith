@@ -97,6 +97,8 @@ pub(super) struct State {
     pub sync_to_pcb: Option<Id>,
     /// Top-left name pill screen rects cached during paint for click/drag hit-testing.
     pub pill_rects: Vec<(Id, Rect)>,
+    /// Smart parametric blueprint inspector state (parameters, slots, checks, suggestions).
+    pub blueprint_ui: crate::block_blueprint_ui::BlueprintUiState,
 }
 
 impl State {
@@ -1470,6 +1472,16 @@ impl SchematicEditor {
             };
             kit::value_row(ui, "Boundary", &boundary_label);
         });
+
+        if let Some(op) = crate::block_blueprint_ui::smart_blueprint_sections(
+            ui,
+            "schematic",
+            &mut self.blocks.blueprint_ui,
+            project,
+            block,
+        ) {
+            output = Some(op);
+        }
 
         let count = block.members.len();
         kit::section(

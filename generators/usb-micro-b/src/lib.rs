@@ -41,8 +41,16 @@ enum Mount {
 
 impl Mount {
     const ALL: [(Self, &'static str, &'static str); 2] = [
-        (Self::Hybrid, "hybrid", "Hybrid (SMD signal + THT shield slots)"),
-        (Self::Smd, "smd", "Surface-mount (SMD signal + SMD shield feet)"),
+        (
+            Self::Hybrid,
+            "hybrid",
+            "Hybrid (SMD signal + THT shield slots)",
+        ),
+        (
+            Self::Smd,
+            "smd",
+            "Surface-mount (SMD signal + SMD shield feet)",
+        ),
     ];
 
     fn of(key: &str) -> Option<Self> {
@@ -97,30 +105,175 @@ fn description_with(presets: Vec<Preset>) -> Description {
             group: Some("shell".into()),
             context: None,
         },
-        len("shell_width", "Shell top outer width", 6 * MM, 10 * MM, 7_500_000, "shell"),
-        len("shell_bot_width", "Shell bottom beveled width", 4_500_000, 9 * MM, 5_800_000, "shell"),
-        len("shell_depth", "Shell depth", 3_500_000, 9 * MM, 5 * MM, "shell"),
-        len("shell_height", "Shell height", 1_800_000, 4 * MM, 2_450_000, "shell"),
-        len("shell_thickness", "Shell sheet thickness", 150 * UM, 500 * UM, 250 * UM, "shell"),
-        len("bevel_height", "Lower trapezoidal bevel height", 400 * UM, 1_400_000, 750 * UM, "shell"),
+        len(
+            "shell_width",
+            "Shell top outer width",
+            6 * MM,
+            10 * MM,
+            7_500_000,
+            "shell",
+        ),
+        len(
+            "shell_bot_width",
+            "Shell bottom beveled width",
+            4_500_000,
+            9 * MM,
+            5_800_000,
+            "shell",
+        ),
+        len(
+            "shell_depth",
+            "Shell depth",
+            3_500_000,
+            9 * MM,
+            5 * MM,
+            "shell",
+        ),
+        len(
+            "shell_height",
+            "Shell height",
+            1_800_000,
+            4 * MM,
+            2_450_000,
+            "shell",
+        ),
+        len(
+            "shell_thickness",
+            "Shell sheet thickness",
+            150 * UM,
+            500 * UM,
+            250 * UM,
+            "shell",
+        ),
+        len(
+            "bevel_height",
+            "Lower trapezoidal bevel height",
+            400 * UM,
+            1_400_000,
+            750 * UM,
+            "shell",
+        ),
         coord("front_y", "Shell front face y", -2_500_000, "shell"),
-        len("pitch", "Signal contact pitch", 500 * UM, MM, 650 * UM, "contacts"),
-        coord("sig_pad_y", "Signal land row center y", 2_400_000, "contacts"),
-        len("sig_pad_w", "Signal land width", 200 * UM, 600 * UM, 400 * UM, "contacts"),
-        len("sig_pad_l", "Signal land length", 700 * UM, 2_500_000, 1_350_000, "contacts"),
-        len("s_front_x", "Front shield tab |x|", 2_500_000, 6 * MM, 3_650_000, "shield"),
+        len(
+            "pitch",
+            "Signal contact pitch",
+            500 * UM,
+            MM,
+            650 * UM,
+            "contacts",
+        ),
+        coord(
+            "sig_pad_y",
+            "Signal land row center y",
+            2_400_000,
+            "contacts",
+        ),
+        len(
+            "sig_pad_w",
+            "Signal land width",
+            200 * UM,
+            600 * UM,
+            400 * UM,
+            "contacts",
+        ),
+        len(
+            "sig_pad_l",
+            "Signal land length",
+            700 * UM,
+            2_500_000,
+            1_350_000,
+            "contacts",
+        ),
+        len(
+            "s_front_x",
+            "Front shield tab |x|",
+            2_500_000,
+            6 * MM,
+            3_650_000,
+            "shield",
+        ),
         coord("s_front_y", "Front shield tab y", -600_000, "shield"),
-        len("s_front_pad_w", "Front shield pad width (x)", 600 * UM, 3 * MM, 1_100_000, "shield"),
-        len("s_front_pad_l", "Front shield pad length (y)", 800 * UM, 3_500_000, 1_900_000, "shield"),
-        len("s_front_slot_w", "Front shield slot width (x)", 300 * UM, 1_500_000, 550 * UM, "shield"),
-        len("s_front_slot_l", "Front shield slot length (y)", 600 * UM, 2_800_000, 1_350_000, "shield"),
-        len("s_rear_x", "Rear shield tab |x|", 2_500_000, 6 * MM, 3_650_000, "shield"),
+        len(
+            "s_front_pad_w",
+            "Front shield pad width (x)",
+            600 * UM,
+            3 * MM,
+            1_100_000,
+            "shield",
+        ),
+        len(
+            "s_front_pad_l",
+            "Front shield pad length (y)",
+            800 * UM,
+            3_500_000,
+            1_900_000,
+            "shield",
+        ),
+        len(
+            "s_front_slot_w",
+            "Front shield slot width (x)",
+            300 * UM,
+            1_500_000,
+            550 * UM,
+            "shield",
+        ),
+        len(
+            "s_front_slot_l",
+            "Front shield slot length (y)",
+            600 * UM,
+            2_800_000,
+            1_350_000,
+            "shield",
+        ),
+        len(
+            "s_rear_x",
+            "Rear shield tab |x|",
+            2_500_000,
+            6 * MM,
+            3_650_000,
+            "shield",
+        ),
         coord("s_rear_y", "Rear shield tab y", 1_800_000, "shield"),
-        len("s_rear_pad_w", "Rear shield pad width (x)", 600 * UM, 3 * MM, 1_100_000, "shield"),
-        len("s_rear_pad_l", "Rear shield pad length (y)", 800 * UM, 3_500_000, 1_900_000, "shield"),
-        len("s_rear_slot_w", "Rear shield slot width (x)", 300 * UM, 1_500_000, 550 * UM, "shield"),
-        len("s_rear_slot_l", "Rear shield slot length (y)", 600 * UM, 2_800_000, 1_350_000, "shield"),
-        len("stake_length", "Shield stake length (hybrid) or foot thickness (SMD)", 150 * UM, 2_500_000, 850 * UM, "shield"),
+        len(
+            "s_rear_pad_w",
+            "Rear shield pad width (x)",
+            600 * UM,
+            3 * MM,
+            1_100_000,
+            "shield",
+        ),
+        len(
+            "s_rear_pad_l",
+            "Rear shield pad length (y)",
+            800 * UM,
+            3_500_000,
+            1_900_000,
+            "shield",
+        ),
+        len(
+            "s_rear_slot_w",
+            "Rear shield slot width (x)",
+            300 * UM,
+            1_500_000,
+            550 * UM,
+            "shield",
+        ),
+        len(
+            "s_rear_slot_l",
+            "Rear shield slot length (y)",
+            600 * UM,
+            2_800_000,
+            1_350_000,
+            "shield",
+        ),
+        len(
+            "stake_length",
+            "Shield stake length (hybrid) or foot thickness (SMD)",
+            150 * UM,
+            2_500_000,
+            850 * UM,
+            "shield",
+        ),
     ];
     let rules = vec![
         Rule {
@@ -297,24 +450,42 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         problems.push(problem("param.inconsistent", field, msg.to_string()));
     };
     if d.sig_pad_w >= d.pitch {
-        refuse("sig_pad_w", "Signal pad width must be narrower than contact pitch.");
+        refuse(
+            "sig_pad_w",
+            "Signal pad width must be narrower than contact pitch.",
+        );
     }
     if d.shell_bot_w >= d.shell_w {
-        refuse("shell_bot_width", "Trapezoidal bottom width must be narrower than shell top width.");
+        refuse(
+            "shell_bot_width",
+            "Trapezoidal bottom width must be narrower than shell top width.",
+        );
     }
     if 2 * d.pitch + half(d.sig_pad_w) >= half(d.shell_bot_w) {
-        refuse("pitch", "Five signal contacts do not fit inside the shell bottom width.");
+        refuse(
+            "pitch",
+            "Five signal contacts do not fit inside the shell bottom width.",
+        );
     }
     let sig_outer_x = 2 * d.pitch + half(d.sig_pad_w);
     if d.s_rear_x - half(d.s_rear_pad[0]) <= sig_outer_x + 200_000 {
-        refuse("s_rear_x", "Rear shield pads must stay clear of the outer signal pads.");
+        refuse(
+            "s_rear_x",
+            "Rear shield pads must stay clear of the outer signal pads.",
+        );
     }
     if d.mount == Mount::Hybrid {
         if d.s_front_slot[0] >= d.s_front_pad[0] || d.s_front_slot[1] >= d.s_front_pad[1] {
-            refuse("s_front_slot_w", "Front shield slot must stay inside its copper pad.");
+            refuse(
+                "s_front_slot_w",
+                "Front shield slot must stay inside its copper pad.",
+            );
         }
         if d.s_rear_slot[0] >= d.s_rear_pad[0] || d.s_rear_slot[1] >= d.s_rear_pad[1] {
-            refuse("s_rear_slot_w", "Rear shield slot must stay inside its copper pad.");
+            refuse(
+                "s_rear_slot_w",
+                "Rear shield slot must stay inside its copper pad.",
+            );
         }
     }
     if problems.is_empty() {
@@ -342,46 +513,66 @@ fn pads(d: &Dims) -> Vec<Pad> {
             kind: None,
         })
         .collect();
-    let shield_pad = |key: &str, at: [i64; 2], pad_size: [i64; 2], slot_size: [i64; 2]| match d.mount
-    {
-        Mount::Hybrid => Pad {
-            key: key.into(),
-            terminal: key.into(),
-            shape: PadShape::Oval { size: pad_size },
-            at,
-            rot_mdeg: 0,
-            side: Side::Top,
-            hole: Some(Hole {
-                shape: HoleShape::Slot {
-                    size: slot_size,
-                    rot_mdeg: None,
-                },
-                plated: true,
-                offset: None,
-            }),
-            mask: Opening::Default,
-            paste: Opening::None,
-            number: None,
-            kind: None,
-        },
-        Mount::Smd => Pad {
-            key: key.into(),
-            terminal: key.into(),
-            shape: PadShape::Rect { size: pad_size },
-            at,
-            rot_mdeg: 0,
-            side: Side::Top,
-            hole: None,
-            mask: Opening::Default,
-            paste: Opening::Default,
-            number: None,
-            kind: None,
-        },
-    };
-    out.push(shield_pad("S1", [-d.s_front_x, d.s_front_y], d.s_front_pad, d.s_front_slot));
-    out.push(shield_pad("S2", [d.s_front_x, d.s_front_y], d.s_front_pad, d.s_front_slot));
-    out.push(shield_pad("S3", [-d.s_rear_x, d.s_rear_y], d.s_rear_pad, d.s_rear_slot));
-    out.push(shield_pad("S4", [d.s_rear_x, d.s_rear_y], d.s_rear_pad, d.s_rear_slot));
+    let shield_pad =
+        |key: &str, at: [i64; 2], pad_size: [i64; 2], slot_size: [i64; 2]| match d.mount {
+            Mount::Hybrid => Pad {
+                key: key.into(),
+                terminal: key.into(),
+                shape: PadShape::Oval { size: pad_size },
+                at,
+                rot_mdeg: 0,
+                side: Side::Top,
+                hole: Some(Hole {
+                    shape: HoleShape::Slot {
+                        size: slot_size,
+                        rot_mdeg: None,
+                    },
+                    plated: true,
+                    offset: None,
+                }),
+                mask: Opening::Default,
+                paste: Opening::None,
+                number: None,
+                kind: None,
+            },
+            Mount::Smd => Pad {
+                key: key.into(),
+                terminal: key.into(),
+                shape: PadShape::Rect { size: pad_size },
+                at,
+                rot_mdeg: 0,
+                side: Side::Top,
+                hole: None,
+                mask: Opening::Default,
+                paste: Opening::Default,
+                number: None,
+                kind: None,
+            },
+        };
+    out.push(shield_pad(
+        "S1",
+        [-d.s_front_x, d.s_front_y],
+        d.s_front_pad,
+        d.s_front_slot,
+    ));
+    out.push(shield_pad(
+        "S2",
+        [d.s_front_x, d.s_front_y],
+        d.s_front_pad,
+        d.s_front_slot,
+    ));
+    out.push(shield_pad(
+        "S3",
+        [-d.s_rear_x, d.s_rear_y],
+        d.s_rear_pad,
+        d.s_rear_slot,
+    ));
+    out.push(shield_pad(
+        "S4",
+        [d.s_rear_x, d.s_rear_y],
+        d.s_rear_pad,
+        d.s_rear_slot,
+    ));
     out
 }
 

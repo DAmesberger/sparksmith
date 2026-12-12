@@ -306,7 +306,7 @@ fn marking_pin1_dot_disagreement(
         part.and_then(|p| p.definition.top_mark.as_deref()),
         component.definition.marking.as_deref(),
     )?;
-    let laid = crate::commands::instance_marking(project, placement.instance)
+    let laid = instances::marking::layout(project, placement.instance)
         .ok()
         .flatten()?;
 

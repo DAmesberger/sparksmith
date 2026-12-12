@@ -1,29 +1,38 @@
 //! Blocks: component instances that belong together in the whole design,
 //! on the sheets and on the board (docs/design/layout-blocks.md). This is
-//! their membership, which is explicit: a part joins or leaves only by a
-//! command, never by where it lies. What a block does on the board (its
-//! border, its move, its lock, and blueprint capture/application) is
-//! `layout::blocks`.
+//! their membership, slot-keyed blueprint matching, and Rhai formula rules.
+//! What a block does on the board (its border, its move, its lock, and
+//! blueprint capture/application) is `layout::blocks`.
 //!
 //! Each `block.*` command is one undo step.
+pub mod matcher;
+pub mod rules;
+
 use crate::diagnostics::{Error, Result};
 use crate::geometry::Point;
 use crate::ids::{Id, SheetId};
-use crate::instances;
 use crate::model::Project;
+use crate::model::block::LibraryBlockSnapshot;
 use crate::model::block::{
-    Block, BlockBlueprint, BlueprintRouteKind, BlueprintTerminal, MAX_BLOCK_NAME, SheetBlockRegion,
+    Block, BlockBlueprint, BlueprintRouteKind, BlueprintTerminal, MAX_BLOCK_NAME, MAX_SLOT_NAME,
+    SheetBlockRegion,
 };
-use crate::schematic::blocks::LibraryBlockSnapshot;
 use crate::units::PointNm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use matcher::{MatchReport, match_blueprint};
+pub use rules::{
+    BlueprintEvaluation, BlueprintRuleResult, BlueprintVerdictKind, ComputedSuggestion,
+    MAX_BLUEPRINT_SCRIPT_BYTES, apply_suggested_values, evaluate_blueprint, evaluate_computes,
+};
 
 fn default_true() -> bool {
     true
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum BlockCommand {
@@ -93,7 +102,7 @@ pub enum BlockCommand {
         #[serde(default)]
         region: Option<SheetBlockRegion>,
     },
-    /// Set or clear a block's generic placement and strictly internal routing blueprint.
+    /// Set or clear a block's slot-keyed placement, internal routing, and rule blueprint.
     #[serde(rename = "block.set_blueprint")]
     SetBlueprint {
         id: Id,
@@ -113,7 +122,7 @@ pub enum BlockCommand {
         sync_instances: bool,
     },
     /// Stamp a block's own or template blueprint at its live pose.
-    /// Updates member placements via `member_map` and `net_anchor` and
+    /// Updates member placements via `slot_bindings` and `net_anchor` and
     /// optionally stamps internal tracks, vias, pours, and keepouts.
     #[serde(rename = "block.apply_blueprint")]
     ApplyBlueprint {
@@ -132,9 +141,12 @@ pub enum BlockCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Instantiate a saved reference-layout block snapshot (member definitions,
-    /// de-duplicated instances, strictly internal schematic wiring, `SheetBlockRegion`,
-    /// PCB `outline`, and remapped `BlockBlueprint`) in one atomic undo step.
+    /// Instantiate a saved reference-layout block snapshot in one atomic undo step.
+    ///
+    /// Imports its member definitions, de-duplicated instances, strictly
+    /// internal schematic wiring, `SheetBlockRegion`, PCB `outline` and
+    /// slot-keyed `BlockBlueprint`, with `slot_bindings` remapped onto the
+    /// new members.
     #[serde(rename = "block.instantiate_snapshot")]
     InstantiateSnapshot {
         snapshot: Box<LibraryBlockSnapshot>,
@@ -144,6 +156,34 @@ pub enum BlockCommand {
         board_offset_nm: Option<PointNm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// Match a block's members onto its blueprint's semantic slots via schematic netlist topology.
+    /// Commits the resolved `slot_bindings` in one undo step and returns the [`MatchReport`].
+    #[serde(rename = "block.match_blueprint")]
+    MatchBlueprint { id: Id },
+    /// Manually bind or clear one semantic blueprint slot on a block.
+    #[serde(rename = "block.set_slot_binding")]
+    SetSlotBinding {
+        id: Id,
+        slot: String,
+        #[serde(default)]
+        instance: Option<Id>,
+    },
+    /// Set or reset one configurable SI design parameter on a block.
+    #[serde(rename = "block.set_param")]
+    SetParam {
+        id: Id,
+        name: String,
+        #[serde(default)]
+        value_si: Option<f64>,
+    },
+    /// Explicitly apply advisory blueprint compute suggestions to bound component instances.
+    /// Never runs automatically; updates all differing slots when `slots` is empty.
+    #[serde(rename = "block.apply_suggested_values")]
+    ApplySuggestedValues {
+        id: Id,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slots: Vec<String>,
     },
 }
 
@@ -163,6 +203,10 @@ declare_entries!(BlockCommand in project {
     ApplyBlueprint "block.apply_blueprint" Edit "Apply a block's blueprint" [in layout, since(6, 0)],
     InstanceSchematic "block.instance_schematic" Edit "Instance a block on the schematic" [since(14, 0), returns(block_added)],
     InstantiateSnapshot "block.instantiate_snapshot" Edit "Instantiate a reference block snapshot" [since(14, 1), returns(block_added)],
+    MatchBlueprint "block.match_blueprint" Edit "Match blueprint slots from schematic" [since(15, 0), returns(block_matched)],
+    SetSlotBinding "block.set_slot_binding" Edit "Bind a blueprint slot" [since(15, 0)],
+    SetParam "block.set_param" Edit "Set a blueprint parameter" [since(15, 0)],
+    ApplySuggestedValues "block.apply_suggested_values" Edit "Apply suggested blueprint values" [since(15, 0), returns(block_values_applied)],
 });
 
 /// The block `instance` is in.
@@ -171,6 +215,19 @@ pub fn block_of(project: &Project, instance: Id) -> Option<&Block> {
         .blocks
         .iter()
         .find(|b| b.members.binary_search(&instance).is_ok())
+}
+
+/// Resolve the effective [`BlockBlueprint`] for `block`: own blueprint takes
+/// precedence, otherwise its linked `template_block`'s blueprint.
+pub fn effective_blueprint<'a>(
+    project: &'a Project,
+    block: &'a Block,
+) -> Option<&'a BlockBlueprint> {
+    if let Some(ref bp) = block.blueprint {
+        return Some(bp);
+    }
+    let link = block.template.as_ref()?;
+    project.block(link.template_block)?.blueprint.as_ref()
 }
 
 /// The part by its designator, else by its ID.
@@ -192,6 +249,41 @@ pub(crate) fn edit(project: &mut Project, id: Id) -> Result<&mut Block> {
         .iter_mut()
         .find(|b| b.id == id)
         .ok_or_else(|| Error::NotFound(format!("unknown block {id}")))
+}
+
+fn valid_identifier(text: &str, label: &str) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!("{label} must not be empty")));
+    }
+    if trimmed.len() > MAX_SLOT_NAME {
+        return Err(Error::Limit(format!(
+            "{label} is at most {MAX_SLOT_NAME} bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Synthesize a deterministic, unique slot name for `inst_id` within `used`
+/// (used when capturing or instancing a block whose members are not yet bound).
+pub fn allocate_slot_name(project: &Project, inst_id: Id, used: &mut BTreeSet<String>) -> String {
+    let base = project
+        .instance(inst_id)
+        .map(|i| matcher::normalize_key(&i.designator))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("part_{inst_id}"));
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2..=10_000 {
+        let cand = format!("{base}_{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    let fallback = format!("slot_{inst_id}");
+    used.insert(fallback.clone());
+    fallback
 }
 
 /// `name` as it is stored; refused when it is empty, too long, not
@@ -326,73 +418,178 @@ pub(crate) fn validate_polygon_nm(pts: &[PointNm], label: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_blueprint_terminal(
-    project: &Project,
-    block: &Block,
-    term: &BlueprintTerminal,
-    label: &str,
-) -> Result<()> {
-    if block.members.binary_search(&term.instance).is_err() {
-        return Err(Error::Invalid(format!(
-            "{label} references {} which is not a member of block {}",
-            part_name(project, term.instance),
-            block.name
-        )));
-    }
-    if term.pad.trim().is_empty() {
-        return Err(Error::Invalid(format!(
-            "{label} terminal pad name must not be empty"
-        )));
-    }
-    if let Some(inst) = project.instance(term.instance)
-        && let Ok(resolved) = instances::resolve(&project.library, inst)
-        && let Some(physical) = resolved.physical
-        && !physical
-            .footprint
-            .definition
-            .pads
-            .iter()
-            .any(|p| p.number == term.pad)
+fn check_slot_ref(slot: &str, declared: &BTreeSet<&str>, label: &str) -> Result<()> {
+    let trimmed = slot.trim();
+    if trimmed.is_empty()
+        || trimmed != slot
+        || slot.len() > MAX_SLOT_NAME
+        || slot.chars().any(char::is_control)
     {
         return Err(Error::Invalid(format!(
-            "{label} references unknown pad `{}` on {}",
-            term.pad, inst.designator
+            "{label} references an invalid slot name '{slot}'"
+        )));
+    }
+    if !declared.is_empty() && !declared.contains(slot) {
+        return Err(Error::Invalid(format!(
+            "{label} references undeclared slot '{slot}'"
         )));
     }
     Ok(())
 }
 
-/// Validate a [`BlockBlueprint`] against `block` and `project`.
-pub(crate) fn validate_blueprint(
-    project: &Project,
-    block: &Block,
-    bp: &BlockBlueprint,
+fn validate_blueprint_terminal(
+    term: &BlueprintTerminal,
+    declared: &BTreeSet<&str>,
+    label: &str,
 ) -> Result<()> {
-    if let Some(anchor) = bp.anchor
-        && block.members.binary_search(&anchor).is_err()
-    {
+    check_slot_ref(&term.slot, declared, label)?;
+    if term.pad.trim().is_empty() {
         return Err(Error::Invalid(format!(
-            "blueprint anchor {} is not a member of block {}",
-            part_name(project, anchor),
-            block.name
+            "{label} terminal pad name must not be empty"
         )));
     }
-    let mut seen_placed = BTreeSet::new();
-    for p in &bp.placements {
-        if block.members.binary_search(&p.instance).is_err() {
+    Ok(())
+}
+
+/// Validate a slot-keyed [`BlockBlueprint`].
+pub(crate) fn validate_blueprint(bp: &BlockBlueprint) -> Result<()> {
+    let mut declared: BTreeSet<&str> = BTreeSet::new();
+    for slot in &bp.slots {
+        let name = slot.name.as_str();
+        if name.trim() != name
+            || name.is_empty()
+            || name.len() > MAX_SLOT_NAME
+            || name.chars().any(char::is_control)
+        {
             return Err(Error::Invalid(format!(
-                "blueprint placement references {} which is not a member of block {}",
-                part_name(project, p.instance),
-                block.name
+                "blueprint slot name '{name}' must be trimmed, non-empty, and printable"
             )));
         }
-        if !seen_placed.insert(p.instance) {
+        if !declared.insert(name) {
             return Err(Error::Invalid(format!(
-                "blueprint lists {} more than once",
-                part_name(project, p.instance)
+                "blueprint declares slot '{name}' more than once"
+            )));
+        }
+        if let Some(nom) = slot.nominal_si
+            && (!nom.is_finite() || nom <= 0.0)
+        {
+            return Err(Error::Invalid(format!(
+                "blueprint slot '{name}' nominal_si must be positive and finite"
             )));
         }
     }
+
+    if let Some(ref anchor) = bp.anchor_slot {
+        check_slot_ref(anchor, &declared, "blueprint anchor_slot")?;
+    }
+
+    for edge in &bp.topology {
+        check_slot_ref(&edge.from_slot, &declared, "blueprint topology from_slot")?;
+        check_slot_ref(&edge.to_slot, &declared, "blueprint topology to_slot")?;
+        if edge.from_pin.trim().is_empty() || edge.to_pin.trim().is_empty() {
+            return Err(Error::Invalid(
+                "blueprint topology edge pin names must not be empty".into(),
+            ));
+        }
+    }
+
+    let mut seen_params = BTreeSet::new();
+    for p in &bp.params {
+        let name = p.name.as_str();
+        if name.trim() != name
+            || name.is_empty()
+            || name.len() > MAX_SLOT_NAME
+            || name.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid(format!(
+                "blueprint parameter name '{name}' must be trimmed, non-empty, and printable"
+            )));
+        }
+        if !seen_params.insert(name) {
+            return Err(Error::Invalid(format!(
+                "blueprint declares parameter '{name}' more than once"
+            )));
+        }
+        if !p.default_si.is_finite() {
+            return Err(Error::Invalid(format!(
+                "blueprint parameter '{name}' default_si must be finite"
+            )));
+        }
+        if let Some(lo) = p.min_si
+            && !lo.is_finite()
+        {
+            return Err(Error::Invalid(format!(
+                "blueprint parameter '{name}' min_si must be finite"
+            )));
+        }
+        if let Some(hi) = p.max_si
+            && !hi.is_finite()
+        {
+            return Err(Error::Invalid(format!(
+                "blueprint parameter '{name}' max_si must be finite"
+            )));
+        }
+        if let (Some(lo), Some(hi)) = (p.min_si, p.max_si)
+            && lo > hi
+        {
+            return Err(Error::Invalid(format!(
+                "blueprint parameter '{name}' min_si exceeds max_si"
+            )));
+        }
+    }
+
+    let mut seen_rules = BTreeSet::new();
+    for rule in &bp.rules {
+        let id = rule.id.trim();
+        if id.is_empty() || id.len() > MAX_SLOT_NAME || id.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "blueprint rule id must be non-empty and printable".into(),
+            ));
+        }
+        if !seen_rules.insert(id) {
+            return Err(Error::Invalid(format!(
+                "blueprint declares rule '{id}' more than once"
+            )));
+        }
+        if rule.script.trim().is_empty() {
+            return Err(Error::Invalid(format!(
+                "blueprint rule '{id}' script must not be empty"
+            )));
+        }
+        if rule.script.len() > MAX_BLUEPRINT_SCRIPT_BYTES {
+            return Err(Error::Limit(format!(
+                "blueprint rule '{id}' script exceeds {MAX_BLUEPRINT_SCRIPT_BYTES} bytes"
+            )));
+        }
+    }
+
+    for compute in &bp.computes {
+        check_slot_ref(&compute.slot, &declared, "blueprint compute")?;
+        if compute.script.trim().is_empty() {
+            return Err(Error::Invalid(format!(
+                "blueprint compute for slot '{}' script must not be empty",
+                compute.slot
+            )));
+        }
+        if compute.script.len() > MAX_BLUEPRINT_SCRIPT_BYTES {
+            return Err(Error::Limit(format!(
+                "blueprint compute for slot '{}' script exceeds {MAX_BLUEPRINT_SCRIPT_BYTES} bytes",
+                compute.slot
+            )));
+        }
+    }
+
+    let mut seen_placed = BTreeSet::new();
+    for p in &bp.placements {
+        check_slot_ref(&p.slot, &declared, "blueprint placement")?;
+        if !seen_placed.insert(p.slot.as_str()) {
+            return Err(Error::Invalid(format!(
+                "blueprint placement lists slot '{}' more than once",
+                p.slot
+            )));
+        }
+    }
+
     for r in &bp.routes {
         match r.kind {
             BlueprintRouteKind::Track => {
@@ -411,7 +608,7 @@ pub(crate) fn validate_blueprint(
                         "blueprint track route requires a net_anchor terminal".into(),
                     ));
                 };
-                validate_blueprint_terminal(project, block, anchor, "blueprint track")?;
+                validate_blueprint_terminal(anchor, &declared, "blueprint track")?;
             }
             BlueprintRouteKind::Pour => {
                 validate_polygon_nm(&r.points, "blueprint pour")?;
@@ -420,18 +617,19 @@ pub(crate) fn validate_blueprint(
                         "blueprint pour route requires a net_anchor terminal".into(),
                     ));
                 };
-                validate_blueprint_terminal(project, block, anchor, "blueprint pour")?;
+                validate_blueprint_terminal(anchor, &declared, "blueprint pour")?;
             }
             BlueprintRouteKind::Keepout => {
                 validate_polygon_nm(&r.points, "blueprint keepout")?;
                 if let Some(anchor) = &r.net_anchor {
-                    validate_blueprint_terminal(project, block, anchor, "blueprint keepout")?;
+                    validate_blueprint_terminal(anchor, &declared, "blueprint keepout")?;
                 }
             }
         }
     }
+
     for v in &bp.vias {
-        validate_blueprint_terminal(project, block, &v.net_anchor, "blueprint via")?;
+        validate_blueprint_terminal(&v.net_anchor, &declared, "blueprint via")?;
         if v.drill_nm.get() <= 0 {
             return Err(Error::Invalid(
                 "blueprint via drill_nm must be positive".into(),
@@ -443,18 +641,13 @@ pub(crate) fn validate_blueprint(
             ));
         }
     }
+
     for c in &bp.constraints {
-        if block.members.binary_search(&c.instance).is_err()
-            || block.members.binary_search(&c.near_instance).is_err()
-        {
-            return Err(Error::Invalid(format!(
-                "blueprint proximity constraint references a part outside block {}",
-                block.name
-            )));
-        }
-        if c.instance == c.near_instance {
+        check_slot_ref(&c.slot, &declared, "blueprint proximity slot")?;
+        check_slot_ref(&c.near_slot, &declared, "blueprint proximity near_slot")?;
+        if c.slot == c.near_slot {
             return Err(Error::Invalid(
-                "blueprint proximity constraint must name two distinct members".into(),
+                "blueprint proximity constraint must name two distinct slots".into(),
             ));
         }
         if c.max_dist_nm.get() <= 0 {
@@ -466,43 +659,22 @@ pub(crate) fn validate_blueprint(
     Ok(())
 }
 
-/// Prune any blueprint entries referencing members no longer in `block.members`.
-fn prune_blueprint_to_members(block: &mut Block) {
-    let Some(bp) = block.blueprint.as_mut() else {
-        return;
-    };
-    let has = |id: Id| block.members.binary_search(&id).is_ok();
-    if let Some(anchor) = bp.anchor
-        && !has(anchor)
-    {
-        bp.anchor = None;
-    }
-    bp.placements.retain(|p| has(p.instance));
-    bp.routes
-        .retain(|r| r.net_anchor.as_ref().is_none_or(|t| has(t.instance)));
-    bp.vias.retain(|v| has(v.net_anchor.instance));
-    bp.constraints
-        .retain(|c| has(c.instance) && has(c.near_instance));
+/// Drop slot bindings pointing at members no longer in `block.members`.
+fn prune_bindings_to_members(block: &mut Block) {
+    block
+        .slot_bindings
+        .retain(|_, inst_id| block.members.binary_search(inst_id).is_ok());
 }
 
-/// Prune template links across all blocks so no link references deleted blocks or members.
+/// Drop template links referencing deleted blocks.
 fn prune_template_links(project: &mut Project) {
-    let members_by_block: std::collections::BTreeMap<Id, Vec<Id>> = project
-        .blocks
-        .iter()
-        .map(|b| (b.id, b.members.clone()))
-        .collect();
+    let existing: BTreeSet<Id> = project.blocks.iter().map(|b| b.id).collect();
     for block in project.blocks.iter_mut() {
-        let Some(link) = block.template.as_mut() else {
-            continue;
-        };
-        let Some(tmpl_members) = members_by_block.get(&link.template_block) else {
+        if let Some(ref link) = block.template
+            && !existing.contains(&link.template_block)
+        {
             block.template = None;
-            continue;
-        };
-        link.member_map.retain(|src, dst| {
-            tmpl_members.binary_search(src).is_ok() && block.members.binary_search(dst).is_ok()
-        });
+        }
     }
 }
 
@@ -552,6 +724,8 @@ pub fn add(project: &mut Project, name: Option<&str>, parts: &[Id]) -> Result<Id
         outline: Vec::new(),
         template: None,
         blueprint: None,
+        slot_bindings: BTreeMap::new(),
+        param_values: BTreeMap::new(),
     });
     Ok(id)
 }
@@ -589,7 +763,7 @@ pub fn set_members(project: &mut Project, id: Id, take: &[Id], release: &[Id]) -
     }
     let blk = edit(project, id)?;
     blk.members = next.into_iter().collect();
-    prune_blueprint_to_members(blk);
+    prune_bindings_to_members(blk);
     prune_template_links(project);
     Ok(())
 }
@@ -622,18 +796,103 @@ pub fn set_sheet_region(
     Ok(())
 }
 
-/// `block.set_blueprint`: sets or clears a block's generic placement & internal
-/// routing blueprint.
+/// `block.set_blueprint`: sets or clears a block's slot-keyed blueprint.
 pub fn set_blueprint(
     project: &mut Project,
     id: Id,
     blueprint: Option<BlockBlueprint>,
 ) -> Result<()> {
-    let block = find(project, id)?.clone();
+    find(project, id)?;
     if let Some(ref bp) = blueprint {
-        validate_blueprint(project, &block, bp)?;
+        validate_blueprint(bp)?;
     }
     edit(project, id)?.blueprint = blueprint;
+    Ok(())
+}
+
+/// `block.match_blueprint`: runs the automatic netlist topology matcher on
+/// `block` against its effective blueprint, stores the resulting
+/// `slot_bindings`, and returns the [`MatchReport`].
+pub fn match_and_bind_blueprint(project: &mut Project, id: Id) -> Result<MatchReport> {
+    let block = find(project, id)?.clone();
+    let bp = effective_blueprint(project, &block)
+        .cloned()
+        .ok_or_else(|| {
+            Error::Conflict(format!(
+                "Block {} has no blueprint or linked template blueprint to match",
+                block.name
+            ))
+        })?;
+    let report = match_blueprint(project, &block, &bp);
+    edit(project, id)?.slot_bindings = report.bindings.clone();
+    Ok(report)
+}
+
+/// `block.set_slot_binding`: manually bind `slot` to `instance` (or clear when `None`).
+pub fn set_slot_binding(
+    project: &mut Project,
+    id: Id,
+    slot: &str,
+    instance: Option<Id>,
+) -> Result<()> {
+    let slot = valid_identifier(slot, "blueprint slot")?;
+    let block = find(project, id)?;
+    if let Some(inst_id) = instance
+        && block.members.binary_search(&inst_id).is_err()
+    {
+        return Err(Error::Invalid(format!(
+            "{} is not a member of block {}",
+            part_name(project, inst_id),
+            block.name
+        )));
+    }
+    let blk = edit(project, id)?;
+    match instance {
+        Some(inst_id) => {
+            // Keep slot bindings injective: unbind any other slot currently pointing at `inst_id`.
+            blk.slot_bindings
+                .retain(|k, &mut v| k == &slot || v != inst_id);
+            blk.slot_bindings.insert(slot, inst_id);
+        }
+        None => {
+            blk.slot_bindings.remove(&slot);
+        }
+    }
+    Ok(())
+}
+
+/// `block.set_param`: set (or reset when `None`) one configurable SI parameter on a block.
+pub fn set_param(project: &mut Project, id: Id, name: &str, value_si: Option<f64>) -> Result<()> {
+    let name = valid_identifier(name, "blueprint parameter")?;
+    let block = find(project, id)?.clone();
+    if let Some(v) = value_si {
+        if !v.is_finite() {
+            return Err(Error::Invalid(format!(
+                "parameter '{name}' value must be finite"
+            )));
+        }
+        if let Some(bp) = effective_blueprint(project, &block)
+            && let Some(param) = bp.params.iter().find(|p| p.name == name)
+        {
+            if let Some(lo) = param.min_si
+                && v < lo
+            {
+                return Err(Error::Invalid(format!(
+                    "parameter '{name}' value {v} is below minimum {lo}"
+                )));
+            }
+            if let Some(hi) = param.max_si
+                && v > hi
+            {
+                return Err(Error::Invalid(format!(
+                    "parameter '{name}' value {v} exceeds maximum {hi}"
+                )));
+            }
+        }
+        edit(project, id)?.param_values.insert(name, v);
+    } else {
+        edit(project, id)?.param_values.remove(&name);
+    }
     Ok(())
 }
 
@@ -671,7 +930,7 @@ pub fn follow_instances(project: &mut Project) {
     let live: BTreeSet<Id> = project.instances.iter().map(|i| i.id).collect();
     for block in project.blocks.iter_mut() {
         block.members.retain(|id| live.contains(id));
-        prune_blueprint_to_members(block);
+        prune_bindings_to_members(block);
     }
     project.blocks.retain(|b| !b.members.is_empty());
     prune_template_links(project);
@@ -679,7 +938,7 @@ pub fn follow_instances(project: &mut Project) {
 
 /// The blocks' invariants: named once each, with members that exist, in
 /// identity order, each in one block, with valid optional outlines, sheet
-/// regions, template links, and blueprints.
+/// regions, template links, slot bindings, parameter values, and blueprints.
 pub(crate) fn check(project: &Project) -> Result<()> {
     let invalid = |why: &str| Err(Error::Invalid(format!("block: {why}")));
     let mut names = BTreeSet::new();
@@ -718,24 +977,40 @@ pub(crate) fn check(project: &Project) -> Result<()> {
             if link.template_block == block.id {
                 return invalid("a block cannot be its own template");
             }
-            let Some(tmpl) = project.block(link.template_block) else {
+            if project.block(link.template_block).is_none() {
                 return invalid("a block template_block does not exist");
-            };
-            let mut mapped_dsts = BTreeSet::new();
-            for (&src, &dst) in &link.member_map {
-                if tmpl.members.binary_search(&src).is_err() {
-                    return invalid("template member_map source is not in template block");
-                }
-                if block.members.binary_search(&dst).is_err() {
-                    return invalid("template member_map target is not in this block");
-                }
-                if !mapped_dsts.insert(dst) {
-                    return invalid("template member_map maps two sources to the same member");
-                }
+            }
+        }
+        let mut bound_instances = BTreeSet::new();
+        for (slot, &inst_id) in &block.slot_bindings {
+            if slot.trim() != slot
+                || slot.is_empty()
+                || slot.len() > MAX_SLOT_NAME
+                || slot.chars().any(char::is_control)
+            {
+                return invalid("slot_bindings keys must be trimmed, non-empty, and printable");
+            }
+            if block.members.binary_search(&inst_id).is_err() {
+                return invalid("slot_bindings target is not a member of this block");
+            }
+            if !bound_instances.insert(inst_id) {
+                return invalid("slot_bindings maps two slots to the same member");
+            }
+        }
+        for (param_name, &value) in &block.param_values {
+            if param_name.trim() != param_name
+                || param_name.is_empty()
+                || param_name.len() > MAX_SLOT_NAME
+                || param_name.chars().any(char::is_control)
+            {
+                return invalid("param_values keys must be trimmed, non-empty, and printable");
+            }
+            if !value.is_finite() {
+                return invalid("param_values must be finite");
             }
         }
         if let Some(ref bp) = block.blueprint {
-            validate_blueprint(project, block, bp)?;
+            validate_blueprint(bp)?;
         }
     }
     Ok(())

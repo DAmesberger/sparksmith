@@ -1011,7 +1011,7 @@ fn feature_for_panel(panel: &str) -> &'static str {
 fn feature_for_generator(generator: &str) -> &'static str {
     match generator {
         "chip" | "molded" | "electrolytic" | "gull-wing" | "tabbed" | "no-lead" | "grid"
-        | "power-inductor" | "tht" | "module" => "generators-ic-and-discrete",
+        | "power-inductor" | "tht" | "module" | "smd-crystal" => "generators-ic-and-discrete",
         _ => "generators-connectors-and-hardware",
     }
 }
@@ -1024,6 +1024,7 @@ fn feature_for_finding_domain(domain: &str) -> &'static str {
             "part-editor-symbol-and-properties"
         }
         "binding" | "package_row" | "pinout" => "part-editor-pinout-and-mapping",
+        "block" => "layout-blocks-and-blueprints",
         "board" => "design-rules-and-net-classes",
         "config" | "function" | "resource" | "rule" => "pin-mux-and-rhai-rules",
         "erc" | "instance" | "tie" => "schematic-annotation-and-erc",

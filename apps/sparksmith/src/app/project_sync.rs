@@ -2062,7 +2062,11 @@ impl App {
         });
     }
 
-    pub(super) fn dispatch_program_action(&mut self, ctx: &egui::Context, action: ProgramHubAction) {
+    pub(super) fn dispatch_program_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: ProgramHubAction,
+    ) {
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
             return;
@@ -2093,7 +2097,10 @@ impl App {
     /// copy-once Recovery Key modal. Returns the keypair's short fingerprint on
     /// success, or an actionable error message when generation or OS keychain
     /// persistence fails.
-    pub(super) fn initialize_local_e2ee_key(&mut self, registry_url: &str) -> Result<String, String> {
+    pub(super) fn initialize_local_e2ee_key(
+        &mut self,
+        registry_url: &str,
+    ) -> Result<String, String> {
         self.initialize_local_e2ee_key_with(registry_url, |url, kp| {
             keychain_store_keypair(url, kp).map_err(|e| e.to_string())
         })
@@ -2870,8 +2877,9 @@ impl App {
                     self.project_sync.hub_job = None;
                     self.project_sync.hub_checked = true;
                     self.project_sync.hub_status = None;
-                    self.project_sync.hub_error =
-                        Some("Hub refresh stopped unexpectedly. Click Refresh Hub to retry.".into());
+                    self.project_sync.hub_error = Some(
+                        "Hub refresh stopped unexpectedly. Click Refresh Hub to retry.".into(),
+                    );
                 }
             }
         }
@@ -4311,7 +4319,9 @@ mod tests {
         let failed = ax
             .app
             .initialize_local_e2ee_key_with(url, |_, _| Err("libsecret daemon unavailable".into()));
-        let err = failed.err().ok_or("expected Err when keychain store fails")?;
+        let err = failed
+            .err()
+            .ok_or("expected Err when keychain store fails")?;
         assert!(
             err.contains("libsecret daemon unavailable"),
             "must propagate keychain failure detail: {err}"

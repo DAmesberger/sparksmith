@@ -170,23 +170,14 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
         // Row 3: Inline 3-way AI Privacy Mode selector when connected to ai.sparksmith.io.
         if view.connected_relay {
             let plan_restricted = view.plan_locked_sovereign
-                || (!view.allowed_modes.is_empty()
-                    && PrivacyModeOption::ALL
-                        .iter()
-                        .any(|opt| !view.allowed_modes.iter().any(|m| m == opt.wire())));
-            let heading = if view.locked_sovereign || view.plan_locked_sovereign {
-                "Privacy (Locked)"
-            } else {
-                "Privacy mode"
-            };
+                || (!view.allowed_modes.is_empty() && PrivacyModeOption::ALL.iter().any(|opt| !view.allowed_modes.iter().any(|m| m == opt.wire())));
+            let heading = if view.locked_sovereign || view.plan_locked_sovereign { "Privacy (Locked)" } else { "Privacy mode" };
             ui.add(egui::Label::new(RichText::new(heading).size(t.font_small).color(t.form_dim)));
             ui.horizontal_wrapped(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 for option in PrivacyModeOption::ALL {
-                    let allowed_by_plan = (!view.plan_locked_sovereign
-                        || option == PrivacyModeOption::EuSovereign)
-                        && (view.allowed_modes.is_empty()
-                            || view.allowed_modes.iter().any(|m| m == option.wire()));
+                    let allowed_by_plan = (!view.plan_locked_sovereign || option == PrivacyModeOption::EuSovereign)
+                        && (view.allowed_modes.is_empty() || view.allowed_modes.iter().any(|m| m == option.wire()));
                     let active = if view.locked_sovereign || view.plan_locked_sovereign {
                         option == PrivacyModeOption::EuSovereign
                     } else {
@@ -202,9 +193,7 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
                     let resp = if view.locked_sovereign {
                         resp.on_disabled_hover_text("Locked to EU Sovereign by Hub project policy.")
                     } else if !allowed_by_plan {
-                        resp.on_disabled_hover_text(
-                            "Requires Personal or Team — manage on hub.sparksmith.io",
-                        )
+                        resp.on_disabled_hover_text("Requires Personal or Team — manage on hub.sparksmith.io")
                     } else {
                         resp
                     };
@@ -215,15 +204,8 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
             });
             if plan_restricted && !view.locked_sovereign {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(
-                        RichText::new("Requires Personal or Team — manage on")
-                            .size(t.font_small)
-                            .color(t.form_dim),
-                    ));
-                    ui.hyperlink_to(
-                        RichText::new("hub.sparksmith.io").size(t.font_small),
-                        "https://hub.sparksmith.io/account",
-                    );
+                    ui.add(egui::Label::new(RichText::new("Requires Personal or Team — manage on").size(t.font_small).color(t.form_dim)));
+                    ui.hyperlink_to(RichText::new("hub.sparksmith.io").size(t.font_small), "https://hub.sparksmith.io/account");
                 });
             }
         }

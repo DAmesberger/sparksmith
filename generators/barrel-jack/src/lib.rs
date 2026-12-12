@@ -48,7 +48,11 @@ impl Style {
             "tht_shielded",
             "Through-hole 2-pin, shielded",
         ),
-        (Self::Smd3Pin, "smd_3pin", "Surface-mount 3-pin (with shunt)"),
+        (
+            Self::Smd3Pin,
+            "smd_3pin",
+            "Surface-mount 3-pin (with shunt)",
+        ),
     ];
 
     fn of(key: &str) -> Option<Self> {
@@ -103,42 +107,231 @@ fn description_with(presets: Vec<Preset>) -> Description {
             group: Some("body".into()),
             context: None,
         },
-        len("body_width", "Housing width", 5 * MM, 20 * MM, 9 * MM, "body"),
-        len("body_depth", "Housing depth", 8 * MM, 25 * MM, 14_400_000, "body"),
-        len("body_height", "Housing height", 5 * MM, 20 * MM, 11 * MM, "body"),
-        len("bezel_depth", "Front bezel step depth", MM, 8 * MM, 3_500_000, "body"),
-        len("bore_diameter", "Front entry bore diameter", 3 * MM, 12 * MM, 6_500_000, "body"),
-        len("bore_z", "Barrel axis height above board", 2 * MM, 15 * MM, 6_500_000, "body"),
-        len("bore_depth", "Plug insertion bore depth", 4 * MM, 18 * MM, 9_500_000, "body"),
-        len("pin_diameter", "Center pin diameter", 800 * UM, 4 * MM, 2 * MM, "body"),
-        len("tail_length", "Through-hole blade length below board", MM, 8 * MM, 3_500_000, "leads"),
+        len(
+            "body_width",
+            "Housing width",
+            5 * MM,
+            20 * MM,
+            9 * MM,
+            "body",
+        ),
+        len(
+            "body_depth",
+            "Housing depth",
+            8 * MM,
+            25 * MM,
+            14_400_000,
+            "body",
+        ),
+        len(
+            "body_height",
+            "Housing height",
+            5 * MM,
+            20 * MM,
+            11 * MM,
+            "body",
+        ),
+        len(
+            "bezel_depth",
+            "Front bezel step depth",
+            MM,
+            8 * MM,
+            3_500_000,
+            "body",
+        ),
+        len(
+            "bore_diameter",
+            "Front entry bore diameter",
+            3 * MM,
+            12 * MM,
+            6_500_000,
+            "body",
+        ),
+        len(
+            "bore_z",
+            "Barrel axis height above board",
+            2 * MM,
+            15 * MM,
+            6_500_000,
+            "body",
+        ),
+        len(
+            "bore_depth",
+            "Plug insertion bore depth",
+            4 * MM,
+            18 * MM,
+            9_500_000,
+            "body",
+        ),
+        len(
+            "pin_diameter",
+            "Center pin diameter",
+            800 * UM,
+            4 * MM,
+            2 * MM,
+            "body",
+        ),
+        len(
+            "tail_length",
+            "Through-hole blade length below board",
+            MM,
+            8 * MM,
+            3_500_000,
+            "leads",
+        ),
         coord("p1_x", "Pin 1 (VIN) center x", 0, "lands"),
         coord("p1_y", "Pin 1 (VIN) center y", 6_500_000, "lands"),
-        len("p1_pad_w", "Pin 1 pad width (x)", 800 * UM, 8 * MM, 2_600_000, "lands"),
-        len("p1_pad_l", "Pin 1 pad length (y)", 800 * UM, 8 * MM, 2_000_000, "lands"),
-        len("p1_slot_w", "Pin 1 slot width (x)", 400 * UM, 6 * MM, 1_600_000, "lands"),
-        len("p1_slot_l", "Pin 1 slot length (y)", 400 * UM, 6 * MM, 1_000_000, "lands"),
+        len(
+            "p1_pad_w",
+            "Pin 1 pad width (x)",
+            800 * UM,
+            8 * MM,
+            2_600_000,
+            "lands",
+        ),
+        len(
+            "p1_pad_l",
+            "Pin 1 pad length (y)",
+            800 * UM,
+            8 * MM,
+            2_000_000,
+            "lands",
+        ),
+        len(
+            "p1_slot_w",
+            "Pin 1 slot width (x)",
+            400 * UM,
+            6 * MM,
+            1_600_000,
+            "lands",
+        ),
+        len(
+            "p1_slot_l",
+            "Pin 1 slot length (y)",
+            400 * UM,
+            6 * MM,
+            1_000_000,
+            "lands",
+        ),
         coord("p2_x", "Pin 2 (GND) center x", 0, "lands"),
         coord("p2_y", "Pin 2 (GND) center y", 500_000, "lands"),
-        len("p2_pad_w", "Pin 2 pad width (x)", 800 * UM, 8 * MM, 2_600_000, "lands"),
-        len("p2_pad_l", "Pin 2 pad length (y)", 800 * UM, 8 * MM, 2_000_000, "lands"),
-        len("p2_slot_w", "Pin 2 slot width (x)", 400 * UM, 6 * MM, 1_600_000, "lands"),
-        len("p2_slot_l", "Pin 2 slot length (y)", 400 * UM, 6 * MM, 1_000_000, "lands"),
+        len(
+            "p2_pad_w",
+            "Pin 2 pad width (x)",
+            800 * UM,
+            8 * MM,
+            2_600_000,
+            "lands",
+        ),
+        len(
+            "p2_pad_l",
+            "Pin 2 pad length (y)",
+            800 * UM,
+            8 * MM,
+            2_000_000,
+            "lands",
+        ),
+        len(
+            "p2_slot_w",
+            "Pin 2 slot width (x)",
+            400 * UM,
+            6 * MM,
+            1_600_000,
+            "lands",
+        ),
+        len(
+            "p2_slot_l",
+            "Pin 2 slot length (y)",
+            400 * UM,
+            6 * MM,
+            1_000_000,
+            "lands",
+        ),
         coord("p3_x", "Pin 3 (SHUNT) center x", 4_700_000, "lands"),
         coord("p3_y", "Pin 3 (SHUNT) center y", 3_500_000, "lands"),
-        len("p3_pad_w", "Pin 3 pad width (x)", 800 * UM, 8 * MM, 2_000_000, "lands"),
-        len("p3_pad_l", "Pin 3 pad length (y)", 800 * UM, 8 * MM, 4_000_000, "lands"),
-        len("p3_slot_w", "Pin 3 slot width (x)", 400 * UM, 6 * MM, 1_000_000, "lands"),
-        len("p3_slot_l", "Pin 3 slot length (y)", 400 * UM, 6 * MM, 3_000_000, "lands"),
-        len("shield_x", "Shield tab half-span x", 2 * MM, 12 * MM, 4_500_000, "shield"),
+        len(
+            "p3_pad_w",
+            "Pin 3 pad width (x)",
+            800 * UM,
+            8 * MM,
+            2_000_000,
+            "lands",
+        ),
+        len(
+            "p3_pad_l",
+            "Pin 3 pad length (y)",
+            800 * UM,
+            8 * MM,
+            4_000_000,
+            "lands",
+        ),
+        len(
+            "p3_slot_w",
+            "Pin 3 slot width (x)",
+            400 * UM,
+            6 * MM,
+            1_000_000,
+            "lands",
+        ),
+        len(
+            "p3_slot_l",
+            "Pin 3 slot length (y)",
+            400 * UM,
+            6 * MM,
+            3_000_000,
+            "lands",
+        ),
+        len(
+            "shield_x",
+            "Shield tab half-span x",
+            2 * MM,
+            12 * MM,
+            4_500_000,
+            "shield",
+        ),
         coord("shield_y", "Shield tab center y", -1_500_000, "shield"),
-        len("shield_pad_w", "Shield pad width (x)", 800 * UM, 8 * MM, 2_000_000, "shield"),
-        len("shield_pad_l", "Shield pad length (y)", 800 * UM, 8 * MM, 3_500_000, "shield"),
-        len("shield_slot_w", "Shield slot width (x)", 400 * UM, 6 * MM, 1_000_000, "shield"),
-        len("shield_slot_l", "Shield slot length (y)", 400 * UM, 6 * MM, 2_500_000, "shield"),
+        len(
+            "shield_pad_w",
+            "Shield pad width (x)",
+            800 * UM,
+            8 * MM,
+            2_000_000,
+            "shield",
+        ),
+        len(
+            "shield_pad_l",
+            "Shield pad length (y)",
+            800 * UM,
+            8 * MM,
+            3_500_000,
+            "shield",
+        ),
+        len(
+            "shield_slot_w",
+            "Shield slot width (x)",
+            400 * UM,
+            6 * MM,
+            1_000_000,
+            "shield",
+        ),
+        len(
+            "shield_slot_l",
+            "Shield slot length (y)",
+            400 * UM,
+            6 * MM,
+            2_500_000,
+            "shield",
+        ),
         coord("peg_y1", "Front locating peg y", -3_500_000, "mechanical"),
         coord("peg_y2", "Rear locating peg y", 4_800_000, "mechanical"),
-        len("peg_hole", "Locating peg hole diameter", 600 * UM, 4 * MM, 1_600_000, "mechanical"),
+        len(
+            "peg_hole",
+            "Locating peg hole diameter",
+            600 * UM,
+            4 * MM,
+            1_600_000,
+            "mechanical",
+        ),
     ];
     let rules = vec![
         Rule {
@@ -347,13 +540,22 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         || d.bore_z - half(d.bore_d) <= 400_000
         || d.bore_z + half(d.bore_d) >= d.body_h - 400_000
     {
-        refuse("bore_diameter", "Entry bore does not fit cleanly inside the housing.");
+        refuse(
+            "bore_diameter",
+            "Entry bore does not fit cleanly inside the housing.",
+        );
     }
     if d.pin_d >= d.bore_d - 1_500_000 {
-        refuse("pin_diameter", "Center pin must be smaller than the entry bore.");
+        refuse(
+            "pin_diameter",
+            "Center pin must be smaller than the entry bore.",
+        );
     }
     if d.bore_depth >= d.body_d - 1_500_000 {
-        refuse("bore_depth", "Plug bore depth must stay shorter than the housing depth.");
+        refuse(
+            "bore_depth",
+            "Plug bore depth must stay shorter than the housing depth.",
+        );
     }
     if d.style != Style::Smd3Pin {
         if d.p1.slot_w >= d.p1.pad_w || d.p1.slot_l >= d.p1.pad_l {
@@ -368,7 +570,10 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         if d.style == Style::ThtShielded
             && (d.shield_slot[0] >= d.shield_pad[0] || d.shield_slot[1] >= d.shield_pad[1])
         {
-            refuse("shield_slot_w", "Shield slot must stay inside its copper pad.");
+            refuse(
+                "shield_slot_w",
+                "Shield slot must stay inside its copper pad.",
+            );
         }
     }
     if problems.is_empty() {
@@ -440,14 +645,44 @@ fn npth(key: &str, at: [i64; 2], diameter_nm: i64) -> Pad {
 fn pads(d: &Dims) -> Vec<Pad> {
     match d.style {
         Style::Tht3Pin => vec![
-            slot_pad("1", [d.p1.x, d.p1.y], [d.p1.pad_w, d.p1.pad_l], [d.p1.slot_w, d.p1.slot_l]),
-            slot_pad("2", [d.p2.x, d.p2.y], [d.p2.pad_w, d.p2.pad_l], [d.p2.slot_w, d.p2.slot_l]),
-            slot_pad("3", [d.p3.x, d.p3.y], [d.p3.pad_w, d.p3.pad_l], [d.p3.slot_w, d.p3.slot_l]),
+            slot_pad(
+                "1",
+                [d.p1.x, d.p1.y],
+                [d.p1.pad_w, d.p1.pad_l],
+                [d.p1.slot_w, d.p1.slot_l],
+            ),
+            slot_pad(
+                "2",
+                [d.p2.x, d.p2.y],
+                [d.p2.pad_w, d.p2.pad_l],
+                [d.p2.slot_w, d.p2.slot_l],
+            ),
+            slot_pad(
+                "3",
+                [d.p3.x, d.p3.y],
+                [d.p3.pad_w, d.p3.pad_l],
+                [d.p3.slot_w, d.p3.slot_l],
+            ),
         ],
         Style::ThtShielded => vec![
-            slot_pad("1", [d.p1.x, d.p1.y], [d.p1.pad_w, d.p1.pad_l], [d.p1.slot_w, d.p1.slot_l]),
-            slot_pad("2", [d.p2.x, d.p2.y], [d.p2.pad_w, d.p2.pad_l], [d.p2.slot_w, d.p2.slot_l]),
-            slot_pad("SH1", [-d.shield_x, d.shield_y], d.shield_pad, d.shield_slot),
+            slot_pad(
+                "1",
+                [d.p1.x, d.p1.y],
+                [d.p1.pad_w, d.p1.pad_l],
+                [d.p1.slot_w, d.p1.slot_l],
+            ),
+            slot_pad(
+                "2",
+                [d.p2.x, d.p2.y],
+                [d.p2.pad_w, d.p2.pad_l],
+                [d.p2.slot_w, d.p2.slot_l],
+            ),
+            slot_pad(
+                "SH1",
+                [-d.shield_x, d.shield_y],
+                d.shield_pad,
+                d.shield_slot,
+            ),
             slot_pad("SH2", [d.shield_x, d.shield_y], d.shield_pad, d.shield_slot),
             npth("H1", [0, d.peg_y1], d.peg_hole),
         ],
@@ -545,7 +780,10 @@ fn model(d: &Dims) -> v1::Model {
             let b3 = d.pin_body_dims(&d.p3);
             set("bezel_d", d.bezel_d);
             set("pin_recess", 1_400_000);
-            set("pin_end_y", (d.p2.y - half(b2[1]) - 600_000).min(-half(d.body_d) + d.bore_depth));
+            set(
+                "pin_end_y",
+                (d.p2.y - half(b2[1]) - 600_000).min(-half(d.body_d) + d.bore_depth),
+            );
             set("tail_len", d.tail_len);
             set("p3_x", d.p3.x);
             set("p3_y", d.p3.y);
@@ -608,7 +846,11 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         shape: Primitive::Circle {
             center: [
                 d.p1.x,
-                d.p1.y + half(d.p1.pad_l) + mask_expansion.max(0) + land::SILK_PAD_CLEARANCE_NM + 2 * PIN_ONE_DOT_RADIUS_NM,
+                d.p1.y
+                    + half(d.p1.pad_l)
+                    + mask_expansion.max(0)
+                    + land::SILK_PAD_CLEARANCE_NM
+                    + 2 * PIN_ONE_DOT_RADIUS_NM,
             ],
             radius_nm: PIN_ONE_DOT_RADIUS_NM,
         },

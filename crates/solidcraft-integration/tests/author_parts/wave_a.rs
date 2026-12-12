@@ -1488,7 +1488,7 @@ fn author_usbc(variant: UsbcVariant) -> Vec<u8> {
             pin1_point(&mut s, "-3.5 * pitch", "row_a_y");
         }
         UsbcVariant::Hybrid24 => {
-            // Inner row (B12..B1) under rear housing, outer row (A1..A12) behind rear edge.
+            // Inner row (B12..B1) under the rear body, outer row (A1..A12) behind rear edge.
             for k in 0..12 {
                 let cx = format!("({k} - 5.5) * pitch");
                 let x0 = format!("{cx} - tail_w / 2");

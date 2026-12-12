@@ -2059,7 +2059,11 @@ fn revision_advisories_and_yanks_emit_error_or_warning_even_without_newer_revisi
         }),
     });
     let found = catalog::updates_available(&design.project().library, &[Arc::new(cat.clone())])?;
-    assert_eq!(found.len(), 1, "yanked revision must be reported even when latest == origin");
+    assert_eq!(
+        found.len(),
+        1,
+        "yanked revision must be reported even when latest == origin"
+    );
     assert_eq!(found[0].latest, found[0].origin.revision);
     let findings = catalog::update_findings(&design.project().library, &found);
     assert_eq!(findings.len(), 1);

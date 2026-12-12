@@ -287,7 +287,10 @@ fn hub_generator_bundles_are_verified_by_sha256_and_mirrored() -> Result<()> {
     let stored = mirror.store_generator_bundle_reply(&reply)?;
     assert_eq!(stored.hash, manifest_sha);
     assert_eq!(stored.module, module_bytes);
-    assert_eq!(mirror.generator_bundles()?, vec!["usb-c-receptacle".to_string()]);
+    assert_eq!(
+        mirror.generator_bundles()?,
+        vec!["usb-c-receptacle".to_string()]
+    );
     assert_eq!(mirror.generator_bundle("usb-c-receptacle")?, stored);
 
     // Tampered manifest SHA-256 is refused and nothing is written.

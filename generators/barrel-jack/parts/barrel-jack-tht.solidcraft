@@ -19,21 +19,21 @@
       "name": "body_w",
       "expr": "9 mm",
       "unit": "mm",
-      "comment": "housing width (x)",
+      "comment": "molded body width (x)",
       "model": false
     },
     {
       "name": "body_d",
       "expr": "14.4 mm",
       "unit": "mm",
-      "comment": "housing depth (y)",
+      "comment": "molded body depth (y)",
       "model": false
     },
     {
       "name": "body_h",
       "expr": "11 mm",
       "unit": "mm",
-      "comment": "housing height (z)",
+      "comment": "molded body height (z)",
       "model": false
     },
     {
@@ -212,13 +212,13 @@
   "features": [
     {
       "id": 1,
-      "name": "housing",
+      "name": "molded_body",
       "suppressed": false,
       "body_names": [
-        "housing"
+        "molded_body"
       ],
       "requested_body_names": [
-        "housing"
+        "molded_body"
       ],
       "param_names": [
         "d1",
@@ -246,7 +246,7 @@
         "d6"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -335,7 +335,7 @@
       },
       "operation": "cut",
       "targets": [
-        "housing"
+        "molded_body"
       ]
     },
     {
@@ -414,7 +414,7 @@
       },
       "operation": "cut",
       "targets": [
-        "housing"
+        "molded_body"
       ]
     },
     {
@@ -427,7 +427,7 @@
         "d15"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -450,7 +450,7 @@
         "d18"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -473,7 +473,7 @@
         "d21"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -684,7 +684,7 @@
           "dielectric_ior": 1.5
         }
       },
-      "housing": {
+      "molded_body": {
         "name": "pbt",
         "color": [48, 48, 50],
         "opacity": 1.0,

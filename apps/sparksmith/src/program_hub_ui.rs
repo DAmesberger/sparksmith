@@ -245,11 +245,7 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
             if plan_restricted {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Requires Personal or Team — manage on")
-                            .small()
-                            .weak(),
-                    );
+                    kit::note(ui, "Requires Personal or Team — manage on");
                     ui.hyperlink_to(
                         egui::RichText::new("hub.sparksmith.io").small(),
                         "https://hub.sparksmith.io/account",

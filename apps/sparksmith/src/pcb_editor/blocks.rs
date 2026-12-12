@@ -130,6 +130,8 @@ pub(super) struct Blocks {
     pub editing_outline: Option<Id>,
     /// Active drag on a vertex or edge midpoint of `editing_outline`.
     pub outline_drag: Option<BlockOutlineDrag>,
+    /// Smart parametric blueprint inspector state (parameters, slots, checks, suggestions).
+    pub blueprint_ui: crate::block_blueprint_ui::BlueprintUiState,
 }
 
 impl Blocks {
@@ -976,6 +978,16 @@ impl PcbEditor {
                 }
             });
         });
+
+        if let Some(op) = crate::block_blueprint_ui::smart_blueprint_sections(
+            ui,
+            "pcb",
+            &mut self.blocks.blueprint_ui,
+            project,
+            block,
+        ) {
+            action = Some((op, Origin::Command));
+        }
 
         let count = block.members.len();
         let mut select = None;

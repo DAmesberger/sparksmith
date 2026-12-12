@@ -4,8 +4,8 @@
 //! junctions, and internal local labels onto a target sheet shifted by
 //! `offset_nm` (renaming conflicting local labels cleanly and omitting wires
 //! that leave the block), then creates a new linked [`Block`] with
-//! `template: Some(BlockTemplateLink { template_block, member_map, auto_sync: true })`
-//! in one undo step.
+//! `template: Some(BlockTemplateLink { template_block, auto_sync: true })`
+//! and matching `slot_bindings` in one undo step.
 use super::{Result, invalid, labels, wiring};
 use crate::diagnostics::Error;
 use crate::ids::{
@@ -13,19 +13,14 @@ use crate::ids::{
     SheetId, SourceLineageId,
 };
 use crate::instances::{self, NewInstance};
-use crate::library::bundle::{Bundle, Link};
+use crate::library::bundle::Link;
 use crate::library::import;
-use crate::model::block::{
-    Block, BlockBlueprint, BlockTemplateLink, BlueprintPlacement, BlueprintProximity,
-    BlueprintRoute, BlueprintTerminal, BlueprintVia, SheetBlockRegion,
-};
+use crate::model::block::{Block, BlockTemplateLink, SheetBlockRegion};
 use crate::model::{
-    ComponentInstance, Corner, Junction, Label, LabelKind, LabelRef, PhysicalChoice, Project,
+    ComponentInstance, Corner, Junction, LabelKind, LabelRef, PhysicalChoice, Project,
     SymbolOccurrence, Wire, WireEnd,
 };
 use crate::units::PointNm;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn shifted_point(p: PointNm, offset: PointNm) -> Result<PointNm> {
@@ -487,7 +482,30 @@ pub fn instance_schematic(
         None => None,
     };
 
-    // 6. Create the linked Block with `auto_sync: true`.
+    // 6. Ensure every source member has a canonical slot binding so the template
+    //    and its linked instance share identical semantic slot names without
+    //    opaque member_map tables.
+    let mut source_slots = source.slot_bindings.clone();
+    let mut used_slots: BTreeSet<String> = source_slots.keys().cloned().collect();
+    let mut bound_src_ids: BTreeSet<Id> = source_slots.values().copied().collect();
+    for &src_id in &source.members {
+        if !bound_src_ids.contains(&src_id) {
+            let slot = instances::blocks::allocate_slot_name(project, src_id, &mut used_slots);
+            source_slots.insert(slot, src_id);
+            bound_src_ids.insert(src_id);
+        }
+    }
+    let mut new_slot_bindings: BTreeMap<String, Id> = BTreeMap::new();
+    for (slot, &src_id) in &source_slots {
+        if let Some(&new_id) = member_map.get(&src_id) {
+            new_slot_bindings.insert(slot.clone(), new_id);
+        }
+    }
+    if let Ok(src_blk) = instances::blocks::edit(project, source_block) {
+        src_blk.slot_bindings = source_slots;
+    }
+
+    // 7. Create the linked Block with `auto_sync: true`.
     let new_block_id = project.allocate()?;
     let mut new_members: Vec<Id> = member_map.values().copied().collect();
     new_members.sort_unstable();
@@ -500,54 +518,23 @@ pub fn instance_schematic(
         outline: Vec::new(),
         template: Some(BlockTemplateLink {
             template_block: source_block,
-            member_map,
             auto_sync: true,
         }),
         blueprint: None,
+        slot_bindings: new_slot_bindings,
+        param_values: source.param_values.clone(),
     });
 
     Ok(new_block_id)
 }
 
-/// Self-contained snapshot of a reference-layout [`Block`] extracted from
-/// another `.sparksmith` project or library block bundle.
-///
-/// Carries the exact definition closures (`bundles`) for every member
-/// component/part, plus the block's schematic members, occurrences, strictly
-/// internal wires/labels/junctions, `SheetBlockRegion`, PCB `outline`, and
-/// `BlockBlueprint` so `block.instantiate_snapshot` /
-/// `block.instantiate_from_library` can instantiate the entire subcircuit into
-/// any project in one atomic undo step with refdes de-duplication.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LibraryBlockSnapshot {
-    /// Definition closures for each distinct component/part used by `instances`.
-    pub bundles: Vec<Bundle>,
-    /// Mapping from source `DefinitionId` (referenced by `instances`) to
-    /// `SourceLineageId` (in `bundles`).
-    pub lineages: Vec<Link>,
-    /// The source block record (`name`, `members`, `sheet_region`, `outline`, `blueprint`).
-    pub block: Block,
-    /// Member instances in `block.members` order.
-    pub instances: Vec<ComponentInstance>,
-    /// Schematic symbol occurrences belonging to `instances`.
-    pub occurrences: Vec<SymbolOccurrence>,
-    /// Strictly internal schematic wires connecting only block members/internal labels/junctions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wires: Vec<Wire>,
-    /// Strictly internal local labels belonging to the block.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub labels: Vec<Label>,
-    /// Strictly internal junctions used by `wires`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub junctions: Vec<Junction>,
-}
+pub use crate::model::block::LibraryBlockSnapshot;
 
 /// Extract a self-contained [`LibraryBlockSnapshot`] from `source`.
 ///
 /// When `block_selector` is `Some`, selects by case-insensitive block name (or
 /// numeric block ID); when `None`, selects the sole block or the first block
-/// carrying a [`BlockBlueprint`], falling back to the first block in `source`.
+/// carrying a [`BlockBlueprint`](crate::model::block::BlockBlueprint), falling back to the first block in `source`.
 pub fn extract_library_block(
     source: &Project,
     source_name: &str,
@@ -822,77 +809,27 @@ pub fn extract_library_block(
     })
 }
 
-/// Remap every member instance reference inside a [`BlockBlueprint`] through `member_map`.
-fn remap_blueprint(bp: &BlockBlueprint, member_map: &BTreeMap<Id, Id>) -> BlockBlueprint {
-    let map_term = |t: &BlueprintTerminal| -> Option<BlueprintTerminal> {
-        member_map.get(&t.instance).map(|&instance| BlueprintTerminal {
-            instance,
-            pad: t.pad.clone(),
-        })
-    };
-    BlockBlueprint {
-        source: bp.source.clone(),
-        anchor: bp.anchor.and_then(|id| member_map.get(&id).copied()),
-        placements: bp
-            .placements
-            .iter()
-            .filter_map(|p| {
-                member_map.get(&p.instance).map(|&instance| BlueprintPlacement {
-                    instance,
-                    offset_nm: p.offset_nm,
-                    rotation_mdeg: p.rotation_mdeg,
-                    side: p.side,
-                })
-            })
-            .collect(),
-        routes: bp
-            .routes
-            .iter()
-            .filter_map(|r| {
-                let net_anchor = match &r.net_anchor {
-                    Some(t) => Some(map_term(t)?),
-                    None => None,
-                };
-                Some(BlueprintRoute {
-                    net_anchor,
-                    layer: r.layer,
-                    width_nm: r.width_nm,
-                    points: r.points.clone(),
-                    kind: r.kind,
-                })
-            })
-            .collect(),
-        vias: bp
-            .vias
-            .iter()
-            .filter_map(|v| {
-                Some(BlueprintVia {
-                    net_anchor: map_term(&v.net_anchor)?,
-                    offset_nm: v.offset_nm,
-                    drill_nm: v.drill_nm,
-                    diameter_nm: v.diameter_nm,
-                })
-            })
-            .collect(),
-        constraints: bp
-            .constraints
-            .iter()
-            .filter_map(|c| {
-                Some(BlueprintProximity {
-                    instance: *member_map.get(&c.instance)?,
-                    near_instance: *member_map.get(&c.near_instance)?,
-                    max_dist_nm: c.max_dist_nm,
-                })
-            })
-            .collect(),
-    }
+/// Remap a snapshot block's slot bindings onto the freshly instantiated
+/// members. The [`BlockBlueprint`](crate::model::block::BlockBlueprint) itself is slot-keyed and carries no
+/// instance ids, so it is copied verbatim; only `slot_bindings` (slot name ->
+/// member instance) needs translating. A binding whose source member was not
+/// instantiated is dropped rather than left pointing at a foreign instance.
+fn remap_slot_bindings(
+    bindings: &BTreeMap<String, Id>,
+    member_map: &BTreeMap<Id, Id>,
+) -> BTreeMap<String, Id> {
+    bindings
+        .iter()
+        .filter_map(|(slot, src)| member_map.get(src).map(|&id| (slot.clone(), id)))
+        .collect()
 }
 
 /// `block.instantiate_snapshot` / `block.instantiate_from_library`: import a
 /// [`LibraryBlockSnapshot`]'s member definitions, place fresh de-duplicated
 /// component instances and strictly internal schematic wiring onto `sheet`
 /// shifted by `offset_nm`, preserve its `SheetBlockRegion`, PCB `outline`
-/// (optionally shifted by `board_offset_nm`), and remapped [`BlockBlueprint`].
+/// (optionally shifted by `board_offset_nm`), slot-keyed [`BlockBlueprint`](crate::model::block::BlockBlueprint)
+/// and `param_values`, with `slot_bindings` remapped onto the new members.
 pub fn instantiate_from_library(
     project: &mut Project,
     snapshot: &LibraryBlockSnapshot,
@@ -962,10 +899,7 @@ pub fn instantiate_from_library(
             ))
         })?;
         lineage_map.get(sl).copied().ok_or_else(|| {
-            Error::Invalid(format!(
-                "Library block lineage {} was not imported.",
-                sl
-            ))
+            Error::Invalid(format!("Library block lineage {} was not imported.", sl))
         })
     };
     let remap_rev = |src_id: DefinitionId, src_rev: Revision| -> Result<DefinitionRef> {
@@ -1019,7 +953,10 @@ pub fn instantiate_from_library(
         }
         remapped.properties = remapped_props;
 
-        let occs = occs_by_instance.get(&src_id).map(Vec::as_slice).unwrap_or(&[]);
+        let occs = occs_by_instance
+            .get(&src_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let new_id = if let Some((first, rest)) = occs.split_first() {
             let (id, occ_id) = instances::place(
                 project,
@@ -1211,11 +1148,8 @@ pub fn instantiate_from_library(
         .iter()
         .map(|&p| shifted_point(p, board_shift))
         .collect::<Result<Vec<_>>>()?;
-    let new_blueprint = snapshot
-        .block
-        .blueprint
-        .as_ref()
-        .map(|bp| remap_blueprint(bp, &member_map));
+    let new_blueprint = snapshot.block.blueprint.clone();
+    let new_slot_bindings = remap_slot_bindings(&snapshot.block.slot_bindings, &member_map);
 
     let new_block_id = project.allocate()?;
     let mut new_members: Vec<Id> = member_map.values().copied().collect();
@@ -1229,6 +1163,8 @@ pub fn instantiate_from_library(
         outline: new_outline,
         template: None,
         blueprint: new_blueprint,
+        slot_bindings: new_slot_bindings,
+        param_values: snapshot.block.param_values.clone(),
     });
 
     Ok(new_block_id)

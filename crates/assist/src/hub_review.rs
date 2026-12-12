@@ -586,7 +586,7 @@ impl HubReviewClient {
             plan_locked_sovereign: false,
             allowed_modes: Vec::new(),
         })
-            .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
+        .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
         self.transport.json(&route, Some(&body))
     }
 

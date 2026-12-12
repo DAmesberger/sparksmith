@@ -165,19 +165,20 @@ impl PcbEditor {
             issues: None,
         };
         let mut close = false;
-        let (response, dismissed) = kit::card::closable_card(ui, &inspector, |ui, region| match region {
-            kit::card::Region::Body => {
-                let listed = variants_section(ui, &report, &mut card);
-                let named = name_section(ui, &report, &mut card);
-                let parts = parts_section(ui, engine, &report, &mut card);
-                listed.or(named).or(parts)
-            }
-            kit::card::Region::Footer => {
-                let (operation, done) = footer(ui, &card);
-                close |= done;
-                operation
-            }
-        });
+        let (response, dismissed) =
+            kit::card::closable_card(ui, &inspector, |ui, region| match region {
+                kit::card::Region::Body => {
+                    let listed = variants_section(ui, &report, &mut card);
+                    let named = name_section(ui, &report, &mut card);
+                    let parts = parts_section(ui, engine, &report, &mut card);
+                    listed.or(named).or(parts)
+                }
+                kit::card::Region::Footer => {
+                    let (operation, done) = footer(ui, &card);
+                    close |= done;
+                    operation
+                }
+            });
         close |= dismissed;
         if !close {
             self.variants = Some(card);

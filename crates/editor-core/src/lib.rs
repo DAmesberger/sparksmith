@@ -586,8 +586,12 @@ pub enum Query {
     /// The blocks: name, parts, and what each is on the board. There: its
     /// lock, its parts' sides and its border, the convex hull of its parts'
     /// courtyards.
+    /// Every block with its name, members, lock state, slot bindings, parameters, and board border.
     #[serde(rename = "block.list")]
     Blocks {},
+    /// Evaluate a block's blueprint Rhai verification rules and advisory component-value suggestions without mutating the project.
+    #[serde(rename = "block.evaluate_blueprint")]
+    EvaluateBlueprint { id: Id },
     /// What `layout.route_step` would do, without applying it. The edit set
     /// (the step's copper and every shoved track and via), where the head ends
     /// and why it stopped short.
@@ -713,6 +717,7 @@ declare_entries!(Query in project {
     LengthReport "layout.length_report" Read "Length report" [in layout, link, returns(length_report)],
     Pads "layout.pads" Read "List the pads to route between" [in layout, link, since(2, 1), returns(pads)],
     Blocks "block.list" Read "List the blocks" [in project, link, since(11, 0), returns(blocks)],
+    EvaluateBlueprint "block.evaluate_blueprint" Read "Evaluate a block's blueprint" [in project, link, since(15, 0), returns(blueprint_evaluation)],
     RoutePreview "layout.route_preview" Read "Preview a route" [in layout, link, returns(route_preview)],
     TrackDragPreview "layout.track_drag_preview" Read "Preview a track drag" [in layout, link, returns(route_preview)],
     TunePreview "layout.tune_preview" Read "Preview length tuning" [in layout, link, returns(tune_preview)],
@@ -772,6 +777,7 @@ pub enum QueryResult {
     LengthReport(Box<layout::length::LengthReport>),
     Pads(Vec<layout::PadRow>),
     Blocks(Vec<layout::blocks::BlockRow>),
+    BlueprintEvaluation(Box<instances::blocks::BlueprintEvaluation>),
     TunePreview(Box<layout::meander::TunePreview>),
     RoutePreview(Box<layout::router::RoutePlan>),
     RouteSpace(Box<layout::route_space::RouteSpaceReport>),
@@ -2590,6 +2596,21 @@ impl Engine {
                         )?;
                         outcome = Outcome::BlockAdded { block };
                     }
+                    B::MatchBlueprint { id } => {
+                        let report = instances::blocks::match_and_bind_blueprint(project, id)?;
+                        outcome = Outcome::BlockMatched { report };
+                    }
+                    B::SetSlotBinding { id, slot, instance } => {
+                        instances::blocks::set_slot_binding(project, id, &slot, instance)?;
+                    }
+                    B::SetParam { id, name, value_si } => {
+                        instances::blocks::set_param(project, id, &name, value_si)?;
+                    }
+                    B::ApplySuggestedValues { id, slots } => {
+                        let updated =
+                            instances::blocks::apply_suggested_values(project, id, &slots)?;
+                        outcome = Outcome::BlockValuesApplied { updated };
+                    }
                 }
                 if next != *candidate.project {
                     candidate.project = Arc::new(next);
@@ -3043,6 +3064,16 @@ impl Engine {
             Query::Blocks {} => Ok(QueryResult::Blocks(layout::blocks::rows(
                 &self.document.project,
             ))),
+            Query::EvaluateBlueprint { id } => {
+                let block = self
+                    .document
+                    .project
+                    .block(id)
+                    .ok_or_else(|| Error::NotFound(format!("unknown block {id}")))?;
+                Ok(QueryResult::BlueprintEvaluation(Box::new(
+                    instances::blocks::evaluate_blueprint(&self.document.project, block),
+                )))
+            }
             Query::Pads { designators, net } => Ok(QueryResult::Pads(layout::pad_rows(
                 &self.document.project,
                 &designators,

@@ -35,7 +35,9 @@ use sparksmith_core::model::{NewBoard, Project};
 use sparksmith_hub_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
 use sparksmith_hub_contract::ai::decode_search_nl;
 pub use sparksmith_hub_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
-use sparksmith_hub_contract::documents::{self as wire, GeneratorBundleReply, Index as RegistryIndex};
+use sparksmith_hub_contract::documents::{
+    self as wire, GeneratorBundleReply, Index as RegistryIndex,
+};
 use sparksmith_hub_contract::issues::{CreatePartIssueRequest, PartIssueSummary};
 use sparksmith_hub_contract::limits::MAX_CATALOG_BYTES;
 use sparksmith_hub_contract::project::{PublicProjectsQuery, PublicProjectsReply};

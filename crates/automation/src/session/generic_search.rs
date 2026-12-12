@@ -179,15 +179,10 @@ impl Session {
                 return Ok(Vec::new());
             };
             let hub_dirs = self.hub_generator_dirs();
-            let merged = sparksmith_io::generator_bundle::GeneratorBundle::load_merged(
-                &shipped, &hub_dirs,
-            )
-            .unwrap_or_default();
-            descriptions_from(
-                merged
-                    .values()
-                    .map(|bundle| self.describe(&bundle.module)),
-            )
+            let merged =
+                sparksmith_io::generator_bundle::GeneratorBundle::load_merged(&shipped, &hub_dirs)
+                    .unwrap_or_default();
+            descriptions_from(merged.values().map(|bundle| self.describe(&bundle.module)))
         })
     }
 }

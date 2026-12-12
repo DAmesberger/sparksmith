@@ -89,35 +89,37 @@ impl PcbEditor {
         };
         let mut close = false;
         let mut lit = None;
-        let (response, dismissed) = kit::card::closable_card(ui, &inspector, |ui, region| match region {
-            kit::card::Region::Body => {
-                let (operation, net) = body(ui, project, &mut card, self.highlighted);
-                lit = net.or(lit);
-                operation
-            }
-            kit::card::Region::Footer => {
-                let mut operation = None;
-                kit::actions(ui, |ui| {
-                    close = kit::primary(ui, "Done", true).clicked();
-                    if let Some(pair) = card.pair
-                        && ui_kit::button(ui, "Delete pair", Button::Enabled(true)).clicked()
-                    {
-                        refusal::mark(ui.ctx(), Origin::Command);
-                        operation = Some(Operation::Rules(RulesCommand::DeleteDiffPair { pair }));
-                        card.pair = None;
-                    }
-                    if let Some(group) = card.group
-                        && ui_kit::button(ui, "Delete group", Button::Enabled(true)).clicked()
-                    {
-                        refusal::mark(ui.ctx(), Origin::Command);
-                        operation =
-                            Some(Operation::Rules(RulesCommand::DeleteLengthGroup { group }));
-                        card.group = None;
-                    }
-                });
-                operation
-            }
-        });
+        let (response, dismissed) =
+            kit::card::closable_card(ui, &inspector, |ui, region| match region {
+                kit::card::Region::Body => {
+                    let (operation, net) = body(ui, project, &mut card, self.highlighted);
+                    lit = net.or(lit);
+                    operation
+                }
+                kit::card::Region::Footer => {
+                    let mut operation = None;
+                    kit::actions(ui, |ui| {
+                        close = kit::primary(ui, "Done", true).clicked();
+                        if let Some(pair) = card.pair
+                            && ui_kit::button(ui, "Delete pair", Button::Enabled(true)).clicked()
+                        {
+                            refusal::mark(ui.ctx(), Origin::Command);
+                            operation =
+                                Some(Operation::Rules(RulesCommand::DeleteDiffPair { pair }));
+                            card.pair = None;
+                        }
+                        if let Some(group) = card.group
+                            && ui_kit::button(ui, "Delete group", Button::Enabled(true)).clicked()
+                        {
+                            refusal::mark(ui.ctx(), Origin::Command);
+                            operation =
+                                Some(Operation::Rules(RulesCommand::DeleteLengthGroup { group }));
+                            card.group = None;
+                        }
+                    });
+                    operation
+                }
+            });
         close |= dismissed;
         if let Some(net) = lit {
             self.net = Some(net);

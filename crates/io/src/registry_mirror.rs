@@ -631,14 +631,13 @@ impl Mirror {
         let manifest: GeneratorManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
             Error::Invalid(format!("generator bundle reply manifest is invalid: {e}"))
         })?;
-        let module_bytes = base64_decode(&reply.module_b64)
-            .ok_or_else(|| Error::Invalid("generator bundle module_b64 is not valid base64".into()))?;
+        let module_bytes = base64_decode(&reply.module_b64).ok_or_else(|| {
+            Error::Invalid("generator bundle module_b64 is not valid base64".into())
+        })?;
         let mut parts = BTreeMap::new();
         for (rel, b64) in &reply.parts_b64 {
             let decoded = base64_decode(b64).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "generator bundle part {rel} is not valid base64"
-                ))
+                Error::Invalid(format!("generator bundle part {rel} is not valid base64"))
             })?;
             parts.insert(rel.clone(), decoded);
         }

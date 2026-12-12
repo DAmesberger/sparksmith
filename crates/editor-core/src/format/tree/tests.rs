@@ -5,8 +5,9 @@ use crate::ids::Endpoint;
 use crate::library::bundle::{AssetBytes, PackedAsset, asset_hash};
 use crate::library::footprint_source::{DimKind, DimValue, SketchPointId, SketchRef};
 use crate::model::block::{
-    BlockBlueprint, BlockTemplateLink, BlueprintPlacement, BlueprintProximity, BlueprintRoute,
-    BlueprintRouteKind, BlueprintTerminal, BlueprintVia, SheetBlockRegion,
+    BlockBlueprint, BlockTemplateLink, BlueprintCompute, BlueprintParam, BlueprintPlacement,
+    BlueprintProximity, BlueprintRoute, BlueprintRouteKind, BlueprintRule, BlueprintSlot,
+    BlueprintTerminal, BlueprintTopologyEdge, BlueprintVia, SheetBlockRegion, SlotRole,
 };
 use crate::model::board::ConstraintTarget;
 use crate::model::dimension::{BoardRef, FeatureRef, PartDimension, PartRelation};
@@ -97,6 +98,11 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
         PointNm::new(Nm::new(10_000_000)?, Nm::new(16_000_000)?),
         PointNm::new(Nm::new(0)?, Nm::new(16_000_000)?),
     ];
+    let mut slot_bindings = BTreeMap::new();
+    slot_bindings.insert("r_in".into(), inst_a);
+    slot_bindings.insert("r_out".into(), inst_b);
+    let mut param_values = BTreeMap::new();
+    param_values.insert("v_out".into(), 3.3);
     file.project.blocks.push(Block {
         id: block_id,
         name: "Power Stage".into(),
@@ -115,16 +121,62 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
         template: None,
         blueprint: Some(BlockBlueprint {
             source: Some("datasheet-ref".into()),
-            anchor: Some(inst_a),
+            anchor_slot: Some("r_in".into()),
+            slots: vec![
+                BlueprintSlot {
+                    name: "r_in".into(),
+                    role: SlotRole::Resistor,
+                    optional: false,
+                    mpn_prefix: None,
+                    nominal_si: Some(10_000.0),
+                    package_hint: Some("0603".into()),
+                },
+                BlueprintSlot {
+                    name: "r_out".into(),
+                    role: SlotRole::Resistor,
+                    optional: false,
+                    mpn_prefix: None,
+                    nominal_si: Some(10_000.0),
+                    package_hint: Some("0603".into()),
+                },
+            ],
+            topology: vec![BlueprintTopologyEdge {
+                from_slot: "r_in".into(),
+                from_pin: "*".into(),
+                to_slot: "r_out".into(),
+                to_pin: "*".into(),
+                net_tag: Some("mid".into()),
+            }],
+            params: vec![BlueprintParam {
+                name: "v_out".into(),
+                label: "Output voltage".into(),
+                unit: "V".into(),
+                default_si: 3.3,
+                min_si: Some(0.8),
+                max_si: Some(12.0),
+            }],
+            rules: vec![BlueprintRule {
+                id: "check_vout".into(),
+                summary: "Verify output voltage".into(),
+                script: "ok()".into(),
+                source: Some("p.14, Eq. 1".into()),
+            }],
+            computes: vec![BlueprintCompute {
+                slot: "r_out".into(),
+                label: "Feedback resistor".into(),
+                unit: "Ω".into(),
+                script: "snap_e96(param(\"v_out\") * 10000.0)".into(),
+                source: Some("p.14, Table 2".into()),
+            }],
             placements: vec![
                 BlueprintPlacement {
-                    instance: inst_a,
+                    slot: "r_in".into(),
                     offset_nm: PointNm::new(Nm::ZERO, Nm::ZERO),
                     rotation_mdeg: 0,
                     side: Layer::Top,
                 },
                 BlueprintPlacement {
-                    instance: inst_b,
+                    slot: "r_out".into(),
                     offset_nm: PointNm::new(Nm::new(5_000_000)?, Nm::new(0)?),
                     rotation_mdeg: 90_000,
                     side: Layer::Top,
@@ -132,7 +184,7 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
             ],
             routes: vec![BlueprintRoute {
                 net_anchor: Some(BlueprintTerminal {
-                    instance: inst_a,
+                    slot: "r_in".into(),
                     pad: "2".into(),
                 }),
                 layer: CopperLayer::Top,
@@ -145,7 +197,7 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
             }],
             vias: vec![BlueprintVia {
                 net_anchor: BlueprintTerminal {
-                    instance: inst_a,
+                    slot: "r_in".into(),
                     pad: "2".into(),
                 },
                 offset_nm: PointNm::new(Nm::new(2_500_000)?, Nm::ZERO),
@@ -153,21 +205,23 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
                 diameter_nm: Nm::new(600_000)?,
             }],
             constraints: vec![BlueprintProximity {
-                instance: inst_b,
-                near_instance: inst_a,
+                slot: "r_out".into(),
+                near_slot: "r_in".into(),
                 max_dist_nm: Nm::new(6_000_000)?,
             }],
         }),
+        slot_bindings,
+        param_values,
     });
 
-    // Also add a linked instanced block (using another instance if present, or cloning inst_a's ref)
-    // to verify BlockTemplateLink round-trips in board/blocks.jsonl.
+    // Also add a linked instanced block (using another instance if present)
+    // to verify BlockTemplateLink and slot_bindings round-trip in board/blocks.jsonl.
     if file.project.instances.len() >= 3 {
         let inst_c = file.project.instances[2].id;
         let inst_block_id = file.project.next_id;
         file.project.next_id += 1;
-        let mut member_map = BTreeMap::new();
-        member_map.insert(inst_a, inst_c);
+        let mut inst_bindings = BTreeMap::new();
+        inst_bindings.insert("r_in".into(), inst_c);
         file.project.blocks.push(Block {
             id: inst_block_id,
             name: "Power Stage 2".into(),
@@ -177,10 +231,11 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
             outline: Vec::new(),
             template: Some(BlockTemplateLink {
                 template_block: block_id,
-                member_map,
                 auto_sync: true,
             }),
             blueprint: None,
+            slot_bindings: inst_bindings,
+            param_values: BTreeMap::new(),
         });
     }
 

@@ -26,7 +26,7 @@
       "name": "body_d",
       "expr": "13 mm",
       "unit": "mm",
-      "comment": "housing depth (y)",
+      "comment": "molded body depth (y)",
       "model": false
     },
     {
@@ -232,13 +232,13 @@
   "features": [
     {
       "id": 1,
-      "name": "housing",
+      "name": "molded_body",
       "suppressed": false,
       "body_names": [
-        "housing"
+        "molded_body"
       ],
       "requested_body_names": [
-        "housing"
+        "molded_body"
       ],
       "param_names": [
         "d1",
@@ -332,7 +332,7 @@
       },
       "operation": "cut",
       "targets": [
-        "housing"
+        "molded_body"
       ]
     },
     {
@@ -411,7 +411,7 @@
       },
       "operation": "cut",
       "targets": [
-        "housing"
+        "molded_body"
       ]
     },
     {
@@ -769,7 +769,7 @@
           "dielectric_ior": 1.5
         }
       },
-      "housing": {
+      "molded_body": {
         "name": "pbt",
         "color": [48, 48, 50],
         "opacity": 1.0,

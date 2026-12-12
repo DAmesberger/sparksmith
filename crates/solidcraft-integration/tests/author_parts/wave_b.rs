@@ -208,48 +208,93 @@ fn ring_z(
 
 /// DC power barrel jack, THT 3-pin with shunt switch (Same Sky PJ-102AH style).
 ///
-/// Matte-black molded PBT housing with front recessed circular entry collar,
+/// Matte-black molded PBT molded body with front recessed circular entry collar,
 /// deep cylindrical bore, top relief step, rear cover slot, metallic center
 /// pin, and three flat silver/tin solder blades aligned strictly to their
 /// plated slots (`pin 1` VIN, `pin 2` GND, `pin 3` SHUNT).
 pub fn author_barrel_jack_tht() -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("body_w", "9 mm".into(), "mm", "housing width (x)"),
-        ("body_d", "14.4 mm".into(), "mm", "housing depth (y)"),
-        ("body_h", "11 mm".into(), "mm", "housing height (z)"),
+        ("body_w", "9 mm".into(), "mm", "molded body width (x)"),
+        ("body_d", "14.4 mm".into(), "mm", "molded body depth (y)"),
+        ("body_h", "11 mm".into(), "mm", "molded body height (z)"),
         ("bezel_d", "3.5 mm".into(), "mm", "front bezel step depth"),
         ("bore_d", "6.5 mm".into(), "mm", "front entry bore diameter"),
-        ("bore_z", "6.5 mm".into(), "mm", "barrel axis height above board"),
+        (
+            "bore_z",
+            "6.5 mm".into(),
+            "mm",
+            "barrel axis height above board",
+        ),
         ("bore_depth", "9.5 mm".into(), "mm", "insertion bore depth"),
         ("pin_d", "2 mm".into(), "mm", "center pin diameter"),
-        ("pin_recess", "1.4 mm".into(), "mm", "center pin recess behind front face"),
-        ("pin_end_y", "-0.6 mm".into(), "mm", "center pin rear end y (ahead of pin 2)"),
-        ("tail_len", "3.5 mm".into(), "mm", "solder blade length below board"),
+        (
+            "pin_recess",
+            "1.4 mm".into(),
+            "mm",
+            "center pin recess behind front face",
+        ),
+        (
+            "pin_end_y",
+            "-0.6 mm".into(),
+            "mm",
+            "center pin rear end y (ahead of pin 2)",
+        ),
+        (
+            "tail_len",
+            "3.5 mm".into(),
+            "mm",
+            "solder blade length below board",
+        ),
         ("p1_x", "0 mm".into(), "mm", "pin 1 (VIN) center x"),
         ("p1_y", "6.5 mm".into(), "mm", "pin 1 (VIN) center y"),
         ("p1_wx", "1.2 mm".into(), "mm", "pin 1 blade width along x"),
-        ("p1_wy", "0.45 mm".into(), "mm", "pin 1 blade thickness along y"),
+        (
+            "p1_wy",
+            "0.45 mm".into(),
+            "mm",
+            "pin 1 blade thickness along y",
+        ),
         ("p2_x", "0 mm".into(), "mm", "pin 2 (GND) center x"),
         ("p2_y", "0.5 mm".into(), "mm", "pin 2 (GND) center y"),
         ("p2_wx", "1.2 mm".into(), "mm", "pin 2 blade width along x"),
-        ("p2_wy", "0.45 mm".into(), "mm", "pin 2 blade thickness along y"),
+        (
+            "p2_wy",
+            "0.45 mm".into(),
+            "mm",
+            "pin 2 blade thickness along y",
+        ),
         ("p3_x", "4.7 mm".into(), "mm", "pin 3 (SHUNT) center x"),
         ("p3_y", "3.5 mm".into(), "mm", "pin 3 (SHUNT) center y"),
-        ("p3_wx", "0.45 mm".into(), "mm", "pin 3 blade thickness along x"),
+        (
+            "p3_wx",
+            "0.45 mm".into(),
+            "mm",
+            "pin 3 blade thickness along x",
+        ),
         ("p3_wy", "2.4 mm".into(), "mm", "pin 3 blade width along y"),
-        ("marking_top_u", "body_w * 0.65".into(), "mm", "marking width"),
-        ("marking_top_v", "(body_d - bezel_d) * 0.6".into(), "mm", "marking depth"),
+        (
+            "marking_top_u",
+            "body_w * 0.65".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "(body_d - bezel_d) * 0.6".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let mut s = new_design("DC barrel jack, THT 3-pin", &p);
 
-    // Main molded PBT housing block.
+    // Main molded PBT molded body block.
     span_box(
         &mut s,
-        "housing",
+        "molded_body",
         ["-body_w / 2", "body_w / 2"],
         ["-body_d / 2", "body_d / 2"],
         ["0 mm", "body_h"],
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     // Front bezel side/top relief cutouts to create the characteristic stepped front collar.
@@ -260,7 +305,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         ["-body_d / 2 + bezel_d", "-body_d / 2 + bezel_d + 0.6 mm"],
         ["body_h - 0.5 mm", "body_h + 0.5 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
     // Recessed circular front entry collar rim (counterbore) and deep plug bore.
     cyl_y(
@@ -272,7 +317,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         "1.0 mm",
         "bore_d + 0.9 mm",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     cyl_y(
@@ -284,7 +329,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         "bore_depth + 0.2 mm",
         "bore_d",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     // Top inspection/molding slot near the rear.
@@ -295,7 +340,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         ["body_d / 2 - 2.4 mm", "body_d / 2 - 0.6 mm"],
         ["body_h - 1.2 mm", "body_h + 0.5 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
     // Rear slotted entry pocket on the back cover.
     span_box(
@@ -305,9 +350,9 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         ["body_d / 2 - 1.2 mm", "body_d / 2 + 0.2 mm"],
         ["bore_z - 1.4 mm", "bore_z + 1.4 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
-    // Side boss shelf holding the shunt terminal (pin 3) cleanly attached to the housing.
+    // Side boss shelf holding the shunt terminal (pin 3) cleanly attached to the molded body.
     span_box(
         &mut s,
         "shunt boss",
@@ -315,7 +360,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         ["p3_y - p3_wy / 2 - 0.4 mm", "p3_y + p3_wy / 2 + 0.4 mm"],
         ["1.2 mm", "4.2 mm"],
         None,
-        Some(("join", "housing")),
+        Some(("join", "molded_body")),
     );
 
     // Metallic center pin inside the front bore (NickelSilver -> BodyRole::Body so zero lead_bodies conflict).
@@ -358,7 +403,7 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
         [0, 1, 0],
     );
 
-    assign_look(&mut s, &["housing"], MaterialId::Pbt);
+    assign_look(&mut s, &["molded_body"], MaterialId::Pbt);
     assign_look(&mut s, &["center pin"], MaterialId::NickelSilver);
     assign_look(&mut s, &["pin 1", "pin 2", "pin 3"], MaterialId::TinBright);
     finish(s)
@@ -367,44 +412,104 @@ pub fn author_barrel_jack_tht() -> Vec<u8> {
 /// Shielded DC power barrel jack, THT 2-pin + 2 shield tabs + alignment peg (Same Sky PJ-063AH style).
 pub fn author_barrel_jack_tht_shielded() -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("body_w", "10 mm".into(), "mm", "outer width across shield (x)"),
-        ("body_d", "13 mm".into(), "mm", "housing depth (y)"),
-        ("body_h", "9 mm".into(), "mm", "height above seating plane (z)"),
-        ("shield_t", "0.35 mm".into(), "mm", "EMI shield sheet thickness"),
+        (
+            "body_w",
+            "10 mm".into(),
+            "mm",
+            "outer width across shield (x)",
+        ),
+        ("body_d", "13 mm".into(), "mm", "molded body depth (y)"),
+        (
+            "body_h",
+            "9 mm".into(),
+            "mm",
+            "height above seating plane (z)",
+        ),
+        (
+            "shield_t",
+            "0.35 mm".into(),
+            "mm",
+            "EMI shield sheet thickness",
+        ),
         ("bore_d", "6.5 mm".into(), "mm", "front entry bore diameter"),
-        ("bore_z", "5 mm".into(), "mm", "barrel axis height above board"),
+        (
+            "bore_z",
+            "5 mm".into(),
+            "mm",
+            "barrel axis height above board",
+        ),
         ("bore_depth", "8.3 mm".into(), "mm", "insertion bore depth"),
         ("pin_d", "2 mm".into(), "mm", "center pin diameter"),
-        ("pin_recess", "1.2 mm".into(), "mm", "center pin recess behind front face"),
-        ("tail_len", "3 mm".into(), "mm", "solder blade length below board"),
+        (
+            "pin_recess",
+            "1.2 mm".into(),
+            "mm",
+            "center pin recess behind front face",
+        ),
+        (
+            "tail_len",
+            "3 mm".into(),
+            "mm",
+            "solder blade length below board",
+        ),
         ("p1_x", "0 mm".into(), "mm", "pin 1 (VIN) center x"),
         ("p1_y", "6 mm".into(), "mm", "pin 1 (VIN) center y"),
         ("p1_wx", "2.4 mm".into(), "mm", "pin 1 blade width along x"),
-        ("p1_wy", "0.45 mm".into(), "mm", "pin 1 blade thickness along y"),
+        (
+            "p1_wy",
+            "0.45 mm".into(),
+            "mm",
+            "pin 1 blade thickness along y",
+        ),
         ("p2_x", "0 mm".into(), "mm", "pin 2 (GND) center x"),
         ("p2_y", "-0.5 mm".into(), "mm", "pin 2 (GND) center y"),
         ("p2_wx", "1.8 mm".into(), "mm", "pin 2 blade width along x"),
-        ("p2_wy", "0.45 mm".into(), "mm", "pin 2 blade thickness along y"),
+        (
+            "p2_wy",
+            "0.45 mm".into(),
+            "mm",
+            "pin 2 blade thickness along y",
+        ),
         ("sh_x", "4.5 mm".into(), "mm", "shield tab half-span x"),
         ("sh_y", "-1.5 mm".into(), "mm", "shield tab center y"),
-        ("sh_wx", "0.55 mm".into(), "mm", "shield tab thickness along x"),
+        (
+            "sh_wx",
+            "0.55 mm".into(),
+            "mm",
+            "shield tab thickness along x",
+        ),
         ("sh_wy", "2 mm".into(), "mm", "shield tab width along y"),
         ("peg_y", "-3.5 mm".into(), "mm", "alignment peg center y"),
         ("peg_d", "1.4 mm".into(), "mm", "alignment peg diameter"),
-        ("peg_len", "1.8 mm".into(), "mm", "alignment peg length below board"),
-        ("marking_top_u", "body_w * 0.6".into(), "mm", "marking width"),
-        ("marking_top_v", "body_d * 0.55".into(), "mm", "marking depth"),
+        (
+            "peg_len",
+            "1.8 mm".into(),
+            "mm",
+            "alignment peg length below board",
+        ),
+        (
+            "marking_top_u",
+            "body_w * 0.6".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "body_d * 0.55".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let mut s = new_design("DC barrel jack, shielded THT", &p);
 
-    // Molded PBT housing seated inside the EMI shield shell.
+    // Molded PBT molded body seated inside the EMI shield shell.
     span_box(
         &mut s,
-        "housing",
+        "molded_body",
         ["-body_w / 2 + shield_t", "body_w / 2 - shield_t"],
         ["-body_d / 2", "body_d / 2"],
         ["0 mm", "body_h - shield_t"],
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     cyl_y(
@@ -416,7 +521,7 @@ pub fn author_barrel_jack_tht_shielded() -> Vec<u8> {
         "0.8 mm",
         "bore_d + 0.8 mm",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     cyl_y(
@@ -428,7 +533,7 @@ pub fn author_barrel_jack_tht_shielded() -> Vec<u8> {
         "bore_depth + 0.2 mm",
         "bore_d",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
 
@@ -518,7 +623,7 @@ pub fn author_barrel_jack_tht_shielded() -> Vec<u8> {
         [0, 1, 0],
     );
 
-    assign_look(&mut s, &["housing"], MaterialId::Pbt);
+    assign_look(&mut s, &["molded_body"], MaterialId::Pbt);
     assign_look(&mut s, &["shield", "center pin"], MaterialId::NickelSilver);
     assign_look(
         &mut s,
@@ -532,15 +637,25 @@ pub fn author_barrel_jack_tht_shielded() -> Vec<u8> {
 /// Surface-mount 3-pin DC barrel jack with flat SMD solder feet and alignment pegs.
 pub fn author_barrel_jack_smd() -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("body_w", "9 mm".into(), "mm", "housing width (x)"),
-        ("body_d", "14.4 mm".into(), "mm", "housing depth (y)"),
-        ("body_h", "11 mm".into(), "mm", "housing height (z)"),
+        ("body_w", "9 mm".into(), "mm", "molded body width (x)"),
+        ("body_d", "14.4 mm".into(), "mm", "molded body depth (y)"),
+        ("body_h", "11 mm".into(), "mm", "molded body height (z)"),
         ("bezel_d", "3.5 mm".into(), "mm", "front bezel step depth"),
         ("bore_d", "6.5 mm".into(), "mm", "front entry bore diameter"),
-        ("bore_z", "6.5 mm".into(), "mm", "barrel axis height above board"),
+        (
+            "bore_z",
+            "6.5 mm".into(),
+            "mm",
+            "barrel axis height above board",
+        ),
         ("bore_depth", "9.5 mm".into(), "mm", "insertion bore depth"),
         ("pin_d", "2 mm".into(), "mm", "center pin diameter"),
-        ("pin_recess", "1.4 mm".into(), "mm", "center pin recess behind front face"),
+        (
+            "pin_recess",
+            "1.4 mm".into(),
+            "mm",
+            "center pin recess behind front face",
+        ),
         ("foot_t", "0.35 mm".into(), "mm", "SMD foot thickness"),
         ("p1_x", "0 mm".into(), "mm", "pin 1 (VIN) land center x"),
         ("p1_y", "7.8 mm".into(), "mm", "pin 1 (VIN) land center y"),
@@ -557,19 +672,34 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         ("peg_y1", "-2.2 mm".into(), "mm", "front peg y"),
         ("peg_y2", "4.8 mm".into(), "mm", "rear peg y"),
         ("peg_d", "1.4 mm".into(), "mm", "alignment peg diameter"),
-        ("peg_len", "1.4 mm".into(), "mm", "alignment peg length below board"),
-        ("marking_top_u", "body_w * 0.65".into(), "mm", "marking width"),
-        ("marking_top_v", "(body_d - bezel_d) * 0.6".into(), "mm", "marking depth"),
+        (
+            "peg_len",
+            "1.4 mm".into(),
+            "mm",
+            "alignment peg length below board",
+        ),
+        (
+            "marking_top_u",
+            "body_w * 0.65".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "(body_d - bezel_d) * 0.6".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let mut s = new_design("DC barrel jack, SMD 3-pin", &p);
 
     span_box(
         &mut s,
-        "housing",
+        "molded_body",
         ["-body_w / 2", "body_w / 2"],
         ["-body_d / 2", "body_d / 2"],
         ["0 mm", "body_h"],
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     span_box(
@@ -579,7 +709,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         ["-body_d / 2 + bezel_d", "-body_d / 2 + bezel_d + 0.6 mm"],
         ["body_h - 0.5 mm", "body_h + 0.5 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
     cyl_y(
         &mut s,
@@ -590,7 +720,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         "1.0 mm",
         "bore_d + 0.9 mm",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     cyl_y(
@@ -602,7 +732,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         "bore_depth + 0.2 mm",
         "bore_d",
         None,
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     span_box(
@@ -612,7 +742,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         ["body_d / 2 - 1.2 mm", "body_d / 2 + 0.2 mm"],
         ["bore_z - 1.4 mm", "bore_z + 1.4 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
 
     cyl_y(
@@ -628,7 +758,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         None,
     );
 
-    // Pin 1 rear SMD foot + riser into housing rear.
+    // Pin 1 rear SMD foot + riser into molded body rear.
     span_box(
         &mut s,
         "pin 1",
@@ -720,7 +850,7 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
         [0, 1, 0],
     );
 
-    assign_look(&mut s, &["housing"], MaterialId::Pbt);
+    assign_look(&mut s, &["molded_body"], MaterialId::Pbt);
     assign_look(&mut s, &["center pin"], MaterialId::NickelSilver);
     assign_look(&mut s, &["pin 1", "pin 2", "pin 3"], MaterialId::TinBright);
     assign_look(&mut s, &["peg 1", "peg 2"], MaterialId::TinMatte);
@@ -742,14 +872,54 @@ pub fn author_barrel_jack_smd() -> Vec<u8> {
 /// `lead_bodies` never sees an XY conflict between the gold flange and the pads!
 pub fn author_sma_edge_launch() -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("flange_w", "6.35 mm".into(), "mm", "square body flange width (x)"),
-        ("flange_h", "6.35 mm".into(), "mm", "square body flange height (z)"),
-        ("flange_d", "1.6 mm".into(), "mm", "square body flange depth (y)"),
-        ("barrel_od", "6.25 mm".into(), "mm", "threaded barrel major diameter"),
-        ("barrel_root", "5.55 mm".into(), "mm", "threaded barrel root diameter"),
-        ("barrel_len", "9.5 mm".into(), "mm", "threaded barrel length in -y"),
-        ("ptfe_od", "4.1 mm".into(), "mm", "PTFE dielectric outer diameter"),
-        ("pin_d", "1.27 mm".into(), "mm", "gold center pin outer diameter"),
+        (
+            "flange_w",
+            "6.35 mm".into(),
+            "mm",
+            "square body flange width (x)",
+        ),
+        (
+            "flange_h",
+            "6.35 mm".into(),
+            "mm",
+            "square body flange height (z)",
+        ),
+        (
+            "flange_d",
+            "1.6 mm".into(),
+            "mm",
+            "square body flange depth (y)",
+        ),
+        (
+            "barrel_od",
+            "6.25 mm".into(),
+            "mm",
+            "threaded barrel major diameter",
+        ),
+        (
+            "barrel_root",
+            "5.55 mm".into(),
+            "mm",
+            "threaded barrel root diameter",
+        ),
+        (
+            "barrel_len",
+            "9.5 mm".into(),
+            "mm",
+            "threaded barrel length in -y",
+        ),
+        (
+            "ptfe_od",
+            "4.1 mm".into(),
+            "mm",
+            "PTFE dielectric outer diameter",
+        ),
+        (
+            "pin_d",
+            "1.27 mm".into(),
+            "mm",
+            "gold center pin outer diameter",
+        ),
         ("sig_y0", "0.2 mm".into(), "mm", "signal tail start y"),
         ("sig_y1", "3.8 mm".into(), "mm", "signal tail end y"),
         ("sig_w", "0.76 mm".into(), "mm", "signal tail width"),
@@ -759,9 +929,24 @@ pub fn author_sma_edge_launch() -> Vec<u8> {
         ("leg_h", "1.2 mm".into(), "mm", "ground leg height (z)"),
         ("leg_y0", "0.2 mm".into(), "mm", "front ground leg start y"),
         ("leg_y1", "4.0 mm".into(), "mm", "rear ground leg end y"),
-        ("leg_split", "0 mm".into(), "mm", "gap between front/rear ground legs (0 = single rail)"),
-        ("marking_top_u", "flange_w * 0.7".into(), "mm", "marking width"),
-        ("marking_top_v", "flange_d * 0.7".into(), "mm", "marking depth"),
+        (
+            "leg_split",
+            "0 mm".into(),
+            "mm",
+            "gap between front/rear ground legs (0 = single rail)",
+        ),
+        (
+            "marking_top_u",
+            "flange_w * 0.7".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "flange_d * 0.7".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let mut s = new_design("SMA RF connector, edge-launch", &p);
 
@@ -816,10 +1001,7 @@ pub fn author_sma_edge_launch() -> Vec<u8> {
         Some("barrel"),
     );
     for k in 0..4 {
-        let start = format!(
-            "-flange_d - barrel_len * {:.4}",
-            0.18 + (k as f64) * 0.18
-        );
+        let start = format!("-flange_d - barrel_len * {:.4}", 0.18 + (k as f64) * 0.18);
         ring_y(
             &mut s,
             &format!("thread {k}"),
@@ -954,18 +1136,63 @@ pub fn author_sma_edge_launch() -> Vec<u8> {
 /// covers its own corner pad and the center pin only covers `(0, 0)`!
 pub fn author_sma_vertical_tht() -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("flange_w", "6.35 mm".into(), "mm", "square flange width/depth"),
+        (
+            "flange_w",
+            "6.35 mm".into(),
+            "mm",
+            "square flange width/depth",
+        ),
         ("flange_h", "1.6 mm".into(), "mm", "square flange thickness"),
-        ("barrel_od", "6.25 mm".into(), "mm", "threaded barrel major diameter"),
-        ("barrel_root", "5.55 mm".into(), "mm", "threaded barrel root diameter"),
-        ("barrel_h", "7.9 mm".into(), "mm", "barrel height above flange"),
-        ("ptfe_od", "4.1 mm".into(), "mm", "PTFE insulator outer diameter"),
+        (
+            "barrel_od",
+            "6.25 mm".into(),
+            "mm",
+            "threaded barrel major diameter",
+        ),
+        (
+            "barrel_root",
+            "5.55 mm".into(),
+            "mm",
+            "threaded barrel root diameter",
+        ),
+        (
+            "barrel_h",
+            "7.9 mm".into(),
+            "mm",
+            "barrel height above flange",
+        ),
+        (
+            "ptfe_od",
+            "4.1 mm".into(),
+            "mm",
+            "PTFE insulator outer diameter",
+        ),
         ("pin_d", "1.27 mm".into(), "mm", "center pin diameter"),
-        ("post_x", "2.54 mm".into(), "mm", "ground post half-pitch (x and y)"),
+        (
+            "post_x",
+            "2.54 mm".into(),
+            "mm",
+            "ground post half-pitch (x and y)",
+        ),
         ("post_w", "1.02 mm".into(), "mm", "ground post square side"),
-        ("tail_len", "3.8 mm".into(), "mm", "pin/post length below seating plane"),
-        ("marking_top_u", "flange_w * 0.6".into(), "mm", "marking width"),
-        ("marking_top_v", "flange_w * 0.6".into(), "mm", "marking depth"),
+        (
+            "tail_len",
+            "3.8 mm".into(),
+            "mm",
+            "pin/post length below seating plane",
+        ),
+        (
+            "marking_top_u",
+            "flange_w * 0.6".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "flange_w * 0.6".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let mut s = new_design("SMA RF connector, vertical THT", &p);
 
@@ -1017,10 +1244,26 @@ pub fn author_sma_vertical_tht() -> Vec<u8> {
 
     // 2. Four flange edge bridges (between the corner quadrants, strictly clear of (0,0) AND (±2.54, ±2.54)!).
     for (name, xs, ys) in [
-        ("flange n", ["-1.55 mm", "1.55 mm"], ["1.55 mm", "flange_w / 2"]),
-        ("flange s", ["-1.55 mm", "1.55 mm"], ["-flange_w / 2", "-1.55 mm"]),
-        ("flange e", ["1.55 mm", "flange_w / 2"], ["-1.55 mm", "1.55 mm"]),
-        ("flange w", ["-flange_w / 2", "-1.55 mm"], ["-1.55 mm", "1.55 mm"]),
+        (
+            "flange n",
+            ["-1.55 mm", "1.55 mm"],
+            ["1.55 mm", "flange_w / 2"],
+        ),
+        (
+            "flange s",
+            ["-1.55 mm", "1.55 mm"],
+            ["-flange_w / 2", "-1.55 mm"],
+        ),
+        (
+            "flange e",
+            ["1.55 mm", "flange_w / 2"],
+            ["-1.55 mm", "1.55 mm"],
+        ),
+        (
+            "flange w",
+            ["-flange_w / 2", "-1.55 mm"],
+            ["-1.55 mm", "1.55 mm"],
+        ),
     ] {
         span_box(&mut s, name, xs, ys, ["0 mm", "flange_h"], Some(name), None);
     }
@@ -1182,26 +1425,91 @@ pub fn author_sma_vertical_tht() -> Vec<u8> {
 /// shield tabs/stakes seated squarely on their plated slots/pads.
 pub fn author_usb_micro_b(hybrid: bool) -> Vec<u8> {
     let p: Vec<(&str, String, &str, &str)> = vec![
-        ("shell_w", "7.5 mm".into(), "mm", "shell top outer width (x)"),
-        ("shell_bot_w", "5.8 mm".into(), "mm", "shell bottom beveled width (x)"),
+        (
+            "shell_w",
+            "7.5 mm".into(),
+            "mm",
+            "shell top outer width (x)",
+        ),
+        (
+            "shell_bot_w",
+            "5.8 mm".into(),
+            "mm",
+            "shell bottom beveled width (x)",
+        ),
         ("shell_d", "5.0 mm".into(), "mm", "shell depth (y)"),
-        ("shell_h", "2.45 mm".into(), "mm", "shell height above seating plane (z)"),
+        (
+            "shell_h",
+            "2.45 mm".into(),
+            "mm",
+            "shell height above seating plane (z)",
+        ),
         ("shell_t", "0.25 mm".into(), "mm", "shell sheet thickness"),
-        ("bevel_h", "0.75 mm".into(), "mm", "trapezoidal lower corner bevel height"),
-        ("front_y", "-2.5 mm".into(), "mm", "shell front mating face y"),
+        (
+            "bevel_h",
+            "0.75 mm".into(),
+            "mm",
+            "trapezoidal lower corner bevel height",
+        ),
+        (
+            "front_y",
+            "-2.5 mm".into(),
+            "mm",
+            "shell front mating face y",
+        ),
         ("pitch", "0.65 mm".into(), "mm", "contact pitch (5 pins)"),
-        ("tail_y0", "1.7 mm".into(), "mm", "gull-wing tail start y (under rear)"),
+        (
+            "tail_y0",
+            "1.7 mm".into(),
+            "mm",
+            "gull-wing tail start y (under rear)",
+        ),
         ("tail_y1", "3.0 mm".into(), "mm", "gull-wing tail tip y"),
         ("tail_w", "0.26 mm".into(), "mm", "gull-wing contact width"),
-        ("tail_t", "0.14 mm".into(), "mm", "gull-wing contact thickness"),
+        (
+            "tail_t",
+            "0.14 mm".into(),
+            "mm",
+            "gull-wing contact thickness",
+        ),
         ("s_front_x", "3.65 mm".into(), "mm", "front shield tab |x|"),
-        ("s_front_y", "-0.6 mm".into(), "mm", "front shield tab center y"),
-        ("s_front_wx", "0.35 mm".into(), "mm", "front shield tab width along x"),
-        ("s_front_wy", "1.1 mm".into(), "mm", "front shield tab length along y"),
+        (
+            "s_front_y",
+            "-0.6 mm".into(),
+            "mm",
+            "front shield tab center y",
+        ),
+        (
+            "s_front_wx",
+            "0.35 mm".into(),
+            "mm",
+            "front shield tab width along x",
+        ),
+        (
+            "s_front_wy",
+            "1.1 mm".into(),
+            "mm",
+            "front shield tab length along y",
+        ),
         ("s_rear_x", "3.65 mm".into(), "mm", "rear shield tab |x|"),
-        ("s_rear_y", "1.8 mm".into(), "mm", "rear shield tab center y"),
-        ("s_rear_wx", "0.35 mm".into(), "mm", "rear shield tab width along x"),
-        ("s_rear_wy", "1.1 mm".into(), "mm", "rear shield tab length along y"),
+        (
+            "s_rear_y",
+            "1.8 mm".into(),
+            "mm",
+            "rear shield tab center y",
+        ),
+        (
+            "s_rear_wx",
+            "0.35 mm".into(),
+            "mm",
+            "rear shield tab width along x",
+        ),
+        (
+            "s_rear_wy",
+            "1.1 mm".into(),
+            "mm",
+            "rear shield tab length along y",
+        ),
         (
             "stake_len",
             if hybrid { "0.85 mm" } else { "0.25 mm" }.into(),
@@ -1212,8 +1520,18 @@ pub fn author_usb_micro_b(hybrid: bool) -> Vec<u8> {
                 "SMD shield foot thickness"
             },
         ),
-        ("marking_top_u", "shell_w * 0.65".into(), "mm", "marking width"),
-        ("marking_top_v", "shell_d * 0.5".into(), "mm", "marking depth"),
+        (
+            "marking_top_u",
+            "shell_w * 0.65".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "shell_d * 0.5".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     let title = if hybrid {
         "Micro-USB-B receptacle, hybrid"
@@ -1386,10 +1704,38 @@ pub fn author_usb_micro_b(hybrid: bool) -> Vec<u8> {
 
     // 4. Four shield stakes (hybrid THT) or flat shield feet (SMD).
     for (name, sign, x, y, wx, wy) in [
-        ("shield 1", "-", "s_front_x", "s_front_y", "s_front_wx", "s_front_wy"),
-        ("shield 2", "", "s_front_x", "s_front_y", "s_front_wx", "s_front_wy"),
-        ("shield 3", "-", "s_rear_x", "s_rear_y", "s_rear_wx", "s_rear_wy"),
-        ("shield 4", "", "s_rear_x", "s_rear_y", "s_rear_wx", "s_rear_wy"),
+        (
+            "shield 1",
+            "-",
+            "s_front_x",
+            "s_front_y",
+            "s_front_wx",
+            "s_front_wy",
+        ),
+        (
+            "shield 2",
+            "",
+            "s_front_x",
+            "s_front_y",
+            "s_front_wx",
+            "s_front_wy",
+        ),
+        (
+            "shield 3",
+            "-",
+            "s_rear_x",
+            "s_rear_y",
+            "s_rear_wx",
+            "s_rear_wy",
+        ),
+        (
+            "shield 4",
+            "",
+            "s_rear_x",
+            "s_rear_y",
+            "s_rear_wx",
+            "s_rear_wy",
+        ),
     ] {
         let (z0, z1) = if hybrid {
             ("-stake_len", "bevel_h + 0.35 mm")
@@ -1469,24 +1815,84 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
     let mut p: Vec<(&str, String, &str, &str)> = vec![
         ("body_w", default_w.into(), "mm", "overall width (x)"),
         ("body_d", default_d.into(), "mm", "overall depth (y)"),
-        ("body_h", default_h.into(), "mm", "overall height above seating plane (z)"),
-        ("shield_t", "0.3 mm".into(), "mm", "EMI shield sheet thickness"),
-        ("pin_pitch", "1.27 mm".into(), "mm", "horizontal pitch across 8 signal pins"),
-        ("row_a_y", if leds { "2.8 mm" } else { "1.27 mm" }.into(), "mm", "front odd-pin row y (pins 1,3,5,7)"),
-        ("row_b_y", if leds { "5.34 mm" } else { "3.81 mm" }.into(), "mm", "rear even-pin row y (pins 2,4,6,8)"),
+        (
+            "body_h",
+            default_h.into(),
+            "mm",
+            "overall height above seating plane (z)",
+        ),
+        (
+            "shield_t",
+            "0.3 mm".into(),
+            "mm",
+            "EMI shield sheet thickness",
+        ),
+        (
+            "pin_pitch",
+            "1.27 mm".into(),
+            "mm",
+            "horizontal pitch across 8 signal pins",
+        ),
+        (
+            "row_a_y",
+            if leds { "2.8 mm" } else { "1.27 mm" }.into(),
+            "mm",
+            "front odd-pin row y (pins 1,3,5,7)",
+        ),
+        (
+            "row_b_y",
+            if leds { "5.34 mm" } else { "3.81 mm" }.into(),
+            "mm",
+            "rear even-pin row y (pins 2,4,6,8)",
+        ),
         ("pin_w", "0.46 mm".into(), "mm", "signal pin square side"),
-        ("tail_len", "3.2 mm".into(), "mm", "THT pin length below seating plane"),
+        (
+            "tail_len",
+            "3.2 mm".into(),
+            "mm",
+            "THT pin length below seating plane",
+        ),
         ("peg_x", "5.715 mm".into(), "mm", "alignment peg |x|"),
-        ("peg_y", if leds { "-1.8 mm" } else { "-2.54 mm" }.into(), "mm", "alignment peg y"),
+        (
+            "peg_y",
+            if leds { "-1.8 mm" } else { "-2.54 mm" }.into(),
+            "mm",
+            "alignment peg y",
+        ),
         ("peg_d", "3.0 mm".into(), "mm", "alignment peg diameter"),
-        ("peg_len", "3.0 mm".into(), "mm", "alignment peg length below seating plane"),
-        ("marking_top_u", "body_w * 0.65".into(), "mm", "marking width"),
-        ("marking_top_v", "body_d * 0.55".into(), "mm", "marking depth"),
+        (
+            "peg_len",
+            "3.0 mm".into(),
+            "mm",
+            "alignment peg length below seating plane",
+        ),
+        (
+            "marking_top_u",
+            "body_w * 0.65".into(),
+            "mm",
+            "marking width",
+        ),
+        (
+            "marking_top_v",
+            "body_d * 0.55".into(),
+            "mm",
+            "marking depth",
+        ),
     ];
     if shielded {
         p.push(("sh_x", "7.85 mm".into(), "mm", "shield post |x|"));
-        p.push(("sh_y", if leds { "-1.8 mm" } else { "-2.54 mm" }.into(), "mm", "shield post y"));
-        p.push(("sh_wx", "0.35 mm".into(), "mm", "shield post thickness along x"));
+        p.push((
+            "sh_y",
+            if leds { "-1.8 mm" } else { "-2.54 mm" }.into(),
+            "mm",
+            "shield post y",
+        ));
+        p.push((
+            "sh_wx",
+            "0.35 mm".into(),
+            "mm",
+            "shield post thickness along x",
+        ));
         p.push(("sh_wy", "1.2 mm".into(), "mm", "shield post width along y"));
     }
     if leds {
@@ -1503,9 +1909,13 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
     };
     let mut s = new_design(title, &p);
 
-    // 1. Molded matte-black PBT inner housing (inset by shield_t when shielded).
+    // 1. Molded matte-black PBT inner molded body (inset by shield_t when shielded).
     let (hx0, hx1, hz1) = if shielded {
-        ("-body_w / 2 + shield_t", "body_w / 2 - shield_t", "body_h - shield_t")
+        (
+            "-body_w / 2 + shield_t",
+            "body_w / 2 - shield_t",
+            "body_h - shield_t",
+        )
     } else {
         ("-body_w / 2", "body_w / 2", "body_h")
     };
@@ -1516,11 +1926,11 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
     };
     span_box(
         &mut s,
-        "housing",
+        "molded_body",
         [hx0, hx1],
         ["-body_d / 2", hy1],
         ["0 mm", hz1],
-        Some("housing"),
+        Some("molded_body"),
         None,
     );
     // Stepped 8P8C modular plug cavity cut into the front face (-y):
@@ -1532,7 +1942,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
         ["-body_d / 2 - 0.5 mm", "-body_d / 2 + 11.2 mm"],
         ["1.5 mm", "8.3 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
     // Upper latch shoulder step (6.2 × 2.0 mm).
     span_box(
@@ -1542,7 +1952,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
         ["-body_d / 2 - 0.5 mm", "-body_d / 2 + 10.5 mm"],
         ["8.1 mm", "10.3 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
     // Top narrow latch tab keyway (3.8 × 1.6 mm).
     span_box(
@@ -1552,7 +1962,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
         ["-body_d / 2 - 0.5 mm", "-body_d / 2 + 9.5 mm"],
         ["10.1 mm", "11.7 mm"],
         None,
-        Some(("cut", "housing")),
+        Some(("cut", "molded_body")),
     );
 
     // 2. Optional stepped stamped EMI metal shield wrap (`NickelSilver` -> BodyRole::Body).
@@ -1614,7 +2024,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
 
     // 3. Optional integrated Green & Amber LED light-pipe windows on the front face!
     if leds {
-        // Cut recesses into the upper front corners of the housing.
+        // Cut recesses into the upper front corners of the molded body.
         for (name, sign) in [("led pocket g", "-"), ("led pocket y", "")] {
             span_box(
                 &mut s,
@@ -1626,7 +2036,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
                 ["-body_d / 2 - 0.3 mm", "-body_d / 2 + 2.2 mm"],
                 ["9.3 mm", "11.5 mm"],
                 None,
-                Some(("cut", "housing")),
+                Some(("cut", "molded_body")),
             );
         }
         // Left LED window: Green (`SolderMaskOverCopper` -> vibrant glossy green).
@@ -1784,7 +2194,7 @@ pub fn author_rj45(shielded: bool, leds: bool) -> Vec<u8> {
     }
     let pins_ref: Vec<&str> = pins.iter().map(String::as_str).collect();
 
-    assign_look(&mut s, &["housing"], MaterialId::Pbt);
+    assign_look(&mut s, &["molded_body"], MaterialId::Pbt);
     if shielded {
         assign_look(&mut s, &["shield"], MaterialId::NickelSilver);
     }

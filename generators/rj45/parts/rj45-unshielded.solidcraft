@@ -136,13 +136,13 @@
   "features": [
     {
       "id": 1,
-      "name": "housing",
+      "name": "molded_body",
       "suppressed": false,
       "body_names": [
-        "housing"
+        "molded_body"
       ],
       "requested_body_names": [
-        "housing"
+        "molded_body"
       ],
       "param_names": [
         "d1",
@@ -170,7 +170,7 @@
         "d6"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -193,7 +193,7 @@
         "d9"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -216,7 +216,7 @@
         "d12"
       ],
       "participants": [
-        "housing"
+        "molded_body"
       ],
       "type": "box",
       "corner": [
@@ -778,7 +778,7 @@
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {
-      "housing": {
+      "molded_body": {
         "name": "pbt",
         "color": [48, 48, 50],
         "opacity": 1.0,

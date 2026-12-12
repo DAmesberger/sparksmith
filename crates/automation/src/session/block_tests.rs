@@ -212,5 +212,115 @@ fn instantiate_from_library_loads_saved_block_project_in_one_undo_step() -> Test
     }));
     assert_eq!(undone["ok"], true, "{undone}");
     assert_eq!(target.engine().document(), &before);
+
+    Ok(())
+}
+
+/// Smart parametric blueprint automation verbs on the wire:
+/// `block.set_blueprint`, `block.match_blueprint`, `block.set_slot_binding`,
+/// `block.set_param`, `block.evaluate_blueprint`, and explicit
+/// `block.apply_suggested_values`.
+#[test]
+fn smart_blueprint_verbs_work_on_the_wire_and_never_mutate_silently() -> TestResult {
+    let mut session = Session::new(Engine::demo()?);
+    let (r1, r2) = (id(&session, "R1")?, id(&session, "R2")?);
+    let made = block_op(
+        &mut session,
+        "block.add",
+        json!({"parts": [r1, r2], "name": "Divider"}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let block = made["result"]["outcome"]["block"].clone();
+
+    let bp = json!({
+        "source": "Synthetic Divider Spec",
+        "anchor_slot": "r_top",
+        "slots": [
+            {"name": "r_top", "role": "resistor", "nominal_si": 10000.0},
+            {"name": "r_bot", "role": "resistor", "nominal_si": 1000.0}
+        ],
+        "topology": [
+            {"from_slot": "r_top", "from_pin": "*", "to_slot": "r_bot", "to_pin": "*", "net_tag": "mid"}
+        ],
+        "params": [
+            {"name": "ratio", "label": "Target ratio", "unit": "", "default_si": 10.0, "min_si": 1.0, "max_si": 100.0}
+        ],
+        "rules": [
+            {
+                "id": "ratio_check",
+                "summary": "Check divider ratio",
+                "script": "let r = value(\"r_top\") / value(\"r_bot\"); if abs(r - param(\"ratio\")) > 1.0 { forbid(\"Ratio mismatch\", [\"r_top\", \"r_bot\"]) } else { ok() }",
+                "source": "p.3, Eq. 1"
+            }
+        ],
+        "computes": [
+            {
+                "slot": "r_top",
+                "label": "Top resistor",
+                "unit": "Ω",
+                "script": "snap_e96(value(\"r_bot\") * param(\"ratio\"))",
+                "source": "p.3, Table 1"
+            }
+        ]
+    });
+    let set_bp = block_op(
+        &mut session,
+        "block.set_blueprint",
+        json!({"id": block, "blueprint": bp}),
+    );
+    assert_eq!(set_bp["ok"], true, "{set_bp}");
+
+    let matched = block_op(&mut session, "block.match_blueprint", json!({"id": block}));
+    assert_eq!(matched["ok"], true, "{matched}");
+    assert_eq!(matched["result"]["outcome"]["outcome"], "block_matched");
+    assert!(
+        matched["result"]["outcome"]["report"]
+            .get("unmatched_required")
+            .is_none(),
+        "{matched}"
+    );
+
+    // Explicit manual slot binding override.
+    let bound = block_op(
+        &mut session,
+        "block.set_slot_binding",
+        json!({"id": block, "slot": "r_top", "instance": r1}),
+    );
+    assert_eq!(bound["ok"], true, "{bound}");
+    let bound2 = block_op(
+        &mut session,
+        "block.set_slot_binding",
+        json!({"id": block, "slot": "r_bot", "instance": r2}),
+    );
+    assert_eq!(bound2["ok"], true, "{bound2}");
+
+    // Change parameter: must NOT mutate component values silently.
+    let set_p = block_op(
+        &mut session,
+        "block.set_param",
+        json!({"id": block, "name": "ratio", "value_si": 5.0}),
+    );
+    assert_eq!(set_p["ok"], true, "{set_p}");
+
+    let eval = session.dispatch(json!({
+        "command": "project.query",
+        "params": {"query": "block.evaluate_blueprint", "params": {"id": block}}
+    }));
+    assert_eq!(eval["ok"], true, "{eval}");
+    let result = &eval["result"]["result"];
+    assert_eq!(result["rules"][0]["id"], "ratio_check");
+    assert_eq!(result["suggestions"][0]["slot"], "r_top");
+
+    // Explicit apply updates BOM values cleanly.
+    let applied = block_op(
+        &mut session,
+        "block.apply_suggested_values",
+        json!({"id": block}),
+    );
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(
+        applied["result"]["outcome"]["outcome"],
+        "block_values_applied"
+    );
     Ok(())
 }

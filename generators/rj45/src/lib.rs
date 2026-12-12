@@ -122,32 +122,132 @@ fn description_with(presets: Vec<Preset>) -> Description {
             group: Some("body".into()),
             context: None,
         },
-        len("body_width", "Body width", 13 * MM, 22 * MM, 16 * MM, "body"),
-        len("body_depth", "Body depth", 13 * MM, 30 * MM, 16 * MM, "body"),
-        len("body_height", "Body height", 11 * MM, 18 * MM, 13_500_000, "body"),
-        len("pin_pitch", "Signal pin horizontal pitch", MM, 2 * MM, 1_270_000, "pins"),
-        coord("row_a_y", "Odd signal pin row y (pins 1, 3, 5, 7)", 1_270_000, "pins"),
-        coord("row_b_y", "Even signal pin row y (pins 2, 4, 6, 8)", 3_810_000, "pins"),
-        len("pin_drill", "Signal pin drill diameter", 600 * UM, 1_400_000, 900 * UM, "pins"),
-        len("pin_pad", "Signal pin pad diameter", 1_100_000, 2_200_000, 1_550_000, "pins"),
-        len("tail_length", "Through-hole pin length below board", 1_500_000, 6 * MM, 3_200_000, "pins"),
-        len("shield_x", "Shield post |x|", 6 * MM, 11 * MM, 7_850_000, "shield"),
+        len(
+            "body_width",
+            "Body width",
+            13 * MM,
+            22 * MM,
+            16 * MM,
+            "body",
+        ),
+        len(
+            "body_depth",
+            "Body depth",
+            13 * MM,
+            30 * MM,
+            16 * MM,
+            "body",
+        ),
+        len(
+            "body_height",
+            "Body height",
+            11 * MM,
+            18 * MM,
+            13_500_000,
+            "body",
+        ),
+        len(
+            "pin_pitch",
+            "Signal pin horizontal pitch",
+            MM,
+            2 * MM,
+            1_270_000,
+            "pins",
+        ),
+        coord(
+            "row_a_y",
+            "Odd signal pin row y (pins 1, 3, 5, 7)",
+            1_270_000,
+            "pins",
+        ),
+        coord(
+            "row_b_y",
+            "Even signal pin row y (pins 2, 4, 6, 8)",
+            3_810_000,
+            "pins",
+        ),
+        len(
+            "pin_drill",
+            "Signal pin drill diameter",
+            600 * UM,
+            1_400_000,
+            900 * UM,
+            "pins",
+        ),
+        len(
+            "pin_pad",
+            "Signal pin pad diameter",
+            1_100_000,
+            2_200_000,
+            1_550_000,
+            "pins",
+        ),
+        len(
+            "tail_length",
+            "Through-hole pin length below board",
+            1_500_000,
+            6 * MM,
+            3_200_000,
+            "pins",
+        ),
+        len(
+            "shield_x",
+            "Shield post |x|",
+            6 * MM,
+            11 * MM,
+            7_850_000,
+            "shield",
+        ),
         coord("shield_y", "Shield post y", -2_540_000, "shield"),
-        len("shield_drill", "Shield post drill diameter", MM, 2_500_000, 1_600_000, "shield"),
-        len("shield_pad", "Shield post pad diameter", 1_600_000, 3_600_000, 2_600_000, "shield"),
-        len("peg_x", "Alignment peg |x|", 4 * MM, 9 * MM, 5_715_000, "mechanical"),
+        len(
+            "shield_drill",
+            "Shield post drill diameter",
+            MM,
+            2_500_000,
+            1_600_000,
+            "shield",
+        ),
+        len(
+            "shield_pad",
+            "Shield post pad diameter",
+            1_600_000,
+            3_600_000,
+            2_600_000,
+            "shield",
+        ),
+        len(
+            "peg_x",
+            "Alignment peg |x|",
+            4 * MM,
+            9 * MM,
+            5_715_000,
+            "mechanical",
+        ),
         coord("peg_y", "Alignment peg y", -2_540_000, "mechanical"),
-        len("peg_hole", "Alignment peg hole diameter", 1_500_000, 4 * MM, 3_250_000, "mechanical"),
+        len(
+            "peg_hole",
+            "Alignment peg hole diameter",
+            1_500_000,
+            4 * MM,
+            3_250_000,
+            "mechanical",
+        ),
         coord("led_y", "Rear LED pin row y (MagJack)", 8_600_000, "leds"),
     ];
     let rules = vec![
         Rule {
-            text: "Odd and even signal rows are separated and sit behind the front spring contacts".into(),
+            text: "Odd and even signal rows are separated and sit behind the front spring contacts"
+                .into(),
             fields: vec!["row_a_y".into(), "row_b_y".into(), "body_depth".into()],
         },
         Rule {
             text: "Pad diameters exceed their drill diameters".into(),
-            fields: vec!["pin_pad".into(), "pin_drill".into(), "shield_pad".into(), "shield_drill".into()],
+            fields: vec![
+                "pin_pad".into(),
+                "pin_drill".into(),
+                "shield_pad".into(),
+                "shield_drill".into(),
+            ],
         },
     ];
     let offer = PartOffer {
@@ -217,7 +317,11 @@ impl Dims {
     }
 
     fn pin_y(&self, k: i64) -> i64 {
-        if k % 2 == 1 { self.row_a_y } else { self.row_b_y }
+        if k % 2 == 1 {
+            self.row_a_y
+        } else {
+            self.row_b_y
+        }
     }
 
     fn peg_d(&self) -> i64 {
@@ -277,10 +381,16 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         problems.push(problem("param.inconsistent", field, msg.to_string()));
     };
     if d.pin_drill >= d.pin_pad {
-        refuse("pin_pad", "Signal pad diameter must exceed signal drill diameter.");
+        refuse(
+            "pin_pad",
+            "Signal pad diameter must exceed signal drill diameter.",
+        );
     }
     if d.variant.shielded() && d.shield_drill >= d.shield_pad {
-        refuse("shield_pad", "Shield pad diameter must exceed shield drill diameter.");
+        refuse(
+            "shield_pad",
+            "Shield pad diameter must exceed shield drill diameter.",
+        );
     }
     let spring_rear = -half(d.body_d) + 8_600_000;
     if d.row_a_y <= spring_rear + 300_000 {
@@ -293,7 +403,10 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         refuse("row_b_y", "Staggered signal pin rows overlap.");
     }
     if d.variant.has_leds() && d.led_y <= d.row_b_y + d.pin_pad {
-        refuse("led_y", "LED pin row must sit behind the rear signal pin row.");
+        refuse(
+            "led_y",
+            "LED pin row must sit behind the rear signal pin row.",
+        );
     }
     if problems.is_empty() {
         Ok(d)
@@ -332,16 +445,42 @@ fn tht_pad(key: &str, at: [i64; 2], pad_d: i64, drill_d: i64, square: bool) -> P
 
 fn pads(d: &Dims) -> Vec<Pad> {
     let mut out: Vec<Pad> = (1..=8)
-        .map(|k| tht_pad(&k.to_string(), [d.pin_x(k), d.pin_y(k)], d.pin_pad, d.pin_drill, k == 1))
+        .map(|k| {
+            tht_pad(
+                &k.to_string(),
+                [d.pin_x(k), d.pin_y(k)],
+                d.pin_pad,
+                d.pin_drill,
+                k == 1,
+            )
+        })
         .collect();
     if d.variant.has_leds() {
         for (i, x) in LED_X.iter().enumerate() {
-            out.push(tht_pad(&(9 + i).to_string(), [*x, d.led_y], d.pin_pad, d.pin_drill, false));
+            out.push(tht_pad(
+                &(9 + i).to_string(),
+                [*x, d.led_y],
+                d.pin_pad,
+                d.pin_drill,
+                false,
+            ));
         }
     }
     if d.variant.shielded() {
-        out.push(tht_pad("SH1", [-d.shield_x, d.shield_y], d.shield_pad, d.shield_drill, false));
-        out.push(tht_pad("SH2", [d.shield_x, d.shield_y], d.shield_pad, d.shield_drill, false));
+        out.push(tht_pad(
+            "SH1",
+            [-d.shield_x, d.shield_y],
+            d.shield_pad,
+            d.shield_drill,
+            false,
+        ));
+        out.push(tht_pad(
+            "SH2",
+            [d.shield_x, d.shield_y],
+            d.shield_pad,
+            d.shield_drill,
+            false,
+        ));
     }
     for (key, x) in [("H1", -d.peg_x), ("H2", d.peg_x)] {
         out.push(Pad {
@@ -483,7 +622,11 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         key: "pin1".into(),
         shape: Primitive::Circle {
             center: [
-                d.pin_x(1) - half(d.pin_pad) - mask_expansion.max(0) - land::SILK_PAD_CLEARANCE_NM - 2 * PIN_ONE_DOT_RADIUS_NM,
+                d.pin_x(1)
+                    - half(d.pin_pad)
+                    - mask_expansion.max(0)
+                    - land::SILK_PAD_CLEARANCE_NM
+                    - 2 * PIN_ONE_DOT_RADIUS_NM,
                 d.pin_y(1),
             ],
             radius_nm: PIN_ONE_DOT_RADIUS_NM,

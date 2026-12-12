@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod blocks;
+pub mod marking;
 mod part;
 pub mod pins;
 pub mod text;

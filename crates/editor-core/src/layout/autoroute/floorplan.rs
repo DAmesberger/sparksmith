@@ -2160,6 +2160,8 @@ mod tests {
             outline: Vec::new(),
             template: None,
             blueprint: None,
+            slot_bindings: BTreeMap::new(),
+            param_values: BTreeMap::new(),
         });
 
         let mut s = BTreeSet::new();
@@ -2446,6 +2448,8 @@ mod tests {
             outline: Vec::new(),
             template: None,
             blueprint: None,
+            slot_bindings: BTreeMap::new(),
+            param_values: BTreeMap::new(),
         });
 
         // Floorplan:

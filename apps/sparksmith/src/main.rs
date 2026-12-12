@@ -5,6 +5,7 @@ mod about;
 mod app;
 mod assistant;
 mod autoroute_worker;
+mod block_blueprint_ui;
 mod build_info;
 #[cfg(test)]
 mod bundle_tests;
@@ -46,13 +47,13 @@ mod part_chooser;
 mod part_editor;
 mod system_quit;
 // Wired into the Place palette by the registry slice.
+mod part_issue_modal;
 mod part_preview;
 mod pcb_editor;
 mod pcb_renderer;
 mod pdn_heatmap;
 mod pin_mux;
 mod place_palette;
-mod part_issue_modal;
 mod program_hub_ui;
 mod recent_projects;
 mod refusal;

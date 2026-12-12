@@ -212,6 +212,26 @@ const COMPUTING_SHAPE: &str = "the computing shape (flattening, fillets, bounds,
 /// parameters.
 const NOT_LENGTHS: &[(&str, &str)] = &[
     (
+        "model/block.rs Block.param_values",
+        "blueprint design parameters in SI base units of any kind (V, A, Ω, Hz, ratios), not lengths",
+    ),
+    (
+        "model/block.rs BlueprintParam.default_si",
+        "a blueprint parameter's default in SI base units of any kind (V, A, Ω, Hz, ratios), not a length",
+    ),
+    (
+        "model/block.rs BlueprintParam.max_si",
+        "a blueprint parameter's upper bound in SI base units of any kind, not a length",
+    ),
+    (
+        "model/block.rs BlueprintParam.min_si",
+        "a blueprint parameter's lower bound in SI base units of any kind, not a length",
+    ),
+    (
+        "model/block.rs BlueprintSlot.nominal_si",
+        "a slot part's nominal electrical value (Ω, F, H) in SI base units, not a length",
+    ),
+    (
         "model/stackup.rs GlassDk.0",
         "dielectric constants per glass style, not lengths",
     ),

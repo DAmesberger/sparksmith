@@ -572,14 +572,18 @@ impl PcbEditor {
         // spline (Solidcraft's spline tools).
         let mut finish = false;
         // Dispatch Board Shape hotkeys whenever no text field or popup is open,
-        // even when the pointer rests over the ribbon (matching GUI-5).
+        // even when the pointer rests over the ribbon (matching GUI-5). Esc,
+        // Enter and Backspace stay with a focused widget (a parameter row
+        // opens its value on Enter, a ribbon button presses), so they act
+        // on the sketch only while nothing holds the keyboard; the tools'
+        // single-letter keys work beside a focused button.
         if ui.is_enabled() && !text_focused && !popup {
             let ctx = ui.ctx().clone();
-            if crate::keys::pressed_focused(&ctx, "shape.cancel") {
+            if crate::keys::pressed(&ctx, "shape.cancel") {
                 self.shape.escape();
             }
-            finish = crate::keys::pressed_focused(&ctx, "shape.finish");
-            let delete = crate::keys::pressed_focused(&ctx, "shape.delete");
+            finish = crate::keys::pressed(&ctx, "shape.finish");
+            let delete = crate::keys::pressed(&ctx, "shape.delete");
             // Backspace (or Delete) takes back the spline's last point.
             if delete && self.shape.tool == ShapeTool::Spline {
                 self.shape.gesture.pending.pop();

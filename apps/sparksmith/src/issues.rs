@@ -763,20 +763,14 @@ pub fn render_advisory_banner(
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                egui::Frame::NONE
-                    .fill(badge_fill)
-                    .corner_radius(egui::CornerRadius::same(3))
-                    .inner_margin(egui::Margin::symmetric(5, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(badge_text)
-                                .small()
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        );
-                    });
+                let level = if yanked_or_error {
+                    Level::Error
+                } else {
+                    Level::Warning
+                };
+                kit::state_chip(ui, Some(level), badge_text);
                 if !part_name.is_empty() {
-                    ui.label(egui::RichText::new(part_name).small().strong());
+                    kit::status(ui, part_name, kit::Tone::Note);
                 }
             });
             let fixed = advisory

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "plan-and-route",
-  "version": "1.4",
+  "version": "1.5",
   "harness_profile": "compact",
   "title": "Plan and route",
   "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
@@ -11,11 +11,11 @@
     "place and autoroute the board from a staged floorplan"
   ],
   "needs": [
-    {"module": "project", "major": 14, "minor": 0},
-    {"module": "rules", "major": 5, "minor": 0},
-    {"module": "plan", "major": 2, "minor": 0},
-    {"module": "layout", "major": 6, "minor": 0},
-    {"module": "checks", "major": 4, "minor": 0},
+    {"module": "project", "major": 15, "minor": 0},
+    {"module": "rules", "major": 6, "minor": 0},
+    {"module": "plan", "major": 3, "minor": 0},
+    {"module": "layout", "major": 7, "minor": 0},
+    {"module": "checks", "major": 5, "minor": 0},
     {"module": "assist", "major": 2, "minor": 6},
     {"module": "view", "major": 3, "minor": 0}
   ],

@@ -330,6 +330,66 @@
     }
   },
   {
+    "id": "finding/block.rule_forbid",
+    "title": "Blueprint rules violated",
+    "summary": "Blueprint rules violated",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Blueprint rules violated",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/block.rule_note",
+    "title": "Blueprint rule notes",
+    "summary": "Blueprint rule notes",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Blueprint rule notes",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/block.rule_unmet",
+    "title": "Blueprint rules not met",
+    "summary": "Blueprint rules not met",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Blueprint rules not met",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/block.slot_unbound",
+    "title": "Blueprint slots unbound",
+    "summary": "Blueprint slots unbound",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Blueprint slots unbound",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/board.acute_copper",
     "title": "Acute copper angles",
     "summary": "Acute copper angles",

@@ -336,6 +336,20 @@
     }
   },
   {
+    "id": "entry/block.apply_suggested_values",
+    "title": "Apply suggested blueprint values",
+    "summary": "Explicitly apply advisory blueprint compute suggestions to bound component instances.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "3ff61b280936367c",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.arrange",
     "title": "Arrange a functional block",
     "summary": "Arrange a functional block's passives and support parts tightly around its anchor.",
@@ -406,6 +420,20 @@
     }
   },
   {
+    "id": "entry/block.evaluate_blueprint",
+    "title": "Evaluate a block's blueprint",
+    "summary": "Evaluate a block's blueprint Rhai verification rules and advisory component-value suggestions without mutating the project.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "244adef7c3868093",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.instance_schematic",
     "title": "Instance a block on the schematic",
     "summary": "Duplicate a block's schematic symbols, internal wires, and local labels as a linked instance.",
@@ -436,14 +464,14 @@
   {
     "id": "entry/block.instantiate_snapshot",
     "title": "Instantiate a reference block snapshot",
-    "summary": "Instantiate a saved reference-layout block snapshot (member definitions, de-duplicated instances, strictly internal schematic wiring, `Sheet…",
+    "summary": "Instantiate a saved reference-layout block snapshot in one atomic undo step.",
     "since": "0.1.0-beta.1",
     "facts": {
       "kind": "entry",
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "6abddcc53bce6b73",
+      "schema_digest": "9d8bc5ba896bb0bc",
       "examples": []
     }
   },
@@ -458,6 +486,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.match_blueprint",
+    "title": "Match blueprint slots from schematic",
+    "summary": "Match a block's members onto its blueprint's semantic slots via schematic netlist topology.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "244adef7c3868093",
       "examples": []
     }
   },
@@ -492,14 +534,14 @@
   {
     "id": "entry/block.set_blueprint",
     "title": "Set a block's blueprint",
-    "summary": "Set or clear a block's generic placement and strictly internal routing blueprint.",
+    "summary": "Set or clear a block's slot-keyed placement, internal routing, and rule blueprint.",
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "entry",
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "343b58302551f3bb",
+      "schema_digest": "3824d9b745c89658",
       "examples": []
     }
   },
@@ -518,6 +560,20 @@
     }
   },
   {
+    "id": "entry/block.set_param",
+    "title": "Set a blueprint parameter",
+    "summary": "Set or reset one configurable SI design parameter on a block.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "b49bd121a5e31026",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/block.set_sheet_region",
     "title": "Set a block's schematic boundary",
     "summary": "Set or clear a block's schematic dashed boundary polygon on a sheet.",
@@ -528,6 +584,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "0fdacb9255e928e4",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.set_slot_binding",
+    "title": "Bind a blueprint slot",
+    "summary": "Manually bind or clear one semantic blueprint slot on a block.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "869372e011178daa",
       "examples": []
     }
   },
@@ -4034,7 +4104,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "607a2aee0b57846c",
+      "schema_digest": "63af74e0666496db",
       "examples": []
     }
   },
@@ -4048,7 +4118,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "49e5acc4b888d6a8",
+      "schema_digest": "19f7e0b25d4c5f75",
       "examples": []
     }
   },
@@ -4230,7 +4300,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "aa347f396cd7acfa",
+      "schema_digest": "aac7152bce54c2b6",
       "examples": []
     }
   },

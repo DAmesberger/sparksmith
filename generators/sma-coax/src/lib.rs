@@ -44,7 +44,11 @@ enum Mount {
 impl Mount {
     const ALL: [(Self, &'static str, &'static str); 2] = [
         (Self::EdgeLaunch, "edge_launch", "Edge-launch (horizontal)"),
-        (Self::VerticalTht, "vertical_tht", "Vertical PCB-mount (THT)"),
+        (
+            Self::VerticalTht,
+            "vertical_tht",
+            "Vertical PCB-mount (THT)",
+        ),
     ];
 
     fn of(key: &str) -> Option<Self> {
@@ -95,26 +99,166 @@ fn description_with(presets: Vec<Preset>) -> Description {
             group: Some("body".into()),
             context: None,
         },
-        len("flange_width", "Square flange width", 5 * MM, 14 * MM, 6_350_000, "body"),
-        len("flange_height", "Flange height (or base thickness for vertical)", MM, 14 * MM, 6_350_000, "body"),
-        len("flange_depth", "Edge-launch flange depth", 800 * UM, 6 * MM, 1_600_000, "body"),
-        len("barrel_od", "Threaded barrel outer diameter", 4 * MM, 10 * MM, 6_250_000, "body"),
-        len("barrel_length", "Threaded barrel length", 4 * MM, 16 * MM, 9_500_000, "body"),
-        len("ptfe_od", "PTFE insulator outer diameter", 2 * MM, 7 * MM, 4_100_000, "body"),
-        len("pin_diameter", "Gold center pin diameter", 600 * UM, 3 * MM, 1_270_000, "body"),
-        len("sig_pad_w", "Edge-launch RF pad width", 400 * UM, 3 * MM, 1_100_000, "edge_lands"),
-        len("sig_pad_l", "Edge-launch RF pad length", MM, 8 * MM, 3_800_000, "edge_lands"),
-        len("sig_pad_y", "Edge-launch RF pad center y", 600 * UM, 8 * MM, 2_100_000, "edge_lands"),
-        len("leg_x", "Edge-launch ground leg center |x|", 1_800_000, 6 * MM, 2_600_000, "edge_lands"),
-        len("leg_pad_w", "Edge-launch ground pad width", 600 * UM, 4 * MM, 1_500_000, "edge_lands"),
-        len("leg_pad_l", "Edge-launch ground pad length", MM, 8 * MM, 4_200_000, "edge_lands"),
-        len("leg_pad_y", "Edge-launch ground pad center y", 600 * UM, 8 * MM, 2_200_000, "edge_lands"),
-        len("post_pitch", "Vertical ground post pitch (x and y)", 4_400_000, 10 * MM, 5_080_000, "tht_lands"),
-        len("pin_drill", "Vertical center pin drill", 800 * UM, 2_500_000, 1_300_000, "tht_lands"),
-        len("pin_pad", "Vertical center pin pad diameter", 1_200_000, 4 * MM, 2_100_000, "tht_lands"),
-        len("post_drill", "Vertical ground post drill", 900 * UM, 3 * MM, 1_500_000, "tht_lands"),
-        len("post_pad", "Vertical ground post pad diameter", 1_400_000, 4_500_000, 2_300_000, "tht_lands"),
-        len("tail_length", "Vertical through-hole tail length", 1_500_000, 8 * MM, 3_800_000, "tht_lands"),
+        len(
+            "flange_width",
+            "Square flange width",
+            5 * MM,
+            14 * MM,
+            6_350_000,
+            "body",
+        ),
+        len(
+            "flange_height",
+            "Flange height (or base thickness for vertical)",
+            MM,
+            14 * MM,
+            6_350_000,
+            "body",
+        ),
+        len(
+            "flange_depth",
+            "Edge-launch flange depth",
+            800 * UM,
+            6 * MM,
+            1_600_000,
+            "body",
+        ),
+        len(
+            "barrel_od",
+            "Threaded barrel outer diameter",
+            4 * MM,
+            10 * MM,
+            6_250_000,
+            "body",
+        ),
+        len(
+            "barrel_length",
+            "Threaded barrel length",
+            4 * MM,
+            16 * MM,
+            9_500_000,
+            "body",
+        ),
+        len(
+            "ptfe_od",
+            "PTFE insulator outer diameter",
+            2 * MM,
+            7 * MM,
+            4_100_000,
+            "body",
+        ),
+        len(
+            "pin_diameter",
+            "Gold center pin diameter",
+            600 * UM,
+            3 * MM,
+            1_270_000,
+            "body",
+        ),
+        len(
+            "sig_pad_w",
+            "Edge-launch RF pad width",
+            400 * UM,
+            3 * MM,
+            1_100_000,
+            "edge_lands",
+        ),
+        len(
+            "sig_pad_l",
+            "Edge-launch RF pad length",
+            MM,
+            8 * MM,
+            3_800_000,
+            "edge_lands",
+        ),
+        len(
+            "sig_pad_y",
+            "Edge-launch RF pad center y",
+            600 * UM,
+            8 * MM,
+            2_100_000,
+            "edge_lands",
+        ),
+        len(
+            "leg_x",
+            "Edge-launch ground leg center |x|",
+            1_800_000,
+            6 * MM,
+            2_600_000,
+            "edge_lands",
+        ),
+        len(
+            "leg_pad_w",
+            "Edge-launch ground pad width",
+            600 * UM,
+            4 * MM,
+            1_500_000,
+            "edge_lands",
+        ),
+        len(
+            "leg_pad_l",
+            "Edge-launch ground pad length",
+            MM,
+            8 * MM,
+            4_200_000,
+            "edge_lands",
+        ),
+        len(
+            "leg_pad_y",
+            "Edge-launch ground pad center y",
+            600 * UM,
+            8 * MM,
+            2_200_000,
+            "edge_lands",
+        ),
+        len(
+            "post_pitch",
+            "Vertical ground post pitch (x and y)",
+            4_400_000,
+            10 * MM,
+            5_080_000,
+            "tht_lands",
+        ),
+        len(
+            "pin_drill",
+            "Vertical center pin drill",
+            800 * UM,
+            2_500_000,
+            1_300_000,
+            "tht_lands",
+        ),
+        len(
+            "pin_pad",
+            "Vertical center pin pad diameter",
+            1_200_000,
+            4 * MM,
+            2_100_000,
+            "tht_lands",
+        ),
+        len(
+            "post_drill",
+            "Vertical ground post drill",
+            900 * UM,
+            3 * MM,
+            1_500_000,
+            "tht_lands",
+        ),
+        len(
+            "post_pad",
+            "Vertical ground post pad diameter",
+            1_400_000,
+            4_500_000,
+            2_300_000,
+            "tht_lands",
+        ),
+        len(
+            "tail_length",
+            "Vertical through-hole tail length",
+            1_500_000,
+            8 * MM,
+            3_800_000,
+            "tht_lands",
+        ),
     ];
     let rules = vec![
         Rule {
@@ -281,24 +425,39 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         problems.push(problem("param.inconsistent", field, msg.into()));
     };
     if d.ptfe_od + 1_000_000 > d.barrel_od {
-        refuse("ptfe_od", "PTFE outer diameter must fit inside the barrel wall.");
+        refuse(
+            "ptfe_od",
+            "PTFE outer diameter must fit inside the barrel wall.",
+        );
     }
     if d.pin_d + 1_000_000 > d.ptfe_od {
-        refuse("pin_diameter", "Center pin must fit inside the PTFE dielectric.");
+        refuse(
+            "pin_diameter",
+            "Center pin must fit inside the PTFE dielectric.",
+        );
     }
     if d.barrel_od > d.flange_w {
-        refuse("barrel_od", "Barrel outer diameter cannot exceed the square flange width.");
+        refuse(
+            "barrel_od",
+            "Barrel outer diameter cannot exceed the square flange width.",
+        );
     }
     match d.mount {
         Mount::EdgeLaunch => {
             if d.barrel_od > d.flange_h {
-                refuse("flange_height", "Edge-launch flange height must be at least barrel_od.");
+                refuse(
+                    "flange_height",
+                    "Edge-launch flange height must be at least barrel_od.",
+                );
             }
             if d.sig_pad_y - half(d.sig_pad_l) <= 0 {
                 refuse("sig_pad_y", "RF pad must sit behind the flange (y > 0).");
             }
             if d.leg_pad_y - half(d.leg_pad_l) <= 0 {
-                refuse("leg_pad_y", "Ground pads must sit behind the flange (y > 0).");
+                refuse(
+                    "leg_pad_y",
+                    "Ground pads must sit behind the flange (y > 0).",
+                );
             }
             if d.leg_x - half(d.leg_pad_w) <= half(d.sig_pad_w) + 200_000 {
                 refuse("leg_x", "Ground pads must stay clear of the center RF pad.");
@@ -315,7 +474,10 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
                 );
             }
             if d.pin_drill >= d.pin_pad || d.post_drill >= d.post_pad {
-                refuse("pin_pad", "Through-hole pad diameter must exceed its drill.");
+                refuse(
+                    "pin_pad",
+                    "Through-hole pad diameter must exceed its drill.",
+                );
             }
         }
     }

@@ -1544,10 +1544,16 @@ fn gui13_help_search_result_opens_on_first_click_while_search_focused() -> Falli
         .set_context(sparksmith_io::standards::shipped_context()?);
     ax.key(Key::F1);
     ax.settle();
-    assert!(ax.ctx.text_edit_focused(), "search box should start focused");
+    assert!(
+        ax.ctx.text_edit_focused(),
+        "search box should start focused"
+    );
     ax.type_text("production");
     ax.settle();
-    assert!(ax.ctx.text_edit_focused(), "search box stays focused while typing");
+    assert!(
+        ax.ctx.text_edit_focused(),
+        "search box stays focused while typing"
+    );
 
     let row = ax.find(Role::Link, "Why Export is off")?;
     // Click near the right side of the result row (on the kind/blank area) on
@@ -1680,7 +1686,10 @@ fn gui21_board_shape_h_shortcut_arms_mounting_hole_with_pointer_over_ribbon() ->
     let shape_btn = ax.find(Role::Button, "Shape")?;
     ax.click_at(shape_btn.center());
     ax.settle();
-    assert!(ax.app.pcb.shape_active(), "Board Shape mode should be active");
+    assert!(
+        ax.app.pcb.shape_active(),
+        "Board Shape mode should be active"
+    );
     // Keep pointer over the ribbon (NOT over the canvas) and press H.
     ax.hover(shape_btn.center());
     ax.key(Key::H);

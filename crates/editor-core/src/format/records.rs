@@ -259,8 +259,10 @@ pub const BLOCKS: Collection = Collection {
         "outline",
         "template",
         "blueprint",
+        "slot_bindings",
+        "param_values",
     ]),
-    numbers: Numbers::IntegersOnly,
+    numbers: Numbers::FloatsAllowed,
 };
 
 pub const DIMENSIONS: Collection = Collection {

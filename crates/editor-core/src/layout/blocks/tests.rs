@@ -149,6 +149,8 @@ fn a_block_is_made_named_changed_and_deleted_in_one_step_each() -> Fallible {
             outline: Vec::new(),
             template: None,
             blueprint: None,
+            slot_bindings: BTreeMap::new(),
+            param_values: BTreeMap::new(),
         }
     );
     assert_eq!(engine.project().placements, start.placements);
@@ -1017,12 +1019,29 @@ fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_in
         other => return Err(format!("expected BlockAdded, got {other:?}").into()),
     };
 
+    let src_blk = engine.project().block(src_block).ok_or("src block")?;
     let inst_blk = engine.project().block(inst_block).ok_or("inst block")?;
     let link = inst_blk.template.as_ref().ok_or("template link missing")?;
     assert_eq!(link.template_block, src_block);
     assert!(link.auto_sync);
-    let r1_copy = *link.member_map.get(&r1).ok_or("r1 copy missing")?;
-    let r2_copy = *link.member_map.get(&r2).ok_or("r2 copy missing")?;
+    let r1_slot = src_blk
+        .slot_bindings
+        .iter()
+        .find_map(|(k, &v)| (v == r1).then(|| k.clone()))
+        .ok_or("r1 slot missing")?;
+    let r2_slot = src_blk
+        .slot_bindings
+        .iter()
+        .find_map(|(k, &v)| (v == r2).then(|| k.clone()))
+        .ok_or("r2 slot missing")?;
+    let r1_copy = *inst_blk
+        .slot_bindings
+        .get(&r1_slot)
+        .ok_or("r1 copy missing")?;
+    let r2_copy = *inst_blk
+        .slot_bindings
+        .get(&r2_slot)
+        .ok_or("r2 copy missing")?;
 
     // Verify Instance 2's internal net connecting (r1_copy, r2_copy) is distinct
     // from Instance 1's internal net connecting (r1, r2).
@@ -1203,13 +1222,29 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
 
     run(
         &mut engine,
+        Operation::Block(B::SetSlotBinding {
+            id,
+            slot: "anchor_r".into(),
+            instance: Some(r1),
+        }),
+    )?;
+    run(
+        &mut engine,
+        Operation::Block(B::SetSlotBinding {
+            id,
+            slot: "near_r".into(),
+            instance: Some(r2),
+        }),
+    )?;
+    run(
+        &mut engine,
         Operation::Block(B::SetBlueprint {
             id,
             blueprint: Some(BlockBlueprint {
-                anchor: Some(r1),
+                anchor_slot: Some("anchor_r".into()),
                 constraints: vec![BlueprintProximity {
-                    instance: r2,
-                    near_instance: r1,
+                    slot: "near_r".into(),
+                    near_slot: "anchor_r".into(),
                     max_dist_nm: Nm::new(6_000_000)?,
                 }],
                 ..Default::default()
@@ -1257,7 +1292,7 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
 
 /// Cross-project `extract_library_block` + `block.instantiate_snapshot` imports
 /// all member definitions, de-duplicates designators, preserves internal wiring,
-/// `SheetBlockRegion`, PCB `outline`, and remaps `BlockBlueprint` so
+/// `SheetBlockRegion`, PCB `outline`, slot-keyed `BlockBlueprint` and remapped `slot_bindings` so
 /// `block.apply_blueprint` stamps placements & internal copper in the target project.
 #[test]
 fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fallible {
@@ -1312,8 +1347,10 @@ fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fa
         }),
     )?;
 
-    let snapshot = extract_library_block(src_engine.project(), "buck-ref", Some("BuckRef"))?;
+    let mut snapshot = extract_library_block(src_engine.project(), "buck-ref", Some("BuckRef"))?;
     assert_eq!(snapshot.instances.len(), 2);
+    // A configured design parameter travels with the snapshot.
+    snapshot.block.param_values.insert("ratio".into(), 5.0);
     assert!(!snapshot.wires.is_empty(), "internal wire must be captured");
     assert!(snapshot.block.blueprint.is_some());
 
@@ -1339,7 +1376,10 @@ fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fa
         }),
         crate::Evaluators::default(),
     )?;
-    let Outcome::BlockAdded { block: new_block_id } = outcome else {
+    let Outcome::BlockAdded {
+        block: new_block_id,
+    } = outcome
+    else {
         return Err("expected BlockAdded".into());
     };
     assert_eq!(target.project().instances.len(), before_instances + 2);
@@ -1363,19 +1403,52 @@ fn instantiate_snapshot_imports_definitions_wiring_outline_and_blueprint() -> Fa
     let reg = blk.sheet_region.as_ref().ok_or("sheet_region missing")?;
     assert_eq!(reg.outline[0], pt(30_000_000, 10_000_000)?);
     assert_eq!(blk.outline[0], pt(15_000_000, 10_000_000)?);
-    // Blueprint anchor & placements were remapped to the new member IDs.
+    // The slot-keyed blueprint is carried verbatim; only the block's
+    // `slot_bindings` are remapped onto the new member IDs, and its
+    // `param_values` are preserved.
     let bp = blk.blueprint.as_ref().ok_or("blueprint missing")?;
     assert_eq!(bp.source.as_deref(), Some("datasheet-fig-12"));
-    let anchor = bp.anchor.ok_or("anchor missing")?;
+    assert_eq!(Some(bp), snapshot.block.blueprint.as_ref());
+    assert_eq!(blk.param_values, snapshot.block.param_values);
+    assert_eq!(blk.slot_bindings.len(), 2);
+    assert_eq!(
+        blk.slot_bindings.keys().collect::<Vec<_>>(),
+        snapshot.block.slot_bindings.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        blk.slot_bindings
+            .values()
+            .all(|id| blk.members.contains(id))
+    );
+    assert!(
+        blk.slot_bindings
+            .values()
+            .all(|id| !snapshot.block.members.contains(id)),
+        "slot bindings must point at the new members, not the source ones"
+    );
+    let anchor_slot = bp.anchor_slot.as_deref().ok_or("anchor_slot missing")?;
+    let anchor = *blk
+        .slot_bindings
+        .get(anchor_slot)
+        .ok_or("anchor slot unbound")?;
     assert!(blk.members.contains(&anchor));
     assert_eq!(bp.placements.len(), 2);
-    assert!(bp.placements.iter().all(|p| blk.members.contains(&p.instance)));
+    assert!(
+        bp.placements
+            .iter()
+            .all(|p| blk.slot_bindings.contains_key(&p.slot))
+    );
     // Internal schematic wire connects the two new members on an internal net.
     let has_internal_net = target.project().nets.iter().any(|n| {
         n.terminals.len() >= 2
-            && n.terminals.iter().all(|ep| blk.members.contains(&ep.instance))
+            && n.terminals
+                .iter()
+                .all(|ep| blk.members.contains(&ep.instance))
     });
-    assert!(has_internal_net, "expected internal net between instantiated members");
+    assert!(
+        has_internal_net,
+        "expected internal net between instantiated members"
+    );
 
     // Place anchor on the board and verify `block.apply_blueprint` places the companion member!
     run(

@@ -7,10 +7,10 @@ schema_version = 1
 walked_ui_commands = 212
 walked_panels = 16
 walked_core_operations = 15
-walked_core_queries = 52
-walked_automation_verbs = 98
-walked_generators = 20
-walked_finding_domains = 39
+walked_core_queries = 53
+walked_automation_verbs = 99
+walked_generators = 26
+walked_finding_domains = 40
 walked_guides = 36
 walked_media_shots = 17
 
@@ -377,6 +377,7 @@ generators = [
     "molded",
     "no-lead",
     "power-inductor",
+    "smd-crystal",
     "tabbed",
     "tht",
 ]
@@ -397,15 +398,20 @@ unique_differentiator = true
 commands = []
 panels = []
 generators = [
+    "barrel-jack",
     "board-to-board",
     "buzzer",
     "fiducial",
     "header",
     "microsd",
     "reed",
+    "rj45",
+    "sma-coax",
     "standoff",
     "tactile",
     "tie",
+    "usb-c-receptacle",
+    "usb-micro-b",
     "wire-to-board",
 ]
 finding_domains = []
@@ -518,7 +524,7 @@ commands = [
 ]
 panels = []
 generators = []
-finding_domains = []
+finding_domains = ["block"]
 automation_families = ["block"]
 guide_topic = "guides/blocks"
 help_context_id = "guides/blocks"

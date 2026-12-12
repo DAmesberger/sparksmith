@@ -461,8 +461,8 @@ mod tests {
     /// of 0 mm so clicking a track doesn't immediately reject with
     /// "already at or past its target".
     #[test]
-    fn gui20_tune_own_target_seeds_above_hovered_net_length() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn gui20_tune_own_target_seeds_above_hovered_net_length()
+    -> Result<(), Box<dyn std::error::Error>> {
         let engine = Engine::showcase()?;
         let project = engine.project();
         let rev = engine.revision();

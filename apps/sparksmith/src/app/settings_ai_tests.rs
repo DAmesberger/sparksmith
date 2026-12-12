@@ -75,6 +75,30 @@ fn scroll_to_nth(
     Err(format!("{name:?} never came into view").into())
 }
 
+/// Scroll down until `text` is painted, as a person scrolls to read a
+/// status line under a form's buttons (egui paints only what the scroll
+/// area shows). Fails, listing what is painted, if it never shows.
+fn scroll_to_text(ax: &mut Ax, text: &str) -> Fallible {
+    for _ in 0..60 {
+        if ax.texts.iter().any(|t| t == text) {
+            return Ok(());
+        }
+        let at = egui::pos2(ax.window.x / 2.0, ax.window.y / 2.0);
+        ax.frame(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ]);
+        ax.settle();
+    }
+    Err(format!("{text:?} never came into view: {:?}", ax.texts).into())
+}
+
 /// Scroll to the button `name` and click it.
 fn press(ax: &mut Ax, name: &str) -> Fallible {
     let node = scroll_to(ax, Role::Button, name)?;
@@ -372,11 +396,7 @@ fn a_stored_key_is_replaced_and_removed() -> Fallible {
         // the scroll area shows, and where Replace lands depends on the
         // sections above, so bring the buttons into view first.
         scroll_to(&mut ax, Role::Button, "Test connection")?;
-        assert!(
-            ax.texts.iter().any(|t| t == "Set: the chat uses a-model."),
-            "{:?}",
-            ax.texts
-        );
+        scroll_to_text(&mut ax, "Set: the chat uses a-model.")?;
         // Replace, then Keep the stored key: back as it was.
         press(&mut ax, "Replace")?;
         assert!(ax.has(Role::PasswordInput, "API key"));

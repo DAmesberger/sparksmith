@@ -433,10 +433,8 @@ impl HelpSheet {
             let t = sparksmith_ui::theme::Tokens::get();
             let row_width = ui.available_width().max(1.0);
             let row_height = t.control_height.max(24.0);
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(row_width, row_height),
-                egui::Sense::click(),
-            );
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::click());
             let selected = typing && self.selected == i;
             if selected {
                 ui.painter().rect_filled(rect, t.radius_sm, t.selected_bg);
@@ -446,23 +444,16 @@ impl HelpSheet {
             let inner = rect.shrink2(egui::vec2(t.space_6, 0.0));
             let kind_text = kind_label(entry.id.kind());
             let kind_font = egui::FontId::proportional(t.font_small);
-            let kind_galley = ui
-                .painter()
-                .layout_no_wrap(kind_text.to_owned(), kind_font, t.text_dim);
+            let kind_galley =
+                ui.painter()
+                    .layout_no_wrap(kind_text.to_owned(), kind_font, t.text_dim);
             let title_font = egui::FontId::proportional(t.font_label);
             let title_color = if selected { t.selected_ink } else { t.form_ink };
             let title_max_width = (inner.width() - kind_galley.size().x - t.space_8).max(1.0);
-            let title_galley = kit::text::one_line(
-                ui,
-                &entry.title,
-                title_font,
-                title_color,
-                title_max_width,
-            );
-            let title_pos = egui::pos2(
-                inner.left(),
-                inner.center().y - title_galley.size().y * 0.5,
-            );
+            let title_galley =
+                kit::text::one_line(ui, &entry.title, title_font, title_color, title_max_width);
+            let title_pos =
+                egui::pos2(inner.left(), inner.center().y - title_galley.size().y * 0.5);
             let kind_pos = egui::pos2(
                 (title_pos.x + title_galley.size().x + t.space_8)
                     .min(inner.right() - kind_galley.size().x),

@@ -542,7 +542,11 @@ mod tests {
         if let Some(inst) = project.instances.iter_mut().find(|i| i.id == instance) {
             inst.no_connect.insert(TerminalId(355));
         }
-        let unused_usb = pin(355, "USB_DP", Some(uart("usb_otg_hs_dp", 1, "tx", "ANALOG")));
+        let unused_usb = pin(
+            355,
+            "USB_DP",
+            Some(uart("usb_otg_hs_dp", 1, "tx", "ANALOG")),
+        );
         let mut active_usb = pin(364, "IO34", Some(function("usb_serial_jtag_dp")));
         active_usb.net_name = Some("USB_DP".into());
         let report = PinReport {

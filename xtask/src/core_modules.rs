@@ -64,6 +64,7 @@ const MAP: &[(&str, &[&str])] = &[
             "geometry",
             "ids",
             "diagnostics",
+            "quantity",
             "library",
             "model",
             "fields",

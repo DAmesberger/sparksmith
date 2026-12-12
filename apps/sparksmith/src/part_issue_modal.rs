@@ -67,107 +67,102 @@ impl PartIssueModal {
         if !self.open {
             return;
         }
-        let mut keep_open = self.open;
         let mut start_submit = false;
-        egui::Window::new("Report part issue")
-            .id(egui::Id::unique("part-issue-report-modal"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(420.0, 0.0))
-            .open(&mut keep_open)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(&self.part_label).strong());
-                ui.label(egui::RichText::new(&self.entry_id).small().weak());
-                ui.add_space(6.0);
+        let closed = ui_kit::Window::new(
+            egui::Id::unique("part-issue-report-modal"),
+            "component",
+            "Report part issue",
+        )
+        .show_body(ctx, |ui| {
+            kit::value_row(ui, "Part", &self.part_label);
+            kit::value_row(ui, "Hub entry", &self.entry_id);
+            ui.add_space(6.0);
 
-                if !signed_in {
-                    kit::status(
-                        ui,
-                        "Sign in on hub.sparksmith.io to report a part issue.",
-                        kit::Tone::Warning,
-                    );
-                    ui.add_space(4.0);
-                    ui.hyperlink_to(
-                        "Open hub.sparksmith.io",
-                        "https://hub.sparksmith.io/account",
-                    );
-                    ui.add_space(8.0);
-                    kit::actions(ui, |ui| {
-                        if ui_kit::button(ui, "Close", Button::Normal).clicked() {
-                            self.open = false;
-                        }
-                    });
-                    return;
-                }
-
-                if let Some(summary) = &self.submitted {
-                    kit::status(
-                        ui,
-                        &format!("Issue {} submitted. Thank you for reporting.", summary.id),
-                        kit::Tone::Note,
-                    );
-                    ui.add_space(8.0);
-                    kit::actions(ui, |ui| {
-                        if kit::primary(ui, "Done", true).clicked() {
-                            self.open = false;
-                        }
-                    });
-                    return;
-                }
-
-                let mut cat = self.selected_category();
-                let options: Vec<(PartIssueCategory, String)> = PartIssueCategory::ALL
-                    .iter()
-                    .map(|&c| (c, c.display_label().to_owned()))
-                    .collect();
-                kit::row(ui, "Category", |ui| {
-                    kit::dropdown(ui, "part-issue-category", &mut cat, &options);
-                });
-                self.category = Some(cat);
-
-                kit::row(ui, "Title", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.title)
-                            .hint_text("Short summary (e.g. Pin 3 and 4 swapped)")
-                            .char_limit(MAX_PART_ISSUE_TITLE)
-                            .desired_width(ui.available_width()),
-                    );
-                });
+            if !signed_in {
+                kit::warning_row(ui, "Sign in on hub.sparksmith.io to report a part issue.");
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Description").small().weak());
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.description)
-                        .hint_text("Datasheet section, table, or measured discrepancy…")
-                        .desired_rows(5)
-                        .char_limit(MAX_PART_ISSUE_DESCRIPTION)
-                        .desired_width(ui.available_width()),
+                ui.hyperlink_to(
+                    "Open hub.sparksmith.io",
+                    "https://hub.sparksmith.io/account",
                 );
-
-                if let Some(why) = &self.error {
-                    ui.add_space(4.0);
-                    kit::refusal_wrapped(ui, why);
-                }
-
                 ui.add_space(8.0);
-                let ready = !self.submitting
-                    && !self.title.trim().is_empty()
-                    && !self.description.trim().is_empty();
                 kit::actions(ui, |ui| {
-                    let label = if self.submitting {
-                        "Submitting…"
-                    } else {
-                        "Submit issue"
-                    };
-                    if kit::primary(ui, label, ready).clicked() {
-                        start_submit = true;
-                    }
-                    if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                    if ui_kit::button(ui, "Close", Button::Normal).clicked() {
                         self.open = false;
                     }
                 });
+                return;
+            }
+
+            if let Some(summary) = &self.submitted {
+                kit::status(
+                    ui,
+                    &format!("Issue {} submitted. Thank you for reporting.", summary.id),
+                    kit::Tone::Note,
+                );
+                ui.add_space(8.0);
+                kit::actions(ui, |ui| {
+                    if kit::primary(ui, "Done", true).clicked() {
+                        self.open = false;
+                    }
+                });
+                return;
+            }
+
+            let mut cat = self.selected_category();
+            let options: Vec<(PartIssueCategory, String)> = PartIssueCategory::ALL
+                .iter()
+                .map(|&c| (c, c.display_label().to_owned()))
+                .collect();
+            kit::row(ui, "Category", |ui| {
+                kit::dropdown(ui, "part-issue-category", &mut cat, &options);
             });
-        self.open = self.open && keep_open;
+            self.category = Some(cat);
+
+            kit::row(ui, "Title", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.title)
+                        .hint_text("Short summary (e.g. Pin 3 and 4 swapped)")
+                        .char_limit(MAX_PART_ISSUE_TITLE)
+                        .desired_width(ui.available_width()),
+                );
+            });
+            ui.add_space(4.0);
+            kit::note(ui, "Description");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.description)
+                    .hint_text("Datasheet section, table, or measured discrepancy…")
+                    .desired_rows(5)
+                    .char_limit(MAX_PART_ISSUE_DESCRIPTION)
+                    .desired_width(ui.available_width()),
+            );
+
+            if let Some(why) = &self.error {
+                ui.add_space(4.0);
+                kit::refusal_wrapped(ui, why);
+            }
+
+            ui.add_space(8.0);
+            let ready = !self.submitting
+                && !self.title.trim().is_empty()
+                && !self.description.trim().is_empty();
+            kit::actions(ui, |ui| {
+                let label = if self.submitting {
+                    "Submitting…"
+                } else {
+                    "Submit issue"
+                };
+                if kit::primary(ui, label, ready).clicked() {
+                    start_submit = true;
+                }
+                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                    self.open = false;
+                }
+            });
+        });
+        if closed {
+            self.open = false;
+        }
 
         if start_submit {
             let Some(entry_id) = EntryId::parse(&self.entry_id) else {
