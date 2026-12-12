@@ -2034,13 +2034,15 @@ fn defaults() -> Vec<Command> {
         .keywords("differential pair skew match length group meander tune"),
         tool(
             "pcb.unroute-board",
-            "Unroute board",
+            "Unroute selection or board",
             C::PcbLayout,
             Workspace::Pcb,
             "unroute-board",
         )
         .icon("close")
-        .keywords("unroute rip up clear remove unlocked tracks vias copper board"),
+        .keywords(
+            "unroute rip up ripup selected selection net clear remove unlocked tracks vias copper board",
+        ),
         tool("pcb.via", "Via", C::PcbLayout, Workspace::Pcb, "via")
             .chord(Chord::key(K::V))
             .icon("circle")

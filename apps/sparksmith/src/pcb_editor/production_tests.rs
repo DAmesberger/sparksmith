@@ -467,6 +467,16 @@ fn export_writes_the_set_off_the_ui_thread() -> TestResult {
     for file in &written.files {
         assert!(folder.join(&file.name).is_file(), "{}", file.name);
     }
+    // Beta.2 QA (low): the set is dated with the export's time, as the
+    // CLI's is, so ODB++ `misc/info` no longer reads 1970.
+    let job = written
+        .files
+        .iter()
+        .find(|f| f.name.ends_with(".gbrjob"))
+        .ok_or("no job file")?;
+    let job = std::fs::read_to_string(folder.join(&job.name))?;
+    assert!(job.contains("\"CreationDate\""), "{job}");
+    assert!(!job.contains("1970-01-01"), "{job}");
     let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
     assert!(texts(&output).iter().any(|t| t == "WRITTEN"));
     // A second export into the same, now non-empty, folder is refused.

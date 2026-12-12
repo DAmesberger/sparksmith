@@ -327,6 +327,78 @@ pub(super) fn refusal(
     })
 }
 
+/// A step whose first leg doubles back over the last leg of the step
+/// before (the elbow flipped between clicks) would leave the retraced
+/// stretch as a spur that ends nowhere (live QA BUG-S4-02). The step
+/// takes it out itself, in the same edit and undo step: the earlier leg
+/// is shortened to where the new leg turns, or removed when the new leg
+/// covers it (the new leg then starts at its far end). `unshove` gains
+/// what puts the earlier leg back, so Backspace unwinds the step exactly.
+fn trim_retrace(
+    project: &Project,
+    previous: &[Id],
+    head: Point,
+    edits: &mut RouteEditSet,
+    unshove: &mut RouteEditSet,
+) {
+    const EPS: f64 = 1e-6;
+    let Some(first) = edits.add.first().cloned() else {
+        return;
+    };
+    let near = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) < EPS;
+    if !near(first.start, head) {
+        return;
+    }
+    let Some(track) = project.tracks.iter().find(|t| {
+        previous.contains(&t.id)
+            && !t.locked
+            && t.net == first.net
+            && t.layer == first.layer
+            && (near(t.start, head) || near(t.end, head))
+    }) else {
+        return;
+    };
+    let far = if near(track.start, head) {
+        track.end
+    } else {
+        track.start
+    };
+    let back = [far[0] - head[0], far[1] - head[1]];
+    let leg = [first.end[0] - head[0], first.end[1] - head[1]];
+    let (back_len, leg_len) = (back[0].hypot(back[1]), leg[0].hypot(leg[1]));
+    if back_len < EPS || leg_len < EPS {
+        return;
+    }
+    let cross = back[0] * leg[1] - back[1] * leg[0];
+    let dot = back[0] * leg[0] + back[1] * leg[1];
+    // Collinear (within EPS of the earlier leg's line) and the same way.
+    if dot <= 0.0 || (cross / back_len).abs() > EPS {
+        return;
+    }
+    if leg_len < back_len - EPS {
+        // The new leg turns part-way back: the earlier leg ends there.
+        let mut shortened = track.clone();
+        if near(shortened.start, head) {
+            shortened.start = first.end;
+        } else {
+            shortened.end = first.end;
+        }
+        edits.add.remove(0);
+        edits.replace.push(shortened);
+        unshove.replace.push(track.clone());
+    } else {
+        // The new leg covers the earlier one: it goes, and the new leg
+        // (if longer) starts where the earlier one started.
+        edits.remove.push(track.id);
+        unshove.restore.push(track.clone());
+        if leg_len <= back_len + EPS {
+            edits.add.remove(0);
+        } else if let Some(leg) = edits.add.first_mut() {
+            leg.start = far;
+        }
+    }
+}
+
 /// The point of the segment `a`–`b` nearest `p`.
 fn nearest_on_segment(p: Point, a: Point, b: Point) -> Point {
     let d = [b[0] - a[0], b[1] - a[1]];
@@ -926,6 +998,17 @@ impl PcbEditor {
             }
             return None;
         }
+        let mut edits = plan.edits.clone();
+        let mut unshove = plan.undo.clone();
+        if let Some(last) = self.route.steps.last() {
+            trim_retrace(
+                project,
+                &last.tracks,
+                request.head,
+                &mut edits,
+                &mut unshove,
+            );
+        }
         self.route.commit = Some(Commit::Step {
             revision,
             next_id: project.next_id,
@@ -934,12 +1017,10 @@ impl PcbEditor {
             to: plan.end,
             finish: finish && plan.reached,
             via_placed: plan.via_placed,
-            unshove: Box::new(plan.undo.clone()),
+            unshove: Box::new(unshove),
             pair: None,
         });
-        Some(Operation::Layout(LayoutCommand::ApplyRoute {
-            edits: plan.edits.clone(),
-        }))
+        Some(Operation::Layout(LayoutCommand::ApplyRoute { edits }))
     }
 
     /// The islands of the route's copper at its head: its net's copper on

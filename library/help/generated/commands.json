@@ -3964,7 +3964,7 @@
   },
   {
     "id": "command/pcb.unroute-board",
-    "title": "Unroute board",
+    "title": "Unroute selection or board",
     "summary": "No unlocked tracks or vias to unroute",
     "since": "0.1.0-alpha.2",
     "facts": {
@@ -3977,6 +3977,10 @@
       "unroute",
       "rip",
       "up",
+      "ripup",
+      "selected",
+      "selection",
+      "net",
       "clear",
       "remove",
       "unlocked",

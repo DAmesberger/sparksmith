@@ -167,6 +167,9 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
         forbidden_edges.contains(&PanelEdge::North) || forbidden_edges.contains(&PanelEdge::South);
     let forbid_v =
         forbidden_edges.contains(&PanelEdge::East) || forbidden_edges.contains(&PanelEdge::West);
+    // A style the caller chose is made as chosen or refused with the edge
+    // that rules it out; never swapped for another style silently.
+    preference_allowed(request.prefer_method, &edge_hazards, forbid_h, forbid_v)?;
 
     // Determine candidate grid sizes `(cols, rows)`.
     let candidates_dims = candidate_grid_dims(
@@ -256,6 +259,52 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
         edge_hazards,
         check_findings,
     })
+}
+
+/// Refuse a chosen depanel style the board's edges rule out: V-score
+/// with any edge V-score may not cut, hybrid with both axes ruled out.
+/// `Auto` and mouse-bite tabs are always possible.
+fn preference_allowed(
+    pref: DepanelPreference,
+    hazards: &[EdgeHazard],
+    forbid_h: bool,
+    forbid_v: bool,
+) -> Result<()> {
+    let blocked = match pref {
+        DepanelPreference::Auto | DepanelPreference::MouseBite => false,
+        DepanelPreference::VScore => forbid_h || forbid_v,
+        DepanelPreference::Hybrid => forbid_h && forbid_v,
+    };
+    if !blocked {
+        return Ok(());
+    }
+    // A part over the edge is the reason a person can act on; name it
+    // before an edge ruled out by the outline alone.
+    let Some(hazard) = hazards
+        .iter()
+        .filter(|h| h.vscore_forbidden)
+        .max_by_key(|h| !h.overhanging_parts.is_empty())
+    else {
+        return Ok(());
+    };
+    let edge = match hazard.edge {
+        PanelEdge::North => "north",
+        PanelEdge::South => "south",
+        PanelEdge::East => "east",
+        PanelEdge::West => "west",
+    };
+    let cause = if hazard.overhanging_parts.is_empty() {
+        hazard.reason.clone()
+    } else {
+        format!("{} overhangs it", hazard.overhanging_parts.join(", "))
+    };
+    let (style, instead) = match pref {
+        DepanelPreference::Hybrid => ("Hybrid V-score", "mouse-bite tabs"),
+        _ => ("V-score", "mouse-bite or hybrid tabs"),
+    };
+    Err(Error::Invalid(format!(
+        "{style} can't cut the {edge} edge: {cause}. Choose {instead} instead"
+    )))
 }
 
 fn edge_overhang_nm(hazards: &[EdgeHazard], edge: PanelEdge) -> i64 {
@@ -504,6 +553,19 @@ fn candidate_strategies(
 
     // 2. Hybrid: V-score along the safe axis, mouse-bite along the overhanging axis!
     if matches!(pref, DepanelPreference::Auto | DepanelPreference::Hybrid) {
+        if pref == DepanelPreference::Hybrid && !forbid_h && !forbid_v {
+            // Chosen on a board V-score may cut anywhere: V-scored
+            // horizontal seams, tabbed vertical ones.
+            out.push(Strategy {
+                depanel: StrategyKind::Hybrid,
+                alt_rows_180: false,
+                alt_cols_180: false,
+                vscore_h: true,
+                vscore_v: false,
+                rails_tb: true,
+                rails_lr: false,
+            });
+        }
         if forbid_h && !forbid_v {
             // Vertical seams can be V-scored; horizontal seams use mouse-bite + left/right rails
             // so north/south overhangs never hit a rail or V-score!
@@ -554,10 +616,7 @@ fn candidate_strategies(
     }
 
     // 3. Full MouseBite (always safe when routing channel clears overhangs & router bit!)
-    if matches!(
-        pref,
-        DepanelPreference::Auto | DepanelPreference::MouseBite | DepanelPreference::Hybrid
-    ) {
+    if matches!(pref, DepanelPreference::Auto | DepanelPreference::MouseBite) {
         // Prefer rails on the non-overhanging axis when possible.
         let (tb, lr) = if !forbid_v && forbid_h {
             (false, true)
@@ -597,19 +656,6 @@ fn candidate_strategies(
         }
     }
 
-    // Fallback if caller forced VScore even with hazards: return MouseBite so
-    // V-score is never placed across an overhanging edge.
-    if out.is_empty() {
-        out.push(Strategy {
-            depanel: StrategyKind::MouseBite,
-            alt_rows_180: single_h_ov && rows >= 2,
-            alt_cols_180: single_v_ov && cols >= 2,
-            vscore_h: false,
-            vscore_v: false,
-            rails_tb: !forbid_h,
-            rails_lr: forbid_h,
-        });
-    }
     out
 }
 

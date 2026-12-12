@@ -208,6 +208,17 @@ pub fn panel_summary(panel: Option<&PanelSpec>) -> String {
     }
 }
 
+/// The current time as an export's creation date; `None` when the clock
+/// reads before 1970.
+fn export_date() -> Option<String> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(since.as_secs())
+        .ok()
+        .map(sparksmith_core::fabrication::iso_utc)
+}
+
 /// Build a validated [`PanelSpec`] from user inputs using the core panel
 /// optimizer (`fabrication::panel_suggest::suggest`).
 pub(super) fn build_panel_spec(
@@ -732,6 +743,10 @@ impl ProductionDialog {
             profile,
             options: FabricationOptions {
                 base_name: Some(stem),
+                // Dated now, as the CLI's export is: ODB++ `misc/info`
+                // and the Gerber job carry it (live QA: the ODB++ dates
+                // were the 1970 placeholder).
+                creation_date: self.options.creation_date.clone().or_else(export_date),
                 ..self.options.clone()
             },
         };

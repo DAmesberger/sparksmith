@@ -423,8 +423,13 @@ fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> Te
         .find(|t| t.id == "unroute-board")
         .ok_or("unroute-board ribbon tool")?;
     assert!(unroute_tool.enabled);
+    // With no copper selected it asks first (live QA BUG-S4-05); Cancel
+    // keeps the board, Unroute rips it up.
+    assert!(editor.on_tool("unroute-board", &engine).is_none());
+    assert!(editor.answer_unroute(false, engine.project()).is_none());
+    assert!(editor.on_tool("unroute-board", &engine).is_none());
     let board_op = editor
-        .on_tool("unroute-board", &engine)
+        .answer_unroute(true, engine.project())
         .ok_or("unroute-board op")?;
     engine.apply(engine.revision(), board_op)?;
     assert_eq!(engine.project().tracks.len(), 1);
@@ -484,9 +489,101 @@ fn routing_power_tools_and_pdn_heatmap_are_registered_and_enabled_appropriately(
     );
     assert_eq!(tool("pdn-heatmap"), Some(true));
 
-    // Clicking `fanout` queues an off-thread FanoutRequest without blocking.
+    // Clicking `fanout` with no part selected queues nothing and says why
+    // (the selection-driven cases are in `fanout_acts_only_on_the_selected_eligible_part`).
     assert!(editor.on_tool("fanout", &engine).is_none());
-    assert!(editor.take_pending_fanout().is_some());
     assert!(editor.take_pending_fanout().is_none());
+    assert!(editor.take_tool_refusal().is_some());
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S4-05 and BUG-S4-01: Unroute with a track selected rips
+/// up that track's net only (the rip-up of the selection), in one undo
+/// step and without asking; another net's copper stays.
+#[test]
+fn unroute_with_a_track_selected_rips_up_only_its_net() -> TestResult {
+    let (mut engine, net, track, _via) = routed()?;
+    let other = engine
+        .project()
+        .nets
+        .iter()
+        .map(|n| n.id)
+        .find(|id| *id != net)
+        .ok_or("second net")?;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: other,
+                start: [9.2, 14.0],
+                end: [14.8, 14.0],
+                width: 0.3,
+                layer: Layer::Top.into(),
+            },
+        }),
+    )?;
+    let kept = engine
+        .project()
+        .tracks
+        .iter()
+        .find(|t| t.net == other)
+        .ok_or("other net's track")?
+        .clone();
+    let before = engine.project().clone();
+    let mut editor = PcbEditor {
+        track: Some(track),
+        ..PcbEditor::default()
+    };
+    let op = editor
+        .on_tool("unroute-board", &engine)
+        .ok_or("unroute of the selection")?;
+    assert!(!editor.unroute_confirm, "a selection is not asked about");
+    engine.apply(engine.revision(), op)?;
+    assert_eq!(*engine.project().tracks, vec![kept]);
+    assert!(engine.project().vias.is_empty(), "the net's via goes too");
+    engine.undo()?;
+    assert_eq!(engine.project().tracks, before.tracks);
+    assert_eq!(engine.project().vias, before.vias);
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S4-03: Fanout works only on the selected part, and only
+/// when Fanout can escape it. A via selected (the tester's case) or a part
+/// it cannot escape queues nothing and says why; a fine-pitch part queues
+/// exactly that part, never the rest of the board.
+#[test]
+fn fanout_acts_only_on_the_selected_eligible_part() -> TestResult {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith"
+    );
+    let mut engine = Engine::demo()?;
+    engine.replace_document(sparksmith_io::read_project(std::path::Path::new(path))?)?;
+    let project = engine.project();
+    let j1 = project.instance_by_designator("J1").ok_or("J1")?.id;
+    let r4 = project.instance_by_designator("R4").ok_or("R4")?.id;
+    let via = project.vias.first().ok_or("a via on the board")?.id;
+    let mut editor = PcbEditor {
+        via: Some(via),
+        ..PcbEditor::default()
+    };
+
+    assert!(editor.on_tool("fanout", &engine).is_none());
+    assert!(editor.take_pending_fanout().is_none(), "a via is no part");
+    let said = editor.take_tool_refusal().ok_or("a reason")?;
+    assert!(said.contains("select"), "{said}");
+
+    editor.via = None;
+    editor.instance = Some(r4);
+    assert!(editor.on_tool("fanout", &engine).is_none());
+    assert!(editor.take_pending_fanout().is_none());
+    let said = editor.take_tool_refusal().ok_or("a reason")?;
+    assert!(said.contains("R4"), "{said}");
+
+    editor.instance = Some(j1);
+    assert!(editor.on_tool("fanout", &engine).is_none());
+    let request = editor.take_pending_fanout().ok_or("J1's fanout")?;
+    assert_eq!(request.instances, vec![j1]);
+    assert!(editor.take_tool_refusal().is_none());
     Ok(())
 }
