@@ -729,6 +729,35 @@ impl App {
                         .select_block_from_pcb(Some(*block), self.engine.project());
                     self.last_pcb_block = Some(*block);
                 }
+                if let sparksmith_core::Outcome::BlockMatched { report } = &outcome {
+                    let level = if report.unmatched_required.is_empty() {
+                        crate::kit::severity::Level::Ok
+                    } else {
+                        crate::kit::severity::Level::Warning
+                    };
+                    let msg = if report.unmatched_required.is_empty() {
+                        format!(
+                            "Matched {} blueprint slots ({:.0}% confidence)",
+                            report.bindings.len(),
+                            report.confidence * 100.0
+                        )
+                    } else {
+                        format!(
+                            "Matched {} slots; unmatched required: {}",
+                            report.bindings.len(),
+                            report.unmatched_required.join(", ")
+                        )
+                    };
+                    self.say(level, msg);
+                }
+                if let sparksmith_core::Outcome::BlockValuesApplied { updated } = &outcome {
+                    let msg = match updated.len() {
+                        0 => "All bound components already match suggested values".to_owned(),
+                        1 => "Applied suggested value to 1 component".to_owned(),
+                        n => format!("Applied suggested values to {n} components"),
+                    };
+                    self.say(crate::kit::severity::Level::Ok, msg);
+                }
                 if let Some(follow) = self.schematic.take_pending_follow_op() {
                     let rev = self.engine.revision();
                     if self.engine.apply_hosted(rev, follow, evaluators).is_ok() {

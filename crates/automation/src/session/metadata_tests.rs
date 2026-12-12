@@ -60,10 +60,12 @@ fn the_catalog_has_its_293_entries() {
     // plan.notes, plan.place and plan.suggest; then schematic.connect_net_label;
     // then the beta.1 bus/harness, supply-chain BOM, panelization, ODB++,
     // SparkRoute fanout/tune_pairs/return_path/dc_drop, plan.sample_placements,
-    // view.render_snapshot, plan.apply_option, block.arrange, and the 6 generic
+    // view.render_snapshot, plan.apply_option, block.arrange, the 6 generic
     // block/blueprint/instancing entries (set_outline, set_sheet_region,
-    // set_blueprint, capture_blueprint, apply_blueprint, instance_schematic).
-    assert_eq!(metadata::entries().len(), 382);
+    // set_blueprint, capture_blueprint, apply_blueprint, instance_schematic),
+    // and the 5 smart parametric blueprint entries (match_blueprint,
+    // set_slot_binding, set_param, apply_suggested_values, evaluate_blueprint).
+    assert_eq!(metadata::entries().len(), 387);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

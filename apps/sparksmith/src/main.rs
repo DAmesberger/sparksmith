@@ -5,6 +5,7 @@ mod about;
 mod app;
 mod assistant;
 mod autoroute_worker;
+mod block_blueprint_ui;
 mod build_info;
 #[cfg(test)]
 mod bundle_tests;

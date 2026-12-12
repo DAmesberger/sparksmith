@@ -709,13 +709,26 @@ mod tests {
             other => return Err(format!("unexpected: {other:?}").into()),
         };
 
-        let link = engine
+        let src_blk = engine
+            .project()
+            .block(src_block)
+            .ok_or("missing src block")?;
+        let inst_blk = engine
             .project()
             .block(inst_block)
-            .and_then(|b| b.template.clone())
-            .ok_or("missing template link")?;
-        let r1_copy = *link.member_map.get(&r1).ok_or("r1_copy")?;
-        let r2_copy = *link.member_map.get(&r2).ok_or("r2_copy")?;
+            .ok_or("missing inst block")?;
+        let r1_slot = src_blk
+            .slot_bindings
+            .iter()
+            .find_map(|(k, &v)| (v == r1).then(|| k.clone()))
+            .ok_or("r1 slot")?;
+        let r2_slot = src_blk
+            .slot_bindings
+            .iter()
+            .find_map(|(k, &v)| (v == r2).then(|| k.clone()))
+            .ok_or("r2 slot")?;
+        let r1_copy = *inst_blk.slot_bindings.get(&r1_slot).ok_or("r1_copy")?;
+        let r2_copy = *inst_blk.slot_bindings.get(&r2_slot).ok_or("r2_copy")?;
 
         // Place Instance 2 rotated 90° and flipped to Bottom.
         run(

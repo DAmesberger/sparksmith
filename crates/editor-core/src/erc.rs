@@ -359,6 +359,7 @@ pub fn checks(project: &Project) -> Vec<Finding> {
             rule_notes(instance, resolution, rules, &mut out);
         }
     }
+    instances::blocks::rules::erc_findings(project, &mut out);
     out
 }
 

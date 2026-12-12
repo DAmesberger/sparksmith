@@ -37,6 +37,7 @@ mod release_gate;
 mod room;
 mod rubber_band;
 mod sheets;
+mod smart_blueprints;
 mod staged;
 pub(crate) mod support;
 mod text_placement;

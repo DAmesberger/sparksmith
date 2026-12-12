@@ -53,6 +53,14 @@ pub enum Outcome {
     BlockAdded {
         block: Id,
     },
+    /// The slot-matching report `block.match_blueprint` produced.
+    BlockMatched {
+        report: crate::instances::blocks::MatchReport,
+    },
+    /// The instances updated by `block.apply_suggested_values`.
+    BlockValuesApplied {
+        updated: Vec<Id>,
+    },
     /// The assembly variant `variant.add` created.
     VariantAdded {
         variant: Id,

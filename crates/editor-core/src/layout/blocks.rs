@@ -17,13 +17,18 @@ use crate::geometry::{
 };
 use crate::ids::Id;
 use crate::instances;
-pub use crate::instances::blocks::block_of;
-use crate::instances::blocks::{BlockCommand, edit, find, named_once};
+use crate::instances::blocks::{BlockCommand, allocate_slot_name, edit, find, named_once};
+pub use crate::instances::blocks::{
+    BlueprintEvaluation, BlueprintRuleResult, BlueprintVerdictKind, ComputedSuggestion,
+    MatchReport, apply_suggested_values, block_of, effective_blueprint, evaluate_blueprint,
+    evaluate_computes, match_blueprint, matcher, rules,
+};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{Outline, PAD_ARC_TOLERANCE_MM, PadSide, Segment};
 use crate::model::block::{
     Block, BlockBlueprint, BlockTemplateLink, BlueprintPlacement, BlueprintProximity,
-    BlueprintRoute, BlueprintRouteKind, BlueprintTerminal, BlueprintVia, SheetBlockRegion,
+    BlueprintRoute, BlueprintRouteKind, BlueprintSlot, BlueprintTerminal, BlueprintVia,
+    SheetBlockRegion, SlotRole,
 };
 use crate::model::board::flatten;
 use crate::model::fill::{FillRegion, FillSettings, KeepoutLayers, KeepoutRules};
@@ -60,6 +65,10 @@ pub struct BlockRow {
     pub template: Option<BlockTemplateLink>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_blueprint: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_bindings: BTreeMap<String, Id>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_values: BTreeMap<String, f64>,
     pub parts: Vec<BlockPart>,
     /// The corners of its border on the board, mm (authored complex polygon if
     /// set, else convex hull of placed courtyards). Empty when neither applies.
@@ -287,6 +296,8 @@ pub fn rows(project: &Project) -> Vec<BlockRow> {
                 outline: b.outline.clone(),
                 template: b.template.clone(),
                 has_blueprint,
+                slot_bindings: b.slot_bindings.clone(),
+                param_values: b.param_values.clone(),
                 parts: b
                     .members
                     .iter()
@@ -540,7 +551,7 @@ pub struct WorldBlueprintProximity {
 
 /// Complete world-space blueprint for one block (template or linked instance),
 /// already transformed by the block's live anchor `(origin, rotation, flip)`
-/// with every member ID remapped through `member_map` and every net ID
+/// with every slot resolved via `block.slot_bindings` and every net ID
 /// resolved via `net_anchor`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldBlockBlueprint {
@@ -595,16 +606,20 @@ pub(crate) fn pad_to_net_id(project: &Project, instance: Id, pad_number: &str) -
         .map(|n| n.id)
 }
 
-/// Deterministically find a `BlueprintTerminal { instance, pad }` among
+/// Deterministically find a `BlueprintTerminal { slot, pad }` among
 /// `block.members` connected to `net_id`.
 fn net_to_blueprint_terminal(
     project: &Project,
     block: &Block,
+    slot_of: &BTreeMap<Id, String>,
     net_id: Id,
 ) -> Option<BlueprintTerminal> {
     let net = project.net(net_id)?;
-    let mut best: Option<(Id, String)> = None;
+    let mut best: Option<(String, String)> = None;
     for &inst_id in &block.members {
+        let Some(slot_name) = slot_of.get(&inst_id) else {
+            continue;
+        };
         let Some(inst) = project.instance(inst_id) else {
             continue;
         };
@@ -622,29 +637,31 @@ fn net_to_blueprint_terminal(
                     .iter()
                     .any(|ep| ep.instance == inst_id && ep.terminal == term)
             {
-                let cand = (inst_id, pad.number.clone());
+                let cand = (slot_name.clone(), pad.number.clone());
                 if best.as_ref().is_none_or(|b| cand < *b) {
                     best = Some(cand);
                 }
             }
         }
     }
-    best.map(|(instance, pad)| BlueprintTerminal { instance, pad })
+    best.map(|(slot, pad)| BlueprintTerminal { slot, pad })
 }
 
-/// Find the effective `(blueprint, member_map_opt)` for `block`: own blueprint
-/// takes precedence, otherwise its linked `template_block`'s blueprint.
-fn effective_blueprint<'a>(
-    project: &'a Project,
-    block: &'a Block,
-) -> Option<(&'a BlockBlueprint, Option<&'a BTreeMap<Id, Id>>)> {
-    if let Some(ref bp) = block.blueprint {
-        return Some((bp, None));
+/// Ensure every member of `block` has a canonical slot name in the returned
+/// `slot_bindings` map (preserving all existing bindings).
+fn ensure_slot_bindings(project: &Project, block: &Block) -> BTreeMap<String, Id> {
+    let mut bindings = block.slot_bindings.clone();
+    bindings.retain(|_, id| block.members.binary_search(id).is_ok());
+    let mut used_slots: BTreeSet<String> = bindings.keys().cloned().collect();
+    let mut bound_ids: BTreeSet<Id> = bindings.values().copied().collect();
+    for &inst_id in &block.members {
+        if !bound_ids.contains(&inst_id) {
+            let slot = allocate_slot_name(project, inst_id, &mut used_slots);
+            bindings.insert(slot, inst_id);
+            bound_ids.insert(inst_id);
+        }
     }
-    let link = block.template.as_ref()?;
-    let tmpl = project.block(link.template_block)?;
-    let bp = tmpl.blueprint.as_ref()?;
-    Some((bp, Some(&link.member_map)))
+    bindings
 }
 
 /// Choose the anchor instance of `block` from an optional preferred ID,
@@ -692,18 +709,20 @@ fn pick_anchor_member(project: &Project, block: &Block, preferred: Option<Id>) -
 
 /// Resolve `block`'s own [`BlockBlueprint`] or its linked template block's
 /// blueprint into world board coordinates at `block`'s live anchor pose
-/// `(origin, rotation, flip)`, remapping every member ID via `member_map`,
-/// every net ID via `net_anchor`, and mirroring copper layers if flipped.
+/// `(origin, rotation, flip)`, resolving every semantic slot via
+/// `block.slot_bindings`, every net ID via `net_anchor`, and mirroring copper
+/// layers if flipped.
 pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<WorldBlockBlueprint> {
-    let (bp, member_map) = effective_blueprint(project, block)?;
-    let map_id = |src: Id| -> Option<Id> {
-        match member_map {
-            Some(m) => m.get(&src).copied(),
-            None => block.members.binary_search(&src).ok().map(|_| src),
-        }
+    let bp = effective_blueprint(project, block)?;
+    let resolve_slot = |slot: &str| -> Option<Id> {
+        block
+            .slot_bindings
+            .get(slot)
+            .copied()
+            .filter(|id| block.members.binary_search(id).is_ok())
     };
 
-    let mapped_anchor = bp.anchor.and_then(map_id);
+    let mapped_anchor = bp.anchor_slot.as_deref().and_then(resolve_slot);
     let anchor_instance = pick_anchor_member(project, block, mapped_anchor)?;
     let anchor_pl = project.placement_of(anchor_instance)?;
     let flipped = anchor_pl.layer == Layer::Bottom;
@@ -723,7 +742,7 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
 
     let mut placements = Vec::with_capacity(bp.placements.len());
     for p in &bp.placements {
-        let Some(live_inst) = map_id(p.instance) else {
+        let Some(live_inst) = resolve_slot(&p.slot) else {
             continue;
         };
         let local_tf = Transform2 {
@@ -748,7 +767,7 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
     for r in &bp.routes {
         let net = match &r.net_anchor {
             Some(term) => {
-                let Some(live_inst) = map_id(term.instance) else {
+                let Some(live_inst) = resolve_slot(&term.slot) else {
                     continue;
                 };
                 let Some(live_net) = pad_to_net_id(project, live_inst, &term.pad) else {
@@ -777,7 +796,7 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
 
     let mut vias = Vec::with_capacity(bp.vias.len());
     for v in &bp.vias {
-        let Some(live_inst) = map_id(v.net_anchor.instance) else {
+        let Some(live_inst) = resolve_slot(&v.net_anchor.slot) else {
             continue;
         };
         let Some(live_net) = pad_to_net_id(project, live_inst, &v.net_anchor.pad) else {
@@ -793,7 +812,7 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
 
     let mut constraints = Vec::with_capacity(bp.constraints.len());
     for c in &bp.constraints {
-        if let (Some(inst), Some(near)) = (map_id(c.instance), map_id(c.near_instance)) {
+        if let (Some(inst), Some(near)) = (resolve_slot(&c.slot), resolve_slot(&c.near_slot)) {
             constraints.push(WorldBlueprintProximity {
                 instance: inst,
                 near_instance: near,
@@ -924,13 +943,21 @@ pub fn capture_internal_blueprint(
             block.name
         )));
     }
+    let bindings = ensure_slot_bindings(project, block);
+    let slot_of: BTreeMap<Id, String> = bindings
+        .iter()
+        .map(|(slot, &inst_id)| (inst_id, slot.clone()))
+        .collect();
+
     let preferred_anchor = block
         .blueprint
         .as_ref()
-        .and_then(|bp| bp.anchor)
+        .and_then(|bp| bp.anchor_slot.as_deref())
+        .and_then(|slot| bindings.get(slot).copied())
         .filter(|id| project.placement_of(*id).is_some());
     let anchor_id = pick_anchor_member(project, block, preferred_anchor)
         .ok_or_else(|| Error::Conflict(format!("block {} has no placed anchor", block.name)))?;
+    let anchor_slot = slot_of.get(&anchor_id).cloned();
     let anchor_pl = project
         .placement_of(anchor_id)
         .ok_or_else(|| Error::Conflict(format!("block {} anchor is not placed", block.name)))?;
@@ -950,9 +977,12 @@ pub fn capture_internal_blueprint(
         }
     };
 
-    // 1. Capture relative placements of all placed members.
+    // 1. Capture relative placements of all placed members, keyed by semantic slot.
     let mut placements = Vec::with_capacity(placed.len());
     for &inst_id in &placed {
+        let Some(slot_name) = slot_of.get(&inst_id) else {
+            continue;
+        };
         let Some(pl) = project.placement_of(inst_id) else {
             continue;
         };
@@ -965,7 +995,7 @@ pub fn capture_internal_blueprint(
         let offset_nm = PointNm::from_mm_f64_rounded(local_tf.translate)?;
         let rotation_mdeg = (local_tf.rotation_deg.rem_euclid(360.0) * 1000.0).round() as i32;
         placements.push(BlueprintPlacement {
-            instance: inst_id,
+            slot: slot_name.clone(),
             offset_nm,
             rotation_mdeg,
             side: if local_tf.mirror {
@@ -1024,7 +1054,7 @@ pub fn capture_internal_blueprint(
         .iter()
         .chain(&partition.external_port_nets)
     {
-        if let Some(term) = net_to_blueprint_terminal(project, block, nid) {
+        if let Some(term) = net_to_blueprint_terminal(project, block, &slot_of, nid) {
             net_anchors.insert(nid, term);
         }
     }
@@ -1232,19 +1262,50 @@ pub fn capture_internal_blueprint(
         });
     }
 
-    let constraints = block
-        .blueprint
-        .as_ref()
-        .map(|b| b.constraints.clone())
-        .unwrap_or_default();
+    let prev = block.blueprint.as_ref();
+    let mut slots: Vec<BlueprintSlot> = prev.map(|b| b.slots.clone()).unwrap_or_default();
+    let mut declared_slots: BTreeSet<String> = slots.iter().map(|s| s.name.clone()).collect();
+    for (slot_name, &inst_id) in &bindings {
+        if declared_slots.insert(slot_name.clone()) {
+            let (role, package_hint, nominal_si, mpn_prefix) =
+                if let Some(inst) = project.instance(inst_id) {
+                    let role = matcher::infer_slot_role(project, inst);
+                    let pkg = matcher::extract_package(project, inst);
+                    let pkg_opt = (!pkg.is_empty()).then_some(pkg);
+                    let nom = matcher::extract_primary_si(project, inst).filter(|v| *v > 0.0);
+                    let mpn_opt = if role == SlotRole::Ic {
+                        let m = matcher::extract_mpn(project, inst);
+                        (!m.is_empty()).then_some(m)
+                    } else {
+                        None
+                    };
+                    (role, pkg_opt, nom, mpn_opt)
+                } else {
+                    (SlotRole::Any, None, None, None)
+                };
+            slots.push(BlueprintSlot {
+                name: slot_name.clone(),
+                role,
+                optional: false,
+                mpn_prefix,
+                nominal_si,
+                package_hint,
+            });
+        }
+    }
 
     Ok(BlockBlueprint {
-        source: source.or_else(|| block.blueprint.as_ref().and_then(|b| b.source.clone())),
-        anchor: Some(anchor_id),
+        source: source.or_else(|| prev.and_then(|b| b.source.clone())),
+        anchor_slot,
+        slots,
+        topology: prev.map(|b| b.topology.clone()).unwrap_or_default(),
+        params: prev.map(|b| b.params.clone()).unwrap_or_default(),
+        rules: prev.map(|b| b.rules.clone()).unwrap_or_default(),
+        computes: prev.map(|b| b.computes.clone()).unwrap_or_default(),
         placements,
         routes,
         vias,
-        constraints,
+        constraints: prev.map(|b| b.constraints.clone()).unwrap_or_default(),
     })
 }
 
@@ -1259,7 +1320,10 @@ pub fn capture_and_store_blueprint(
     evaluator: Option<&dyn BoardShapeEvaluator>,
 ) -> Result<()> {
     let block = find(project, id)?.clone();
-    let bp = capture_internal_blueprint(project, &block, source)?;
+    let bindings = ensure_slot_bindings(project, &block);
+    edit(project, id)?.slot_bindings = bindings;
+    let updated_block = find(project, id)?.clone();
+    let bp = capture_internal_blueprint(project, &updated_block, source)?;
     edit(project, id)?.blueprint = Some(bp);
 
     if sync_instances {
@@ -1329,7 +1393,7 @@ fn legalize_pose(
 }
 
 /// `block.apply_blueprint`: resolves `block`'s own blueprint or its template's
-/// blueprint through `member_map` + `net_anchor`, transforms to the block's live
+/// blueprint through `slot_bindings` + `net_anchor`, transforms to the block's live
 /// pose, legalizes member placements, and optionally stamps internal tracks,
 /// vias, pours, and keepouts atomically.
 pub fn apply_blueprint(
@@ -1345,8 +1409,8 @@ pub fn apply_blueprint(
             block.name
         )));
     }
-    let (bp, member_map) = effective_blueprint(project, &block)
-        .map(|(b, m)| (b.clone(), m.cloned()))
+    let bp = effective_blueprint(project, &block)
+        .cloned()
         .ok_or_else(|| {
             Error::Conflict(format!(
                 "Block {} has no blueprint or linked template blueprint",
@@ -1354,15 +1418,11 @@ pub fn apply_blueprint(
             ))
         })?;
 
-    let map_id = |src: Id| -> Option<Id> {
-        match &member_map {
-            Some(m) => m.get(&src).copied(),
-            None => block.members.binary_search(&src).ok().map(|_| src),
-        }
-    };
-
     // Ensure the block's anchor is placed on the board so we have a live world pose.
-    let preferred_anchor = bp.anchor.and_then(map_id);
+    let preferred_anchor = bp
+        .anchor_slot
+        .as_deref()
+        .and_then(|slot| block.slot_bindings.get(slot).copied());
     let anchor_id = pick_anchor_member(project, &block, preferred_anchor)
         .ok_or_else(|| Error::Conflict(format!("Block {} has no placeable anchor", block.name)))?;
     if project.placement_of(anchor_id).is_none() {
@@ -2067,13 +2127,9 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
 
     // Resolve optional world blueprint (own or via template link).
     let world_bp = resolve_world_blueprint(project, block);
-    let bp_anchor_id = effective_blueprint(project, block).and_then(|(bp, map)| {
-        let a = bp.anchor?;
-        match map {
-            Some(m) => m.get(&a).copied(),
-            None => Some(a),
-        }
-    });
+    let bp_anchor_id = effective_blueprint(project, block)
+        .and_then(|bp| bp.anchor_slot.as_deref())
+        .and_then(|slot| block.slot_bindings.get(slot).copied());
 
     // Resolve anchor: explicit request -> blueprint anchor -> largest placed member -> largest member.
     let anchor_id = if let Some(explicit) = request.anchor {
@@ -2205,16 +2261,18 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
         .as_ref()
         .map(|w| w.constraints.clone())
         .unwrap_or_else(|| {
-            block
-                .blueprint
-                .as_ref()
+            effective_blueprint(project, block)
                 .map(|b| {
                     b.constraints
                         .iter()
-                        .map(|c: &BlueprintProximity| WorldBlueprintProximity {
-                            instance: c.instance,
-                            near_instance: c.near_instance,
-                            max_dist_mm: c.max_dist_nm.to_mm_f64(),
+                        .filter_map(|c: &BlueprintProximity| {
+                            let inst = block.slot_bindings.get(&c.slot).copied()?;
+                            let near = block.slot_bindings.get(&c.near_slot).copied()?;
+                            Some(WorldBlueprintProximity {
+                                instance: inst,
+                                near_instance: near,
+                                max_dist_mm: c.max_dist_nm.to_mm_f64(),
+                            })
                         })
                         .collect()
                 })

@@ -4,8 +4,8 @@
 //! junctions, and internal local labels onto a target sheet shifted by
 //! `offset_nm` (renaming conflicting local labels cleanly and omitting wires
 //! that leave the block), then creates a new linked [`Block`] with
-//! `template: Some(BlockTemplateLink { template_block, member_map, auto_sync: true })`
-//! in one undo step.
+//! `template: Some(BlockTemplateLink { template_block, auto_sync: true })`
+//! and matching `slot_bindings` in one undo step.
 use super::{Result, invalid, labels, wiring};
 use crate::ids::{Endpoint, Id, SheetId};
 use crate::instances::{self, NewInstance};
@@ -475,7 +475,30 @@ pub fn instance_schematic(
         None => None,
     };
 
-    // 6. Create the linked Block with `auto_sync: true`.
+    // 6. Ensure every source member has a canonical slot binding so the template
+    //    and its linked instance share identical semantic slot names without
+    //    opaque member_map tables.
+    let mut source_slots = source.slot_bindings.clone();
+    let mut used_slots: BTreeSet<String> = source_slots.keys().cloned().collect();
+    let mut bound_src_ids: BTreeSet<Id> = source_slots.values().copied().collect();
+    for &src_id in &source.members {
+        if !bound_src_ids.contains(&src_id) {
+            let slot = instances::blocks::allocate_slot_name(project, src_id, &mut used_slots);
+            source_slots.insert(slot, src_id);
+            bound_src_ids.insert(src_id);
+        }
+    }
+    let mut new_slot_bindings: BTreeMap<String, Id> = BTreeMap::new();
+    for (slot, &src_id) in &source_slots {
+        if let Some(&new_id) = member_map.get(&src_id) {
+            new_slot_bindings.insert(slot.clone(), new_id);
+        }
+    }
+    if let Ok(src_blk) = instances::blocks::edit(project, source_block) {
+        src_blk.slot_bindings = source_slots;
+    }
+
+    // 7. Create the linked Block with `auto_sync: true`.
     let new_block_id = project.allocate()?;
     let mut new_members: Vec<Id> = member_map.values().copied().collect();
     new_members.sort_unstable();
@@ -488,10 +511,11 @@ pub fn instance_schematic(
         outline: Vec::new(),
         template: Some(BlockTemplateLink {
             template_block: source_block,
-            member_map,
             auto_sync: true,
         }),
         blueprint: None,
+        slot_bindings: new_slot_bindings,
+        param_values: source.param_values.clone(),
     });
 
     Ok(new_block_id)

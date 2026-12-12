@@ -149,6 +149,8 @@ fn a_block_is_made_named_changed_and_deleted_in_one_step_each() -> Fallible {
             outline: Vec::new(),
             template: None,
             blueprint: None,
+            slot_bindings: BTreeMap::new(),
+            param_values: BTreeMap::new(),
         }
     );
     assert_eq!(engine.project().placements, start.placements);
@@ -1017,12 +1019,29 @@ fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_in
         other => return Err(format!("expected BlockAdded, got {other:?}").into()),
     };
 
+    let src_blk = engine.project().block(src_block).ok_or("src block")?;
     let inst_blk = engine.project().block(inst_block).ok_or("inst block")?;
     let link = inst_blk.template.as_ref().ok_or("template link missing")?;
     assert_eq!(link.template_block, src_block);
     assert!(link.auto_sync);
-    let r1_copy = *link.member_map.get(&r1).ok_or("r1 copy missing")?;
-    let r2_copy = *link.member_map.get(&r2).ok_or("r2 copy missing")?;
+    let r1_slot = src_blk
+        .slot_bindings
+        .iter()
+        .find_map(|(k, &v)| (v == r1).then(|| k.clone()))
+        .ok_or("r1 slot missing")?;
+    let r2_slot = src_blk
+        .slot_bindings
+        .iter()
+        .find_map(|(k, &v)| (v == r2).then(|| k.clone()))
+        .ok_or("r2 slot missing")?;
+    let r1_copy = *inst_blk
+        .slot_bindings
+        .get(&r1_slot)
+        .ok_or("r1 copy missing")?;
+    let r2_copy = *inst_blk
+        .slot_bindings
+        .get(&r2_slot)
+        .ok_or("r2 copy missing")?;
 
     // Verify Instance 2's internal net connecting (r1_copy, r2_copy) is distinct
     // from Instance 1's internal net connecting (r1, r2).
@@ -1203,13 +1222,29 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
 
     run(
         &mut engine,
+        Operation::Block(B::SetSlotBinding {
+            id,
+            slot: "anchor_r".into(),
+            instance: Some(r1),
+        }),
+    )?;
+    run(
+        &mut engine,
+        Operation::Block(B::SetSlotBinding {
+            id,
+            slot: "near_r".into(),
+            instance: Some(r2),
+        }),
+    )?;
+    run(
+        &mut engine,
         Operation::Block(B::SetBlueprint {
             id,
             blueprint: Some(BlockBlueprint {
-                anchor: Some(r1),
+                anchor_slot: Some("anchor_r".into()),
                 constraints: vec![BlueprintProximity {
-                    instance: r2,
-                    near_instance: r1,
+                    slot: "near_r".into(),
+                    near_slot: "anchor_r".into(),
                     max_dist_nm: Nm::new(6_000_000)?,
                 }],
                 ..Default::default()
