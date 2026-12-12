@@ -82,6 +82,9 @@ pub struct ConfirmedElectrical {
     /// Confirmed role id within the interface (e.g. `"dp"`, `"sda"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Confirmed electrical signal class override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_class: Option<super::signal::SignalClass>,
     /// Provenance of these confirmed values (non-blank, e.g. `"set by the person"`).
     pub source: String,
 }

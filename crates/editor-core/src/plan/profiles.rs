@@ -28,15 +28,13 @@ use crate::library::tie::{JumperState, TiePurpose};
 use crate::model::{CopperLayer, LabelKind, PowerStyle, Project, WireEnd};
 use crate::nets;
 use crate::rules::NetClassId;
-use crate::rules::signal::{DiffPair, DiffPairId, PairSuggestion, PairTarget};
+use crate::rules::signal::{
+    DiffPair, DiffPairId, HIGH_SPEED_EDGE_PS, HIGH_SPEED_RATE_KHZ, PairSuggestion, PairTarget,
+    SignalClass,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// High-speed threshold for derived `NetRole::HighSpeed` from declared rate (10 MHz).
-const HIGH_SPEED_RATE_KHZ: u64 = 10_000;
-/// Fast-edge threshold for derived `NetRole::HighSpeed` from declared edge time (2 ns).
-const HIGH_SPEED_EDGE_PS: u32 = 2_000;
 
 /// Provenance basis of a [`ProfileField`] (`docs/design/autorouter.md` §3.2, Decision 16).
 #[derive(
@@ -269,6 +267,9 @@ pub struct NetProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_pair: Option<DiffPairId>,
     pub role: ProfileField<NetRole>,
+    /// Unified electrical signal class (`layout::signal_class::classify_all_nets`).
+    #[serde(default)]
+    pub signal_class: SignalClass,
     /// Nominal / operating voltage, millivolts.
     pub voltage_mv: ProfileField<i64>,
     /// Declared voltage range `(min_mv, max_mv)` when pins state bounds.
@@ -472,13 +473,19 @@ pub fn compute_net_profiles(project: &Project) -> NetProfilesReport {
         };
 
     // Evaluate nets in deterministic ID order.
+    let signal_classes = crate::layout::signal_class::classify_all_nets(project);
     let mut sorted_nets: Vec<&crate::model::Net> = project.nets.iter().collect();
     sorted_nets.sort_by_key(|n| n.id);
 
     for net in &sorted_nets {
+        let signal_class = signal_classes
+            .get(&net.id)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
         let profile = evaluate_net(
             project,
             net,
+            signal_class,
             &resolved_instances,
             catalog,
             &suggestions,
@@ -558,6 +565,7 @@ fn collect_tie_links(project: &Project) -> BTreeMap<Id, Vec<NetTieLink>> {
 fn evaluate_net(
     project: &Project,
     net: &crate::model::Net,
+    signal_class: SignalClass,
     instances: &BTreeMap<Id, InstanceResolved<'_>>,
     catalog: Option<&crate::rules::signal::PairCatalog>,
     suggestions: &[PairSuggestion],
@@ -904,6 +912,7 @@ fn evaluate_net(
         class_name,
         diff_pair: diff_pair.map(|p| p.id),
         role,
+        signal_class,
         voltage_mv,
         voltage_range_mv,
         current_max_ua,
@@ -2698,6 +2707,7 @@ mod tests {
                     min_edge_ps: None,
                     interface: None,
                     role: None,
+                    signal_class: None,
                     source: "set by the person".into(),
                 }),
             },
@@ -2748,6 +2758,7 @@ mod tests {
                         min_edge_ps: None,
                         interface: None,
                         role: None,
+                        signal_class: None,
                         source: "Board spec §2".into(),
                     }),
                     ..Default::default()
@@ -2783,6 +2794,7 @@ mod tests {
                     min_edge_ps: None,
                     interface: None,
                     role: None,
+                    signal_class: None,
                     source: "confirmed in review".into(),
                 }),
             },

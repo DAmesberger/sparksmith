@@ -10,8 +10,11 @@ use super::{CopperGraph, WorldPad, limits};
 use crate::diagnostics::{Finding, FindingCode, Measured, ObjectRef, Unit};
 use crate::geometry::{Point, distance};
 use crate::ids::Id;
-use crate::model::{CopperLayer, Project, Track};
-use std::collections::BTreeMap;
+use crate::model::{CopperLayer, LabelKind, PowerStyle, Project, Track, ViaSpan};
+use crate::rules::signal::SignalClass;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Sampling step along a trace segment when projecting onto adjacent planes, mm.
 const SAMPLE_STEP_MM: f64 = 0.25;
@@ -31,6 +34,8 @@ struct LayerPlaneIndex {
     stackup_plane: bool,
     /// True when any fill on this layer has computed copper.
     has_copper: bool,
+    /// True when any computed fill on this layer carries a ground-like net.
+    is_gnd_like: bool,
 }
 
 impl LayerPlaneIndex {
@@ -44,10 +49,145 @@ impl LayerPlaneIndex {
     }
 }
 
-/// Precomputed per-layer reference-plane coverage index over `project.fills`.
+/// Precomputed per-layer reference-plane coverage index over `project.fills`,
+/// stackup dielectric thicknesses, and reference-plane stitching anchors.
 pub struct ReferencePlaneIndex {
     stack: Vec<CopperLayer>,
+    /// Dielectric thickness (mm) between `stack[i]` and `stack[i + 1]`.
+    dielectrics: Vec<f64>,
     layers: BTreeMap<CopperLayer, LayerPlaneIndex>,
+    gnd_like_nets: BTreeSet<Id>,
+    /// Vias and plated through-hole pads per plane net for return stitching.
+    ref_vias_by_net: BTreeMap<Id, Vec<(Point, ViaSpan)>>,
+    /// 2-pad decoupling capacitors bridging two distinct nets `(min_id, max_id)`.
+    bridging_decaps: BTreeMap<(Id, Id), Vec<Point>>,
+}
+
+/// Result of checking return-path continuity across a layer-change via.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViaReturnStatus {
+    /// Primary adjacent reference plane did not change (or no adjacent plane).
+    SameReference,
+    /// Primary adjacent reference plane changed and a stitching via (same net)
+    /// or bridging decoupling capacitor (two distinct nets) lies within radius.
+    Stitched,
+    /// Primary adjacent reference plane changed with no return stitch in radius.
+    Unstitched {
+        from_ref: (CopperLayer, Option<Id>),
+        to_ref: (CopperLayer, Option<Id>),
+        nearest_mm: Option<f64>,
+    },
+}
+
+/// Per-class gap-crossing telemetry returned by [`audit_return_paths`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RefGapClassMetrics {
+    pub count: usize,
+    pub total_uncovered_mm: f64,
+    pub max_uncovered_mm: f64,
+}
+
+/// Per-class reference-change stitching telemetry returned by [`audit_return_paths`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RefChangeClassMetrics {
+    pub total_ref_changes: usize,
+    pub unstitched_count: usize,
+}
+
+/// Full per-class return-path audit shared by DRC diagnostics and `xtask route-grade`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReturnPathAudit {
+    pub net_counts_by_class: BTreeMap<SignalClass, usize>,
+    pub ref_gap_crossings_by_class: BTreeMap<SignalClass, RefGapClassMetrics>,
+    pub ref_split_crossings_by_class: BTreeMap<SignalClass, usize>,
+    pub unstitched_ref_changes_by_class: BTreeMap<SignalClass, RefChangeClassMetrics>,
+    pub weighted_return_path_penalty: f64,
+}
+
+/// Returns true when `net` is ground-like (declarative `PowerStyle::Ground`
+/// label, `floorplan.power.return_net`, or standard ground net naming).
+pub fn is_gnd_like_net(project: &Project, net: Id) -> bool {
+    let name = project.net_name(net);
+    if project.labels.iter().any(|l| {
+        matches!(
+            l.kind,
+            LabelKind::Power {
+                style: PowerStyle::Ground
+            }
+        ) && l.name == name
+    }) {
+        return true;
+    }
+    if project
+        .floorplan
+        .power
+        .iter()
+        .any(|r| r.return_net == Some(net))
+    {
+        return true;
+    }
+    is_gnd_net_name(name)
+}
+
+fn is_gnd_net_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "GND" | "AGND" | "DGND" | "PGND" | "GNDA" | "GNDD" | "VSS" | "AVSS" | "DVSS" | "GND_REF"
+    ) {
+        return true;
+    }
+    upper
+        .split(['_', '-', '.', '/'])
+        .any(|tok| matches!(tok, "GND" | "AGND" | "DGND" | "PGND" | "VSS"))
+}
+
+fn ordered_net_pair(a: Id, b: Id) -> (Id, Id) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Collect midpoints of 2-pad decoupling capacitors bridging two distinct nets.
+fn collect_bridging_decaps(project: &Project, pads: &[WorldPad]) -> BTreeMap<(Id, Id), Vec<Point>> {
+    let mut by_inst: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+    for pad in pads {
+        by_inst.entry(pad.instance).or_default().push(pad);
+    }
+    let mut out: BTreeMap<(Id, Id), Vec<Point>> = BTreeMap::new();
+    for (inst_id, inst_pads) in by_inst {
+        if inst_pads.len() != 2 {
+            continue;
+        }
+        let n0 = inst_pads[0].net;
+        let n1 = inst_pads[1].net;
+        if n0 == n1 {
+            continue;
+        }
+        let Some(inst) = project.instance(inst_id) else {
+            continue;
+        };
+        let des_upper = inst.designator.trim().to_ascii_uppercase();
+        let is_cap_des = des_upper.starts_with('C')
+            && des_upper
+                .as_bytes()
+                .get(1)
+                .is_none_or(|b| b.is_ascii_digit() || *b == b'_');
+        let is_cap_comp = project.library.component(inst.component).is_some_and(|c| {
+            let n = c.meta.name.to_ascii_lowercase();
+            n.contains("cap") || n.contains("mlcc")
+        });
+        if !is_cap_des && !is_cap_comp {
+            continue;
+        }
+        let mid = [
+            0.5 * (inst_pads[0].position[0] + inst_pads[1].position[0]),
+            0.5 * (inst_pads[0].position[1] + inst_pads[1].position[1]),
+        ];
+        out.entry(ordered_net_pair(n0, n1)).or_default().push(mid);
+    }
+    out
 }
 
 /// Result of projecting a segment `(a -> b)` on `layer` onto its adjacent
@@ -84,14 +224,37 @@ impl ReferencePlaneIndex {
     /// `project`. Deterministic: sorted by `CopperLayer` and `Option<Id>`.
     pub fn of(project: &Project) -> Self {
         let stack = project.stackup.layers();
+        let dielectrics: Vec<f64> = project
+            .stackup
+            .dielectrics
+            .iter()
+            .map(|d| {
+                if d.thickness_mm.is_finite() && d.thickness_mm > 0.0 {
+                    d.thickness_mm
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let mut gnd_like_nets = BTreeSet::new();
+        for net in &*project.nets {
+            if is_gnd_like_net(project, net.id) {
+                gnd_like_nets.insert(net.id);
+            }
+        }
+
         let mut regions_by_layer: BTreeMap<CopperLayer, BTreeMap<Option<Id>, Vec<Region>>> =
             BTreeMap::new();
+        let mut plane_net_ids: BTreeSet<Id> = BTreeSet::new();
         for fill in &project.fills {
             let Some(computed) = &fill.computed else {
                 continue;
             };
             if computed.regions.is_empty() {
                 continue;
+            }
+            if let Some(nid) = fill.net {
+                plane_net_ids.insert(nid);
             }
             let entry = regions_by_layer
                 .entry(fill.layer)
@@ -111,10 +274,14 @@ impl ReferencePlaneIndex {
             let stackup_plane = project.stackup.copper.get(i).is_some_and(|c| c.plane);
             let mut by_net = Vec::new();
             let mut has_copper = false;
+            let mut is_gnd_like = false;
             if let Some(net_map) = regions_by_layer.remove(&layer) {
                 for (net, regions) in net_map {
                     if !regions.is_empty() {
                         has_copper = true;
+                        if net.is_some_and(|nid| gnd_like_nets.contains(&nid)) {
+                            is_gnd_like = true;
+                        }
                         by_net.push((net, RegionIndex::new(&regions)));
                     }
                 }
@@ -125,41 +292,208 @@ impl ReferencePlaneIndex {
                     by_net,
                     stackup_plane,
                     has_copper,
+                    is_gnd_like,
                 },
             );
         }
 
-        Self { stack, layers }
+        let mut ref_vias_by_net: BTreeMap<Id, Vec<(Point, ViaSpan)>> = BTreeMap::new();
+        let all_pads = super::pads(project);
+        if !plane_net_ids.is_empty() {
+            for via in &project.vias {
+                if plane_net_ids.contains(&via.net) {
+                    ref_vias_by_net
+                        .entry(via.net)
+                        .or_default()
+                        .push((via.position, via.span));
+                }
+            }
+            for pad in &all_pads {
+                if pad.through && plane_net_ids.contains(&pad.net) {
+                    ref_vias_by_net
+                        .entry(pad.net)
+                        .or_default()
+                        .push((pad.position, ViaSpan::Through));
+                }
+            }
+        }
+        let bridging_decaps = if plane_net_ids.len() >= 2 {
+            collect_bridging_decaps(project, &all_pads)
+        } else {
+            BTreeMap::new()
+        };
+
+        Self {
+            stack,
+            dielectrics,
+            layers,
+            gnd_like_nets,
+            ref_vias_by_net,
+            bridging_decaps,
+        }
+    }
+
+    /// Copper layers of the stackup from top to bottom.
+    pub fn stack(&self) -> &[CopperLayer] {
+        &self.stack
+    }
+
+    /// True if `net` is classified as a ground-like reference net.
+    pub fn is_gnd_like_net_id(&self, net: Id) -> bool {
+        self.gnd_like_nets.contains(&net)
+    }
+
+    /// True if `layer` has computed ground-like reference plane copper.
+    pub fn is_gnd_like_layer(&self, layer: CopperLayer) -> bool {
+        self.layers.get(&layer).is_some_and(|lp| lp.is_gnd_like)
+    }
+
+    /// Exact computed fill net covering `pt` on `layer` (`None` if uncovered).
+    pub fn net_at_layer(&self, layer: CopperLayer, pt: Point) -> Option<Option<Id>> {
+        self.layers.get(&layer).and_then(|lp| lp.net_at(pt))
     }
 
     /// Adjacent copper layers in the stackup immediately above/below `layer`,
-    /// preferring layers marked `plane` or carrying computed copper fills.
+    /// ranked by `(has_copper, stackup_plane, is_gnd_like_plane, dielectric_thickness_mm)`.
     pub fn adjacent_reference_layers(&self, layer: CopperLayer) -> Vec<CopperLayer> {
         let Some(pos) = self.stack.iter().position(|&l| l == layer) else {
             return Vec::new();
         };
-        let mut adj = Vec::new();
+        let mut adj: Vec<(CopperLayer, f64)> = Vec::new();
         if pos > 0 {
-            adj.push(self.stack[pos - 1]);
+            let d = self.dielectrics.get(pos - 1).copied().unwrap_or(1.0);
+            adj.push((self.stack[pos - 1], d));
         }
         if pos + 1 < self.stack.len() {
-            adj.push(self.stack[pos + 1]);
+            let d = self.dielectrics.get(pos).copied().unwrap_or(1.0);
+            adj.push((self.stack[pos + 1], d));
         }
         // Prefer layers marked as planes or having computed fills.
-        let with_planes: Vec<CopperLayer> = adj
+        let mut candidates: Vec<(CopperLayer, f64)> = adj
             .iter()
             .copied()
-            .filter(|l| {
+            .filter(|(l, _)| {
                 self.layers
                     .get(l)
                     .is_some_and(|lp| lp.stackup_plane || lp.has_copper)
             })
             .collect();
-        if !with_planes.is_empty() {
-            with_planes
-        } else {
-            adj
+        if candidates.is_empty() {
+            candidates = adj;
         }
+        candidates.sort_by(|&(la, da), &(lb, db)| {
+            let pa = self.layers.get(&la);
+            let pb = self.layers.get(&lb);
+            let ka = (
+                !pa.is_some_and(|p| p.has_copper),
+                !pa.is_some_and(|p| p.stackup_plane),
+                !pa.is_some_and(|p| p.is_gnd_like),
+            );
+            let kb = (
+                !pb.is_some_and(|p| p.has_copper),
+                !pb.is_some_and(|p| p.stackup_plane),
+                !pb.is_some_and(|p| p.is_gnd_like),
+            );
+            ka.cmp(&kb)
+                .then_with(|| da.total_cmp(&db))
+                .then(la.cmp(&lb))
+        });
+        candidates.into_iter().map(|(l, _)| l).collect()
+    }
+
+    /// Primary adjacent reference plane `(ref_layer, ref_net)` directly beneath
+    /// or above `pt` on `layer`, ranked by `(is_gnd_like_plane, dielectric_thickness_mm)`.
+    pub fn primary_reference_at(
+        &self,
+        layer: CopperLayer,
+        pt: Point,
+    ) -> Option<(CopperLayer, Option<Id>)> {
+        for rl in self.adjacent_reference_layers(layer) {
+            if let Some(net) = self.layers.get(&rl).and_then(|lp| lp.net_at(pt)) {
+                return Some((rl, net));
+            }
+        }
+        None
+    }
+
+    /// Like [`Self::primary_reference_at`], but if `pt` lands inside a local
+    /// via antipad void, probes a small ring around `pt` (`0.75 mm`, `1.20 mm`)
+    /// so signal vias accurately identify their surrounding reference plane.
+    pub fn primary_reference_around(
+        &self,
+        layer: CopperLayer,
+        pt: Point,
+    ) -> Option<(CopperLayer, Option<Id>)> {
+        if let Some(exact) = self.primary_reference_at(layer, pt) {
+            return Some(exact);
+        }
+        const DIRS: [[f64; 2]; 8] = [
+            [1.0, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [0.70710678, 0.70710678],
+            [-0.70710678, 0.70710678],
+            [0.70710678, -0.70710678],
+            [-0.70710678, -0.70710678],
+        ];
+        for rl in self.adjacent_reference_layers(layer) {
+            let Some(lp) = self.layers.get(&rl) else {
+                continue;
+            };
+            if !lp.has_copper {
+                continue;
+            }
+            for radius in [0.75_f64, 1.20] {
+                for [dx, dy] in DIRS {
+                    let probe = [pt[0] + dx * radius, pt[1] + dy * radius];
+                    if let Some(net) = lp.net_at(probe) {
+                        return Some((rl, net));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Nearest pre-indexed return-path stitch distance (mm) for a layer
+    /// transition `from_layer -> to_layer` at `via_pos`, returning `None` if
+    /// the primary reference plane does not change (`SameReference`), or
+    /// `Some(nearest_mm)` when the reference plane changes.
+    pub fn via_site_ref_change_nearest_stitch_mm(
+        &self,
+        via_pos: Point,
+        from_layer: CopperLayer,
+        to_layer: CopperLayer,
+    ) -> Option<Option<f64>> {
+        let from_ref = self.primary_reference_around(from_layer, via_pos)?;
+        let to_ref = self.primary_reference_around(to_layer, via_pos)?;
+        if from_ref == to_ref {
+            return None;
+        }
+        let (fl, fn_) = from_ref;
+        let (tl, tn_) = to_ref;
+        let nearest = match (fn_, tn_) {
+            (Some(a), Some(b)) if a == b => self
+                .ref_vias_by_net
+                .get(&a)
+                .into_iter()
+                .flatten()
+                .filter(|(_, span)| {
+                    span_connects(*span, fl, &self.stack) && span_connects(*span, tl, &self.stack)
+                })
+                .map(|&(p, _)| distance(via_pos, p))
+                .reduce(f64::min),
+            (Some(a), Some(b)) => self
+                .bridging_decaps
+                .get(&ordered_net_pair(a, b))
+                .into_iter()
+                .flatten()
+                .map(|&p| distance(via_pos, p))
+                .reduce(f64::min),
+            _ => None,
+        };
+        Some(nearest)
     }
 
     /// True if any adjacent reference layer of `layer` has computed fill copper.
@@ -589,6 +923,294 @@ fn pad_entry_trims(track: &Track, pads: &[&WorldPad], vias: &[(Point, f64)]) -> 
     (end_trim(track.start), end_trim(track.end))
 }
 
+fn span_connects(span: ViaSpan, layer: CopperLayer, stack: &[CopperLayer]) -> bool {
+    match span {
+        ViaSpan::Through => stack.contains(&layer),
+        ViaSpan::Between { from, to } => {
+            let (Some(a), Some(b), Some(at)) = (
+                stack.iter().position(|l| *l == from),
+                stack.iter().position(|l| *l == to),
+                stack.iter().position(|l| *l == layer),
+            ) else {
+                return false;
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            (lo..=hi).contains(&at)
+        }
+    }
+}
+
+/// Check whether a layer-change via at `via_pos` transitioning `from_layer ->
+/// to_layer` maintains return-path continuity within `radius_mm`.
+///
+/// Recognizes both same-net reference stitch vias / PTH pads (e.g. `In1 GND` ->
+/// `In2 GND`) and 2-pad decoupling capacitors bridging two distinct reference
+/// nets (e.g. `In1 GND` -> `In2 +3V3`).
+pub fn check_via_return_stitching(
+    project: &Project,
+    ref_index: &ReferencePlaneIndex,
+    via_pos: Point,
+    from_layer: CopperLayer,
+    to_layer: CopperLayer,
+    radius_mm: f64,
+) -> ViaReturnStatus {
+    let Some(from_ref) = ref_index.primary_reference_around(from_layer, via_pos) else {
+        return ViaReturnStatus::SameReference;
+    };
+    let Some(to_ref) = ref_index.primary_reference_around(to_layer, via_pos) else {
+        return ViaReturnStatus::SameReference;
+    };
+    if from_ref == to_ref {
+        return ViaReturnStatus::SameReference;
+    }
+
+    let (fl, fn_) = from_ref;
+    let (tl, tn_) = to_ref;
+    let nearest_mm = match (fn_, tn_) {
+        (Some(ref_a), Some(ref_b)) if ref_a == ref_b => {
+            // Check live project vias (catches newly inserted stitch vias) plus
+            // pre-indexed PTH pads on the same reference net.
+            let mut best: Option<f64> = None;
+            for v in &project.vias {
+                if v.net == ref_a && v.on(fl, &ref_index.stack) && v.on(tl, &ref_index.stack) {
+                    let d = distance(via_pos, v.position);
+                    best = Some(best.map_or(d, |cur| cur.min(d)));
+                }
+            }
+            if let Some(anchors) = ref_index.ref_vias_by_net.get(&ref_a) {
+                for &(pt, span) in anchors {
+                    if span_connects(span, fl, &ref_index.stack)
+                        && span_connects(span, tl, &ref_index.stack)
+                    {
+                        let d = distance(via_pos, pt);
+                        best = Some(best.map_or(d, |cur| cur.min(d)));
+                    }
+                }
+            }
+            best
+        }
+        (Some(ref_a), Some(ref_b)) => {
+            let key = ordered_net_pair(ref_a, ref_b);
+            ref_index
+                .bridging_decaps
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|&p| distance(via_pos, p))
+                .reduce(f64::min)
+        }
+        _ => None,
+    };
+
+    if nearest_mm.is_some_and(|d| d <= radius_mm) {
+        ViaReturnStatus::Stitched
+    } else {
+        ViaReturnStatus::Unstitched {
+            from_ref,
+            to_ref,
+            nearest_mm,
+        }
+    }
+}
+
+/// Reusable per-class return-path audit over all routed tracks and signal vias
+/// in `project`, shared by DRC telemetry and `xtask route-grade`.
+pub fn audit_return_paths(
+    project: &Project,
+    classes: &BTreeMap<Id, SignalClass>,
+) -> ReturnPathAudit {
+    let mut net_counts_by_class: BTreeMap<SignalClass, usize> = BTreeMap::new();
+    let mut track_nets: BTreeSet<Id> = BTreeSet::new();
+    for t in &project.tracks {
+        track_nets.insert(t.net);
+    }
+    for net in &*project.nets {
+        if net.terminals.len() >= 2 || track_nets.contains(&net.id) {
+            let sc = classes
+                .get(&net.id)
+                .copied()
+                .unwrap_or(SignalClass::SlowDigital);
+            *net_counts_by_class.entry(sc).or_default() += 1;
+        }
+    }
+
+    let ref_index = ReferencePlaneIndex::of(project);
+    let graph = CopperGraph::of(project);
+
+    let default_fill_clear = project
+        .fills
+        .iter()
+        .filter_map(|f| f.settings.clearance)
+        .fold(0.25_f64, f64::max)
+        .min(0.45);
+    let mut antipad_discs: Vec<(Point, f64)> = Vec::new();
+    for via in &project.vias {
+        antipad_discs.push((
+            via.position,
+            (via.diameter * 0.5 + default_fill_clear + 0.18).min(1.15),
+        ));
+    }
+    for pad in graph.pads() {
+        if pad.through {
+            let r = 0.5 * pad.size[0].max(pad.size[1]);
+            if r <= 0.90 {
+                antipad_discs.push((pad.position, (r + default_fill_clear + 0.18).min(1.25)));
+            }
+        }
+    }
+
+    let mut pads_by_net: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+    for pad in graph.pads() {
+        pads_by_net.entry(pad.net).or_default().push(pad);
+    }
+    let mut vias_by_net: BTreeMap<Id, Vec<(Point, f64)>> = BTreeMap::new();
+    for via in &project.vias {
+        vias_by_net
+            .entry(via.net)
+            .or_default()
+            .push((via.position, via.diameter * 0.5));
+    }
+    let mut tracks_by_net: BTreeMap<Id, Vec<&Track>> = BTreeMap::new();
+    for track in &project.tracks {
+        tracks_by_net.entry(track.net).or_default().push(track);
+    }
+
+    let mut ref_gap_crossings_by_class: BTreeMap<SignalClass, RefGapClassMetrics> = BTreeMap::new();
+    let mut ref_split_crossings_by_class: BTreeMap<SignalClass, usize> = BTreeMap::new();
+    let mut unstitched_ref_changes_by_class: BTreeMap<SignalClass, RefChangeClassMetrics> =
+        BTreeMap::new();
+
+    // 1. Track gap and split crossings per signal class.
+    for track in &project.tracks {
+        let sc = classes
+            .get(&track.net)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
+        if sc == SignalClass::PowerGround {
+            continue;
+        }
+        if !ref_index.has_adjacent_computed_plane(track.layer) {
+            continue;
+        }
+        let net_pads = pads_by_net
+            .get(&track.net)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (trim_a, trim_b) = pad_entry_trims(
+            track,
+            net_pads,
+            vias_by_net
+                .get(&track.net)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        );
+        let mut relief_discs = antipad_discs.clone();
+        for pad in net_pads {
+            if pad.on(track.layer) {
+                let r = 0.5 * pad.size[0].max(pad.size[1]);
+                relief_discs.push((pad.position, r + 0.45));
+            }
+        }
+        match ref_index.check_segment_with_exclusions(
+            track.layer,
+            track.start,
+            track.end,
+            trim_a,
+            trim_b,
+            MIN_GAP_REPORT_MM,
+            &relief_discs,
+        ) {
+            ReturnPathStatus::Split { .. } => {
+                *ref_split_crossings_by_class.entry(sc).or_default() += 1;
+            }
+            ReturnPathStatus::Gap { uncovered_mm, .. } => {
+                let m = ref_gap_crossings_by_class.entry(sc).or_default();
+                m.count += 1;
+                m.total_uncovered_mm += uncovered_mm;
+                m.max_uncovered_mm = m.max_uncovered_mm.max(uncovered_mm);
+            }
+            ReturnPathStatus::Continuous { .. } | ReturnPathStatus::NoAdjacentPlane => {}
+        }
+    }
+
+    // 2. Layer-change via reference-plane transitions per signal class.
+    for via in &project.vias {
+        let sc = classes
+            .get(&via.net)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
+        if sc == SignalClass::PowerGround {
+            continue;
+        }
+        let Some(net_tracks) = tracks_by_net.get(&via.net) else {
+            continue;
+        };
+        let reach = via.diameter * 0.5 + 0.15;
+        let mut touched_layers: Vec<CopperLayer> = Vec::new();
+        for t in net_tracks {
+            if (distance(via.position, t.start) <= reach || distance(via.position, t.end) <= reach)
+                && !touched_layers.contains(&t.layer)
+            {
+                touched_layers.push(t.layer);
+            }
+        }
+        if touched_layers.len() < 2 {
+            continue;
+        }
+        touched_layers.sort();
+        let radius = sc.stitch_radius_mm().unwrap_or(3.0);
+        // Check each distinct transition pair from the first connected layer.
+        let from_layer = touched_layers[0];
+        for &to_layer in &touched_layers[1..] {
+            match check_via_return_stitching(
+                project,
+                &ref_index,
+                via.position,
+                from_layer,
+                to_layer,
+                radius,
+            ) {
+                ViaReturnStatus::SameReference => {}
+                ViaReturnStatus::Stitched => {
+                    unstitched_ref_changes_by_class
+                        .entry(sc)
+                        .or_default()
+                        .total_ref_changes += 1;
+                }
+                ViaReturnStatus::Unstitched { .. } => {
+                    let m = unstitched_ref_changes_by_class.entry(sc).or_default();
+                    m.total_ref_changes += 1;
+                    m.unstitched_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut weighted_return_path_penalty = 0.0_f64;
+    for sc in SignalClass::ALL {
+        let w = sc.return_path_weight();
+        if w <= 0.0 {
+            continue;
+        }
+        let gap_mm = ref_gap_crossings_by_class
+            .get(&sc)
+            .map_or(0.0, |m| m.total_uncovered_mm);
+        let splits = ref_split_crossings_by_class.get(&sc).copied().unwrap_or(0) as f64;
+        let unstitched = unstitched_ref_changes_by_class
+            .get(&sc)
+            .map_or(0, |m| m.unstitched_count) as f64;
+        weighted_return_path_penalty += w * (gap_mm + 5.0 * splits + 3.0 * unstitched);
+    }
+
+    ReturnPathAudit {
+        net_counts_by_class,
+        ref_gap_crossings_by_class,
+        ref_split_crossings_by_class,
+        unstitched_ref_changes_by_class,
+        weighted_return_path_penalty,
+    }
+}
+
 fn lerp(a: Point, b: Point, t: f64) -> Point {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
@@ -760,5 +1382,289 @@ mod tests {
             clean.is_empty(),
             "expected 0 findings over solid plane, got: {clean:?}"
         );
+    }
+
+    #[test]
+    fn primary_reference_ranks_gnd_and_thinner_dielectric_first()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        // 6-layer stackup: Top, In1 (+3V3), In2 (signal), In3 (GND), In4 (GND), Bottom
+        let mut stack6 = Stackup::preset(6)?;
+        // Make dielectric(1) between In1 and In2 thinner than dielectric(2) between In2 and In3,
+        // yet In3 is GND so GND still ranks ahead of supply In1; then test equal-GND layers by dielectric!
+        stack6.copper[1].plane = true;
+        stack6.copper[3].plane = true;
+        stack6.copper[4].plane = true;
+        stack6.dielectrics[1].thickness_mm = 0.10;
+        stack6.dielectrics[2].thickness_mm = 0.25;
+        p.stackup = stack6;
+
+        // Net 1 = GND, Net 3 = +3V3
+        if let Some(n1) = p.nets.iter_mut().find(|n| n.id == 1) {
+            n1.name = "GND".into();
+        }
+        if let Some(n3) = p.nets.iter_mut().find(|n| n.id == 3) {
+            n3.name = "+3V3".into();
+        } else {
+            p.nets.push(crate::model::Net {
+                id: 3,
+                name: "+3V3".into(),
+                terminals: Vec::new(),
+            });
+        }
+
+        let make_fill = |id: Id, net: Id, layer: CopperLayer| {
+            let mut f = Fill::from_spec(
+                id,
+                FillSpec {
+                    name: format!("F{id}"),
+                    net: Some(net),
+                    layer,
+                    region: FillRegion::Drawn,
+                    outline: rect_outline(0.0, 0.0, 40.0, 40.0),
+                    priority: 0,
+                    settings: Default::default(),
+                },
+            );
+            f.computed = Some(FilledCopper {
+                key: format!("k{id}"),
+                regions: vec![FilledRegion {
+                    outer: rect_ring(0.0, 0.0, 40.0, 40.0),
+                    holes: Vec::new(),
+                }],
+                removed_islands: 0,
+                removed_spokes: Vec::new(),
+            });
+            f
+        };
+        *p.fills = vec![
+            make_fill(9101, 3, CopperLayer::Inner(1)), // +3V3
+            make_fill(9102, 1, CopperLayer::Inner(3)), // GND
+        ];
+        let idx = ReferencePlaneIndex::of(&p);
+        assert_eq!(
+            idx.primary_reference_at(CopperLayer::Inner(2), [20.0, 20.0]),
+            Some((CopperLayer::Inner(3), Some(1))),
+            "GND plane on In3 must rank ahead of supply plane on In1"
+        );
+
+        // Now make In1 ALSO GND with thinner dielectric (0.10 mm < 0.25 mm) -> In1 wins!
+        p.fills[0].net = Some(1);
+        let idx2 = ReferencePlaneIndex::of(&p);
+        assert_eq!(
+            idx2.primary_reference_at(CopperLayer::Inner(2), [20.0, 20.0]),
+            Some((CopperLayer::Inner(1), Some(1))),
+            "Among two GND planes, thinner dielectric (In1) must rank first"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_via_return_stitching_handles_same_ref_stitched_decap_and_unstitched()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.stackup = Stackup::preset(4)?;
+        p.tracks.clear();
+        p.vias.clear();
+
+        // Ensure nets 1 (GND), 2 (SIG), 3 (+3V3) exist.
+        if let Some(n1) = p.nets.iter_mut().find(|n| n.id == 1) {
+            n1.name = "GND".into();
+        }
+        if !p.nets.iter().any(|n| n.id == 3) {
+            p.nets.push(crate::model::Net {
+                id: 3,
+                name: "+3V3".into(),
+                terminals: Vec::new(),
+            });
+        } else if let Some(n3) = p.nets.iter_mut().find(|n| n.id == 3) {
+            n3.name = "+3V3".into();
+        }
+
+        let make_fill = |id: Id, net: Id, layer: CopperLayer| {
+            let mut f = Fill::from_spec(
+                id,
+                FillSpec {
+                    name: format!("F{id}"),
+                    net: Some(net),
+                    layer,
+                    region: FillRegion::Drawn,
+                    outline: rect_outline(0.0, 0.0, 40.0, 40.0),
+                    priority: 0,
+                    settings: Default::default(),
+                },
+            );
+            f.computed = Some(FilledCopper {
+                key: format!("k{id}"),
+                regions: vec![FilledRegion {
+                    outer: rect_ring(0.0, 0.0, 40.0, 40.0),
+                    holes: Vec::new(),
+                }],
+                removed_islands: 0,
+                removed_spokes: Vec::new(),
+            });
+            f
+        };
+
+        // Case 1: In1 = GND, In2 = GND. Top -> Bottom changes plane layer In1 -> In2 (same net GND).
+        *p.fills = vec![
+            make_fill(9201, 1, CopperLayer::Inner(1)),
+            make_fill(9202, 1, CopperLayer::Inner(2)),
+        ];
+        let idx_gnd = ReferencePlaneIndex::of(&p);
+        assert_eq!(
+            check_via_return_stitching(
+                &p,
+                &idx_gnd,
+                [20.0, 20.0],
+                CopperLayer::Top,
+                CopperLayer::Top,
+                2.0
+            ),
+            ViaReturnStatus::SameReference
+        );
+        // No GND stitch via nearby -> Unstitched!
+        assert!(matches!(
+            check_via_return_stitching(
+                &p,
+                &idx_gnd,
+                [20.0, 20.0],
+                CopperLayer::Top,
+                CopperLayer::Bottom,
+                2.0
+            ),
+            ViaReturnStatus::Unstitched { .. }
+        ));
+        // Add a GND stitch via 1.2 mm away -> Stitched!
+        p.vias.push(crate::model::Via {
+            id: 9301,
+            net: 1,
+            position: [21.2, 20.0],
+            drill: 0.3,
+            diameter: 0.6,
+            span: ViaSpan::Through,
+            tented: true,
+            fill: Default::default(),
+            locked: false,
+        });
+        assert_eq!(
+            check_via_return_stitching(
+                &p,
+                &idx_gnd,
+                [20.0, 20.0],
+                CopperLayer::Top,
+                CopperLayer::Bottom,
+                2.0
+            ),
+            ViaReturnStatus::Stitched
+        );
+
+        // Case 2: In1 = GND (1), In2 = +3V3 (3). Need bridging decoupling capacitor within 2.0 mm.
+        *p.fills = vec![
+            make_fill(9203, 1, CopperLayer::Inner(1)),
+            make_fill(9204, 3, CopperLayer::Inner(2)),
+        ];
+        // Repurpose first 2-pad instance as C1 bridging nets 1 and 3 at [20.5, 20.0].
+        if let Some(inst0) = p.instances.first_mut() {
+            inst0.designator = "C1".into();
+            let inst_id = inst0.id;
+            if let Some(pl) = p.placements.iter_mut().find(|pl| pl.instance == inst_id) {
+                pl.position = [20.5, 20.0];
+            }
+            for net in p.nets.iter_mut() {
+                net.terminals.retain(|ep| ep.instance != inst_id);
+            }
+            if let Some(n1) = p.nets.iter_mut().find(|n| n.id == 1) {
+                n1.terminals.push(crate::ids::Endpoint {
+                    instance: inst_id,
+                    terminal: crate::ids::TerminalId(1),
+                });
+            }
+            if let Some(n3) = p.nets.iter_mut().find(|n| n.id == 3) {
+                n3.terminals.push(crate::ids::Endpoint {
+                    instance: inst_id,
+                    terminal: crate::ids::TerminalId(2),
+                });
+            }
+        }
+        let idx_split = ReferencePlaneIndex::of(&p);
+        assert_eq!(
+            check_via_return_stitching(
+                &p,
+                &idx_split,
+                [20.0, 20.0],
+                CopperLayer::Top,
+                CopperLayer::Bottom,
+                2.0
+            ),
+            ViaReturnStatus::Stitched,
+            "nearby 2-pad decoupling cap bridging GND and +3V3 must stitch the ref change"
+        );
+        // Far away from C1 -> Unstitched!
+        assert!(matches!(
+            check_via_return_stitching(
+                &p,
+                &idx_split,
+                [5.0, 5.0],
+                CopperLayer::Top,
+                CopperLayer::Bottom,
+                2.0
+            ),
+            ViaReturnStatus::Unstitched { .. }
+        ));
+
+        // Case 3: audit_return_paths weights RF/HighSpeedDiff much heavier than SlowDigital.
+        p.vias.clear();
+        p.tracks.push(Track {
+            id: 9401,
+            net: 2,
+            start: [2.0, 5.0],
+            end: [5.0, 5.0],
+            width: 0.2,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 9402,
+            net: 2,
+            start: [5.0, 5.0],
+            end: [8.0, 5.0],
+            width: 0.2,
+            layer: CopperLayer::Bottom,
+            locked: false,
+        });
+        p.vias.push(crate::model::Via {
+            id: 9403,
+            net: 2,
+            position: [5.0, 5.0],
+            drill: 0.3,
+            diameter: 0.6,
+            span: ViaSpan::Through,
+            tented: true,
+            fill: Default::default(),
+            locked: false,
+        });
+        let mut classes_slow = BTreeMap::new();
+        classes_slow.insert(2, SignalClass::SlowDigital);
+        let mut classes_rf = BTreeMap::new();
+        classes_rf.insert(2, SignalClass::Rf);
+        let audit_slow = audit_return_paths(&p, &classes_slow);
+        let audit_rf = audit_return_paths(&p, &classes_rf);
+        assert_eq!(
+            audit_rf
+                .unstitched_ref_changes_by_class
+                .get(&SignalClass::Rf)
+                .map(|m| (m.total_ref_changes, m.unstitched_count)),
+            Some((1, 1))
+        );
+        assert!(
+            audit_rf.weighted_return_path_penalty > audit_slow.weighted_return_path_penalty * 20.0,
+            "RF penalty ({}) must far exceed SlowDigital ({})",
+            audit_rf.weighted_return_path_penalty,
+            audit_slow.weighted_return_path_penalty
+        );
+        Ok(())
     }
 }

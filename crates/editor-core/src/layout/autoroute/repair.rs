@@ -726,6 +726,8 @@ fn generate_top_k_corridors(
             allow_non_through_vias: false,
             needs_unbroken_reference,
             plane_split_penalty: profile.plane_split_penalty_mm,
+            signal_class: crate::layout::signal_class::classify_net_signal_class(project, wn.net),
+            relax_reference_hard_ban: false,
         };
         let outcome = topo::find_path(
             space,

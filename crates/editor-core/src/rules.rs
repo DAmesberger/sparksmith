@@ -47,6 +47,7 @@ pub use netclass::{
     NetClassAssignment, NetClassId, NetClassPattern, NetClassSpec, NetProfileOverride,
     glob_matches,
 };
+pub use signal::{RoutingStage, SignalClass};
 
 /// A fab profile as a request names it: by id, or the whole profile.
 /// `fabrication.preflight` checks under one, `rules.set_fab_profile` and

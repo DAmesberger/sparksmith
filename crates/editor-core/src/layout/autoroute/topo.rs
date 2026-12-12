@@ -11,6 +11,7 @@ use crate::layout::limits::BoardRules;
 use crate::layout::return_path::ReferencePlaneIndex;
 use crate::layout::route_space::{LayerSpace, RouteSpace, SpaceObstacle, SpacePortal};
 use crate::model::CopperLayer;
+use crate::rules::signal::SignalClass;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -93,11 +94,19 @@ pub struct TopoParams {
     /// through vias.
     pub allow_non_through_vias: bool,
     /// When true, portals crossing a reference-plane split or gap are refused
-    /// as hard constraints; otherwise plane splits incur `plane_split_penalty`.
+    /// as hard constraints; otherwise plane splits/gaps are scaled by `signal_class`.
     pub needs_unbroken_reference: bool,
     /// Soft cost penalty (mm) added when crossing an adjacent reference-plane
-    /// split while `needs_unbroken_reference` is false.
+    /// split (base weight scaled by `signal_class`).
     pub plane_split_penalty: f64,
+    /// Electrical signal class controlling speed-scaled reference-plane gap/split
+    /// penalties and layer-change return-stitching via preferences.
+    pub signal_class: SignalClass,
+    /// When true, relaxes the implicit `Rf` / `HighSpeedDiff` hard ban on plane
+    /// splits/gaps to a steep `2.0x plane_split_penalty` soft fallback (used only
+    /// on last-resort retry when an explicit `needs_unbroken_reference` rule is
+    /// not forcing a hard ban).
+    pub relax_reference_hard_ban: bool,
 }
 
 impl TopoParams {
@@ -208,18 +217,34 @@ impl PortalPricing {
     }
 }
 
+/// Precomputed reference-plane transition info for one candidate via site and
+/// `(from_layer, to_layer)` pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViaSiteRefInfo {
+    /// Primary adjacent reference plane is unchanged across this transition.
+    SameReference,
+    /// Primary adjacent reference plane changes; records nearest existing
+    /// stitching via / PTH / bridging decoupling capacitor distance, mm.
+    Changed { nearest_stitch_mm: Option<f64> },
+}
+
 /// Precomputed lookup of candidate via sites per `(layer_idx, region_id)` and
 /// adjacent reference-plane split/gap flags per `(layer_idx, portal_id)`.
 #[derive(Clone, Debug, Default)]
 pub struct SpaceGraphAux {
     /// For each layer index in `RouteSpace::layers`, map `region_id -> via_site indices`.
     pub region_vias: Vec<Vec<Vec<usize>>>,
+    /// True when `RouteSpace::layers[layer_idx]` has an adjacent computed reference plane.
+    pub layer_has_adj_plane: Vec<bool>,
     /// True when crossing portal `(layer_idx, portal_id)` traverses an adjacent
     /// reference-plane split (two distinct reference nets).
     pub portal_split: Vec<Vec<bool>>,
     /// True when crossing portal `(layer_idx, portal_id)` traverses an adjacent
     /// reference-plane gap (no adjacent plane copper).
     pub portal_gap: Vec<Vec<bool>>,
+    /// Per `via_site` index: `(from_layer, to_layer) -> ViaSiteRefInfo` for
+    /// layer transitions whose primary adjacent reference plane changes.
+    pub via_ref_changes: Vec<BTreeMap<(CopperLayer, CopperLayer), ViaSiteRefInfo>>,
 }
 
 impl SpaceGraphAux {
@@ -242,21 +267,29 @@ impl SpaceGraphAux {
         }
         Self {
             region_vias,
+            layer_has_adj_plane: Vec::new(),
             portal_split: Vec::new(),
             portal_gap: Vec::new(),
+            via_ref_changes: Vec::new(),
         }
     }
 
     /// Build `SpaceGraphAux` with precomputed adjacent reference-plane split and
-    /// gap coverage for every portal edge.
+    /// gap coverage for every portal edge and return-stitching proximity for
+    /// every candidate via site.
     pub fn with_reference_planes(space: &RouteSpace, ref_index: &ReferencePlaneIndex) -> Self {
         let mut aux = Self::of(space);
+        let mut layer_has_adj_plane = Vec::with_capacity(space.layers.len());
         let mut portal_split = Vec::with_capacity(space.layers.len());
         let mut portal_gap = Vec::with_capacity(space.layers.len());
+        let mut any_adj_plane = false;
         for ls in &space.layers {
+            let has_adj = ref_index.has_adjacent_computed_plane(ls.layer);
+            layer_has_adj_plane.push(has_adj);
+            any_adj_plane |= has_adj;
             let mut splits = vec![false; ls.portals.len()];
             let mut gaps = vec![false; ls.portals.len()];
-            if ref_index.has_adjacent_computed_plane(ls.layer) {
+            if has_adj {
                 for (pid, p) in ls.portals.iter().enumerate() {
                     if p.is_constraint {
                         continue;
@@ -281,9 +314,59 @@ impl SpaceGraphAux {
             portal_split.push(splits);
             portal_gap.push(gaps);
         }
+        let via_ref_changes = if any_adj_plane {
+            space
+                .via_sites
+                .iter()
+                .map(|site| {
+                    let mut map = BTreeMap::new();
+                    let layers: Vec<CopperLayer> = site.region_by_layer.keys().copied().collect();
+                    for &from_l in &layers {
+                        for &to_l in &layers {
+                            if from_l == to_l {
+                                continue;
+                            }
+                            if let Some(nearest_stitch_mm) = ref_index
+                                .via_site_ref_change_nearest_stitch_mm(site.position, from_l, to_l)
+                            {
+                                map.insert(
+                                    (from_l, to_l),
+                                    ViaSiteRefInfo::Changed { nearest_stitch_mm },
+                                );
+                            }
+                        }
+                    }
+                    map
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        aux.layer_has_adj_plane = layer_has_adj_plane;
         aux.portal_split = portal_split;
         aux.portal_gap = portal_gap;
+        aux.via_ref_changes = via_ref_changes;
         aux
+    }
+
+    pub fn layer_has_adjacent_plane(&self, layer_idx: usize) -> bool {
+        self.layer_has_adj_plane
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn via_site_ref_info(
+        &self,
+        via_idx: usize,
+        from_layer: CopperLayer,
+        to_layer: CopperLayer,
+    ) -> ViaSiteRefInfo {
+        self.via_ref_changes
+            .get(via_idx)
+            .and_then(|m| m.get(&(from_layer, to_layer)))
+            .copied()
+            .unwrap_or(ViaSiteRefInfo::SameReference)
     }
 
     pub fn portal_crosses_split(&self, layer_idx: usize, portal_id: u32) -> bool {
@@ -589,6 +672,84 @@ enum ParentEdge {
     Start,
     Portal { prev: NodeKey, portal: u32 },
     Via { prev: NodeKey, via_idx: usize },
+}
+
+/// Speed-scaled reference-plane split and gap portal penalty (mm).
+///
+/// - `Rf` / `HighSpeedDiff`: hard-banned normally; on last-resort fallback,
+///   incurs `plane_split_penalty * 2.0` for either split or gap.
+/// - `FastDigitalClock`: `1.0x` on split, `0.65x` on gap.
+/// - `SensitiveAnalog`: `0.8x` on split, `0.5x` on gap.
+/// - `SlowDigital` / `PowerGround`: `0.0` on gap, minimal `1.5 mm` split tie-breaker.
+pub(crate) fn ref_portal_penalty(
+    signal_class: SignalClass,
+    crosses_split: bool,
+    over_gap: bool,
+    plane_split_penalty: f64,
+) -> f64 {
+    if !crosses_split && !over_gap {
+        return 0.0;
+    }
+    let base = if plane_split_penalty.is_finite() {
+        plane_split_penalty.max(0.0)
+    } else {
+        0.0
+    };
+    match signal_class {
+        SignalClass::Rf | SignalClass::HighSpeedDiff => base * 2.0,
+        SignalClass::FastDigitalClock => {
+            if crosses_split {
+                base
+            } else {
+                base * 0.65
+            }
+        }
+        SignalClass::SensitiveAnalog => {
+            if crosses_split {
+                base * 0.8
+            } else {
+                base * 0.5
+            }
+        }
+        SignalClass::SlowDigital | SignalClass::PowerGround => {
+            if crosses_split {
+                1.5
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Via-site return-path stitching cost adjustment `(via_cost_mult, surcharge_mm)`
+/// for high-speed / RF / fast-clock layer transitions.
+///
+/// When a layer transition changes primary reference plane:
+/// - Existing stitch via / PTH / bridging decoupling cap within `stitch_radius_mm`:
+///   `0.85x` via-cost discount, `0.0` surcharge.
+/// - No stitch anchor within `stitch_radius_mm`:
+///   `1.0x` via cost plus `+12.0 mm` (`Rf`/`HighSpeedDiff`) or `+6.0 mm` (`FastDigitalClock`).
+pub(crate) fn via_return_stitch_adjustment(
+    signal_class: SignalClass,
+    info: ViaSiteRefInfo,
+) -> (f64, f64) {
+    let surcharge = match signal_class {
+        SignalClass::Rf | SignalClass::HighSpeedDiff => 12.0,
+        SignalClass::FastDigitalClock => 6.0,
+        SignalClass::SensitiveAnalog | SignalClass::SlowDigital | SignalClass::PowerGround => {
+            return (1.0, 0.0);
+        }
+    };
+    let Some(radius) = signal_class.stitch_radius_mm() else {
+        return (1.0, 0.0);
+    };
+    match info {
+        ViaSiteRefInfo::SameReference => (1.0, 0.0),
+        ViaSiteRefInfo::Changed {
+            nearest_stitch_mm: Some(d),
+        } if d <= radius => (0.85, 0.0),
+        ViaSiteRefInfo::Changed { .. } => (1.0, surcharge),
+    }
 }
 
 /// Single-layer run (mm) below which a second via right after a first one
@@ -1020,7 +1181,15 @@ pub fn find_path(
             }
             let crosses_split = aux.portal_crosses_split(cur.layer_idx, pid);
             let over_gap = aux.portal_over_gap(cur.layer_idx, pid);
-            if params.needs_unbroken_reference && (crosses_split || over_gap) {
+            let has_adj_plane = aux.layer_has_adjacent_plane(cur.layer_idx);
+            let hard_ref_ban = params.needs_unbroken_reference
+                || (!params.relax_reference_hard_ban
+                    && has_adj_plane
+                    && matches!(
+                        params.signal_class,
+                        SignalClass::Rf | SignalClass::HighSpeedDiff
+                    ));
+            if hard_ref_ban && (crosses_split || over_gap) {
                 continue;
             }
             let (sa, sb) = portal_feasible_segment(ls, portal, rules, start, end, params);
@@ -1075,11 +1244,12 @@ pub fn find_path(
             } else {
                 1.0
             };
-            let split_pen = if crosses_split && params.plane_split_penalty.is_finite() {
-                params.plane_split_penalty.max(0.0)
-            } else {
-                0.0
-            };
+            let split_pen = ref_portal_penalty(
+                params.signal_class,
+                crosses_split,
+                over_gap,
+                params.plane_split_penalty,
+            );
             let neck_pen = if used_neck {
                 NECK_PORTAL_PENALTY_MM
             } else {
@@ -1153,7 +1323,15 @@ pub fn find_path(
                     if !region_traversable(target_ls, target_region, params) {
                         continue;
                     }
-                    let next_g = cur_g + step_to_via + params.via_cost * via_mult + via_congestion;
+                    let (stitch_mult, stitch_surcharge) = via_return_stitch_adjustment(
+                        params.signal_class,
+                        aux.via_site_ref_info(vi, ls.layer, target_layer),
+                    );
+                    let next_g = cur_g
+                        + step_to_via
+                        + params.via_cost * via_mult * stitch_mult
+                        + via_congestion
+                        + stitch_surcharge;
                     let next_key = NodeKey {
                         layer_idx: target_li,
                         region: target_region,
@@ -1470,6 +1648,8 @@ mod tests {
             allow_non_through_vias: false,
             needs_unbroken_reference: false,
             plane_split_penalty: 40.0,
+            signal_class: SignalClass::SlowDigital,
+            relax_reference_hard_ban: false,
         };
         // Long vertical run on open Top (even signal layer, H-preferred) toward
         // a target reachable on both Top and Bottom (e.g. TH pad): must stay on
@@ -1536,5 +1716,90 @@ mod tests {
         );
         assert!(p_med > 2.0 && p_med < p_short);
         assert_eq!(p_long, 0.0);
+    }
+
+    #[test]
+    fn speed_scaled_ref_portal_penalty_and_via_stitch_adjustment() {
+        let base = 40.0;
+        assert_eq!(ref_portal_penalty(SignalClass::Rf, true, false, base), 80.0);
+        assert_eq!(
+            ref_portal_penalty(SignalClass::HighSpeedDiff, false, true, base),
+            80.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::FastDigitalClock, true, false, base),
+            40.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::FastDigitalClock, false, true, base),
+            26.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::SensitiveAnalog, true, false, base),
+            32.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::SensitiveAnalog, false, true, base),
+            20.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::SlowDigital, true, false, base),
+            1.5
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::SlowDigital, false, true, base),
+            0.0
+        );
+        assert_eq!(
+            ref_portal_penalty(SignalClass::PowerGround, false, true, base),
+            0.0
+        );
+
+        // Via-site stitching discount & surcharge.
+        assert_eq!(
+            via_return_stitch_adjustment(
+                SignalClass::HighSpeedDiff,
+                ViaSiteRefInfo::Changed {
+                    nearest_stitch_mm: Some(1.5)
+                }
+            ),
+            (0.85, 0.0)
+        );
+        assert_eq!(
+            via_return_stitch_adjustment(
+                SignalClass::HighSpeedDiff,
+                ViaSiteRefInfo::Changed {
+                    nearest_stitch_mm: Some(3.5)
+                }
+            ),
+            (1.0, 12.0)
+        );
+        assert_eq!(
+            via_return_stitch_adjustment(
+                SignalClass::FastDigitalClock,
+                ViaSiteRefInfo::Changed {
+                    nearest_stitch_mm: Some(2.5)
+                }
+            ),
+            (0.85, 0.0)
+        );
+        assert_eq!(
+            via_return_stitch_adjustment(
+                SignalClass::FastDigitalClock,
+                ViaSiteRefInfo::Changed {
+                    nearest_stitch_mm: None
+                }
+            ),
+            (1.0, 6.0)
+        );
+        assert_eq!(
+            via_return_stitch_adjustment(
+                SignalClass::SlowDigital,
+                ViaSiteRefInfo::Changed {
+                    nearest_stitch_mm: None
+                }
+            ),
+            (1.0, 0.0)
+        );
     }
 }

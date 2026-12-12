@@ -26,6 +26,117 @@ pub const DIFF_IMPEDANCE_RANGE: std::ops::RangeInclusive<f64> = 20.0..=300.0;
 pub const TOLERANCE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=50.0;
 /// Longest target length and largest length tolerance, mm.
 pub const MAX_LENGTH_MM: f64 = 10_000.0;
+/// High-speed toggle/bit-rate threshold (10 MHz) used by both `layout::signal_class`
+/// and `plan::profiles`.
+pub const HIGH_SPEED_RATE_KHZ: u64 = 10_000;
+/// Fast rise/fall edge-time threshold (2 ns) used by both `layout::signal_class`
+/// and `plan::profiles`.
+pub const HIGH_SPEED_EDGE_PS: u32 = 2_000;
+
+/// Unified electrical signal classification used by return-path physics,
+/// the 5-stage monotonic autorouter, and `xtask route-grade`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalClass {
+    PowerGround,
+    Rf,
+    HighSpeedDiff,
+    FastDigitalClock,
+    SensitiveAnalog,
+    #[default]
+    SlowDigital,
+}
+
+/// Strictly ordered monotonic autorouter stage (`0..=3`).
+///
+/// Rip-up & reroute enforces `victim_stage >= target_stage` so a later stage
+/// never disturbs copper committed by an earlier stage.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStage {
+    Power = 0,
+    Escapes = 1,
+    Critical = 2,
+    Slow = 3,
+}
+
+impl SignalClass {
+    /// Every signal class in canonical priority order.
+    pub const ALL: [Self; 6] = [
+        Self::PowerGround,
+        Self::Rf,
+        Self::HighSpeedDiff,
+        Self::FastDigitalClock,
+        Self::SensitiveAnalog,
+        Self::SlowDigital,
+    ];
+
+    /// Snake-case display label matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerGround => "power_ground",
+            Self::Rf => "rf",
+            Self::HighSpeedDiff => "high_speed_diff",
+            Self::FastDigitalClock => "fast_digital_clock",
+            Self::SensitiveAnalog => "sensitive_analog",
+            Self::SlowDigital => "slow_digital",
+        }
+    }
+
+    /// Monotonic autorouter stage owning this signal class.
+    pub const fn routing_stage(self) -> RoutingStage {
+        match self {
+            Self::PowerGround => RoutingStage::Power,
+            Self::Rf | Self::HighSpeedDiff | Self::FastDigitalClock | Self::SensitiveAnalog => {
+                RoutingStage::Critical
+            }
+            Self::SlowDigital => RoutingStage::Slow,
+        }
+    }
+
+    /// True when this signal class belongs to Stage 3 (Critical Signals).
+    pub const fn is_critical(self) -> bool {
+        matches!(self.routing_stage(), RoutingStage::Critical)
+    }
+
+    /// Return-path discontinuity penalty weight for grading & prioritization.
+    pub const fn return_path_weight(self) -> f64 {
+        match self {
+            Self::Rf => 10.0,
+            Self::HighSpeedDiff => 8.0,
+            Self::FastDigitalClock => 4.0,
+            Self::SensitiveAnalog => 3.0,
+            Self::SlowDigital => 0.2,
+            Self::PowerGround => 0.0,
+        }
+    }
+
+    /// Maximum distance (mm) from a layer-change via to a reference-return
+    /// stitching via or bridging decoupling capacitor; `None` when stitching is
+    /// not required for this class.
+    pub const fn stitch_radius_mm(self) -> Option<f64> {
+        match self {
+            Self::Rf | Self::HighSpeedDiff => Some(2.0),
+            Self::FastDigitalClock | Self::SensitiveAnalog => Some(3.0),
+            Self::SlowDigital | Self::PowerGround => None,
+        }
+    }
+}
 
 /// What the checks take from the host rather than the document: values
 /// the user sets in Settings (`sparksmith_io::settings`) for limits a

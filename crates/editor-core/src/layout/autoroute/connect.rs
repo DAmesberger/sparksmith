@@ -1156,6 +1156,7 @@ pub(crate) fn connect_pad_pair_cached(
     let rules = BoardRules::of(work);
     let corridor_portals = resolve_corridor_portals(space, corridor);
     let (needs_unbroken_reference, _) = net_reference_requirement(work, net);
+    let signal_class = crate::layout::signal_class::classify_net_signal_class(work, net);
 
     let base_via_cost = pricing
         .via_cost_override
@@ -1184,6 +1185,8 @@ pub(crate) fn connect_pad_pair_cached(
         allow_non_through_vias: false,
         needs_unbroken_reference,
         plane_split_penalty: profile.plane_split_penalty_mm,
+        signal_class,
+        relax_reference_hard_ban: false,
     };
 
     let pad_a_obj = Some(ObjectRef::Pad {
@@ -1351,6 +1354,9 @@ pub(crate) fn connect_pad_pair_cached(
     // blocking object's portals or failed via site on each retry), plus direct
     // push-and-shove fallback and fine-pitch pad escape.
     for attempt in 0..5usize {
+        if attempt == 4 && !params.needs_unbroken_reference {
+            params.relax_reference_hard_ban = true;
+        }
         if attempt >= 1 && max_vias > 0 {
             // Preserve fast-lane via_cost (25.0 mm) across retries, and keep
             // general nets at >= 8.0 mm so small detours never trigger via rash.
@@ -4398,6 +4404,8 @@ fn connect_pair_endpoints_with_profile(
     let before_drc = drc_defect_counts(work);
     let before_pair_imp = pair_impedance_defects(work, pair);
     let (needs_unbroken_reference, _) = net_reference_requirement(work, pair.positive);
+    let pair_signal_class =
+        crate::layout::signal_class::classify_net_signal_class(work, pair.positive);
     let base_pair_via_cost = fresh_pricing
         .via_cost_override
         .unwrap_or(profile.pair_via_cost_mm)
@@ -4426,6 +4434,8 @@ fn connect_pair_endpoints_with_profile(
         allow_non_through_vias: false,
         needs_unbroken_reference,
         plane_split_penalty: profile.plane_split_penalty_mm,
+        signal_class: pair_signal_class,
+        relax_reference_hard_ban: false,
     };
 
     let mut last_reason = String::new();
@@ -4538,6 +4548,9 @@ fn connect_pair_endpoints_with_profile(
         params.banned_vias.clear();
         params.via_cost = base_pair_via_cost;
         for attempt in 0..4usize {
+            if attempt == 3 && !params.needs_unbroken_reference {
+                params.relax_reference_hard_ban = true;
+            }
             if attempt >= 2 && max_vias > 0 {
                 // Keep fast-lane/pair via cost high so pairs stay on their
                 // preferred layer unless truly blocked.
@@ -5650,6 +5663,8 @@ fn try_pair_normal_approach(
             .unwrap_or(def_prof.pair_via_cost_mm)
             .max(def_prof.pair_via_cost_mm);
         let (needs_unbroken_reference, _) = net_reference_requirement(work, pair.positive);
+        let pair_signal_class =
+            crate::layout::signal_class::classify_net_signal_class(work, pair.positive);
         let mut params = TopoParams {
             net: pair.positive,
             pair_nets: Some(nets),
@@ -5672,6 +5687,8 @@ fn try_pair_normal_approach(
             allow_non_through_vias: false,
             needs_unbroken_reference,
             plane_split_penalty: def_prof.plane_split_penalty_mm,
+            signal_class: pair_signal_class,
+            relax_reference_hard_ban: false,
         };
         for attempt in 0..3usize {
             if attempt >= 2 && max_vias > 0 {
@@ -5869,6 +5886,8 @@ fn try_pair_fine_pitch_escape(
                 .unwrap_or(def_prof.pair_via_cost_mm)
                 .max(def_prof.pair_via_cost_mm);
             let (needs_unbroken_reference, _) = net_reference_requirement(trial, pair.positive);
+            let pair_signal_class =
+                crate::layout::signal_class::classify_net_signal_class(trial, pair.positive);
             let mut params = TopoParams {
                 net: pair.positive,
                 pair_nets: Some(nets),
@@ -5891,6 +5910,8 @@ fn try_pair_fine_pitch_escape(
                 allow_non_through_vias: false,
                 needs_unbroken_reference,
                 plane_split_penalty: def_prof.plane_split_penalty_mm,
+                signal_class: pair_signal_class,
+                relax_reference_hard_ban: false,
             };
             for attempt in 0..3usize {
                 if attempt >= 2 && max_vias > 0 {
@@ -7196,6 +7217,7 @@ fn try_fine_pitch_escape(
                 .filter(|&l| other_pad.on(l))
                 .collect();
             let (needs_unbroken_reference, _) = net_reference_requirement(&trial, net);
+            let signal_class = crate::layout::signal_class::classify_net_signal_class(&trial, net);
             let params = TopoParams {
                 net,
                 pair_nets: None,
@@ -7222,6 +7244,8 @@ fn try_fine_pitch_escape(
                 allow_non_through_vias: false,
                 needs_unbroken_reference,
                 plane_split_penalty: profile.plane_split_penalty_mm,
+                signal_class,
+                relax_reference_hard_ban: false,
             };
             let end_obj = Some(ObjectRef::Pad {
                 instance: other_pad.instance,
@@ -7497,6 +7521,8 @@ fn try_fine_pitch_escape(
                     let aux = SpaceGraphAux::of(&space);
                     let rules = BoardRules::of(&trial);
                     let (needs_unbroken_reference, _) = net_reference_requirement(&trial, net);
+                    let signal_class =
+                        crate::layout::signal_class::classify_net_signal_class(&trial, net);
                     let dual_w = nw_a.min(nw_b);
                     let params = TopoParams {
                         net,
@@ -7524,6 +7550,8 @@ fn try_fine_pitch_escape(
                         allow_non_through_vias: false,
                         needs_unbroken_reference,
                         plane_split_penalty: profile.plane_split_penalty_mm,
+                        signal_class,
+                        relax_reference_hard_ban: false,
                     };
                     if let TopoOutcome::Found(tp) = topo::find_path(
                         &space,

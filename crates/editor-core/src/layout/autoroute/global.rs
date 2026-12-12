@@ -35,9 +35,10 @@ use crate::layout::limits::BoardRules;
 use crate::layout::return_path::{ReferencePlaneIndex, net_reference_requirement};
 use crate::layout::route_space::RouteSpace;
 use crate::layout::router::RouteMode;
+use crate::layout::signal_class::classify_all_nets;
 use crate::layout::{self, WorldPad, pair};
 use crate::model::{CopperLayer, Project};
-use crate::rules::signal::DiffPairId;
+use crate::rules::signal::{DiffPairId, SignalClass};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,6 +176,7 @@ pub struct GlobalTask {
     pub end_pad_obj: Option<ObjectRef>,
     pub priority: i32,
     pub tier: RoutingTier,
+    pub signal_class: SignalClass,
     pub is_pair: bool,
     pub params: TopoParams,
 }
@@ -457,6 +459,7 @@ pub fn solve_global_with_prior(
     let rules = BoardRules::of(project);
     let graph = CopperGraph::of(project);
     let net_tiers = classify_routing_tiers(project, guidance);
+    let signal_classes = classify_all_nets(project);
 
     let scope: Option<BTreeSet<Id>> = if brief.nets.is_empty() {
         None
@@ -501,6 +504,10 @@ pub fn solve_global_with_prior(
         let (_, diam) = project.rules.via_size(class).value;
         let planes = plane_layers_for(project, &[dp.positive, dp.negative]);
         let (needs_unbroken_reference, _) = net_reference_requirement(project, dp.positive);
+        let signal_class = signal_classes
+            .get(&dp.positive)
+            .copied()
+            .unwrap_or(SignalClass::HighSpeedDiff);
 
         for (start_pads, end_pads) in open_pair_instance_edges(project, dp) {
             let start = midpoint(start_pads[0].position, start_pads[1].position);
@@ -534,6 +541,7 @@ pub fn solve_global_with_prior(
                 end_pad_obj: None,
                 priority,
                 tier: RoutingTier::DiffPairOrFastLane,
+                signal_class,
                 is_pair: true,
                 params: TopoParams {
                     net: dp.positive,
@@ -557,6 +565,8 @@ pub fn solve_global_with_prior(
                     allow_non_through_vias: false,
                     needs_unbroken_reference,
                     plane_split_penalty: profile.plane_split_penalty_mm,
+                    signal_class,
+                    relax_reference_hard_ban: false,
                 },
             });
         }
@@ -603,6 +613,10 @@ pub fn solve_global_with_prior(
         let corridor_portals = resolve_corridor_portals(space, &corridor_names);
         let planes = plane_layers_for(project, &[net]);
         let (needs_unbroken_reference, _) = net_reference_requirement(project, net);
+        let signal_class = signal_classes
+            .get(&net)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
         let start_layers: Vec<CopperLayer> = allowed_layers
             .iter()
             .copied()
@@ -637,6 +651,7 @@ pub fn solve_global_with_prior(
             end_pad_obj,
             priority,
             tier,
+            signal_class,
             is_pair: false,
             params: TopoParams {
                 net,
@@ -660,6 +675,8 @@ pub fn solve_global_with_prior(
                 allow_non_through_vias: false,
                 needs_unbroken_reference,
                 plane_split_penalty: profile.plane_split_penalty_mm,
+                signal_class,
+                relax_reference_hard_ban: false,
             },
         });
     }
@@ -677,8 +694,11 @@ pub fn solve_global_with_prior(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            tb.is_pair
-                .cmp(&ta.is_pair)
+            ta.signal_class
+                .routing_stage()
+                .cmp(&tb.signal_class.routing_stage())
+                .then(tb.is_pair.cmp(&ta.is_pair))
+                .then(ta.signal_class.cmp(&tb.signal_class))
                 .then(ta.tier.cmp(&tb.tier))
                 .then(keys[b].cmp(&keys[a]))
                 .then(tb.priority.cmp(&ta.priority))
@@ -690,8 +710,11 @@ pub fn solve_global_with_prior(
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
             let tb = &tasks[b];
-            tb.is_pair
-                .cmp(&ta.is_pair)
+            ta.signal_class
+                .routing_stage()
+                .cmp(&tb.signal_class.routing_stage())
+                .then(tb.is_pair.cmp(&ta.is_pair))
+                .then(ta.signal_class.cmp(&tb.signal_class))
                 .then(ta.tier.cmp(&tb.tier))
                 .then(tb.priority.cmp(&ta.priority))
                 .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
@@ -979,7 +1002,7 @@ pub fn solve_global_with_prior(
                     allow_overuse,
                     via_multipliers: std::mem::take(&mut task_via_multipliers[tid]),
                 };
-                let outcome = topo::find_path(
+                let mut outcome = topo::find_path(
                     space,
                     aux,
                     &rules,
@@ -992,6 +1015,29 @@ pub fn solve_global_with_prior(
                     &task.params,
                     &pricing,
                 );
+                if matches!(outcome, TopoOutcome::Blocked { .. })
+                    && !task.params.needs_unbroken_reference
+                    && matches!(
+                        task.params.signal_class,
+                        SignalClass::Rf | SignalClass::HighSpeedDiff
+                    )
+                {
+                    let mut relaxed = task.params.clone();
+                    relaxed.relax_reference_hard_ban = true;
+                    outcome = topo::find_path(
+                        space,
+                        aux,
+                        &rules,
+                        task.start,
+                        &task.start_layers,
+                        task.start_pad_obj,
+                        task.end,
+                        &task.end_layers,
+                        task.end_pad_obj,
+                        &relaxed,
+                        &pricing,
+                    );
+                }
                 demand.portal_penalties = pricing.penalties;
                 demand.via_penalties = pricing.via_pricing.penalties;
                 task_multipliers[tid] = pricing.multipliers;

@@ -41,6 +41,10 @@ use sparksmith_core::layout::autoroute::profile::RoutingProfile;
 use sparksmith_core::layout::autoroute::synth::apply_plan_to_clone;
 use sparksmith_core::layout::connectivity::CopperGraph;
 use sparksmith_core::layout::fill::{FILL_CHORD_MM, FillCache, compute_stale};
+use sparksmith_core::layout::return_path::{
+    RefChangeClassMetrics, RefGapClassMetrics, audit_return_paths,
+};
+use sparksmith_core::layout::signal_class::classify_all_nets;
 use sparksmith_core::layout::{
     BoardDrawing, CheckSettings, PlacedGraphic, PlacedItem, PlacedPad, WorldPad, placed_graphics,
     placed_pads,
@@ -48,6 +52,7 @@ use sparksmith_core::layout::{
 use sparksmith_core::library::Drafts;
 use sparksmith_core::model::fill::FillRegion;
 use sparksmith_core::model::{CopperLayer, Project, Track, Via};
+use sparksmith_core::rules::signal::SignalClass;
 use sparksmith_route_infer::{HotSwapPriorBackend, resolve_model_dir};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -161,11 +166,11 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                 i += 1;
                 let v: u8 = args
                     .get(i)
-                    .ok_or("--prior-waves requires 1 or 2")?
+                    .ok_or("--prior-waves requires 1, 2, or 3")?
                     .parse()
                     .map_err(|e| format!("--prior-waves: {e}"))?;
-                if !(1..=2).contains(&v) {
-                    return Err("--prior-waves must be 1 or 2".into());
+                if !(1..=3).contains(&v) {
+                    return Err("--prior-waves must be 1, 2, or 3".into());
                 }
                 prior.waves = Some(v);
             }
@@ -621,11 +626,19 @@ pub struct RouteGradeReport {
     pub diff_pair_skew_violations: usize,
     pub diff_pair_gap_violations: usize,
 
-    // Power & Plane Integrity
+    // Power & Plane Integrity (plane_signal_cut_* is informational telemetry only)
     pub plane_net_pads: usize,
     pub power_plane_short_stitch_pct: f64,
     pub plane_signal_cut_segments: usize,
     pub plane_signal_cut_mm: f64,
+
+    // Signal-Class-Weighted Return-Path Integrity
+    pub class_source: String,
+    pub net_counts_by_class: BTreeMap<SignalClass, usize>,
+    pub ref_gap_crossings_by_class: BTreeMap<SignalClass, RefGapClassMetrics>,
+    pub ref_split_crossings_by_class: BTreeMap<SignalClass, usize>,
+    pub unstitched_ref_changes_by_class: BTreeMap<SignalClass, RefChangeClassMetrics>,
+    pub weighted_return_path_penalty: f64,
 
     // Worst offenders (used by Tier 2 zoom panels & diagnostics)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -765,6 +778,20 @@ pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
     let (detour_ratio_p50, detour_ratio_p95, detour_ratio_max, worst_detour_net, worst_via_net) =
         compute_detour_metrics(project, &pads_by_net, &plane_nets);
 
+    // 9b. Signal-class-weighted return-path audit (after final pour refill)
+    let (signal_classes, class_source) = resolve_grade_signal_classes(project);
+    let return_audit = audit_return_paths(project, &signal_classes);
+    let ref_gap_crossings_by_class: BTreeMap<SignalClass, RefGapClassMetrics> = return_audit
+        .ref_gap_crossings_by_class
+        .into_iter()
+        .map(|(k, mut m)| {
+            m.total_uncovered_mm = round2(m.total_uncovered_mm);
+            m.max_uncovered_mm = round2(m.max_uncovered_mm);
+            (k, m)
+        })
+        .collect();
+    let weighted_return_path_penalty = round2(return_audit.weighted_return_path_penalty);
+
     // 10. Hard-fail gate
     let mut fail_reasons = Vec::new();
     if drc_errors > 0 {
@@ -840,6 +867,12 @@ pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
         power_plane_short_stitch_pct: round2(power_plane_short_stitch_pct),
         plane_signal_cut_segments,
         plane_signal_cut_mm: round2(plane_signal_cut_mm),
+        class_source: class_source.to_owned(),
+        net_counts_by_class: return_audit.net_counts_by_class,
+        ref_gap_crossings_by_class,
+        ref_split_crossings_by_class: return_audit.ref_split_crossings_by_class,
+        unstitched_ref_changes_by_class: return_audit.unstitched_ref_changes_by_class,
+        weighted_return_path_penalty,
         worst_detour_net,
         worst_via_net,
     };
@@ -3027,7 +3060,7 @@ fn print_report(r: &RouteGradeReport, import_note: Option<&str>) {
         r.dangling_stubs
     );
     println!(
-        "  High-speed/Planes: diff_pairs={} (uncoupled={}, skew={}, gap={}) | plane_stitch={:.1}% ({} pads) | inner_plane_cuts={} ({:.1} mm)",
+        "  High-speed/Planes: diff_pairs={} (uncoupled={}, skew={}, gap={}) | plane_stitch={:.1}% ({} pads) | inner_plane_cuts[info]={} ({:.1} mm)",
         r.diff_pair_count,
         r.diff_pair_uncoupled_violations,
         r.diff_pair_skew_violations,
@@ -3037,6 +3070,356 @@ fn print_report(r: &RouteGradeReport, import_note: Option<&str>) {
         r.plane_signal_cut_segments,
         r.plane_signal_cut_mm
     );
+    println!(
+        "  Return-path ({}): weighted_penalty={:.2} | classes=[{}] | gaps=[{}] | splits=[{}] | unstitched_vias=[{}]",
+        r.class_source,
+        r.weighted_return_path_penalty,
+        format_class_counts(&r.net_counts_by_class),
+        format_gap_by_class(&r.ref_gap_crossings_by_class),
+        format_class_counts(&r.ref_split_crossings_by_class),
+        format_ref_changes_by_class(&r.unstitched_ref_changes_by_class),
+    );
+}
+
+fn format_class_counts(map: &BTreeMap<SignalClass, usize>) -> String {
+    if map.is_empty() {
+        return "none".into();
+    }
+    map.iter()
+        .map(|(sc, n)| format!("{}={n}", sc.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_gap_by_class(map: &BTreeMap<SignalClass, RefGapClassMetrics>) -> String {
+    if map.is_empty() {
+        return "none".into();
+    }
+    map.iter()
+        .map(|(sc, m)| format!("{}={}({:.1}mm)", sc.as_str(), m.count, m.total_uncovered_mm))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_ref_changes_by_class(map: &BTreeMap<SignalClass, RefChangeClassMetrics>) -> String {
+    if map.is_empty() {
+        return "none".into();
+    }
+    map.iter()
+        .map(|(sc, m)| {
+            format!(
+                "{}={}/{}",
+                sc.as_str(),
+                m.unstitched_count,
+                m.total_ref_changes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn critical_ref_summary(r: &RouteGradeReport) -> (usize, usize, usize) {
+    let mut gaps = 0usize;
+    let mut splits = 0usize;
+    let mut unstitched = 0usize;
+    for sc in [
+        SignalClass::Rf,
+        SignalClass::HighSpeedDiff,
+        SignalClass::FastDigitalClock,
+        SignalClass::SensitiveAnalog,
+    ] {
+        gaps += r.ref_gap_crossings_by_class.get(&sc).map_or(0, |m| m.count);
+        splits += r
+            .ref_split_crossings_by_class
+            .get(&sc)
+            .copied()
+            .unwrap_or(0);
+        unstitched += r
+            .unstitched_ref_changes_by_class
+            .get(&sc)
+            .map_or(0, |m| m.unstitched_count);
+    }
+    (gaps, splits, unstitched)
+}
+
+/// Resolve signal classes for grading: use authoritative `classify_all_nets`
+/// whenever the project carries explicit electrical/terminal metadata, else
+/// fall back to transparent `benchmark_heuristic_classes` for unannotated
+/// imported KiCad corpus boards.
+fn resolve_grade_signal_classes(project: &Project) -> (BTreeMap<Id, SignalClass>, &'static str) {
+    let core_classes = classify_all_nets(project);
+    if has_explicit_signal_metadata(project, &core_classes) {
+        (core_classes, "project_metadata")
+    } else {
+        (
+            benchmark_heuristic_classes(project, &core_classes),
+            "benchmark_heuristic",
+        )
+    }
+}
+
+fn has_explicit_signal_metadata(
+    project: &Project,
+    core_classes: &BTreeMap<Id, SignalClass>,
+) -> bool {
+    if core_classes
+        .values()
+        .any(|&c| !matches!(c, SignalClass::SlowDigital | SignalClass::PowerGround))
+    {
+        return true;
+    }
+    if !project.rules.net_profiles.is_empty()
+        || !project.rules.diff_pairs.is_empty()
+        || !project.rules.length_groups.is_empty()
+        || project.rules.net_classes.iter().any(|c| {
+            c.electrical.is_some()
+                || c.signal.impedance.is_some()
+                || c.signal.diff_impedance.is_some()
+                || c.signal.needs_unbroken_reference
+        })
+    {
+        return true;
+    }
+    project.instances.iter().any(|inst| {
+        sparksmith_core::instances::resolve_terminal_electrical(&project.library, inst)
+            .values()
+            .any(|s| {
+                s.is_analog
+                    || s.interface.is_some()
+                    || s.max_rate_khz.is_some()
+                    || s.min_edge_ps.is_some()
+            })
+    })
+}
+
+/// Transparent benchmark-only net-name heuristic used ONLY inside `route-grade`
+/// for unannotated imported KiCad corpus boards (never used in core CAD rules).
+fn benchmark_heuristic_classes(
+    project: &Project,
+    core_classes: &BTreeMap<Id, SignalClass>,
+) -> BTreeMap<Id, SignalClass> {
+    let net_names_upper: BTreeSet<String> = project
+        .nets
+        .iter()
+        .map(|n| n.name.trim().to_ascii_uppercase())
+        .collect();
+    let has_diff_partner = |upper: &str| -> bool {
+        for (pos, neg) in [
+            ("_P", "_N"),
+            ("_DP", "_DM"),
+            ("_D+", "_D-"),
+            ("D+", "D-"),
+            ("+", "-"),
+        ] {
+            if let Some(stem) = upper.strip_suffix(pos)
+                && !stem.is_empty()
+                && net_names_upper.contains(&format!("{stem}{neg}"))
+            {
+                return true;
+            }
+            if let Some(stem) = upper.strip_suffix(neg)
+                && !stem.is_empty()
+                && net_names_upper.contains(&format!("{stem}{pos}"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut out = BTreeMap::new();
+    for net in &*project.nets {
+        if core_classes.get(&net.id) == Some(&SignalClass::PowerGround) {
+            out.insert(net.id, SignalClass::PowerGround);
+            continue;
+        }
+        let upper = net.name.trim().to_ascii_uppercase();
+        let tokens: Vec<&str> = upper
+            .split(['_', '-', '.', '/', ' '])
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has_tok = |t: &str| tokens.contains(&t);
+        let any_tok = |pred: &dyn Fn(&str) -> bool| tokens.iter().any(|t| pred(t));
+
+        let class = if is_heuristic_rf(&upper, &tokens) {
+            SignalClass::Rf
+        } else if is_heuristic_analog(&upper, &tokens) {
+            SignalClass::SensitiveAnalog
+        } else if is_heuristic_power(&upper, &tokens) {
+            SignalClass::PowerGround
+        } else if has_diff_partner(&upper)
+            || has_tok("DP")
+            || has_tok("DM")
+            || has_tok("CANH")
+            || has_tok("CANL")
+            || upper.contains("USB_D")
+            || upper.contains("HDMI")
+            || upper.contains("MIPI")
+            || upper.contains("LVDS")
+            || upper.contains("PCIE")
+        {
+            SignalClass::HighSpeedDiff
+        } else if any_tok(&|t| {
+            matches!(
+                t,
+                "CLK"
+                    | "SCLK"
+                    | "SCK"
+                    | "MCLK"
+                    | "BCLK"
+                    | "LRCLK"
+                    | "XTAL"
+                    | "OSC"
+                    | "HSE"
+                    | "LSE"
+                    | "MOSI"
+                    | "MISO"
+                    | "SPI"
+                    | "QSPI"
+                    | "SDIO"
+                    | "SDMMC"
+                    | "RMII"
+                    | "RGMII"
+                    | "SWDIO"
+                    | "SWCLK"
+                    | "SWO"
+                    | "JTAG"
+                    | "TDI"
+                    | "TDO"
+                    | "TMS"
+                    | "TCK"
+                    | "I2S"
+                    | "SAI"
+            ) || t.starts_with("SPI")
+                || t.starts_with("QSPI")
+                || t.starts_with("SDIO")
+                || t.starts_with("ETH")
+                || t.starts_with("CLK")
+                || t.ends_with("CLK")
+                || t.starts_with("XTAL")
+        }) {
+            SignalClass::FastDigitalClock
+        } else {
+            SignalClass::SlowDigital
+        };
+        out.insert(net.id, class);
+    }
+    out
+}
+
+fn is_heuristic_rf(upper: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "RF" | "ANT" | "ANTENNA" | "COAX" | "RFIN" | "RFOUT" | "LORA"
+        ) || t.starts_with("RF") && t.len() <= 5
+    }) || upper.contains("ANTENNA")
+        || upper.contains("RF_IN")
+        || upper.contains("RF_OUT")
+}
+
+fn is_heuristic_analog(upper: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "ADC"
+                | "DAC"
+                | "AIN"
+                | "AOUT"
+                | "VREF"
+                | "AREF"
+                | "VSENSE"
+                | "ISENSE"
+                | "CSENSE"
+                | "SHUNT"
+                | "THERM"
+                | "NTC"
+                | "OPAMP"
+                | "MIC"
+                | "AUDIO"
+                | "ANALOG"
+                | "ANA"
+        ) || t.starts_with("ADC")
+            || t.starts_with("DAC")
+            || t.starts_with("AIN")
+            || t.starts_with("VREF")
+            || t.starts_with("AREF")
+    }) || upper.contains("SENSE")
+        || upper.contains("ANALOG")
+}
+
+fn is_heuristic_power(upper: &str, tokens: &[&str]) -> bool {
+    if upper.starts_with('+')
+        && upper.ends_with('V')
+        && upper.len() <= 8
+        && upper[1..upper.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return true;
+    }
+    if matches!(
+        upper,
+        "GND"
+            | "AGND"
+            | "DGND"
+            | "PGND"
+            | "GNDA"
+            | "GNDD"
+            | "VSS"
+            | "AVSS"
+            | "DVSS"
+            | "VCC"
+            | "VDD"
+            | "AVCC"
+            | "AVDD"
+            | "DVDD"
+            | "VBUS"
+            | "VBAT"
+            | "VIN"
+            | "VOUT"
+            | "VMOT"
+            | "VSYS"
+            | "+3V3"
+            | "+3.3V"
+            | "3V3"
+            | "3.3V"
+            | "+5V"
+            | "5V"
+            | "+12V"
+            | "12V"
+            | "+1V8"
+            | "1V8"
+            | "+2V5"
+            | "2V5"
+            | "+24V"
+            | "24V"
+    ) {
+        return true;
+    }
+    tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "GND"
+                | "AGND"
+                | "DGND"
+                | "PGND"
+                | "VSS"
+                | "VCC"
+                | "VDD"
+                | "AVDD"
+                | "DVDD"
+                | "VBUS"
+                | "VBAT"
+                | "VIN"
+                | "VOUT"
+                | "VSYS"
+                | "3V3"
+                | "5V"
+                | "12V"
+                | "1V8"
+        )
+    })
 }
 
 fn print_comparison(c: &ComparisonReport) {
@@ -3123,7 +3506,23 @@ fn print_comparison(c: &ComparisonReport) {
         o.power_plane_short_stitch_pct, r.power_plane_short_stitch_pct
     );
     println!(
-        "  Inner plane signal cuts (mm)    | {:<5} ({:.1}) | {} ({:.1})",
+        "  Return-path penalty ({:<9}) | {:<12.2} | {:.2}",
+        if r.class_source == "project_metadata" {
+            "meta"
+        } else {
+            "heuristic"
+        },
+        o.weighted_return_path_penalty,
+        r.weighted_return_path_penalty
+    );
+    let (og, os, ou) = critical_ref_summary(o);
+    let (rg, rs, ru) = critical_ref_summary(r);
+    println!(
+        "  Critical gap/split/unstitched   | {:<3}/{:<3}/{:<4} | {}/{}/{}",
+        og, os, ou, rg, rs, ru
+    );
+    println!(
+        "  Inner plane cuts [info] (mm)    | {:<5} ({:.1}) | {} ({:.1})",
         o.plane_signal_cut_segments,
         o.plane_signal_cut_mm,
         r.plane_signal_cut_segments,
@@ -3402,6 +3801,147 @@ mod tests {
             &bytes[..8],
             b"\x89PNG\r\n\x1a\n",
             "output must carry valid PNG signature"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn route_grade_reports_class_source_and_weighted_return_path_metrics() -> Result<()> {
+        // 1. Unannotated board (stripped of explicit rules/floorplan metadata,
+        //    matching an imported KiCad corpus board) -> `benchmark_heuristic`.
+        let mut proj = make_base_board(StackupKind::FourLayer)?;
+        proj.rules.diff_pairs.clear();
+        proj.rules.length_groups.clear();
+        proj.rules.net_profiles.clear();
+        proj.rules.net_classes.clear();
+        proj.rules.assignments.clear();
+        proj.floorplan = Default::default();
+        let sig_net = proj
+            .nets
+            .iter()
+            .find(|n| n.name != "GND" && n.name != "+3V3" && n.name != "VIN")
+            .ok_or("expected signal net")?
+            .id;
+        if let Some(n) = proj.nets.iter_mut().find(|n| n.id == sig_net) {
+            n.name = "SPI_SCLK".into();
+        }
+        // Anchor GND_L2 (In1) and PWR_L3 (In2) far from the signal via so both
+        // inner planes are live connected copper pours when refilled.
+        let gnd_id = proj
+            .nets
+            .iter()
+            .find(|n| n.name == "GND")
+            .ok_or("expected GND net")?
+            .id;
+        let pwr_id = proj
+            .nets
+            .iter()
+            .find(|n| n.name == "+3V3")
+            .ok_or("expected +3V3 net")?
+            .id;
+        // Add an unstitched Top -> Bottom transition on SPI_SCLK (In1=GND -> In2=+3V3).
+        let id0 = proj.next_id;
+        proj.next_id += 5;
+        proj.vias.push(Via {
+            id: id0 + 3,
+            net: gnd_id,
+            position: [5.0, 38.0],
+            drill: 0.3,
+            diameter: 0.6,
+            span: sparksmith_core::model::ViaSpan::Through,
+            tented: true,
+            fill: Default::default(),
+            locked: false,
+        });
+        proj.vias.push(Via {
+            id: id0 + 4,
+            net: pwr_id,
+            position: [58.0, 38.0],
+            drill: 0.3,
+            diameter: 0.6,
+            span: sparksmith_core::model::ViaSpan::Through,
+            tented: true,
+            fill: Default::default(),
+            locked: false,
+        });
+        proj.tracks.push(Track {
+            id: id0,
+            net: sig_net,
+            start: [10.0, 10.0],
+            end: [20.0, 10.0],
+            width: 0.2,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+        proj.tracks.push(Track {
+            id: id0 + 1,
+            net: sig_net,
+            start: [20.0, 10.0],
+            end: [30.0, 10.0],
+            width: 0.2,
+            layer: CopperLayer::Bottom,
+            locked: false,
+        });
+        proj.vias.push(Via {
+            id: id0 + 2,
+            net: sig_net,
+            position: [20.0, 10.0],
+            drill: 0.3,
+            diameter: 0.6,
+            span: sparksmith_core::model::ViaSpan::Through,
+            tented: true,
+            fill: Default::default(),
+            locked: false,
+        });
+        recompute_stale_fills(&mut proj);
+
+        let heur_report = grade_project(&proj, "heur-4l");
+        assert_eq!(heur_report.class_source, "benchmark_heuristic");
+        assert!(
+            heur_report
+                .net_counts_by_class
+                .get(&SignalClass::FastDigitalClock)
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(
+            heur_report
+                .unstitched_ref_changes_by_class
+                .get(&SignalClass::FastDigitalClock)
+                .is_some_and(|m| m.total_ref_changes >= 1 && m.unstitched_count >= 1),
+            "expected unstitched ref change on FastDigitalClock: {:?}",
+            heur_report.unstitched_ref_changes_by_class
+        );
+        assert!(heur_report.weighted_return_path_penalty > 0.0);
+
+        // 2. Explicit ConfirmedElectrical metadata -> switches `class_source` to `project_metadata`.
+        sparksmith_core::rules::apply(
+            &mut proj.rules,
+            sparksmith_core::rules::RulesCommand::SetNetProfile {
+                net: sig_net,
+                profile: Some(sparksmith_core::rules::ConfirmedElectrical {
+                    signal_class: Some(SignalClass::Rf),
+                    source: "rf spec".into(),
+                    ..Default::default()
+                }),
+            },
+        )?;
+        let meta_report = grade_project(&proj, "meta-4l");
+        assert_eq!(meta_report.class_source, "project_metadata");
+        assert!(
+            meta_report
+                .unstitched_ref_changes_by_class
+                .get(&SignalClass::Rf)
+                .is_some_and(|m| m.unstitched_count >= 1),
+            "expected RF unstitched ref change: {:?}",
+            meta_report.unstitched_ref_changes_by_class
+        );
+        assert!(
+            meta_report.weighted_return_path_penalty > heur_report.weighted_return_path_penalty,
+            "RF penalty ({}) must exceed FastDigitalClock penalty ({})",
+            meta_report.weighted_return_path_penalty,
+            heur_report.weighted_return_path_penalty
         );
         Ok(())
     }

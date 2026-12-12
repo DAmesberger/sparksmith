@@ -21,6 +21,7 @@ use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::route_space::RouteSpace;
 use crate::model::{CopperLayer, Project};
+use crate::rules::signal::RoutingStage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +38,14 @@ pub const MAX_PRIOR_MULT: f64 = 2.0;
 pub const MAX_PRIOR_LAYERS: usize = 4;
 /// Largest field accepted per net (cells), bounding memory per prior.
 pub const MAX_FIELD_CELLS: usize = 1 << 20;
+/// Maximum stage-aligned prediction waves supported (`1..=3`).
+pub const MAX_PRIOR_WAVES: u8 = 3;
+
+/// Whether `stage` is eligible for learned prior prediction.
+/// Stages 1 (`Power`), 2 (`Escapes`), and 5 (Cleanup) always skip the prior.
+pub const fn stage_eligible_for_prior(stage: RoutingStage) -> bool {
+    matches!(stage, RoutingStage::Critical | RoutingStage::Slow)
+}
 
 /// Storage precision the GPU backend should run in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -72,9 +81,11 @@ pub struct PriorTuningConfig {
     /// Lowest combined portal multiplier the prior may produce, which bounds
     /// the A* heuristic scale (`0.1..=1`).
     pub h_scale_floor: f64,
-    /// `1`: one prediction before global routing. `2`: a second prediction
-    /// for the nets still open after detailed routing, conditioned on the
-    /// copper committed so far.
+    /// Stage-aligned learned prior waves (`1..=3`, skipping Stages 1, 2, 5):
+    /// - `1`: single wave before Stage 3+4.
+    /// - `2` (default): Wave 1 for Stage 3 Critical (conditioned on Stage 1+2)
+    ///   + Wave 2 for Stage 4 Slow (conditioned on Stages 1+2+3).
+    /// - `3`: adds a straggler refresh wave before Stage 4 rip-up.
     pub waves: u8,
     /// Tile overlap fraction (`0..0.9`).
     pub overlap: f64,
@@ -98,7 +109,7 @@ impl Default for PriorTuningConfig {
             via_on_mult: 0.85,
             via_off_mult: 1.15,
             h_scale_floor: 0.55,
-            waves: 1,
+            waves: 2,
             overlap: 0.25,
             margin_mm: 5.0,
             precision: PriorPrecision::F16,
@@ -129,7 +140,7 @@ impl PriorTuningConfig {
             via_on_mult: clamp_or(self.via_on_mult, MIN_PRIOR_MULT, 1.0, d.via_on_mult),
             via_off_mult: clamp_or(self.via_off_mult, 1.0, MAX_PRIOR_MULT, d.via_off_mult),
             h_scale_floor: clamp_or(self.h_scale_floor, 0.1, 1.0, d.h_scale_floor),
-            waves: self.waves.clamp(1, 2),
+            waves: self.waves.clamp(1, MAX_PRIOR_WAVES),
             overlap: clamp_or(self.overlap, 0.0, 0.9, d.overlap),
             margin_mm: clamp_or(self.margin_mm, 0.0, 50.0, d.margin_mm),
             precision: self.precision,
@@ -597,7 +608,11 @@ mod tests {
         assert_eq!(s.on_path_mult, MIN_PRIOR_MULT);
         assert_eq!(s.off_path_mult, MAX_PRIOR_MULT);
         assert_eq!(s.h_scale_floor, 0.55);
-        assert_eq!(s.waves, 2);
+        assert_eq!(s.waves, 3);
+        assert!(stage_eligible_for_prior(RoutingStage::Critical));
+        assert!(stage_eligible_for_prior(RoutingStage::Slow));
+        assert!(!stage_eligible_for_prior(RoutingStage::Power));
+        assert!(!stage_eligible_for_prior(RoutingStage::Escapes));
         assert!(
             PriorTuningConfig {
                 strength: 0.0,

@@ -212,6 +212,69 @@ pub fn function_resolution(library: &Library, instance: &ComponentInstance) -> R
     )
 }
 
+/// Active electrical facts summarized per terminal of an instance, exposed so
+/// `layout::signal_class` can read resolved terminal functions without
+/// depending directly on `crate::functions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalElectricalSummary {
+    pub is_power: bool,
+    pub is_analog: bool,
+    pub interface: Option<String>,
+    pub interface_role: Option<String>,
+    pub max_rate_khz: Option<u64>,
+    pub min_edge_ps: Option<u32>,
+}
+
+/// Resolve every active terminal of `instance` into its electrical summary.
+/// Returns an empty map when the component or function resolution is absent.
+pub fn resolve_terminal_electrical(
+    library: &Library,
+    instance: &ComponentInstance,
+) -> BTreeMap<TerminalId, TerminalElectricalSummary> {
+    let mut out = BTreeMap::new();
+    let Some(comp) = library.component(instance.component) else {
+        return out;
+    };
+    let Ok(res) = function_resolution(library, instance) else {
+        return out;
+    };
+    let def = &comp.definition;
+    for term in &def.terminals {
+        let Some(active) = res.active(term.id) else {
+            continue;
+        };
+        let is_power = matches!(
+            active.direction,
+            functions::Direction::PowerInput | functions::Direction::PowerOutput
+        ) || active.signal == functions::SignalKind::Power;
+        let is_analog = active.signal == functions::SignalKind::Analog;
+        let func_def = term.functions().and_then(|tf| tf.function(active.function));
+        let mut interface = None;
+        let mut interface_role = None;
+        if let Some(rr) = func_def.and_then(|f| f.resource_role)
+            && let Some(resource) = def.resources.iter().find(|r| r.id == rr.resource)
+        {
+            interface = resource.interface.clone();
+            interface_role = resource
+                .role(rr.role)
+                .and_then(|role| role.interface_role.clone());
+        }
+        let elec = func_def.and_then(|f| f.electrical.as_ref());
+        out.insert(
+            term.id,
+            TerminalElectricalSummary {
+                is_power,
+                is_analog,
+                interface,
+                interface_role,
+                max_rate_khz: elec.and_then(|e| e.max_rate_khz),
+                min_edge_ps: elec.and_then(|e| e.min_edge_ps),
+            },
+        );
+    }
+    out
+}
+
 fn resolve_functions(
     component: &ComponentDefinition,
     physical: Option<&PhysicalView<'_>>,

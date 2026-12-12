@@ -62,6 +62,7 @@ pub mod route_space;
 pub mod router;
 pub mod several;
 pub mod showcase;
+pub mod signal_class;
 pub mod staging;
 pub mod via;
 pub mod via_class;
