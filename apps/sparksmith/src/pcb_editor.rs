@@ -414,6 +414,12 @@ pub struct PcbEditor {
     pub(crate) first: Option<Operation>,
     /// Pending off-thread `layout.fanout` request queued by the Ribbon or palette.
     pending_fanout: Option<layout::autoroute::FanoutRequest>,
+    /// Why the last Ribbon or palette tool did nothing, for a toast
+    /// ([`Self::take_tool_refusal`]).
+    tool_refused: Option<String>,
+    /// Unroute with nothing selected waits for the person's confirmation
+    /// before it rips up the whole board.
+    unroute_confirm: bool,
     /// Pending off-thread `layout.tune_pairs` request queued by the Ribbon or palette.
     pending_tune_pairs: Option<layout::autoroute::tune::TunePairsRequest>,
     /// Mirrored 3D PDN heatmap display mode (synced from `App` for the Ribbon button).
@@ -699,6 +705,8 @@ impl Default for PcbEditor {
         Self {
             first: None,
             pending_fanout: None,
+            tool_refused: None,
+            unroute_confirm: false,
             pending_tune_pairs: None,
             pdn_mode_mirror: crate::pdn_heatmap::PdnOverlayMode::Off,
             pending_pdn_cycle: false,
@@ -872,6 +880,136 @@ impl PcbEditor {
     /// Take any pending off-thread `layout.fanout` request once.
     pub fn take_pending_fanout(&mut self) -> Option<layout::autoroute::FanoutRequest> {
         self.pending_fanout.take()
+    }
+
+    /// Why the last Ribbon or palette tool did nothing, once: the app
+    /// shows it as a toast.
+    pub fn take_tool_refusal(&mut self) -> Option<String> {
+        self.tool_refused.take()
+    }
+
+    /// The parts Fanout works on: the selected parts, or the one selected
+    /// part. Never a guess from the rest of the board.
+    fn fanout_parts(&self, project: &Project) -> Vec<Id> {
+        let mut instances: Vec<Id> = self.group.parts.iter().copied().collect();
+        if instances.is_empty()
+            && let Some(id) = self.instance
+            && project.placements.iter().any(|p| p.instance == id)
+        {
+            instances.push(id);
+        }
+        instances
+    }
+
+    /// The nets of the selected tracks and vias, which Unroute rips up
+    /// instead of the whole board.
+    fn selected_copper_nets(&self, project: &Project) -> Vec<Id> {
+        let tracks: BTreeSet<Id> = self
+            .track
+            .into_iter()
+            .chain(self.group.tracks.iter().copied())
+            .collect();
+        let vias: BTreeSet<Id> = self
+            .via
+            .into_iter()
+            .chain(self.group.vias.iter().copied())
+            .collect();
+        let nets: BTreeSet<Id> = project
+            .tracks
+            .iter()
+            .filter(|t| tracks.contains(&t.id))
+            .map(|t| t.net)
+            .chain(
+                project
+                    .vias
+                    .iter()
+                    .filter(|v| vias.contains(&v.id))
+                    .map(|v| v.net),
+            )
+            .collect();
+        nets.into_iter().collect()
+    }
+
+    /// Unroute: the nets of the selected copper in one undo step, else
+    /// (nothing of it selected) the whole board once the person confirms.
+    fn unroute(&mut self, project: &Project) -> Option<Operation> {
+        let nets = self.selected_copper_nets(project);
+        if nets.is_empty() {
+            if project.tracks.iter().any(|t| !t.locked) || project.vias.iter().any(|v| !v.locked) {
+                self.unroute_confirm = true;
+            } else {
+                self.tool_refused = Some("Nothing to unroute: no unlocked tracks or vias".into());
+            }
+            return None;
+        }
+        let request = layout::autoroute::UnrouteRequest {
+            nets,
+            ..Default::default()
+        };
+        match layout::autoroute::unroute::plan(project, &request) {
+            Ok((objects, _)) if !objects.tracks.is_empty() || !objects.vias.is_empty() => {
+                Some(Operation::Layout(LayoutCommand::DeleteObjects { objects }))
+            }
+            Ok(_) => {
+                self.tool_refused =
+                    Some("Can't unroute: the selected copper's nets are locked".to_owned());
+                None
+            }
+            Err(error) => {
+                self.tool_refused = Some(format!(
+                    "Can't unroute: {}",
+                    crate::refusal::shown_error(&error)
+                ));
+                None
+            }
+        }
+    }
+
+    /// Every unlocked track and via on the board, as one undo step.
+    fn unroute_board(project: &Project) -> Option<Operation> {
+        let request = layout::autoroute::UnrouteRequest {
+            all: true,
+            ..Default::default()
+        };
+        let (objects, _) = layout::autoroute::unroute::plan(project, &request).ok()?;
+        (!objects.tracks.is_empty() || !objects.vias.is_empty())
+            .then_some(Operation::Layout(LayoutCommand::DeleteObjects { objects }))
+    }
+
+    /// The whole-board Unroute's answer: Unroute rips up the board, Cancel
+    /// nothing.
+    pub(super) fn answer_unroute(&mut self, proceed: bool, project: &Project) -> Option<Operation> {
+        if !std::mem::take(&mut self.unroute_confirm) || !proceed {
+            return None;
+        }
+        Self::unroute_board(project)
+    }
+
+    /// The whole-board Unroute's confirmation while it waits.
+    fn unroute_confirmation(
+        &mut self,
+        ctx: &egui::Context,
+        project: &Project,
+    ) -> Option<Operation> {
+        if !self.unroute_confirm {
+            return None;
+        }
+        let tracks = project.tracks.iter().filter(|t| !t.locked).count();
+        let vias = project.vias.iter().filter(|v| !v.locked).count();
+        let text = format!(
+            "Remove {} and {} from the whole board? Locked copper stays. \
+             Select tracks or vias first to unroute only their nets.",
+            kit::counted(tracks, "unlocked track", "unlocked tracks"),
+            kit::counted(vias, "via", "vias"),
+        );
+        let answer = kit::dialog::confirm(
+            ctx,
+            egui::Id::unique("pcb-unroute-board"),
+            "Unroute board",
+            &text,
+            "Unroute",
+        )?;
+        self.answer_unroute(answer, project)
     }
 
     /// Take any pending off-thread `layout.tune_pairs` request once.
@@ -1510,7 +1648,7 @@ impl PcbEditor {
                                     } else if project.placements.is_empty() {
                                         "Place components on the board before running fanout"
                                     } else {
-                                        "Escape BGA and fine-pitch SMD pads to planes off-thread; one undo step"
+                                        "Escape the selected BGA or fine-pitch part's pads to planes off-thread; one undo step"
                                     }),
                                 Button::new("tune-pairs", "dimension", "Tune pairs")
                                     .enabled(
@@ -1530,11 +1668,11 @@ impl PcbEditor {
                                 Button::new("unroute-board", "close", "Unroute")
                                     .enabled(!not_layout && has_unlocked_copper)
                                     .tip(if not_layout {
-                                        "Remove all unlocked tracks and vias on the board; switch to Layout first"
+                                        "Rip up the selected tracks' nets, or the whole board; switch to Layout first"
                                     } else if !has_unlocked_copper {
                                         "No unlocked tracks or vias to unroute"
                                     } else {
-                                        "Remove all unlocked tracks and vias on the board; locked copper stays intact; one undo step"
+                                        "Rip up the unlocked copper of the selected tracks' and vias' nets; with none selected, the whole board after you confirm; one undo step"
                                     }),
                             ],
                         ),
@@ -1735,17 +1873,38 @@ impl PcbEditor {
             }
             "fanout" if self.needs_profile(&engine.project().rules, "Can't run fanout") => {
                 self.end_route();
-                let mut instances: Vec<Id> = self.group.parts.iter().copied().collect();
-                if instances.is_empty()
-                    && let Some(id) = self.instance
-                    && engine.project().placements.iter().any(|p| p.instance == id)
-                {
-                    instances.push(id);
+                // Only the selected part's pads: without one, Fanout says
+                // so and touches nothing (live QA BUG-S4-03 fanned out a
+                // connector while a via was selected).
+                let project = engine.project();
+                let selected = self.fanout_parts(project);
+                let instances: Vec<Id> = selected
+                    .iter()
+                    .copied()
+                    .filter(|id| layout::autoroute::fanout_eligible(project, *id))
+                    .collect();
+                if selected.is_empty() {
+                    self.tool_refused = Some(
+                        "Can't fan out: select the BGA or fine-pitch part whose pads to escape"
+                            .to_owned(),
+                    );
+                } else if instances.is_empty() {
+                    let names: Vec<&str> = selected
+                        .iter()
+                        .filter_map(|id| project.instance(*id))
+                        .map(|i| i.designator.as_str())
+                        .collect();
+                    self.tool_refused = Some(format!(
+                        "Can't fan out {}: Fanout escapes BGA and fine-pitch (0.65 mm or \
+                         less) parts with 8 or more SMD pads",
+                        names.join(", ")
+                    ));
+                } else {
+                    self.pending_fanout = Some(layout::autoroute::FanoutRequest {
+                        instances,
+                        ..Default::default()
+                    });
                 }
-                self.pending_fanout = Some(layout::autoroute::FanoutRequest {
-                    instances,
-                    ..Default::default()
-                });
             }
             "tune-pairs" if self.needs_profile(&engine.project().rules, "Can't tune pairs") => {
                 self.end_route();
@@ -1754,15 +1913,7 @@ impl PcbEditor {
             }
             "unroute-board" if !self.view_3d => {
                 self.end_route();
-                let req = layout::autoroute::UnrouteRequest {
-                    all: true,
-                    ..Default::default()
-                };
-                if let Ok((objects, _)) = layout::autoroute::unroute::plan(engine.project(), &req)
-                    && (!objects.tracks.is_empty() || !objects.vias.is_empty())
-                {
-                    return Some(Operation::Layout(LayoutCommand::DeleteObjects { objects }));
-                }
+                return self.unroute(engine.project());
             }
             "pdn-heatmap" => {
                 self.set_mode(PcbMode::ThreeD);
@@ -2374,6 +2525,15 @@ impl PcbEditor {
     }
 
     pub fn canvas(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
+        let confirmed = self.unroute_confirmation(ui.ctx(), engine.project());
+        let operation = self.board_canvas(ui, engine);
+        if let Some(why) = self.take_tool_refusal() {
+            kit::toast::post(ui.ctx(), kit::severity::Level::Warning, why, Vec::new());
+        }
+        confirmed.or(operation)
+    }
+
+    fn board_canvas(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         self.sync(engine);
         if self.shape.active {
             return self.shape_canvas(ui, engine);
@@ -3327,7 +3487,16 @@ impl PcbEditor {
                     })
                     .map(|t| t.net)
             });
-        let net = under.or(self.net)?;
+        let Some(net) = under.or(self.net) else {
+            // Nothing to take the net from (live QA BUG-S4-04): say so
+            // instead of doing nothing.
+            self.tool_refused = Some(
+                "Can't place a via here: click a pad or track for its net, or choose the \
+                 via's Net in the tool card"
+                    .to_owned(),
+            );
+            return None;
+        };
         self.net = Some(net);
         self.route_highlight(Some(net));
         Some(Operation::Layout(LayoutCommand::AddVia {

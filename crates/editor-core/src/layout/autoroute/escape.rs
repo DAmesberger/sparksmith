@@ -509,19 +509,37 @@ fn auto_select_instances(project: &Project, scope: Option<&BTreeSet<Id>>) -> Vec
             by_inst.entry(p.instance).or_default().push(p);
         }
     }
-    let mut out = Vec::new();
-    for (inst_id, pads) in by_inst {
-        if pads.len() < 8 {
-            continue;
-        }
-        match classify_package_pads(&pads) {
-            PackageTopology::BgaGrid { .. } => out.push(inst_id),
-            PackageTopology::Perimeter { pitch, .. } if pitch <= 0.65 => out.push(inst_id),
-            _ => {}
-        }
-    }
+    let mut out: Vec<Id> = by_inst
+        .into_iter()
+        .filter(|(_, pads)| escapable(pads))
+        .map(|(inst_id, _)| inst_id)
+        .collect();
     out.sort_unstable();
     out
+}
+
+/// Whether a package's SMD pads are what Fanout escapes: at least 8 of
+/// them, on a BGA grid or a fine-pitch (`<= 0.65 mm`) perimeter.
+fn escapable(pads: &[WorldPad]) -> bool {
+    if pads.len() < 8 {
+        return false;
+    }
+    match classify_package_pads(pads) {
+        PackageTopology::BgaGrid { .. } => true,
+        PackageTopology::Perimeter { pitch, .. } => pitch <= 0.65,
+    }
+}
+
+/// Whether Fanout has pads to escape on `instance`: the same test the
+/// automatic choice makes (a BGA grid or a fine-pitch perimeter of at
+/// least 8 SMD pads), so a caller can refuse a part with none before it
+/// asks for a plan.
+pub fn fanout_eligible(project: &Project, instance: Id) -> bool {
+    let pads: Vec<WorldPad> = layout::pads(project)
+        .into_iter()
+        .filter(|p| p.instance == instance && !p.through)
+        .collect();
+    escapable(&pads)
 }
 
 fn apply_fanout_inner(

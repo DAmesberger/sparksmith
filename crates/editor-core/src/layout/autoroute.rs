@@ -36,7 +36,9 @@ pub use diagnostics::{
     BottleneckPart, CorridorTelemetry, LayerSaturation, PortalOverflow, RepairOption,
     ReturnPathBreak, ReturnPathBreakKind, RouteDiagnostics, build_diagnostics, diagnose_board,
 };
-pub use escape::{FanoutPadResult, FanoutPlan, FanoutReport, FanoutRequest, plan_fanout};
+pub use escape::{
+    FanoutPadResult, FanoutPlan, FanoutReport, FanoutRequest, fanout_eligible, plan_fanout,
+};
 pub use floorplan::{
     FloorplanGuidance, FloorplanNetHint, RoutingTier, classify_routing_tiers,
     nets_leaving_floorplan_corridors,

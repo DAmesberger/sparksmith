@@ -1199,3 +1199,46 @@ fn command_r_rotates_the_selected_part() -> TestResult {
     );
     Ok(())
 }
+
+/// Beta.2 QA BUG-S4-02: a step that doubles back over the last leg of the
+/// step before (90°, the corner flipped) leaves no spur: the retraced leg goes in the same
+/// step, so the board has no open track end and one undo puts the
+/// first step's leg back (live QA, BUG-S4-02).
+#[test]
+fn a_step_that_doubles_back_leaves_no_spur() -> TestResult {
+    let mut engine = Engine::demo()?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    start(&mut canvas, &mut editor, &engine)?;
+    editor.route.posture = Posture::Orthogonal;
+    // R1 pad 2 → (11, 8) → (11, 11): horizontal, then down.
+    let first = canvas.click(&mut editor, &engine, [11.0, 11.0]);
+    canvas.apply(&mut editor, &mut engine, first)?;
+    let after_first = engine.project().clone();
+    // Flipped: vertical first, back up over (11, 11) → (11, 8), then on
+    // to R2 pad 1.
+    editor.route.flipped = true;
+    let second = canvas.click(&mut editor, &engine, R2_1);
+    canvas.apply(&mut editor, &mut engine, second)?;
+    let open: Vec<String> = layout::checks(engine.project(), engine.check_settings())
+        .into_iter()
+        .filter(|f| f.code == "board.track_dangling")
+        .map(|f| f.message)
+        .collect();
+    assert!(open.is_empty(), "{open:?}");
+    // Without the trim the retraced leg stayed as two stacked tracks out
+    // to (11, 11) and back: a dead-end spur that the dangling check does
+    // not see while both copies stand (one deleted, the other is open).
+    let tracks = &engine.project().tracks;
+    assert!(
+        tracks
+            .iter()
+            .all(|t| t.start != [11.0, 11.0] && t.end != [11.0, 11.0]),
+        "{tracks:?}"
+    );
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    assert!(layout::airwires(engine.project()).is_empty());
+    engine.undo()?;
+    assert_eq!(engine.project().tracks, after_first.tracks);
+    Ok(())
+}

@@ -151,6 +151,9 @@ impl PcbEditor {
                     if kit::choice_row(ui, "Net", &mut self.net, &nets) {
                         self.route_highlight(self.net);
                     }
+                    if self.net.is_none() {
+                        kit::note(ui, "Away from pads and tracks, choose a net first");
+                    }
                     let mut tented = self.via_tented(project);
                     if kit::check_row(ui, "Tented", &mut tented) {
                         self.via_tented = Some(tented);

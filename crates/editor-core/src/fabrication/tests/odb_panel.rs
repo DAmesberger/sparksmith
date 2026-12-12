@@ -279,3 +279,39 @@ fn panel_suggest_and_panel_profile_limits() -> Fallible<()> {
     let _ = PanelEdge::South.opposite();
     Ok(())
 }
+
+/// Each depanel style chosen on a board V-score may cut is the style the
+/// suggestion makes (live QA BUG-S4-09: Apply gave mouse-bite tabs for
+/// V-score).
+#[test]
+fn a_chosen_depanel_style_is_the_one_suggested() -> Fallible<()> {
+    let engine = Engine::demo()?;
+    for (prefer_method, want) in [
+        (DepanelPreference::VScore, "v-score"),
+        (DepanelPreference::MouseBite, "mouse-bite"),
+        (DepanelPreference::Hybrid, "hybrid"),
+    ] {
+        let QueryResult::PanelSuggestion(suggestion) =
+            engine.query(Query::PanelSuggest(PanelSuggestRequest {
+                cols: Some(2),
+                rows: Some(2),
+                prefer_method,
+                ..PanelSuggestRequest::default()
+            }))?
+        else {
+            return Err("expected PanelSuggestion".into());
+        };
+        assert!(
+            suggestion.edge_hazards.iter().all(|h| !h.vscore_forbidden),
+            "{:?}",
+            suggestion.edge_hazards
+        );
+        let made = match suggestion.spec.depanel {
+            DepanelMethod::VScore => "v-score",
+            DepanelMethod::MouseBite { .. } => "mouse-bite",
+            DepanelMethod::Hybrid => "hybrid",
+        };
+        assert_eq!(made, want);
+    }
+    Ok(())
+}

@@ -181,6 +181,27 @@ fn esp32_panel_suggest_forbids_vscore_on_overhanging_usbc_edge_and_2x3_step_repe
         "must not choose pure V-score when USB-C overhangs an edge"
     );
 
+    // A chosen style is made as chosen or refused, never swapped (live QA
+    // BUG-S4-09): V-score is refused naming J1, mouse-bite is mouse-bite.
+    let chosen = |prefer_method| {
+        engine.query(Query::PanelSuggest(PanelSuggestRequest {
+            cols: Some(2),
+            rows: Some(3),
+            prefer_method,
+            ..PanelSuggestRequest::default()
+        }))
+    };
+    match chosen(DepanelPreference::VScore) {
+        Err(sparksmith_core::Error::Invalid(text)) => {
+            assert!(text.contains("V-score") && text.contains("J1"), "{text}");
+        }
+        other => return Err(format!("V-score across J1 must be refused: {other:?}").into()),
+    }
+    let QueryResult::PanelSuggestion(tabs) = chosen(DepanelPreference::MouseBite)? else {
+        return Err("expected PanelSuggestion".into());
+    };
+    assert!(matches!(tabs.spec.depanel, DepanelMethod::MouseBite { .. }));
+
     // 2. Must pass 100% of `fabcheck::panel` rules!
     assert!(
         suggestion.check_findings.is_empty(),

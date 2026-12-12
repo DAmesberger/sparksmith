@@ -358,3 +358,35 @@ fn the_via_tool_places_vias_that_pick_and_locate() -> TestResult {
     assert!(bounds[0][0] < place[0] && place[0] < bounds[1][0]);
     Ok(())
 }
+
+/// Beta.2 QA BUG-S4-04: the Via tool with Net "From the pad or track",
+/// clicked on empty board, places nothing and says why (a toast naming
+/// what to click or choose) instead of silently doing nothing.
+#[test]
+fn a_via_click_with_no_net_to_take_says_why() -> TestResult {
+    let engine = Engine::demo()?;
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = PcbEditor::default();
+    editor.sync(&engine);
+    editor.on_tool("via", &engine);
+    editor.net = None;
+    let at = screen(&editor, &engine, [12.0, 14.0]);
+    frame(
+        &mut editor,
+        &engine,
+        &ctx,
+        vec![egui::Event::PointerMoved(at)],
+    );
+    let _ = crate::kit::toast::take_posted(&ctx);
+    let (_, operation) = frame(&mut editor, &engine, &ctx, click(at));
+    assert!(operation.is_none());
+    let posted = crate::kit::toast::take_posted(&ctx);
+    assert!(
+        posted
+            .iter()
+            .any(|p| p.text.starts_with("Can't place a via here") && p.text.contains("Net")),
+        "{posted:?}"
+    );
+    Ok(())
+}
