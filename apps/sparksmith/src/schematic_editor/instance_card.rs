@@ -214,28 +214,41 @@ impl SchematicEditor {
         ui: &mut egui::Ui,
         instance: &sparksmith_core::ComponentInstance,
     ) -> Option<Operation> {
-        let trimmed = self.draft_companion.trim();
-        let error = if trimmed.is_empty() {
-            None
-        } else {
-            instances::normalize_companion_target(&instance.designator, Some(trimmed.to_owned()))
+        let initial_error = {
+            let trimmed = self.draft_companion.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                instances::normalize_companion_target(
+                    &instance.designator,
+                    Some(trimmed.to_owned()),
+                )
                 .err()
                 .map(|e| e.to_string())
+            }
         };
         let response = kit::checked_text_row(
             ui,
             "Companion of",
             &mut self.draft_companion,
             "e.g. U1 or U1:VDD",
-            error.is_some(),
+            initial_error.is_some(),
         );
         crate::app::help_sheet::region(ui, response.rect, "entry/instance.set_companion", 3);
+        let trimmed = self.draft_companion.trim().to_owned();
+        let error = if trimmed.is_empty() {
+            None
+        } else {
+            instances::normalize_companion_target(&instance.designator, Some(trimmed.clone()))
+                .err()
+                .map(|e| e.to_string())
+        };
         let current = instance.companion_of.as_deref().unwrap_or("");
-        let changed = trimmed != current;
+        let changed = trimmed.as_str() != current;
         match live(ui, &response, &mut self.refused, changed, error.as_deref()) {
             Live::Commit => {
                 refusal::mark(ui.ctx(), Origin::Field(response.id));
-                let target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                let target = (!trimmed.is_empty()).then_some(trimmed);
                 Some(Operation::Instance(InstanceCommand::SetCompanion {
                     instance: instance.id,
                     target,

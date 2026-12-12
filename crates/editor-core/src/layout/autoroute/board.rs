@@ -61,7 +61,7 @@ use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::fill::{FillCache, compute_stale};
 use crate::layout::return_path::{
-    ReferencePlaneIndex, ViaReturnStatus, check_via_return_stitching,
+    ReferencePlaneIndex, ViaReturnStatus, audit_return_paths, check_via_return_stitching,
 };
 use crate::layout::route_space::RouteSpace;
 use crate::layout::several::Objects;
@@ -168,6 +168,23 @@ impl AutorouteHooks<'_> {
     }
 }
 
+/// Maximum deterministic blocker net names reported per [`StageGradeSummary`].
+const MAX_STAGE_GRADE_BLOCKERS: usize = 16;
+
+/// Per-stage routing & return-path physics grade emitted after each executed
+/// monotonic stage (`Power -> Escapes -> Critical -> Slow -> Cleanup`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StageGradeSummary {
+    pub stage: RoutingStage,
+    pub routed_nets: usize,
+    pub open_nets: usize,
+    pub vias_total: usize,
+    pub weighted_return_path_penalty: f64,
+    pub unstitched_ref_changes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocker_nets: Vec<String>,
+}
+
 /// Full report returned by `layout.autoroute`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AutorouteReport {
@@ -203,6 +220,10 @@ pub struct AutorouteReport {
     /// Nets that received a prior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_nets: Option<usize>,
+    /// Per-stage routing and return-path telemetry recorded after each executed
+    /// monotonic stage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_grades: Vec<StageGradeSummary>,
 }
 
 /// Complete planned atomic edit for `layout.autoroute` (applied as one undo step).
@@ -264,6 +285,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     hooks: &AutorouteHooks<'_>,
 ) -> Result<AutoroutePlan> {
     project.rules.require()?;
+    let start_stage = brief.from_stage.unwrap_or(RoutingStage::Power);
+    let end_stage = brief.through_stage.unwrap_or(RoutingStage::Cleanup);
+    if start_stage > end_stage {
+        return Err(Error::Invalid(format!(
+            "autoroute.stage_range: from_stage ({start_stage:?}) must not follow through_stage ({end_stage:?})"
+        )));
+    }
+    let run_stage = |stage: RoutingStage| -> bool { stage >= start_stage && stage <= end_stage };
     let active_strategy = strategy.filter(|s| s.has_routing_models());
 
     let check_cancel = |routed: usize, total: usize, open: usize, pass: usize| -> Result<()> {
@@ -321,23 +350,33 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     }
 
     // Stash standalone plane-to-plane stitching vias on outer-only drawn-pour
-    // nets (e.g. 2L perimeter GND stitching rings) while routing so stale pours
-    // during Stages 1-4 never generate point-to-point tracks out to perimeter
-    // stitching vias; restore every DRC-clean stitching via before Stage 5 refill.
-    let stashed_stitch_vias: Vec<crate::model::Via> = work
-        .vias
-        .iter()
-        .filter(|v| {
-            !v.locked
-                && own_plane_layers(&work, v.net).is_empty()
-                && unroute::is_plane_stitching_via(&work, v)
-        })
-        .cloned()
-        .collect();
+    // nets (e.g. 2L perimeter GND stitching rings) while routing Stages 1-4 so
+    // stale pours never generate point-to-point tracks out to perimeter
+    // stitching vias; restore every DRC-clean stitching via before Stage 5
+    // refill (or at pipeline exit when stopping before Stage 5).
+    let routing_stages_active = run_stage(RoutingStage::Power)
+        || run_stage(RoutingStage::Escapes)
+        || run_stage(RoutingStage::Critical)
+        || run_stage(RoutingStage::Slow);
+    let stashed_stitch_vias: Vec<crate::model::Via> = if routing_stages_active {
+        work.vias
+            .iter()
+            .filter(|v| {
+                !v.locked
+                    && own_plane_layers(&work, v.net).is_empty()
+                    && unroute::is_plane_stitching_via(&work, v)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !stashed_stitch_vias.is_empty() {
         let stash_ids: BTreeSet<Id> = stashed_stitch_vias.iter().map(|v| v.id).collect();
         work.vias.retain(|v| !stash_ids.contains(&v.id));
     }
+
+    let mut stage_grades: Vec<StageGradeSummary> = Vec::new();
 
     let mut blockers: BTreeMap<Id, (Option<String>, Vec<CutReport>)> = BTreeMap::new();
     let mut pair_nets: BTreeSet<Id> = BTreeSet::new();
@@ -410,73 +449,83 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
     let mut failed_tasks: Vec<FailedTask> = Vec::new();
 
-    if !plane_nets.is_empty() {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::PlaneFanout,
-            routed_nets: 0,
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: 0,
-        });
-        for &net in &plane_nets {
-            check_cancel(0, total_nets_count, 0, 0)?;
-            let mut own_planes = own_plane_layers(&work, net);
-            if use_floorplan {
-                prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
-            }
-            let class = layout::net_class(&work, net);
-            let width = work.rules.track_width(class).value;
-            let g_now = CopperGraph::of(&work);
-            let safe_smd: Vec<WorldPad> = g_now
-                .pads()
-                .iter()
-                .filter(|p| p.net == net && !p.through)
-                .filter(|p| {
-                    !pair_instances.contains(&p.instance)
-                        && !pair_pad_positions
-                            .iter()
-                            .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
-                })
-                .cloned()
-                .collect();
-            if !safe_smd.is_empty() {
-                let _ = fanout_specific_pads_to_plane(
-                    &mut work,
-                    net,
-                    width,
-                    &safe_smd,
-                    &own_planes,
-                    brief.mode,
-                );
+    if run_stage(RoutingStage::Power) {
+        if !plane_nets.is_empty() {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::PlaneFanout,
+                routed_nets: 0,
+                total_nets: total_nets_count,
+                open_connections: count_total_open(&work, &scope),
+                pass: 0,
+            });
+            for &net in &plane_nets {
+                check_cancel(0, total_nets_count, 0, 0)?;
+                let mut own_planes = own_plane_layers(&work, net);
+                if use_floorplan {
+                    prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+                }
+                let class = layout::net_class(&work, net);
+                let width = work.rules.track_width(class).value;
+                let g_now = CopperGraph::of(&work);
+                let safe_smd: Vec<WorldPad> = g_now
+                    .pads()
+                    .iter()
+                    .filter(|p| p.net == net && !p.through)
+                    .filter(|p| {
+                        !pair_instances.contains(&p.instance)
+                            && !pair_pad_positions
+                                .iter()
+                                .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
+                    })
+                    .cloned()
+                    .collect();
+                if !safe_smd.is_empty() {
+                    let _ = fanout_specific_pads_to_plane(
+                        &mut work,
+                        net,
+                        width,
+                        &safe_smd,
+                        &own_planes,
+                        brief.mode,
+                    );
+                }
             }
         }
-    }
 
-    // Stage 1c: Route non-poured `PowerGround` rails FIRST so wide power trunks
-    // claim clean direct paths before signal routing begins.
-    let mut non_poured_power_nets: Vec<Id> = work
-        .nets
-        .iter()
-        .map(|n| n.id)
-        .filter(|&id| {
-            in_scope(id)
-                && !pair_nets.contains(&id)
-                && !plane_net_set.contains(&id)
-                && stage_of(id) == RoutingStage::Power
-        })
-        .collect();
-    non_poured_power_nets.sort_unstable();
-    for &net in &non_poured_power_nets {
-        check_cancel(0, total_nets_count, 0, 0)?;
-        route_power_rail_net(
-            &mut work,
-            net,
-            brief,
-            profile,
-            use_floorplan,
-            &mut failed_tasks,
-            &mut blockers,
-        );
+        // Stage 1c: Route non-poured `PowerGround` rails FIRST so wide power trunks
+        // claim clean direct paths before signal routing begins.
+        let mut non_poured_power_nets: Vec<Id> = work
+            .nets
+            .iter()
+            .map(|n| n.id)
+            .filter(|&id| {
+                in_scope(id)
+                    && !pair_nets.contains(&id)
+                    && !plane_net_set.contains(&id)
+                    && stage_of(id) == RoutingStage::Power
+            })
+            .collect();
+        non_poured_power_nets.sort_unstable();
+        for &net in &non_poured_power_nets {
+            check_cancel(0, total_nets_count, 0, 0)?;
+            route_power_rail_net(
+                &mut work,
+                net,
+                brief,
+                profile,
+                use_floorplan,
+                &mut failed_tasks,
+                &mut blockers,
+            );
+        }
+        stage_grades.push(compute_stage_grade(
+            &work,
+            RoutingStage::Power,
+            scope.as_ref(),
+            total_nets_count,
+            &signal_classes,
+            &blockers,
+        ));
     }
 
     // =========================================================================
@@ -487,40 +536,50 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     //       (tight `<= 1.1 mm` pads finish right after Stage 3 diff-pair
     //       breakout so fine-pitch USB-C / ESD breakouts stay unobstructed).
     // =========================================================================
-    let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
-    check_cancel(0, total_nets_count, 0, 0)?;
-
-    for &net in &plane_nets {
+    if run_stage(RoutingStage::Escapes) {
+        let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
         check_cancel(0, total_nets_count, 0, 0)?;
-        let mut own_planes = own_plane_layers(&work, net);
-        if use_floorplan {
-            prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+
+        for &net in &plane_nets {
+            check_cancel(0, total_nets_count, 0, 0)?;
+            let mut own_planes = own_plane_layers(&work, net);
+            if use_floorplan {
+                prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+            }
+            let class = layout::net_class(&work, net);
+            let width = work.rules.track_width(class).value;
+            let g_now = CopperGraph::of(&work);
+            let deferred_safe: Vec<WorldPad> = g_now
+                .pads()
+                .iter()
+                .filter(|p| p.net == net && !p.through)
+                .filter(|p| {
+                    pair_instances.contains(&p.instance)
+                        && !pair_pad_positions
+                            .iter()
+                            .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
+                })
+                .cloned()
+                .collect();
+            if !deferred_safe.is_empty() {
+                let _ = fanout_specific_pads_to_plane(
+                    &mut work,
+                    net,
+                    width,
+                    &deferred_safe,
+                    &own_planes,
+                    brief.mode,
+                );
+            }
         }
-        let class = layout::net_class(&work, net);
-        let width = work.rules.track_width(class).value;
-        let g_now = CopperGraph::of(&work);
-        let deferred_safe: Vec<WorldPad> = g_now
-            .pads()
-            .iter()
-            .filter(|p| p.net == net && !p.through)
-            .filter(|p| {
-                pair_instances.contains(&p.instance)
-                    && !pair_pad_positions
-                        .iter()
-                        .any(|&pp| crate::geometry::distance(p.position, pp) <= 1.1)
-            })
-            .cloned()
-            .collect();
-        if !deferred_safe.is_empty() {
-            let _ = fanout_specific_pads_to_plane(
-                &mut work,
-                net,
-                width,
-                &deferred_safe,
-                &own_planes,
-                brief.mode,
-            );
-        }
+        stage_grades.push(compute_stage_grade(
+            &work,
+            RoutingStage::Escapes,
+            scope.as_ref(),
+            total_nets_count,
+            &signal_classes,
+            &blockers,
+        ));
     }
 
     // Build RouteSpace + ReferencePlaneIndex + FloorplanGuidance on committed
@@ -590,8 +649,11 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         .prior
         .filter(|_| prior_enabled(&work, brief.prior_model.as_deref(), true, &prior_tuning));
     let mut prior_state = PriorRunState::default();
-    if let Some(backend) = prior_backend {
-        let wave1_candidates: Vec<Id> = if prior_tuning.waves == 1 {
+    if run_stage(RoutingStage::Critical)
+        && let Some(backend) = prior_backend
+    {
+        let wave1_candidates: Vec<Id> = if prior_tuning.waves == 1 && run_stage(RoutingStage::Slow)
+        {
             critical_nets
                 .iter()
                 .chain(&slow_nets)
@@ -616,19 +678,21 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     }
 
     // Exact Blueprint Pass 3a & 3b (committed ahead of Stage 3 single-ended
-    // routing so exact block templates are preserved and protected).
-    let bp_commit = if has_blueprints {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::LocalBlocks,
-            routed_nets: 0,
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: 1,
-        });
-        blueprint::commit_exact_blueprints(&mut work, &bp_plan, scope.as_ref())
-    } else {
-        ExactBlueprintCommit::default()
-    };
+    // routing so exact block templates are preserved and protected; idempotent
+    // when resuming at Stage 4).
+    let bp_commit =
+        if has_blueprints && (run_stage(RoutingStage::Critical) || run_stage(RoutingStage::Slow)) {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::LocalBlocks,
+                routed_nets: 0,
+                total_nets: total_nets_count,
+                open_connections: count_total_open(&work, &scope),
+                pass: 1,
+            });
+            blueprint::commit_exact_blueprints(&mut work, &bp_plan, scope.as_ref())
+        } else {
+            ExactBlueprintCommit::default()
+        };
     let bp_guides = if has_blueprints {
         blueprint::build_blueprint_guides(&bp_plan, &bp_commit)
     } else {
@@ -660,190 +724,202 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     //   SensitiveAnalog, and fast_lane nets. Wave 1 Prior already conditioned
     //   on committed Stages 1+2. Rip-up strictly enforces `victim_stage >= 2`.
     // =========================================================================
-    if !critical_nets.is_empty() {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::GlobalNegotiation,
-            routed_nets: routed_nets_done.len(),
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: 1,
-        });
-        let mut stage3_brief = brief.clone();
-        stage3_brief.nets = critical_nets.clone();
-
-        let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
-        let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
-        let mut global_crit = solve_global_with_prior(
-            &work,
-            &stage3_brief,
-            profile,
-            &space,
-            &aux,
-            &guidance,
-            &extra_portal_history,
-            &extra_via_history,
-            active_strategy,
-            None,
-            None,
-            false,
-            hooks.cancel,
-            global_prior(&prior_state, &prior_tuning),
-        );
-        check_cancel(
-            routed_nets_done.len(),
-            total_nets_count,
-            count_total_open(&work, &scope),
-            1,
-        )?;
-        total_neg_rounds += global_crit.negotiation_rounds;
-        left_corridors.extend(global_crit.left_corridor.iter().copied());
-        for (n, cuts) in &global_crit.cuts_by_net {
-            blockers
-                .entry(*n)
-                .or_insert((None, Vec::new()))
-                .1
-                .extend(cuts.clone());
-        }
-        record_l3a_victim_ranks(
-            active_strategy,
-            &global_crit,
-            &space,
-            work.board_size,
-            &mut l3a_victim_rank,
-        );
-
-        // 3a. Realize differential pairs FIRST along their Stage 3 global paths.
-        let mut pair_global_paths: BTreeMap<DiffPairId, Vec<TopoPath>> = BTreeMap::new();
-        for task in &global_crit.tasks {
-            if let GlobalConnKind::Pair { pair_id, .. } = &task.kind
-                && let Some(path) = global_crit.paths.get(&task.id)
-            {
-                pair_global_paths
-                    .entry(*pair_id)
-                    .or_default()
-                    .push(path.clone());
-            }
-        }
-        let pair_ids: Vec<_> = work.rules.diff_pairs.iter().map(|p| p.id).collect();
-        if !pair_ids.is_empty() {
+    if run_stage(RoutingStage::Critical) {
+        if !critical_nets.is_empty() {
             hooks.emit(AutorouteProgress {
-                stage: AutorouteStage::DiffPairs,
+                stage: AutorouteStage::GlobalNegotiation,
                 routed_nets: routed_nets_done.len(),
                 total_nets: total_nets_count,
                 open_connections: count_total_open(&work, &scope),
                 pass: 1,
             });
-        }
-        for pair_id in pair_ids {
-            check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
-            let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
-                continue;
-            };
-            if !in_scope(dp.positive) && !in_scope(dp.negative) {
-                continue;
+            let mut stage3_brief = brief.clone();
+            stage3_brief.nets = critical_nets.clone();
+
+            let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
+            let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
+            let mut global_crit = solve_global_with_prior(
+                &work,
+                &stage3_brief,
+                profile,
+                &space,
+                &aux,
+                &guidance,
+                &extra_portal_history,
+                &extra_via_history,
+                active_strategy,
+                None,
+                None,
+                false,
+                hooks.cancel,
+                global_prior(&prior_state, &prior_tuning),
+            );
+            check_cancel(
+                routed_nets_done.len(),
+                total_nets_count,
+                count_total_open(&work, &scope),
+                1,
+            )?;
+            total_neg_rounds += global_crit.negotiation_rounds;
+            left_corridors.extend(global_crit.left_corridor.iter().copied());
+            for (n, cuts) in &global_crit.cuts_by_net {
+                blockers
+                    .entry(*n)
+                    .or_insert((None, Vec::new()))
+                    .1
+                    .extend(cuts.clone());
             }
-            let pref = brief
-                .net_pref(&work, dp.positive)
-                .or_else(|| brief.net_pref(&work, dp.negative));
-            let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
-                let fp_hint = guidance.pair_hint([dp.positive, dp.negative]);
-                let merged = merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
-                let mut corr = merged.corridor;
-                for name in guidance.corridor_portal_names(&space, &[dp.positive, dp.negative]) {
-                    if !corr.contains(&name) {
-                        corr.push(name);
+            record_l3a_victim_ranks(
+                active_strategy,
+                &global_crit,
+                &space,
+                work.board_size,
+                &mut l3a_victim_rank,
+            );
+
+            // 3a. Realize differential pairs FIRST along their Stage 3 global paths.
+            let mut pair_global_paths: BTreeMap<DiffPairId, Vec<TopoPath>> = BTreeMap::new();
+            for task in &global_crit.tasks {
+                if let GlobalConnKind::Pair { pair_id, .. } = &task.kind
+                    && let Some(path) = global_crit.paths.get(&task.id)
+                {
+                    pair_global_paths
+                        .entry(*pair_id)
+                        .or_default()
+                        .push(path.clone());
+                }
+            }
+            let pair_ids: Vec<_> = work.rules.diff_pairs.iter().map(|p| p.id).collect();
+            if !pair_ids.is_empty() {
+                hooks.emit(AutorouteProgress {
+                    stage: AutorouteStage::DiffPairs,
+                    routed_nets: routed_nets_done.len(),
+                    total_nets: total_nets_count,
+                    open_connections: count_total_open(&work, &scope),
+                    pass: 1,
+                });
+            }
+            for pair_id in pair_ids {
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
+                    continue;
+                };
+                if !in_scope(dp.positive) && !in_scope(dp.negative) {
+                    continue;
+                }
+                let pref = brief
+                    .net_pref(&work, dp.positive)
+                    .or_else(|| brief.net_pref(&work, dp.negative));
+                let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+                    let fp_hint = guidance.pair_hint([dp.positive, dp.negative]);
+                    let merged =
+                        merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
+                    let mut corr = merged.corridor;
+                    for name in guidance.corridor_portal_names(&space, &[dp.positive, dp.negative])
+                    {
+                        if !corr.contains(&name) {
+                            corr.push(name);
+                        }
+                    }
+                    let pricing = guidance.portal_pricing_for(&[dp.positive, dp.negative]);
+                    (merged.prefer_layers, corr, pricing)
+                } else {
+                    (
+                        pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                        pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                        PortalPricing::default(),
+                    )
+                };
+                let req = RouteConnectRequest {
+                    pair: Some(pair_id),
+                    prefer_layers,
+                    corridor,
+                    max_vias: pref.and_then(|p| p.max_vias).or(brief.max_vias),
+                    max_detour: brief.max_detour,
+                    mode: brief.mode,
+                    ..Default::default()
+                };
+                let t_before = work.tracks.len();
+                let v_before = work.vias.len();
+                let gp_slice = pair_global_paths
+                    .get(&pair_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Ok(rep) = route_pair_connect_with_context(
+                    &mut work,
+                    pair_id,
+                    &req,
+                    &fp_pricing,
+                    gp_slice,
+                    profile,
+                    use_floorplan,
+                ) {
+                    if !rep.routed {
+                        blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
+                        blockers.insert(dp.negative, (rep.blocked, rep.cuts));
+                    } else if work.tracks.len() > t_before || work.vias.len() > v_before {
+                        space.patch_since(&work, t_before, v_before);
                     }
                 }
-                let pricing = guidance.portal_pricing_for(&[dp.positive, dp.negative]);
-                (merged.prefer_layers, corr, pricing)
-            } else {
-                (
-                    pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
-                    pref.map(|p| p.corridor.clone()).unwrap_or_default(),
-                    PortalPricing::default(),
-                )
-            };
-            let req = RouteConnectRequest {
-                pair: Some(pair_id),
-                prefer_layers,
-                corridor,
-                max_vias: pref.and_then(|p| p.max_vias).or(brief.max_vias),
-                max_detour: brief.max_detour,
-                mode: brief.mode,
-                ..Default::default()
-            };
-            let t_before = work.tracks.len();
-            let v_before = work.vias.len();
-            let gp_slice = pair_global_paths
-                .get(&pair_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if let Ok(rep) = route_pair_connect_with_context(
-                &mut work,
-                pair_id,
-                &req,
-                &fp_pricing,
-                gp_slice,
-                profile,
-                use_floorplan,
-            ) {
-                if !rep.routed {
-                    blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
-                    blockers.insert(dp.negative, (rep.blocked, rep.cuts));
-                } else if work.tracks.len() > t_before || work.vias.len() > v_before {
+            }
+
+            // Finish any remaining pair-adjacent (`<= 1.1 mm`) deferred SMD plane
+            // stitches now that differential pair breakouts are committed.
+            for &net in &plane_nets {
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                let mut own_planes = own_plane_layers(&work, net);
+                if use_floorplan {
+                    prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+                }
+                let class = layout::net_class(&work, net);
+                let width = work.rules.track_width(class).value;
+                let t_before = work.tracks.len();
+                let v_before = work.vias.len();
+                let _ = fanout_smd_pads_to_plane(&mut work, net, width, &own_planes, brief.mode);
+                if work.tracks.len() != t_before || work.vias.len() != v_before {
                     space.patch_since(&work, t_before, v_before);
                 }
             }
-        }
 
-        // Finish any remaining pair-adjacent (`<= 1.1 mm`) deferred SMD plane
-        // stitches now that differential pair breakouts are committed.
-        for &net in &plane_nets {
-            check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
-            let mut own_planes = own_plane_layers(&work, net);
-            if use_floorplan {
-                prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
-            }
-            let class = layout::net_class(&work, net);
-            let width = work.rules.track_width(class).value;
-            let t_before = work.tracks.len();
-            let v_before = work.vias.len();
-            let _ = fanout_smd_pads_to_plane(&mut work, net, width, &own_planes, brief.mode);
-            if work.tracks.len() != t_before || work.vias.len() != v_before {
-                space.patch_since(&work, t_before, v_before);
-            }
+            // 3b. Realize single-ended Stage 3 critical signals + feedback renegotiation.
+            let stage3_reneg_rounds = realize_stage_single_ended(
+                &mut work,
+                &stage3_brief,
+                profile,
+                active_strategy,
+                hooks,
+                use_floorplan,
+                has_blueprints,
+                &bp_guides,
+                &bp_plan.barriers,
+                &mut space,
+                &mut ref_index,
+                &mut aux,
+                &mut guidance,
+                &mut global_crit,
+                &mut extra_portal_history,
+                &mut extra_via_history,
+                &mut prior_state,
+                &prior_tuning,
+                None,
+                &mut routed_nets_done,
+                &mut failed_tasks,
+                &mut blockers,
+                &mut left_corridors,
+                total_nets_count,
+                1,
+            )?;
+            total_neg_rounds += stage3_reneg_rounds;
+            merge_global_plan(&mut combined_global, global_crit);
         }
-
-        // 3b. Realize single-ended Stage 3 critical signals + feedback renegotiation.
-        let stage3_reneg_rounds = realize_stage_single_ended(
-            &mut work,
-            &stage3_brief,
-            profile,
-            active_strategy,
-            hooks,
-            use_floorplan,
-            has_blueprints,
-            &bp_guides,
-            &bp_plan.barriers,
-            &mut space,
-            &mut ref_index,
-            &mut aux,
-            &mut guidance,
-            &mut global_crit,
-            &mut extra_portal_history,
-            &mut extra_via_history,
-            &mut prior_state,
-            &prior_tuning,
-            None,
-            &mut routed_nets_done,
-            &mut failed_tasks,
-            &mut blockers,
-            &mut left_corridors,
+        stage_grades.push(compute_stage_grade(
+            &work,
+            RoutingStage::Critical,
+            scope.as_ref(),
             total_nets_count,
-            1,
-        )?;
-        total_neg_rounds += stage3_reneg_rounds;
-        merge_global_plan(&mut combined_global, global_crit);
+            &signal_classes,
+            &blockers,
+        ));
     }
 
     // =========================================================================
@@ -851,392 +927,397 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     //   All `SlowDigital` nets (`IntraBlock -> IntraArea -> Global` / `L3a`).
     //   Wave 2 Learned Prior re-rasterizes committed Stages 1+2+3 copper!
     // =========================================================================
-    if !slow_nets.is_empty() {
-        // Fresh CDT RouteSpace + ReferencePlaneIndex on committed Stages 1+2+3 copper.
-        space = RouteSpace::of(&work);
-        ref_index = ReferencePlaneIndex::of(&work);
-        aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
-        if use_floorplan || has_blueprints {
-            guidance = if use_floorplan {
-                FloorplanGuidance::from_project(&work, &space, profile)
-            } else {
-                FloorplanGuidance::default()
-            };
-            if has_blueprints {
-                guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
-            }
-        }
-
-        // Wave 2 Learned Prior: predict Stage 4 Slow nets conditioned on committed Stages 1+2+3.
-        if let Some(backend) = prior_backend
-            && prior_tuning.waves >= 2
-        {
-            let wave2_nets = prior_target_nets(&work, &slow_nets, prior_tuning.min_manhattan_mm);
-            prior_state.predict(
-                backend,
-                &work,
-                &space,
-                &wave2_nets,
-                &prior_tuning,
-                hooks.cancel,
-            );
-            check_cancel(routed_nets_done.len(), total_nets_count, 0, 2)?;
-        }
-
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::GlobalNegotiation,
-            routed_nets: routed_nets_done.len(),
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: 2,
-        });
-        let mut stage4_brief = brief.clone();
-        stage4_brief.nets = slow_nets.clone();
-
-        let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
-        let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
-        let mut global_slow = solve_global_with_prior(
-            &work,
-            &stage4_brief,
-            profile,
-            &space,
-            &aux,
-            &guidance,
-            &extra_portal_history,
-            &extra_via_history,
-            active_strategy,
-            None,
-            None,
-            false,
-            hooks.cancel,
-            global_prior(&prior_state, &prior_tuning),
-        );
-        check_cancel(
-            routed_nets_done.len(),
-            total_nets_count,
-            count_total_open(&work, &scope),
-            2,
-        )?;
-        total_neg_rounds += global_slow.negotiation_rounds;
-        left_corridors.extend(global_slow.left_corridor.iter().copied());
-        for (n, cuts) in &global_slow.cuts_by_net {
-            blockers
-                .entry(*n)
-                .or_insert((None, Vec::new()))
-                .1
-                .extend(cuts.clone());
-        }
-        record_l3a_victim_ranks(
-            active_strategy,
-            &global_slow,
-            &space,
-            work.board_size,
-            &mut l3a_victim_rank,
-        );
-
-        let wave3_backend = if prior_tuning.waves >= 3 {
-            prior_backend
-        } else {
-            None
-        };
-        let stage4_reneg_rounds = realize_stage_single_ended(
-            &mut work,
-            &stage4_brief,
-            profile,
-            active_strategy,
-            hooks,
-            use_floorplan,
-            has_blueprints,
-            &bp_guides,
-            &bp_plan.barriers,
-            &mut space,
-            &mut ref_index,
-            &mut aux,
-            &mut guidance,
-            &mut global_slow,
-            &mut extra_portal_history,
-            &mut extra_via_history,
-            &mut prior_state,
-            &prior_tuning,
-            wave3_backend,
-            &mut routed_nets_done,
-            &mut failed_tasks,
-            &mut blockers,
-            &mut left_corridors,
-            total_nets_count,
-            2,
-        )?;
-        total_neg_rounds += stage4_reneg_rounds;
-        merge_global_plan(&mut combined_global, global_slow);
-    }
-
-    // Any remaining open airwires on plane-filled nets (e.g. tight pads deferred
-    // around pair escapes that still need an explicit connection).
-    for &net in &plane_nets {
-        check_cancel(routed_nets_done.len(), total_nets_count, 0, 2)?;
-        route_power_rail_net(
-            &mut work,
-            net,
-            brief,
-            profile,
-            use_floorplan,
-            &mut failed_tasks,
-            &mut blockers,
-        );
-    }
-
-    // Stage 4: Adaptive escalating rip-up and reroute (up to 6 victims,
-    // controlled sideways moves, Tier 0/1 protection, AND diff-pair recovery so
-    // `pair_nets` are never permanently abandoned when blocked by non-pair copper!).
     let mut ripup_rounds = 0usize;
-    let mut visited_open_states: BTreeSet<Vec<Id>> = BTreeSet::new();
-    let mut sideways_used = 0usize;
-    let mut victim_budget = 2usize;
-    const MAX_SIDEWAYS_MOVES: usize = 2;
-
-    let mut ripup_trials = 0usize;
-    let mut stalled_rounds = 0usize;
-    for round in 0..profile.max_ripup_rounds {
-        if ripup_trials >= MAX_RIPUP_TRIALS || stalled_rounds >= MAX_STALLED_RIPUP_ROUNDS {
-            break;
-        }
-        let open_pairs_now = remaining_open_diff_pairs(&work, &scope);
-        let open_single_now = remaining_open_connections(&work, &scope, &pair_nets);
-        if open_pairs_now.is_empty() && open_single_now.is_empty() {
-            break;
-        }
-        let open_before = count_total_open(&work, &scope);
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::RipupReroute,
-            routed_nets: total_nets_count.saturating_sub(open_before),
-            total_nets: total_nets_count,
-            open_connections: open_before,
-            pass: round + 1,
-        });
-        check_cancel(
-            total_nets_count.saturating_sub(open_before),
-            total_nets_count,
-            open_before,
-            round + 1,
-        )?;
-        ripup_rounds = round + 1;
-        let max_victims = victim_budget.min(6);
-        let mut improved = false;
-
-        // 4a. Recover any open differential pairs by ripping up conflicting
-        //     unlocked NON-PAIR nets around their endpoints/corridor.
-        for pair_id in open_pairs_now {
-            check_cancel(0, total_nets_count, open_before, round + 1)?;
-            let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
-                continue;
-            };
-            let edges = open_pair_instance_edges(&work, &dp);
-            let Some((sp, ep)) = edges.first() else {
-                continue;
-            };
-            let sc = [
-                0.5 * (sp[0].position[0] + sp[1].position[0]),
-                0.5 * (sp[0].position[1] + sp[1].position[1]),
-            ];
-            let ec = [
-                0.5 * (ep[0].position[0] + ep[1].position[0]),
-                0.5 * (ep[0].position[1] + ep[1].position[1]),
-            ];
-            let cut_slice: Vec<CutReport> = blockers
-                .get(&dp.positive)
-                .or_else(|| blockers.get(&dp.negative))
-                .map(|(_, c)| c.clone())
-                .unwrap_or_default();
-            let victim_nets = choose_ripup_victims(
-                &work,
-                dp.positive,
-                RoutingStage::Critical,
-                RoutingTier::DiffPairOrFastLane,
-                sc,
-                ec,
-                None,
-                &cut_slice,
-                &pair_nets,
-                &bp_commit.protected.nets,
-                &effective_net_stages,
-                &net_tiers,
-                &l3a_victim_rank,
-                max_victims,
-            );
-            if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
-                continue;
-            }
-            ripup_trials += 1;
-            let mut trial = work.clone();
-            let _ = unroute::apply_preserving_stitching(
-                &mut trial,
-                &UnrouteRequest {
-                    nets: victim_nets.clone(),
-                    ..Default::default()
-                },
-            );
-            let pref = brief
-                .net_pref(&trial, dp.positive)
-                .or_else(|| brief.net_pref(&trial, dp.negative));
-            let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
-                let cur_space = RouteSpace::of(&trial);
-                let mut cur_guidance = if use_floorplan {
-                    FloorplanGuidance::from_project(&trial, &cur_space, profile)
+    let mut repair_summary = repair::BoardRepairSummary::default();
+    if run_stage(RoutingStage::Slow) {
+        if !slow_nets.is_empty() {
+            // Fresh CDT RouteSpace + ReferencePlaneIndex on committed Stages 1+2+3 copper.
+            space = RouteSpace::of(&work);
+            ref_index = ReferencePlaneIndex::of(&work);
+            aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
+            if use_floorplan || has_blueprints {
+                guidance = if use_floorplan {
+                    FloorplanGuidance::from_project(&work, &space, profile)
                 } else {
                     FloorplanGuidance::default()
                 };
                 if has_blueprints {
-                    cur_guidance.merge_blueprint(&cur_space, &bp_guides, &bp_plan.barriers);
+                    guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
                 }
-                let fp_hint = cur_guidance.pair_hint([dp.positive, dp.negative]);
-                let merged = merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
-                let mut corr = merged.corridor;
-                for name in
-                    cur_guidance.corridor_portal_names(&cur_space, &[dp.positive, dp.negative])
-                {
-                    if !corr.contains(&name) {
-                        corr.push(name);
-                    }
-                }
-                let pricing = cur_guidance.portal_pricing_for(&[dp.positive, dp.negative]);
-                (merged.prefer_layers, corr, pricing)
-            } else {
-                (
-                    pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
-                    pref.map(|p| p.corridor.clone()).unwrap_or_default(),
-                    PortalPricing::default(),
-                )
-            };
-            let req = RouteConnectRequest {
-                pair: Some(pair_id),
-                prefer_layers,
-                corridor,
-                max_vias: pref.and_then(|p| p.max_vias).or(brief.max_vias),
-                max_detour: brief.max_detour,
-                mode: brief.mode,
-                ..Default::default()
-            };
-            let Ok(rep) = route_pair_connect_with_context(
-                &mut trial,
-                pair_id,
-                &req,
-                &fp_pricing,
-                &[],
-                profile,
-                use_floorplan,
-            ) else {
-                continue;
-            };
-            if !rep.routed {
-                continue;
             }
-            let new_blockers = reroute_victims(
-                &mut trial,
-                &victim_nets,
+
+            // Wave 2 Learned Prior: predict Stage 4 Slow nets conditioned on committed Stages 1+2+3.
+            if let Some(backend) = prior_backend
+                && (prior_tuning.waves >= 2 || !run_stage(RoutingStage::Critical))
+            {
+                let wave2_nets =
+                    prior_target_nets(&work, &slow_nets, prior_tuning.min_manhattan_mm);
+                prior_state.predict(
+                    backend,
+                    &work,
+                    &space,
+                    &wave2_nets,
+                    &prior_tuning,
+                    hooks.cancel,
+                );
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 2)?;
+            }
+
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::GlobalNegotiation,
+                routed_nets: routed_nets_done.len(),
+                total_nets: total_nets_count,
+                open_connections: count_total_open(&work, &scope),
+                pass: 2,
+            });
+            let mut stage4_brief = brief.clone();
+            stage4_brief.nets = slow_nets.clone();
+
+            let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
+            let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
+            let mut global_slow = solve_global_with_prior(
+                &work,
+                &stage4_brief,
+                profile,
+                &space,
+                &aux,
+                &guidance,
+                &extra_portal_history,
+                &extra_via_history,
+                active_strategy,
+                None,
+                None,
+                false,
+                hooks.cancel,
+                global_prior(&prior_state, &prior_tuning),
+            );
+            check_cancel(
+                routed_nets_done.len(),
+                total_nets_count,
+                count_total_open(&work, &scope),
+                2,
+            )?;
+            total_neg_rounds += global_slow.negotiation_rounds;
+            left_corridors.extend(global_slow.left_corridor.iter().copied());
+            for (n, cuts) in &global_slow.cuts_by_net {
+                blockers
+                    .entry(*n)
+                    .or_insert((None, Vec::new()))
+                    .1
+                    .extend(cuts.clone());
+            }
+            record_l3a_victim_ranks(
+                active_strategy,
+                &global_slow,
+                &space,
+                work.board_size,
+                &mut l3a_victim_rank,
+            );
+
+            let wave3_backend = if prior_tuning.waves >= 3 {
+                prior_backend
+            } else {
+                None
+            };
+            let stage4_reneg_rounds = realize_stage_single_ended(
+                &mut work,
+                &stage4_brief,
+                profile,
+                active_strategy,
+                hooks,
+                use_floorplan,
+                has_blueprints,
+                &bp_guides,
+                &bp_plan.barriers,
+                &mut space,
+                &mut ref_index,
+                &mut aux,
+                &mut guidance,
+                &mut global_slow,
+                &mut extra_portal_history,
+                &mut extra_via_history,
+                &mut prior_state,
+                &prior_tuning,
+                wave3_backend,
+                &mut routed_nets_done,
+                &mut failed_tasks,
+                &mut blockers,
+                &mut left_corridors,
+                total_nets_count,
+                2,
+            )?;
+            total_neg_rounds += stage4_reneg_rounds;
+            merge_global_plan(&mut combined_global, global_slow);
+        }
+
+        // Any remaining open airwires on plane-filled nets (e.g. tight pads deferred
+        // around pair escapes that still need an explicit connection).
+        for &net in &plane_nets {
+            check_cancel(routed_nets_done.len(), total_nets_count, 0, 2)?;
+            route_power_rail_net(
+                &mut work,
+                net,
                 brief,
                 profile,
                 use_floorplan,
-                &bp_guides,
-                &bp_plan.barriers,
+                &mut failed_tasks,
+                &mut blockers,
             );
-            let open_after = count_total_open(&trial, &scope);
-            if open_after < open_before {
-                work = trial;
-                blockers.remove(&dp.positive);
-                blockers.remove(&dp.negative);
-                for (vn, reason, cuts) in new_blockers {
-                    blockers.insert(vn, (Some(reason), cuts));
-                }
-                improved = true;
-                sideways_used = 0;
+        }
+
+        // Stage 4: Adaptive escalating rip-up and reroute (up to 6 victims,
+        // controlled sideways moves, Tier 0/1 protection, AND diff-pair recovery so
+        // `pair_nets` are never permanently abandoned when blocked by non-pair copper!).
+        let mut visited_open_states: BTreeSet<Vec<Id>> = BTreeSet::new();
+        let mut sideways_used = 0usize;
+        let mut victim_budget = 2usize;
+        const MAX_SIDEWAYS_MOVES: usize = 2;
+
+        let mut ripup_trials = 0usize;
+        let mut stalled_rounds = 0usize;
+        for round in 0..profile.max_ripup_rounds {
+            if ripup_trials >= MAX_RIPUP_TRIALS || stalled_rounds >= MAX_STALLED_RIPUP_ROUNDS {
                 break;
             }
-        }
-        if improved {
-            continue;
-        }
+            let open_pairs_now = remaining_open_diff_pairs(&work, &scope);
+            let open_single_now = remaining_open_connections(&work, &scope, &pair_nets);
+            if open_pairs_now.is_empty() && open_single_now.is_empty() {
+                break;
+            }
+            let open_before = count_total_open(&work, &scope);
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::RipupReroute,
+                routed_nets: total_nets_count.saturating_sub(open_before),
+                total_nets: total_nets_count,
+                open_connections: open_before,
+                pass: round + 1,
+            });
+            check_cancel(
+                total_nets_count.saturating_sub(open_before),
+                total_nets_count,
+                open_before,
+                round + 1,
+            )?;
+            ripup_rounds = round + 1;
+            let max_victims = victim_budget.min(6);
+            let mut improved = false;
 
-        // 4b. Single-ended escalating rip-up with controlled sideways moves.
-        struct SidewaysCandidate {
-            trial: Project,
-            net: Id,
-            new_blockers: Vec<(Id, String, Vec<CutReport>)>,
-            next_sig: Vec<Id>,
-        }
-        let mut best_sideways: Option<SidewaysCandidate> = None;
-        let current_sig: Vec<Id> = open_single_now.iter().map(|(n, _, _)| *n).collect();
-        visited_open_states.insert(current_sig);
-
-        // Rotate net order across rounds so persistently blocked nets get priority.
-        let mut rotated_open = open_single_now;
-        if !rotated_open.is_empty() {
-            let rot = round % rotated_open.len();
-            rotated_open.rotate_left(rot);
-        }
-
-        for (net, pa, pb) in rotated_open {
-            check_cancel(0, total_nets_count, open_before, round + 1)?;
-            let blocker_obj = failed_tasks
-                .iter()
-                .find(|t| t.net == net)
-                .and_then(|t| t.blocker);
-            let cut_slice: Vec<CutReport> = blockers
-                .get(&net)
-                .map(|(_, c)| c.clone())
-                .unwrap_or_default();
-            let target_tier = net_tiers
-                .get(&net)
-                .copied()
-                .unwrap_or(RoutingTier::GlobalSignal);
-            let target_stage = effective_net_stages
-                .get(&net)
-                .copied()
-                .unwrap_or(RoutingStage::Slow);
-            let victim_nets = choose_ripup_victims(
-                &work,
-                net,
-                target_stage,
-                target_tier,
-                pa.position,
-                pb.position,
-                blocker_obj,
-                &cut_slice,
-                &pair_nets,
-                &bp_commit.protected.nets,
-                &effective_net_stages,
-                &net_tiers,
-                &l3a_victim_rank,
-                max_victims,
-            );
-            if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
+            // 4a. Recover any open differential pairs by ripping up conflicting
+            //     unlocked NON-PAIR nets around their endpoints/corridor.
+            for pair_id in open_pairs_now {
+                check_cancel(0, total_nets_count, open_before, round + 1)?;
+                let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
+                    continue;
+                };
+                let edges = open_pair_instance_edges(&work, &dp);
+                let Some((sp, ep)) = edges.first() else {
+                    continue;
+                };
+                let sc = [
+                    0.5 * (sp[0].position[0] + sp[1].position[0]),
+                    0.5 * (sp[0].position[1] + sp[1].position[1]),
+                ];
+                let ec = [
+                    0.5 * (ep[0].position[0] + ep[1].position[0]),
+                    0.5 * (ep[0].position[1] + ep[1].position[1]),
+                ];
+                let cut_slice: Vec<CutReport> = blockers
+                    .get(&dp.positive)
+                    .or_else(|| blockers.get(&dp.negative))
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                let victim_nets = choose_ripup_victims(
+                    &work,
+                    dp.positive,
+                    RoutingStage::Critical,
+                    RoutingTier::DiffPairOrFastLane,
+                    sc,
+                    ec,
+                    None,
+                    &cut_slice,
+                    &pair_nets,
+                    &bp_commit.protected.nets,
+                    &effective_net_stages,
+                    &net_tiers,
+                    &l3a_victim_rank,
+                    max_victims,
+                );
+                if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
+                    continue;
+                }
+                ripup_trials += 1;
+                let mut trial = work.clone();
+                let _ = unroute::apply_preserving_stitching(
+                    &mut trial,
+                    &UnrouteRequest {
+                        nets: victim_nets.clone(),
+                        ..Default::default()
+                    },
+                );
+                let pref = brief
+                    .net_pref(&trial, dp.positive)
+                    .or_else(|| brief.net_pref(&trial, dp.negative));
+                let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
+                    let cur_space = RouteSpace::of(&trial);
+                    let mut cur_guidance = if use_floorplan {
+                        FloorplanGuidance::from_project(&trial, &cur_space, profile)
+                    } else {
+                        FloorplanGuidance::default()
+                    };
+                    if has_blueprints {
+                        cur_guidance.merge_blueprint(&cur_space, &bp_guides, &bp_plan.barriers);
+                    }
+                    let fp_hint = cur_guidance.pair_hint([dp.positive, dp.negative]);
+                    let merged =
+                        merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
+                    let mut corr = merged.corridor;
+                    for name in
+                        cur_guidance.corridor_portal_names(&cur_space, &[dp.positive, dp.negative])
+                    {
+                        if !corr.contains(&name) {
+                            corr.push(name);
+                        }
+                    }
+                    let pricing = cur_guidance.portal_pricing_for(&[dp.positive, dp.negative]);
+                    (merged.prefer_layers, corr, pricing)
+                } else {
+                    (
+                        pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                        pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                        PortalPricing::default(),
+                    )
+                };
+                let req = RouteConnectRequest {
+                    pair: Some(pair_id),
+                    prefer_layers,
+                    corridor,
+                    max_vias: pref.and_then(|p| p.max_vias).or(brief.max_vias),
+                    max_detour: brief.max_detour,
+                    mode: brief.mode,
+                    ..Default::default()
+                };
+                let Ok(rep) = route_pair_connect_with_context(
+                    &mut trial,
+                    pair_id,
+                    &req,
+                    &fp_pricing,
+                    &[],
+                    profile,
+                    use_floorplan,
+                ) else {
+                    continue;
+                };
+                if !rep.routed {
+                    continue;
+                }
+                let new_blockers = reroute_victims(
+                    &mut trial,
+                    &victim_nets,
+                    brief,
+                    profile,
+                    use_floorplan,
+                    &bp_guides,
+                    &bp_plan.barriers,
+                );
+                let open_after = count_total_open(&trial, &scope);
+                if open_after < open_before {
+                    work = trial;
+                    blockers.remove(&dp.positive);
+                    blockers.remove(&dp.negative);
+                    for (vn, reason, cuts) in new_blockers {
+                        blockers.insert(vn, (Some(reason), cuts));
+                    }
+                    improved = true;
+                    sideways_used = 0;
+                    break;
+                }
+            }
+            if improved {
                 continue;
             }
-            ripup_trials += 1;
 
-            let mut trial = work.clone();
-            let _ = unroute::apply_preserving_stitching(
-                &mut trial,
-                &UnrouteRequest {
-                    nets: victim_nets.clone(),
-                    ..Default::default()
-                },
-            );
+            // 4b. Single-ended escalating rip-up with controlled sideways moves.
+            struct SidewaysCandidate {
+                trial: Project,
+                net: Id,
+                new_blockers: Vec<(Id, String, Vec<CutReport>)>,
+                next_sig: Vec<Id>,
+            }
+            let mut best_sideways: Option<SidewaysCandidate> = None;
+            let current_sig: Vec<Id> = open_single_now.iter().map(|(n, _, _)| *n).collect();
+            visited_open_states.insert(current_sig);
 
-            // Route the previously blocked net FIRST (giving it priority!).
-            let pref = brief.net_pref(&trial, net);
-            let Ok((allowed_layers, via_budget)) = net_constraints(
-                &trial,
-                net,
-                pref.and_then(|p| p.max_vias)
-                    .or(brief.max_vias)
-                    .or(Some(profile.default_max_vias)),
-            ) else {
-                continue;
-            };
-            let class = layout::net_class(&trial, net);
-            let width = trial.rules.track_width(class).value;
-            let (prefer_layers, corridor, fp_pricing, eff_width) =
-                if use_floorplan || has_blueprints {
+            // Rotate net order across rounds so persistently blocked nets get priority.
+            let mut rotated_open = open_single_now;
+            if !rotated_open.is_empty() {
+                let rot = round % rotated_open.len();
+                rotated_open.rotate_left(rot);
+            }
+
+            for (net, pa, pb) in rotated_open {
+                check_cancel(0, total_nets_count, open_before, round + 1)?;
+                let blocker_obj = failed_tasks
+                    .iter()
+                    .find(|t| t.net == net)
+                    .and_then(|t| t.blocker);
+                let cut_slice: Vec<CutReport> = blockers
+                    .get(&net)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                let target_tier = net_tiers
+                    .get(&net)
+                    .copied()
+                    .unwrap_or(RoutingTier::GlobalSignal);
+                let target_stage = effective_net_stages
+                    .get(&net)
+                    .copied()
+                    .unwrap_or(RoutingStage::Slow);
+                let victim_nets = choose_ripup_victims(
+                    &work,
+                    net,
+                    target_stage,
+                    target_tier,
+                    pa.position,
+                    pb.position,
+                    blocker_obj,
+                    &cut_slice,
+                    &pair_nets,
+                    &bp_commit.protected.nets,
+                    &effective_net_stages,
+                    &net_tiers,
+                    &l3a_victim_rank,
+                    max_victims,
+                );
+                if victim_nets.is_empty() || ripup_trials >= MAX_RIPUP_TRIALS {
+                    continue;
+                }
+                ripup_trials += 1;
+
+                let mut trial = work.clone();
+                let _ = unroute::apply_preserving_stitching(
+                    &mut trial,
+                    &UnrouteRequest {
+                        nets: victim_nets.clone(),
+                        ..Default::default()
+                    },
+                );
+
+                // Route the previously blocked net FIRST (giving it priority!).
+                let pref = brief.net_pref(&trial, net);
+                let Ok((allowed_layers, via_budget)) = net_constraints(
+                    &trial,
+                    net,
+                    pref.and_then(|p| p.max_vias)
+                        .or(brief.max_vias)
+                        .or(Some(profile.default_max_vias)),
+                ) else {
+                    continue;
+                };
+                let class = layout::net_class(&trial, net);
+                let width = trial.rules.track_width(class).value;
+                let (prefer_layers, corridor, fp_pricing, eff_width) = if use_floorplan
+                    || has_blueprints
+                {
                     let cur_space = RouteSpace::of(&trial);
                     let mut cur_guidance = if use_floorplan {
                         FloorplanGuidance::from_project(&trial, &cur_space, profile)
@@ -1262,453 +1343,633 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         width,
                     )
                 };
-            let res = connect_pad_pair(
-                &mut trial,
-                net,
-                eff_width,
-                &pa,
-                &pb,
-                &allowed_layers,
-                &prefer_layers,
-                &corridor,
-                via_budget,
-                brief.max_detour,
-                brief.mode,
-                &fp_pricing,
-                None,
-            );
-            if !matches!(res, SingleOutcome::Routed { .. }) {
-                if let SingleOutcome::Blocked {
-                    reason,
-                    blocker,
-                    cuts,
-                    ..
-                } = res
-                {
-                    if let Some(ft) = failed_tasks.iter_mut().find(|t| t.net == net) {
-                        ft.blocker = blocker;
-                    } else {
-                        failed_tasks.push(FailedTask { net, blocker });
-                    }
-                    blockers.insert(net, (Some(reason), cuts));
-                }
-                continue;
-            }
-
-            // Re-route the ripped-up victim net(s), preserving floorplan guidance!
-            let new_blockers = reroute_victims(
-                &mut trial,
-                &victim_nets,
-                brief,
-                profile,
-                use_floorplan,
-                &bp_guides,
-                &bp_plan.barriers,
-            );
-
-            let open_after = count_total_open(&trial, &scope);
-            if open_after < open_before {
-                work = trial;
-                blockers.remove(&net);
-                failed_tasks.retain(|t| t.net != net);
-                for (vn, reason, cuts) in new_blockers {
-                    blockers.insert(vn, (Some(reason), cuts));
-                }
-                improved = true;
-                sideways_used = 0;
-                victim_budget = 2;
-                break;
-            } else if open_after == open_before
-                && sideways_used < MAX_SIDEWAYS_MOVES
-                && best_sideways.is_none()
-            {
-                let next_sig: Vec<Id> = remaining_open_connections(&trial, &scope, &pair_nets)
-                    .into_iter()
-                    .map(|(n, _, _)| n)
-                    .collect();
-                if !visited_open_states.contains(&next_sig) {
-                    best_sideways = Some(SidewaysCandidate {
-                        trial,
-                        net,
-                        new_blockers,
-                        next_sig,
-                    });
-                }
-            }
-        }
-        if improved {
-            stalled_rounds = 0;
-        } else {
-            stalled_rounds += 1;
-        }
-        if !improved {
-            if let Some(SidewaysCandidate {
-                trial,
-                net,
-                new_blockers,
-                next_sig,
-            }) = best_sideways
-            {
-                work = trial;
-                blockers.remove(&net);
-                failed_tasks.retain(|t| t.net != net);
-                for (vn, reason, cuts) in new_blockers {
-                    blockers.insert(vn, (Some(reason), cuts));
-                }
-                visited_open_states.insert(next_sig);
-                sideways_used += 1;
-                victim_budget = (victim_budget + 2).min(6);
-            } else if victim_budget < 6 {
-                // Escalate victim set (`2 -> 4 -> 6`) before giving up!
-                victim_budget = (victim_budget + 2).min(6);
-            } else {
-                break;
-            }
-        }
-    }
-
-    // Stage 4b (Slice A9): Exact Window Repair on a FRESH `RouteSpace` —
-    // triggered ONLY on cuts left unresolved after PathFinder v2 + shove + rip-up.
-    let open_after_stage4 = remaining_open_connections(&work, &scope, &pair_nets);
-    let repair_summary = if !open_after_stage4.is_empty() {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::WindowRepair,
-            routed_nets: total_nets_count.saturating_sub(open_after_stage4.len()),
-            total_nets: total_nets_count,
-            open_connections: open_after_stage4.len(),
-            pass: ripup_rounds + 1,
-        });
-        check_cancel(
-            0,
-            total_nets_count,
-            open_after_stage4.len(),
-            ripup_rounds + 1,
-        )?;
-        // Always rebuild a fresh RouteSpace before Stage 4b window repair!
-        // Protect Stages 1, 2, 3 and exact blueprints so Stage 4 window repair
-        // strictly obeys the monotonic `victim_stage >= target_stage` invariant.
-        space = RouteSpace::of(&work);
-        let mut protected_repair_nets = pair_nets.clone();
-        protected_repair_nets.extend(bp_commit.protected.nets.iter().copied());
-        for (&nid, &st) in &effective_net_stages {
-            if st < RoutingStage::Slow {
-                protected_repair_nets.insert(nid);
-            }
-        }
-        repair::repair_unresolved_windows_cancellable(
-            &mut work,
-            &mut space,
-            &mut blockers,
-            brief,
-            profile,
-            &scope,
-            &protected_repair_nets,
-            hooks.cancel,
-        )
-    } else {
-        repair::BoardRepairSummary::default()
-    };
-    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-
-    // Stage 4c: Last-resort inner reference-plane fallback. Normal routing
-    // keeps signals off foreign inner GND/power planes (`net_constraints`);
-    // only connections that every outer/signal layer failed to complete may
-    // cut a plane here.
-    let open_after_repair = remaining_open_connections(&work, &scope, &pair_nets);
-    if !open_after_repair.is_empty() {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::RipupReroute,
-            routed_nets: total_nets_count.saturating_sub(open_after_repair.len()),
-            total_nets: total_nets_count,
-            open_connections: open_after_repair.len(),
-            pass: ripup_rounds + 2,
-        });
-    }
-    for (net, pa, pb) in open_after_repair {
-        check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-        if inner_reference_planes_for(&work, &[net]).is_empty() {
-            continue;
-        }
-        if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
-            continue;
-        }
-        // The plane opens the layer change, but the pad escape on the outer
-        // layer can still be walled by foreign copper. Two trials, first kept
-        // wins: (1) rip up whatever the router reports in the way, one net at
-        // a time; (2) rip up the Stage 4 victim set around the connection.
-        // Either way the open net is routed first and every victim after it,
-        // on the outer layers when they take it back, else on the planes too.
-        let target_stage = effective_net_stages
-            .get(&net)
-            .copied()
-            .unwrap_or(RoutingStage::Slow);
-        let neighbours: Vec<Id> = {
-            let cut_slice: Vec<CutReport> = blockers
-                .get(&net)
-                .map(|(_, c)| c.clone())
-                .unwrap_or_default();
-            let blocker_obj = failed_tasks
-                .iter()
-                .find(|t| t.net == net)
-                .and_then(|t| t.blocker);
-            choose_ripup_victims(
-                &work,
-                net,
-                target_stage,
-                net_tiers
-                    .get(&net)
-                    .copied()
-                    .unwrap_or(RoutingTier::GlobalSignal),
-                pa.position,
-                pb.position,
-                blocker_obj,
-                &cut_slice,
-                &pair_nets,
-                &bp_commit.protected.nets,
-                &effective_net_stages,
-                &net_tiers,
-                &l3a_victim_rank,
-                PLANE_FALLBACK_NEIGHBOURS,
-            )
-            .into_iter()
-            .filter(|&v| {
-                own_plane_layers(&work, v).is_empty()
-                    && layout::pads(&work).iter().filter(|p| p.net == v).count() <= MAX_VICTIM_PADS
-            })
-            .collect()
-        };
-        let mut seeds: Vec<Vec<Id>> = vec![Vec::new()];
-        if !neighbours.is_empty() {
-            seeds.push(neighbours);
-        }
-        let open_now = count_total_open(&work, &scope);
-        for seed in seeds {
-            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-            let mut trial = work.clone();
-            if !seed.is_empty() {
-                let _ = unroute::apply_preserving_stitching(
+                let res = connect_pad_pair(
                     &mut trial,
-                    &UnrouteRequest {
-                        nets: seed.clone(),
-                        ..Default::default()
-                    },
+                    net,
+                    eff_width,
+                    &pa,
+                    &pb,
+                    &allowed_layers,
+                    &prefer_layers,
+                    &corridor,
+                    via_budget,
+                    brief.max_detour,
+                    brief.mode,
+                    &fp_pricing,
+                    None,
                 );
-            }
-            let max_victims = seed.len() + PLANE_FALLBACK_VICTIMS;
-            let mut victims = seed.clone();
-            // A stack: the open net first, then the victims in order.
-            let mut queue: Vec<Id> = seed.iter().rev().copied().collect();
-            queue.push(net);
-            while let Some(cur) = queue.pop() {
-                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-                if cur != net {
-                    let _ = reroute_victims(
-                        &mut trial,
-                        &[cur],
-                        brief,
-                        profile,
-                        use_floorplan,
-                        &bp_guides,
-                        &bp_plan.barriers,
-                    );
+                if !matches!(res, SingleOutcome::Routed { .. }) {
+                    if let SingleOutcome::Blocked {
+                        reason,
+                        blocker,
+                        cuts,
+                        ..
+                    } = res
+                    {
+                        if let Some(ft) = failed_tasks.iter_mut().find(|t| t.net == net) {
+                            ft.blocker = blocker;
+                        } else {
+                            failed_tasks.push(FailedTask { net, blocker });
+                        }
+                        blockers.insert(net, (Some(reason), cuts));
+                    }
+                    continue;
                 }
-                let cur_stage = effective_net_stages
-                    .get(&cur)
-                    .copied()
-                    .unwrap_or(RoutingStage::Slow);
-                if !plane_fallback_route_net(
+
+                // Re-route the ripped-up victim net(s), preserving floorplan guidance!
+                let new_blockers = reroute_victims(
                     &mut trial,
-                    cur,
-                    cur_stage,
+                    &victim_nets,
                     brief,
                     profile,
-                    &pair_nets,
-                    &bp_commit.protected.nets,
-                    &effective_net_stages,
-                    max_victims,
-                    &mut victims,
-                    &mut queue,
-                ) {
-                    // Kept only if it still closes more than it opened.
+                    use_floorplan,
+                    &bp_guides,
+                    &bp_plan.barriers,
+                );
+
+                let open_after = count_total_open(&trial, &scope);
+                if open_after < open_before {
+                    work = trial;
+                    blockers.remove(&net);
+                    failed_tasks.retain(|t| t.net != net);
+                    for (vn, reason, cuts) in new_blockers {
+                        blockers.insert(vn, (Some(reason), cuts));
+                    }
+                    improved = true;
+                    sideways_used = 0;
+                    victim_budget = 2;
+                    break;
+                } else if open_after == open_before
+                    && sideways_used < MAX_SIDEWAYS_MOVES
+                    && best_sideways.is_none()
+                {
+                    let next_sig: Vec<Id> = remaining_open_connections(&trial, &scope, &pair_nets)
+                        .into_iter()
+                        .map(|(n, _, _)| n)
+                        .collect();
+                    if !visited_open_states.contains(&next_sig) {
+                        best_sideways = Some(SidewaysCandidate {
+                            trial,
+                            net,
+                            new_blockers,
+                            next_sig,
+                        });
+                    }
+                }
+            }
+            if improved {
+                stalled_rounds = 0;
+            } else {
+                stalled_rounds += 1;
+            }
+            if !improved {
+                if let Some(SidewaysCandidate {
+                    trial,
+                    net,
+                    new_blockers,
+                    next_sig,
+                }) = best_sideways
+                {
+                    work = trial;
+                    blockers.remove(&net);
+                    failed_tasks.retain(|t| t.net != net);
+                    for (vn, reason, cuts) in new_blockers {
+                        blockers.insert(vn, (Some(reason), cuts));
+                    }
+                    visited_open_states.insert(next_sig);
+                    sideways_used += 1;
+                    victim_budget = (victim_budget + 2).min(6);
+                } else if victim_budget < 6 {
+                    // Escalate victim set (`2 -> 4 -> 6`) before giving up!
+                    victim_budget = (victim_budget + 2).min(6);
+                } else {
                     break;
                 }
             }
-            if count_total_open(&trial, &scope) >= open_now {
-                continue;
-            }
-            // Stage 4c return-path guard: never cut an inner reference plane
-            // directly under an adjacent Stage 3 critical trace!
-            if plane_fallback_cuts_under_critical(&work, &trial, &effective_net_stages) {
-                continue;
-            }
-            if !victims.is_empty() {
-                let findings_now = copper_finding_keys(&work);
-                if copper_finding_keys(&trial)
-                    .keys()
-                    .any(|k| !findings_now.contains_key(k))
-                {
-                    continue;
+        }
+
+        // Stage 4b (Slice A9): Exact Window Repair on a FRESH `RouteSpace` —
+        // triggered ONLY on cuts left unresolved after PathFinder v2 + shove + rip-up.
+        let open_after_stage4 = remaining_open_connections(&work, &scope, &pair_nets);
+        repair_summary = if !open_after_stage4.is_empty() {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::WindowRepair,
+                routed_nets: total_nets_count.saturating_sub(open_after_stage4.len()),
+                total_nets: total_nets_count,
+                open_connections: open_after_stage4.len(),
+                pass: ripup_rounds + 1,
+            });
+            check_cancel(
+                0,
+                total_nets_count,
+                open_after_stage4.len(),
+                ripup_rounds + 1,
+            )?;
+            // Always rebuild a fresh RouteSpace before Stage 4b window repair!
+            // Protect Stages 1, 2, 3 and exact blueprints so Stage 4 window repair
+            // strictly obeys the monotonic `victim_stage >= target_stage` invariant.
+            space = RouteSpace::of(&work);
+            let mut protected_repair_nets = pair_nets.clone();
+            protected_repair_nets.extend(bp_commit.protected.nets.iter().copied());
+            for (&nid, &st) in &effective_net_stages {
+                if st < RoutingStage::Slow {
+                    protected_repair_nets.insert(nid);
                 }
             }
-            work = trial;
-            blockers.remove(&net);
-            for v in victims {
-                blockers.remove(&v);
-            }
-            break;
-        }
-    }
-
-    // Stage 4d: Rip-up improvement of finished but ugly nets. Two shapes are
-    // targeted, both caused by nets routed earlier walling off a later one:
-    // - detours: copper much longer than the net's pad MST (a long hairpin on
-    //   a short connection, or a mid-length net wrapping around a block);
-    // - via hops: a net that dives to another layer for a few millimetres
-    //   only to cross one or two foreign tracks.
-    // The nets nearest the straight line are ripped up, the improved net is
-    // routed first and the victims after it. A trial is kept only when no
-    // connection opens, no copper finding appears, vias do not grow and the
-    // ripped nets get shorter in total (or, for hops, lose vias without a
-    // long detour); see `ripup_improvement_kept`.
-    let improvements = ripup_improvement_candidates(&work, &CopperGraph::of(&work), &|net| {
-        in_scope(net) && !pair_nets.contains(&net) && !bp_commit.protected.nets.contains(&net)
-    });
-    if !improvements.is_empty() {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::RipupReroute,
-            routed_nets: total_nets_count,
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: ripup_rounds + 3,
-        });
-    }
-    let mut findings_now = copper_finding_keys(&work);
-    let mut pad_counts: BTreeMap<Id, usize> = BTreeMap::new();
-    for p in layout::pads(&work) {
-        *pad_counts.entry(p.net).or_default() += 1;
-    }
-    for cand in improvements {
+            repair::repair_unresolved_windows_cancellable(
+                &mut work,
+                &mut space,
+                &mut blockers,
+                brief,
+                profile,
+                &scope,
+                &protected_repair_nets,
+                hooks.cancel,
+            )
+        } else {
+            repair::BoardRepairSummary::default()
+        };
         check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-        let net = cand.net;
-        let target_tier = net_tiers
-            .get(&net)
-            .copied()
-            .unwrap_or(RoutingTier::GlobalSignal);
-        let target_stage = effective_net_stages
-            .get(&net)
-            .copied()
-            .unwrap_or(RoutingStage::Slow);
-        let mut victims: Vec<Id> = Vec::new();
-        match &cand.kind {
-            ImprovementKind::Detour { edges, .. } => {
-                for &(a, b) in edges {
-                    for v in choose_ripup_victims(
-                        &work,
-                        net,
-                        target_stage,
-                        target_tier,
-                        a,
-                        b,
-                        None,
-                        &[],
+
+        // Stage 4c: Last-resort inner reference-plane fallback. Normal routing
+        // keeps signals off foreign inner GND/power planes (`net_constraints`);
+        // only connections that every outer/signal layer failed to complete may
+        // cut a plane here.
+        let open_after_repair = remaining_open_connections(&work, &scope, &pair_nets);
+        if !open_after_repair.is_empty() {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::RipupReroute,
+                routed_nets: total_nets_count.saturating_sub(open_after_repair.len()),
+                total_nets: total_nets_count,
+                open_connections: open_after_repair.len(),
+                pass: ripup_rounds + 2,
+            });
+        }
+        for (net, pa, pb) in open_after_repair {
+            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+            if inner_reference_planes_for(&work, &[net]).is_empty() {
+                continue;
+            }
+            if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
+                continue;
+            }
+            // The plane opens the layer change, but the pad escape on the outer
+            // layer can still be walled by foreign copper. Two trials, first kept
+            // wins: (1) rip up whatever the router reports in the way, one net at
+            // a time; (2) rip up the Stage 4 victim set around the connection.
+            // Either way the open net is routed first and every victim after it,
+            // on the outer layers when they take it back, else on the planes too.
+            let target_stage = effective_net_stages
+                .get(&net)
+                .copied()
+                .unwrap_or(RoutingStage::Slow);
+            let neighbours: Vec<Id> = {
+                let cut_slice: Vec<CutReport> = blockers
+                    .get(&net)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                let blocker_obj = failed_tasks
+                    .iter()
+                    .find(|t| t.net == net)
+                    .and_then(|t| t.blocker);
+                choose_ripup_victims(
+                    &work,
+                    net,
+                    target_stage,
+                    net_tiers
+                        .get(&net)
+                        .copied()
+                        .unwrap_or(RoutingTier::GlobalSignal),
+                    pa.position,
+                    pb.position,
+                    blocker_obj,
+                    &cut_slice,
+                    &pair_nets,
+                    &bp_commit.protected.nets,
+                    &effective_net_stages,
+                    &net_tiers,
+                    &l3a_victim_rank,
+                    PLANE_FALLBACK_NEIGHBOURS,
+                )
+                .into_iter()
+                .filter(|&v| {
+                    own_plane_layers(&work, v).is_empty()
+                        && layout::pads(&work).iter().filter(|p| p.net == v).count()
+                            <= MAX_VICTIM_PADS
+                })
+                .collect()
+            };
+            let mut seeds: Vec<Vec<Id>> = vec![Vec::new()];
+            if !neighbours.is_empty() {
+                seeds.push(neighbours);
+            }
+            let open_now = count_total_open(&work, &scope);
+            for seed in seeds {
+                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                let mut trial = work.clone();
+                if !seed.is_empty() {
+                    let _ = unroute::apply_preserving_stitching(
+                        &mut trial,
+                        &UnrouteRequest {
+                            nets: seed.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let max_victims = seed.len() + PLANE_FALLBACK_VICTIMS;
+                let mut victims = seed.clone();
+                // A stack: the open net first, then the victims in order.
+                let mut queue: Vec<Id> = seed.iter().rev().copied().collect();
+                queue.push(net);
+                while let Some(cur) = queue.pop() {
+                    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                    if cur != net {
+                        let _ = reroute_victims(
+                            &mut trial,
+                            &[cur],
+                            brief,
+                            profile,
+                            use_floorplan,
+                            &bp_guides,
+                            &bp_plan.barriers,
+                        );
+                    }
+                    let cur_stage = effective_net_stages
+                        .get(&cur)
+                        .copied()
+                        .unwrap_or(RoutingStage::Slow);
+                    if !plane_fallback_route_net(
+                        &mut trial,
+                        cur,
+                        cur_stage,
+                        brief,
+                        profile,
                         &pair_nets,
                         &bp_commit.protected.nets,
                         &effective_net_stages,
-                        &net_tiers,
-                        &l3a_victim_rank,
-                        2,
+                        max_victims,
+                        &mut victims,
+                        &mut queue,
                     ) {
-                        if !victims.contains(&v) {
-                            victims.push(v);
+                        // Kept only if it still closes more than it opened.
+                        break;
+                    }
+                }
+                if count_total_open(&trial, &scope) >= open_now {
+                    continue;
+                }
+                // Stage 4c return-path guard: never cut an inner reference plane
+                // directly under an adjacent Stage 3 critical trace!
+                if plane_fallback_cuts_under_critical(&work, &trial, &effective_net_stages) {
+                    continue;
+                }
+                if !victims.is_empty() {
+                    let findings_now = copper_finding_keys(&work);
+                    if copper_finding_keys(&trial)
+                        .keys()
+                        .any(|k| !findings_now.contains_key(k))
+                    {
+                        continue;
+                    }
+                }
+                work = trial;
+                blockers.remove(&net);
+                for v in victims {
+                    blockers.remove(&v);
+                }
+                break;
+            }
+        }
+
+        // Stage 4d: Rip-up improvement of finished but ugly nets. Two shapes are
+        // targeted, both caused by nets routed earlier walling off a later one:
+        // - detours: copper much longer than the net's pad MST (a long hairpin on
+        //   a short connection, or a mid-length net wrapping around a block);
+        // - via hops: a net that dives to another layer for a few millimetres
+        //   only to cross one or two foreign tracks.
+        // The nets nearest the straight line are ripped up, the improved net is
+        // routed first and the victims after it. A trial is kept only when no
+        // connection opens, no copper finding appears, vias do not grow and the
+        // ripped nets get shorter in total (or, for hops, lose vias without a
+        // long detour); see `ripup_improvement_kept`.
+        let improvements = ripup_improvement_candidates(&work, &CopperGraph::of(&work), &|net| {
+            in_scope(net)
+                && !pair_nets.contains(&net)
+                && !bp_commit.protected.nets.contains(&net)
+                && effective_net_stages
+                    .get(&net)
+                    .copied()
+                    .unwrap_or(RoutingStage::Slow)
+                    >= start_stage
+        });
+        if !improvements.is_empty() {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::RipupReroute,
+                routed_nets: total_nets_count,
+                total_nets: total_nets_count,
+                open_connections: count_total_open(&work, &scope),
+                pass: ripup_rounds + 3,
+            });
+        }
+        let mut findings_now = copper_finding_keys(&work);
+        let mut pad_counts: BTreeMap<Id, usize> = BTreeMap::new();
+        for p in layout::pads(&work) {
+            *pad_counts.entry(p.net).or_default() += 1;
+        }
+        for cand in improvements {
+            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+            let net = cand.net;
+            let target_tier = net_tiers
+                .get(&net)
+                .copied()
+                .unwrap_or(RoutingTier::GlobalSignal);
+            let target_stage = effective_net_stages
+                .get(&net)
+                .copied()
+                .unwrap_or(RoutingStage::Slow);
+            let mut victims: Vec<Id> = Vec::new();
+            match &cand.kind {
+                ImprovementKind::Detour { edges, .. } => {
+                    for &(a, b) in edges {
+                        for v in choose_ripup_victims(
+                            &work,
+                            net,
+                            target_stage,
+                            target_tier,
+                            a,
+                            b,
+                            None,
+                            &[],
+                            &pair_nets,
+                            &bp_commit.protected.nets,
+                            &effective_net_stages,
+                            &net_tiers,
+                            &l3a_victim_rank,
+                            2,
+                        ) {
+                            if !victims.contains(&v) {
+                                victims.push(v);
+                            }
                         }
                     }
                 }
+                ImprovementKind::Hop { blockers, .. } => victims.extend(blockers.iter().copied()),
             }
-            ImprovementKind::Hop { blockers, .. } => victims.extend(blockers.iter().copied()),
+            victims.retain(|&v| {
+                let v_stage = effective_net_stages
+                    .get(&v)
+                    .copied()
+                    .unwrap_or(RoutingStage::Slow);
+                v_stage >= target_stage
+                    && own_plane_layers(&work, v).is_empty()
+                    && pad_counts.get(&v).copied().unwrap_or(0) <= MAX_VICTIM_PADS
+            });
+            victims.truncate(MAX_IMPROVEMENT_VICTIMS);
+            let open_now = count_total_open(&work, &scope);
+            // Smallest rip first: try 0 victims first (reroute only `net` itself),
+            // then 1, 2, 3 victims.
+            for k in 0..=victims.len() {
+                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                let used = &victims[..k];
+                let mut ripped = used.to_vec();
+                ripped.insert(0, net);
+                let mut trial = work.clone();
+                let _ = unroute::apply_preserving_stitching(
+                    &mut trial,
+                    &UnrouteRequest {
+                        nets: ripped.clone(),
+                        ..Default::default()
+                    },
+                );
+                // Target first, then the victims around it.
+                let _ = reroute_victims(
+                    &mut trial,
+                    &ripped,
+                    brief,
+                    profile,
+                    use_floorplan,
+                    &bp_guides,
+                    &bp_plan.barriers,
+                );
+                let open_after = count_total_open(&trial, &scope);
+                let kept =
+                    open_after <= open_now && ripup_improvement_kept(&work, &trial, &cand, used);
+                if !kept {
+                    continue;
+                }
+                let trial_findings = copper_finding_keys(&trial);
+                if trial_findings.keys().any(|k| !findings_now.contains_key(k)) {
+                    continue;
+                }
+                work = trial;
+                findings_now = trial_findings;
+                break;
+            }
         }
-        victims.retain(|&v| {
-            let v_stage = effective_net_stages
-                .get(&v)
-                .copied()
-                .unwrap_or(RoutingStage::Slow);
-            v_stage >= target_stage
-                && own_plane_layers(&work, v).is_empty()
-                && pad_counts.get(&v).copied().unwrap_or(0) <= MAX_VICTIM_PADS
-        });
-        victims.truncate(MAX_IMPROVEMENT_VICTIMS);
-        let open_now = count_total_open(&work, &scope);
-        // Smallest rip first: try 0 victims first (reroute only `net` itself),
-        // then 1, 2, 3 victims.
-        for k in 0..=victims.len() {
-            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-            let used = &victims[..k];
-            let mut ripped = used.to_vec();
-            ripped.insert(0, net);
-            let mut trial = work.clone();
-            let _ = unroute::apply_preserving_stitching(
-                &mut trial,
-                &UnrouteRequest {
-                    nets: ripped.clone(),
-                    ..Default::default()
-                },
-            );
-            // Target first, then the victims around it.
-            let _ = reroute_victims(
-                &mut trial,
-                &ripped,
-                brief,
-                profile,
-                use_floorplan,
-                &bp_guides,
-                &bp_plan.barriers,
-            );
-            let open_after = count_total_open(&trial, &scope);
-            let kept = open_after <= open_now && ripup_improvement_kept(&work, &trial, &cand, used);
-            if !kept {
-                continue;
-            }
-            let trial_findings = copper_finding_keys(&trial);
-            if trial_findings.keys().any(|k| !findings_now.contains_key(k)) {
-                continue;
-            }
-            work = trial;
-            findings_now = trial_findings;
-            break;
-        }
+        stage_grades.push(compute_stage_grade(
+            &work,
+            RoutingStage::Slow,
+            scope.as_ref(),
+            total_nets_count,
+            &signal_classes,
+            &blockers,
+        ));
     }
 
-    // Stage 6 (Slice A6): Deterministic, per-edit DRC-gated Post-Route Gloss pass.
-    // It runs before the pour refill: any copper edit makes refilled pours
-    // stale, and stale pours join nothing, so after a refill every gloss edit
-    // would look like it opened plane connections and be refused. The refill
-    // and stranded-pad stitching below then see the final geometry.
-    // Protect both differential pairs and exact blueprint copper from destructive smoothing.
-    hooks.emit(AutorouteProgress {
-        stage: AutorouteStage::Polish,
-        routed_nets: total_nets_count,
-        total_nets: total_nets_count,
-        open_connections: count_total_open(&work, &scope),
-        pass: ripup_rounds + 1,
-    });
-    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-    let mut protected_polish_nets = pair_nets.clone();
-    protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
-    let pair_jog_nets: BTreeSet<Id> = pair_nets
-        .difference(&bp_commit.protected.nets)
-        .copied()
-        .collect();
-    let _polish_report = polish::gloss_board_cancellable(
-        &mut work,
-        scope.as_ref(),
-        &protected_polish_nets,
-        &pair_jog_nets,
-        hooks.cancel,
-    );
-    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+    // Stage 5 (`RoutingStage::Cleanup = 4`): DRC-gated Post-Route Gloss pass,
+    // stashed stitching-via restore, pour refill, stranded plane-pad stitch,
+    // and automatic Stage 3 GND return-path stitching via insertion.
+    let has_fills = !work.fills.is_empty();
+    let do_refill = brief.refill_pours && has_fills;
+    if run_stage(RoutingStage::Cleanup) {
+        hooks.emit(AutorouteProgress {
+            stage: AutorouteStage::Polish,
+            routed_nets: total_nets_count,
+            total_nets: total_nets_count,
+            open_connections: count_total_open(&work, &scope),
+            pass: ripup_rounds + 1,
+        });
+        check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+        let mut protected_polish_nets = pair_nets.clone();
+        protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
+        let pair_jog_nets: BTreeSet<Id> = pair_nets
+            .difference(&bp_commit.protected.nets)
+            .copied()
+            .collect();
+        let _polish_report = polish::gloss_board_cancellable(
+            &mut work,
+            scope.as_ref(),
+            &protected_polish_nets,
+            &pair_jog_nets,
+            hooks.cancel,
+        );
+        check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
-    // Restore any stashed 2L outer-pour standalone stitching vias that remain
-    // DRC-clean after routing, right before Stage 5 pour refill joins them.
-    if !stashed_stitch_vias.is_empty() {
+        // Restore any stashed 2L outer-pour standalone stitching vias that remain
+        // DRC-clean after routing, right before Stage 5 pour refill joins them.
+        if !stashed_stitch_vias.is_empty() {
+            let anchor = super::connect::drc_defect_counts(&work);
+            for sv in stashed_stitch_vias {
+                if work.vias.iter().any(|v| v.id == sv.id) {
+                    continue;
+                }
+                let mut trial = work.clone();
+                trial.vias.push(sv);
+                if !super::connect::adds_drc_defect(&anchor, &trial) {
+                    work = trial;
+                }
+            }
+        }
+
+        // Optional pour refill on the candidate so connectivity and
+        // findings reflect fresh power/ground planes, followed by stitching any
+        // plane-net SMD pads that were stranded in isolated outer pour islands!
+        if do_refill {
+            hooks.emit(AutorouteProgress {
+                stage: AutorouteStage::PourRefill,
+                routed_nets: total_nets_count,
+                total_nets: total_nets_count,
+                open_connections: count_total_open(&work, &scope),
+                pass: ripup_rounds + 1,
+            });
+            refill_stale_pours_in_place(&mut work);
+
+            // Stage 5b: Stitch stranded pads of plane-filled nets (e.g. Top SMD
+            // GND pads whose outer pour island got split by signal tracks) down to
+            // their inner reference plane or main island, then refill again.
+            let mut stitched_any = false;
+            for &net in &plane_nets {
+                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                let mut own_planes = own_plane_layers(&work, net);
+                if use_floorplan {
+                    prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
+                }
+                let inner_planes: Vec<_> = own_planes
+                    .iter()
+                    .copied()
+                    .filter(|l| matches!(l, CopperLayer::Inner(_)))
+                    .collect();
+                let target_planes = if !inner_planes.is_empty() {
+                    inner_planes
+                } else {
+                    own_planes.clone()
+                };
+                let class = layout::net_class(&work, net);
+                let width = work.rules.track_width(class).value;
+
+                let g_now = CopperGraph::of(&work);
+                if !g_now.airwires().iter().any(|(a, _)| a.net == net) {
+                    continue;
+                }
+                let main_island_pads: BTreeSet<usize> = g_now
+                    .islands()
+                    .into_iter()
+                    .filter(|isl| isl.net == Some(net))
+                    .max_by_key(|isl| isl.pads.len())
+                    .map(|isl| isl.pads.into_iter().collect())
+                    .unwrap_or_default();
+                let stranded_smd: Vec<WorldPad> = g_now
+                    .pads()
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, p)| {
+                        p.net == net && !p.through && !main_island_pads.contains(idx)
+                    })
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                if !stranded_smd.is_empty() {
+                    let (n_conn, _, _) = fanout_specific_pads_to_plane(
+                        &mut work,
+                        net,
+                        width,
+                        &stranded_smd,
+                        &target_planes,
+                        brief.mode,
+                    );
+                    if n_conn > 0 {
+                        stitched_any = true;
+                        refill_stale_pours_in_place(&mut work);
+                    }
+                }
+
+                // Connect any still-open plane-net airwires explicitly via `connect_pad_pair`,
+                // continuing across remaining open pads if one airwire is blocked!
+                let Ok((allowed_layers, via_budget)) = net_constraints(&work, net, brief.max_vias)
+                else {
+                    continue;
+                };
+                let mut failed_rem: BTreeSet<(usize, usize)> = BTreeSet::new();
+                for _ in 0..32 {
+                    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                    let g_rem = CopperGraph::of(&work);
+                    let airwires: Vec<(WorldPad, WorldPad)> = g_rem
+                        .airwires()
+                        .into_iter()
+                        .filter(|(a, _)| a.net == net)
+                        .collect();
+                    if airwires.is_empty() {
+                        break;
+                    }
+                    let mut progressed = false;
+                    for (pa, pb) in airwires {
+                        let key = pad_pair_key(&pa, &pb);
+                        if failed_rem.contains(&key) {
+                            continue;
+                        }
+                        match connect_pad_pair(
+                            &mut work,
+                            net,
+                            width,
+                            &pa,
+                            &pb,
+                            &allowed_layers,
+                            &target_planes,
+                            &[],
+                            via_budget,
+                            brief.max_detour,
+                            brief.mode,
+                            &PortalPricing::default(),
+                            None,
+                        ) {
+                            SingleOutcome::Routed { .. } => {
+                                stitched_any = true;
+                                progressed = true;
+                                refill_stale_pours_in_place(&mut work);
+                                break;
+                            }
+                            SingleOutcome::Blocked { reason, cuts, .. } => {
+                                failed_rem.insert(key);
+                                blockers.insert(net, (Some(reason), cuts));
+                            }
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+            }
+            if stitched_any {
+                refill_stale_pours_in_place(&mut work);
+            }
+
+            // Stage 5c: Automatic DRC-checked GND return-path stitching via
+            // insertion within <= 2.0 mm of any Stage 3 critical layer-change via
+            // whose primary reference plane changed between two GND planes.
+            if insert_stage3_return_stitching_vias(&mut work, &signal_classes, &scope) > 0 {
+                refill_stale_pours_in_place(&mut work);
+            }
+        }
+        stage_grades.push(compute_stage_grade(
+            &work,
+            RoutingStage::Cleanup,
+            scope.as_ref(),
+            total_nets_count,
+            &signal_classes,
+            &blockers,
+        ));
+    } else if !stashed_stitch_vias.is_empty() {
+        // Restore stashed 2L stitching vias even when pausing before Stage 5
+        // so stepped runs never delete existing perimeter stitching copper.
         let anchor = super::connect::drc_defect_counts(&work);
         for sv in stashed_stitch_vias {
             if work.vias.iter().any(|v| v.id == sv.id) {
@@ -1719,145 +1980,6 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             if !super::connect::adds_drc_defect(&anchor, &trial) {
                 work = trial;
             }
-        }
-    }
-
-    // Stage 5: Optional pour refill on the candidate so connectivity and
-    // findings reflect fresh power/ground planes, followed by stitching any
-    // plane-net SMD pads that were stranded in isolated outer pour islands!
-    let has_fills = !work.fills.is_empty();
-    let do_refill = brief.refill_pours && has_fills;
-    if do_refill {
-        hooks.emit(AutorouteProgress {
-            stage: AutorouteStage::PourRefill,
-            routed_nets: total_nets_count,
-            total_nets: total_nets_count,
-            open_connections: count_total_open(&work, &scope),
-            pass: ripup_rounds + 1,
-        });
-        refill_stale_pours_in_place(&mut work);
-
-        // Stage 5b: Stitch stranded pads of plane-filled nets (e.g. Top SMD
-        // GND pads whose outer pour island got split by signal tracks) down to
-        // their inner reference plane or main island, then refill again.
-        let mut stitched_any = false;
-        for &net in &plane_nets {
-            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-            let mut own_planes = own_plane_layers(&work, net);
-            if use_floorplan {
-                prioritize_floorplan_plane_layers(&work, net, &mut own_planes);
-            }
-            let inner_planes: Vec<_> = own_planes
-                .iter()
-                .copied()
-                .filter(|l| matches!(l, CopperLayer::Inner(_)))
-                .collect();
-            let target_planes = if !inner_planes.is_empty() {
-                inner_planes
-            } else {
-                own_planes.clone()
-            };
-            let class = layout::net_class(&work, net);
-            let width = work.rules.track_width(class).value;
-
-            let g_now = CopperGraph::of(&work);
-            if !g_now.airwires().iter().any(|(a, _)| a.net == net) {
-                continue;
-            }
-            let main_island_pads: BTreeSet<usize> = g_now
-                .islands()
-                .into_iter()
-                .filter(|isl| isl.net == Some(net))
-                .max_by_key(|isl| isl.pads.len())
-                .map(|isl| isl.pads.into_iter().collect())
-                .unwrap_or_default();
-            let stranded_smd: Vec<WorldPad> = g_now
-                .pads()
-                .iter()
-                .enumerate()
-                .filter(|(idx, p)| p.net == net && !p.through && !main_island_pads.contains(idx))
-                .map(|(_, p)| p.clone())
-                .collect();
-            if !stranded_smd.is_empty() {
-                let (n_conn, _, _) = fanout_specific_pads_to_plane(
-                    &mut work,
-                    net,
-                    width,
-                    &stranded_smd,
-                    &target_planes,
-                    brief.mode,
-                );
-                if n_conn > 0 {
-                    stitched_any = true;
-                    refill_stale_pours_in_place(&mut work);
-                }
-            }
-
-            // Connect any still-open plane-net airwires explicitly via `connect_pad_pair`,
-            // continuing across remaining open pads if one airwire is blocked!
-            let Ok((allowed_layers, via_budget)) = net_constraints(&work, net, brief.max_vias)
-            else {
-                continue;
-            };
-            let mut failed_rem: BTreeSet<(usize, usize)> = BTreeSet::new();
-            for _ in 0..32 {
-                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-                let g_rem = CopperGraph::of(&work);
-                let airwires: Vec<(WorldPad, WorldPad)> = g_rem
-                    .airwires()
-                    .into_iter()
-                    .filter(|(a, _)| a.net == net)
-                    .collect();
-                if airwires.is_empty() {
-                    break;
-                }
-                let mut progressed = false;
-                for (pa, pb) in airwires {
-                    let key = pad_pair_key(&pa, &pb);
-                    if failed_rem.contains(&key) {
-                        continue;
-                    }
-                    match connect_pad_pair(
-                        &mut work,
-                        net,
-                        width,
-                        &pa,
-                        &pb,
-                        &allowed_layers,
-                        &target_planes,
-                        &[],
-                        via_budget,
-                        brief.max_detour,
-                        brief.mode,
-                        &PortalPricing::default(),
-                        None,
-                    ) {
-                        SingleOutcome::Routed { .. } => {
-                            stitched_any = true;
-                            progressed = true;
-                            refill_stale_pours_in_place(&mut work);
-                            break;
-                        }
-                        SingleOutcome::Blocked { reason, cuts, .. } => {
-                            failed_rem.insert(key);
-                            blockers.insert(net, (Some(reason), cuts));
-                        }
-                    }
-                }
-                if !progressed {
-                    break;
-                }
-            }
-        }
-        if stitched_any {
-            refill_stale_pours_in_place(&mut work);
-        }
-
-        // Stage 5c: Automatic DRC-checked GND return-path stitching via
-        // insertion within <= 2.0 mm of any Stage 3 critical layer-change via
-        // whose primary reference plane changed between two GND planes.
-        if insert_stage3_return_stitching_vias(&mut work, &signal_classes, &scope) > 0 {
-            refill_stale_pours_in_place(&mut work);
         }
     }
 
@@ -1963,8 +2085,61 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 .backend
                 .as_ref()
                 .map(|_| prior_state.priors.len()),
+            stage_grades,
         },
     })
+}
+
+/// Deterministic per-stage routing and return-path grade snapshot.
+fn compute_stage_grade(
+    work: &Project,
+    stage: RoutingStage,
+    scope: Option<&BTreeSet<Id>>,
+    total_nets_count: usize,
+    signal_classes: &BTreeMap<Id, SignalClass>,
+    blockers: &BTreeMap<Id, (Option<String>, Vec<CutReport>)>,
+) -> StageGradeSummary {
+    let in_scope = |net: Id| scope.is_none_or(|s| s.contains(&net));
+    let g = CopperGraph::of(work);
+    let mut open_set: BTreeSet<Id> = BTreeSet::new();
+    for (a, _) in g.airwires() {
+        if in_scope(a.net) {
+            open_set.insert(a.net);
+        }
+    }
+    let open_nets = open_set.len();
+    let routed_nets = total_nets_count.saturating_sub(open_nets);
+    let audit = audit_return_paths(work, signal_classes);
+    let unstitched_ref_changes: usize = audit
+        .unstitched_ref_changes_by_class
+        .values()
+        .map(|m| m.unstitched_count)
+        .sum();
+    let mut blocker_names: BTreeSet<String> = BTreeSet::new();
+    for &nid in blockers.keys() {
+        if in_scope(nid) {
+            let name = work.net_name(nid);
+            let label = if name.is_empty() {
+                nid.to_string()
+            } else {
+                name.to_owned()
+            };
+            blocker_names.insert(label);
+        }
+    }
+    let blocker_nets: Vec<String> = blocker_names
+        .into_iter()
+        .take(MAX_STAGE_GRADE_BLOCKERS)
+        .collect();
+    StageGradeSummary {
+        stage,
+        routed_nets,
+        open_nets,
+        vias_total: work.vias.len(),
+        weighted_return_path_penalty: (audit.weighted_return_path_penalty * 100.0).round() / 100.0,
+        unstitched_ref_changes,
+        blocker_nets,
+    }
 }
 
 /// Routes `pa -> pb` with foreign inner reference planes allowed (Stage 4c).
@@ -2076,7 +2251,7 @@ fn route_power_rail_net(
         prioritize_floorplan_plane_layers(work, net, &mut own_planes);
     }
     let class = layout::net_class(work, net);
-    let width = work.rules.track_width(class).value;
+    let base_width = work.rules.track_width(class).value;
     let pref = brief.net_pref(work, net);
     let Ok((allowed_layers, via_budget)) = net_constraints(
         work,
@@ -2087,10 +2262,27 @@ fn route_power_rail_net(
     ) else {
         return;
     };
+    let (fp_prefer_layers, fp_pricing, width) = if use_floorplan {
+        let cur_space = RouteSpace::of(work);
+        let cur_guidance = FloorplanGuidance::from_project(work, &cur_space, profile);
+        let hint = cur_guidance.net_hint(net);
+        let merged = merge_net_prefs(pref, hint, 0, profile.via_cost_mm);
+        let pricing = cur_guidance.portal_pricing_for(&[net]);
+        let eff_width = hint
+            .and_then(|h| h.preferred_width_mm)
+            .map_or(base_width, |w| w.max(base_width));
+        (merged.prefer_layers, pricing, eff_width)
+    } else {
+        (
+            pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+            PortalPricing::default(),
+            base_width,
+        )
+    };
     let prefer_layers = if !own_planes.is_empty() {
         own_planes
     } else {
-        pref.map(|p| p.prefer_layers.clone()).unwrap_or_default()
+        fp_prefer_layers
     };
     let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for _ in 0..32 {
@@ -2125,7 +2317,7 @@ fn route_power_rail_net(
                 via_budget,
                 detour_limit,
                 brief.mode,
-                &PortalPricing::default(),
+                &fp_pricing,
                 None,
             );
             let outcome = match first {
@@ -2144,7 +2336,7 @@ fn route_power_rail_net(
                         via_budget,
                         None,
                         brief.mode,
-                        &PortalPricing::default(),
+                        &fp_pricing,
                         None,
                     )
                 }
@@ -3862,6 +4054,243 @@ mod tests {
             ),
             ViaReturnStatus::Stitched
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stepped_autoroute_power_through_critical_then_slow_through_cleanup_preserves_stage1_to_3_copper()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ids::{ComponentRef, Endpoint, Revision, TerminalId, UnitId};
+        use crate::instances::NewInstance;
+        use crate::layout::LayoutCommand;
+        use crate::model::Layer;
+        use crate::schematic::SchematicCommand;
+        use crate::{InstanceCommand, Operation, Outcome};
+
+        let mut engine = Engine::demo()?;
+        let template = engine
+            .project()
+            .instances
+            .first()
+            .cloned()
+            .ok_or("demo board missing instance")?;
+        let comp_ref = ComponentRef::new(template.component.id, Revision::FIRST);
+        // Add 4 more resistors (R3..R6) so we have 3 independent 2-pad nets:
+        // R1-R2 (Power "GND"), R3-R4 (Critical "SPI_CLK"), R5-R6 (Slow "GPIO_LED").
+        let mut extra = Vec::new();
+        for (idx, pos) in [[-12.0, 15.0], [12.0, 15.0], [-12.0, 25.0], [12.0, 25.0]]
+            .into_iter()
+            .enumerate()
+        {
+            let rev = engine.revision();
+            let out = engine.apply(
+                rev,
+                Operation::Instance(InstanceCommand::Place(NewInstance {
+                    sheet: None,
+                    component: comp_ref,
+                    designator: Some(format!("R{}", idx + 3)),
+                    properties: Vec::new(),
+                    representation: Some(template.representation),
+                    unit: Some(UnitId(1)),
+                    position: Some(crate::units::PointNm::from_mm_f64_rounded(pos)?),
+                    physical: template.physical,
+                })),
+            )?;
+            if let Outcome::InstancePlaced { instance, .. } = out {
+                extra.push(instance);
+            }
+        }
+        let [r3, r4, r5, r6] = extra[..] else {
+            return Err("expected 4 extra instances".into());
+        };
+        for (a, b) in [(r3, r4), (r5, r6)] {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                Operation::Schematic(SchematicCommand::Connect {
+                    from: Endpoint {
+                        instance: a,
+                        terminal: TerminalId(2),
+                    }
+                    .into(),
+                    to: Endpoint {
+                        instance: b,
+                        terminal: TerminalId(1),
+                    }
+                    .into(),
+                }),
+            )?;
+        }
+        let insts: Vec<Id> = engine.project().instances.iter().map(|i| i.id).collect();
+        let [r1, r2, ..] = insts[..] else {
+            return Err("expected >= 6 instances".into());
+        };
+        for (inst, pos) in [
+            (r3, [10.0, 20.0]),
+            (r4, [45.0, 20.0]),
+            (r5, [10.0, 30.0]),
+            (r6, [45.0, 30.0]),
+        ] {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::Place {
+                    instance: inst,
+                    position: pos,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }),
+            )?;
+        }
+        let _ = r2;
+
+        let mut project = engine.project().clone();
+        project.tracks.clear();
+        project.vias.clear();
+        let find_net = |inst: Id| -> Option<Id> {
+            project
+                .nets
+                .iter()
+                .find(|n| n.terminals.len() >= 2 && n.terminals.iter().any(|e| e.instance == inst))
+                .map(|n| n.id)
+        };
+        let power_net = find_net(r1).ok_or("missing power net")?;
+        let critical_net = find_net(r3).ok_or("missing critical net")?;
+        let slow_net = find_net(r5).ok_or("missing slow net")?;
+        for net in project.nets.iter_mut() {
+            if net.id == power_net {
+                net.name = "GND".into();
+            } else if net.id == critical_net {
+                net.name = "SPI_CLK".into();
+            } else if net.id == slow_net {
+                net.name = "GPIO_LED".into();
+            }
+        }
+
+        // Assign authoritative ConfirmedElectrical.signal_class on net profiles
+        // (signal_class.rs strictly obeys basis discipline and never guesses from bare net names).
+        use crate::rules::{ConfirmedElectrical, NetProfileOverride};
+        project.rules.net_profiles.push(NetProfileOverride {
+            net: power_net,
+            profile: ConfirmedElectrical {
+                signal_class: Some(SignalClass::PowerGround),
+                source: "unit test".into(),
+                ..Default::default()
+            },
+        });
+        project.rules.net_profiles.push(NetProfileOverride {
+            net: critical_net,
+            profile: ConfirmedElectrical {
+                signal_class: Some(SignalClass::FastDigitalClock),
+                source: "unit test".into(),
+                ..Default::default()
+            },
+        });
+
+        let profile = RoutingProfile::default();
+        // Invalid range must be rejected cleanly.
+        let bad = AutorouteBrief {
+            from_stage: Some(RoutingStage::Slow),
+            through_stage: Some(RoutingStage::Critical),
+            ..Default::default()
+        };
+        assert!(plan_autoroute(&project, &bad, &profile).is_err());
+
+        // Step 1: Run Stages Power..=Critical only.
+        let step1_brief = AutorouteBrief {
+            from_stage: Some(RoutingStage::Power),
+            through_stage: Some(RoutingStage::Critical),
+            ..Default::default()
+        };
+        let plan1 = plan_autoroute(&project, &step1_brief, &profile)?;
+        let stages1: Vec<RoutingStage> =
+            plan1.report.stage_grades.iter().map(|g| g.stage).collect();
+        assert_eq!(
+            stages1,
+            vec![
+                RoutingStage::Power,
+                RoutingStage::Escapes,
+                RoutingStage::Critical
+            ],
+            "expected stage_grades for Power..=Critical"
+        );
+        let mut after_step1 = project.clone();
+        crate::layout::apply(
+            &mut after_step1,
+            LayoutCommand::ApplyRoute { edits: plan1.edits },
+        )?;
+        let stage1_to_3_tracks: Vec<(Id, CopperLayer, [i64; 4])> = after_step1
+            .tracks
+            .iter()
+            .filter(|t| t.net == power_net || t.net == critical_net)
+            .map(|t| {
+                (
+                    t.net,
+                    t.layer,
+                    [
+                        (t.start[0] * 1000.0).round() as i64,
+                        (t.start[1] * 1000.0).round() as i64,
+                        (t.end[0] * 1000.0).round() as i64,
+                        (t.end[1] * 1000.0).round() as i64,
+                    ],
+                )
+            })
+            .collect();
+        assert!(
+            !stage1_to_3_tracks.is_empty(),
+            "Step 1 must route Stage 1-3 power/critical nets: {:?}",
+            plan1.report
+        );
+        assert!(
+            after_step1.tracks.iter().any(|t| t.net == power_net)
+                && after_step1.tracks.iter().any(|t| t.net == critical_net),
+            "Step 1 must route both Stage 1 power and Stage 3 critical nets"
+        );
+        assert!(
+            !after_step1.tracks.iter().any(|t| t.net == slow_net),
+            "Step 1 (through Critical) must not route Stage 4 slow net {slow_net}"
+        );
+
+        // Step 2: Resume from Slow..=Cleanup on the post-Step-1 board.
+        let step2_brief = AutorouteBrief {
+            from_stage: Some(RoutingStage::Slow),
+            through_stage: Some(RoutingStage::Cleanup),
+            ..Default::default()
+        };
+        let plan2 = plan_autoroute(&after_step1, &step2_brief, &profile)?;
+        let stages2: Vec<RoutingStage> =
+            plan2.report.stage_grades.iter().map(|g| g.stage).collect();
+        assert_eq!(
+            stages2,
+            vec![RoutingStage::Slow, RoutingStage::Cleanup],
+            "expected stage_grades for Slow..=Cleanup"
+        );
+        let mut after_step2 = after_step1.clone();
+        crate::layout::apply(
+            &mut after_step2,
+            LayoutCommand::ApplyRoute { edits: plan2.edits },
+        )?;
+        assert!(
+            after_step2.tracks.iter().any(|t| t.net == slow_net),
+            "Step 2 (Slow..=Cleanup) must route Stage 4 slow net"
+        );
+        assert_eq!(
+            plan2.report.nets_open, 0,
+            "stepped pipeline must finish with 0 open nets: {:?}",
+            plan2.report.stage_grades
+        );
+        assert!(
+            after_step2.tracks.iter().any(|t| t.net == power_net)
+                && after_step2.tracks.iter().any(|t| t.net == critical_net),
+            "Stage 1-3 power and critical tracks must remain committed after Step 2"
+        );
+        let cleanup_grade = plan2
+            .report
+            .stage_grades
+            .last()
+            .ok_or("missing cleanup stage grade")?;
+        assert_eq!(cleanup_grade.stage, RoutingStage::Cleanup);
+        assert_eq!(cleanup_grade.open_nets, 0);
         Ok(())
     }
 }

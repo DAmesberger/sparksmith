@@ -162,9 +162,8 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
-/// Public user-facing telemetry returned by `ai.sparksmith.io` in
-/// `x-sparksmith-*` response headers (`mode` and `phase` only — zero internal
-/// model, harness, tier, knowledge, or compaction details). Always `None` for
+/// Public user-facing telemetry + dynamic context/compaction signals returned by
+/// `ai.sparksmith.io` in `x-sparksmith-*` response headers. Always `None` for
 /// BYO / local / offline endpoints.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTelemetry {
@@ -172,12 +171,21 @@ pub struct RelayTelemetry {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// Effective context window advertised by the relay (`X-Sparksmith-Context-Tokens`),
+    /// validated within [`crate::settings::CONTEXT_RANGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Actual prompt token count after server-side compaction
+    /// (`X-Sparksmith-Compacted-Tokens`), used to anchor `last_prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_tokens: Option<u64>,
 }
 
 impl RelayTelemetry {
-    /// Parses public `x-sparksmith-mode` and `x-sparksmith-phase` response
-    /// headers (case-insensitive names). Any other headers are ignored.
-    /// Returns `None` when neither public header was present.
+    /// Parses `x-sparksmith-mode`, `x-sparksmith-phase`,
+    /// `x-sparksmith-context-tokens`, and `x-sparksmith-compacted-tokens`
+    /// response headers (case-insensitive names). Any other headers are ignored.
+    /// Returns `None` when none of these headers were present.
     pub fn from_headers(headers: &[(String, String)]) -> Option<Self> {
         let mut meta = Self::default();
         for (name, value) in headers {
@@ -188,6 +196,20 @@ impl RelayTelemetry {
             match name.to_ascii_lowercase().as_str() {
                 "x-sparksmith-mode" => meta.mode = Some(trimmed.to_owned()),
                 "x-sparksmith-phase" => meta.phase = Some(trimmed.to_owned()),
+                "x-sparksmith-context-tokens" => {
+                    if let Ok(n) = trimmed.parse::<u64>()
+                        && crate::settings::CONTEXT_RANGE.contains(&n)
+                    {
+                        meta.context_tokens = Some(n);
+                    }
+                }
+                "x-sparksmith-compacted-tokens" => {
+                    if let Ok(n) = trimmed.parse::<u64>()
+                        && n > 0
+                    {
+                        meta.compacted_tokens = Some(n);
+                    }
+                }
                 _ => {}
             }
         }
@@ -195,7 +217,10 @@ impl RelayTelemetry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mode.is_none() && self.phase.is_none()
+        self.mode.is_none()
+            && self.phase.is_none()
+            && self.context_tokens.is_none()
+            && self.compacted_tokens.is_none()
     }
 }
 
@@ -1026,8 +1051,29 @@ mod tests {
             Some(RelayTelemetry {
                 mode: Some("eu-sovereign".into()),
                 phase: Some("routing".into()),
+                context_tokens: None,
+                compacted_tokens: None,
             })
         );
+        // Context & compaction token headers parse when valid and ignore out-of-range values.
+        let ctx_headers = vec![
+            ("X-Sparksmith-Context-Tokens".into(), "200000".into()),
+            ("X-Sparksmith-Compacted-Tokens".into(), "42150".into()),
+        ];
+        assert_eq!(
+            RelayTelemetry::from_headers(&ctx_headers),
+            Some(RelayTelemetry {
+                mode: None,
+                phase: None,
+                context_tokens: Some(200_000),
+                compacted_tokens: Some(42_150),
+            })
+        );
+        let invalid_ctx = vec![
+            ("X-Sparksmith-Context-Tokens".into(), "99".into()),
+            ("X-Sparksmith-Compacted-Tokens".into(), "0".into()),
+        ];
+        assert_eq!(RelayTelemetry::from_headers(&invalid_ctx), None);
         assert_eq!(RelayTelemetry::from_headers(&[]), None);
         assert_eq!(
             RelayTelemetry::from_headers(&[("content-type".into(), "application/json".into())]),

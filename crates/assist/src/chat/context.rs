@@ -714,35 +714,103 @@ pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
 
 /// Replies this short are kept even when condensing: an edit's ids.
 const SMALL_REPLY: usize = 400;
+/// Prompt-share threshold above which `condense` also folds the oldest
+/// complete tool-call/result rounds into `[Kept record]` mid-step (so long
+/// autonomous steps never hit the context ceiling from accumulated assistant
+/// `apply` payloads).
+const MID_STEP_FOLD_TRIGGER: f64 = 0.80;
+/// Compact carry-forward summary prefix for overflowed older kept facts.
+const EARLIER_ITEMS_PREFIX: &str = "Earlier kept items: ";
+
+/// Valid `(Assistant, User)` completed round cut boundaries strictly inside
+/// `1..from` (preserving `history[0]`, the initial user prompt + `[Kept record]`).
+fn foldable_round_cuts(history: &[Message], from: usize) -> Vec<usize> {
+    if history.first().is_none_or(|m| m.role != Role::User) {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    let mut i = 1usize;
+    while i + 1 < from {
+        if history[i].role == Role::Assistant && history[i + 1].role == Role::User {
+            i += 2;
+            cuts.push(i);
+        } else {
+            break;
+        }
+    }
+    cuts
+}
 
 /// Condense when the estimated prompt passes the trigger: clear every
-/// earlier reply that is not small (an edit's stub keeps its ids). The
-/// kept record is what the divider shows; it goes into the history only
-/// with a summary ([`summarise`]), since until then the person's words and
-/// every edit's ids are still there.
+/// earlier reply that is not small (an edit's stub keeps its ids). If the
+/// estimated prompt STILL exceeds `0.80 * policy.window(context_tokens)` after
+/// clearing replies, deterministically fold the oldest complete tool-call /
+/// tool-result rounds strictly before `keep_rounds` into `[Kept record]` and
+/// drop those folded messages cleanly (never injecting synthetic keys into
+/// assistant tool-call arguments).
 pub fn condense(
-    history: &mut [Message],
+    history: &mut Vec<Message>,
     policy: &Policy,
     context_tokens: u64,
     estimate: &dyn Fn(&[Message]) -> u64,
 ) -> Option<Condensed> {
+    let window = policy.window(context_tokens);
     let before = estimate(history);
-    if (before as f64) <= policy.trigger * policy.window(context_tokens) as f64 {
+    if (before as f64) <= policy.trigger * window as f64 {
         return None;
     }
-    let record = record(history);
     let from = kept_from(history, policy.keep_rounds);
     let (cleared, _) = clear_before(history, from, |text| text.len() > SMALL_REPLY);
-    if cleared == 0 {
-        // Nothing left to clear: only a summary can help.
+
+    let after_clear = estimate(history);
+    let fold_threshold = (MID_STEP_FOLD_TRIGGER * window as f64) as u64;
+    let mut folded_rounds = 0usize;
+    let mut kept_record: Option<String> = None;
+
+    if after_clear > fold_threshold && from > 1 {
+        let cuts = foldable_round_cuts(history, from);
+        if !cuts.is_empty() {
+            let fold_target = (policy.target.clamp(0.35, 0.65) * window as f64) as u64;
+            let need_bytes = crate::usage::estimated_bytes(after_clear.saturating_sub(fold_target));
+            let max_record_chars =
+                (crate::usage::estimated_bytes(window / 10) as usize).clamp(3_000, 16_000);
+            // Accumulate dropped character counts across complete rounds to pick a
+            // single clean cut without cloning history per round.
+            let mut dropped_bytes = 0u64;
+            let mut prev = 1usize;
+            let mut chosen_cut = *cuts.last().unwrap_or(&1);
+            for &cut in &cuts {
+                for msg in &history[prev..cut] {
+                    dropped_bytes =
+                        dropped_bytes.saturating_add(crate::model::appended_chars(&msg.content));
+                }
+                prev = cut;
+                if dropped_bytes >= need_bytes {
+                    chosen_cut = cut;
+                    break;
+                }
+            }
+            if chosen_cut > 1 {
+                let kept = record_bounded(&history[..chosen_cut], max_record_chars);
+                folded_rounds = (chosen_cut - 1) / 2;
+                history.drain(1..chosen_cut);
+                put_record(history, &kept);
+                kept_record = Some(kept);
+            }
+        }
+    }
+
+    if cleared == 0 && folded_rounds == 0 {
+        // Nothing left to clear or fold: only a turn-boundary summary can help.
         return None;
     }
+    let final_record = kept_record.unwrap_or_else(|| record(history));
     Some(Condensed {
-        cleared,
+        cleared: cleared + folded_rounds,
         turns: 0,
         before_tokens: before,
         after_tokens: estimate(history),
-        record: Some(record),
+        record: Some(final_record),
     })
 }
 
@@ -784,27 +852,51 @@ const MAX_ASKED: usize = 400;
 /// was made with the ids and names its reply gave, and how many calls were
 /// refused. Built from the history alone, the same on every model.
 pub fn record(history: &[Message]) -> String {
+    record_bounded(history, usize::MAX)
+}
+
+/// Like [`record`], bounding the rendered `[Kept record]` to approximately
+/// `max_chars` when many rounds have been folded mid-step, while always
+/// preserving the latest revision seen, deduplicated user requests, compact
+/// created designators/ids from overflowed older entries, and the newest edit
+/// entries verbatim.
+fn record_bounded(history: &[Message], max_chars: usize) -> String {
     let calls = calls_by_id(history);
-    let mut asked = Vec::new();
-    let mut made = Vec::new();
+    let mut asked: Vec<String> = Vec::new();
+    let mut made: Vec<String> = Vec::new();
+    let mut earlier_items: Vec<String> = Vec::new();
     let mut refused = 0usize;
     let mut revision = None;
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        if !item.is_empty() && !list.contains(&item) {
+            list.push(item);
+        }
+    };
     for message in history {
         for part in &message.content {
             match part {
                 Part::Text { text, .. }
                     if message.role == Role::User && !text.starts_with(RECORD) =>
                 {
-                    asked.push(clip(person_words(text), MAX_ASKED));
+                    push_unique(&mut asked, clip(person_words(text), MAX_ASKED));
                 }
                 Part::Text { text, .. } if text.starts_with(RECORD) => {
-                    // An earlier summary's record carries on: its turns
-                    // are gone from the history.
+                    // An earlier summary's or mid-step fold's record carries on:
+                    // its rounds are gone from the history.
                     for line in text.lines() {
                         if let Some(line) = line.strip_prefix("- ") {
                             made.push(line.to_owned());
                         } else if let Some(line) = line.strip_prefix("* ") {
-                            asked.push(line.to_owned());
+                            push_unique(&mut asked, line.to_owned());
+                        } else if let Some(rev) = line
+                            .strip_prefix("Last revision seen: ")
+                            .and_then(|s| s.strip_suffix('.'))
+                        {
+                            revision = Some(rev.to_owned());
+                        } else if let Some(items) = line.strip_prefix(EARLIER_ITEMS_PREFIX) {
+                            for token in items.split(", ") {
+                                push_unique(&mut earlier_items, token.trim().to_owned());
+                            }
                         }
                     }
                 }
@@ -868,7 +960,7 @@ pub fn record(history: &[Message]) -> String {
         }
     }
     let mut out = format!(
-        "{RECORD} of the earlier conversation: older tool replies were cleared to save context; query again for anything not here.]"
+        "{RECORD} of the earlier conversation: older tool replies and rounds were condensed to save context; query again for anything not here.]"
     );
     if let Some(revision) = revision {
         out.push_str(&format!("\nLast revision seen: {revision}."));
@@ -877,8 +969,74 @@ pub fn record(history: &[Message]) -> String {
     for line in &asked {
         out.push_str(&format!("\n* {line}"));
     }
+
+    // If `made` exceeds our character budget, compact the oldest overflowed
+    // lines into a deduplicated `Earlier kept items:` index of designators/ids
+    // while keeping the most recent `made` lines verbatim.
+    let made_budget = max_chars.saturating_sub(out.len().saturating_add(64));
+    let raw_made_len: usize = made.iter().map(|l| l.len() + 3).sum();
+    let kept_recent: Vec<&str> = if raw_made_len <= made_budget {
+        made.iter().map(String::as_str).collect()
+    } else {
+        let recent_budget = (made_budget * 65) / 100;
+        let mut recent_rev: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        let mut split_at = made.len();
+        for (idx, line) in made.iter().enumerate().rev() {
+            let cost = line.len() + 3;
+            if used + cost > recent_budget && !recent_rev.is_empty() {
+                break;
+            }
+            used += cost;
+            recent_rev.push(line.as_str());
+            split_at = idx;
+        }
+        for old_line in &made[..split_at] {
+            if let Some((_, facts)) = old_line.split_once(" → ") {
+                for tok in facts.split(", ") {
+                    let trimmed = tok.trim();
+                    if trimmed.starts_with("designator ")
+                        || trimmed.starts_with("instance ")
+                        || trimmed.starts_with("occurrence ")
+                        || trimmed.starts_with("component ")
+                        || trimmed.starts_with("net ")
+                        || trimmed.starts_with("id ")
+                    {
+                        push_unique(&mut earlier_items, trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        recent_rev.reverse();
+        recent_rev
+    };
+
+    if !earlier_items.is_empty() {
+        let items_budget = if max_chars == usize::MAX {
+            usize::MAX
+        } else {
+            (made_budget * 30) / 100
+        };
+        let mut line = String::from(EARLIER_ITEMS_PREFIX);
+        let mut omitted = 0usize;
+        for (i, item) in earlier_items.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            if line.len() + sep.len() + item.len() + 24 > items_budget {
+                omitted = earlier_items.len() - i;
+                break;
+            }
+            line.push_str(sep);
+            line.push_str(item);
+        }
+        if omitted > 0 {
+            line.push_str(&format!(" (+{omitted} more)"));
+        }
+        out.push('\n');
+        out.push_str(&line);
+    }
+
     out.push_str("\nEarlier edit and action calls:");
-    for line in &made {
+    for line in kept_recent {
         out.push_str(&format!("\n- {line}"));
     }
     if refused > 0 {

@@ -868,6 +868,71 @@
     }
   },
   {
+    "id": "setting/routing_prior",
+    "title": "Routing prior",
+    "summary": "Learned routing prior for SparkRoute (Settings › Routing): off by default; a machine's own model folder, so kept per user.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "additionalProperties": false,
+        "description": "Learned routing prior for SparkRoute (Settings › Routing): off by\ndefault; a machine's own model folder, so kept per user.",
+        "properties": {
+          "enabled": {
+            "description": "Use the prior when a model is installed (`Auto`); off otherwise.",
+            "type": "boolean"
+          },
+          "folder": {
+            "description": "The model folder; `None`: `$SPARKROUTE_PRIOR_DIR`, else\n`~/.config/sparksmith/models/routing-prior`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/routing_prior.enabled",
+    "title": "Enabled",
+    "summary": "Use the prior when a model is installed (`Auto`); off otherwise.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "description": "Use the prior when a model is installed (`Auto`); off otherwise.",
+        "type": "boolean"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/routing_prior.folder",
+    "title": "Folder",
+    "summary": "The model folder; `None`: `$SPARKROUTE_PRIOR_DIR`, else `~/.config/sparksmith/models/routing-prior`.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "description": "The model folder; `None`: `$SPARKROUTE_PRIOR_DIR`, else\n`~/.config/sparksmith/models/routing-prior`.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
     "id": "setting/selection_filter",
     "title": "Selection filter",
     "summary": "Which kinds the Layout and 3D selection may take (the selection filter), as last set; every kind by default.",

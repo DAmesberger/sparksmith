@@ -112,7 +112,7 @@ impl ShapeReply for ReplyStrategy {
 pub(crate) trait CondenseHistory {
     fn condense(
         self,
-        history: &mut [Message],
+        history: &mut Vec<Message>,
         policy: &Policy,
         context_tokens: u64,
         estimate: &dyn Fn(&[Message]) -> u64,
@@ -122,7 +122,7 @@ pub(crate) trait CondenseHistory {
 impl CondenseHistory for HistoryStrategy {
     fn condense(
         self,
-        history: &mut [Message],
+        history: &mut Vec<Message>,
         policy: &Policy,
         context_tokens: u64,
         estimate: &dyn Fn(&[Message]) -> u64,

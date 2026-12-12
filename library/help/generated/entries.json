@@ -471,7 +471,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9d8bc5ba896bb0bc",
+      "schema_digest": "38694ecc4e2be625",
       "examples": []
     }
   },
@@ -1327,6 +1327,20 @@
     }
   },
   {
+    "id": "entry/instance.set_companion",
+    "title": "Set a companion target",
+    "summary": "Tag an instance as a decoupling / companion part of another designator (such as `\"U1\"` or `\"U1:VDD\"`), or clear the tag with `None`.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "22798b86134090a4",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/instance.set_designator",
     "title": "Set a designator",
     "summary": "Set an instance's designator.",
@@ -1756,7 +1770,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "928f499150ea0209",
+      "schema_digest": "0d13c43a2c49d8a3",
       "examples": []
     }
   },
@@ -3684,7 +3698,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4f785a201831d7a9",
+      "schema_digest": "4590977dabe85273",
       "examples": []
     }
   },
@@ -3726,7 +3740,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5f10e6a1ebc67fbd",
+      "schema_digest": "aeccd43f99c0fbaf",
       "examples": []
     }
   },
@@ -4104,7 +4118,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "63af74e0666496db",
+      "schema_digest": "acf52ccc248daeb6",
       "examples": []
     }
   },
@@ -4118,7 +4132,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "19f7e0b25d4c5f75",
+      "schema_digest": "4e0f37506361241f",
       "examples": []
     }
   },
@@ -4132,7 +4146,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2d2eb3a2a909f5d1",
+      "schema_digest": "dcdfa79618877f54",
       "examples": []
     }
   },
@@ -4286,7 +4300,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "fcf0f60648c2166e",
+      "schema_digest": "c22a05b8ff4bd3b3",
       "examples": []
     }
   },
@@ -4580,7 +4594,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2c27a59378a03f4f",
+      "schema_digest": "ef3e7e856523b21e",
       "examples": []
     }
   },
@@ -4812,7 +4826,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2d1add61c118ba42",
+      "schema_digest": "37852fcf70151c42",
       "examples": []
     }
   },
@@ -5204,7 +5218,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2d2eb3a2a909f5d1",
+      "schema_digest": "dcdfa79618877f54",
       "examples": []
     }
   },

@@ -257,6 +257,8 @@ impl FloorplanGuidance {
         let mut protected_corridors: Vec<ProtectedCorridorRibbon> = Vec::new();
         let mut corridor_portal_orders: BTreeMap<(CopperLayer, u32), Vec<Id>> = BTreeMap::new();
         let mut area_portals_by_id: BTreeMap<Id, (CopperLayer, Vec<u32>)> = BTreeMap::new();
+        let mut area_info_by_name: BTreeMap<String, (CopperLayer, Option<Point>, Vec<u32>)> =
+            BTreeMap::new();
         let mut intra_area_nets: BTreeSet<Id> = BTreeSet::new();
 
         // Collect placed pad positions per net for Tier 2 intra-area containment.
@@ -321,6 +323,13 @@ impl FloorplanGuidance {
                     }
                 }
                 area_portals_by_id.insert(area.id, (layer_map.layer, portals.clone()));
+                let area_centroid = resolved.bounds.map(|b| b.center());
+                if !area.name.is_empty() {
+                    area_info_by_name.insert(
+                        area.name.clone(),
+                        (layer_map.layer, area_centroid, portals.clone()),
+                    );
+                }
 
                 let has_discount_use = area
                     .uses
@@ -517,10 +526,11 @@ impl FloorplanGuidance {
                         hint.priority_boost = hint.priority_boost.max(FAST_LANE_PRIORITY_BOOST);
                         let vc = profile.fast_lane_via_cost_mm.max(0.0);
                         hint.via_cost_mm = Some(hint.via_cost_mm.map_or(vc, |prev| prev.max(vc)));
+                    } else if hint.prefer_layers.is_empty() {
+                        // Gentle layer affinity for non-fast-lane corridors when
+                        // no stricter layer preference (fast_lane / explicit) exists.
+                        push_layer_unique(&mut hint.prefer_layers, layer);
                     }
-                    // Non-fast-lane corridors guide nets softly via `corridor_portals`
-                    // discounts on `layer` without forcing `non_preferred_layer_factor`
-                    // penalties on other signal layers when a bus overflows.
                     for &pid in &matched_portals {
                         hint.corridor_portals.insert((layer, pid));
                     }
@@ -529,6 +539,39 @@ impl FloorplanGuidance {
         }
 
         // 3. Resolve power distribution plans (`PowerRailPlan`).
+        // Precompute placed pad centroids per `(designator, net)` and placement
+        // origins per designator so `PowerCarrier::Track` `from`/`to` endpoints
+        // resolve deterministically to world coordinates and portal ribbons.
+        let mut inst_net_pads: BTreeMap<(String, Id), Vec<Point>> = BTreeMap::new();
+        for pad in layout::pads(project) {
+            if let Some(inst) = project.instance(pad.instance) {
+                inst_net_pads
+                    .entry((inst.designator.clone(), pad.net))
+                    .or_default()
+                    .push(pad.position);
+            }
+        }
+        let resolve_power_endpoint = |label: &str, net: Id| -> Option<Point> {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(pts) = inst_net_pads.get(&(trimmed.to_owned(), net))
+                && !pts.is_empty()
+            {
+                let inv = 1.0 / (pts.len() as f64);
+                let sx: f64 = pts.iter().map(|p| p[0]).sum();
+                let sy: f64 = pts.iter().map(|p| p[1]).sum();
+                return Some([sx * inv, sy * inv]);
+            }
+            if let Some(inst) = project.instances.iter().find(|i| i.designator == trimmed)
+                && let Some(pose) = project.placement_of(inst.id)
+            {
+                return Some(pose.position);
+            }
+            area_info_by_name.get(trimmed).and_then(|(_, c, _)| *c)
+        };
+
         for rail in &fp.power {
             if project.net(rail.net).is_none() {
                 continue;
@@ -536,8 +579,46 @@ impl FloorplanGuidance {
             let hint = net_hints.entry(rail.net).or_default();
             for branch in &rail.branches {
                 match &branch.carrier {
-                    PowerCarrier::Track { layer, .. } | PowerCarrier::Plane { layer } => {
+                    PowerCarrier::Plane { layer } => {
                         push_layer_unique(&mut hint.prefer_layers, *layer);
+                    }
+                    PowerCarrier::Track { width_nm, layer } => {
+                        push_layer_unique(&mut hint.prefer_layers, *layer);
+                        let width_mm = width_nm.to_mm_f64();
+                        if width_mm.is_finite() && width_mm > 0.0 {
+                            hint.preferred_width_mm = Some(
+                                hint.preferred_width_mm
+                                    .map_or(width_mm, |prev| prev.max(width_mm)),
+                            );
+                        }
+                        for endpoint_name in [&branch.from, &branch.to] {
+                            if let Some((area_layer, _, pids)) =
+                                area_info_by_name.get(endpoint_name.trim())
+                                && *area_layer == *layer
+                            {
+                                for &pid in pids {
+                                    hint.area_discount_portals.insert((*layer, pid));
+                                }
+                            }
+                        }
+                        if let (Some(p_from), Some(p_to)) = (
+                            resolve_power_endpoint(&branch.from, rail.net),
+                            resolve_power_endpoint(&branch.to, rail.net),
+                        ) && distance(p_from, p_to) > 0.1
+                            && let Some(&li) = layer_indices.get(layer)
+                            && let Some(ls) = space.layers.get(li)
+                        {
+                            let reach = width_mm.max(0.5) * 0.5 + CORRIDOR_PORTAL_PAD_MM;
+                            let spine = [p_from, p_to];
+                            for p in &ls.portals {
+                                if p.is_constraint {
+                                    continue;
+                                }
+                                if segment_to_polyline_dist(p.a, p.b, &spine) <= reach {
+                                    hint.corridor_portals.insert((*layer, p.id));
+                                }
+                            }
+                        }
                     }
                     PowerCarrier::Pour { area } => {
                         if let Some((area_layer, pids)) = area_portals_by_id.get(area) {
@@ -987,6 +1068,52 @@ pub fn nets_leaving_floorplan_corridors(project: &Project) -> BTreeSet<Id> {
     }
 
     left
+}
+
+/// Returns `true` when `edits` for `net` on `layer` do not bypass an assigned
+/// floorplan corridor (matching a member corridor's layer and keeping segment
+/// samples within the corridor ribbon). Returns `true` immediately when `net`
+/// has no assigned floorplan corridor.
+pub fn fast_path_respects_member_corridor(
+    project: &Project,
+    net: Id,
+    layer: CopperLayer,
+    edits: &layout::RouteEditSet,
+) -> bool {
+    let fp = &*project.floorplan;
+    if fp.layers.is_empty() || edits.add.is_empty() {
+        return true;
+    }
+    let corridors = resolved_corridors_for_nets(project, &[net]);
+    let Some(net_corridors) = corridors.get(&net) else {
+        return true;
+    };
+    if net_corridors.is_empty() {
+        return true;
+    }
+    let layer_corridors: Vec<&ResolvedCorridor> =
+        net_corridors.iter().filter(|c| c.layer == layer).collect();
+    if layer_corridors.is_empty() {
+        return false;
+    }
+    for tr in &edits.add {
+        if tr.net != net {
+            continue;
+        }
+        for t in [0.25_f64, 0.5, 0.75] {
+            let pt = [
+                tr.start[0] + (tr.end[0] - tr.start[0]) * t,
+                tr.start[1] + (tr.end[1] - tr.start[1]) * t,
+            ];
+            let inside_any = layer_corridors.iter().any(|c| {
+                point_to_polyline_dist(pt, &c.spine) <= c.half_width_mm + CORRIDOR_PORTAL_PAD_MM
+            });
+            if !inside_any {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Measure how much of `edits` (or committed tracks on `own_nets`) falls outside
@@ -2571,5 +2698,128 @@ mod tests {
                 "expected 0 non-member tracks invading Forbid corridor on Top, got {invading:?}"
             );
         }
+    }
+
+    #[test]
+    fn power_carrier_track_and_regular_corridor_populate_layer_and_portal_guidance()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let Some((mut proj, net_a, net_b)) = crossing_nets_board() else {
+            return Ok(());
+        };
+        let inst_names: Vec<String> = proj
+            .instances
+            .iter()
+            .filter(|i| {
+                proj.net(net_a)
+                    .is_some_and(|n| n.terminals.iter().any(|t| t.instance == i.id))
+            })
+            .map(|i| i.designator.clone())
+            .collect();
+        assert!(inst_names.len() >= 2, "expected >= 2 instances on net_a");
+
+        let mut fp = Floorplan::default();
+        // Regular (non-fast-lane) corridor on Bottom for `net_b`.
+        fp.layer_mut(CopperLayer::Bottom)
+            .corridors
+            .push(PlanCorridor {
+                id: 7100,
+                name: "bus_corridor".into(),
+                net_groups: vec![CorridorNetGroup::Net { net: net_b }],
+                spine: vec![pt_nm(10.0, 28.0), pt_nm(50.0, 12.0)],
+                width_nm: nm_mm(4.0),
+                start_order: Vec::new(),
+                end_order: Vec::new(),
+                reference_layer: None,
+                crossing: CrossingPolicy::AllowSameLayer,
+                fast_lane: false,
+                rationale: None,
+            });
+        // PowerCarrier::Track branch on Top for `net_a` between its placed endpoints.
+        fp.power.push(PowerRailPlan {
+            net: net_a,
+            source_instance: None,
+            voltage_mv: Some(3300),
+            loads: Vec::new(),
+            branches: vec![PowerBranch {
+                name: "main_3v3_track".into(),
+                from: inst_names[0].clone(),
+                to: inst_names[1].clone(),
+                current_ua: Some(1_000_000),
+                carrier: PowerCarrier::Track {
+                    width_nm: nm_mm(0.8),
+                    layer: CopperLayer::Top,
+                },
+                via_count: None,
+                rationale: None,
+            }],
+            return_net: None,
+            tie_instances: Vec::new(),
+            rationale: None,
+        });
+        proj.floorplan = fp.into();
+
+        let space = RouteSpace::of(&proj);
+        let guidance = FloorplanGuidance::from_project(&proj, &space, &RoutingProfile::default());
+
+        // 1. PowerCarrier::Track populates prefer_layers, preferred_width_mm, and corridor_portals.
+        let pwr_hint = guidance
+            .net_hint(net_a)
+            .ok_or("PowerCarrier::Track must produce FloorplanNetHint")?;
+        assert_eq!(pwr_hint.prefer_layers, vec![CopperLayer::Top]);
+        assert!(
+            pwr_hint
+                .preferred_width_mm
+                .is_some_and(|w| (w - 0.8).abs() < 1e-6),
+            "expected 0.8 mm preferred_width_mm, got {:?}",
+            pwr_hint.preferred_width_mm
+        );
+        assert!(
+            pwr_hint
+                .corridor_portals
+                .iter()
+                .any(|(l, _)| *l == CopperLayer::Top),
+            "PowerCarrier::Track must map track spine portals on Top"
+        );
+
+        // 2. Non-fast-lane corridor grants gentle layer affinity + corridor_portals discount.
+        let corr_hint = guidance
+            .net_hint(net_b)
+            .ok_or("regular corridor must produce FloorplanNetHint")?;
+        assert!(!corr_hint.fast_lane);
+        assert_eq!(corr_hint.prefer_layers, vec![CopperLayer::Bottom]);
+        assert!(
+            corr_hint
+                .corridor_portals
+                .iter()
+                .any(|(l, _)| *l == CopperLayer::Bottom),
+            "regular corridor must populate corridor_portals on Bottom"
+        );
+
+        // 3. Fast-path corridor guard rejects a Top straight cut for a Bottom-corridor net.
+        let mut bad_edits = layout::RouteEditSet::default();
+        bad_edits.add.push(layout::RouteRequest {
+            net: net_b,
+            start: [10.0, 28.0],
+            end: [50.0, 12.0],
+            width: 0.2,
+            layer: CopperLayer::Top,
+        });
+        assert!(
+            !fast_path_respects_member_corridor(&proj, net_b, CopperLayer::Top, &bad_edits),
+            "fast-path must not bypass Bottom corridor on Top"
+        );
+        let mut good_edits = layout::RouteEditSet::default();
+        good_edits.add.push(layout::RouteRequest {
+            net: net_b,
+            start: [10.0, 28.0],
+            end: [50.0, 12.0],
+            width: 0.2,
+            layer: CopperLayer::Bottom,
+        });
+        assert!(
+            fast_path_respects_member_corridor(&proj, net_b, CopperLayer::Bottom, &good_edits),
+            "fast-path staying inside Bottom corridor should be accepted"
+        );
+        Ok(())
     }
 }

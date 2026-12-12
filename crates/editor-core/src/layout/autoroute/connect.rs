@@ -1789,7 +1789,9 @@ fn try_direct_octilinear_fast_path(
             {
                 continue;
             }
-            if super::floorplan::edits_outside_corridor_mm(work, &edits, &[net]) > 1e-6 {
+            if super::floorplan::edits_outside_corridor_mm(work, &edits, &[net]) > 1e-6
+                || !super::floorplan::fast_path_respects_member_corridor(work, net, layer, &edits)
+            {
                 continue;
             }
             if fp_guard.as_ref().is_some_and(|g| {
@@ -5193,11 +5195,11 @@ fn try_pair_symmetric_wide_pad_route(
                 for &fw in &width_tries {
                     let mut edits = layout::RouteEditSet::default();
                     for fan in [s_fan.as_ref(), e_fan.as_ref()].into_iter().flatten() {
-                        for half in 0..2 {
-                            for w in fan.0[half].windows(2) {
+                        for (net_id, poly) in nets.iter().zip(&fan.0) {
+                            for w in poly.windows(2) {
                                 if euclid(w[0], w[1]) >= 0.01 {
                                     edits.add.push(layout::RouteRequest {
-                                        net: nets[half],
+                                        net: *net_id,
                                         start: w[0],
                                         end: w[1],
                                         width: fw,
@@ -7686,8 +7688,8 @@ mod tests {
 
         let a = [0.0, 0.0];
         let b = [10.0, 26.0];
-        let pts_v = chamfered_ortho_points(a, b, true).expect("must emit V-45-H");
-        let pts_h = chamfered_ortho_points(a, b, false).expect("must emit H-45-V");
+        let pts_v = chamfered_ortho_points(a, b, true).ok_or("must emit V-45-H")?;
+        let pts_h = chamfered_ortho_points(a, b, false).ok_or("must emit H-45-V")?;
         for pts in [pts_v, pts_h] {
             for w in pts.windows(2) {
                 assert!(
@@ -7745,10 +7747,11 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_wide_pad_fan_has_zero_skew_and_octilinear_legs() {
+    fn symmetric_wide_pad_fan_has_zero_skew_and_octilinear_legs()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let pads = [[20.95, 13.55], [19.05, 13.55]];
         let (polys, tips, leg_len) =
-            symmetric_wide_pad_fan(pads, [25.0, 34.0], 0.19, 0.0, 0.25).expect("wide ESD fan");
+            symmetric_wide_pad_fan(pads, [25.0, 34.0], 0.19, 0.0, 0.25).ok_or("wide ESD fan")?;
         let poly_len = |pts: &[Point]| -> f64 { pts.windows(2).map(|w| euclid(w[0], w[1])).sum() };
         let lp = poly_len(&polys[0]);
         let ln = poly_len(&polys[1]);
@@ -7761,5 +7764,6 @@ mod tests {
             "converged tips must sit at exact coupled pitch"
         );
         assert!((0.5 * (tips[0][0] + tips[1][0]) - 20.0).abs() < 1e-9);
+        Ok(())
     }
 }

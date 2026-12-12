@@ -126,8 +126,8 @@ fn target_is_stripped_and_drawn_as_target() -> Result<(), RenderError> {
     );
     // Horizontal track: cos 2θ = 1, sin 2θ = 0, only where occupied.
     let hw = 256 * 256;
-    for i in 0..hw {
-        if occ0[i] == 1 {
+    for (i, &occ) in occ0.iter().enumerate().take(hw) {
+        if occ == 1 {
             assert_eq!(s.target_dir[i], F16_ONE);
             assert_eq!(s.target_dir[hw + i], 0);
         } else {

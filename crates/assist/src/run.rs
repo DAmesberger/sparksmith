@@ -661,6 +661,7 @@ pub(crate) fn converse_controlled(
     let backend = &mut *driver.backend;
     let mut finished: Option<Finished> = None;
     let mut limit = profile.output.per_request;
+    let mut context_tokens = profile.capabilities.context_tokens;
     let mut nudges = 0;
     let mut cuts = 0;
     let mut last_prompt = 0u64;
@@ -737,16 +738,37 @@ pub(crate) fn converse_controlled(
             break Stop::Budget(format!("{max} output tokens"));
         }
         // Near the context's end, earlier tool replies give way to stubs
-        // naming their calls, as in the chat (`chat::context::condense`):
-        // the model reads a page again when it needs it.
+        // naming their calls, and if the prompt still exceeds 80% of the
+        // window, the oldest complete rounds fold into `[Kept record]`.
         let mut condensed_now = false;
         if !first {
-            // What the server counted last, and what came since; after
-            // clearing, the characters left.
+            let estimate_history = |h: &[Message]| -> u64 {
+                crate::usage::estimated_tokens(
+                    h.iter()
+                        .map(|m| appended_chars(&m.content))
+                        .fold(fixed_chars, u64::saturating_add),
+                )
+                .saturating_add(ESTIMATE_MARGIN)
+            };
+            let initial_est = estimate_history(&messages);
             let grown = last_prompt
                 .saturating_add(crate::usage::estimated_tokens(appended))
                 .saturating_add(ESTIMATE_MARGIN);
-            let counted = |_: &[Message]| grown;
+            let calibration = grown.saturating_sub(initial_est);
+            let counted = |h: &[Message]| -> u64 {
+                let cur = estimate_history(h);
+                if cur == initial_est {
+                    grown
+                } else {
+                    let scaled_cal = if initial_est > 0 {
+                        ((u128::from(calibration) * u128::from(cur)) / u128::from(initial_est))
+                            as u64
+                    } else {
+                        0
+                    };
+                    cur.saturating_add(scaled_cal)
+                }
+            };
             if let Some(condensed) = harness.history_strategy().condense(
                 &mut messages,
                 // Of the whole context: a run's history only grows, so its
@@ -755,7 +777,7 @@ pub(crate) fn converse_controlled(
                     window_tokens: u64::MAX,
                     ..harness.policy()
                 },
-                profile.capabilities.context_tokens,
+                context_tokens,
                 &counted,
             ) {
                 let after = crate::usage::estimated_tokens(
@@ -804,17 +826,14 @@ pub(crate) fn converse_controlled(
                 .saturating_add(ESTIMATE_MARGIN)
         };
         // The context holds prompt and output: never ask for more than fits.
-        let room = profile
-            .capabilities
-            .context_tokens
-            .saturating_sub(prompt_tokens);
+        let room = context_tokens.saturating_sub(prompt_tokens);
         if room < MIN_OUTPUT_ROOM {
             break Stop::Budget(format!(
                 "the conversation, about {prompt_tokens} tokens, leaves no room to answer in the {} tokens declared for {}",
-                profile.capabilities.context_tokens, profile.model
+                context_tokens, profile.model
             ));
         }
-        request.fit_output(profile.capabilities.context_tokens, prompt_tokens);
+        request.fit_output(context_tokens, prompt_tokens);
         let requested = u64::from(request.max_output_tokens);
         let received = match (crate::request::Driver {
             backend,
@@ -834,11 +853,32 @@ pub(crate) fn converse_controlled(
         let reply = received.reply;
         first = false;
         facts.usage_estimated |= reply.usage_estimated;
-        if let Some(warning) = check_prompt(&reply, n, last_prompt, document_tokens) {
+        if let Some(ctx) = reply
+            .relay_meta
+            .as_ref()
+            .and_then(|m| m.context_tokens)
+            .filter(|n| crate::settings::CONTEXT_RANGE.contains(n))
+        {
+            context_tokens = ctx;
+        }
+        let server_compacted = reply
+            .relay_meta
+            .as_ref()
+            .and_then(|m| m.compacted_tokens)
+            .filter(|&n| n > 0);
+        if server_compacted.is_none()
+            && let Some(warning) = check_prompt(&reply, n, last_prompt, document_tokens)
+        {
             events(Event::Warning(warning.clone()));
             facts.warnings.push(warning);
         }
-        last_prompt = reply.usage.prompt();
+        last_prompt = if let Some(compacted) = server_compacted {
+            compacted
+        } else if reply.usage.prompt() > 0 {
+            reply.usage.prompt()
+        } else {
+            last_prompt
+        };
         let stop_label = reply.stop.label();
         let was_cut = reply.stop == StopReason::CutOff;
         // One retry with room to finish after a cut-off, then back to the
@@ -989,9 +1029,7 @@ pub(crate) fn converse_controlled(
                 ))
                 .saturating_add(ESTIMATE_MARGIN)
                 .saturating_add(crate::chat::Policy::notes_tokens(left));
-            let reply_chars = harness
-                .policy()
-                .reply_limit(profile.capabilities.context_tokens, used);
+            let reply_chars = harness.policy().reply_limit(context_tokens, used);
             let (label, outcome) = if malformed.is_none()
                 && name == crate::subagent::SPAWN_AGENTS_TOOL
                 && let Some(runtime) = &config.subagents
@@ -1230,5 +1268,148 @@ mod control_tests {
             handle_cancel.wake_for_cancel();
         });
         assert!(!worker.wait_if_paused(&cancel));
+    }
+
+    #[test]
+    fn converse_updates_effective_context_and_compacted_prompt_from_relay_headers()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::model::{ModelReply, RelayTelemetry};
+        use crate::usage::Usage;
+        use std::collections::VecDeque;
+
+        struct RelayHeaderBackend {
+            replies: VecDeque<ModelReply>,
+            seen_max_output: Vec<u32>,
+        }
+        impl ModelBackend for RelayHeaderBackend {
+            fn label(&self) -> String {
+                "relay-test".into()
+            }
+            fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+                self.seen_max_output.push(request.max_output_tokens);
+                self.replies
+                    .pop_front()
+                    .ok_or_else(|| Error::Protocol("no more replies".into()))
+            }
+            fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+
+        let shipped = crate::profile::AssistLibrary::load(
+            &sparksmith_io::shipped::ShippedLibrary::locate()?,
+        )?;
+        // Start with a tight 32k context window; reply 1 advertises a 200k relay
+        // context and a server-compacted prompt count of 12_000 (down from 26_000).
+        let mut profile = ModelProfile::sparksmith_account("");
+        profile.capabilities.context_tokens = 32_768;
+        let config = RunConfig::new(&shipped, profile, None, None)?;
+        let harness = config.harness_for(None, None)?;
+        let system = system_prompt(&config)?;
+        let specs = tool_specs(&config.run_profile);
+
+        let r1 = ModelReply {
+            model: "auto".into(),
+            content: vec![Part::ToolCall {
+                id: "t1".into(),
+                name: "query".into(),
+                input: json!({"name": "project.issues", "params": {"scope": {"kind": "all"}}}),
+                malformed: None,
+                replay: None,
+            }],
+            stop: StopReason::ToolCalls,
+            usage: Usage {
+                input_tokens: 26_000,
+                output_tokens: 40,
+                ..Usage::default()
+            },
+            usage_estimated: false,
+            relay_meta: Some(RelayTelemetry {
+                mode: Some("eu-hybrid".into()),
+                phase: Some("routing".into()),
+                context_tokens: Some(200_000),
+                compacted_tokens: Some(12_000),
+            }),
+        };
+        let r2 = ModelReply {
+            model: "auto".into(),
+            content: vec![Part::text("Done.")],
+            stop: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 13_000,
+                output_tokens: 10,
+                ..Usage::default()
+            },
+            usage_estimated: false,
+            relay_meta: Some(RelayTelemetry {
+                mode: Some("eu-hybrid".into()),
+                phase: Some("routing".into()),
+                context_tokens: Some(200_000),
+                compacted_tokens: Some(13_000),
+            }),
+        };
+
+        let mut backend = RelayHeaderBackend {
+            replies: VecDeque::from([r1, r2]),
+            seen_max_output: Vec::new(),
+        };
+        let mut session = sparksmith_automation::Session::default();
+        let mut context = ToolContext {
+            desk: &mut session,
+            grant: Grant::default(),
+            turn: None,
+            legacy: false,
+            facts: Vec::new(),
+            pages: None,
+        };
+        let mut tally = Tally::default();
+        let mut facts = run_facts(&config, &backend);
+        let cancel = AtomicBool::new(false);
+        let mut warnings = Vec::new();
+        let mut on_event = |ev: Event| {
+            if let Event::Warning(w) = ev {
+                warnings.push(w);
+            }
+        };
+        let mut driver = Driver {
+            config: &config,
+            backend: &mut backend,
+            context: &mut context,
+            tally: &mut tally,
+            facts: &mut facts,
+            started: Instant::now(),
+            events: &mut on_event,
+            cancel: &cancel,
+        };
+        let conv = Conversation {
+            harness: &harness,
+            system: &system,
+            specs: &specs,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![Part::text("Inspect issues.")],
+            }],
+            first_estimate: 26_000,
+            document_tokens: 0,
+            max_requests: Some(2),
+            retry_refused_answer: 0,
+            reasoning: None,
+            phase: Some(crate::model::DesignPhase::Routing),
+        };
+        let (stop, _) = converse(&mut driver, conv);
+        assert!(
+            !format!("{stop:?}").contains("leaves no room"),
+            "dynamic 200k context must prevent premature context-window abort: {stop:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "server-compacted reply must not trigger false truncation warnings: {warnings:?}"
+        );
+        // On turn 1 (32_768 - 26_000 = 6_768), max_output was clamped to 6_768;
+        // on turn 2 after X-Sparksmith-Context-Tokens: 200000, full per_request (16_384) fits!
+        assert_eq!(backend.seen_max_output.len(), 2);
+        assert_eq!(backend.seen_max_output[0], 6_768);
+        assert_eq!(backend.seen_max_output[1], 16_384);
+        Ok(())
     }
 }

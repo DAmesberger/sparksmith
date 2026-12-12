@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "smd-crystal.wasm",
-    "sha256": "dacb2785863ebbbe3c5d1f4dbc2245958d0c704fd1eb41e6c03a87d0c565b02d"
+    "sha256": "93955a93d127527a528f8f6acfc6311a1970204771a44e6f31bdd2c78e55a031"
   },
   "name": "smd-crystal",
   "parts": [

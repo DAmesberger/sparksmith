@@ -43,6 +43,33 @@ pub fn relay_base_url(configured: &str) -> String {
     }
 }
 
+/// Probes `GET /v1/models` on the Sparksmith AI relay to resolve the effective
+/// context window (honoring `mode_context_tokens` for `ai_mode` and falling
+/// back to `max_model_len`, then [`SPARKSMITH_AI_CONTEXT`] if unreachable or
+/// omitted).
+pub fn resolve_context_tokens(
+    relay_url: &str,
+    token: Option<&Secret>,
+    ai_mode: Option<AiPrivacyMode>,
+    silence: Silence,
+) -> u64 {
+    use super::wire::{AuthStyle, HttpWire, Wire as _};
+    let Ok(endpoint) = Endpoint::parse(&relay_base_url(relay_url)) else {
+        return SPARKSMITH_AI_CONTEXT;
+    };
+    let Ok(mut wire) = HttpWire::new(endpoint, token.cloned(), AuthStyle::Bearer) else {
+        return SPARKSMITH_AI_CONTEXT;
+    };
+    wire.set_silence(silence);
+    super::context::read_for_mode(
+        &mut wire,
+        super::Provider::SparksmithAccount,
+        SPARKSMITH_AI_MODEL,
+        ai_mode,
+    )
+    .map_or(SPARKSMITH_AI_CONTEXT, |r| r.tokens)
+}
+
 /// Alpha 3 rollout gate (`docs/ai-relay.md`): built-in AI is enabled only for
 /// accounts whose plan/standing allows AI and that have positive prepaid credit.
 pub fn is_alpha3_enabled(ai: &AccountAi) -> bool {

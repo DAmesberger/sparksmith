@@ -427,15 +427,16 @@ impl ReferencePlaneIndex {
         if let Some(exact) = self.primary_reference_at(layer, pt) {
             return Some(exact);
         }
+        use std::f64::consts::FRAC_1_SQRT_2;
         const DIRS: [[f64; 2]; 8] = [
             [1.0, 0.0],
             [-1.0, 0.0],
             [0.0, 1.0],
             [0.0, -1.0],
-            [0.70710678, 0.70710678],
-            [-0.70710678, 0.70710678],
-            [0.70710678, -0.70710678],
-            [-0.70710678, -0.70710678],
+            [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            [-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            [FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
+            [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
         ];
         for rl in self.adjacent_reference_layers(layer) {
             let Some(lp) = self.layers.get(&rl) else {

@@ -38,7 +38,7 @@ use crate::layout::router::RouteMode;
 use crate::layout::signal_class::classify_all_nets;
 use crate::layout::{self, WorldPad, pair};
 use crate::model::{CopperLayer, Project};
-use crate::rules::signal::{DiffPairId, SignalClass};
+use crate::rules::signal::{DiffPairId, RoutingStage, SignalClass};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,6 +107,15 @@ pub struct AutorouteBrief {
     /// tuning otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_tuning: Option<PriorTuningConfig>,
+    /// Optional first monotonic stage to run (default `Power`). Existing
+    /// committed copper from earlier stages is preserved when resuming mid-pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_stage: Option<RoutingStage>,
+    /// Optional last monotonic stage to run inclusively (default `Cleanup`).
+    /// Allows outer AI loops to pause after e.g. `Critical`, grade/nudge, then
+    /// resume from `Slow` through `Cleanup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_stage: Option<RoutingStage>,
 }
 
 fn default_profile_id() -> String {
@@ -131,6 +140,8 @@ impl Default for AutorouteBrief {
             mode: RouteMode::Shove,
             prior_model: None,
             prior_tuning: None,
+            from_stage: None,
+            through_stage: None,
         }
     }
 }

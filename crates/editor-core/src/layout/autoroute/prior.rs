@@ -155,7 +155,7 @@ impl PriorTuningConfig {
 
     /// Lowest multiplier this tuning lets the prior emit.
     pub fn mult_floor(&self) -> f64 {
-        self.h_scale_floor.max(MIN_PRIOR_MULT).min(1.0)
+        self.h_scale_floor.clamp(MIN_PRIOR_MULT, 1.0)
     }
 }
 
@@ -186,7 +186,7 @@ pub struct PriorField {
 impl PriorField {
     /// Sizes agree, the pitch is positive and the field is bounded.
     pub fn is_valid(&self) -> bool {
-        let n = self.rows.checked_mul(self.cols).unwrap_or(usize::MAX);
+        let n = self.rows.saturating_mul(self.cols);
         n > 0
             && n <= MAX_FIELD_CELLS
             && self.pitch_mm.is_finite()
@@ -304,7 +304,7 @@ pub fn algebraic_dir_factor(
     occ: f64,
     tuning: &PriorTuningConfig,
 ) -> f64 {
-    if !(occ >= tuning.occ_dir_threshold) || tuning.dir_weight <= 0.0 {
+    if !occ.is_finite() || occ < tuning.occ_dir_threshold || tuning.dir_weight <= 0.0 {
         return 1.0;
     }
     let Some(portal) = doubled_angle([b[0] - a[0], b[1] - a[1]]) else {

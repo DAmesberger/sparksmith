@@ -542,3 +542,146 @@ fn datasheet_text_and_page_replies_clear_after_one_round_while_current_round_sta
     assert!(texts(&history)[2].contains("pages 5"));
     Ok(())
 }
+
+#[test]
+fn mid_step_folding_keeps_300_round_autonomous_step_below_window_across_sizes_without_synthetic_keys()
+-> Fallible {
+    let estimate = |h: &[Message]| -> u64 {
+        crate::usage::estimated_tokens(
+            h.iter()
+                .map(|m| crate::model::appended_chars(&m.content))
+                .sum::<u64>(),
+        )
+        .saturating_add(2_000)
+    };
+    let base_policy = crate::chat::tests::config()?.policy;
+
+    for context_tokens in [32_768u64, 65_536, 131_072, 200_000] {
+        let policy = Policy {
+            window_tokens: u64::MAX,
+            ..base_policy
+        };
+        let mut history = vec![user(
+            "Build a 4-layer USB-C sensor board end to end with clean routing.",
+        )];
+        let mut fold_count = 0usize;
+        let mut peak_tokens = 0u64;
+
+        for round in 1usize..=300 {
+            let designator = if round == 1 {
+                "U1".to_owned()
+            } else {
+                format!("R{round}")
+            };
+            // Bulky assistant `apply` tool-call argument payload (~1.1 KB) with a small
+            // (< 400 char) reply — the exact shape that caused the 608-turn context wall.
+            let apply_input = json!({
+                "expected_revision": round - 1,
+                "operations": [
+                    {
+                        "op": "component.place",
+                        "params": {
+                            "designator": designator,
+                            "component": round,
+                            "x": (round as f64) * 1.25,
+                            "y": ((round % 20) as f64) * 2.5,
+                            "notes": "decoupling and interface placement batch ".repeat(26),
+                        }
+                    }
+                ]
+            });
+            let small_reply = json!({
+                "revision": round,
+                "changes": {"added": {"instances": [round]}},
+                "outcomes": [{"instance_placed": {
+                    "instance": round,
+                    "designator": designator,
+                }}]
+            })
+            .to_string();
+            assert!(
+                small_reply.len() <= SMALL_REPLY,
+                "test requires small replies so reply clearing alone cannot free context"
+            );
+
+            let call_id = format!("c_{round}");
+            history.push(calls(&[(&call_id, "apply", apply_input)]));
+            history.push(results(&[(&call_id, small_reply)]));
+
+            if let Some(condensed) = condense(&mut history, &policy, context_tokens, &estimate) {
+                fold_count += 1;
+                assert!(
+                    condensed.after_tokens < condensed.before_tokens,
+                    "window {context_tokens} round {round}: condense must shrink prompt"
+                );
+            }
+
+            let cur = estimate(&history);
+            peak_tokens = peak_tokens.max(cur);
+            assert!(
+                cur < context_tokens,
+                "window {context_tokens} round {round}: prompt {cur} must stay strictly below {context_tokens}"
+            );
+
+            // CRITICAL INVARIANT: zero `_condensed` keys ever appear in assistant tool calls,
+            // and Role::User / Role::Assistant alternation stays strictly intact.
+            assert_eq!(history[0].role, Role::User);
+            for (idx, msg) in history.iter().enumerate() {
+                if idx > 0 {
+                    let expected_role = if idx % 2 == 1 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    };
+                    assert_eq!(
+                        msg.role, expected_role,
+                        "window {context_tokens} round {round}: broken role alternation at {idx}"
+                    );
+                }
+                for part in &msg.content {
+                    if let Part::ToolCall { input, .. } = part {
+                        let serialized = input.to_string();
+                        assert!(
+                            !serialized.contains("_condensed"),
+                            "synthetic _condensed key leaked into assistant tool call: {serialized}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Smaller windows (32k, 64k, 131k) MUST have exercised mid-step folding.
+        if context_tokens <= 131_072 {
+            assert!(
+                fold_count > 0,
+                "expected mid-step folding to fire on {context_tokens}-token window"
+            );
+            let Part::Text { text: kept, .. } = &history[0].content[0] else {
+                return Err("expected [Kept record] at history[0].content[0]".into());
+            };
+            assert!(kept.starts_with(RECORD), "missing [Kept record]: {kept}");
+            assert!(
+                kept.contains("Last revision seen:"),
+                "missing revision in [Kept record]: {kept}"
+            );
+            assert!(
+                kept.contains("U1") || kept.contains("instance 1"),
+                "early designator/id must survive folding: {kept}"
+            );
+            assert!(
+                kept.contains("designator \"R"),
+                "folded edit designators must be preserved: {kept}"
+            );
+            // Initial user prompt stays verbatim right after `[Kept record]`.
+            assert!(
+                history[0]
+                    .content
+                    .iter()
+                    .any(|p| matches!(p, Part::Text { text, .. } if text.contains("4-layer USB-C sensor board"))),
+                "initial user prompt must remain intact after folding"
+            );
+        }
+        assert!(peak_tokens < context_tokens);
+    }
+    Ok(())
+}

@@ -893,11 +893,15 @@ fn turn_tracks_phase_across_tool_calls_and_emits_relay_telemetry() -> Fallible {
     first.relay_meta = Some(RelayTelemetry {
         mode: Some("eu-sovereign".into()),
         phase: Some("floorplan".into()),
+        context_tokens: None,
+        compacted_tokens: None,
     });
     let mut second = text("Routed cleanly.");
     second.relay_meta = Some(RelayTelemetry {
         mode: Some("eu-sovereign".into()),
         phase: Some("routing".into()),
+        context_tokens: None,
+        compacted_tokens: None,
     });
     let mut model = CapturingModel {
         phases: Vec::new(),

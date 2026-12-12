@@ -22,13 +22,13 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (15, 0),
+        (15, 1),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
     module_at(
         "files",
-        (5, 0),
+        (5, 1),
         "Files",
         "New, open and save a project file.",
     ),
@@ -46,13 +46,13 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "rules",
-        (6, 0),
+        (6, 1),
         "Rules",
         "Design rules, fab profiles, net classes and impedance.",
     ),
     module_at(
         "library",
-        (10, 0),
+        (10, 1),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
@@ -64,19 +64,19 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "checks",
-        (5, 0),
+        (5, 1),
         "Checks",
         "Issues, the production check and its waivers.",
     ),
     module_at(
         "fab",
-        (6, 1),
+        (6, 2),
         "Fabrication",
         "Fabrication output, the schematic PDF and firmware pin configuration.",
     ),
     module_at(
         "model3d",
-        (7, 1),
+        (7, 2),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),
@@ -106,7 +106,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "plan",
-        (3, 0),
+        (4, 0),
         "Plan",
         "Floorplan areas, shared edges, corridors, power rails, placement intents, notes, placement and proposals.",
     ),

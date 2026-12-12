@@ -52,6 +52,7 @@ pub enum DeviceSource {
 /// Size and modification time of each file a loaded model came from.
 type Stamp = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
 
+#[allow(clippy::large_enum_variant)]
 enum Engine {
     Gpu(GpuBackend),
     #[cfg(test)]

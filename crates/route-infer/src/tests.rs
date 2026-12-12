@@ -363,7 +363,7 @@ fn field_conversion_flips_rows_and_sin_and_downsamples() {
         None,
         Some(sparksmith_core::model::CopperLayer::Bottom),
     ];
-    let f = to_field(&np, &slots).unwrap_or_else(|| unreachable_field());
+    let f = to_field(&np, &slots).unwrap_or_else(unreachable_field);
     assert_eq!((f.rows, f.cols, f.layers.len()), (2, 3, 2));
     // Project origin: x same, y = -(2 + 2·0.5) = -3.
     assert_eq!(f.origin, [1.0, -3.0]);

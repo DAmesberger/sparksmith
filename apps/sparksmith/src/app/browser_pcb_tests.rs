@@ -53,7 +53,7 @@ fn the_browser_lists_the_fills_and_a_row_selects_one() -> Fallible {
     let count = ax.app.engine.project().fills.len().to_string();
     let folder = ax.find(Role::Button, "Fills")?;
     assert!(
-        ax.texts.iter().any(|t| *t == count),
+        ax.texts.contains(&count),
         "the folder counts the fills: {count}"
     );
     ax.click_at(folder.center());

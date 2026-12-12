@@ -60,7 +60,7 @@ pub enum SignalClass {
     SlowDigital,
 }
 
-/// Strictly ordered monotonic autorouter stage (`0..=3`).
+/// Strictly ordered monotonic autorouter stage (`0..=4`).
 ///
 /// Rip-up & reroute enforces `victim_stage >= target_stage` so a later stage
 /// never disturbs copper committed by an earlier stage.
@@ -73,6 +73,7 @@ pub enum RoutingStage {
     Escapes = 1,
     Critical = 2,
     Slow = 3,
+    Cleanup = 4,
 }
 
 impl SignalClass {

@@ -39,7 +39,7 @@ fn an_export_that_does_not_fit_is_refused_unless_written_anyway() -> Result<()> 
     let _context = crate::looks::test_context().map(|c| c.enter());
     let project = showcase()?;
     let watch = Watch::new();
-    let model = project::build_watched(&project, Arc::clone(&watch))?;
+    let mut model = project::build_watched(&project, Arc::clone(&watch))?;
     let mut planned = project.clone();
     let track = planned
         .tracks
@@ -54,8 +54,8 @@ fn an_export_that_does_not_fit_is_refused_unless_written_anyway() -> Result<()> 
     let refused = write(
         &planned,
         &plan,
-        &model,
-        Tier::Full,
+        &mut model,
+        (Tier::Full, Format::Solidcraft),
         test_file(&path),
         &watch,
         (None, Unfit::Refuse),
@@ -87,8 +87,8 @@ fn an_export_that_does_not_fit_is_refused_unless_written_anyway() -> Result<()> 
     let report = write(
         &planned,
         &plan,
-        &model,
-        Tier::Full,
+        &mut model,
+        (Tier::Full, Format::Solidcraft),
         test_file(&path),
         &watch,
         (None, Unfit::Write),
@@ -137,7 +137,7 @@ fn a_dropped_or_moved_laminate_hole_is_caught() -> Result<()> {
     let _context = crate::looks::test_context().map(|c| c.enter());
     let project = showcase()?;
     let watch = Watch::new();
-    let model = project::build_watched(&project, Arc::clone(&watch))?;
+    let mut model = project::build_watched(&project, Arc::clone(&watch))?;
     let plan = plan::of(&project)?;
     let dir = tempfile::tempdir()?;
     let path = path_in(&dir, "board.solidcraft");
@@ -211,8 +211,8 @@ fn a_dropped_or_moved_laminate_hole_is_caught() -> Result<()> {
         let refused = write(
             &project,
             &doctored,
-            &model,
-            Tier::Full,
+            &mut model,
+            (Tier::Full, Format::Solidcraft),
             crate::native::files::test_file(&path),
             &watch,
             (None, Unfit::Refuse),

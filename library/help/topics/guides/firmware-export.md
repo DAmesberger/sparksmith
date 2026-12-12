@@ -1,8 +1,8 @@
 ---
 {
   "covers": {
-    "entry/firmware.export": "f95242d5ae761fe0",
-    "entry/firmware.export_preview": "f95242d5ae761fe0"
+    "entry/firmware.export": "8a29636aea0666cc",
+    "entry/firmware.export_preview": "8a29636aea0666cc"
   },
   "id": "guide/firmware-export",
   "keywords": [

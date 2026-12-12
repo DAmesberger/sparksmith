@@ -224,7 +224,7 @@ fn a_small_board_is_built_routed_and_checked_through_the_verbs() -> Fallible {
         )?;
     }
     // Pad centres on the board: placement position and rotation applied to
-    // the footprint's pads (header pitch 2.54 mm, 0603 resistor ±0.65 mm,
+    // the footprint's pads (header pitch 2.54 mm, 0603 resistor ±0.725 mm,
     // 0603 LED ±0.825 mm). No query lists them; checked here against the
     // engine.
     let pads: Vec<(u64, [f64; 2])> = sparksmith_core::layout::pads(t.session.engine().project())
@@ -263,8 +263,8 @@ fn a_small_board_is_built_routed_and_checked_through_the_verbs() -> Fallible {
     let gnd = net_of(&mut t, j1, 2)?;
     let led = net_of(&mut t, r1, 2)?;
     let routes = [
-        (vin, vec![[5.0, 8.73], [5.0, 6.0], [14.35, 6.0]]),
-        (led, vec![[15.65, 6.0], [24.0, 6.0], [24.0, 9.175]]),
+        (vin, vec![[5.0, 8.73], [5.0, 6.0], [14.275, 6.0]]),
+        (led, vec![[15.725, 6.0], [24.0, 6.0], [24.0, 9.175]]),
         (
             gnd,
             vec![[5.0, 11.27], [5.0, 14.0], [24.0, 14.0], [24.0, 10.825]],

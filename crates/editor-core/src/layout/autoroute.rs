@@ -28,7 +28,8 @@ pub mod wavefront;
 pub use blueprint::BlockBlueprintAdherence;
 pub use board::{
     AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
-    plan_autoroute, plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,
+    StageGradeSummary, plan_autoroute, plan_autoroute_with_hooks,
+    plan_autoroute_with_strategy_and_hooks,
 };
 pub use connect::{
     ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,

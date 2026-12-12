@@ -380,7 +380,7 @@ pub fn turn_controlled(
                 .fold(fixed, u64::saturating_add),
         )
     };
-    let context = profile.capabilities.context_tokens;
+    let mut context = profile.capabilities.context_tokens;
     let window = policy.window(context);
     // At the turn's start, a boundary: condense, and summarise the earlier
     // turns if even that leaves too much.
@@ -559,6 +559,14 @@ pub fn turn_controlled(
         let n = received.n;
         let limit = received.output_limit;
         let reply = received.reply;
+        if let Some(ctx) = reply
+            .relay_meta
+            .as_ref()
+            .and_then(|m| m.context_tokens)
+            .filter(|n| crate::settings::CONTEXT_RANGE.contains(n))
+        {
+            context = ctx;
+        }
         if reply.stop == StopReason::Stopped || cancel.load(Ordering::Relaxed) {
             // Stopped while the reply arrived: it is never used.
             break End::Stopped;

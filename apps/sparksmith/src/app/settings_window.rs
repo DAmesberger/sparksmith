@@ -80,8 +80,6 @@ pub(crate) struct SettingsWindow {
     pub routing_prior: RoutingPriorPage,
 }
 
-/// Settings › Updates: the automatic check and Check now.
-#[derive(Clone, Debug, Default)]
 /// Settings › Routing: the learned routing prior (GPU).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingPriorPage {
@@ -95,6 +93,8 @@ pub(crate) struct RoutingPriorPage {
     pub changed: bool,
 }
 
+/// Settings › Updates: the automatic check and Check now.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct UpdatesPage {
     /// Check for updates automatically.
     pub automatic: bool,
@@ -1481,6 +1481,40 @@ fn units_rows(ui: &mut egui::Ui) {
     kit::note(ui, UNITS_NOTE);
 }
 
+/// The learned routing prior rows: on/off and the model folder.
+fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
+    page.changed |= super::help_sheet::setting(
+        ui,
+        "setting/routing_prior.enabled",
+        "Learned Routing Prior (GPU)",
+        |ui| kit::check_row(ui, "Learned Routing Prior (GPU)", &mut page.enabled),
+    );
+    let folder = kit::text_row(ui, "Model folder", &mut page.folder);
+    if folder.lost_focus() || (folder.changed() && !folder.has_focus()) {
+        page.changed = true;
+    }
+    kit::hint(
+        ui,
+        "Auto: SparkRoute uses the model when one is installed",
+        &format!(
+            "Empty folder: {}. A new model.json, weights or prior-tuning.json there \
+             takes effect on the next autoroute. Without a GPU or a model, routing is classical.",
+            page.default_folder
+        ),
+    );
+    if page.enabled {
+        let (text, tone) = if page.installed {
+            ("Model installed", kit::Tone::Dim)
+        } else {
+            (
+                "No model.json in the folder: routing stays classical",
+                kit::Tone::Warning,
+            )
+        };
+        kit::status(ui, text, tone);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1939,39 +1973,5 @@ mod tests {
             "expected to observe Settings > Key reveal checkbox label"
         );
         Ok(())
-    }
-}
-
-/// The learned routing prior rows: on/off and the model folder.
-fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
-    page.changed |= super::help_sheet::setting(
-        ui,
-        "setting/routing_prior.enabled",
-        "Learned Routing Prior (GPU)",
-        |ui| kit::check_row(ui, "Learned Routing Prior (GPU)", &mut page.enabled),
-    );
-    let folder = kit::text_row(ui, "Model folder", &mut page.folder);
-    if folder.lost_focus() || (folder.changed() && !folder.has_focus()) {
-        page.changed = true;
-    }
-    kit::hint(
-        ui,
-        "Auto: SparkRoute uses the model when one is installed",
-        &format!(
-            "Empty folder: {}. A new model.json, weights or prior-tuning.json there \
-             takes effect on the next autoroute. Without a GPU or a model, routing is classical.",
-            page.default_folder
-        ),
-    );
-    if page.enabled {
-        let (text, tone) = if page.installed {
-            ("Model installed", kit::Tone::Dim)
-        } else {
-            (
-                "No model.json in the folder: routing stays classical",
-                kit::Tone::Warning,
-            )
-        };
-        kit::status(ui, text, tone);
     }
 }
