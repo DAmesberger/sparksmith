@@ -187,6 +187,8 @@ workspace = "schematic"
 unique_differentiator = true
 commands = [
     "schematic.add-sheet",
+    "schematic.bus",
+    "schematic.bus-entry",
     "schematic.global-label",
     "schematic.hierarchical-label",
     "schematic.sheet-symbol",

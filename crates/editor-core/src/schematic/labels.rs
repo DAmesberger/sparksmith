@@ -298,6 +298,12 @@ pub fn place(project: &mut Project, new: NewLabel) -> Result<Id> {
                 }
             }
         }
+        // On a wire's free end the label sits on that end, which the
+        // engine's tidy then attaches to it.
+        Some(WireTarget::Free(free)) => {
+            label.position = free.free;
+            project.labels.push(label);
+        }
         Some(target) => {
             project.labels.push(label);
             connect(project, WireTarget::Label(label_ref(id)), target)?;

@@ -1801,6 +1801,26 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::P).with_shift())
         .icon("point")
         .keywords("ground gnd supply vcc rail"),
+        // Beta.2 QA BUG-S2-05: the bus tools are commands too, Bus on B.
+        tool(
+            "schematic.bus",
+            "Bus",
+            C::Schematic,
+            Workspace::Schematic,
+            "bus",
+        )
+        .chord(Chord::key(K::B))
+        .icon("line")
+        .keywords("vector harness spine data"),
+        tool(
+            "schematic.bus-entry",
+            "Bus entry",
+            C::Schematic,
+            Workspace::Schematic,
+            "bus-entry",
+        )
+        .icon("line")
+        .keywords("bus tap member"),
         tool(
             "schematic.sheet-symbol",
             "Sheet symbol",

@@ -51,6 +51,9 @@ pub const WIRE_MM: f64 = 0.25;
 pub const BUS_MM: f64 = 0.75;
 /// 45-degree bus-entry stroke width, mm.
 pub const BUS_ENTRY_MM: f64 = 0.35;
+/// The gap between a bus entry's member name and its wire end, in text
+/// heights.
+const ENTRY_LABEL_GAP: f64 = 0.5;
 pub const FRAME_MM: f64 = 0.35;
 /// Page frame margins: the zone band lies between them, mm.
 pub const FRAME_OUTER_MM: f64 = 5.0;
@@ -964,12 +967,17 @@ pub fn bus_entry(entry: &BusEntry) -> Drawing {
     let d = entry.delta.to_mm_f64();
     let b = [a[0] + d[0], a[1] + d[1]];
     out.line(a, b, BUS_ENTRY_MM);
-    let label_pos = [a[0], a[1] + LABEL_TEXT_MM * 0.6];
-    let h = if d[0] >= 0.0 {
-        HAlign::Right
+    // The member name reads away from the stroke, a clear gap from its
+    // wire end, so it never touches the 45-degree stroke.
+    let (h, away) = if d[0] >= 0.0 {
+        (HAlign::Right, -1.0)
     } else {
-        HAlign::Left
+        (HAlign::Left, 1.0)
     };
+    let label_pos = [
+        a[0] + away * LABEL_TEXT_MM * ENTRY_LABEL_GAP,
+        a[1] + LABEL_TEXT_MM * 0.4,
+    ];
     out.text(
         entry.member.clone(),
         label_pos,

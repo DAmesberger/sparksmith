@@ -708,6 +708,10 @@ impl App {
                 if let sparksmith_core::Outcome::Pasted { report } = &outcome {
                     self.schematic.select_pasted(self.engine.project(), report);
                 }
+                // Add sheet opens the sheet it made (Beta.2 QA BUG-S2-03).
+                if let sparksmith_core::Outcome::SheetAdded { sheet } = &outcome {
+                    self.schematic.show_sheet(*sheet, self.engine.project());
+                }
                 // A block just made is selected, its name on its card.
                 if let sparksmith_core::Outcome::BlockAdded { block } = &outcome {
                     if let Some(region) = self.schematic.take_pending_block_region() {
@@ -819,9 +823,9 @@ impl App {
                     self.say_with(level, line, vec![ToastAction::Undo]);
                 }
             }
-            Err(_)
+            Err(error)
                 if schematic.as_ref().is_some_and(|command| {
-                    self.schematic.review_named_merge(&self.engine, command)
+                    self.schematic.review_refused(&self.engine, command, &error)
                 }) =>
             {
                 let _ = self.schematic.take_pending_block_region();
@@ -3001,6 +3005,9 @@ mod paste_table_tests;
 #[cfg(test)]
 #[path = "app/power_port_tests.rs"]
 mod power_port_tests;
+#[cfg(test)]
+#[path = "app/schematic_review_tests.rs"]
+mod schematic_review_tests;
 #[cfg(test)]
 #[path = "app/search_tests.rs"]
 mod search_tests;

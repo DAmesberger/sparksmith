@@ -14,8 +14,8 @@ use sparksmith_core::schematic::scene::{self, Drawing};
 use sparksmith_core::schematic::{self, SchematicCommand, WireTarget};
 use sparksmith_core::units::{Nm, PointNm};
 use sparksmith_core::{
-    BusId, BusKind, Engine, Id, LabelKind, Operation, Point, PortShape, PowerStyle, Project,
-    SheetId, SheetItem, WireEnd,
+    BusEntryId, BusId, BusKind, Engine, Id, LabelKind, Operation, Point, PortShape, PowerStyle,
+    Project, SheetId, SheetItem, WireEnd,
 };
 use sparksmith_ui::theme::Tokens;
 
@@ -26,6 +26,10 @@ pub(super) enum Item {
     SheetSymbol(Id),
     SheetPin(Id),
     Drawing(Id),
+    /// A bus spine with its name badge (Beta.2 QA BUG-S2-04).
+    Bus(BusId),
+    /// A 45-degree bus entry with its member name.
+    BusEntry(BusEntryId),
 }
 
 /// Which label the label tools put down.
@@ -185,6 +189,11 @@ pub(super) fn anchor(project: &Project, item: Item) -> Option<Point> {
             SheetItem::Line { from, .. } => from.to_mm_f64(),
             SheetItem::Rect { min, .. } => min.to_mm_f64(),
         }),
+        Item::Bus(id) => project
+            .bus(id)
+            .and_then(|b| b.points.first())
+            .map(|p| p.to_mm_f64()),
+        Item::BusEntry(id) => project.bus_entry(id).map(|e| e.at.to_mm_f64()),
     }
 }
 
@@ -195,11 +204,14 @@ pub(super) fn item_sheet(project: &Project, item: Item) -> Option<SheetId> {
         Item::SheetSymbol(id) => project.sheet_symbol(id).map(|s| s.sheet),
         Item::SheetPin(id) => project.sheet_pin(id).map(|(s, _)| s.sheet),
         Item::Drawing(id) => project.drawing(id).map(|d| d.sheet),
+        Item::Bus(id) => project.bus(id).map(|b| b.sheet),
+        Item::BusEntry(id) => project.bus_entry(id).map(|e| e.sheet),
     }
 }
 
 /// The one command that moves `item` so its anchor lands on `to`; `None`
-/// for a sheet pin (its offset is edited in its card).
+/// for a sheet pin (its offset is edited in its card) and for a bus or bus
+/// entry, which no command moves.
 pub(super) fn moved(project: &Project, item: Item, to: Point) -> Option<Operation> {
     let command = match item {
         Item::Label(label) => SchematicCommand::MoveLabel {
@@ -210,7 +222,7 @@ pub(super) fn moved(project: &Project, item: Item, to: Point) -> Option<Operatio
             symbol,
             position: sheet_nm(to)?,
         },
-        Item::SheetPin(_) => return None,
+        Item::SheetPin(_) | Item::Bus(_) | Item::BusEntry(_) => return None,
         Item::Drawing(drawing) => {
             let item = &project.drawing(drawing)?.item;
             let from = anchor(project, Item::Drawing(drawing))?;
@@ -253,6 +265,8 @@ pub(super) fn removed(item: Item) -> Operation {
         Item::SheetSymbol(symbol) => SchematicCommand::RemoveSheetSymbol { symbol },
         Item::SheetPin(pin) => SchematicCommand::RemoveSheetPin { pin },
         Item::Drawing(drawing) => SchematicCommand::RemoveDrawing { drawing },
+        Item::Bus(bus) => SchematicCommand::RemoveBus { bus },
+        Item::BusEntry(entry) => SchematicCommand::RemoveBusEntry { entry },
     })
 }
 
@@ -260,6 +274,28 @@ pub(super) fn removed(item: Item) -> Operation {
 pub(super) fn paint_drawing(painter: &Painter, view: View, drawing: &Drawing, ink: Color32) {
     for stroke in &drawing.strokes {
         let width = (stroke.width as f32 * view.scale).max(1.0);
+        symbol_view::paint_shape(
+            painter,
+            view,
+            &stroke.shape,
+            stroke.filled.then_some(ink),
+            Some(Stroke::new(width, ink)),
+        );
+    }
+    for text in &drawing.texts {
+        symbol_view::paint_text(painter, view, text, ink);
+    }
+}
+
+/// Paint a bus or bus entry: the spine keeps a thick stroke at any zoom.
+fn paint_bus(painter: &Painter, view: View, drawing: &Drawing, ink: Color32) {
+    for stroke in &drawing.strokes {
+        let min_px = if stroke.width >= scene::BUS_MM * 0.9 {
+            3.0
+        } else {
+            1.25
+        };
+        let width = (stroke.width as f32 * view.scale).max(min_px);
         symbol_view::paint_shape(
             painter,
             view,
@@ -423,6 +459,12 @@ impl SchematicEditor {
         for (id, drawing) in scene::sheet_labels(project, sheet) {
             items.push((Item::Label(id), drawing));
         }
+        for bus in project.buses.iter().filter(|b| b.sheet == sheet) {
+            items.push((Item::Bus(bus.id), scene::bus(bus)));
+        }
+        for entry in project.bus_entries.iter().filter(|e| e.sheet == sheet) {
+            items.push((Item::BusEntry(entry.id), scene::bus_entry(entry)));
+        }
         let page = project.sheet(sheet).map(|s| {
             let [w, h] = s.size_mm();
             let [x, y] = s.top_left();
@@ -584,33 +626,15 @@ impl SchematicEditor {
                 },
                 None => view,
             };
-            paint_drawing(painter, view, drawing, ink);
-        }
-        // Buses (distinct thicker stroke + label badge) and 45-degree bus entries.
-        let bus_ink = t.accent;
-        for bus in project.buses.iter().filter(|b| b.sheet == self.sheet) {
-            let drawing = scene::bus(bus);
-            for stroke in &drawing.strokes {
-                let min_px = if stroke.width >= scene::BUS_MM * 0.9 {
-                    3.0
-                } else {
-                    1.25
-                };
-                let width = (stroke.width as f32 * view.scale).max(min_px);
-                symbol_view::paint_shape(
-                    painter,
-                    view,
-                    &stroke.shape,
-                    stroke.filled.then_some(bus_ink),
-                    Some(Stroke::new(width, bus_ink)),
-                );
+            match item {
+                // Buses draw as conductors, like wires, in the accent only
+                // when selected (Beta.2 QA BUG-S2-04).
+                Item::Bus(_) | Item::BusEntry(_) => {
+                    let ink = if selected { t.accent } else { t.form_success };
+                    paint_bus(painter, view, drawing, ink);
+                }
+                _ => paint_drawing(painter, view, drawing, ink),
             }
-            for text in &drawing.texts {
-                symbol_view::paint_text(painter, view, text, bus_ink);
-            }
-        }
-        for entry in project.bus_entries.iter().filter(|e| e.sheet == self.sheet) {
-            paint_drawing(painter, view, &scene::bus_entry(entry), bus_ink);
         }
     }
 
@@ -672,8 +696,13 @@ impl SchematicEditor {
             }
             Some(from) => {
                 let (kind, label) = self.drafts.bus_kind(project)?;
-                let p0 = sheet_nm(from)?;
-                let p1 = sheet_nm(at)?;
+                // Off-axis ends get one elbow, horizontal first, as a wire
+                // bends (Beta.2 QA BUG-S2-05).
+                let mut points = vec![sheet_nm(from)?];
+                if from[0] != at[0] && from[1] != at[1] {
+                    points.push(sheet_nm([at[0], from[1]])?);
+                }
+                points.push(sheet_nm(at)?);
                 if let Some(members) = sparksmith_core::nets::bus::expand_bus_kind(
                     &kind,
                     label.as_deref(),
@@ -684,7 +713,7 @@ impl SchematicEditor {
                 }
                 Some(Operation::Schematic(SchematicCommand::AddBus {
                     sheet: Some(self.sheet),
-                    points: vec![p0, p1],
+                    points,
                     label,
                     kind,
                 }))

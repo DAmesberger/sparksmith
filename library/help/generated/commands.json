@@ -4347,6 +4347,41 @@
     }
   },
   {
+    "id": "command/schematic.bus",
+    "title": "Bus",
+    "summary": "Draw a vector bus (DATA[0..7]) or named harness",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Schematic",
+      "default_key": "B",
+      "reaches": "panel/schematic"
+    },
+    "keywords": [
+      "vector",
+      "harness",
+      "spine",
+      "data"
+    ]
+  },
+  {
+    "id": "command/schematic.bus-entry",
+    "title": "Bus entry",
+    "summary": "Tap a 45-degree member entry from a bus spine",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Schematic",
+      "default_key": null,
+      "reaches": "panel/schematic"
+    },
+    "keywords": [
+      "bus",
+      "tap",
+      "member"
+    ]
+  },
+  {
     "id": "command/schematic.cancel",
     "title": "Cancel the tool",
     "summary": "Schematic: Cancel the tool.",

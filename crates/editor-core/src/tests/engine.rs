@@ -63,6 +63,64 @@ fn public_command_workflow_authors_connects_places_routes_and_undoes() -> Result
     Ok(())
 }
 
+/// BUG-S2-01: a part not yet placed on the board has no pads, so its pins
+/// join and leave a routed net directly (a GND port on a new part). A pin
+/// with a pad on the board still needs the review.
+#[test]
+fn unplaced_pins_join_and_leave_routed_nets_directly() -> Result<()> {
+    let mut engine = Engine::demo()?;
+    let fixture = demo_fixture(&engine)?;
+    let (r1, r2) = (by_designator(&engine, "R1")?, by_designator(&engine, "R2")?);
+    let shared = net_of(&engine, ep(r1, 2))?;
+    apply(
+        &mut engine,
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: shared,
+                start: [9.2, 8.0],
+                end: [14.8, 8.0],
+                width: 0.3,
+                layer: Layer::Top.into(),
+            },
+        }),
+    )?;
+    assert!(engine.project().routed_nets().contains(&shared));
+    let (r3, _) = place(&mut engine, &fixture, "R3", 1, [30.0, 0.0])?;
+    assert!(engine.project().placement_of(r3).is_none());
+    // Joining: R3 pin 1 is wired into the routed net.
+    connect(&mut engine, ep(r2, 1), ep(r3, 1))?;
+    assert_eq!(net_of(&engine, ep(r3, 1))?, shared);
+    let tracks = engine.project().tracks.clone();
+    // Leaving: the wire to R3 goes again.
+    let wire = engine
+        .project()
+        .wires_at(ep(r3, 1))
+        .next()
+        .map(|w| w.id)
+        .ok_or_else(|| Error::NotFound("wire".into()))?;
+    apply(
+        &mut engine,
+        Operation::Schematic(SchematicCommand::Disconnect { wire }),
+    )?;
+    assert_ne!(net_of(&engine, ep(r3, 1))?, shared);
+    assert_eq!(engine.project().tracks, tracks, "no copper changed");
+    // A placed pin leaving the routed net is still refused, unchanged.
+    let wire = wire_between(&engine, ep(r1, 2), ep(r2, 1))?;
+    let before = engine.project().clone();
+    let revision = engine.revision();
+    let refused = engine
+        .apply(
+            revision,
+            Operation::Schematic(SchematicCommand::Disconnect { wire }),
+        )
+        .err()
+        .ok_or_else(|| Error::Invalid("a placed pin left a routed net".into()))?;
+    assert!(refused.to_string().contains("routed copper"), "{refused}");
+    assert_eq!(engine.project(), &before);
+    assert_eq!(engine.revision(), revision);
+    Ok(())
+}
+
 #[test]
 fn invalid_and_stale_commands_preserve_document_revision_and_redo() -> Result<()> {
     let mut engine = Engine::demo()?;
