@@ -6,12 +6,28 @@
 //! Requires no GPU, Vulkan ICD, X11/Wayland display server, or Xvfb — works
 //! identically in minimal sandboxes, CI containers, Parts Factory harnesses,
 //! headless `sparksmith stdio --operator`, and `sparksmith render`.
+mod som;
+
 use crate::geom::{Aabb3, Vec3, srgb};
 use crate::material::BodyKind;
 use crate::{Error, Result};
 use base64::Engine as _;
+use serde_json::Value;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use sparksmith_core::{CopperLayer, Project};
+
+/// Optional Set-of-Mark and net-spotlight overlays for 2D `Layout` snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotOverlayOptions {
+    pub som_overlay: bool,
+    pub highlight_nets: Vec<String>,
+}
+
+/// Output of [`render_project_snapshot`]: PNG bytes plus optional SoM legend JSON.
+pub struct SnapshotOutput {
+    pub png: Vec<u8>,
+    pub som_legend: Option<Value>,
+}
 
 /// Minimum and maximum snapshot dimensions supported by the headless renderer.
 pub const MIN_PX: u32 = 64;
@@ -183,6 +199,55 @@ pub fn render_project_png(
         .ok_or_else(|| Error::Invalid("headless snapshot PNG encoding failed".into()))
 }
 
+/// Render a PNG snapshot of `project` with optional Set-of-Mark badges, mm
+/// ruler, and/or per-net spotlight dimming (active in `SnapshotMode::Layout`).
+pub fn render_project_snapshot(
+    project: &Project,
+    mode: SnapshotMode,
+    camera: SnapshotCamera,
+    width_px: u32,
+    height_px: u32,
+    overlay: &SnapshotOverlayOptions,
+) -> Result<SnapshotOutput> {
+    let w = width_px.clamp(MIN_PX, MAX_PX);
+    let h = height_px.clamp(MIN_PX, MAX_PX);
+    if mode == SnapshotMode::Layout && (overlay.som_overlay || !overlay.highlight_nets.is_empty()) {
+        let out = som::render_layout_som_snapshot(
+            project,
+            w,
+            h,
+            overlay.som_overlay,
+            &overlay.highlight_nets,
+        )?;
+        return Ok(SnapshotOutput {
+            png: out.png,
+            som_legend: Some(out.legend),
+        });
+    }
+    let png = render_project_png(project, mode, camera, w, h)?;
+    Ok(SnapshotOutput {
+        png,
+        som_legend: None,
+    })
+}
+
+/// Render a PNG snapshot of `project` with optional Set-of-Mark/spotlight
+/// overlays and return `(png_base64, som_legend)`.
+pub fn render_project_snapshot_base64(
+    project: &Project,
+    mode: SnapshotMode,
+    camera: SnapshotCamera,
+    width_px: u32,
+    height_px: u32,
+    overlay: &SnapshotOverlayOptions,
+) -> Result<(String, Option<Value>)> {
+    let out = render_project_snapshot(project, mode, camera, width_px, height_px, overlay)?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(out.png),
+        out.som_legend,
+    ))
+}
+
 /// Render a PNG snapshot of `project` and return it as standard base64 text.
 pub fn render_project_png_base64(
     project: &Project,
@@ -217,6 +282,52 @@ mod tests {
             );
             assert!(png.len() > 500, "expected non-trivial PNG for {mode:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn layout_som_overlay_and_spotlight_render_png_with_structured_legend()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let engine = sparksmith_core::Engine::demo()?;
+        let project = engine.project();
+
+        let som = render_project_snapshot(
+            project,
+            SnapshotMode::Layout,
+            SnapshotCamera::Top,
+            400,
+            300,
+            &SnapshotOverlayOptions {
+                som_overlay: true,
+                highlight_nets: Vec::new(),
+            },
+        )?;
+        assert!(som.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let legend = som
+            .som_legend
+            .ok_or("expected som_legend for som_overlay")?;
+        assert_eq!(legend["mode"], "som");
+        assert!(legend["nets"].is_object());
+        assert!(legend["vias"].is_object());
+
+        let first_net = project.nets[0].name.clone();
+        let spot = render_project_snapshot(
+            project,
+            SnapshotMode::Layout,
+            SnapshotCamera::Top,
+            400,
+            300,
+            &SnapshotOverlayOptions {
+                som_overlay: false,
+                highlight_nets: vec![first_net],
+            },
+        )?;
+        assert!(spot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let slegend = spot
+            .som_legend
+            .ok_or("expected som_legend for highlight_nets")?;
+        assert_eq!(slegend["mode"], "spotlight");
         Ok(())
     }
 }

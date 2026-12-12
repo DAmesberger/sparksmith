@@ -952,6 +952,33 @@ mod rules_tests {
     }
 
     #[test]
+    fn library_validate_accepts_stored_footprint_with_overlapping_pads()
+    -> crate::diagnostics::Result<()> {
+        let engine = crate::Engine::demo()?;
+        let mut lib = engine.project().library.clone();
+        // Simulate a KiCad-imported USB-C footprint stored in an existing
+        // `.sparksmith` file where pads A1 and B12 land distinct terminals at
+        // the exact same copper coordinates (shorted to GND in the netlist).
+        let fp = lib
+            .footprints
+            .first_mut()
+            .ok_or_else(|| crate::Error::Invalid("demo library has no footprint".into()))?;
+        assert!(fp.definition.pads.len() >= 2);
+        let p0 = fp.definition.pads[0].position;
+        fp.definition.pads[1].position = p0;
+        let mut findings = Vec::new();
+        fp.definition.local_findings(fp.id, &mut findings);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::FootprintPadOverlap),
+            "local_findings must still report footprint.pad_overlap"
+        );
+        crate::library::validate(&lib)?;
+        Ok(())
+    }
+
+    #[test]
     fn the_lint_reads_the_project_rules_and_names_them() -> crate::diagnostics::Result<()> {
         let f = footprint();
         let default = ProjectRules::default();

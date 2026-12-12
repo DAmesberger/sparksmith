@@ -145,6 +145,9 @@ const PLANE_FALLBACK_VICTIMS: usize = 2;
 const PLANE_FALLBACK_NEIGHBOURS: usize = 4;
 /// Nets ripped up around one improved net.
 const MAX_IMPROVEMENT_VICTIMS: usize = 3;
+/// Pad-to-pad pitch threshold (mm) below which a component counts as fine-pitch
+/// for Stage 1 non-poured power-rail deferral around differential-pair breakouts.
+const FINE_PITCH_DIFF_PAIR_THRESHOLD_MM: f64 = 0.85;
 
 /// Optional cooperative cancellation flag and live progress callback passed
 /// into the unified autorouter entry points.
@@ -447,6 +450,22 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         (Vec::new(), BTreeSet::new())
     };
 
+    let mut non_poured_power_nets: Vec<Id> = work
+        .nets
+        .iter()
+        .map(|n| n.id)
+        .filter(|&id| {
+            in_scope(id)
+                && !pair_nets.contains(&id)
+                && !plane_net_set.contains(&id)
+                && stage_of(id) == RoutingStage::Power
+        })
+        .collect();
+    non_poured_power_nets.sort_unstable();
+    let fine_pitch_pair_instances = fine_pitch_diff_pair_instances(&work, &pair_nets);
+    let deferred_power_nets =
+        deferred_fine_pitch_power_nets(&work, &non_poured_power_nets, &fine_pitch_pair_instances);
+
     let mut failed_tasks: Vec<FailedTask> = Vec::new();
 
     if run_stage(RoutingStage::Power) {
@@ -493,20 +512,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         }
 
         // Stage 1c: Route non-poured `PowerGround` rails FIRST so wide power trunks
-        // claim clean direct paths before signal routing begins.
-        let mut non_poured_power_nets: Vec<Id> = work
-            .nets
-            .iter()
-            .map(|n| n.id)
-            .filter(|&id| {
-                in_scope(id)
-                    && !pair_nets.contains(&id)
-                    && !plane_net_set.contains(&id)
-                    && stage_of(id) == RoutingStage::Power
-            })
-            .collect();
-        non_poured_power_nets.sort_unstable();
+        // claim clean direct paths before signal routing begins, EXCEPT rails
+        // connected to fine-pitch (< 0.85 mm) differential-pair components, which
+        // are deferred until right after Stage 3a diff-pair breakout so wide
+        // power tracks never wall off fine-pitch differential-pair escape rows.
         for &net in &non_poured_power_nets {
+            if deferred_power_nets.contains(&net) {
+                continue;
+            }
             check_cancel(0, total_nets_count, 0, 0)?;
             route_power_rail_net(
                 &mut work,
@@ -881,6 +894,139 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 }
             }
 
+            // If Stage 4 Slow is also active in this run, let short local 2-pad
+            // companion signals (<= 12 mm, e.g. CC1/CC2 pull-downs or local ESD
+            // taps) on fine-pitch (< 0.85 mm) diff-pair components escape their
+            // fine-pitch pad row cleanly right after Stage 3a diff pairs and
+            // BEFORE deferred wide power rails bridge across the same row.
+            if run_stage(RoutingStage::Slow)
+                && !deferred_power_nets.is_empty()
+                && !fine_pitch_pair_instances.is_empty()
+            {
+                let mut local_escape_changed = false;
+                let local_nets =
+                    fine_pitch_local_companion_nets(&work, &slow_nets, &fine_pitch_pair_instances);
+                for net in local_nets {
+                    check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                    let g_now = CopperGraph::of(&work);
+                    let Some((pa, pb)) = g_now.airwires().into_iter().find(|(a, _)| a.net == net)
+                    else {
+                        continue;
+                    };
+                    let pref = brief.net_pref(&work, net);
+                    let Ok((allowed_layers, via_budget)) = net_constraints(
+                        &work,
+                        net,
+                        pref.and_then(|p| p.max_vias)
+                            .or(brief.max_vias)
+                            .or(Some(profile.default_max_vias)),
+                    ) else {
+                        continue;
+                    };
+                    let class = layout::net_class(&work, net);
+                    let width = work.rules.track_width(class).value;
+                    let (prefer_layers, corridor, fp_pricing, eff_width) = if use_floorplan
+                        || has_blueprints
+                    {
+                        let merged =
+                            merge_net_prefs(pref, guidance.net_hint(net), 0, profile.via_cost_mm);
+                        let pricing = guidance.portal_pricing_for(&[net]);
+                        let w = guidance
+                            .net_hint(net)
+                            .and_then(|h| h.preferred_width_mm)
+                            .unwrap_or(width);
+                        (merged.prefer_layers, merged.corridor, pricing, w)
+                    } else {
+                        (
+                            pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                            pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                            PortalPricing::default(),
+                            width,
+                        )
+                    };
+                    let t_before = work.tracks.len();
+                    let v_before = work.vias.len();
+                    if matches!(
+                        connect_pad_pair(
+                            &mut work,
+                            net,
+                            eff_width,
+                            &pa,
+                            &pb,
+                            &allowed_layers,
+                            &prefer_layers,
+                            &corridor,
+                            via_budget,
+                            brief.max_detour,
+                            brief.mode,
+                            &fp_pricing,
+                            None,
+                        ),
+                        SingleOutcome::Routed { .. }
+                    ) {
+                        routed_nets_done.insert(net);
+                        if work.tracks.len() != t_before || work.vias.len() != v_before {
+                            local_escape_changed = true;
+                        }
+                    }
+                }
+                if local_escape_changed {
+                    space = RouteSpace::of(&work);
+                    ref_index = ReferencePlaneIndex::of(&work);
+                    aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
+                    if use_floorplan || has_blueprints {
+                        guidance = if use_floorplan {
+                            FloorplanGuidance::from_project(&work, &space, profile)
+                        } else {
+                            FloorplanGuidance::default()
+                        };
+                        if has_blueprints {
+                            guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
+                        }
+                    }
+                }
+            }
+
+            // Route deferred Stage 1 non-poured power rails touching fine-pitch
+            // differential-pair components now that Stage 3a diff pairs have
+            // broken out cleanly (still BEFORE Stage 4 Slow, and strictly
+            // protected as `RoutingStage::Power` against Stage 4 rip-up).
+            if !deferred_power_nets.is_empty() {
+                let mut deferred_changed = false;
+                for &net in &deferred_power_nets {
+                    check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                    let t_before = work.tracks.len();
+                    let v_before = work.vias.len();
+                    route_power_rail_net(
+                        &mut work,
+                        net,
+                        brief,
+                        profile,
+                        use_floorplan,
+                        &mut failed_tasks,
+                        &mut blockers,
+                    );
+                    if work.tracks.len() != t_before || work.vias.len() != v_before {
+                        deferred_changed = true;
+                    }
+                }
+                if deferred_changed {
+                    space = RouteSpace::of(&work);
+                    ref_index = ReferencePlaneIndex::of(&work);
+                    aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
+                    if use_floorplan || has_blueprints {
+                        guidance = if use_floorplan {
+                            FloorplanGuidance::from_project(&work, &space, profile)
+                        } else {
+                            FloorplanGuidance::default()
+                        };
+                        if has_blueprints {
+                            guidance.merge_blueprint(&space, &bp_guides, &bp_plan.barriers);
+                        }
+                    }
+                }
+            }
+
             // 3b. Realize single-ended Stage 3 critical signals + feedback renegotiation.
             let stage3_reneg_rounds = realize_stage_single_ended(
                 &mut work,
@@ -911,6 +1057,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             )?;
             total_neg_rounds += stage3_reneg_rounds;
             merge_global_plan(&mut combined_global, global_crit);
+        } else if !deferred_power_nets.is_empty() {
+            for &net in &deferred_power_nets {
+                check_cancel(routed_nets_done.len(), total_nets_count, 0, 1)?;
+                route_power_rail_net(
+                    &mut work,
+                    net,
+                    brief,
+                    profile,
+                    use_floorplan,
+                    &mut failed_tasks,
+                    &mut blockers,
+                );
+            }
         }
         stage_grades.push(compute_stage_grade(
             &work,
@@ -1085,6 +1244,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 break;
             }
             let open_before = count_total_open(&work, &scope);
+            let findings_before_round = copper_finding_keys(&work);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::RipupReroute,
                 routed_nets: total_nets_count.saturating_sub(open_before),
@@ -1219,8 +1379,10 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     &bp_guides,
                     &bp_plan.barriers,
                 );
-                let open_after = count_total_open(&trial, &scope);
-                if open_after < open_before {
+                if let Some((open_after, _)) =
+                    stage4_trial_non_regressing(open_before, &findings_before_round, &trial, &scope)
+                    && open_after < open_before
+                {
                     work = trial;
                     blockers.remove(&dp.positive);
                     blockers.remove(&dp.negative);
@@ -1387,7 +1549,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     &bp_plan.barriers,
                 );
 
-                let open_after = count_total_open(&trial, &scope);
+                let Some((open_after, _)) = stage4_trial_non_regressing(
+                    open_before,
+                    &findings_before_round,
+                    &trial,
+                    &scope,
+                ) else {
+                    continue;
+                };
                 if open_after < open_before {
                     work = trial;
                     blockers.remove(&net);
@@ -1452,19 +1621,16 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         // triggered ONLY on cuts left unresolved after PathFinder v2 + shove + rip-up.
         let open_after_stage4 = remaining_open_connections(&work, &scope, &pair_nets);
         repair_summary = if !open_after_stage4.is_empty() {
+            let open_before_repair = count_total_open(&work, &scope);
+            let findings_before_repair = copper_finding_keys(&work);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::WindowRepair,
-                routed_nets: total_nets_count.saturating_sub(open_after_stage4.len()),
+                routed_nets: total_nets_count.saturating_sub(open_before_repair),
                 total_nets: total_nets_count,
-                open_connections: open_after_stage4.len(),
+                open_connections: open_before_repair,
                 pass: ripup_rounds + 1,
             });
-            check_cancel(
-                0,
-                total_nets_count,
-                open_after_stage4.len(),
-                ripup_rounds + 1,
-            )?;
+            check_cancel(0, total_nets_count, open_before_repair, ripup_rounds + 1)?;
             // Always rebuild a fresh RouteSpace before Stage 4b window repair!
             // Protect Stages 1, 2, 3 and exact blueprints so Stage 4 window repair
             // strictly obeys the monotonic `victim_stage >= target_stage` invariant.
@@ -1476,16 +1642,32 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     protected_repair_nets.insert(nid);
                 }
             }
-            repair::repair_unresolved_windows_cancellable(
-                &mut work,
+            let mut repair_trial = work.clone();
+            let mut repair_blockers = blockers.clone();
+            let summary = repair::repair_unresolved_windows_cancellable(
+                &mut repair_trial,
                 &mut space,
-                &mut blockers,
+                &mut repair_blockers,
                 brief,
                 profile,
                 &scope,
                 &protected_repair_nets,
                 hooks.cancel,
+            );
+            if stage4_trial_non_regressing(
+                open_before_repair,
+                &findings_before_repair,
+                &repair_trial,
+                &scope,
             )
+            .is_some()
+            {
+                work = repair_trial;
+                blockers = repair_blockers;
+            } else {
+                space = RouteSpace::of(&work);
+            }
+            summary
         } else {
             repair::BoardRepairSummary::default()
         };
@@ -1497,11 +1679,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         // cut a plane here.
         let open_after_repair = remaining_open_connections(&work, &scope, &pair_nets);
         if !open_after_repair.is_empty() {
+            let open_before_4c = count_total_open(&work, &scope);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::RipupReroute,
-                routed_nets: total_nets_count.saturating_sub(open_after_repair.len()),
+                routed_nets: total_nets_count.saturating_sub(open_before_4c),
                 total_nets: total_nets_count,
-                open_connections: open_after_repair.len(),
+                open_connections: open_before_4c,
                 pass: ripup_rounds + 2,
             });
         }
@@ -1564,6 +1747,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 seeds.push(neighbours);
             }
             let open_now = count_total_open(&work, &scope);
+            let findings_now_4c = copper_finding_keys(&work);
             for seed in seeds {
                 check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
                 let mut trial = work.clone();
@@ -1615,22 +1799,18 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         break;
                     }
                 }
-                if count_total_open(&trial, &scope) >= open_now {
-                    continue;
-                }
                 // Stage 4c return-path guard: never cut an inner reference plane
                 // directly under an adjacent Stage 3 critical trace!
                 if plane_fallback_cuts_under_critical(&work, &trial, &effective_net_stages) {
                     continue;
                 }
-                if !victims.is_empty() {
-                    let findings_now = copper_finding_keys(&work);
-                    if copper_finding_keys(&trial)
-                        .keys()
-                        .any(|k| !findings_now.contains_key(k))
-                    {
-                        continue;
-                    }
+                let Some((open_after, _)) =
+                    stage4_trial_non_regressing(open_now, &findings_now_4c, &trial, &scope)
+                else {
+                    continue;
+                };
+                if open_after >= open_now {
+                    continue;
                 }
                 work = trial;
                 blockers.remove(&net);
@@ -1663,11 +1843,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     >= start_stage
         });
         if !improvements.is_empty() {
+            let open_before_4d = count_total_open(&work, &scope);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::RipupReroute,
-                routed_nets: total_nets_count,
+                routed_nets: total_nets_count.saturating_sub(open_before_4d),
                 total_nets: total_nets_count,
-                open_connections: count_total_open(&work, &scope),
+                open_connections: open_before_4d,
                 pass: ripup_rounds + 3,
             });
         }
@@ -1751,14 +1932,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     &bp_guides,
                     &bp_plan.barriers,
                 );
-                let open_after = count_total_open(&trial, &scope);
-                let kept =
-                    open_after <= open_now && ripup_improvement_kept(&work, &trial, &cand, used);
-                if !kept {
+                let Some((open_after, trial_findings)) =
+                    stage4_trial_non_regressing(open_now, &findings_now, &trial, &scope)
+                else {
                     continue;
-                }
-                let trial_findings = copper_finding_keys(&trial);
-                if trial_findings.keys().any(|k| !findings_now.contains_key(k)) {
+                };
+                if open_after > open_now || !ripup_improvement_kept(&work, &trial, &cand, used) {
                     continue;
                 }
                 work = trial;
@@ -3729,6 +3908,125 @@ pub(super) fn refill_stale_pours_in_place(work: &mut Project) {
     }
 }
 
+/// Detect component instances that own BOTH a fine-pitch pad row (any pair of
+/// distinct pads closer than `0.85 mm`, ignoring coincident stacked pads) AND at
+/// least one differential-pair pad (`pair_nets`).
+fn fine_pitch_diff_pair_instances(project: &Project, pair_nets: &BTreeSet<Id>) -> BTreeSet<Id> {
+    if pair_nets.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut pads_by_inst: BTreeMap<Id, Vec<(Point, bool)>> = BTreeMap::new();
+    for p in layout::pads(project) {
+        pads_by_inst
+            .entry(p.instance)
+            .or_default()
+            .push((p.position, pair_nets.contains(&p.net)));
+    }
+    let mut out = BTreeSet::new();
+    for (inst, inst_pads) in pads_by_inst {
+        if !inst_pads.iter().any(|&(_, is_pair)| is_pair) {
+            continue;
+        }
+        let has_fine_pitch = inst_pads.iter().enumerate().any(|(i, &(a, _))| {
+            inst_pads.iter().skip(i + 1).any(|&(b, _)| {
+                let d = crate::geometry::distance(a, b);
+                d > 1e-3 && d < FINE_PITCH_DIFF_PAIR_THRESHOLD_MM
+            })
+        });
+        if has_fine_pitch {
+            out.insert(inst);
+        }
+    }
+    out
+}
+
+/// Non-poured Stage 1 `PowerGround` nets that touch at least one component in
+/// `fine_pitch_pair_instances` and must therefore be deferred until right after
+/// Stage 3a differential-pair breakout.
+fn deferred_fine_pitch_power_nets(
+    project: &Project,
+    non_poured_power_nets: &[Id],
+    fine_pitch_pair_instances: &BTreeSet<Id>,
+) -> BTreeSet<Id> {
+    if non_poured_power_nets.is_empty() || fine_pitch_pair_instances.is_empty() {
+        return BTreeSet::new();
+    }
+    let power_set: BTreeSet<Id> = non_poured_power_nets.iter().copied().collect();
+    let mut out = BTreeSet::new();
+    for p in layout::pads(project) {
+        if power_set.contains(&p.net) && fine_pitch_pair_instances.contains(&p.instance) {
+            out.insert(p.net);
+        }
+    }
+    out
+}
+
+/// Short 2-pad `SlowDigital` companion nets (`<= 12 mm` direct span) that
+/// connect to a fine-pitch (`< 0.85 mm`) differential-pair component. Letting
+/// them exit the fine-pitch pad row right after Stage 3a diff pairs prevents a
+/// deferred wide power rail (`VBUS`) from dropping a via directly over their
+/// pad exit and forcing a long wraparound detour.
+fn fine_pitch_local_companion_nets(
+    project: &Project,
+    slow_nets: &[Id],
+    fine_pitch_pair_instances: &BTreeSet<Id>,
+) -> Vec<Id> {
+    if slow_nets.is_empty() || fine_pitch_pair_instances.is_empty() {
+        return Vec::new();
+    }
+    let slow_set: BTreeSet<Id> = slow_nets.iter().copied().collect();
+    let mut pads_by_net: BTreeMap<Id, Vec<(Id, Point)>> = BTreeMap::new();
+    for p in layout::pads(project) {
+        if slow_set.contains(&p.net) {
+            pads_by_net
+                .entry(p.net)
+                .or_default()
+                .push((p.instance, p.position));
+        }
+    }
+    let mut out: Vec<(f64, Id)> = Vec::new();
+    for (net, pads) in pads_by_net {
+        if pads.len() != 2 {
+            continue;
+        }
+        if !pads
+            .iter()
+            .any(|(inst, _)| fine_pitch_pair_instances.contains(inst))
+        {
+            continue;
+        }
+        let span = crate::geometry::distance(pads[0].1, pads[1].1);
+        if span <= 12.0 {
+            out.push((span, net));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out.into_iter().map(|(_, net)| net).collect()
+}
+
+/// Hard non-regression guard for every Stage 4 / 4d trial commit:
+/// rejects any trial whose open-connection count exceeds `open_before` OR
+/// that introduces any copper DRC finding absent from `findings_before`.
+fn stage4_trial_non_regressing(
+    open_before: usize,
+    findings_before: &BTreeMap<String, String>,
+    trial: &Project,
+    scope: &Option<BTreeSet<Id>>,
+) -> Option<(usize, BTreeMap<String, String>)> {
+    let open_after = count_total_open(trial, scope);
+    if open_after > open_before {
+        return None;
+    }
+    let trial_findings = copper_finding_keys(trial);
+    if trial_findings
+        .keys()
+        .any(|k| !findings_before.contains_key(k))
+    {
+        return None;
+    }
+    Some((open_after, trial_findings))
+}
+
 /// Real copper/DRC error-level findings on `project` (for findings diff & clean pass).
 fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -4291,6 +4589,406 @@ mod tests {
             .ok_or("missing cleanup stage grade")?;
         assert_eq!(cleanup_grade.stage, RoutingStage::Cleanup);
         assert_eq!(cleanup_grade.open_nets, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fine_pitch_diff_pair_component_defers_non_poured_power_rail_until_after_pair_breakout()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ids::{
+            ComponentRef, DefinitionId, Endpoint, PackageTerminalId, PadId, Revision, TerminalId,
+        };
+        use crate::library::{
+            BindingDefinition, ComponentDefinition, DefinitionMeta, FootprintDefinition,
+            PackageDefinition, PackageModel, PackageTerminal, Pad, Published, SymbolDefinition,
+            Terminal, TerminalMap,
+        };
+        use crate::rules::signal::DiffPair;
+        use crate::rules::{ConfirmedElectrical, NetProfileOverride};
+
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        let template_inst = p.instances[0].clone();
+        let template_pl = p.placements[0].clone();
+        let template_term_class = p.library.components[0].definition.terminals[0]
+            .class
+            .clone();
+        p.instances.clear();
+        p.placements.clear();
+        p.nets.clear();
+
+        // Build a synthetic 4-pin fine-pitch (0.5 mm pitch) connector footprint
+        // with pads [VBUS, DP, DN, GND] in a single 0.5 mm row, and a matching
+        // coarse-pitch (2.54 mm) companion connector without fine pitch.
+        let mut make_conn = |pitch_mm: f64,
+                             pos: Point,
+                             base_id: u64,
+                             inst_id: Id|
+         -> (Id, [Id; 4]) {
+            let pkg_id = DefinitionId(base_id);
+            let fp_id = DefinitionId(base_id + 1);
+            let sym_id = DefinitionId(base_id + 2);
+            let bind_id = DefinitionId(base_id + 3);
+            let comp_id = DefinitionId(base_id + 4);
+            let terms = [1u32, 2, 3, 4];
+            let pkg = PackageDefinition {
+                next_local: 5,
+                terminals: terms
+                    .iter()
+                    .map(|&t| PackageTerminal {
+                        id: PackageTerminalId(t),
+                        designation: t.to_string(),
+                    })
+                    .collect(),
+                envelope_nm: [
+                    crate::units::Nm::from_mm_f64_rounded(3.0).unwrap(),
+                    crate::units::Nm::from_mm_f64_rounded(2.0).unwrap(),
+                    crate::units::Nm::from_mm_f64_rounded(1.0).unwrap(),
+                ],
+                model: PackageModel::NoBody,
+                placement: Default::default(),
+                mechanical: None,
+                datums: Vec::new(),
+                leads: Vec::new(),
+                joints: None,
+            };
+            let pads: Vec<Pad> = terms
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| {
+                    Pad::smd_rect(
+                        PadId(t),
+                        PackageTerminalId(t),
+                        t.to_string(),
+                        crate::units::PointNm::from_mm_f64_rounded([(i as f64) * pitch_mm, 0.0])
+                            .unwrap(),
+                        crate::units::PointNm::from_mm_f64_rounded([0.28, 0.8]).unwrap(),
+                    )
+                })
+                .collect();
+            let fp = FootprintDefinition {
+                package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
+                pads,
+                next_local: 5,
+                ..FootprintDefinition::default()
+            };
+            let comp = ComponentDefinition {
+                designator_prefix: "J".into(),
+                next_local: 5,
+                terminals: terms
+                    .iter()
+                    .map(|&t| Terminal {
+                        id: TerminalId(t),
+                        name: t.to_string(),
+                        class: template_term_class.clone(),
+                    })
+                    .collect(),
+                representations: vec![crate::ids::SymbolRef::new(sym_id, Revision::FIRST)],
+                implementations: vec![crate::ids::BindingRef::new(bind_id, Revision::FIRST)],
+                ..ComponentDefinition::default()
+            };
+            let sym = SymbolDefinition {
+                component: comp_id,
+                ..SymbolDefinition::default()
+            };
+            let bind = BindingDefinition {
+                component: comp_id,
+                package: crate::ids::PackageRef::new(pkg_id, Revision::FIRST),
+                footprints: vec![crate::ids::FootprintRef::new(fp_id, Revision::FIRST)],
+                mappings: terms
+                    .iter()
+                    .map(|&t| TerminalMap {
+                        terminal: TerminalId(t),
+                        package_terminal: PackageTerminalId(t),
+                        pin_delay: None,
+                    })
+                    .collect(),
+                unavailable: Vec::new(),
+                swap_groups: Vec::new(),
+            };
+            let meta = |id: DefinitionId| DefinitionMeta {
+                name: format!("conn_{id}"),
+                ..Default::default()
+            };
+            p.library.packages.push(Published {
+                id: pkg_id,
+                revision: Revision::FIRST,
+                meta: meta(pkg_id),
+                definition: pkg,
+            });
+            p.library.footprints.push(Published {
+                id: fp_id,
+                revision: Revision::FIRST,
+                meta: meta(fp_id),
+                definition: fp,
+            });
+            p.library.symbols.push(Published {
+                id: sym_id,
+                revision: Revision::FIRST,
+                meta: meta(sym_id),
+                definition: sym,
+            });
+            p.library.bindings.push(Published {
+                id: bind_id,
+                revision: Revision::FIRST,
+                meta: meta(bind_id),
+                definition: bind,
+            });
+            p.library.components.push(Published {
+                id: comp_id,
+                revision: Revision::FIRST,
+                meta: meta(comp_id),
+                definition: comp,
+            });
+            let mut inst = template_inst.clone();
+            inst.id = inst_id;
+            inst.designator = format!("J{inst_id}");
+            inst.component = ComponentRef::new(comp_id, Revision::FIRST);
+            inst.representation = sym_id;
+            inst.physical = Some(crate::model::PhysicalChoice {
+                binding: bind_id,
+                footprint: fp_id,
+            });
+            p.instances.push(inst);
+            let mut pl = template_pl.clone();
+            pl.instance = inst_id;
+            pl.position = pos;
+            pl.rotation_deg = 0.0;
+            pl.layer = crate::model::Layer::Top;
+            pl.locked = false;
+            p.placements.push(pl);
+            (inst_id, [1, 2, 3, 4])
+        };
+
+        let (fine_inst, _) = make_conn(0.5, [15.0, 8.0], 9100, 9101);
+        let (coarse_inst, _) = make_conn(2.54, [15.0, 28.0], 9200, 9201);
+        let (other_inst, _) = make_conn(2.54, [32.0, 28.0], 9300, 9301);
+
+        let vbus_id = 9401;
+        let dp_id = 9402;
+        let dn_id = 9403;
+        let other_pwr_id = 9404;
+        for (id, name, endpoints) in [
+            (
+                vbus_id,
+                "VBUS",
+                vec![
+                    Endpoint {
+                        instance: fine_inst,
+                        terminal: TerminalId(1),
+                    },
+                    Endpoint {
+                        instance: coarse_inst,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            ),
+            (
+                dp_id,
+                "USB_DP",
+                vec![
+                    Endpoint {
+                        instance: fine_inst,
+                        terminal: TerminalId(2),
+                    },
+                    Endpoint {
+                        instance: coarse_inst,
+                        terminal: TerminalId(2),
+                    },
+                ],
+            ),
+            (
+                dn_id,
+                "USB_DN",
+                vec![
+                    Endpoint {
+                        instance: fine_inst,
+                        terminal: TerminalId(3),
+                    },
+                    Endpoint {
+                        instance: coarse_inst,
+                        terminal: TerminalId(3),
+                    },
+                ],
+            ),
+            (
+                other_pwr_id,
+                "AUX_5V",
+                vec![
+                    Endpoint {
+                        instance: coarse_inst,
+                        terminal: TerminalId(4),
+                    },
+                    Endpoint {
+                        instance: other_inst,
+                        terminal: TerminalId(4),
+                    },
+                ],
+            ),
+        ] {
+            p.nets.push(crate::model::Net {
+                id,
+                name: name.into(),
+                terminals: endpoints,
+            });
+        }
+        p.rules.diff_pairs.push(DiffPair {
+            id: DiffPairId(99),
+            name: "USB".into(),
+            positive: dp_id,
+            negative: dn_id,
+            target: None,
+            endpoints: None,
+        });
+        for nid in [vbus_id, other_pwr_id] {
+            p.rules.net_profiles.push(NetProfileOverride {
+                net: nid,
+                profile: ConfirmedElectrical {
+                    signal_class: Some(SignalClass::PowerGround),
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            });
+        }
+
+        let pair_set = BTreeSet::from([dp_id, dn_id]);
+        let detected = fine_pitch_diff_pair_instances(&p, &pair_set);
+        assert!(
+            detected.contains(&fine_inst),
+            "0.5 mm pitch diff-pair connector must be detected"
+        );
+        assert!(
+            !detected.contains(&coarse_inst),
+            "2.54 mm pitch connector must not be flagged as fine-pitch"
+        );
+        assert!(
+            !detected.contains(&other_inst),
+            "non-diff-pair connector must not be flagged"
+        );
+
+        let deferred = deferred_fine_pitch_power_nets(&p, &[vbus_id, other_pwr_id], &detected);
+        assert!(
+            deferred.contains(&vbus_id),
+            "VBUS touching fine-pitch diff-pair component must be deferred past Stage 3a"
+        );
+        assert!(
+            !deferred.contains(&other_pwr_id),
+            "AUX_5V not touching fine-pitch diff-pair component stays in Stage 1c"
+        );
+
+        // Verify Stage 1 (through Power) routes AUX_5V immediately and defers VBUS.
+        let stage1_brief = AutorouteBrief {
+            nets: vec![vbus_id, dp_id, dn_id, other_pwr_id],
+            from_stage: Some(RoutingStage::Power),
+            through_stage: Some(RoutingStage::Power),
+            ..Default::default()
+        };
+        let stage1_plan = plan_autoroute(&p, &stage1_brief, &RoutingProfile::default())?;
+        assert!(
+            !stage1_plan.edits.add.iter().any(|t| t.net == vbus_id),
+            "Stage 1 must defer VBUS when touching a fine-pitch diff-pair component"
+        );
+        assert!(
+            stage1_plan.edits.add.iter().any(|t| t.net == other_pwr_id),
+            "Stage 1 must still route non-deferred power rails immediately"
+        );
+
+        // Verify Power..=Critical routes both diff pair AND deferred VBUS cleanly.
+        let stage3_brief = AutorouteBrief {
+            nets: vec![vbus_id, dp_id, dn_id, other_pwr_id],
+            from_stage: Some(RoutingStage::Power),
+            through_stage: Some(RoutingStage::Critical),
+            ..Default::default()
+        };
+        let stage3_plan = plan_autoroute(&p, &stage3_brief, &RoutingProfile::default())?;
+        let mut after_stage3 = p.clone();
+        crate::layout::apply(
+            &mut after_stage3,
+            crate::layout::LayoutCommand::ApplyRoute {
+                edits: stage3_plan.edits.clone(),
+            },
+        )?;
+        let scoped = Some(BTreeSet::from([vbus_id, dp_id, dn_id, other_pwr_id]));
+        assert_eq!(
+            count_total_open(&after_stage3, &scoped),
+            0,
+            "deferred VBUS, AUX_5V, and USB diff pair must finish with 0 scoped open connections: {:?}",
+            stage3_plan.report.nets
+        );
+        assert!(
+            stage3_plan.edits.add.iter().any(|t| t.net == vbus_id),
+            "deferred VBUS must be routed during Stage 3 right after diff-pair breakout"
+        );
+        assert!(
+            stage3_plan.edits.add.iter().any(|t| t.net == dp_id)
+                && stage3_plan.edits.add.iter().any(|t| t.net == dn_id),
+            "USB diff pair must be routed cleanly in Stage 3"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4_trial_guard_rejects_open_count_regression_and_new_drc()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut base = engine.project().clone();
+        // Route demo board first so `base` has 0 open connections and 0 DRC errors.
+        let plan = plan_autoroute(
+            &base,
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+        )?;
+        crate::layout::apply(
+            &mut base,
+            crate::layout::LayoutCommand::ApplyRoute { edits: plan.edits },
+        )?;
+        let scope = None;
+        let open_before = count_total_open(&base, &scope);
+        assert_eq!(
+            open_before, 0,
+            "routed demo board should start with 0 opens"
+        );
+        let findings_before = copper_finding_keys(&base);
+
+        // 1. Removing copper so open_after > open_before MUST be rejected.
+        let mut regressed_open = base.clone();
+        regressed_open.tracks.clear();
+        regressed_open.vias.clear();
+        assert!(
+            count_total_open(&regressed_open, &scope) > open_before,
+            "demo project tracks removal should open connections"
+        );
+        assert!(
+            stage4_trial_non_regressing(open_before, &findings_before, &regressed_open, &scope)
+                .is_none(),
+            "trial that increases open_connections must never be committed"
+        );
+
+        // 2. Introducing a copper DRC error (track outside board outline) MUST be rejected.
+        let mut regressed_drc = base.clone();
+        let any_net = regressed_drc.nets[0].id;
+        regressed_drc.tracks.push(crate::model::Track {
+            id: 98001,
+            net: any_net,
+            start: [-50.0, -50.0],
+            end: [-40.0, -50.0],
+            width: 0.25,
+            layer: CopperLayer::Top,
+            locked: false,
+        });
+        assert!(
+            stage4_trial_non_regressing(open_before, &findings_before, &regressed_drc, &scope)
+                .is_none(),
+            "trial that introduces a new copper DRC error must never be committed"
+        );
+
+        // 3. Equal-or-better open count with zero new DRC errors IS accepted.
+        assert!(
+            stage4_trial_non_regressing(open_before, &findings_before, &base, &scope).is_some(),
+            "non-regressing DRC-clean trial should be accepted"
+        );
         Ok(())
     }
 }
