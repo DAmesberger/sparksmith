@@ -325,7 +325,9 @@ pub(crate) fn free_name(project: &Project) -> String {
 }
 
 /// Choose a unique instanced block name based on `base`, e.g. `"Buck 2"`,
-/// `"Buck 3"`, falling back to [`free_name`] if too long.
+/// `"Buck 3"`, falling back to [`free_name`] if too long. A base that
+/// already ends in a number counts on from it: an instance of "Block 1" is
+/// "Block 2", not "Block 1 2" (Beta.2 QA BUG-S3-05).
 pub(crate) fn free_instance_name(project: &Project, base: &str) -> String {
     let taken: BTreeSet<String> = project
         .blocks
@@ -333,8 +335,23 @@ pub(crate) fn free_instance_name(project: &Project, base: &str) -> String {
         .map(|b| b.name.to_lowercase())
         .collect();
     let trimmed = base.trim();
-    for n in 2..=project.blocks.len().saturating_add(10) {
-        let candidate = format!("{trimmed} {n}");
+    let (stem, first) = match trimmed.rsplit_once(' ') {
+        Some((stem, number))
+            if !stem.trim().is_empty()
+                && !number.is_empty()
+                && number.len() <= 6
+                && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let n: usize = number.parse().unwrap_or(1);
+            (stem.trim_end(), n.saturating_add(1))
+        }
+        _ => (trimmed, 2),
+    };
+    let last = first
+        .saturating_add(project.blocks.len())
+        .saturating_add(10);
+    for n in first..=last {
+        let candidate = format!("{stem} {n}");
         if candidate.len() <= MAX_BLOCK_NAME && !taken.contains(&candidate.to_lowercase()) {
             return candidate;
         }

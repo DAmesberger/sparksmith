@@ -707,9 +707,126 @@ fn pick_anchor_member(project: &Project, block: &Block, preferred: Option<Id>) -
         .or_else(|| block.members.first().copied())
 }
 
+/// A placement's pose as a frame: reflected on the bottom, turned, moved.
+fn pose_frame(pl: &Placement) -> Transform2 {
+    Transform2 {
+        translate: pl.position,
+        rotation_deg: pl.rotation_deg,
+        mirror: pl.layer == Layer::Bottom,
+    }
+}
+
+/// A blueprint pose, relative to the blueprint's anchor, as a frame.
+fn local_frame(p: &BlueprintPlacement) -> Transform2 {
+    Transform2 {
+        translate: p.offset_nm.to_mm_f64(),
+        rotation_deg: f64::from(p.rotation_mdeg) / 1000.0,
+        mirror: p.side == Layer::Bottom,
+    }
+}
+
+/// A frame's side and rotation (whole millidegrees in `0..360000`), comparable.
+fn orientation_key(tf: &Transform2) -> (bool, i64) {
+    let mdeg = (tf.rotation_deg.rem_euclid(360.0) * 1000.0).round() as i64;
+    (tf.mirror, mdeg.rem_euclid(360_000))
+}
+
+/// The frame a member placed at `pl` implies for its block when its
+/// blueprint pose is `local`: `pl` with `local` undone.
+fn implied_frame(local: &Transform2, pl: &Placement) -> Transform2 {
+    local.inverse().then(&pose_frame(pl))
+}
+
+/// The blueprint pose of the member bound to `instance`, else the anchor's
+/// own (identity) pose.
+fn local_pose_of(block: &Block, bp: &BlockBlueprint, instance: Id) -> Transform2 {
+    bp.placements
+        .iter()
+        .find(|p| block.slot_bindings.get(&p.slot) == Some(&instance))
+        .map_or(Transform2::IDENTITY, local_frame)
+}
+
+/// The frame of the template a linked instance follows (none for a block
+/// with its own blueprint): the frame its anchor implies.
+fn template_frame(project: &Project, block: &Block, bp: &BlockBlueprint) -> Option<Transform2> {
+    if block.blueprint.is_some() {
+        return None;
+    }
+    let template = project.block(block.template.as_ref()?.template_block)?;
+    let anchor = *template.slot_bindings.get(bp.anchor_slot.as_deref()?)?;
+    let pl = project.placement_of(anchor)?;
+    Some(implied_frame(&local_pose_of(template, bp, anchor), pl))
+}
+
+/// The block's live frame: where its blueprint's anchor-relative poses land.
+///
+/// Every placed member bound to a blueprint pose implies a frame (its live
+/// pose with its blueprint pose undone). The frame's side and rotation are
+/// the ones more than half of them agree on, so one member out of pose (a
+/// part Update PCB just staged at the default top-side pose, or one turned
+/// by hand) does not drag the rest of the block onto the other side or round
+/// with it (Beta.2 QA BUG-S3-03). A locked anchor decides alone; with no
+/// majority a linked instance takes its template's own orientation, any
+/// other block its anchor's. The frame keeps the anchor where it is.
+fn block_frame(
+    project: &Project,
+    block: &Block,
+    bp: &BlockBlueprint,
+    anchor: Id,
+    anchor_pl: &Placement,
+) -> Transform2 {
+    let anchor_local = local_pose_of(block, bp, anchor);
+    let anchor_frame = implied_frame(&anchor_local, anchor_pl);
+    let mut chosen = anchor_frame;
+    if !anchor_pl.locked {
+        let mut votes: BTreeMap<(bool, i64), (usize, Transform2)> = BTreeMap::new();
+        for p in &bp.placements {
+            let Some(&member) = block.slot_bindings.get(&p.slot) else {
+                continue;
+            };
+            if block.members.binary_search(&member).is_err() {
+                continue;
+            }
+            let Some(pl) = project.placement_of(member) else {
+                continue;
+            };
+            let frame = implied_frame(&local_frame(p), pl);
+            votes.entry(orientation_key(&frame)).or_insert((0, frame)).0 += 1;
+        }
+        let voters: usize = votes.values().map(|(n, _)| *n).sum();
+        let majority = votes
+            .values()
+            .find(|(n, _)| n.saturating_mul(2) > voters)
+            .map(|(_, f)| *f);
+        if let Some(frame) = majority {
+            chosen = frame;
+        } else if let Some(template) = template_frame(project, block, bp) {
+            // No orientation most members agree on (a linked instance just
+            // staged unturned on the top): the template's own.
+            chosen = Transform2 {
+                translate: [0.0, 0.0],
+                ..template
+            };
+        }
+    }
+    let turned = Transform2 {
+        translate: [0.0, 0.0],
+        ..chosen
+    };
+    let off = turned.apply(anchor_local.translate);
+    Transform2 {
+        translate: [
+            anchor_pl.position[0] - off[0],
+            anchor_pl.position[1] - off[1],
+        ],
+        ..chosen
+    }
+}
+
 /// Resolve `block`'s own [`BlockBlueprint`] or its linked template block's
-/// blueprint into world board coordinates at `block`'s live anchor pose
-/// `(origin, rotation, flip)`, resolving every semantic slot via
+/// blueprint into world board coordinates in `block`'s live frame
+/// ([`block_frame`]: the anchor's position, the side and rotation most placed
+/// members agree on), resolving every semantic slot via
 /// `block.slot_bindings`, every net ID via `net_anchor`, and mirroring copper
 /// layers if flipped.
 pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<WorldBlockBlueprint> {
@@ -725,12 +842,8 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
     let mapped_anchor = bp.anchor_slot.as_deref().and_then(resolve_slot);
     let anchor_instance = pick_anchor_member(project, block, mapped_anchor)?;
     let anchor_pl = project.placement_of(anchor_instance)?;
-    let flipped = anchor_pl.layer == Layer::Bottom;
-    let anchor_transform = Transform2 {
-        translate: anchor_pl.position,
-        rotation_deg: anchor_pl.rotation_deg,
-        mirror: flipped,
-    };
+    let anchor_transform = block_frame(project, block, bp, anchor_instance, anchor_pl);
+    let flipped = anchor_transform.mirror;
     let layer_count = project.stackup.layers().len().max(2);
     let map_layer = |l: CopperLayer| {
         if flipped {
@@ -745,12 +858,7 @@ pub fn resolve_world_blueprint(project: &Project, block: &Block) -> Option<World
         let Some(live_inst) = resolve_slot(&p.slot) else {
             continue;
         };
-        let local_tf = Transform2 {
-            translate: p.offset_nm.to_mm_f64(),
-            rotation_deg: f64::from(p.rotation_mdeg) / 1000.0,
-            mirror: p.side == Layer::Bottom,
-        };
-        let world_tf = local_tf.then(&anchor_transform);
+        let world_tf = local_frame(p).then(&anchor_transform);
         placements.push(WorldBlueprintPlacement {
             instance: live_inst,
             position: world_tf.translate,
@@ -1563,11 +1671,10 @@ pub fn apply_blueprint(
         ))
     })?;
 
-    // 1. Place / move every mapped member to its blueprint pose (legalizing only if blocked).
+    // 1. Place / move every mapped member to its blueprint pose (legalizing
+    //    only if blocked), the anchor too: the block's frame may turn an
+    //    anchor that is out of pose back into it.
     for wp in &world.placements {
-        if wp.instance == world.anchor_instance {
-            continue;
-        }
         if !board_placeable(project, wp.instance) {
             continue;
         }
@@ -2481,7 +2588,13 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
     for member_id in ordered {
         let fp = &footprints[&member_id];
         let member_nets: BTreeSet<Id> = fp.net_pads.iter().map(|(n, _)| *n).collect();
-        let member_side = bp_poses.get(&member_id).map_or(anchor_side, |wp| wp.side);
+        // Arranging packs parts; it never changes a placed part's side
+        // (Apply blueprint and Flip do that). A part not on the board yet
+        // takes its blueprint side, else the top.
+        let member_side = project.placement_of(member_id).map_or_else(
+            || bp_poses.get(&member_id).map_or(Layer::Top, |wp| wp.side),
+            |pl| pl.layer,
+        );
 
         // Active proximity constraints referencing this member and an already-placed neighbor.
         let active_prox: Vec<(Point, f64)> = bp_proximities
@@ -2504,7 +2617,11 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
         // Determine target position (and optional preferred rotation from blueprint).
         let (target_mm, preferred_rot): (Point, Option<f64>) =
             if let Some(wp) = bp_poses.get(&member_id) {
-                (wp.position, Some(wp.rotation_deg))
+                // A blueprint turn is for its side only.
+                (
+                    wp.position,
+                    (wp.side == member_side).then_some(wp.rotation_deg),
+                )
             } else {
                 // Generic connectivity target: anchor pads + internal block pads + external corridor.
                 let mut anchor_sig_pts: Vec<Point> = Vec::new();

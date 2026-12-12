@@ -945,6 +945,61 @@ fn ap6320x_erc_passes_at_3v3_forbids_wrong_1v6_divider_and_suggests_e96_for_5v_w
     Ok(())
 }
 
+/// Beta.2 QA BUG-S3-04: binding a resistor to a capacitor slot is taken
+/// (a binding is the user's call) but warned about, in the blueprint's
+/// checks and in ERC, naming the part; a part of the slot's kind is not.
+#[test]
+fn a_part_of_the_wrong_kind_in_a_slot_is_warned_about() -> Fallible {
+    let mut f = build_ap6320x_buck()?;
+    support::apply(
+        &mut f.engine,
+        Operation::Block(B::MatchBlueprint { id: f.block_id }),
+    )?;
+    let role_checks =
+        |engine: &Engine| -> Fallible<Vec<crate::instances::blocks::BlueprintRuleResult>> {
+            let block = engine.project().block(f.block_id).ok_or("block")?;
+            Ok(
+                crate::instances::blocks::evaluate_blueprint(engine.project(), block)
+                    .rules
+                    .into_iter()
+                    .filter(|r| {
+                        r.id.starts_with(crate::instances::blocks::rules::SLOT_ROLE_CHECK)
+                    })
+                    .collect(),
+            )
+        };
+    assert!(
+        role_checks(&f.engine)?.is_empty(),
+        "every matched part is of its slot's kind"
+    );
+
+    support::apply(
+        &mut f.engine,
+        Operation::Block(B::SetSlotBinding {
+            id: f.block_id,
+            slot: "c_in".into(),
+            instance: Some(f.r11),
+        }),
+    )?;
+    let checks = role_checks(&f.engine)?;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let check = &checks[0];
+    assert_eq!(check.id, "slot_role.c_in");
+    assert_eq!(check.kind, BlueprintVerdictKind::Warn);
+    assert_eq!(check.instances, vec![f.r11]);
+    assert_eq!(
+        check.message.as_deref(),
+        Some("R11 is a resistor; slot 'c_in' takes a capacitor.")
+    );
+    let erc = crate::erc::checks(f.engine.project());
+    let note = erc
+        .iter()
+        .find(|x| x.code == FindingCode::BlockRuleNote && x.message.contains("slot_role.c_in"))
+        .ok_or("expected an ERC note for R11 in the capacitor slot")?;
+    assert_eq!(note.objects, vec![ObjectRef::Instance { id: f.r11 }]);
+    Ok(())
+}
+
 #[test]
 fn rhai_blueprint_sandbox_rejects_infinite_loops_eval_imports_and_bad_returns_cleanly() -> Fallible
 {
