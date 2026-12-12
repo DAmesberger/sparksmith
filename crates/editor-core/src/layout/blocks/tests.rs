@@ -1715,3 +1715,290 @@ fn capture_blueprint_without_outline_captures_wide_pours_and_stitching_vias() ->
     );
     Ok(())
 }
+
+fn place(engine: &mut Engine, instance: Id, position: Point, rot: f64, layer: Layer) -> Fallible {
+    let command = if engine.project().placement_of(instance).is_some() {
+        L::Move {
+            instance,
+            position,
+            rotation_deg: rot,
+            layer,
+        }
+    } else {
+        L::Place {
+            instance,
+            position,
+            rotation_deg: rot,
+            layer,
+        }
+    };
+    run(engine, command)?;
+    Ok(())
+}
+
+fn assert_pose(engine: &Engine, id: Id, position: Point, rot: f64, layer: Layer) -> Fallible {
+    let p = at(engine, id)?;
+    assert!(
+        (p.position[0] - position[0]).abs() < 1e-6 && (p.position[1] - position[1]).abs() < 1e-6,
+        "{} at {:?}, expected {position:?}",
+        outline::part_name(engine.project(), id),
+        p.position
+    );
+    assert!(
+        (p.rotation_deg.rem_euclid(360.0) - rot).abs() < 1e-6,
+        "{} turned {}, expected {rot}",
+        outline::part_name(engine.project(), id),
+        p.rotation_deg
+    );
+    assert_eq!(
+        p.layer,
+        layer,
+        "{} side",
+        outline::part_name(engine.project(), id)
+    );
+    Ok(())
+}
+
+/// Arranging a block whose anchor is on the bottom leaves its top-side
+/// parts on the top (BUG-S3-01: they all went to the bottom).
+#[test]
+fn block_arrange_keeps_every_placed_part_on_its_side() -> Fallible {
+    let (mut engine, r1, r2) = pair()?;
+    let r3 = third(&mut engine)?;
+    place(&mut engine, r1, [20.0, 20.0], 0.0, Layer::Bottom)?;
+    place(&mut engine, r2, [40.0, 30.0], 0.0, Layer::Top)?;
+    place(&mut engine, r3, [8.0, 30.0], 0.0, Layer::Top)?;
+    let id = block(&mut engine, &[r1, r2, r3], None)?;
+    let plan = arrange_block(
+        engine.project(),
+        &BlockArrangeRequest {
+            block: id,
+            anchor: Some(r1),
+            dry_run: false,
+        },
+    )?;
+    assert_eq!(plan.arranged.len(), 2, "{:?}", plan.arranged);
+    assert!(plan.arranged.iter().all(|p| p.side == Layer::Top));
+    let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
+    engine.apply_all_hosted(engine.revision(), ops, crate::Evaluators::default())?;
+    assert_eq!(at(&engine, r1)?.layer, Layer::Bottom);
+    assert_eq!(at(&engine, r2)?.layer, Layer::Top);
+    assert_eq!(at(&engine, r3)?.layer, Layer::Top);
+    Ok(())
+}
+
+/// A linked instance of a three-part template whose blueprint anchor is on
+/// the bottom, turned a quarter, and whose other two parts are on the top,
+/// unturned; the copies are not on the board yet.
+struct Linked {
+    instance: Id,
+    /// The copy of the template's anchor.
+    anchor: Id,
+    /// The copies of the template's other two parts.
+    others: [Id; 2],
+    /// Where those two sit in the template, from its anchor, mm.
+    offsets: [Point; 2],
+}
+
+fn linked_instance(engine: &mut Engine) -> Fallible<Linked> {
+    use crate::units::PointNm;
+    let (r1, r2) = (by_designator(engine, "R1")?, by_designator(engine, "R2")?);
+    let r3 = third(engine)?;
+    place(engine, r1, [20.0, 20.0], 0.0, Layer::Top)?;
+    place(engine, r2, [26.0, 20.0], 0.0, Layer::Top)?;
+    place(engine, r3, [20.0, 25.0], 0.0, Layer::Top)?;
+    let template = block(engine, &[r1, r2, r3], Some("Template"))?;
+    let capture = B::CaptureBlueprint {
+        id: template,
+        source: None,
+        sync_instances: false,
+    };
+    run(engine, capture.clone())?;
+    // The blueprint's anchor goes to the bottom, turned a quarter, and the
+    // blueprint is captured again (a capture keeps its anchor).
+    let t = engine.project().block(template).ok_or("template")?;
+    let anchor_slot = t
+        .blueprint
+        .as_ref()
+        .and_then(|bp| bp.anchor_slot.clone())
+        .ok_or("no anchor")?;
+    let anchor = *t.slot_bindings.get(&anchor_slot).ok_or("anchor slot")?;
+    let others: Vec<Id> = [r1, r2, r3].into_iter().filter(|&r| r != anchor).collect();
+    let a = at(engine, anchor)?.position;
+    let offset = |engine: &Engine, r: Id| -> Fallible<Point> {
+        let p = at(engine, r)?.position;
+        Ok([p[0] - a[0], p[1] - a[1]])
+    };
+    let offsets = [offset(engine, others[0])?, offset(engine, others[1])?];
+    place(engine, anchor, a, 90.0, Layer::Bottom)?;
+    run(engine, capture)?;
+    let sheet = engine.project().sheets.first();
+    let Outcome::BlockAdded { block: instance } = run(
+        engine,
+        B::InstanceSchematic {
+            source_block: template,
+            sheet,
+            offset_nm: PointNm::from_mm_f64_rounded([60.0, 0.0])?,
+            name: None,
+        },
+    )?
+    else {
+        return Err("no instance".into());
+    };
+    let inst = engine.project().block(instance).ok_or("instance")?;
+    let t = engine.project().block(template).ok_or("template")?;
+    let copy_of = |orig: Id| -> Fallible<Id> {
+        let slot = t
+            .slot_bindings
+            .iter()
+            .find_map(|(s, &v)| (v == orig).then_some(s))
+            .ok_or("slot")?;
+        Ok(*inst.slot_bindings.get(slot).ok_or("copy")?)
+    };
+    Ok(Linked {
+        instance,
+        anchor: copy_of(anchor)?,
+        others: [copy_of(others[0])?, copy_of(others[1])?],
+        offsets,
+    })
+}
+
+/// Apply blueprint on a linked instance whose copies were all staged on the
+/// top, unturned (as Update PCB stages them), lays them out as the template
+/// is: the anchor's copy alone goes to the bottom, turned a quarter, and
+/// nothing else changes side or turns (BUG-S3-03: the staged anchor's pose
+/// was taken for the block's, so every other part was mirrored and turned).
+/// A quarter turn and offset of the instance afterwards is kept by the
+/// next Apply blueprint, with one part dragged out of pose snapped back.
+#[test]
+fn apply_blueprint_on_a_linked_instance_keeps_its_side_and_turn() -> Fallible {
+    let (mut engine, _, _) = pair()?;
+    let mut bare = engine.to_file();
+    bare.project.tracks.clear();
+    engine = Engine::from_file(bare)?;
+    let l = linked_instance(&mut engine)?;
+    let [b, c] = l.others;
+    let [ob, oc] = l.offsets;
+    // Staged: everything on the top, unturned, in a row.
+    place(&mut engine, l.anchor, [12.0, 32.0], 0.0, Layer::Top)?;
+    place(&mut engine, b, [20.0, 32.0], 0.0, Layer::Top)?;
+    place(&mut engine, c, [28.0, 32.0], 0.0, Layer::Top)?;
+    let apply = B::ApplyBlueprint {
+        id: l.instance,
+        apply_routes: true,
+    };
+    run(&mut engine, apply.clone())?;
+    // The frame is the template's orientation at the anchor's place.
+    let a = [12.0, 32.0];
+    assert_pose(&engine, l.anchor, a, 90.0, Layer::Bottom)?;
+    assert_pose(&engine, b, [a[0] + ob[0], a[1] + ob[1]], 0.0, Layer::Top)?;
+    assert_pose(&engine, c, [a[0] + oc[0], a[1] + oc[1]], 0.0, Layer::Top)?;
+
+    // Turn the instance a quarter (about its middle) and slide it; then drag
+    // one part out of pose. Apply blueprint keeps the turn and the offset.
+    run(
+        &mut engine,
+        move_block(l.instance, [3.0, -4.0], 90.0, false),
+    )?;
+    let a2 = at(&engine, l.anchor)?.position;
+    assert_pose(&engine, l.anchor, a2, 180.0, Layer::Bottom)?;
+    let turned = |o: Point| [a2[0] - o[1], a2[1] + o[0]];
+    let (b2, c2) = (turned(ob), turned(oc));
+    assert_pose(&engine, b, b2, 90.0, Layer::Top)?;
+    place(&mut engine, c, [5.0, 5.0], 0.0, Layer::Top)?;
+    run(&mut engine, apply)?;
+    assert_pose(&engine, l.anchor, a2, 180.0, Layer::Bottom)?;
+    assert_pose(&engine, b, b2, 90.0, Layer::Top)?;
+    assert_pose(&engine, c, c2, 90.0, Layer::Top)?;
+    Ok(())
+}
+
+/// A flipped instance stays flipped: its parts' sides are the template's,
+/// inverted, and its turn is kept.
+#[test]
+fn apply_blueprint_on_a_flipped_linked_instance_keeps_it_flipped() -> Fallible {
+    let (mut engine, _, _) = pair()?;
+    let mut bare = engine.to_file();
+    bare.project.tracks.clear();
+    engine = Engine::from_file(bare)?;
+    let l = linked_instance(&mut engine)?;
+    let [b, c] = l.others;
+    let [ob, oc] = l.offsets;
+    // Laid out as the template, then flipped left to right as one.
+    let a = [12.0, 32.0];
+    place(&mut engine, l.anchor, a, 90.0, Layer::Bottom)?;
+    place(
+        &mut engine,
+        b,
+        [a[0] + ob[0], a[1] + ob[1]],
+        0.0,
+        Layer::Top,
+    )?;
+    place(
+        &mut engine,
+        c,
+        [a[0] + oc[0], a[1] + oc[1]],
+        0.0,
+        Layer::Top,
+    )?;
+    run(&mut engine, move_block(l.instance, [0.0, 0.0], 0.0, true))?;
+    let (pa, pb, pc) = (at(&engine, l.anchor)?, at(&engine, b)?, at(&engine, c)?);
+    assert_eq!(
+        (pa.layer, pb.layer, pc.layer),
+        (Layer::Top, Layer::Bottom, Layer::Bottom)
+    );
+    place(&mut engine, c, [5.0, 5.0], 0.0, Layer::Top)?;
+    run(
+        &mut engine,
+        B::ApplyBlueprint {
+            id: l.instance,
+            apply_routes: true,
+        },
+    )?;
+    assert_pose(&engine, l.anchor, pa.position, pa.rotation_deg, Layer::Top)?;
+    assert_pose(&engine, b, pb.position, pb.rotation_deg, Layer::Bottom)?;
+    assert_pose(&engine, c, pc.position, pc.rotation_deg, Layer::Bottom)?;
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S3-05: an instance of "Block 1" is "Block 2" (it was
+/// "Block 1 2"); a name with no number counts from 2.
+#[test]
+fn an_instance_counts_on_from_its_templates_number() -> Fallible {
+    use crate::units::PointNm;
+    let (mut engine, r1, r2) = pair()?;
+    let id = block(&mut engine, &[r1, r2], None)?;
+    assert_eq!(engine.project().block(id).ok_or("block")?.name, "Block 1");
+    let sheet = engine.project().sheets.first();
+    let instance = |engine: &mut Engine, source: Id| -> Fallible<String> {
+        let Outcome::BlockAdded { block } = run(
+            engine,
+            B::InstanceSchematic {
+                source_block: source,
+                sheet,
+                offset_nm: PointNm::from_mm_f64_rounded([60.0, 0.0])?,
+                name: None,
+            },
+        )?
+        else {
+            return Err("no instance".into());
+        };
+        Ok(engine
+            .project()
+            .block(block)
+            .ok_or("instance")?
+            .name
+            .clone())
+    };
+    assert_eq!(instance(&mut engine, id)?, "Block 2");
+    assert_eq!(instance(&mut engine, id)?, "Block 3");
+    run(
+        &mut engine,
+        B::Rename {
+            id,
+            name: "Buck".into(),
+        },
+    )?;
+    assert_eq!(instance(&mut engine, id)?, "Buck 2");
+    Ok(())
+}

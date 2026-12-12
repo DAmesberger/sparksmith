@@ -1280,13 +1280,19 @@ impl SchematicEditor {
     }
 
     /// Compute a clean non-overlapping offset beside `block` on `self.sheet` for
-    /// `BlockCommand::InstanceSchematic`.
+    /// `BlockCommand::InstanceSchematic`: the nearest spot on the grid where
+    /// the copy lies inside the sheet's frame, clear of every symbol, label,
+    /// block and the title block. When the frame has no room, the copy goes
+    /// wholly beside the page, never across its border or title block
+    /// (Beta.2 QA BUG-S3-05).
     pub(crate) fn instance_offset_nm(
         &self,
         project: &Project,
         block: &Block,
         grid: f64,
     ) -> PointNm {
+        /// Grid spots tried at most, so a huge sheet stays bounded.
+        const MAX_SPOTS: f64 = 40_000.0;
         let step = if grid.is_finite() && grid > 0.0 {
             grid
         } else {
@@ -1298,10 +1304,6 @@ impl SchematicEditor {
         let Some(src_bounds) = ring_bounds(&src_ring) else {
             return sheet_nm([40.0, 0.0]).unwrap_or(PointNm::ORIGIN);
         };
-        let width = (src_bounds.max[0] - src_bounds.min[0]).max(20.0);
-        let height = (src_bounds.max[1] - src_bounds.min[1]).max(20.0);
-        let pitch_x = ((width + INSTANCE_GAP_MM) / step).ceil() * step;
-        let pitch_y = ((height + INSTANCE_GAP_MM) / step).ceil() * step;
 
         let mut existing: Vec<Bounds> = project
             .blocks
@@ -1309,71 +1311,93 @@ impl SchematicEditor {
             .filter_map(|b| self.block_sheet_polygon(project, b, self.sheet))
             .filter_map(|r| ring_bounds(&r))
             .collect();
-        for occ in project.occurrences.iter().filter(|o| o.sheet == self.sheet) {
-            let p = occ.position.to_mm_f64();
-            existing.push(Bounds {
-                min: [p[0] - 15.0, p[1] - 15.0],
-                max: [p[0] + 15.0, p[1] + 15.0],
-            });
+        let on_sheet: BTreeSet<Id> = project
+            .occurrences
+            .iter()
+            .filter(|o| o.sheet == self.sheet)
+            .map(|o| o.instance)
+            .collect();
+        for &instance in &on_sheet {
+            if let Some(b) = self.instance_sheet_bounds(project, instance, self.sheet) {
+                existing.push(b.inflated(SHEET_GRID_MM));
+            }
         }
         for lbl in project.labels.iter().filter(|l| l.sheet == self.sheet) {
             let p = lbl.position.to_mm_f64();
             existing.push(Bounds {
-                min: [p[0] - 8.0, p[1] - 8.0],
-                max: [p[0] + 8.0, p[1] + 8.0],
+                min: [p[0] - 4.0, p[1] - 4.0],
+                max: [p[0] + 4.0, p[1] + 4.0],
             });
         }
 
-        let frame = project.sheet(self.sheet).map(|s| {
+        let sheet = project.sheet(self.sheet);
+        let frame = sheet.map(|s| {
             let [left, top] = s.top_left();
             let [w, h] = s.size_mm();
-            Bounds {
-                min: [left + 5.0, top - h + 5.0],
-                max: [left + w - 5.0, top - 5.0],
-            }
+            let inner = schematic::scene::FRAME_INNER_MM;
+            let [bw, bh] = schematic::scene::TITLE_BLOCK_MM;
+            let usable = Bounds {
+                min: [left + inner, top - h + inner],
+                max: [left + w - inner, top - inner],
+            };
+            let title = Bounds {
+                min: [usable.max[0] - bw, usable.min[1]],
+                max: [usable.max[0], usable.min[1] + bh],
+            };
+            (usable, title, left + w)
         });
-        let fits_frame = |b: &Bounds| {
-            frame.as_ref().is_none_or(|f| {
-                b.min[0] >= f.min[0]
-                    && b.max[0] <= f.max[0]
-                    && b.min[1] >= f.min[1]
-                    && b.max[1] <= f.max[1]
-            })
-        };
-
-        let mut candidates: Vec<[f64; 2]> = Vec::new();
-        for ring in 1..=6 {
-            let r = f64::from(ring);
-            candidates.push([pitch_x * r, 0.0]);
-            candidates.push([0.0, -pitch_y * r]);
-            candidates.push([pitch_x * r, -pitch_y * r]);
-            candidates.push([-pitch_x * r, 0.0]);
-            candidates.push([0.0, pitch_y * r]);
-            candidates.push([-pitch_x * r, -pitch_y * r]);
-            candidates.push([pitch_x * r, pitch_y * r]);
-            candidates.push([-pitch_x * r, pitch_y * r]);
+        if let Some((_, title, _)) = frame {
+            existing.push(title);
         }
+        let shifted = |dx: f64, dy: f64| Bounds {
+            min: [src_bounds.min[0] + dx, src_bounds.min[1] + dy],
+            max: [src_bounds.max[0] + dx, src_bounds.max[1] + dy],
+        };
+        let free = |b: &Bounds| !existing.iter().any(|e| e.intersects(b));
 
         let mut chosen: Option<[f64; 2]> = None;
-        for prefer_in_frame in [true, false] {
-            for &[dx, dy] in &candidates {
-                let shifted = Bounds {
-                    min: [src_bounds.min[0] + dx, src_bounds.min[1] + dy],
-                    max: [src_bounds.max[0] + dx, src_bounds.max[1] + dy],
-                };
-                if prefer_in_frame && !fits_frame(&shifted) {
-                    continue;
+        if let Some((usable, _, _)) = frame {
+            // Offsets that keep the copy inside the frame, on the grid.
+            let lo_x = ((usable.min[0] - src_bounds.min[0]) / step).ceil();
+            let hi_x = ((usable.max[0] - src_bounds.max[0]) / step).floor();
+            let lo_y = ((usable.min[1] - src_bounds.min[1]) / step).ceil();
+            let hi_y = ((usable.max[1] - src_bounds.max[1]) / step).floor();
+            if lo_x <= hi_x && lo_y <= hi_y {
+                let spots = (hi_x - lo_x + 1.0) * (hi_y - lo_y + 1.0);
+                let stride = (spots / MAX_SPOTS).sqrt().ceil().max(1.0);
+                let mut best: Option<(f64, [f64; 2])> = None;
+                let mut ix = lo_x;
+                while ix <= hi_x {
+                    let mut iy = lo_y;
+                    while iy <= hi_y {
+                        let (dx, dy) = (ix * step, iy * step);
+                        let d = dx.hypot(dy);
+                        if (dx != 0.0 || dy != 0.0)
+                            && best.is_none_or(|(bd, _)| d < bd)
+                            && free(&shifted(dx, dy))
+                        {
+                            best = Some((d, [dx, dy]));
+                        }
+                        iy += stride;
+                    }
+                    ix += stride;
                 }
-                if !existing.iter().any(|b| b.intersects(&shifted)) {
-                    chosen = Some([dx, dy]);
-                    break;
-                }
-            }
-            if chosen.is_some() {
-                break;
+                chosen = best.map(|(_, at)| at);
             }
         }
-        let offset = chosen.unwrap_or([pitch_x, -pitch_y]);
+        let offset = chosen.unwrap_or_else(|| {
+            // Beside the page, right of its edge, level with the source.
+            let page_right = frame.map_or(src_bounds.max[0], |(_, _, right)| right);
+            let mut dx = ((page_right + INSTANCE_GAP_MM - src_bounds.min[0]) / step).ceil() * step;
+            dx = dx.max(step);
+            while !free(&shifted(dx, 0.0)) && dx < 1.0e5 {
+                dx += ((src_bounds.max[0] - src_bounds.min[0]) / step)
+                    .ceil()
+                    .max(1.0)
+                    * step;
+            }
+            [dx, 0.0]
+        });
         sheet_nm(offset).unwrap_or(PointNm::ORIGIN)
     }
 

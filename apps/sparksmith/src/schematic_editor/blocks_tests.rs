@@ -950,3 +950,354 @@ fn block_inspector_shows_smart_blueprint_sections_and_applies_suggestions_only_o
     ));
     Ok(())
 }
+
+/// Beta.2 QA BUG-S3-05: on the dev board's crowded first sheet, Instance
+/// block put the copy of a block of its regulator parts across the sheet's
+/// border and over its title block, named "Block 1 2". The copy now lands
+/// inside the frame, clear of the title block, every symbol and the source,
+/// and is named "Block 2".
+#[test]
+fn an_instance_copy_lands_inside_the_frame_clear_of_the_title_block() -> TestResult {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith"
+    );
+    let mut engine = Engine::from_file(sparksmith_io::read_project(std::path::Path::new(path))?)?;
+    let mut parts = Vec::new();
+    for name in ["U2", "C1", "C2"] {
+        parts.push(
+            engine
+                .project()
+                .instance_by_designator(name)
+                .ok_or(name)?
+                .id,
+        );
+    }
+    let sheet = engine
+        .project()
+        .occurrences_of(parts[0])
+        .next()
+        .ok_or("U2 is on no sheet")?
+        .sheet;
+    let Outcome::BlockAdded { block: source_id } = engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::Add { parts, name: None }),
+    )?
+    else {
+        return Err("expected BlockAdded".into());
+    };
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = SchematicEditor::default();
+    frame(&mut editor, &engine, &ctx, vec![], Modifiers::NONE);
+    editor.sheet = sheet;
+    frame(&mut editor, &engine, &ctx, vec![], Modifiers::NONE);
+
+    let project = engine.project();
+    let source = project.block(source_id).ok_or("source")?.clone();
+    let offset = editor
+        .instance_offset_nm(project, &source, engine.drafts().grid.symbol_mm())
+        .to_mm_f64();
+    let src = ring_bounds(
+        &editor
+            .block_sheet_polygon(project, &source, sheet)
+            .ok_or("no boundary")?,
+    )
+    .ok_or("no bounds")?;
+    let copy = Bounds {
+        min: [src.min[0] + offset[0], src.min[1] + offset[1]],
+        max: [src.max[0] + offset[0], src.max[1] + offset[1]],
+    };
+    let page = project.sheet(sheet).ok_or("sheet")?;
+    let [left, top] = page.top_left();
+    let [w, h] = page.size_mm();
+    let inner = schematic::scene::FRAME_INNER_MM;
+    let [bw, bh] = schematic::scene::TITLE_BLOCK_MM;
+    assert!(
+        copy.min[0] >= left + inner - 1e-6
+            && copy.max[0] <= left + w - inner + 1e-6
+            && copy.min[1] >= top - h + inner - 1e-6
+            && copy.max[1] <= top - inner + 1e-6,
+        "the copy {copy:?} leaves the frame of {}",
+        page.name
+    );
+    let title = Bounds {
+        min: [left + w - inner - bw, top - h + inner],
+        max: [left + w - inner, top - h + inner + bh],
+    };
+    assert!(
+        !copy.intersects(&title),
+        "the copy {copy:?} covers the title block"
+    );
+    assert!(!copy.intersects(&src), "the copy covers its source");
+    for inst in &project.instances {
+        if let Some(b) = editor.instance_sheet_bounds(project, inst.id, sheet) {
+            assert!(
+                !copy.intersects(&b),
+                "the copy {copy:?} covers {} at {b:?}",
+                inst.designator
+            );
+        }
+    }
+
+    let Outcome::BlockAdded { block: copy_id } = engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::InstanceSchematic {
+            source_block: source_id,
+            sheet,
+            offset_nm: sheet_nm(offset).ok_or("offset")?,
+            name: None,
+        }),
+    )?
+    else {
+        return Err("expected BlockAdded".into());
+    };
+    assert_eq!(
+        (
+            engine
+                .project()
+                .block(source_id)
+                .ok_or("source")?
+                .name
+                .as_str(),
+            engine.project().block(copy_id).ok_or("copy")?.name.as_str()
+        ),
+        ("Block 1", "Block 2")
+    );
+    Ok(())
+}
+
+/// One inspector frame of a tall card with `events`: what it sent and
+/// every accessibility node, named as the accessibility harness names it.
+fn inspector_frame(
+    s: &mut Sheet,
+    events: Vec<Event>,
+) -> (Option<Operation>, Vec<crate::app::ax_harness::Node>) {
+    let mut sent = None;
+    let out = crate::test_frame::run(
+        &s.ctx,
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 4000.0))),
+            events,
+            ..Default::default()
+        },
+        |ui| sent = s.editor.inspector(ui, &s.engine),
+    );
+    let nodes = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(crate::app::ax_harness::nodes)
+        .unwrap_or_default();
+    (sent, nodes)
+}
+
+/// Click at `at` over three frames; what the click sent.
+fn click_at(s: &mut Sheet, at: Pos2) -> Option<Operation> {
+    let mut sent = None;
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, PointerButton::Primary, true, Modifiers::NONE)],
+        vec![button(at, PointerButton::Primary, false, Modifiers::NONE)],
+    ] {
+        if let (Some(op), _) = inspector_frame(s, events) {
+            sent = Some(op);
+        }
+    }
+    sent
+}
+
+/// Click the node named `label` on the card; what the click sent.
+fn click_card(s: &mut Sheet, label: &str) -> Result<Option<Operation>, Box<dyn std::error::Error>> {
+    let (_, nodes) = inspector_frame(s, Vec::new());
+    let at = nodes
+        .iter()
+        .find(|n| n.name == label && n.rect.is_positive())
+        .map(|n| n.center())
+        .ok_or_else(|| format!("no {label} on the card"))?;
+    Ok(click_at(s, at))
+}
+
+/// Click the text field named `label` and type `text` into it.
+fn type_into(s: &mut Sheet, label: &str, text: &str) -> TestResult {
+    use egui::accesskit::Role;
+    let (_, nodes) = inspector_frame(s, Vec::new());
+    let at = nodes
+        .iter()
+        .find(|n| {
+            n.name == label
+                && matches!(n.role, Role::TextInput | Role::MultilineTextInput)
+                && n.rect.is_positive()
+        })
+        .map(|n| n.center())
+        .ok_or_else(|| {
+            let seen: Vec<String> = nodes
+                .iter()
+                .map(|n| format!("{:?} {}", n.role, n.name))
+                .collect();
+            format!("no {label} field on the card: {seen:?}")
+        })?;
+    let sent = click_at(s, at);
+    assert!(sent.is_none(), "focusing {label} sent {sent:?}");
+    let (sent, _) = inspector_frame(s, vec![Event::Text(text.to_owned())]);
+    assert!(sent.is_none(), "typing into {label} sent {sent:?}");
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S3-02: a captured block's Parameters, Datasheet Checks,
+/// Suggested Values and Apply Suggested Values were out of reach in the GUI
+/// (nothing made parameters or checks). The Blueprint Rules section adds a
+/// parameter, a check and a suggested-value formula, one undo step each;
+/// the checks and the suggestion then show, and showing them changes no
+/// part's value (no frame sends anything) until Apply Suggested Values is
+/// clicked.
+#[test]
+fn blueprint_rules_are_authored_in_the_card_and_suggestions_change_nothing_until_applied()
+-> TestResult {
+    use sparksmith_core::instances::blocks::{BlueprintVerdictKind, evaluate_blueprint, matcher};
+    use sparksmith_core::model::block::{BlockBlueprint, BlueprintSlot, SlotRole};
+
+    let mut s = Sheet::new()?;
+    let mut grp = super::super::group::Group::default();
+    grp.instances.insert(s.r1);
+    grp.instances.insert(s.r2);
+    s.editor.set_selection(grp, s.engine.project());
+    let op = s.editor.on_tool("block", &s.engine).ok_or("no add op")?;
+    let Outcome::BlockAdded { block: block_id } = s.apply_like_app(op)? else {
+        return Err("expected BlockAdded".into());
+    };
+    let slot = |name: &str| BlueprintSlot {
+        name: name.into(),
+        role: SlotRole::Resistor,
+        optional: false,
+        mpn_prefix: None,
+        nominal_si: None,
+        package_hint: None,
+    };
+    // As a capture leaves it: slots, no parameters, checks or formulas.
+    s.apply_like_app(Operation::Block(BlockCommand::SetBlueprint {
+        id: block_id,
+        blueprint: Some(BlockBlueprint {
+            anchor_slot: Some("r_top".into()),
+            slots: vec![slot("r_top"), slot("r_bot")],
+            ..Default::default()
+        }),
+    }))?;
+    s.apply_like_app(Operation::Block(BlockCommand::MatchBlueprint {
+        id: block_id,
+    }))?;
+    s.ctx.enable_accesskit();
+
+    let opened = click_card(&mut s, "Blueprint Rules")?;
+    assert!(opened.is_none());
+    let add = |s: &mut Sheet, fields: &[(&str, &str)], button: &str| -> TestResult {
+        for (label, text) in fields {
+            type_into(s, label, text)?;
+        }
+        let op = click_card(s, button)?.ok_or_else(|| format!("{button} sent nothing"))?;
+        assert!(
+            matches!(op, Operation::Block(BlockCommand::SetBlueprint { id, blueprint: Some(_) }) if id == block_id),
+            "{button} sent {op:?}"
+        );
+        let undo_before = s.engine.revision();
+        s.apply_like_app(op)?;
+        assert_eq!(s.engine.revision(), undo_before + 1, "one undo step");
+        Ok(())
+    };
+    add(
+        &mut s,
+        &[
+            ("Parameter name", "v_in"),
+            ("Label", "Input voltage"),
+            ("Unit", "V"),
+            ("Default", "5"),
+        ],
+        "Add parameter",
+    )?;
+    add(
+        &mut s,
+        &[
+            ("Check name", "top_value"),
+            ("Summary", "Top resistor noted"),
+            (
+                "Check script",
+                r#"if has_value("r_top") { warn("Top resistor is set", ["r_top"]) } else { ok() }"#,
+            ),
+        ],
+        "Add check",
+    )?;
+    add(
+        &mut s,
+        &[
+            ("Suggestion label", "Top resistor"),
+            ("Suggestion unit", "Ω"),
+            ("Formula", r#"snap_e24(param("v_in") * 10000.0)"#),
+        ],
+        "Add suggestion",
+    )?;
+
+    let project = s.engine.project();
+    let block = project.block(block_id).ok_or("block")?;
+    let bp = block.blueprint.as_ref().ok_or("blueprint")?;
+    assert_eq!(bp.params.len(), 1);
+    assert_eq!(bp.params[0].name, "v_in");
+    assert!((bp.params[0].default_si - 5.0).abs() < 1e-12);
+    assert_eq!(bp.rules.len(), 1);
+    assert_eq!(bp.computes.len(), 1);
+    assert_eq!(bp.computes[0].slot, "r_top", "the first slot is offered");
+    let r_top = *block.slot_bindings.get("r_top").ok_or("r_top unbound")?;
+    let eval = evaluate_blueprint(project, block);
+    assert!(
+        eval.rules
+            .iter()
+            .any(|r| r.id == "top_value" && r.kind == BlueprintVerdictKind::Warn),
+        "{:?}",
+        eval.rules
+    );
+    let suggestion = eval.suggestions.first().ok_or("no suggestion")?;
+    assert_eq!(suggestion.instance, Some(r_top));
+    assert!((suggestion.suggested_si - 51_000.0).abs() < 1e-6);
+    assert!(suggestion.differs, "{suggestion:?}");
+
+    // The card shows them all; frames with no click send nothing and
+    // change nothing.
+    let before = s.engine.project().clone();
+    let value_of = |s: &Sheet| {
+        s.engine
+            .project()
+            .instance(r_top)
+            .and_then(|i| matcher::extract_primary_si(s.engine.project(), i))
+    };
+    let was = value_of(&s);
+    for _ in 0..3 {
+        let (sent, nodes) = inspector_frame(&mut s, Vec::new());
+        assert!(sent.is_none(), "an idle frame sent {sent:?}");
+        for label in [
+            "Parameters",
+            "Datasheet Checks",
+            "Suggested Values",
+            "Apply Suggested Values",
+            "Input voltage",
+        ] {
+            assert!(
+                nodes.iter().any(|n| n.name == label),
+                "no {label} on the card"
+            );
+        }
+    }
+    assert_eq!(
+        s.engine.project(),
+        &before,
+        "showing suggestions changed the project"
+    );
+
+    let op = click_card(&mut s, "Apply Suggested Values")?.ok_or("Apply sent nothing")?;
+    assert!(matches!(
+        op,
+        Operation::Block(BlockCommand::ApplySuggestedValues { id, .. }) if id == block_id
+    ));
+    s.apply_like_app(op)?;
+    let now = value_of(&s).ok_or("no value")?;
+    assert!((now - 51_000.0).abs() < 1.0, "{was:?} -> {now}");
+    Ok(())
+}

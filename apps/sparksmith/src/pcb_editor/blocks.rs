@@ -926,12 +926,14 @@ impl PcbEditor {
                     .clicked()
                     && can_apply
                 {
-                    action = Some((
-                        Operation::Block(BlockCommand::ApplyBlueprint {
+                    // Queued with its toast, so the change is said and can
+                    // be undone from it (Beta.2 QA BUG-S3-05).
+                    self.floorplan.pending_batch = Some((
+                        format!("Applied the blueprint to {}", block.name),
+                        vec![Operation::Block(BlockCommand::ApplyBlueprint {
                             id: block.id,
                             apply_routes: true,
-                        }),
-                        Origin::Command,
+                        })],
                     ));
                 }
 

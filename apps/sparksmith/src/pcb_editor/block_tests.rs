@@ -959,19 +959,36 @@ fn block_inspector_blueprint_and_outline_controls_emit_expected_commands() -> Fa
     let (canvas_out, _) = c.paint(Modifiers::NONE, vec![]);
     assert!(!canvas_out.shapes.is_empty());
 
-    // 4. Click "Apply blueprint" -> emits BlockCommand::ApplyBlueprint { apply_routes: true }.
+    // 4. Click "Apply blueprint" -> queues BlockCommand::ApplyBlueprint
+    //    { apply_routes: true } with the toast that says it was applied
+    //    (Beta.2 QA BUG-S3-05: it was applied without a word).
     let (apply_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Apply blueprint")?;
+    assert!(apply_op.is_none(), "queued, not sent: {apply_op:?}");
+    let (said, ops) = c
+        .editor
+        .take_floorplan_batch()
+        .ok_or("Apply blueprint queued nothing")?;
+    let block_name = c
+        .engine
+        .project()
+        .block(block_id)
+        .ok_or("block")?
+        .name
+        .clone();
+    assert_eq!(said, format!("Applied the blueprint to {block_name}"));
     assert!(
         matches!(
-            apply_op,
-            Some(Operation::Block(BlockCommand::ApplyBlueprint {
+            ops.as_slice(),
+            [Operation::Block(BlockCommand::ApplyBlueprint {
                 id,
                 apply_routes: true
-            })) if id == block_id
+            })] if *id == block_id
         ),
-        "expected ApplyBlueprint, got {apply_op:?}"
+        "expected ApplyBlueprint, got {ops:?}"
     );
-    c.apply(apply_op)?;
+    let rev = c.engine.revision();
+    c.engine
+        .apply_all_hosted(rev, ops, sparksmith_core::Evaluators::default())?;
 
     // 5. Click "Arrange" -> computes generic block arrangement cleanly without panic.
     let (arr_op, _) = click_card_button(&c.ctx, &mut c.editor, &c.engine, "Arrange")?;

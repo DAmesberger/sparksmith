@@ -13,7 +13,7 @@
 //!   explicitly invokes [`apply_suggested_values`].
 use super::matcher::{
     extract_fields_si, extract_mpn, extract_package, extract_primary_si, format_si_value,
-    normalize_key,
+    infer_slot_role, normalize_key,
 };
 use super::{effective_blueprint, find};
 use crate::diagnostics::{Error, Finding, FindingCode, ObjectRef, Result};
@@ -21,7 +21,7 @@ use crate::fields::{FieldValue, PropertyEdit, PropertyInput, ValueType};
 use crate::ids::Id;
 use crate::instances;
 use crate::model::Project;
-use crate::model::block::{Block, BlockBlueprint};
+use crate::model::block::{Block, BlockBlueprint, SlotRole};
 use crate::quantity::Decimal;
 use rhai::packages::{Package, StandardPackage};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Shared};
@@ -501,6 +501,8 @@ pub fn evaluate_blueprint(project: &Project, block: &Block) -> BlueprintEvaluati
         }
     }
 
+    out.rules.extend(slot_role_checks(project, block, bp));
+
     if bp.rules.is_empty() && bp.computes.is_empty() {
         return out;
     }
@@ -673,6 +675,70 @@ pub fn evaluate_blueprint(project: &Project, block: &Block) -> BlueprintEvaluati
         });
     }
 
+    out
+}
+
+/// Id prefix of the built-in check that a slot's part is of the slot's kind
+/// (`slot_role.<slot>`), listed with the blueprint's own rules.
+pub const SLOT_ROLE_CHECK: &str = "slot_role";
+
+fn role_noun(role: SlotRole) -> &'static str {
+    match role {
+        SlotRole::Ic => "an IC",
+        SlotRole::Resistor => "a resistor",
+        SlotRole::Capacitor => "a capacitor",
+        SlotRole::Inductor => "an inductor",
+        SlotRole::Diode => "a diode",
+        SlotRole::Transistor => "a transistor",
+        SlotRole::Crystal => "a crystal",
+        SlotRole::Connector => "a connector",
+        SlotRole::Any => "any part",
+    }
+}
+
+/// One warning per bound slot whose part is plainly of another kind than
+/// the slot asks for (a resistor in a capacitor slot). A part whose kind
+/// cannot be told (no designator prefix or value field that names it), and
+/// a slot that takes any part, pass.
+fn slot_role_checks(
+    project: &Project,
+    block: &Block,
+    bp: &BlockBlueprint,
+) -> Vec<BlueprintRuleResult> {
+    let mut out = Vec::new();
+    for slot in &bp.slots {
+        if slot.role == SlotRole::Any {
+            continue;
+        }
+        let Some(&id) = block.slot_bindings.get(&slot.name) else {
+            continue;
+        };
+        if block.members.binary_search(&id).is_err() {
+            continue;
+        }
+        let Some(inst) = project.instance(id) else {
+            continue;
+        };
+        let role = infer_slot_role(project, inst);
+        if role == SlotRole::Any || role == slot.role {
+            continue;
+        }
+        out.push(BlueprintRuleResult {
+            id: format!("{SLOT_ROLE_CHECK}.{}", slot.name),
+            summary: format!("Slot '{}' takes {}", slot.name, role_noun(slot.role)),
+            kind: BlueprintVerdictKind::Warn,
+            message: Some(bounded(format!(
+                "{} is {}; slot '{}' takes {}.",
+                inst.designator,
+                role_noun(role),
+                slot.name,
+                role_noun(slot.role)
+            ))),
+            slots: vec![slot.name.clone()],
+            instances: vec![id],
+            source: None,
+        });
+    }
     out
 }
 
