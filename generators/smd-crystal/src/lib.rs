@@ -30,7 +30,9 @@ use sparksmith_generator_sdk::{Generator, export_generator};
 
 const PRESETS: &str = include_str!("../presets.json");
 
-const VERSION: u32 = 1;
+/// The generator's version: 1, the first; 2 stops drawing the lid pin's
+/// name, which landed inside the resonator body (the shield bar marks it).
+const VERSION: u32 = 2;
 
 const PIN_ONE_DOT_RADIUS_NM: i64 = 150_000;
 
@@ -393,14 +395,17 @@ fn symbol(four_pad: bool) -> Symbol {
         show_number: true,
     });
     if four_pad {
-        // Lid ground shield bar + pin at bottom.
+        // Lid ground shield bar + pin at bottom. The pin's name would be
+        // drawn at its inner end, inside the resonator body, so it is not
+        // shown: the shield bar is the IEC mark of the case connection, and
+        // the terminal stays named GND.
         sym.line([-plate_x, -m], [plate_x, -m]);
         sym.pins.push(SymbolPin {
             terminal: "GND".into(),
             at: [0, -2 * m],
             length_nm: m,
             rot_mdeg: UP,
-            show_name: true,
+            show_name: false,
             show_number: false,
         });
     }

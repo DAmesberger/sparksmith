@@ -335,14 +335,16 @@ pub fn number_input(
     range: std::ops::RangeInclusive<f64>,
 ) -> NumberInput {
     let key = ui.scope_id().with(("number", id));
-    let shown = || {
+    let shown = |value: f64| {
         if unit.is_empty() {
-            number_text(*value)
+            number_text(value)
         } else {
-            format!("{}{}{unit}", number_text(*value), unit_gap(unit))
+            format!("{}{}{unit}", number_text(value), unit_gap(unit))
         }
     };
-    let mut text = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(shown);
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(key))
+        .unwrap_or_else(|| shown(*value));
     let parsed = parse_number(&text, unit).filter(|v| range.contains(v));
     let response = ui_kit::cell_editor(ui, key.with("edit"), &mut text, "", parsed.is_none());
     let mut response = named_by_row(ui, response);
@@ -357,15 +359,20 @@ pub fn number_input(
             invalid: None,
         };
     }
+    // Text typed in the frame Enter ends the edit is stored too: Enter
+    // gives up the focus at once, so `has_focus` alone missed it and the
+    // first Enter dropped the typing (Beta.2 QA BUG-S5-03; Tab moves the
+    // focus only next frame, which is why it worked).
+    if (response.has_focus() || response.lost_focus())
+        && let Some(v) = parsed
+        && (v - *value).abs() > f64::EPSILON
+    {
+        *value = v;
+        changed = true;
+    }
     if response.has_focus() {
-        if let Some(v) = parsed
-            && (v - *value).abs() > f64::EPSILON
-        {
-            *value = v;
-            changed = true;
-        }
         ui.data_mut(|d| d.insert_temp(key, text.clone()));
-    } else if parsed.is_some() || text == shown() {
+    } else if parsed.is_some() || text == shown(*value) {
         // Valid text, or the value's own text (a value outside the range,
         // as a via size without a fab profile): the field follows the
         // value, so it shows the value's next change.
@@ -961,6 +968,63 @@ mod tests {
                 "invalid {invalid}: {shown:?}"
             );
         }
+    }
+
+    /// Beta.2 QA BUG-S5-03: text typed and Enter pressed in the same frame
+    /// (a fast typist, or a tool typing) is stored by that first Enter.
+    #[test]
+    fn the_first_enter_stores_a_number_typed_in_its_frame() -> Result<(), String> {
+        let ctx = egui::Context::default();
+        fonts::setup_bundled_fonts(&ctx);
+        let mut value = 2.5;
+        let mut time = 0.0;
+        let mut frame = |value: &mut f64, events: Vec<egui::Event>| {
+            time += 0.4;
+            let mut input = None;
+            crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(360.0, 200.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let i = number_input(ui, "length", value, "mm", 0.0..=100.0);
+                    input = Some((i.changed, i.response.id));
+                },
+            );
+            input
+        };
+        let (_, id) = frame(&mut value, vec![]).ok_or("no field")?;
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut value, vec![]);
+        // Select all, then type and press Enter in one frame.
+        frame(
+            &mut value,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let changed = frame(&mut value, vec![egui::Event::Text("5".into()), enter])
+            .is_some_and(|(changed, _)| changed);
+        assert!(changed && (value - 5.0).abs() < 1e-9, "stored {value}");
+        assert!(!ctx.memory(|m| m.has_focus(id)), "Enter ended the edit");
+        Ok(())
     }
 
     /// At the Properties column's width (a 264-point card) a long option

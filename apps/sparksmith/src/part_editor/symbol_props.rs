@@ -479,10 +479,15 @@ impl PartEditor {
                 ];
                 kit::choice_row(ui, "Direction", &mut pin.direction, &directions);
                 let mut length = pin.length_mm();
+                // The body end stays put: a longer pin reaches further out
+                // (BUG-S5-02: it grew inward over the body).
                 if kit::number_row(ui, "Length", &mut length, "mm", 0.0..=MAX_PIN_LENGTH_MM)
                     && let Ok(length) = Nm::from_mm_f64_rounded(length)
                 {
-                    pin.length_nm = length;
+                    let mut changed = pin.clone();
+                    if changed.set_length_keeping_body(length).is_ok() {
+                        *pin = changed;
+                    }
                 }
                 kit::check_row(ui, "Inverted (bubble)", &mut pin.decorations.inverted);
                 kit::check_row(ui, "Clock (wedge)", &mut pin.decorations.clock);

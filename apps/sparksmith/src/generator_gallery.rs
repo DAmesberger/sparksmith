@@ -51,7 +51,10 @@ const NO_MATCH: &str = "No generator makes this; try a package or size: qfn 16, 
 const ANSWER_FRAMES: u64 = 3;
 const KEYS_NEW: &str = "↑↓ move   ⏎ create   esc close";
 const KEYS_PLACE: &str = "↑↓ move   ⏎ create and place   esc close";
-const KEYS_PACKAGE: &str = "↑↓ move   ⏎ use package   esc close";
+/// Opened on the open component's package: Enter still makes a new
+/// component, and says so (BUG-S5-10).
+const KEYS_PACKAGE: &str = "↑↓ move   ⏎ create new component   esc close";
+const KEYS_REVIEW: &str = "esc close";
 /// A search list's group of generator presets, below its real components.
 pub const SEARCH_HEADING: &str = "From generator";
 
@@ -70,13 +73,66 @@ pub enum Scope {
     },
 }
 
-impl Scope {
-    fn generator_scope(&self) -> GeneratorScope {
-        match self {
-            Self::NewComponent => GeneratorScope::Component,
-            Self::Package { .. } => GeneratorScope::Package,
-        }
+/// What one of the sheet's buttons does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Make a component of its own (`library.generate`), or open or place
+    /// the one the project already holds. Never touches the open component.
+    Create,
+    /// Show what taking the generator's package into the open component
+    /// would overwrite, before anything is changed.
+    ReviewPackage,
+    /// Leave that review; nothing is changed.
+    Back,
+    /// Give the open component, whose footprint has no pads, the
+    /// generator's package (`library.package_from_generator`), confirmed.
+    UsePackage,
+    /// Replace the open component's package, footprint pads and model
+    /// (`library.package_from_generator` with `replace`), confirmed.
+    ReplacePackage,
+}
+
+/// The sheet's primary and secondary buttons. The primary never changes
+/// the open component: whatever the sheet was opened for, it makes a new
+/// component. Taking the generator's package into the open component is
+/// the secondary, and only after a review that names what it overwrites
+/// (`reviewing`) does it become the primary.
+pub fn buttons(scope: &Scope, reviewing: bool) -> (Action, Option<Action>) {
+    match scope {
+        Scope::NewComponent => (Action::Create, None),
+        Scope::Package { .. } if !reviewing => (Action::Create, Some(Action::ReviewPackage)),
+        Scope::Package { pads: 0, .. } => (Action::UsePackage, Some(Action::Back)),
+        Scope::Package { .. } => (Action::ReplacePackage, Some(Action::Back)),
     }
+}
+
+/// What Enter (or a double click on a row) does: the primary, except in
+/// the review of the open component's package, where only a click on its
+/// named button confirms.
+pub fn enter_action(scope: &Scope, reviewing: bool) -> Option<Action> {
+    match buttons(scope, reviewing).0 {
+        Action::Create => Some(Action::Create),
+        _ => None,
+    }
+}
+
+/// The generator scope the next action makes the part in: the open
+/// component's package only while its review is shown.
+fn target_scope(scope: &Scope, reviewing: bool) -> GeneratorScope {
+    match scope {
+        Scope::Package { .. } if reviewing => GeneratorScope::Package,
+        _ => GeneratorScope::Component,
+    }
+}
+
+/// The package draft's name, as the review names it.
+fn package_name(engine: &Engine, package: DefinitionId) -> String {
+    engine
+        .drafts()
+        .get(package)
+        .map(|d| d.meta.name.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "this component's package".to_owned())
 }
 
 /// Pads the reviewed footprint currently contributes to its package.
@@ -213,6 +269,11 @@ struct Open {
     scope: Scope,
     /// The footprint and document version shown by the replacement preview.
     package_preview: Option<(DefinitionId, DocumentVersion)>,
+    /// The open component's package name, for the review.
+    package_name: String,
+    /// The review of taking the generator's package into the open
+    /// component is shown ([`Action::ReviewPackage`]).
+    reviewing: bool,
     /// The Place palette opened it: the primary continues to placement.
     to_place: bool,
     query: String,
@@ -245,6 +306,8 @@ impl Open {
         Self {
             scope,
             package_preview: None,
+            package_name: String::new(),
+            reviewing: false,
             to_place: false,
             query,
             chip: None,
@@ -325,6 +388,7 @@ impl GeneratorGallery {
         self.open = package_pads(engine, draft, footprint).map(|pads| {
             let mut open = Open::new(Scope::Package { draft, pads }, query);
             open.package_preview = Some((footprint, DocumentVersion::of(engine)));
+            open.package_name = package_name(engine, draft);
             open
         });
     }
@@ -355,6 +419,7 @@ impl GeneratorGallery {
         };
         *pads = current;
         *version = DocumentVersion::of(engine);
+        open.package_name = package_name(engine, *draft);
         open.making = None;
         open.checking = None;
         open.checked = None;
@@ -557,7 +622,11 @@ impl GeneratorGallery {
             open.chosen = true;
             open.moved(&offers);
         }
-        let mut primary = keys.enter;
+        let mut primary = if keys.enter {
+            enter_action(&open.scope, open.reviewing)
+        } else {
+            None
+        };
         let (closed, chosen) = self.sheet(ctx, engine, &offers, &mut primary);
         if closed {
             self.open = None;
@@ -572,10 +641,28 @@ impl GeneratorGallery {
                 open.moved(&offers);
             }
         }
-        if primary && !changed {
-            self.submit(ctx, engine);
+        match primary {
+            Some(Action::ReviewPackage) => self.review(true),
+            Some(Action::Back) => self.review(false),
+            Some(action) if !changed => self.submit(ctx, engine, action),
+            _ => {}
         }
         None
+    }
+
+    /// Show or leave the review of taking the generator's package into the
+    /// open component. Nothing is changed either way.
+    fn review(&mut self, reviewing: bool) {
+        if let Some(open) = self.open.as_mut()
+            && matches!(open.scope, Scope::Package { .. })
+            && open.making.is_none()
+            && open.submitted.is_none()
+        {
+            open.reviewing = reviewing;
+            open.refusal = None;
+            open.checking = None;
+            open.checked = None;
+        }
     }
 
     /// Have the module check the values being edited (D1: its refusal is
@@ -597,7 +684,7 @@ impl GeneratorGallery {
         };
         let current = open.checked.as_ref().is_some_and(|(r, _)| *r == request);
         if open.checking.is_none() && !current {
-            let scope = open.scope.generator_scope();
+            let scope = target_scope(&open.scope, open.reviewing);
             open.checking = generators::check(ctx, engine, request, scope);
         }
     }
@@ -620,8 +707,8 @@ impl GeneratorGallery {
         let open = self.open.as_ref()?;
         let request = self.request()?;
         let offer = self.shelf.offer(&request.generator)?;
-        let mut standing =
-            generators::standing(engine, &offer, open.scope.generator_scope(), &request);
+        let target = target_scope(&open.scope, open.reviewing);
+        let mut standing = generators::standing(engine, &offer, target, &request);
         if matches!(standing, Standing::New | Standing::Update { .. })
             && let Some(problems) = self.refused()
         {
@@ -634,18 +721,20 @@ impl GeneratorGallery {
         } else if open.name.len() > MAX_LABEL {
             Some(format!("A name is at most {MAX_LABEL} bytes"))
         } else {
-            match (&open.scope, &standing) {
+            match (target, &standing) {
                 // A working set takes the package's content whatever the
                 // project holds; only values the module refuses block it.
-                (Scope::Package { .. }, Standing::Newer { .. }) => None,
+                (GeneratorScope::Package, Standing::Newer { .. }) => None,
                 _ => sparksmith_core::catalog::generic::generators::refusal_of(&standing),
             }
         };
         Some((standing, blocked))
     }
 
-    /// The primary: use the part the project holds, or make it.
-    fn submit(&mut self, ctx: &egui::Context, engine: &Engine) {
+    /// Take `action`: use the part the project holds, or make it as a new
+    /// component, or (confirmed in the review) as the open component's
+    /// package.
+    fn submit(&mut self, ctx: &egui::Context, engine: &Engine, action: Action) {
         let Some((standing, blocked)) = self.standing(engine) else {
             return;
         };
@@ -658,9 +747,16 @@ impl GeneratorGallery {
         let Some(open) = self.open.as_mut() else {
             return;
         };
+        // Only the button the sheet shows now acts: a stale click or key
+        // cannot reach the open component's package outside its review.
+        let (shown, secondary) = buttons(&open.scope, open.reviewing);
+        if action != shown && Some(action) != secondary {
+            return;
+        }
         open.refusal = None;
-        let (sent, into) = match &open.scope {
-            Scope::NewComponent => {
+        let (sent, into) = match (action, &open.scope) {
+            (Action::ReviewPackage | Action::Back, _) => return,
+            (Action::Create, _) => {
                 // A part the project holds, made by this version: nothing
                 // to make.
                 if let Standing::Held { .. } = standing
@@ -682,13 +778,21 @@ impl GeneratorGallery {
                 };
                 (sent, Into::Part(GeneratorScope::Component))
             }
-            Scope::Package { draft, pads } => (
-                Sent::Package,
-                Into::WorkingPackage {
-                    draft: *draft,
-                    replace: *pads > 0,
-                },
-            ),
+            (Action::UsePackage | Action::ReplacePackage, Scope::Package { draft, pads }) => {
+                // The confirmed action must match the footprint as it is
+                // now: Use never replaces pads, Replace names them.
+                if (action == Action::ReplacePackage) != (*pads > 0) {
+                    return;
+                }
+                (
+                    Sent::Package,
+                    Into::WorkingPackage {
+                        draft: *draft,
+                        replace: *pads > 0,
+                    },
+                )
+            }
+            (Action::UsePackage | Action::ReplacePackage, Scope::NewComponent) => return,
         };
         let update = matches!(standing, Standing::Update { .. });
         match generators::make(ctx, engine, request.clone(), into) {
@@ -704,7 +808,7 @@ impl GeneratorGallery {
         ctx: &egui::Context,
         engine: &Engine,
         offers: &[Offer],
-        primary: &mut bool,
+        primary: &mut Option<Action>,
     ) -> (bool, Option<usize>) {
         let t = Tokens::get();
         let area = ctx.content_rect();
@@ -720,10 +824,12 @@ impl GeneratorGallery {
         };
         let footer = if open.to_place {
             KEYS_PLACE
-        } else if matches!(open.scope, Scope::NewComponent) {
-            KEYS_NEW
-        } else {
+        } else if open.reviewing {
+            KEYS_REVIEW
+        } else if matches!(open.scope, Scope::Package { .. }) {
             KEYS_PACKAGE
+        } else {
+            KEYS_NEW
         };
         let query_id = egui::Id::unique(GALLERY).with("query");
         let mut closed = false;
@@ -807,7 +913,8 @@ impl GeneratorGallery {
                                                 picked = Some(i);
                                             }
                                             if response.double_clicked() {
-                                                *primary = true;
+                                                *primary =
+                                                    enter_action(&open.scope, open.reviewing);
                                             }
                                         }
                                     });
@@ -874,7 +981,7 @@ fn form_column(
     open: &mut Open,
     offers: &[Offer],
     standing: Option<&(Standing, Option<String>)>,
-    primary: &mut bool,
+    primary: &mut Option<Action>,
 ) -> bool {
     let Some(generator) = open.values.as_ref().map(|v| v.generator.clone()) else {
         kit::note(ui, "Pick a row to see its values");
@@ -893,7 +1000,7 @@ fn form_column(
         Some((Standing::Invalid { problems }, _)) => problems.clone(),
         _ => Vec::new(),
     };
-    if matches!(open.scope, Scope::NewComponent) {
+    if !open.reviewing {
         let before = open.name.clone();
         let too_long = open.name.len() > MAX_LABEL;
         kit::checked_text_row(
@@ -923,17 +1030,16 @@ fn form_column(
         }
     }
     if let Scope::Package { pads, .. } = open.scope {
-        kit::note(
-            ui,
-            &if pads > 0 {
-                format!(
-                    "Replaces the package, the footprint's {} and the model; terminals matched by number; one undo step",
-                    kit::counted(pads, "pad", "pads")
-                )
-            } else {
-                "Gives this component the package, its footprint and model; terminals matched by number".to_owned()
-            },
-        );
+        if open.reviewing && pads > 0 {
+            kit::warning_row(ui, &review_text(&open.package_name, pads));
+        } else if open.reviewing {
+            kit::note(ui, &review_text(&open.package_name, pads));
+        } else {
+            kit::note(
+                ui,
+                "Makes a new component; the open component is not changed",
+            );
+        }
     }
     // Making the part is work in progress, not a refusal: a neutral busy
     // row, as the production check's.
@@ -950,18 +1056,15 @@ fn form_column(
         }
         None => {}
     }
-    let label = match (&open.scope, standing) {
-        (Scope::NewComponent, Some(Standing::Held { .. })) if open.to_place => "Place".to_owned(),
-        (Scope::NewComponent, Some(Standing::Held { .. })) => "Open component".to_owned(),
-        (Scope::NewComponent, Some(Standing::Update { version, .. })) => {
-            format!("Make again (version {version})")
-        }
-        (Scope::NewComponent, _) if open.to_place => "Create and place".to_owned(),
-        (Scope::NewComponent, _) => "Create component".to_owned(),
-        (Scope::Package { pads: 0, .. }, _) => "Use package".to_owned(),
-        (Scope::Package { .. }, _) => "Replace package".to_owned(),
-    };
-    let cancel = actions(ui, &label, blocked.as_deref(), primary);
+    let (first, second) = buttons(&open.scope, open.reviewing);
+    let cancel = actions(
+        ui,
+        first,
+        &label(first, &open.scope, standing, open.to_place),
+        second.map(|a| (a, label(a, &open.scope, standing, open.to_place))),
+        blocked.as_deref(),
+        primary,
+    );
     // The values below the primary, so it stays in view however many the
     // generator has.
     kit::rule(ui);
@@ -982,17 +1085,87 @@ fn form_column(
     cancel
 }
 
-/// The primary and Cancel; whether Cancel was clicked.
-fn actions(ui: &mut Ui, label: &str, blocked: Option<&str>, primary: &mut bool) -> bool {
+/// What the review says taking the generator's package into the open
+/// component changes: the package by name and, when its footprint has
+/// pads, that they and the model are overwritten.
+pub fn review_text(package: &str, pads: usize) -> String {
+    if pads > 0 {
+        format!(
+            "Overwrites {package}: the footprint's {}, its terminals and the 3D model become the generator's; terminals matched by number; one undo step",
+            kit::counted(pads, "pad", "pads")
+        )
+    } else {
+        format!(
+            "Gives {package} the generator's terminals, footprint and 3D model; terminals matched by number; one undo step"
+        )
+    }
+}
+
+/// A button's label.
+fn label(action: Action, scope: &Scope, standing: Option<&Standing>, to_place: bool) -> String {
+    let pads = match scope {
+        Scope::Package { pads, .. } => *pads,
+        Scope::NewComponent => 0,
+    };
+    match (action, standing) {
+        (Action::Create, Some(Standing::Held { .. })) if to_place => "Place".to_owned(),
+        (Action::Create, Some(Standing::Held { .. })) => "Open component".to_owned(),
+        (Action::Create, Some(Standing::Update { version, .. })) => {
+            format!("Make again (version {version})")
+        }
+        (Action::Create, _) if to_place => "Create and place".to_owned(),
+        (Action::Create, _) if matches!(scope, Scope::Package { .. }) => {
+            "Create new component".to_owned()
+        }
+        (Action::Create, _) => "Create component".to_owned(),
+        (Action::ReviewPackage, _) if pads > 0 => "Replace this package…".to_owned(),
+        (Action::ReviewPackage, _) => "Use for this component…".to_owned(),
+        (Action::Back, _) => "Back".to_owned(),
+        (Action::UsePackage, _) => "Use package".to_owned(),
+        (Action::ReplacePackage, _) => "Replace package".to_owned(),
+    }
+}
+
+/// The primary, the secondary and Cancel; whether Cancel was clicked.
+/// Replacing the open component's package is drawn as the destructive
+/// variant.
+fn actions(
+    ui: &mut Ui,
+    first: Action,
+    label: &str,
+    second: Option<(Action, String)>,
+    blocked: Option<&str>,
+    primary: &mut Option<Action>,
+) -> bool {
     let mut cancel = false;
+    // Right to left: the primary last in reading order sits rightmost.
     kit::actions(ui, |ui| {
-        let response = kit::primary(ui, label, blocked.is_none());
+        let response = if first == Action::ReplacePackage {
+            ui_kit::button(
+                ui,
+                label,
+                if blocked.is_none() {
+                    Button::DangerOutlined
+                } else {
+                    Button::Enabled(false)
+                },
+            )
+        } else {
+            kit::primary(ui, label, blocked.is_none())
+        };
         let response = match blocked {
             Some(why) => response.on_disabled_hover_text(why),
             None => response,
         };
         if response.clicked() {
-            *primary = true;
+            *primary = Some(first);
+        }
+        // The secondary only opens or leaves the review, which changes
+        // nothing, so it is never blocked.
+        if let Some((action, text)) = &second
+            && ui_kit::button(ui, text, Button::Normal).clicked()
+        {
+            *primary = Some(*action);
         }
         if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
             cancel = true;

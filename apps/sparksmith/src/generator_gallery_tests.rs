@@ -572,7 +572,8 @@ fn a_package_edit_during_generation_requires_a_fresh_replacement() -> TestResult
     gallery.set_shelf(&test_shelf());
     gallery.open_package(&engine, package, footprint.id, "resistor 0603".into());
     frame(&ctx, &mut gallery, &engine, vec![]);
-    gallery.submit(&ctx, &engine);
+    gallery.review(true);
+    gallery.submit(&ctx, &engine, Action::ReplacePackage);
     assert!(gallery.open.as_ref().is_some_and(|o| o.making.is_some()));
 
     body.pads.pop();
@@ -603,7 +604,7 @@ fn a_package_edit_during_generation_requires_a_fresh_replacement() -> TestResult
     assert_eq!(engine.document(), &edited);
     assert_eq!(engine.revision(), revision);
     // An explicit retry from the refreshed preview uses the edited draft.
-    gallery.submit(&ctx, &engine);
+    gallery.submit(&ctx, &engine, Action::ReplacePackage);
     let replacement = made(&ctx, &mut gallery, &engine)?;
     assert!(
         matches!(&replacement, Operation::Library(LibraryCommand::PackageFromGenerator(p))
@@ -624,4 +625,114 @@ fn a_made_kelvin_tie_says_it_has_no_pads() {
         "{said}"
     );
     assert!(!made_text("R 0603", false, false).contains("anchor"));
+}
+
+/// Red when the gallery's default (its primary, Enter or a double click)
+/// changes the open component (BUG-S5-10: opened from the part editor on a
+/// component with pads, the primary read "Replace package" and Enter
+/// overwrote the open component's package, footprint and model).
+#[test]
+fn the_default_action_never_changes_the_open_component() {
+    let draft = DefinitionId::default();
+    let scopes = [
+        Scope::NewComponent,
+        Scope::Package { draft, pads: 0 },
+        Scope::Package { draft, pads: 6 },
+    ];
+    for scope in &scopes {
+        // Whatever the sheet was opened for, the primary makes a new
+        // component, and Enter does the same.
+        assert_eq!(buttons(scope, false).0, Action::Create, "{scope:?}");
+        assert_eq!(
+            enter_action(scope, false),
+            Some(Action::Create),
+            "{scope:?}"
+        );
+        // In the review, Enter confirms nothing: only the named button does.
+        assert_eq!(
+            enter_action(scope, true).filter(|a| *a != Action::Create),
+            None
+        );
+    }
+    // Taking the package is the secondary, and it only opens the review.
+    assert_eq!(buttons(&scopes[0], false).1, None);
+    assert_eq!(buttons(&scopes[2], false).1, Some(Action::ReviewPackage));
+    // The review's primary names what it does; replacing pads is only
+    // offered where there are pads, and Back leaves without a change.
+    assert_eq!(
+        buttons(&scopes[1], true),
+        (Action::UsePackage, Some(Action::Back))
+    );
+    assert_eq!(
+        buttons(&scopes[2], true),
+        (Action::ReplacePackage, Some(Action::Back))
+    );
+    let said = review_text("SW EVQP2", 6);
+    assert!(
+        said.contains("Overwrites SW EVQP2")
+            && said.contains("6 pads")
+            && said.contains("3D model"),
+        "{said}"
+    );
+    assert!(label(Action::Create, &scopes[2], None, false).contains("new component"));
+}
+
+/// Through the sheet: opened on the demo component's package (which has
+/// pads), Enter makes a new component and leaves the package untouched;
+/// the replacement is sent only from the review, and a stale confirm
+/// outside it is ignored.
+#[test]
+fn enter_in_package_scope_makes_a_new_component() -> TestResult {
+    use sparksmith_core::library::Definition;
+    let context = sparksmith_core::library::standards::Context::fixture()?;
+    let _entered = context.enter();
+    let ctx = self::context();
+    let mut engine = Engine::demo()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let footprint = engine
+        .drafts()
+        .items
+        .iter()
+        .find(|draft| matches!(draft.definition, Definition::Footprint(_)))
+        .cloned()
+        .ok_or("footprint draft")?;
+    let Definition::Footprint(body) = &footprint.definition else {
+        return Err("expected a footprint".into());
+    };
+    let package = body.package.id;
+    let mut gallery = GeneratorGallery::default();
+    gallery.set_shelf(&test_shelf());
+    gallery.open_package(&engine, package, footprint.id, "resistor 0603".into());
+    // The sheet's first frame only sizes it.
+    frame(&ctx, &mut gallery, &engine, vec![]);
+    let (texts, _) = frame(&ctx, &mut gallery, &engine, vec![]);
+    assert!(
+        texts.iter().any(|t| t == "Create new component"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t == "Replace package"), "{texts:?}");
+    // A confirm outside the review does nothing.
+    gallery.submit(&ctx, &engine, Action::ReplacePackage);
+    assert!(gallery.open.as_ref().is_some_and(|o| o.making.is_none()));
+    frame(&ctx, &mut gallery, &engine, vec![enter()]);
+    let operation = made(&ctx, &mut gallery, &engine)?;
+    assert!(
+        matches!(&operation, Operation::Library(LibraryCommand::Generate(_))),
+        "{operation:?}"
+    );
+    // The review names what would be overwritten before anything is sent.
+    let mut gallery = GeneratorGallery::default();
+    gallery.set_shelf(&test_shelf());
+    gallery.open_package(&engine, package, footprint.id, "resistor 0603".into());
+    frame(&ctx, &mut gallery, &engine, vec![]);
+    gallery.review(true);
+    let (texts, sent) = frame(&ctx, &mut gallery, &engine, vec![enter()]);
+    assert!(sent.is_none());
+    assert!(gallery.open.as_ref().is_some_and(|o| o.making.is_none()));
+    assert!(
+        texts.iter().any(|t| t.starts_with("Overwrites")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "Replace package"), "{texts:?}");
+    Ok(())
 }

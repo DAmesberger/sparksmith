@@ -18,10 +18,102 @@ use sparksmith_generator_sdk::v1::{
 /// The starter rows, in nm, with their citations.
 const PRESETS: &str = include_str!("../presets.json");
 
-/// Estimated land: termination plus this along the body…
-const LAND_EXTRA_LENGTH_NM: i64 = 600_000;
-/// …and the body width plus this across it.
-const LAND_EXTRA_WIDTH_NM: i64 = 200_000;
+/// A chip size's recommended reflow lands, in nm: the body's nominal
+/// length and width (the metric size code), and the lands' inner gap `a`,
+/// outer span `b` and width `c`.
+struct SizeLands {
+    length: i64,
+    width: i64,
+    gap: i64,
+    span: i64,
+    land_width: i64,
+}
+
+/// Recommended reflow land patterns for rectangular chips, by size: the
+/// middle of each range in Panasonic, "Surface Mount Resistors Land
+/// Pattern", Recommended Land Pattern, rectangular type (a: gap between
+/// the lands, b: outer span, c: land width), in the Panasonic chip
+/// resistor data files (industrial.panasonic.com,
+/// cdbs/www-data/pdf/RDN0000/AOA0000C90.pdf, 2014). Published by the
+/// manufacturer for use in layouts, like a datasheet. 01005 there:
+/// a 0.15–0.20, b 0.5–0.7, c 0.20–0.25 mm.
+const SIZE_LANDS: [SizeLands; 10] = [
+    // 0402 metric (01005): a 0.15–0.20, b 0.5–0.7, c 0.20–0.25.
+    size_lands(400_000, 200_000, 175_000, 600_000, 225_000),
+    // 0603 metric (0201): a 0.3–0.4, b 0.8–0.9, c 0.25–0.35.
+    size_lands(600_000, 300_000, 350_000, 850_000, 300_000),
+    // 1005 (0402): a 0.5–0.6, b 1.4–1.6, c 0.4–0.6.
+    size_lands(1_000_000, 500_000, 550_000, 1_500_000, 500_000),
+    // 1608 (0603): a 0.7–0.9, b 2.0–2.2, c 0.8–1.0.
+    size_lands(1_600_000, 800_000, 800_000, 2_100_000, 900_000),
+    // 2012 (0805): a 1.0–1.4, b 3.2–3.8, c 0.9–1.4.
+    size_lands(2_000_000, 1_250_000, 1_200_000, 3_500_000, 1_150_000),
+    // 3216 (1206): a 2.0–2.4, b 4.4–5.0, c 1.2–1.8.
+    size_lands(3_200_000, 1_600_000, 2_200_000, 4_700_000, 1_500_000),
+    // 3225 (1210): a 2.0–2.4, b 4.4–5.0, c 1.8–2.8.
+    size_lands(3_200_000, 2_500_000, 2_200_000, 4_700_000, 2_300_000),
+    // 4532 (1812): a 3.3–3.7, b 5.7–6.5, c 2.3–3.5.
+    size_lands(4_500_000, 3_200_000, 3_500_000, 6_100_000, 2_900_000),
+    // 5025 (2010): a 3.6–4.0, b 6.2–7.0, c 1.8–2.8.
+    size_lands(5_000_000, 2_500_000, 3_800_000, 6_600_000, 2_300_000),
+    // 6432 (2512): a 5.0–5.4, b 7.6–8.6, c 2.3–3.5.
+    size_lands(6_400_000, 3_200_000, 5_200_000, 8_100_000, 2_900_000),
+];
+
+const fn size_lands(length: i64, width: i64, gap: i64, span: i64, land_width: i64) -> SizeLands {
+    SizeLands {
+        length,
+        width,
+        gap,
+        span,
+        land_width,
+    }
+}
+
+/// How far a body may differ from a size's nominal length and width and
+/// still take its lands: a series' nominal (a 3.1 mm 1206 resistor, a
+/// 6.35 mm 2512) sits within this of the size code.
+const SIZE_MATCH_NM: i64 = 150_000;
+
+/// The recommended lands of the size a `length` × `width` body is, if it
+/// is one of [`SIZE_LANDS`].
+fn size_lands_of(length: i64, width: i64) -> Option<&'static SizeLands> {
+    SIZE_LANDS.iter().find(|s| {
+        (s.length - length).abs() <= SIZE_MATCH_NM && (s.width - width).abs() <= SIZE_MATCH_NM
+    })
+}
+
+/// Bodies shorter than this that are no listed size take the small-chip
+/// estimate ([`estimated_edges`]).
+const SMALL_CHIP_LENGTH_NM: i64 = 1_600_000;
+
+/// The outer and inner edge (from the centre) and width of the +x land a
+/// body that is no listed size gets. From 1608 up, the host's original
+/// estimate: termination + 0.6 mm by width + 0.2 mm, centred on the
+/// termination. Below that a fixed 0.6 mm would swamp the part, so a land
+/// follows the trend of [`SIZE_LANDS`]' small sizes: it reaches a quarter
+/// of the body length past the body's end, starts at the termination's
+/// inner edge and is as wide as the body (01005: 0.1 mm past the end, as
+/// the table's middle span 0.6 mm).
+fn estimated_edges(d: &Dims) -> Option<(i64, i64, i64)> {
+    let end = div_round(d.length, 2)?;
+    if d.length < SMALL_CHIP_LENGTH_NM {
+        let toe = div_round(d.length, 4)?;
+        Some((
+            end.checked_add(toe)?,
+            end.checked_sub(d.termination)?,
+            d.width,
+        ))
+    } else {
+        let x = div_round(d.length.checked_sub(d.termination)?, 2)?;
+        let half = div_round(d.termination.checked_add(600_000)?, 2)?;
+        Some((
+            x.checked_add(half)?,
+            x.checked_sub(half)?,
+            d.width.checked_add(200_000)?,
+        ))
+    }
+}
 
 /// The generator's version (`Description::version`): 1, the first with a
 /// 3D model; 2 marks an LED's pin 1 (its cathode) with a silkscreen dot;
@@ -30,7 +122,9 @@ const LAND_EXTRA_WIDTH_NM: i64 = 200_000;
 /// (`marking_height`).
 /// 7: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 9;
+/// 10: estimated lands follow the manufacturer's recommended pattern for
+/// the chip's size ([`SIZE_LANDS`]).
+const VERSION: u32 = 10;
 
 /// The longest chip left unmarked by the size rule: 0402 (1.0 mm) and
 /// smaller chips carry no value code, as the chip-resistor data sheet the
@@ -401,21 +495,31 @@ fn lands(args: &Args<'_>, d: &Dims) -> Result<(i64, [i64; 2], bool), Vec<Problem
         return Ok((x, size, false));
     }
     let gap = args.int("land_gap_min").map_err(one)?;
-    let x = div_round(d.length - d.termination, 2).ok_or_else(overflow)?;
-    let mut size = [
-        d.termination + LAND_EXTRA_LENGTH_NM,
-        d.width + LAND_EXTRA_WIDTH_NM,
-    ];
-    // Keep the inner edges at least the least gap apart: trim the heel,
-    // never the toe.
-    let half = div_round(size[0], 2).ok_or_else(overflow)?;
-    let outer = x + half;
-    let inner = (x - half).max(div_round(gap, 2).ok_or_else(overflow)?);
-    let mut centre = x;
-    if inner < outer {
-        size[0] = outer - inner;
-        centre = div_round(outer + inner, 2).ok_or_else(overflow)?;
+    // The size's recommended lands, or the estimate for a body that is
+    // no listed size. The inner edges stay at least the least gap apart:
+    // trim the heel, never the toe.
+    let (outer, inner, width) = match size_lands_of(d.length, d.width) {
+        Some(s) => (
+            div_round(s.span, 2).ok_or_else(overflow)?,
+            div_round(s.gap, 2).ok_or_else(overflow)?,
+            s.land_width,
+        ),
+        None => estimated_edges(d).ok_or_else(overflow)?,
+    };
+    let inner = inner.max(div_round(gap, 2).ok_or_else(overflow)?);
+    if inner >= outer {
+        return Err(vec![problem(
+            "param.inconsistent",
+            "land_gap_min",
+            format!(
+                "A least land gap of {} leaves no land on a {} body.",
+                mm_text(gap),
+                mm_text(d.length)
+            ),
+        )]);
     }
+    let size = [outer - inner, width];
+    let centre = div_round(outer + inner, 2).ok_or_else(overflow)?;
     Ok((centre, size, true))
 }
 
@@ -681,7 +785,8 @@ pub(crate) fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let mut notes: Vec<String> = Vec::new();
     if estimated {
         notes.push(
-            "Lands are estimated from the body (termination + 0.6 mm by width + 0.2 mm); \
+            "Lands are a chip manufacturer's recommended pattern for the body's size \
+             (estimated from the body for other sizes); \
              confirm them against the part's recommended land pattern."
                 .into(),
         );

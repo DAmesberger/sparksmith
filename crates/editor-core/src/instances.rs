@@ -612,24 +612,33 @@ pub fn effective_fields(
 /// filled; never the component name.
 pub fn value_text(library: &Library, instance: &ComponentInstance) -> Result<Option<String>> {
     let effective = effective_fields(library, instance)?;
-    if let Some(template) = library
-        .component(instance.component)
-        .and_then(|c| c.definition.value_template.as_ref())
-    {
-        return Ok(template.render(|lineage| {
+    let component = library.component(instance.component).map(|c| &c.definition);
+    Ok(value_of(component, &effective))
+}
+
+/// The value text `effective` fields give a component: [`value_text`]'s
+/// rule, shared by a placed instance and the component editor's preview
+/// (with [`default_fields`]), so both show the same value. A field with
+/// no value adds nothing; its name is never a value.
+pub fn value_of(
+    component: Option<&ComponentDefinition>,
+    effective: &[EffectiveField],
+) -> Option<String> {
+    if let Some(template) = component.and_then(|c| c.value_template.as_ref()) {
+        return template.render(|lineage| {
             effective
                 .iter()
                 .find(|f| f.field.id == lineage)
                 .and_then(|f| f.text.clone())
-        }));
+        });
     }
     let texts: Vec<String> = effective
-        .into_iter()
-        .filter_map(|f| f.text)
+        .iter()
+        .filter_map(|f| f.text.as_deref())
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
         .collect();
-    Ok((!texts.is_empty()).then(|| texts.join(" ")))
+    (!texts.is_empty()).then(|| texts.join(" "))
 }
 
 /// The effective value of every field `component` selects when nothing is

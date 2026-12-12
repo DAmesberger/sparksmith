@@ -102,3 +102,21 @@ fn part_file_hashes_match_bundle_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Beta.2 QA BUG-S5-08: the 4-pad crystal's lid pin drew its name, GND, at
+/// its inner end, inside the resonator body. No pin of the crystal shows
+/// its name; the lid pin is still the GND terminal.
+#[test]
+fn no_pin_name_is_drawn_inside_the_crystal() -> Result<(), Vec<Problem>> {
+    let g = SmdCrystal::generate(&request(Scope::Component, &[]))?;
+    let pins: Vec<&SymbolPin> = g
+        .symbol
+        .iter()
+        .flat_map(|s| &s.units)
+        .flat_map(|u| &u.pins)
+        .collect();
+    assert_eq!(pins.len(), 3);
+    assert!(pins.iter().all(|p| !p.show_name));
+    assert!(pins.iter().any(|p| p.terminal == "GND"));
+    Ok(())
+}

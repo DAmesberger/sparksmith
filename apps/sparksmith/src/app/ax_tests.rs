@@ -1030,9 +1030,10 @@ fn a_pointer_click_on_change_package_opens_the_gallery_at_a_small_window() -> Fa
     assert!(node.rect.bottom() < clear, "{node:?}");
     ax.click_at(node.center());
     ax.settle();
-    // The sheet's key hints name its package-scope primary.
+    // The sheet's key hints name its package-scope primary, which makes a
+    // new component, never replaces the open one's package (BUG-S5-10).
     assert!(
-        ax.texts.iter().any(|t| t.contains("use package")),
+        ax.texts.iter().any(|t| t.contains("create new component")),
         "the gallery opened in package scope: {:?}\n{}",
         ax.texts,
         ax.dump()

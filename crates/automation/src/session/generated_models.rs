@@ -105,6 +105,39 @@ pub(crate) fn model_for(
     generated_model(engine, generation, bundle).map(Some)
 }
 
+/// A lead contact: its package terminal and where it touches, mm.
+type Contact = (String, [f64; 2]);
+
+/// `contacts` split for a solder jumper: the contacts that bind lead
+/// bodies, and those of each solder tie's later ends (its bead is bound to
+/// the first end, the terminals being one net through the tie). Without a
+/// solder tie every contact binds.
+fn solder_tie_contacts(
+    generation: &v1::Generation,
+    contacts: Vec<Contact>,
+) -> (Vec<Contact>, Vec<Contact>) {
+    let Some(component) = &generation.component else {
+        return (contacts, Vec::new());
+    };
+    // Package terminals of each later end of a solder jumper's tie.
+    let later: Vec<&str> = component
+        .ties
+        .iter()
+        .filter(|t| matches!(t.form, v1::TieForm::SolderJumper { .. }))
+        .flat_map(|t| t.ends.iter().skip(1))
+        .flat_map(|end| {
+            generation
+                .binding
+                .iter()
+                .filter(move |b| &b.terminal == end)
+                .map(|b| b.package_terminal.as_str())
+        })
+        .collect();
+    contacts
+        .into_iter()
+        .partition(|(key, _)| !later.contains(&key.as_str()))
+}
+
 /// The model of `generation` for `library.generate`: its part file
 /// evaluated at its values and checked against the generation.
 pub(crate) fn generated_model(
@@ -164,7 +197,13 @@ pub(crate) fn generated_model(
         .iter()
         .map(|lead| (lead.key.clone(), [mm(lead.contact[0]), mm(lead.contact[1])]))
         .collect();
+    // A solder jumper's bead joins the lands its tie joins: one body over
+    // the contacts of several terminals, by design. Its body binds to the
+    // tie's first end; the other ends' contacts must still lie under a lead
+    // body, but do not claim it again (BUG-S5-09).
+    let (contacts, joined) = solder_tie_contacts(generation, contacts);
     let mut leads = part_file::lead_bodies(&part, &contacts, true).map_err(refused)?;
+    part_file::lead_bodies(&part, &joined, true).map_err(refused)?;
     // Lead bodies under no lead contact take the terminal of the land they
     // stand on (a module's ground array: one contact, every pad bound); a
     // body in a hole that lands no terminal (an alignment pin) binds none.

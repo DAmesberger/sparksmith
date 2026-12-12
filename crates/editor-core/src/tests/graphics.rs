@@ -1092,8 +1092,11 @@ fn definition_units_draw_placeholders_and_working_binding_numbers() -> Result<()
     // Drawn in the definition frame, untransformed.
     assert_eq!(drawn.shapes[0].shape, Shape::rect([-2.5, -1.0], [2.5, 1.0]));
     let texts: Vec<&str> = drawn.texts.iter().map(|t| t.text.as_str()).collect();
-    // The value slot shows the shown field: its default, else its name.
-    assert_eq!(texts, vec!["R?", "Resistance"]);
+    // Beta.2 QA BUG-S5-01: the value slot shows what an instance placed
+    // now would show, the shown fields' defaults; the demo component sets
+    // none, so the slot reads the fixed placeholder, never the field's name
+    // ("Resistance").
+    assert_eq!(texts, vec!["R?", schematic::VALUE_PLACEHOLDER]);
     let numbers: Vec<Option<&str>> = drawn
         .pins
         .iter()
@@ -1101,9 +1104,34 @@ fn definition_units_draw_placeholders_and_working_binding_numbers() -> Result<()
         .collect();
     assert_eq!(numbers, vec![Some("1"), Some("2")]);
     assert_eq!(drawn.pins[0].end, [-5.0, 0.0]);
-    // The demo component sets no default, so the shown field reads its
-    // name, once, in the slot.
+    // Nor is the name stacked below the unit as if it were a value
+    // (BUG-S5-07).
     assert!(drawn.fields.is_empty());
+
+    // With a default the slot shows that default, the value an instance
+    // placed now would show.
+    let mut valued = component.clone();
+    let selection = valued
+        .fields
+        .first_mut()
+        .ok_or_else(|| Error::NotFound("field".into()))?;
+    selection.default = Some(crate::fields::FieldValue::Quantity {
+        si: super::support::dec(10_000.0),
+        display_unit: None,
+    });
+    let drawn = schematic::definition_unit(
+        library,
+        schematic::DefinitionUnit {
+            component: &valued,
+            ..view
+        },
+    )?;
+    let texts: Vec<&str> = drawn.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[1].contains("10") && texts[1] != "Resistance",
+        "{texts:?}"
+    );
 
     // Without a working binding numbers are hidden, never guessed; an
     // unknown unit is refused.
@@ -1464,4 +1492,38 @@ fn a_long_pin_number_stays_clear_of_the_body() {
         let (_, _, short) = pin.number_anchor(0.6);
         assert_eq!(short.h, HAlign::Center);
     }
+}
+
+/// Beta.2 QA BUG-S5-02: lengthening a pin kept its connection end and grew
+/// it inward over the body. The body end stays put in every direction;
+/// the connection end moves out.
+#[test]
+fn a_longer_pin_grows_away_from_the_body() -> Result<()> {
+    let nm = crate::units::Nm::new;
+    for direction in [
+        PinDirection::Right,
+        PinDirection::Left,
+        PinDirection::Up,
+        PinDirection::Down,
+    ] {
+        let mut pin = Pin::new(
+            TerminalId(1),
+            crate::units::PointNm {
+                x_nm: nm(-5_080_000)?,
+                y_nm: nm(2_540_000)?,
+            },
+            direction,
+            nm(2_540_000)?,
+        );
+        let body = pin.body_end();
+        pin.set_length_keeping_body(nm(5_080_000)?)?;
+        assert_eq!(pin.body_end(), body, "{direction:?}");
+        assert_eq!(pin.length_nm, nm(5_080_000)?);
+        // The connection end moved 2.54 mm away from the body.
+        let d = direction.vector();
+        let p = pin.position_mm();
+        let away = (body[0] - p[0]) * d[0] + (body[1] - p[1]) * d[1];
+        assert!((away - 5.08).abs() < 1e-9, "{direction:?}: {away}");
+    }
+    Ok(())
 }

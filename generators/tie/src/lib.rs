@@ -138,7 +138,7 @@ fn describe() -> Description {
     Description {
         abi: ABI,
         id: "tie".into(),
-        version: 2,
+        version: 3,
         title: "Net ties and jumpers".into(),
         licence: "MIT OR Apache-2.0".into(),
         deterministic: true,
@@ -379,6 +379,24 @@ impl Generator for TieGenerator {
         } else {
             Model::NoBody
         };
+        // The envelope bounds the package's body. A solder jumper's one body
+        // is its bead, which spans the joined lands' centres (`a` to `b`)
+        // across the bridge width; the host centres the envelope, so it
+        // reaches the farther end on both sides. Other forms have no body
+        // and keep the lands' extent.
+        let envelope = if key == "solder" {
+            [
+                (2 * a.abs().max(b.abs())).max(10_000),
+                neck.max(10_000),
+                height.max(10_000),
+            ]
+        } else {
+            [
+                ((count - 1) * pitch + length).max(10_000),
+                width.max(10_000),
+                height.max(10_000),
+            ]
+        };
         let name = match key {
             "kelvin" => "Kelvin tie",
             "solder" => "Solder jumper",
@@ -399,11 +417,7 @@ impl Generator for TieGenerator {
             }),
             package: Package {
                 geometry: PackageGeometry {
-                    envelope_nm: [
-                        ((count - 1) * pitch + length).max(10_000),
-                        width.max(10_000),
-                        height.max(10_000),
-                    ],
+                    envelope_nm: envelope,
                     seating_nm: 0,
                     leads,
                     pin1: keys.first().cloned().unwrap_or_default(),
@@ -516,6 +530,42 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn a_solder_jumpers_envelope_is_its_bead() -> Result<(), Vec<Problem>> {
+        // The open-jumper preset: 0.5 mm lands, 0.2 mm gap, so the land
+        // centres are ±0.35 mm and the bead (the one body) spans 0.7 mm by
+        // the 1 mm bridge width and 0.15 mm high. The lands' 1.2 mm extent is
+        // not a body, so it is not the envelope.
+        let mut r = request("solder", 2);
+        for (k, v) in [
+            ("pad_length", 500_000),
+            ("pad_width", 1_000_000),
+            ("gap", 200_000),
+            ("bridge_width", 1_000_000),
+            ("solder_height", 150_000),
+        ] {
+            r.params.insert(k.into(), ParamValue::Int(v));
+        }
+        let g = TieGenerator::generate(&r)?;
+        assert_eq!(
+            g.package.geometry.envelope_nm,
+            [700_000, 1_000_000, 150_000]
+        );
+        let Some(Model::PartFile { values, .. }) = &g.model else {
+            return Err(vec![problem("test.model", "form", "No bead.".into())]);
+        };
+        assert_eq!(values.get("length"), Some(&ParamValue::Int(700_000)));
+        assert_eq!(values.get("shift"), Some(&ParamValue::Int(0)));
+        // Three lands joined 1–2 (pitch 0.85 mm here): the bead spans
+        // −0.85…0 mm, so the centred envelope reaches ±0.85 mm.
+        let g = TieGenerator::generate(&request("solder", 3))?;
+        assert_eq!(
+            g.package.geometry.envelope_nm,
+            [1_700_000, 150_000, 100_000]
+        );
+        Ok(())
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_defaults_and_every_preset_generate() -> Result<(), Vec<Problem>> {

@@ -1621,6 +1621,11 @@ struct ShownField {
     lineage: DefinitionId,
     text: String,
     shown: bool,
+    /// `text` is the field's name standing in for a missing value (the
+    /// Component editor's placeholder): drawn only where the symbol places
+    /// the field itself, never stacked below the unit as if it were a
+    /// value.
+    placeholder: bool,
 }
 
 /// How a unit's text placeholders resolve.
@@ -1932,7 +1937,11 @@ fn draw(
         .unwrap_or_else(|| Bounds::point(t.translate));
     let mut y = below.min[1] - FIELD_GAP_MM;
     for field in &r.fields {
-        if !field.shown || field.text.is_empty() || drawn_fields.contains(&field.lineage) {
+        if !field.shown
+            || field.placeholder
+            || field.text.is_empty()
+            || drawn_fields.contains(&field.lineage)
+        {
             continue;
         }
         placed.fields.push(PlacedText {
@@ -1988,6 +1997,7 @@ pub fn placed_unit_in(
             lineage: f.field.id,
             text: f.text.unwrap_or_default(),
             shown: f.show_on_symbol,
+            placeholder: false,
         })
         .collect();
     let resolution = Resolution {
@@ -2085,6 +2095,10 @@ pub fn placed_unit_in(
     Ok(placed)
 }
 
+/// What a definition's value slot reads while no field gives a value: one
+/// fixed placeholder, never a field's name (Beta.2 QA BUG-S5-01).
+pub const VALUE_PLACEHOLDER: &str = "Value";
+
 /// A unit of a definition being authored, as the Component editor shows it.
 #[derive(Clone, Copy)]
 pub struct DefinitionUnit<'a> {
@@ -2110,25 +2124,30 @@ pub fn definition_unit(library: &Library, d: DefinitionUnit<'_>) -> Result<Place
     if d.symbol.units.len() > 1 {
         designator.push_str(&unit.label);
     }
-    // A field shows its default, or its name when it has none.
-    let fields: Vec<ShownField> = instances::default_fields(library, d.component)?
+    let defaults = instances::default_fields(library, d.component)?;
+    // No instance yet: the value slot shows what an instance placed now
+    // would show, from the fields' defaults ([`instances::value_of`]); a
+    // field without a default adds nothing, never its name. With no value
+    // at all the slot reads [`VALUE_PLACEHOLDER`], so the author still sees
+    // (and picks) where the value goes.
+    let value = instances::value_of(Some(d.component), &defaults)
+        .or_else(|| Some(VALUE_PLACEHOLDER.to_owned()));
+    // A field the symbol places itself shows its default, or its name as
+    // the author's placeholder when it has none; a placeholder is not
+    // stacked below the unit as a value would be.
+    let fields: Vec<ShownField> = defaults
         .into_iter()
         .map(|f| ShownField {
             lineage: f.field.id,
+            placeholder: f.text.is_none(),
             text: f.text.unwrap_or(f.label),
             shown: f.show_on_symbol,
         })
         .collect();
-    // No instance yet: the value slot shows the shown fields' placeholders.
-    let shown: Vec<&str> = fields
-        .iter()
-        .filter(|f| f.shown && !f.text.trim().is_empty())
-        .map(|f| f.text.as_str())
-        .collect();
     let resolution = Resolution {
         designator,
         component_name: d.component_name,
-        value: (!shown.is_empty()).then(|| shown.join(" ")),
+        value,
         fields,
         mpn: None,
         physical: d.physical,
