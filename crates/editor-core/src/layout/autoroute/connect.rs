@@ -292,9 +292,13 @@ fn net_plane_covers_point(project: &Project, net: Id, layer: CopperLayer, pt: Po
 pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
     let mut planes = BTreeSet::new();
     let layers = project.stackup.layers();
+    let mut has_inner_plane = false;
     for (i, &l) in layers.iter().enumerate() {
         if project.stackup.copper.get(i).is_some_and(|c| c.plane) {
             planes.insert(l);
+            if matches!(l, CopperLayer::Inner(_)) {
+                has_inner_plane = true;
+            }
         }
     }
     let mut outer_pours: BTreeSet<CopperLayer> = BTreeSet::new();
@@ -302,17 +306,19 @@ pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLa
         if is_plane_fill(project, fill) && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
             if matches!(fill.layer, CopperLayer::Inner(_)) {
                 planes.insert(fill.layer);
+                has_inner_plane = true;
             } else {
                 outer_pours.insert(fill.layer);
             }
         }
     }
-    // A pour on one outer layer biases signals to the other. When both outer
-    // layers carry pours the penalty applies equally and only distorts layer
-    // choice against inner layers, so it is dropped.
+    // On 2-layer boards (no inner planes), a pour on one outer layer acts as
+    // the board's sole reference plane and biases signals to the other outer
+    // layer. On 4+ layer boards where dedicated inner planes already exist, or
+    // when both outer layers carry pours, do not penalize outer routing layers.
     let both_outer =
         outer_pours.contains(&CopperLayer::Top) && outer_pours.contains(&CopperLayer::Bottom);
-    if !both_outer {
+    if !has_inner_plane && !both_outer {
         planes.extend(outer_pours);
     }
     planes
@@ -816,7 +822,7 @@ fn pad_reaches_any_layer(
 
 /// Whether `pad_a` and `pad_b` both reach the same own-net plane fill on a
 /// layer in `target_layers` (so a refill will join them without extra routing).
-fn pads_share_own_plane_fill(
+pub(crate) fn pads_share_own_plane_fill(
     project: &Project,
     graph: &CopperGraph,
     pad_a: &WorldPad,
@@ -863,6 +869,32 @@ pub(crate) fn fanout_specific_pads_to_plane(
     smd_pads: &[WorldPad],
     target_planes: &[CopperLayer],
     mode: RouteMode,
+) -> (usize, f64, Vec<CopperLayer>) {
+    let is_two_layer = work.stackup.layers().len() <= 2;
+    let share_radius = if is_two_layer { 2.8 } else { 1.5 };
+    fanout_specific_pads_to_plane_with_share_radius(
+        work,
+        net,
+        width,
+        smd_pads,
+        target_planes,
+        mode,
+        share_radius,
+    )
+}
+
+/// Like [`fanout_specific_pads_to_plane`] with an explicit via-sharing radius
+/// (e.g. wider in post-route Stage 5b stranded-pad stitching once all signals
+/// are already routed, while staying strictly below the 3.5 mm short-stitch
+/// inductance bound).
+pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
+    work: &mut Project,
+    net: Id,
+    width: f64,
+    smd_pads: &[WorldPad],
+    target_planes: &[CopperLayer],
+    mode: RouteMode,
+    share_radius: f64,
 ) -> (usize, f64, Vec<CopperLayer>) {
     if target_planes.is_empty() || smd_pads.is_empty() {
         return (0, 0.0, Vec::new());
@@ -926,8 +958,7 @@ pub(crate) fn fanout_specific_pads_to_plane(
         // 0-via, 0-shove trace on `pad_layer` to an existing same-net via or
         // through-hole pad that already reaches `pad_planes` (avoids drilling
         // redundant adjacent ground/power fanout vias).
-        let is_two_layer = work.stackup.layers().len() <= 2;
-        let share_radius = if is_two_layer { 2.8 } else { 1.5 };
+        let max_share_len = (share_radius * 1.35).min(3.35);
         let stack_layers = work.stackup.layers();
         let mut anchors: Vec<(f64, Point)> = Vec::new();
         for v in &work.vias {
@@ -995,7 +1026,7 @@ pub(crate) fn fanout_specific_pads_to_plane(
                         let plan = router::plan(work, &share_index, &step_req);
                         if plan.reached
                             && !plan.edits.add.is_empty()
-                            && edits_length(&plan.edits, net) <= share_radius * 1.35
+                            && edits_length(&plan.edits, net) <= max_share_len
                         {
                             let len = edits_length(&plan.edits, net);
                             let mut probe = work.clone();

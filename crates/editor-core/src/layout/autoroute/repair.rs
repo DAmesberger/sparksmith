@@ -10,7 +10,8 @@
 //! budgets derived from `RoutingProfile`.
 use super::connect::{
     SingleOutcome, adds_drc_defect, connect_pad_pair_cached, drc_defect_counts,
-    fanout_smd_pads_to_plane, net_constraints, own_plane_layers, plane_layers_for,
+    fanout_smd_pads_to_plane, fine_pitch_pad_width_cap, net_constraints, own_plane_layers,
+    plane_layers_for,
 };
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::global::AutorouteBrief;
@@ -547,7 +548,10 @@ fn extract_window(
             continue;
         };
         let class = layout::net_class(project, nid);
-        let width_mm = project.rules.track_width(class).value;
+        let base_width = project.rules.track_width(class).value;
+        let min_width = project.rules.track_width_min(class).value;
+        let width_mm =
+            fine_pitch_pad_width_cap(project, nid, &pad_a, &pad_b, base_width, min_width);
         window_nets.push(WindowNet {
             net: nid,
             name: project.net_name(nid).to_owned(),
