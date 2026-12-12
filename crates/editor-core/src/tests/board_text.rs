@@ -329,3 +329,88 @@ fn a_file_with_board_texts_the_commands_refuse_is_refused_when_opened() -> Falli
     }
     Ok(())
 }
+
+/// Beta.2 QA BUG-S3-14: board text over a pad and board text off the board
+/// edge raise live board findings (the Issues panel's), not only at
+/// production. Text centred on a top surface pad of a placed part is
+/// `board.silk_over_pad`, naming the text and the pad's part; the
+/// production report keeps its one waivable `fabrication.silk_over_pad`
+/// for it and does not list the board finding a second time. Moved onto
+/// the left edge it is `board.legend_outside` instead.
+#[test]
+fn board_text_over_a_pad_or_off_the_board_is_a_live_board_finding() -> Fallible {
+    let mut engine = Engine::showcase()?;
+    let pad = layout::placed_pads(engine.project())
+        .into_iter()
+        .find(|p| {
+            !p.pad.kind.through_hole()
+                && p.layer == Layer::Top
+                && p.mask_expansion(engine.project().rules.effective().mask.expansion)
+                    .is_some()
+        })
+        .ok_or("the showcase has a top surface pad")?;
+    let part = pad.instance;
+    let id = add(&mut engine, spec("HH", pad.center(), 1.0, Layer::Top)?)?;
+    let findings = layout::checks(engine.project(), engine.check_settings());
+    let over: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code == "board.silk_over_pad")
+        .filter(|f| f.objects.contains(&ObjectRef::BoardText { id }))
+        .collect();
+    assert_eq!(over.len(), 1, "{findings:#?}");
+    assert_eq!(
+        over[0].objects,
+        [
+            ObjectRef::BoardText { id },
+            ObjectRef::Instance { id: part }
+        ]
+    );
+    assert!(
+        over[0].message.starts_with("Board text HH lies over ")
+            && over[0].message.contains(" pad ")
+            && over[0].message.contains("top side"),
+        "{}",
+        over[0].message
+    );
+    let report = preflight::report(
+        engine.project(),
+        engine.drafts(),
+        None,
+        engine.check_settings(),
+    )?;
+    let ours = |code: &str| {
+        report
+            .items
+            .iter()
+            .filter(|i| i.code == code && i.objects.contains(&ObjectRef::BoardText { id }))
+            .count()
+    };
+    assert_eq!(ours("fabrication.silk_over_pad"), 1, "{:#?}", report.items);
+    assert_eq!(ours("board.silk_over_pad"), 0, "{:#?}", report.items);
+
+    // Centred on the left edge: half of it runs off the board.
+    let text = engine.project().board_text(id).cloned().ok_or("no text")?;
+    let at = middle(&engine);
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::EditText {
+            text: Box::new(BoardText {
+                position: PointNm::from_mm_f64_rounded([0.0, at[1]])?,
+                ..text
+            }),
+        }),
+    )?;
+    let findings = layout::checks(engine.project(), engine.check_settings());
+    let outside: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code == "board.legend_outside")
+        .filter(|f| f.objects.contains(&ObjectRef::BoardText { id }))
+        .collect();
+    assert_eq!(outside.len(), 1, "{findings:#?}");
+    assert_eq!(outside[0].objects, [ObjectRef::BoardText { id }]);
+    assert_eq!(
+        outside[0].message,
+        "Board text HH runs outside the board; the fabricator trims it"
+    );
+    Ok(())
+}

@@ -637,6 +637,17 @@ pub fn layer_accent(layer: CopperLayer) -> Color32 {
     crate::palette::board().copper_layer(layer)
 }
 
+/// Accent for a corridor drawn over Layout's copper (the `Plan: Corridors`
+/// reference): the layer's copper hue turned half way round in OKLCH, at a
+/// lightness that reads on the canvas. [`layer_accent`] there is the very
+/// colour of the copper and pours under it, which hid every corridor
+/// (Beta.2 QA BUG-S3-07).
+pub fn reference_corridor_accent(layer: CopperLayer, dark: bool) -> Color32 {
+    let hue = oklab_hue(layer_accent(layer)) + std::f64::consts::PI;
+    let lightness = if dark { 0.82 } else { 0.48 };
+    oklch_to_color32(lightness, 0.16, hue)
+}
+
 // ---------------------------------------------------------------------------
 // OKLab / OKLCH & Machado et al. (2009) CVD colour math
 // ---------------------------------------------------------------------------

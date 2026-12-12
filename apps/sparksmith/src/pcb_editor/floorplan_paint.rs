@@ -12,7 +12,7 @@ use super::dimensions::Surface;
 use super::floorplan_colors::{
     AREA_FILL_ALPHA, AreaPalette, FloorplanColorMode, PEEL_FILL_ALPHA, area_lightness_steps,
     area_palette_for_area, format_area_title, function_spec, hatch_angle_deg,
-    is_keep_clear_function, layer_accent,
+    is_keep_clear_function, layer_accent, reference_corridor_accent,
 };
 use super::hold_mark::{self, Hold};
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, epaint::Vertex, pos2, vec2};
@@ -742,7 +742,8 @@ pub fn paint_floorplan_layer_labels(
                     .proposal_preview
                     .is_some_and(|p| p.removed.contains(&corridor.id));
                 let is_hot = ctx.selected == Some(corridor.id) || ctx.hovered == Some(corridor.id);
-                if (corridor.fast_lane || is_hot) && !is_removed {
+                let reference = ctx.render_style == FloorplanRenderStyle::ReferenceCorridors;
+                if (corridor.fast_lane || is_hot || reference) && !is_removed {
                     paint_corridor_label(project, ctx, layer, corridor, bounds, placed_rects, &t);
                 }
             }
@@ -1765,6 +1766,8 @@ fn corridor_accent(
         } else {
             Color32::from_rgb(20, 134, 152)
         }
+    } else if ctx.render_style == FloorplanRenderStyle::ReferenceCorridors {
+        reference_corridor_accent(layer, theme::is_dark())
     } else {
         layer_accent(layer)
     }
@@ -1819,6 +1822,23 @@ fn paint_corridor_lines(
     } else {
         accent
     };
+
+    // Over Layout's copper the underlay ribbon is hidden by pours, so the
+    // reference shows the planned width as two dashed rails above it.
+    if ctx.render_style == FloorplanRenderStyle::ReferenceCorridors
+        && !corridor.fast_lane
+        && !is_removed
+    {
+        let (left_edge, right_edge) = offset_polyline_edges(&spine_mm, width_mm * 0.5);
+        let edge_stroke = Stroke::new(1.0, with_alpha(line_color, 170));
+        for side in [&left_edge, &right_edge] {
+            let pts: Vec<Pos2> = side.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+            if pts.len() >= 2 {
+                ctx.painter
+                    .extend(Shape::dashed_line(&pts, edge_stroke, 3.0, 3.0));
+            }
+        }
+    }
 
     // Fast lane distinct double-edge border along both sides of the ribbon.
     if corridor.fast_lane && !is_removed && !ghost {

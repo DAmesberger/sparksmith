@@ -431,6 +431,84 @@ fn format_area_uses(uses: &[AreaUse]) -> String {
     }
 }
 
+/// The selected area's assigned blocks and parts, each with Remove, and an
+/// Assign block / Assign part choice of the ones not yet assigned to it
+/// (Beta.2 QA BUG-S3-06). Returns the area's new members when one is
+/// assigned or removed: one `plan.area_edit` and one undo step, which Rough
+/// place and Place parts then honour.
+fn area_members_rows(ui: &mut Ui, project: &Project, members: &AreaMembers) -> Option<AreaMembers> {
+    let mut changed: Option<AreaMembers> = None;
+    for &block in &members.blocks {
+        let name = project.block(block).map_or_else(
+            || format!("Block #{block}"),
+            |b| format!("Block {}", b.name),
+        );
+        if kit::summary_row(ui, &name, Some("Remove")) {
+            let mut next = members.clone();
+            next.blocks.retain(|b| *b != block);
+            changed = Some(next);
+        }
+    }
+    for &part in &members.parts {
+        let name = project
+            .instance(part)
+            .map_or_else(|| format!("Part #{part}"), |i| i.designator.clone());
+        if kit::summary_row(ui, &name, Some("Remove")) {
+            let mut next = members.clone();
+            next.parts.retain(|p| *p != part);
+            changed = Some(next);
+        }
+    }
+    let blocks: Vec<(Option<Id>, String)> = std::iter::once((None, "Choose a block".to_owned()))
+        .chain(
+            project
+                .blocks
+                .iter()
+                .filter(|b| !members.blocks.contains(&b.id))
+                .map(|b| (Some(b.id), b.name.clone())),
+        )
+        .collect();
+    if blocks.len() > 1 {
+        let mut chosen: Option<Id> = None;
+        if kit::choice_row(ui, "Assign block", &mut chosen, &blocks)
+            && let Some(block) = chosen
+        {
+            let mut next = members.clone();
+            next.blocks.push(block);
+            changed = Some(next);
+        }
+    }
+    let mut instances: Vec<_> = project
+        .instances
+        .iter()
+        .filter(|i| !members.parts.contains(&i.id))
+        .collect();
+    instances.sort_by(|a, b| a.designator.cmp(&b.designator));
+    let parts: Vec<(Option<Id>, String)> = std::iter::once((None, "Choose a part".to_owned()))
+        .chain(instances.iter().map(|i| (Some(i.id), i.designator.clone())))
+        .collect();
+    if parts.len() > 1 {
+        let mut chosen: Option<Id> = None;
+        if kit::choice_row(ui, "Assign part", &mut chosen, &parts)
+            && let Some(part) = chosen
+        {
+            let mut next = members.clone();
+            next.parts.push(part);
+            changed = Some(next);
+        }
+    }
+    changed
+}
+
+/// Whether any floorplan area has parts or blocks assigned to it.
+fn has_area_members(project: &Project) -> bool {
+    project.floorplan.layers.iter().any(|lm| {
+        lm.areas
+            .iter()
+            .any(|a| !a.members.parts.is_empty() || !a.members.blocks.is_empty())
+    })
+}
+
 fn format_voltage(voltage_mv: Option<i64>) -> String {
     match voltage_mv {
         None => "Unknown".into(),
@@ -1615,6 +1693,10 @@ impl PcbEditor {
                     .on_hover_text(
                         "Place unplaced parts roughly according to floorplan areas and intents",
                     )
+                    .on_disabled_hover_text(
+                        "Every part is placed; rough place works on unplaced parts. Assign \
+                         placed parts to an area and use Place parts",
+                    )
                     .clicked()
                 {
                     op = Some(Operation::Plan(PlanCommand::RoughPlace {
@@ -1623,15 +1705,23 @@ impl PcbEditor {
                     }));
                 }
 
+                // Parts and blocks assigned to an area count as planned
+                // (Beta.2 QA BUG-S3-06), as rough positions and intents do.
                 let can_place = !project.floorplan.rough_positions.is_empty()
-                    || !project.floorplan.intents.is_empty();
+                    || !project.floorplan.intents.is_empty()
+                    || has_area_members(project);
                 if ui_kit::button(ui, "Place parts", Button::Enabled(can_place))
                     .on_hover_text(
-                        "Legalize rough positions and placement intents in one undo step",
+                        "Place parts at their rough positions and intents, and move unlocked \
+                         parts assigned to an area into it, in one undo step",
                     )
                     .clicked()
                 {
-                    match plan_legal_placement(project, &PlaceRequest::default()) {
+                    let request = PlaceRequest {
+                        relocate_unlocked: true,
+                        ..PlaceRequest::default()
+                    };
+                    match plan_legal_placement(project, &request) {
                         Ok(plan) if plan.operations.is_empty() => {
                             kit::toast::post(
                                 ui.ctx(),
@@ -2121,6 +2211,19 @@ impl PcbEditor {
                     }
                     if let Some(r) = &area.rationale {
                         render_rationale_block(ui, project, r, &mut jump_net, &mut jump_elem);
+                    }
+                    if let Some(members) = area_members_rows(ui, project, &area.members) {
+                        op = Some(Operation::Plan(PlanCommand::AreaEdit {
+                            layer,
+                            area: id,
+                            name: None,
+                            uses: None,
+                            function: None,
+                            members: Some(members),
+                            pour_net: None,
+                            purpose: None,
+                            rationale: None,
+                        }));
                     }
                 }
                 FloorplanSelection::Edge { layer, id } => {

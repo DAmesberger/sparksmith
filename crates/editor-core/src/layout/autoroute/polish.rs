@@ -3072,6 +3072,7 @@ fn gloss_skips(check: layout::BoardCheck) -> bool {
             | C::Fiducials
             | C::MaskWeb
             | C::ViaFills
+            | C::Legend
     )
 }
 

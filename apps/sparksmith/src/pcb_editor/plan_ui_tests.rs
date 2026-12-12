@@ -1323,3 +1323,198 @@ fn floorplan_corners_and_edges_are_named_by_their_areas() -> TestResult {
     assert!(!corner.contains('#'));
     Ok(())
 }
+
+/// Beta.2 QA BUG-S3-06: a part and a block are assigned to a selected
+/// floorplan area from the Plan card's Selected section (Assign part /
+/// Assign block), each as one `plan.area_edit` and one undo step; the
+/// assigned rows offer Remove; and an assignment alone (every part placed,
+/// no rough positions or intents) enables Place parts.
+#[test]
+fn plan_card_assigns_a_part_and_a_block_to_the_selected_area() -> TestResult {
+    use super::plan_card::FloorplanSelection;
+    use sparksmith_core::instances::blocks::BlockCommand;
+    let fx = floorplan_engine()?;
+    let mut engine = fx.engine;
+    // A block of the first two placed parts.
+    let members: Vec<Id> = engine
+        .project()
+        .placements
+        .iter()
+        .take(2)
+        .map(|p| p.instance)
+        .collect();
+    assert_eq!(members.len(), 2, "the demo places parts");
+    engine.apply(
+        engine.revision(),
+        Operation::Block(BlockCommand::Add {
+            parts: members.clone(),
+            name: Some("Front end".into()),
+        }),
+    )?;
+    let block = engine
+        .project()
+        .blocks
+        .first()
+        .map(|b| b.id)
+        .ok_or("block created")?;
+    assert!(engine.project().floorplan.intents.is_empty());
+    assert!(engine.project().floorplan.rough_positions.is_empty());
+
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = framed_editor(&engine);
+    editor.set_mode(PcbMode::Floorplan);
+    editor.set_floorplan_selection(Some(FloorplanSelection::Area {
+        layer: CopperLayer::Top,
+        id: fx.left_id,
+    }));
+    // Place parts is disabled while nothing is planned.
+    let (none, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Place parts")?;
+    assert!(none.is_none());
+    assert!(editor.take_floorplan_batch().is_none());
+
+    // Assign a part: open the choice, pick the first designator.
+    let mut designators: Vec<(String, Id)> = engine
+        .project()
+        .instances
+        .iter()
+        .map(|i| (i.designator.clone(), i.id))
+        .collect();
+    designators.sort();
+    let (designator, part) = designators.first().cloned().ok_or("parts")?;
+    let (open, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Choose a part")?;
+    assert!(open.is_none());
+    let (assign, _) = click_plan_card_button(&ctx, &mut editor, &engine, &designator)?;
+    let Some(Operation::Plan(PlanCommand::AreaEdit {
+        area,
+        members: Some(m),
+        ..
+    })) = &assign
+    else {
+        return Err(format!("expected plan.area_edit with members, got {assign:?}").into());
+    };
+    assert_eq!(*area, fx.left_id);
+    assert_eq!(m.parts, [part]);
+    let rev = engine.revision();
+    engine.apply(rev, assign.ok_or("assign op")?)?;
+    assert_eq!(engine.revision(), rev + 1);
+
+    // Assign the block the same way.
+    let (open, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Choose a block")?;
+    assert!(open.is_none());
+    let (assign, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Front end")?;
+    engine.apply(engine.revision(), assign.ok_or("assign block op")?)?;
+    let area = engine
+        .project()
+        .floorplan
+        .layer(CopperLayer::Top)
+        .and_then(|lm| lm.area(fx.left_id))
+        .cloned()
+        .ok_or("area")?;
+    assert_eq!(area.members.parts, [part]);
+    assert_eq!(area.members.blocks, [block]);
+
+    // The assignment alone enables Place parts: it moves the assigned,
+    // unlocked parts into the area as one step (or a batch of moves).
+    let (place, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Place parts")?;
+    assert!(
+        place.is_some() || editor.take_floorplan_batch().is_some(),
+        "Place parts should act on the assigned parts"
+    );
+
+    // Remove takes the part out again, one step.
+    let (remove, _) = click_plan_card_button(&ctx, &mut editor, &engine, "Remove")?;
+    let Some(Operation::Plan(PlanCommand::AreaEdit {
+        members: Some(m), ..
+    })) = &remove
+    else {
+        return Err(format!("expected plan.area_edit from Remove, got {remove:?}").into());
+    };
+    assert_eq!(m.blocks.len() + m.parts.len(), 1);
+    engine.apply(engine.revision(), remove.ok_or("remove op")?)?;
+    engine.undo()?;
+    engine.undo()?;
+    engine.undo()?;
+    let area = engine
+        .project()
+        .floorplan
+        .layer(CopperLayer::Top)
+        .and_then(|lm| lm.area(fx.left_id))
+        .cloned()
+        .ok_or("area")?;
+    assert!(area.members.is_empty());
+    Ok(())
+}
+
+/// Every line segment colour painted in `out`, nested shapes included.
+fn segment_colours(out: &egui::FullOutput) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, into: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, into)),
+            egui::Shape::LineSegment { stroke, .. } => into.push(stroke.color),
+            _ => {}
+        }
+    }
+    let mut colours = Vec::new();
+    for clipped in &out.shapes {
+        walk(&clipped.shape, &mut colours);
+    }
+    colours
+}
+
+/// Beta.2 QA BUG-S3-07: Layout's `Plan: Corridors` overlay draws the
+/// corridors. They used to be painted in the layer's copper colour, the
+/// very colour of the copper and pours under them, so none showed. Now the
+/// corridor's dashed spine and width rails are drawn in a contrasting
+/// accent, with its label, in Corridors mode, and not in Outlines mode.
+#[test]
+fn layout_plan_corridors_overlay_draws_corridors_in_a_colour_unlike_copper() -> TestResult {
+    use super::floorplan_colors::{layer_accent, reference_corridor_accent};
+    use super::plan_card::LayoutPlanOverlay;
+    let fx = floorplan_engine()?;
+    let engine = fx.engine;
+    let ctx = egui::Context::default();
+    fonts::setup_bundled_fonts(&ctx);
+    let mut editor = framed_editor(&engine);
+    assert_eq!(editor.mode, PcbMode::Layout);
+    let accent = reference_corridor_accent(CopperLayer::Top, sparksmith_ui::theme::is_dark());
+    let copper = layer_accent(CopperLayer::Top);
+    let gap: i32 = [
+        (accent.r(), copper.r()),
+        (accent.g(), copper.g()),
+        (accent.b(), copper.b()),
+    ]
+    .iter()
+    .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+    .sum();
+    assert!(
+        gap > 120,
+        "accent {accent:?} too close to copper {copper:?}"
+    );
+
+    let run = |editor: &mut PcbEditor| -> (Vec<egui::Color32>, Vec<String>) {
+        let (_, out, _) = canvas_step(&ctx, editor, &engine, vec![]);
+        let texts = crate::kit::text::tests::painted(&out)
+            .into_iter()
+            .map(|(t, ..)| t)
+            .collect();
+        (segment_colours(&out), texts)
+    };
+    editor.cycle_layout_plan_overlay();
+    assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Outlines);
+    let (outlines, outline_texts) = run(&mut editor);
+    assert!(!outlines.contains(&accent));
+    assert!(!outline_texts.iter().any(|t| t.contains("SPI bus")));
+
+    editor.cycle_layout_plan_overlay();
+    assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Corridors);
+    let (corridors, corridor_texts) = run(&mut editor);
+    let drawn = corridors.iter().filter(|c| **c == accent).count();
+    // Dashes of the spine, both rails and the arrowhead.
+    assert!(drawn >= 6, "corridor segments in the accent: {drawn}");
+    assert!(
+        corridor_texts.iter().any(|t| t.contains("SPI bus")),
+        "corridor label; painted {corridor_texts:?}"
+    );
+    Ok(())
+}

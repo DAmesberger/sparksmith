@@ -41,6 +41,7 @@ pub mod fill;
 pub mod grid;
 pub mod impedance;
 pub mod legend;
+pub mod legend_check;
 pub mod length;
 pub mod limits;
 pub mod mask_colour;
@@ -2074,10 +2075,13 @@ pub enum BoardCheck {
     ViaFills,
     /// Vias and layers a net class does not allow ([`via_class`]).
     ViaClass,
+    /// Legend over pad openings and legend text off the board
+    /// ([`legend_check`]).
+    Legend,
 }
 
 impl BoardCheck {
-    pub const ALL: [BoardCheck; 19] = [
+    pub const ALL: [BoardCheck; 20] = [
         Self::Unplaced,
         Self::Clearance,
         Self::Connectivity,
@@ -2097,6 +2101,7 @@ impl BoardCheck {
         Self::MaskWeb,
         Self::ViaFills,
         Self::ViaClass,
+        Self::Legend,
     ];
 
     /// Whether the family reads the board's tracks or vias. A change to
@@ -2122,7 +2127,8 @@ impl BoardCheck {
             | Self::Bodies
             | Self::MaskColour
             | Self::ProfileFit
-            | Self::MaskWeb => false,
+            | Self::MaskWeb
+            | Self::Legend => false,
         }
     }
 
@@ -2182,6 +2188,7 @@ impl BoardCheck {
             Self::MaskWeb => mask_web::findings(project),
             Self::ViaFills => via_fill::findings(project),
             Self::ViaClass => via_class::findings(project),
+            Self::Legend => legend_check::findings(project),
         };
         (findings, false)
     }
