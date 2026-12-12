@@ -978,7 +978,7 @@ fn feature_for_command(id: &str) -> &'static str {
 
         "project.sync" | "part.publish-hub" => "hub-sync-and-part-publishing",
 
-        "assistant.toggle" | "app.connect-assistants" => "ai-assistant-and-mcp",
+        "assistant.toggle" | "app.connect-assistants" | "app.ai-mode" => "ai-assistant-and-mcp",
 
         "app.settings" | "app.help" | "help.back" | "help.forward" | "app.check-updates" => {
             "settings-units-and-updates"

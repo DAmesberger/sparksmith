@@ -1080,3 +1080,23 @@ fn byo_models_show_usd_estimate_and_sparksmith_account_never_does() -> Fallible 
     );
     Ok(())
 }
+
+/// Beta.2 QA BUG-S1-14: the header's dock button drew the "display"
+/// sliders glyph (the one Layers and view uses), so it read as settings
+/// while it moved the column. Its icon now shows the side it docks to, and
+/// that icon is a real master, not the placeholder.
+#[test]
+fn the_dock_button_shows_the_side_it_docks_to() {
+    use crate::assistant::{Dock, dock_button};
+    for (dock, to, icon) in [
+        (Dock::Right, Dock::Left, "dock_left"),
+        (Dock::Left, Dock::Right, "dock_right"),
+    ] {
+        let (other, shown, _) = dock_button(dock);
+        assert_eq!((other, shown), (to, icon));
+        assert_ne!(shown, "display", "the sliders glyph means settings");
+        let resolved = sparksmith_ui::icon_svg::resolve(shown);
+        assert!(!resolved.placeholder, "{shown} has no master");
+        assert_eq!(resolved.master, icon);
+    }
+}

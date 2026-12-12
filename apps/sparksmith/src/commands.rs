@@ -511,6 +511,9 @@ pub enum AppCommand {
     ToggleAssistant,
     /// The Connect AI assistants window (live MCP).
     ConnectAssistants,
+    /// Settings › AI mode: the Sparksmith account's privacy routing
+    /// (EU Sovereign, EU Hybrid, Frontier).
+    AiMode,
     /// Help › Check for updates…: check now and show the Update window.
     CheckUpdates,
     Workspace(Workspace),
@@ -701,6 +704,7 @@ impl Command {
                 A::Settings => "panel/settings",
                 A::ToggleAssistant | A::ConnectAssistants => "panel/assistant",
                 A::CheckUpdates => "guide/updates",
+                A::AiMode => "guide/ai-setup",
                 A::Workspace(workspace) => workspace_page(workspace),
                 A::View3d(_) | A::ToggleFollowNet | A::ToggleRealistic | A::TogglePcb3d => {
                     "panel/model-3d"
@@ -1541,6 +1545,12 @@ fn defaults() -> Vec<Command> {
         )
         .icon("assistant")
         .keywords("mcp agent llm claude assistant ai live remote control"),
+        app("app.ai-mode", "AI mode (privacy)…", A::AiMode)
+            .icon("settings")
+            .keywords(
+                "privacy eu sovereign hybrid frontier data residency gdpr routing assistant ai \
+                 byok local",
+            ),
         app("app.check-updates", "Check for updates…", A::CheckUpdates)
             .icon("update")
             .keywords("update upgrade new version release download install"),

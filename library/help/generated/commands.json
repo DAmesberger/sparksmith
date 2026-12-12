@@ -1,5 +1,32 @@
 [
   {
+    "id": "command/app.ai-mode",
+    "title": "AI mode (privacy)…",
+    "summary": "AI mode (privacy) from any workspace.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "guide/ai-setup"
+    },
+    "keywords": [
+      "privacy",
+      "eu",
+      "sovereign",
+      "hybrid",
+      "frontier",
+      "data",
+      "residency",
+      "gdpr",
+      "routing",
+      "assistant",
+      "ai",
+      "byok",
+      "local"
+    ]
+  },
+  {
     "id": "command/app.check-updates",
     "title": "Check for updates…",
     "summary": "Check for updates from any workspace.",

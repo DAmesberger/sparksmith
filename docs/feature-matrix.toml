@@ -985,6 +985,7 @@ title = "Optional Local/BYOK/EU-Sovereign AI Assistant & Live MCP"
 workspace = "global"
 unique_differentiator = true
 commands = [
+    "app.ai-mode",
     "app.connect-assistants",
     "assistant.toggle",
 ]

@@ -799,11 +799,8 @@ impl Assistant {
                 if icon_button(ui, fold, "Fold the assistant").clicked() {
                     actions.push(Action::Fold(true));
                 }
-                let (other, tip) = match self.dock {
-                    Dock::Right => (Dock::Left, "Dock the assistant left"),
-                    Dock::Left => (Dock::Right, "Dock the assistant right"),
-                };
-                if icon_button(ui, "display", tip).clicked() {
+                let (other, icon, tip) = dock_button(self.dock);
+                if icon_button(ui, icon, tip).clicked() {
                     actions.push(Action::Dock(other));
                 }
                 // Compact Guided / Full Auto mode pill selector.
@@ -2465,6 +2462,16 @@ fn state_dot(ui: &mut Ui, state: &State) {
 }
 
 /// A square icon button with its accessible name and tooltip.
+/// The header's dock button for a column docked at `dock`: the side it
+/// moves to, its icon (a window with that side's panel filled, so it reads
+/// as "dock there", not as settings) and its name.
+pub(crate) fn dock_button(dock: Dock) -> (Dock, &'static str, &'static str) {
+    match dock {
+        Dock::Right => (Dock::Left, "dock_left", "Dock the assistant left"),
+        Dock::Left => (Dock::Right, "dock_right", "Dock the assistant right"),
+    }
+}
+
 fn icon_button(ui: &mut Ui, icon: &str, label: &str) -> egui::Response {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(

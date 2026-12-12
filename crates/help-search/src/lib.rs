@@ -29,6 +29,9 @@ const FUSION: f32 = 60.0;
 /// tuning questions nothing answers (0.29) and the least similar of those a
 /// topic does (0.40).
 const FITS: f32 = 0.35;
+/// With topics found by their words, how much less similar than the
+/// closest topic one found by meaning alone may be and still answer.
+const BESIDE_WORDS: f32 = 0.1;
 /// Topics offered when nothing fits.
 const NEAREST: usize = 3;
 /// The longest question read, in bytes (cut at a character).
@@ -134,6 +137,24 @@ impl Search {
         let close = meaning.first().is_some_and(|(_, cosine)| *cosine >= FITS);
         let matched = text.most_known && !text.topics.is_empty();
         let fits = close || matched || exact.is_some();
+        // A topic found by meaning alone answers only when it is close
+        // itself: once something fits, the far end of the meaning ranking
+        // (every topic has some similarity) is not an answer; and beside
+        // topics the words found, only when it is nearly as close as the
+        // closest. Beta.2 QA BUG-S1-13: "privacy" listed eleven "Show or
+        // hide …" commands (near "hide", 0.41) under the AI mode (0.56).
+        let found_by_text: std::collections::HashSet<usize> = text.topics.iter().copied().collect();
+        let closest = meaning.first().map_or(0.0, |(_, cosine)| *cosine);
+        let bar = if found_by_text.is_empty() {
+            FITS
+        } else {
+            FITS.max(closest - BESIDE_WORDS)
+        };
+        let far: std::collections::HashSet<usize> = meaning
+            .iter()
+            .filter(|(i, cosine)| *cosine < bar && !found_by_text.contains(i))
+            .map(|(i, _)| *i)
+            .collect();
         let by_meaning = meaning.iter().map(|(i, _)| *i);
         let mut scores: HashMap<usize, f32> = HashMap::new();
         for ranking in [text.topics, by_meaning.collect()] {
@@ -153,7 +174,7 @@ impl Search {
                 nearest: self.named(ranked.take(NEAREST.min(limit))),
             };
         }
-        let rest = ranked.filter(|i| Some(*i) != exact);
+        let rest = ranked.filter(|i| Some(*i) != exact && !far.contains(i));
         Found {
             hits: self.named(exact.into_iter().chain(rest).take(limit)),
             nearest: Vec::new(),
@@ -166,6 +187,29 @@ impl Search {
     pub fn closest(&self, question: &str) -> Option<f32> {
         let found = self.vectors.as_ref()?.ranked(question, 1, &|_| true);
         found.first().map(|(_, cosine)| *cosine)
+    }
+
+    /// The topics of `kinds` closest to `question` by meaning, with their
+    /// similarity, closest first (the measurement reads it).
+    #[doc(hidden)]
+    pub fn nearest_by_meaning(
+        &self,
+        question: &str,
+        kinds: &[HelpKind],
+        limit: usize,
+    ) -> Vec<(HelpId, f32)> {
+        let wanted = |i: usize| {
+            self.kind(i)
+                .is_some_and(|k| kinds.is_empty() || kinds.contains(&k))
+        };
+        let Some(vectors) = self.vectors.as_ref() else {
+            return Vec::new();
+        };
+        vectors
+            .ranked(question, limit, &wanted)
+            .into_iter()
+            .filter_map(|(i, cosine)| Some((self.ids.get(i)?.clone(), cosine)))
+            .collect()
     }
 
     fn kind(&self, i: usize) -> Option<HelpKind> {
