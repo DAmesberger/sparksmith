@@ -1,0 +1,579 @@
+1
+00:00:00,350 --> 00:00:04,657
+This is a real four-layer board, in real copper, in real time.
+
+2
+00:00:04,657 --> 00:00:08,965
+Every layer you see peeling away is a solid, built from the
+
+3
+00:00:08,965 --> 00:00:10,760
+same geometry as the Gerbers.
+
+4
+00:00:10,760 --> 00:00:11,837
+And that glow?
+
+5
+00:00:11,837 --> 00:00:16,144
+That's the voltage drop across the three-volt-three plane, solved live on the
+
+6
+00:00:16,144 --> 00:00:16,503
+GPU.
+
+7
+00:00:16,503 --> 00:00:18,298
+This is Sparksmith beta two.
+
+8
+00:00:18,298 --> 00:00:22,605
+It's free, it's open source, and it runs entirely on your machine.
+
+9
+00:00:22,605 --> 00:00:24,400
+Let me show you everything.
+
+10
+00:00:25,350 --> 00:00:29,466
+Sparksmith is one design with three views: Layout, Floorplan and 3D.
+
+11
+00:00:29,466 --> 00:00:33,582
+They share one selection, one properties card and one undo history.
+
+12
+00:00:33,582 --> 00:00:38,072
+Press D and you're in 3D, with the same part still selected.
+
+13
+00:00:38,072 --> 00:00:42,562
+Move it in 2D, and the 3D board follows instantly, because both
+
+14
+00:00:42,562 --> 00:00:44,807
+views draw the same board plan.
+
+15
+00:00:44,807 --> 00:00:49,297
+The exact model behind it is Solidcraft's, so the board you export
+
+16
+00:00:49,297 --> 00:00:53,413
+for your enclosure is the board you designed, not an approximation.
+
+17
+00:00:53,413 --> 00:00:57,903
+Copper has real thickness, holes are real holes, and selecting or orbiting
+
+18
+00:00:57,903 --> 00:00:59,400
+never rebuilds a thing.
+
+19
+00:01:00,350 --> 00:01:02,600
+Parts start in the generator gallery.
+
+20
+00:01:02,600 --> 00:01:07,100
+Type what you need, like QFN thirty-two, pick a preset taken from
+
+21
+00:01:07,100 --> 00:01:09,725
+the manufacturer's drawing, and adjust any value.
+
+22
+00:01:09,725 --> 00:01:12,350
+Every field is checked as you type.
+
+23
+00:01:12,350 --> 00:01:16,850
+Press Create, and you get the symbol, the footprint, the courtyard and
+
+24
+00:01:16,850 --> 00:01:20,225
+a photorealistic 3D model, all from the same numbers.
+
+25
+00:01:20,225 --> 00:01:24,725
+Twenty-six generators ship today, from chip passives, gull-wing and QFN packages to
+
+26
+00:01:24,725 --> 00:01:27,350
+USB-C receptacles, RJ45 jacks, crystals and electrolytics.
+
+27
+00:01:27,350 --> 00:01:31,850
+Each one runs as WebAssembly in a sandbox, with no file or
+
+28
+00:01:31,850 --> 00:01:35,600
+network access and a hard limit on work and memory.
+
+29
+00:01:35,600 --> 00:01:40,100
+And every time you open a project, its generated parts are rebuilt
+
+30
+00:01:40,100 --> 00:01:43,475
+and checked against what's stored, so nothing drifts silently.
+
+31
+00:01:45,350 --> 00:01:46,799
+Markings are first-class too.
+
+32
+00:01:46,799 --> 00:01:51,146
+Laser-etch the part number from a template, add a polarity dot, a
+
+33
+00:01:51,146 --> 00:01:55,493
+QR code with the designator, or your own SVG artwork with its
+
+34
+00:01:55,493 --> 00:01:55,855
+licence.
+
+35
+00:01:55,855 --> 00:02:00,202
+On a round body, the marking wraps around the cylinder by arc
+
+36
+00:02:00,202 --> 00:02:00,564
+length.
+
+37
+00:02:00,564 --> 00:02:04,186
+Markings are display-only, so they never leak into fabrication files.
+
+38
+00:02:04,186 --> 00:02:08,533
+And every body is checked against its footprint: a lead that lands
+
+39
+00:02:08,533 --> 00:02:12,880
+off its pad, or a pin-one mark over the wrong pad, shows
+
+40
+00:02:12,880 --> 00:02:16,864
+up as an issue before it shows up on your bench.
+
+41
+00:02:16,864 --> 00:02:19,400
+The command line checks a whole project.
+
+42
+00:02:20,350 --> 00:02:22,597
+Microcontrollers are where Sparksmith really shines.
+
+43
+00:02:22,597 --> 00:02:27,090
+Paste a pin table straight from the datasheet, map its columns, preview,
+
+44
+00:02:27,090 --> 00:02:27,839
+and apply.
+
+45
+00:02:27,839 --> 00:02:32,332
+Every imported row stays unreviewed until you confirm it, so a guessed
+
+46
+00:02:32,332 --> 00:02:34,953
+pin never slips into a published part.
+
+47
+00:02:34,953 --> 00:02:39,446
+Declare the peripherals, their roles and their mux codes once, in the
+
+48
+00:02:39,446 --> 00:02:39,820
+component.
+
+49
+00:02:39,820 --> 00:02:44,313
+Datasheet restrictions become pin rules: tiny sandboxed Rhai scripts that return ok,
+
+50
+00:02:44,313 --> 00:02:45,811
+forbid, require or warn.
+
+51
+00:02:45,811 --> 00:02:48,432
+Now, in the schematic, open Pin assignment.
+
+52
+00:02:48,432 --> 00:02:52,925
+Tick the peripherals you need, USART one and SPI one, and the
+
+53
+00:02:52,925 --> 00:02:54,797
+solver proposes a complete assignment.
+
+54
+00:02:54,797 --> 00:02:57,418
+Press Tab to step through ranked alternatives.
+
+55
+00:02:57,418 --> 00:03:01,911
+Each suggestion is checked against the rules, and the package view colours
+
+56
+00:03:01,911 --> 00:03:03,784
+every pad by its peripheral.
+
+57
+00:03:03,784 --> 00:03:06,405
+Apply, and it's a single undo step.
+
+58
+00:03:06,405 --> 00:03:09,400
+Nets and copper never move behind your back.
+
+59
+00:03:10,350 --> 00:03:14,615
+Blueprints capture a proven circuit, like a buck converter, as a smart,
+
+60
+00:03:14,615 --> 00:03:18,880
+parametric block: its parts, its placement, its copper pours and its datasheet
+
+61
+00:03:18,880 --> 00:03:21,013
+rules, all in one reusable piece.
+
+62
+00:03:21,013 --> 00:03:25,278
+Attach one to a schematic you drew by hand, and Sparksmith matches
+
+63
+00:03:25,278 --> 00:03:29,188
+its slots to your parts by netlist topology, not by names.
+
+64
+00:03:29,188 --> 00:03:33,453
+Change a parameter, say the output voltage, and the blueprint's Rhai formulas
+
+65
+00:03:33,453 --> 00:03:37,718
+re-check the design live against the datasheet, with the citation right there
+
+66
+00:03:37,718 --> 00:03:38,785
+in the finding.
+
+67
+00:03:38,785 --> 00:03:43,050
+It even suggests new values for the feedback resistors, snapped to the
+
+68
+00:03:43,050 --> 00:03:47,315
+E-series, but it only applies them when you press Apply Suggested Values.
+
+69
+00:03:47,315 --> 00:03:48,737
+Nothing changes without you.
+
+70
+00:03:48,737 --> 00:03:53,002
+On the board, the block moves as one: its parts, its placement
+
+71
+00:03:53,002 --> 00:03:54,068
+and its copper.
+
+72
+00:03:54,068 --> 00:03:58,334
+Pull it from one board into the next, and it's checked the
+
+73
+00:03:58,334 --> 00:03:59,400
+same way there.
+
+74
+00:04:00,350 --> 00:04:02,975
+The board outline is a parametric sketch.
+
+75
+00:04:02,975 --> 00:04:07,475
+Drag a dimension, and the outline, the mounting holes it holds and
+
+76
+00:04:07,475 --> 00:04:08,975
+the copper fills follow.
+
+77
+00:04:08,975 --> 00:04:11,600
+Round a corner or cut a slot.
+
+78
+00:04:11,600 --> 00:04:13,475
+Then plan before you place.
+
+79
+00:04:13,475 --> 00:04:17,975
+In the Floorplan view, divide the board into colour-coded areas for power,
+
+80
+00:04:17,975 --> 00:04:22,100
+the MCU and USB, and draw routing corridors for your buses.
+
+81
+00:04:22,100 --> 00:04:26,600
+Sparksmith can rough-place parts into their areas, or sample three placement options
+
+82
+00:04:26,600 --> 00:04:29,600
+and score them by wire length and crossings.
+
+83
+00:04:29,600 --> 00:04:32,975
+You pick one, and it's a single undo step.
+
+84
+00:04:32,975 --> 00:04:37,475
+Later, the autorouter reads the same plan, so your intent carries all
+
+85
+00:04:37,475 --> 00:04:38,975
+the way to copper.
+
+86
+00:04:40,350 --> 00:04:42,600
+Routing feels physical, and it's fast.
+
+87
+00:04:42,600 --> 00:04:47,100
+Push and shove moves neighbouring tracks and vias out of the way
+
+88
+00:04:47,100 --> 00:04:49,350
+as you draw, at forty-five degrees.
+
+89
+00:04:49,350 --> 00:04:53,850
+Differential pairs route together at a gap derived from the stackup's impedance,
+
+90
+00:04:53,850 --> 00:04:56,850
+and Tune adds meanders until the lengths match.
+
+91
+00:04:56,850 --> 00:04:59,475
+For the rest, there's SparkRoute, our autorouter.
+
+92
+00:04:59,475 --> 00:05:03,975
+It routes pairs and fast lanes first, follows your floorplan corridors, rips
+
+93
+00:05:03,975 --> 00:05:08,475
+up and reroutes blockers, and keeps only the edits that pass the
+
+94
+00:05:08,475 --> 00:05:09,225
+design rules.
+
+95
+00:05:09,225 --> 00:05:13,350
+The result is one undo step, with your locked copper untouched.
+
+96
+00:05:13,350 --> 00:05:17,100
+Whatever stays open is listed in Issues, net by net.
+
+97
+00:05:17,100 --> 00:05:21,600
+And if a board gets stuck, you can preview an anonymized reproducer,
+
+98
+00:05:21,600 --> 00:05:26,100
+with every name stripped, and send it to us with one click.
+
+99
+00:05:30,350 --> 00:05:34,850
+In 3D, peel the stackup layer by layer, down to the inner
+
+100
+00:05:34,850 --> 00:05:35,225
+planes.
+
+101
+00:05:35,225 --> 00:05:37,475
+Then switch on the PDN heatmap.
+
+102
+00:05:37,475 --> 00:05:41,975
+Sparksmith solves the DC voltage drop across a power rail's copper off
+
+103
+00:05:41,975 --> 00:05:46,475
+the UI thread, on the GPU when there is one, and paints
+
+104
+00:05:46,475 --> 00:05:48,350
+it right onto the board.
+
+105
+00:05:48,350 --> 00:05:52,100
+Switch to current density, and the narrow necks light up.
+
+106
+00:05:52,100 --> 00:05:56,600
+Neck a fill down in Layout, refill, and watch the hotspot move.
+
+107
+00:05:56,600 --> 00:06:01,100
+It's a quick, honest comparison of copper shapes, long before you order
+
+108
+00:06:01,100 --> 00:06:01,475
+boards.
+
+109
+00:06:05,350 --> 00:06:09,843
+When it's time to build, the production check runs first, under your
+
+110
+00:06:09,843 --> 00:06:14,336
+fabricator's real profile, and every warning can be waived with a reason
+
+111
+00:06:14,336 --> 00:06:16,208
+that stays in the project.
+
+112
+00:06:16,208 --> 00:06:20,702
+Then one export writes Gerber X2, Excellon drills, an ODB++ archive, pick-and-place,
+
+113
+00:06:20,702 --> 00:06:22,574
+the BOM and the drawings.
+
+114
+00:06:22,574 --> 00:06:27,067
+And in our test suite, every Gerber and ODB++ layer is read
+
+115
+00:06:27,067 --> 00:06:29,313
+back and compared with the design.
+
+116
+00:06:29,313 --> 00:06:33,806
+Assembly variants leave parts off or swap them, and the 3D view,
+
+117
+00:06:33,806 --> 00:06:37,551
+the BOM and the assembly files follow the active variant.
+
+118
+00:06:37,551 --> 00:06:42,044
+And the pins you assigned flow straight into firmware: export a C
+
+119
+00:06:42,044 --> 00:06:46,537
+header, Rust constants or a Zephyr devicetree file for any chip, with
+
+120
+00:06:46,537 --> 00:06:49,158
+every pin, port, peripheral and mux code.
+
+121
+00:06:49,158 --> 00:06:53,651
+Change the design, export again, and your firmware and your board can
+
+122
+00:06:53,651 --> 00:06:54,400
+never disagree.
+
+123
+00:06:55,350 --> 00:06:58,216
+AI in Sparksmith is optional, and it's yours.
+
+124
+00:06:58,216 --> 00:07:02,515
+Run a local model, bring your own key, or use Sparksmith AI
+
+125
+00:07:02,515 --> 00:07:05,739
+with EU Sovereign routing, EU Hybrid, or frontier models.
+
+126
+00:07:05,739 --> 00:07:10,039
+The assistant and any MCP agent call the exact same typed commands
+
+127
+00:07:10,039 --> 00:07:14,338
+as the buttons you click, through one front door, with the same
+
+128
+00:07:14,338 --> 00:07:16,129
+checks and the same undo.
+
+129
+00:07:16,129 --> 00:07:20,428
+An agent can plan a floorplan, route a net or run the
+
+130
+00:07:20,428 --> 00:07:24,727
+pre-flight, and every step it takes lands in the same history you
+
+131
+00:07:24,727 --> 00:07:25,444
+can undo.
+
+132
+00:07:25,444 --> 00:07:29,384
+You can even watch it work live in the open window.
+
+133
+00:07:29,384 --> 00:07:33,683
+No AI, no account, no problem: every CAD feature you've seen works
+
+134
+00:07:33,683 --> 00:07:34,400
+fully offline.
+
+135
+00:07:35,350 --> 00:07:39,850
+When you work with others, Sparksmith Hub syncs exact revisions, with end-to-end
+
+136
+00:07:39,850 --> 00:07:42,475
+encryption for private projects and live co-op.
+
+137
+00:07:42,475 --> 00:07:45,850
+Compare any two revisions in a visual hardware diff.
+
+138
+00:07:45,850 --> 00:07:50,350
+Shared parts carry advisories, so a faulty part warns you before you
+
+139
+00:07:50,350 --> 00:07:54,100
+order, and you can report an issue with one click.
+
+140
+00:07:54,100 --> 00:07:55,225
+Coming from KiCad?
+
+141
+00:07:55,225 --> 00:07:59,725
+Import your project as a new one, with its schematic, its board
+
+142
+00:07:59,725 --> 00:08:03,475
+and a report of anything it could not bring across.
+
+143
+00:08:03,475 --> 00:08:06,475
+Sparksmith is open source, under MIT or Apache.
+
+144
+00:08:06,475 --> 00:08:10,600
+Download beta two at sparksmith dot io, and build something real.
+
+145
+00:08:10,600 --> 00:08:13,600
+I can't wait to see what you make.
