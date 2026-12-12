@@ -70,7 +70,14 @@ fn every_scenario_request_is_a_contract_request() -> Fallible<()> {
         serde_json::from_value::<Query>(json!({"query": name, "params": params}))
             .map_err(|e| format!("{name}: {e}"))?;
     }
-    for emitter in ["json", "c_header", "zephyr_overlay", "rust_consts"] {
+    for emitter in [
+        "json",
+        "c_header",
+        "zephyr_overlay",
+        "rust_consts",
+        "esp_idf",
+        "devicetree",
+    ] {
         let request = firmware("firmware.export", &instance, emitter, Some("/tmp/x"));
         serde_json::from_value::<Request>(request.clone())
             .map_err(|e| format!("{request}: {e}"))?;

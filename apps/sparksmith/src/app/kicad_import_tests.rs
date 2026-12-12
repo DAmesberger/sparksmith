@@ -360,3 +360,72 @@ fn an_import_over_unsaved_work_does_nothing_when_the_person_cancels() -> Fallibl
     assert_ne!(saved_name(&ax)?, UNSAVED, "and was not written for it");
     Ok(())
 }
+
+/// Beta.2 QA BUG-S2-09: File › Import KiCad Project… on a project whose
+/// board does not parse is refused at once with the reader's reason, in
+/// Messages, and offers no import card that would sit at "Accepted".
+#[test]
+fn a_kicad_project_that_does_not_read_is_refused_with_its_reason() -> Fallible {
+    let mut ax = Ax::new(crate::shell::Workspace::Schematic)?;
+    let folder = ax.dir.path().join("bad");
+    std::fs::create_dir_all(&folder)?;
+    let pro = folder.join("bad.kicad_pro");
+    std::fs::write(&pro, r#"{"meta":{"filename":"bad.kicad_pro","version":1}}"#)?;
+    std::fs::write(
+        folder.join("bad.kicad_pcb"),
+        "(kicad_pcb (version 2024 garbage ((( not closed\n",
+    )?;
+    ax.app.import_kicad_path(pro);
+    ax.until("the read's answer", |ax| ax.app.kicad_check.is_none())?;
+    ax.settle();
+    let refused: Vec<String> = ax
+        .app
+        .messages
+        .entries()
+        .map(|m| m.text.clone())
+        .filter(|t| t.starts_with("Can't import bad.kicad_pro: "))
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].len() > "Can't import bad.kicad_pro: ".len(),
+        "the reason is given: {refused:?}"
+    );
+    assert!(!ax.has(Role::Button, "Accept and continue"), "no card");
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-09: a KiCad project that reads is offered to the
+/// import plugin; with no model connected, Accept and continue says the
+/// plugin needs one, in Messages, and the card asks again rather than
+/// sitting at "Accepted" with nothing happening.
+#[test]
+fn accepting_the_import_without_a_model_says_so_and_asks_again() -> Fallible {
+    let mut ax = Ax::new(crate::shell::Workspace::Schematic)?;
+    ax.window = LARGE;
+    let project = with_the_demo(&mut ax)?;
+    assert!(ax.app.chat_model().is_err(), "no model is connected");
+    ax.app.import_kicad_path(project);
+    wait(&mut ax, "the import's card", |ax| {
+        ax.has(Role::Button, "Accept and continue")
+    })?;
+    assert!(
+        ax.app
+            .messages
+            .entries()
+            .any(|m| m.text.starts_with("Reading the KiCad project ")),
+        "the read is shown"
+    );
+    ax.chat_button("Accept and continue")?;
+    ax.settle();
+    let said: Vec<String> = ax
+        .app
+        .messages
+        .entries()
+        .map(|m| m.text.clone())
+        .filter(|t| t.starts_with("KiCad import did not start: it needs an AI model"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", ax.dump());
+    assert!(ax.app.assistant.run.is_none());
+    ax.find(Role::Button, "Accept and continue")?;
+    Ok(())
+}

@@ -397,9 +397,11 @@ fn instance_snapshots(project: &Project) -> BTreeMap<String, InstanceSnapshot> {
             .map(|rep| {
                 rep.properties
                     .iter()
+                    // The value as core formats it for people ("100 nF",
+                    // "Red"), never its internal form.
                     .filter_map(|f| {
-                        let v = f.value.as_ref()?;
-                        Some(format!("{}={v:?}", f.label))
+                        let text = f.text.as_deref().filter(|t| !t.trim().is_empty())?;
+                        Some(format!("{}: {text}", f.label))
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -441,13 +443,31 @@ fn format_endpoint(project: &Project, ep: Endpoint) -> String {
     }
 }
 
+/// Whether `ep` is marked no-connect on its instance: a decision that it
+/// stays unconnected, so it is no connection.
+fn no_connect(project: &Project, ep: Endpoint) -> bool {
+    project
+        .instance(ep.instance)
+        .is_some_and(|i| i.no_connect.contains(&ep.terminal))
+}
+
+/// Each net's connected terminals by net name. A no-connect terminal is no
+/// connection, and an automatically named net (`N<id>`) with fewer than
+/// two terminals connects nothing, so neither is listed: an unconnected
+/// pin of an added part is not a new net.
 fn net_terminals_by_name(project: &Project) -> BTreeMap<String, BTreeSet<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for net in &project.nets {
-        let entry = map.entry(net.name.clone()).or_default();
-        for &ep in &net.terminals {
-            entry.insert(format_endpoint(project, ep));
+        let terminals: BTreeSet<String> = net
+            .terminals
+            .iter()
+            .filter(|&&ep| !no_connect(project, ep))
+            .map(|&ep| format_endpoint(project, ep))
+            .collect();
+        if terminals.is_empty() || (sparksmith_core::nets::auto_named(net) && terminals.len() < 2) {
+            continue;
         }
+        map.entry(net.name.clone()).or_default().extend(terminals);
     }
     map
 }
@@ -1170,6 +1190,90 @@ mod tests {
     use super::*;
     use sparksmith_core::Engine;
     use sparksmith_core::model::{CopperLayer, Track, Via, ViaFill, ViaSpan};
+
+    /// Beta.2 QA BUG-S2-10: component rows show field values as people
+    /// read them ("Resistance: 10 kΩ"), never Rust's debug form
+    /// (`Quantity { si: … }`, `Enum(ChoiceId(6))`).
+    #[test]
+    fn component_rows_show_values_for_people() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let p = engine.project();
+        let diff = diff_projects(p, p);
+        let summaries: Vec<&str> = diff
+            .schematic
+            .components
+            .iter()
+            .filter_map(|c| c.after_summary.as_deref())
+            .collect();
+        assert!(!summaries.is_empty());
+        for summary in &summaries {
+            for internal in ["Quantity", "Enum(", "ChoiceId", "si:", "{", "Some("] {
+                assert!(
+                    !summary.contains(internal),
+                    "internal form {internal:?} in {summary:?}"
+                );
+            }
+        }
+        assert!(
+            summaries.iter().any(|s| s.contains(": ")),
+            "some field value is shown: {summaries:?}"
+        );
+        Ok(())
+    }
+
+    /// Beta.2 QA BUG-S2-10: a no-connect pin and an automatically named
+    /// net with one pin connect nothing, so neither shows up as a new net
+    /// or a new connection.
+    #[test]
+    fn unconnected_pins_are_not_new_nets() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let before = engine.project().clone();
+        let mut after = before.clone();
+        let lone = *after
+            .nets
+            .iter()
+            .find_map(|n| n.terminals.first())
+            .ok_or("a net with a terminal")?;
+        // A one-pin net nobody named.
+        let id = 990_001;
+        after.nets.push(sparksmith_core::model::Net {
+            id,
+            name: sparksmith_core::nets::default_name(id),
+            terminals: vec![lone],
+        });
+        // A named net with a connected pin and a no-connect pin.
+        let named = 990_002;
+        let mut pins = after
+            .nets
+            .iter()
+            .flat_map(|n| n.terminals.iter().copied())
+            .filter(|t| *t != lone);
+        let (a, b) = (pins.next().ok_or("pin a")?, pins.next().ok_or("pin b")?);
+        after.nets.push(sparksmith_core::model::Net {
+            id: named,
+            name: "QA_SIG".into(),
+            terminals: vec![a, b],
+        });
+        if let Some(instance) = after.instances.iter_mut().find(|i| i.id == b.instance) {
+            instance.no_connect.insert(b.terminal);
+        }
+        let diff = diff_projects(&before, &after);
+        let auto = sparksmith_core::nets::default_name(id);
+        assert!(
+            diff.schematic.nets.iter().all(|n| n.name != auto),
+            "{:?}",
+            diff.schematic.nets
+        );
+        let sig = diff
+            .schematic
+            .nets
+            .iter()
+            .find(|n| n.name == "QA_SIG")
+            .ok_or("the named net is listed")?;
+        assert_eq!(sig.status, DiffStatus::Added);
+        assert_eq!(sig.after_terminals, vec![format_endpoint(&after, a)]);
+        Ok(())
+    }
 
     #[test]
     fn identical_projects_report_zero_changes_across_all_four_tabs()

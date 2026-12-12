@@ -101,6 +101,70 @@ pub fn pressed(ctx: &egui::Context, id: &str) -> bool {
         .is_some_and(|command| take(ctx, &registry, command, true))
 }
 
+/// The keys a modal panel keeps for its own controls: focus moves, Enter,
+/// Space and the arrows of a list or dropdown.
+pub const MODAL_KEYS: &[egui::Key] = &[
+    egui::Key::Tab,
+    egui::Key::Enter,
+    egui::Key::Space,
+    egui::Key::ArrowUp,
+    egui::Key::ArrowDown,
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::Home,
+    egui::Key::End,
+    egui::Key::PageUp,
+    egui::Key::PageDown,
+];
+
+/// The commands a modal panel lets through: they leave the document as it
+/// is (Save writes it; Quit asks about unsaved work first).
+pub const MODAL_PASS: &[&str] = &["file.save", "file.save-as", "app.quit"];
+
+/// A modal panel owns the keyboard, before anything else reads this
+/// frame's keys: every key press goes but the panel's own keys (`own`,
+/// unmodified or with Shift) and the commands `pass`; while a text field
+/// has focus, its plain keys and the clipboard stay too. So Undo, Delete,
+/// Rotate and the tools never act on the document under the panel.
+/// Returns whether Esc was pressed: it is taken, unless a popup (an open
+/// dropdown) is shown, which closes on it first.
+pub fn hold_modal(ctx: &egui::Context, own: &[egui::Key], pass: &[&str]) -> bool {
+    let registry = registry(ctx);
+    let passed: Vec<&Command> = pass.iter().filter_map(|id| registry.get(id)).collect();
+    let typing = ctx.text_edit_focused();
+    let popup = ctx.any_popup_open();
+    ctx.input_mut(|i| {
+        let mut escape = false;
+        i.events.retain(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if *key == egui::Key::Escape {
+                    escape = true;
+                    return popup;
+                }
+                let chord = Chord {
+                    key: *key,
+                    command: modifiers.command,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                };
+                let plain = !modifiers.command && !modifiers.alt;
+                passed
+                    .iter()
+                    .any(|c| chord.matches(*modifiers) && registry.takes(c, chord))
+                    || (plain && (typing || own.contains(key)))
+            }
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => typing,
+            _ => true,
+        });
+        escape && !popup
+    })
+}
+
 /// [`pressed`] for a widget that holds the keyboard focus itself (a
 /// focused list): plain keys count unless a text field has the keyboard.
 pub fn pressed_focused(ctx: &egui::Context, id: &str) -> bool {

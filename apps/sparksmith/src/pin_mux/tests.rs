@@ -994,3 +994,91 @@ fn locating_a_config_issue_opens_the_panel_at_its_pin() -> TestResult {
     assert_eq!(load(&harness.ctx).focus, target.terminal);
     Ok(())
 }
+
+/// Beta.2 QA BUG-S2-07: a rule verdict's whole message is explained, not
+/// cut to an issue title's 80 characters, and a message that already names
+/// its rule is not prefixed with it again.
+#[test]
+fn a_long_rule_verdict_is_explained_whole_and_named_once() -> TestResult {
+    let (engine, ids) = setup()?;
+    let (_, mut model) = built(&engine, ids)?;
+    model.rules.insert(RuleId(7), "jtag_pins".into());
+    let long = "Pin rule ‘jtag_pins’: IO54 to IO57 are the JTAG pins by default; using them otherwise leaves only USB Serial/JTAG for debugging";
+    let resolution = Resolution {
+        notes: vec![sparksmith_core::functions::RuleNote {
+            rule: RuleId(7),
+            message: long.into(),
+            terminals: vec![T1],
+        }],
+        ..Resolution::default()
+    };
+    let lines = model::explain(&model, &resolution);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, long);
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-07, on the shipped ESP32-S31 dev board: staging IO54
+/// off JTAG shows the `jtag_pins` rule's whole message, wrapped inside the
+/// panel (never running past Apply's right edge); the peripherals column
+/// starts its checkbox labels at the column's left edge.
+#[test]
+fn the_jtag_rule_message_wraps_inside_the_panel() -> TestResult {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+    let u1 = engine
+        .project()
+        .instance_by_designator("U1")
+        .ok_or("U1")?
+        .id;
+    let instance = instance(&engine, u1)?;
+    let model = model::build(engine.project(), &instance)?;
+    let io54 = model.pins.iter().find(|p| p.name == "IO54").ok_or("IO54")?;
+    let other = io54
+        .functions
+        .iter()
+        .find(|f| f.label != "jtag_mtdo")
+        .ok_or("IO54 has another function")?;
+    let mut harness = Harness::new();
+    harness.frame(&engine, u1, vec![], false)?;
+    reveal(&harness.ctx, u1, None);
+    let mut state = load(&harness.ctx);
+    state.staged = [(io54.terminal, Some(other.id))].into_iter().collect();
+    store(&harness.ctx, state);
+    for _ in 0..3 {
+        harness.frame(&engine, u1, vec![], true)?;
+    }
+    let (texts, _) = harness.frame(&engine, u1, vec![], true)?;
+    let message = "IO54 to IO57 are the JTAG pins by default; using them otherwise leaves only USB Serial/JTAG for debugging";
+    let (text, rect) = texts
+        .iter()
+        .find(|(t, _)| t.contains("jtag_pins") && t.contains("JTAG"))
+        .ok_or_else(|| format!("the jtag_pins line: {:?}", names(&texts)))?;
+    assert!(text.ends_with(message), "the whole message: {text:?}");
+    let apply = texts
+        .iter()
+        .find(|(t, _)| t == "Apply")
+        .map(|(_, r)| *r)
+        .ok_or("Apply")?;
+    assert!(
+        rect.right() <= apply.right() + 1.0,
+        "the message wraps inside the panel: {rect:?} past {apply:?}"
+    );
+    let peripherals = texts
+        .iter()
+        .find(|(t, _)| t == "PERIPHERALS")
+        .map(|(_, r)| *r)
+        .ok_or("PERIPHERALS")?;
+    let adc1 = texts
+        .iter()
+        .find(|(t, _)| t.starts_with("ADC1"))
+        .map(|(_, r)| *r)
+        .ok_or("ADC1")?;
+    assert!(
+        adc1.left() - peripherals.left() < 48.0,
+        "the peripheral label starts near the column's edge: {adc1:?} vs {peripherals:?}"
+    );
+    Ok(())
+}

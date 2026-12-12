@@ -14,8 +14,8 @@ const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
 /// The usage line(s).
 pub const USAGE: &str = "firmware FILE.sparksmith DESIGNATOR EMITTER NEW_FILE [TEMPLATE.rhai]
                                    export an instance's pin configuration; EMITTER is
-                                   json, c-header, zephyr-overlay, rust-consts or user
-                                   (with TEMPLATE); a starting point, no clocks or registers";
+                                   json, c-header, zephyr-overlay, rust-consts, esp-idf,
+                                   devicetree or user (with TEMPLATE); a starting point, no clocks or registers";
 
 /// The wire name of a CLI emitter name, for every emitter but `user`.
 fn builtin(name: &str) -> Option<&'static str> {
@@ -24,6 +24,8 @@ fn builtin(name: &str) -> Option<&'static str> {
         "c-header" => Some("c_header"),
         "zephyr-overlay" => Some("zephyr_overlay"),
         "rust-consts" => Some("rust_consts"),
+        "esp-idf" => Some("esp_idf"),
+        "devicetree" => Some("devicetree"),
         _ => None,
     }
 }
@@ -51,7 +53,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ("user", Some(t)) => template_emitter(t)?,
         ("user", None) => return Err("the user emitter needs a TEMPLATE.rhai file".into()),
         (name, None) => json!({"emitter": builtin(name).ok_or_else(|| format!(
-            "unknown emitter {name}; use json, c-header, zephyr-overlay, rust-consts or user"
+            "unknown emitter {name}; use json, c-header, zephyr-overlay, rust-consts, esp-idf, devicetree or user"
         ))?}),
         (_, Some(_)) => return Err("a TEMPLATE applies only to the user emitter".into()),
     };

@@ -547,3 +547,142 @@ fn the_c_header_compiles_on_its_own() -> Fallible<()> {
     }
     Ok(())
 }
+
+/// Beta.2 QA BUG-S2-12: the ESP-IDF header names each assigned pin's
+/// `GPIO_NUM_<n>`, its `gpio_pull_mode_t` and initial level, lists default
+/// pins in a comment, and has a `gpio_num_t` table.
+#[test]
+fn the_esp_idf_header_names_gpio_numbers_pulls_and_levels() -> Fallible<()> {
+    let emitted = emit(&with_defaults(), &Emitter::EspIdf, None)?;
+    let text = &emitted.text;
+    assert_eq!(emitted.file_name, "pins_esp_idf.h");
+    for line in [
+        "#ifndef SPARKSMITH_ESP_IDF_PINS_U1_H",
+        "#include \"driver/gpio.h\"",
+        "#define LED_STATUS_GPIO GPIO_NUM_5",
+        "#define LED_STATUS_INITIAL_LEVEL 0 /* LOW */",
+        "#define BUTTON_GPIO GPIO_NUM_6",
+        "#define BUTTON_PULL GPIO_PULLUP_ONLY",
+        "#define CONSOLE_RX_PULL GPIO_PULLUP_ONLY",
+        "/* PA9: usart1_tx (USART1 tx), mux AF7 */",
+        "static const gpio_num_t u1_gpios[U1_GPIO_COUNT] = {",
+        "    CONSOLE_TX_GPIO,",
+        "#endif /* SPARKSMITH_ESP_IDF_PINS_U1_H */",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    // Default pins get no macros, only the comment.
+    let defaults = with_defaults();
+    let left = defaults
+        .pins
+        .iter()
+        .find(|p| !p.assigned)
+        .ok_or("the fixture has a default pin")?;
+    assert!(!text.contains(&format!("#define {}_GPIO", left.firmware_name)));
+    assert!(text.contains("Left on their default function"), "{text}");
+    // User text never closes the comment early.
+    assert!(!text.contains("controller */ \""), "{text}");
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-12: the ESP-IDF header compiles in strict C99 against
+/// a stand-in for ESP-IDF's `driver/gpio.h` with the public names it uses.
+#[test]
+fn the_esp_idf_header_compiles_against_the_gpio_driver_names() -> Fallible<()> {
+    let Some(cc) = c_compiler() else {
+        eprintln!("no C compiler (set CC); the header was not compiled");
+        return Ok(());
+    };
+    let emitted = emit(&report(), &Emitter::EspIdf, None)?;
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("driver"))?;
+    let numbers: Vec<String> = (0..64).map(|n| format!("GPIO_NUM_{n} = {n}")).collect();
+    std::fs::write(
+        dir.path().join("driver/gpio.h"),
+        format!(
+            "typedef enum {{ GPIO_NUM_NC = -1, {} }} gpio_num_t;\n\
+             typedef enum {{ GPIO_PULLUP_ONLY, GPIO_PULLDOWN_ONLY, GPIO_PULLUP_PULLDOWN, GPIO_FLOATING }} gpio_pull_mode_t;\n",
+            numbers.join(", ")
+        ),
+    )?;
+    std::fs::write(dir.path().join("pins.h"), &emitted.text)?;
+    let unit = dir.path().join("unit.c");
+    std::fs::write(
+        &unit,
+        "#include \"pins.h\"\n\
+         int main(void) { gpio_pull_mode_t pull = BUTTON_PULL; (void)pull;\n\
+         return u1_gpios[0] == LED_STATUS_GPIO && U1_GPIO_COUNT == 4 ? 0 : 1; }\n",
+    )?;
+    let output = std::process::Command::new(cc)
+        .args(["-std=c99", "-pedantic", "-Wall", "-Werror", "-c", "-I"])
+        .arg(dir.path())
+        .arg(&unit)
+        .arg("-o")
+        .arg(dir.path().join("unit.o"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        emitted.text
+    );
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-12: the generic devicetree include configures each
+/// peripheral's pins and the plain GPIOs under `&pinctrl` in the generic
+/// pin configuration binding, enables each peripheral with its state, and
+/// balances its braces.
+#[test]
+fn the_devicetree_include_uses_the_generic_pin_configuration_binding() -> Fallible<()> {
+    let emitted = emit(&with_defaults(), &Emitter::Devicetree, None)?;
+    let text = &emitted.text;
+    assert_eq!(emitted.file_name, "pins.dtsi");
+    for line in [
+        "&pinctrl {",
+        "    usart1_default: usart1-default {",
+        "        console-tx {",
+        "            pins = \"PA9\";",
+        "            function = \"usart1_tx\";",
+        "        console-rx {",
+        "            bias-pull-up;",
+        "    sparksmith_gpios_default: sparksmith-gpios-default {",
+        "        led-status {",
+        "            output-low;",
+        "&usart1 {",
+        "    pinctrl-names = \"default\";",
+        "    pinctrl-0 = <&usart1_default>;",
+        "    status = \"okay\";",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    let opened = text.matches('{').count();
+    let closed = text.matches('}').count();
+    assert_eq!(opened, closed, "{text}");
+    // Default pins are left out.
+    let defaults = with_defaults();
+    let left = defaults
+        .pins
+        .iter()
+        .find(|p| !p.assigned)
+        .ok_or("the fixture has a default pin")?;
+    assert!(
+        !text.contains(&format!("pins = \"{}\";", left.name)),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S2-12: devicetree strings escape library text.
+#[test]
+fn devicetree_strings_escape_user_text() -> Fallible<()> {
+    let mut ir = report();
+    ir.pins[0].name = "P\"A\\5\u{e9}".into();
+    let emitted = emit(&ir, &Emitter::Devicetree, None)?;
+    assert!(
+        emitted.text.contains(r#"pins = "P\"A\\5\xc3\xa9";"#),
+        "{}",
+        emitted.text
+    );
+    Ok(())
+}

@@ -224,6 +224,8 @@ pub struct App {
     )>,
     /// File › Import KiCad Project… picker answer.
     kicad_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// The read of a chosen KiCad project before it is offered for import.
+    kicad_check: Option<workflow_host::KicadCheck>,
     /// ⌘ commands pressed over a focused field, run once it committed.
     after_commit: command_dispatch::AfterCommit,
     help: help_sheet::HelpSheet,
@@ -509,6 +511,7 @@ impl App {
             workflow_pick: None,
             project_pick: None,
             kicad_pick: None,
+            kicad_check: None,
             after_commit: Default::default(),
             help: Default::default(),
             settings_window: Default::default(),
@@ -2021,6 +2024,7 @@ impl App {
             workflow_pick: _,
             project_pick: _,
             kicad_pick: _,
+            kicad_check: _,
             asks: _,
             // The window's and the person's.
             workspace: _,
@@ -2708,6 +2712,8 @@ impl eframe::App for App {
         crate::kit::text::fit_tooltips(&ctx);
         // An open right-click menu owns the keys; before anyone reads them.
         crate::context_menu::hold_keys(&ctx);
+        // The open pin-mux panel owns the keys, as a modal does.
+        crate::pin_mux::hold_keys(&ctx);
         let pcb_3d = self.workspace == Workspace::Pcb && self.pcb.is_3d();
         open_timing::report(self.open_timing.frame(pcb_3d, std::time::Instant::now()));
         self.scene.receive();
@@ -3022,6 +3028,10 @@ mod hover_card_tests;
 #[cfg(test)]
 #[path = "app/ax_tests.rs"]
 mod ax_tests;
+
+#[cfg(test)]
+#[path = "app/pin_mux_keys_tests.rs"]
+mod pin_mux_keys_tests;
 
 #[cfg(test)]
 #[path = "app/update_tests.rs"]

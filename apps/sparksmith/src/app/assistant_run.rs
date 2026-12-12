@@ -116,6 +116,9 @@ impl App {
                         self.assistant.attached_docs.clear();
                         self.assistant.follow = true;
                         self.start_run(ctx, &workflow, inputs);
+                        if self.assistant.run.is_none() {
+                            self.run_not_started(&card);
+                        }
                     }
                 }
                 CardAction::JustChat { card } => {
@@ -160,6 +163,33 @@ impl App {
             }
         }
         self.workflow_cards.outbox.extend(waiting);
+    }
+
+    /// Accept and continue could not start the run (no model connected,
+    /// say): the card asks again, so Accept and continue works once the
+    /// cause is fixed, and the person is told why in Messages and a toast,
+    /// never left at "Accepted" with nothing happening (Beta.2 QA
+    /// BUG-S2-09).
+    fn run_not_started(&mut self, card: &str) {
+        let why = match &self.assistant.conversation.state {
+            State::NotSetUp(why) => format!(
+                "it needs an AI model ({}). Connect one (Connect a model… in the Assistant, or Settings › AI), then choose Accept and continue again",
+                why.trim_end_matches('.')
+            ),
+            State::Error(why) => why.clone(),
+            _ => return,
+        };
+        let title = self
+            .workflow_cards
+            .reopen(card)
+            .unwrap_or_else(|| "The workflow".to_owned());
+        let line = format!("{title} did not start: {why}");
+        self.messages.push(Level::Warning, &line, self.now);
+        self.toast(
+            Level::Warning,
+            crate::refusal::clip(&line, crate::refusal::MAX_SHOWN),
+            Vec::new(),
+        );
     }
 
     /// Start workflow `workflow` with the inputs its card gave.

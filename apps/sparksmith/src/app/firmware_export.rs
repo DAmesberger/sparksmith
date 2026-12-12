@@ -1,8 +1,9 @@
 //! Firmware Pin-Map Export modal (`file.export-firmware`, and the
 //! `Firmware pinmap…` button in Production files).
 //!
-//! Lets the person pick a device on the board and an output format
-//! (**C header `.h`**, **Rust `.rs`**, or **Zephyr `.dtsi`**), preview the
+//! Lets the person pick a programmable device on the board and an output
+//! format (**C header `.h`**, **Rust `.rs`**, **Zephyr `.dtsi`**,
+//! **ESP-IDF `.h`** or a generic **DeviceTree `.dtsi`**), preview the
 //! generated pin-configuration code live via `sparksmith-firmware`, copy it,
 //! or write it atomically off-thread to a chosen file path.
 use super::App;
@@ -23,16 +24,26 @@ pub(crate) enum FirmwareFormat {
     CHeader,
     Rust,
     ZephyrDtsi,
+    EspIdf,
+    Devicetree,
 }
 
 impl FirmwareFormat {
-    pub(crate) const ALL: [Self; 3] = [Self::CHeader, Self::Rust, Self::ZephyrDtsi];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::CHeader,
+        Self::Rust,
+        Self::ZephyrDtsi,
+        Self::EspIdf,
+        Self::Devicetree,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::CHeader => "C header (.h)",
             Self::Rust => "Rust (.rs)",
             Self::ZephyrDtsi => "Zephyr (.dtsi)",
+            Self::EspIdf => "ESP-IDF (.h)",
+            Self::Devicetree => "DeviceTree (.dtsi)",
         }
     }
 
@@ -41,14 +52,16 @@ impl FirmwareFormat {
             Self::CHeader => Emitter::CHeader,
             Self::Rust => Emitter::RustConsts,
             Self::ZephyrDtsi => Emitter::ZephyrOverlay,
+            Self::EspIdf => Emitter::EspIdf,
+            Self::Devicetree => Emitter::Devicetree,
         }
     }
 
     pub(crate) fn extension(self) -> &'static str {
         match self {
-            Self::CHeader => "h",
+            Self::CHeader | Self::EspIdf => "h",
             Self::Rust => "rs",
-            Self::ZephyrDtsi => "dtsi",
+            Self::ZephyrDtsi | Self::Devicetree => "dtsi",
         }
     }
 
@@ -57,9 +70,14 @@ impl FirmwareFormat {
             Self::CHeader => "C header",
             Self::Rust => "Rust source",
             Self::ZephyrDtsi => "Zephyr Devicetree",
+            Self::EspIdf => "ESP-IDF C header",
+            Self::Devicetree => "Devicetree include",
         }
     }
 
+    /// The one file name the dialog shows and the save dialog suggests:
+    /// `<designator>_<suffix>.<extension>` (`u1_pins.h`), or the suffix
+    /// alone for a designator with no letters or digits.
     pub(crate) fn suggested_file_name(self, designator: &str) -> String {
         let stem: String = designator
             .chars()
@@ -72,12 +90,16 @@ impl FirmwareFormat {
             })
             .collect();
         let stem = stem.trim_matches('_');
-        match self {
-            Self::CHeader if !stem.is_empty() => format!("{stem}_pins.h"),
-            Self::CHeader => "pins.h".into(),
-            Self::Rust => "pins.rs".into(),
-            Self::ZephyrDtsi if !stem.is_empty() => format!("{stem}_pins.dtsi"),
-            Self::ZephyrDtsi => "pins.dtsi".into(),
+        let suffix = match self {
+            Self::CHeader | Self::Rust | Self::ZephyrDtsi => "pins",
+            Self::EspIdf => "pins_esp_idf",
+            Self::Devicetree => "pins_dt",
+        };
+        let ext = self.extension();
+        if stem.is_empty() {
+            format!("{suffix}.{ext}")
+        } else {
+            format!("{stem}_{suffix}.{ext}")
         }
     }
 }
@@ -93,8 +115,11 @@ pub(crate) struct FirmwareDeviceOption {
     pub peripherals: usize,
 }
 
-/// Discover placed instances in `project` suitable for firmware pinmap export.
-/// Devices with configurable pins appear first, sorted by designator.
+/// Discover the programmable devices in `project`: placed instances with
+/// at least one pin firmware configures (a GPIO identity, a peripheral
+/// role, a mux code or a pin configuration). Passives, connectors and
+/// fiducials have none and are not listed. Most configurable pins first,
+/// then by designator.
 pub(crate) fn discover_devices(project: &Project) -> Vec<FirmwareDeviceOption> {
     let mut devices = Vec::new();
     for instance in &project.instances {
@@ -102,6 +127,9 @@ pub(crate) fn discover_devices(project: &Project) -> Vec<FirmwareDeviceOption> {
             continue;
         };
         let configurable_pins = report.pins.len();
+        if configurable_pins == 0 {
+            continue;
+        }
         let assigned_pins = report.pins.iter().filter(|p| p.assigned).count();
         let peripherals = report.peripherals.len();
         let part_label = report
@@ -110,14 +138,10 @@ pub(crate) fn discover_devices(project: &Project) -> Vec<FirmwareDeviceOption> {
             .as_deref()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or(&report.device.component_name);
-        let label = if configurable_pins > 0 {
-            format!(
-                "{} · {} ({} pins)",
-                report.device.designator, part_label, configurable_pins
-            )
-        } else {
-            format!("{} · {}", report.device.designator, part_label)
-        };
+        let label = format!(
+            "{} · {} ({} pins)",
+            report.device.designator, part_label, configurable_pins
+        );
         devices.push(FirmwareDeviceOption {
             id: instance.id,
             designator: report.device.designator,
@@ -128,9 +152,8 @@ pub(crate) fn discover_devices(project: &Project) -> Vec<FirmwareDeviceOption> {
         });
     }
     devices.sort_by(|a, b| {
-        (b.configurable_pins > 0)
-            .cmp(&(a.configurable_pins > 0))
-            .then_with(|| b.configurable_pins.cmp(&a.configurable_pins))
+        b.configurable_pins
+            .cmp(&a.configurable_pins)
             .then_with(|| a.designator.cmp(&b.designator))
     });
     devices
@@ -146,9 +169,8 @@ pub(crate) fn preview_pinmap(
         .map_err(|e| crate::refusal::shown_error(&e))?;
     let mut emitted = sparksmith_firmware::emit(&report, &format.emitter(), None)
         .map_err(|e| crate::refusal::shown_error(&e))?;
-    if format == FirmwareFormat::ZephyrDtsi {
-        emitted.file_name = format.suggested_file_name(&report.device.designator);
-    }
+    // The name shown is the name the save dialog suggests.
+    emitted.file_name = format.suggested_file_name(&report.device.designator);
     Ok(emitted)
 }
 
@@ -278,7 +300,7 @@ impl App {
                 if devices.is_empty() {
                     kit::note(
                         ui,
-                        "No placed components found in this project. Place an MCU or programmable device on the schematic first.",
+                        "No programmable device in this project: no placed part has a pin firmware configures. Place an MCU or another programmable device first.",
                     );
                 } else {
                     let selected_id = self
@@ -380,6 +402,9 @@ impl App {
     }
 }
 
+/// The generated text in a bordered, scrollable monospace block. The form
+/// scope truncates labels to one row; the code keeps every line and its
+/// full width (`extend`), and scrolls both ways.
 fn render_code_preview(ui: &mut Ui, text: &str) {
     let t = Tokens::get();
     egui::Frame::NONE
@@ -400,6 +425,7 @@ fn render_code_preview(ui: &mut Ui, text: &str) {
                                 .size(t.font_small)
                                 .color(t.text),
                         )
+                        .extend()
                         .selectable(true),
                     );
                 });
@@ -497,7 +523,11 @@ mod tests {
         );
 
         let rust_out = preview_pinmap(&project, inst_id, FirmwareFormat::Rust)?;
-        assert_eq!(rust_out.file_name, "pins.rs");
+        assert!(
+            rust_out.file_name.ends_with("pins.rs"),
+            "{}",
+            rust_out.file_name
+        );
         assert!(
             rust_out.text.contains("pub const") && rust_out.text.contains("AF7"),
             "Rust pinmap missing expected consts:\n{}",
@@ -565,8 +595,122 @@ mod tests {
                     "expected USB/IO34 node in Zephyr overlay:\n{}",
                     emitted.text
                 ),
+                FirmwareFormat::EspIdf => assert!(
+                    emitted.text.contains("#define USB_DP_GPIO GPIO_NUM_34"),
+                    "expected USB_DP on GPIO 34 in the ESP-IDF header:\n{}",
+                    emitted.text
+                ),
+                FirmwareFormat::Devicetree => assert!(
+                    emitted.text.contains("pins = \"IO34\";"),
+                    "expected IO34 configured in the devicetree include:\n{}",
+                    emitted.text
+                ),
             }
         }
+        Ok(())
+    }
+
+    fn devboard() -> Fallible<Project> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        Ok(sparksmith_io::read_project(&path)?.project)
+    }
+
+    /// Beta.2 QA BUG-S2-13: the Device list offers only programmable
+    /// devices (parts with a pin firmware configures), never passives,
+    /// fiducials or connectors.
+    #[test]
+    fn the_device_list_offers_only_programmable_devices() -> Fallible {
+        let project = devboard()?;
+        let devices = discover_devices(&project);
+        assert!(devices.iter().any(|d| d.designator == "U1"), "{devices:?}");
+        for device in &devices {
+            assert!(device.configurable_pins > 0, "{device:?}");
+            assert!(
+                !["R", "C", "FID", "J", "D"]
+                    .iter()
+                    .any(|p| device.designator.starts_with(p)
+                        && device.designator[p.len()..]
+                            .chars()
+                            .all(|c| c.is_ascii_digit())),
+                "a non-programmable part is listed: {device:?}"
+            );
+        }
+        assert!(
+            devices.len() < project.instances.len(),
+            "passives are filtered out: {devices:?}"
+        );
+        Ok(())
+    }
+
+    /// Beta.2 QA BUG-S2-13: the file name the dialog shows is the name the
+    /// save dialog suggests, in every format.
+    #[test]
+    fn the_shown_file_name_is_the_saved_file_name() -> Fallible {
+        let project = devboard()?;
+        let u1 = discover_devices(&project)
+            .into_iter()
+            .find(|d| d.designator == "U1")
+            .ok_or("U1")?;
+        for format in FirmwareFormat::ALL {
+            let shown = preview_pinmap(&project, u1.id, format)?.file_name;
+            assert_eq!(shown, format.suggested_file_name("U1"), "{format:?}");
+            assert!(shown.starts_with("u1_"), "{shown}");
+            assert!(
+                shown.ends_with(&format!(".{}", format.extension())),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            FirmwareFormat::CHeader.suggested_file_name("U1"),
+            "u1_pins.h"
+        );
+        assert_eq!(FirmwareFormat::CHeader.suggested_file_name("--"), "pins.h");
+        Ok(())
+    }
+
+    /// Beta.2 QA BUG-S2-11: the preview shows every line of the generated
+    /// file inside the form scope (which truncates labels to one row), not
+    /// only its first line cut off.
+    #[test]
+    fn the_preview_shows_every_line_of_the_generated_file() -> Fallible {
+        let project = devboard()?;
+        let u1 = discover_devices(&project)
+            .into_iter()
+            .find(|d| d.designator == "U1")
+            .ok_or("U1")?;
+        let text = preview_pinmap(&project, u1.id, FirmwareFormat::CHeader)?.text;
+        let lines = text.lines().count();
+        assert!(lines > 20, "{text}");
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut rows = 0;
+        let mut elided = false;
+        for _ in 0..2 {
+            let output = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| kit::form(ui, |ui| render_code_preview(ui, &text)),
+            );
+            rows = 0;
+            elided = false;
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(shape) = &clipped.shape
+                    && shape.galley.text().starts_with("/*")
+                {
+                    rows = shape.galley.rows.len();
+                    elided = shape.galley.elided;
+                }
+            }
+        }
+        assert!(!elided, "the preview text is cut off");
+        assert!(rows >= lines, "{rows} rows shown of {lines} lines");
         Ok(())
     }
 }

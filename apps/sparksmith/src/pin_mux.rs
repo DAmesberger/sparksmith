@@ -134,6 +134,21 @@ pub fn reveal(ctx: &egui::Context, instance: Id, terminal: Option<TerminalId>) {
     store(ctx, state);
 }
 
+/// While the panel is open it owns the keyboard, as a modal does (Beta.2
+/// QA BUG-S2-06): called before anything else reads the frame's keys. Esc
+/// closes it (dropping its staging, as Cancel does); Undo, Delete, Rotate
+/// and the tools never act on the document under it; its own Tab, Enter
+/// and the arrows stay, and Save and Quit pass.
+pub fn hold_keys(ctx: &egui::Context) {
+    let state = load(ctx);
+    if state.instance.is_none() || ctx.cumulative_frame_nr() > state.frame + 1 {
+        return;
+    }
+    if crate::keys::hold_modal(ctx, crate::keys::MODAL_KEYS, crate::keys::MODAL_PASS) {
+        store(ctx, State::default());
+    }
+}
+
 /// Whether the panel is open for `instance`.
 #[cfg(test)]
 pub fn is_open(ctx: &egui::Context, instance: Id) -> bool {
@@ -633,11 +648,12 @@ fn parts(
         kit::hint(ui, "This component declares no peripherals", "");
     }
     // The explanations come first so a rejected combination is in view.
+    // A rule's message wraps to show all of it; Show highlights its pins.
     for (n, explanation) in preview.lines.iter().enumerate() {
         let show = (!explanation.terminals.is_empty()).then_some("Show");
         if ui
             .push_id(("line", n), |ui| {
-                line(ui, Some(explanation.level), &explanation.text, show)
+                wrapped_line(ui, explanation.level, &explanation.text, show)
             })
             .inner
             && let Some(first) = explanation.terminals.first()
@@ -837,7 +853,9 @@ fn peripherals(ui: &mut Ui, model: &Model, preview: &Preview, state: &State) -> 
                 } else {
                     format!("{} · {}", peripheral.label, names.join(", "))
                 };
-                if kit::check_row(ui, &label, &mut on) {
+                // From the column's left edge: the column is narrow, and a
+                // label column would leave the name a third of it.
+                if kit::check_wrapped(ui, &label, &mut on) {
                     action = Some(Action::Tick(peripheral.id, on));
                 }
                 if !on {
@@ -1022,6 +1040,58 @@ fn package_part(ui: &mut Ui, model: &Model, preview: &Preview, state: &State) ->
         }
     });
     action
+}
+
+/// A body line with a severity glyph whose text wraps to as many rows as
+/// it needs (a rule's whole message), and an optional action beside its
+/// first row; returns whether the action was clicked. Show highlights the
+/// pins the line names.
+fn wrapped_line(ui: &mut Ui, level: Level, text: &str, action: Option<&str>) -> bool {
+    let t = Tokens::get();
+    let width = ui.available_width().max(0.0);
+    let glyph = t.font_label + t.space_8;
+    let reserve = if action.is_some() {
+        t.control_height * 2.5
+    } else {
+        0.0
+    };
+    let text_width = (width - glyph - reserve).max(t.control_height);
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(t.font_label),
+        t.form_ink,
+        text_width,
+    );
+    let pad = (t.control_height - t.font_label * 1.3).max(0.0) / 2.0;
+    let height = (galley.size().y + pad * 2.0).max(t.control_height);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let first = Rect::from_min_size(rect.min, vec2(width, t.control_height));
+    severity_glyph(
+        ui.painter(),
+        pos2(rect.left() + t.font_label / 2.0, first.center().y),
+        t.font_label,
+        level,
+    );
+    ui.painter().galley(
+        pos2(rect.left() + glyph, rect.top() + pad),
+        galley,
+        t.form_ink,
+    );
+    let mut clicked = false;
+    if let Some(action) = action {
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt(("line_action", action))
+                .max_rect(first)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                clicked = ui_kit::button(ui, action, Button::Enabled(true))
+                    .on_hover_text("Highlight the pins this line names")
+                    .clicked();
+            },
+        );
+    }
+    clicked
 }
 
 /// One clipped body line with an optional severity glyph and action (the
