@@ -4,7 +4,7 @@
 //! on it without depending on an interpreter: `sparksmith-generators`
 //! implements it with wasmi, and a browser build may implement it with the
 //! browser's own `WebAssembly`.
-use crate::v1::{Description, Generation, Problem, Request};
+use crate::v1::{Description, Generation, Params, Problem, Request};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -17,6 +17,13 @@ pub trait GeneratorRuntime {
     /// Run `request` (with complete parameters) and return the validated
     /// result with its canonical bytes and result hash.
     fn generate(&self, module: &[u8], request: &Request) -> Result<Generated, Failure>;
+    /// The module's suggested values for the parameters that follow
+    /// others, at `params` (the [`crate::v1::DERIVE_PARAMS`] capability):
+    /// none from a module that does not offer it. A runtime that cannot
+    /// run it suggests none, which leaves every value as the person set it.
+    fn derive_params(&self, _module: &[u8], _params: &Params) -> Result<Params, Failure> {
+        Ok(Params::new())
+    }
 }
 
 /// A validated generation.

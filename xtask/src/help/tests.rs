@@ -185,6 +185,7 @@ fn parameter_urls_resolve_as_pages_and_fragment_targets() -> crate::Result<()> {
         default: ParamValue::Int(4),
         group: None,
         context: None,
+        ..Param::BLANK
     };
     let parent = HelpEntry {
         id: "generator/example".parse()?,

@@ -30,6 +30,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package,
@@ -115,9 +116,13 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
+
+/// The styles' keys the form's conditions name.
+const PIN: &str = "pin";
+const SMD_BOTTOM: &str = "socket_smd_bottom";
 
 /// What the generator makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,11 +138,11 @@ enum Style {
 
 impl Style {
     const ALL: [(Self, &'static str, &'static str); 3] = [
-        (Self::Pin, "pin", "Pin header"),
+        (Self::Pin, PIN, "Pin header"),
         (Self::Socket, "socket", "Socket, through-hole"),
         (
             Self::SocketSmdBottom,
-            "socket_smd_bottom",
+            SMD_BOTTOM,
             "Socket, SMD, bottom entry",
         ),
     ];
@@ -160,10 +165,14 @@ fn count(key: &str, label: &str, max: i64, default: i64) -> Param {
         key: key.into(),
         label: label.into(),
         help: None,
-        ty: ParamType::Count { min: 1, max },
+        ty: ParamType::Count {
+            min: 1,
+            max,
+            step: None,
+        },
         default: ParamValue::Int(default),
         group: Some("pins".into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -193,9 +202,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
             default: ParamValue::Text("pin".into()),
             group: Some("body".into()),
-            context: None,
+            ..Param::BLANK
         },
-        count("rows", "Rows", MAX_ROWS, 2),
+        // Rows follow the style: a bottom-entry socket has two.
+        count("rows", "Rows", MAX_ROWS, 2).derived_from(&["style"]),
         count("columns", "Pins per row", MAX_COLUMNS, 5),
         length(
             "pitch",
@@ -204,7 +214,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             2_540_000,
             "pins",
-        ),
+        )
+        .quick_lengths_nm(&[1_270_000, 2_000_000, 2_540_000]),
         length(
             "row_pitch",
             "Row pitch",
@@ -212,11 +223,13 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             2_540_000,
             "pins",
-        ),
+        )
+        .derived_from(&["pitch"]),
         helped(
             length("pin_side", "Pin side", 100 * UM, 2 * MM, 640_000, "pins"),
             "A socket's tail width.",
-        ),
+        )
+        .derived_from(&["style", "pitch"]),
         length(
             "pin_above",
             "Pin length above the body (pin header)",
@@ -224,7 +237,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             6 * MM,
             "pins",
-        ),
+        )
+        .visible_when_is("style", &[PIN])
+        .derived_from(&["style", "pitch"]),
         length(
             "pin_below",
             "Pin length below the seating plane (through-hole)",
@@ -232,7 +247,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             3 * MM,
             "pins",
-        ),
+        )
+        .visible_unless("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
         length(
             "body_height",
             "Body height",
@@ -240,7 +257,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             2_540_000,
             "body",
-        ),
+        )
+        .derived_from(&["style", "pitch"]),
         helped(
             length(
                 "land_length",
@@ -252,7 +270,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ),
             "Through-hole: 0 is a round land, a longer one an oval across the rows. \
              SMD socket: the tail's land, required.",
-        ),
+        )
+        .derived_from(&["style", "pitch", "rows"]),
         length(
             "land_width",
             "Land width along the row (SMD socket)",
@@ -260,7 +279,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             900_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
         length(
             "land_span",
             "Lands' centres across the rows (SMD socket)",
@@ -268,7 +289,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             6_400_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
         length(
             "mating_hole",
             "Mating pin's hole in the board (SMD socket)",
@@ -276,7 +299,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             1_100_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
         length(
             "tail_span",
             "Tails' tips across the rows (SMD socket)",
@@ -284,7 +309,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             7_200_000,
             "body",
-        ),
+        )
+        .visible_when_is("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
         length(
             "standoff",
             "Body underside above the board (SMD socket)",
@@ -292,7 +319,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2 * MM,
             200_000,
             "body",
-        ),
+        )
+        .visible_when_is("style", &[SMD_BOTTOM])
+        .derived_from(&["style", "pitch"]),
     ];
     let rules = vec![
         Rule {
@@ -331,7 +360,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
+    // Chosen by style, rows, pins per row and pitch; every other value is
+    // fine tuning the form keeps in its advanced section.
+    let description = Description {
         abi: v1::ABI,
         id: "header".into(),
         version: VERSION,
@@ -348,7 +379,23 @@ fn description_with(presets: Vec<Preset>) -> Description {
             part: Some(offer),
         }],
         needs: Vec::new(),
-    }
+    };
+    ux::advanced(
+        description,
+        &[
+            "row_pitch",
+            "pin_side",
+            "pin_above",
+            "pin_below",
+            "body_height",
+            "land_length",
+            "land_width",
+            "land_span",
+            "mating_hole",
+            "tail_span",
+            "standoff",
+        ],
+    )
 }
 
 /// A header's values, checked.
@@ -558,11 +605,21 @@ fn permille(nm: i64, permille: i64) -> i64 {
 /// A socket's openings: the lead-in's side at the face, the entry's side
 /// under it and the cavity's side, from the tighter pitch.
 fn openings(d: &Dims) -> (i64, i64, i64) {
-    let pitch = if d.rows > 1 {
+    openings_at(tighter_pitch(d))
+}
+
+/// The tighter pitch: along the row, or across the rows if there are more
+/// than one.
+fn tighter_pitch(d: &Dims) -> i64 {
+    if d.rows > 1 {
         d.pitch.min(d.row_pitch)
     } else {
         d.pitch
-    };
+    }
+}
+
+/// [`openings`] at a tighter pitch of `pitch`.
+fn openings_at(pitch: i64) -> (i64, i64, i64) {
     (
         permille(pitch, LEAD_IN_PERMILLE),
         permille(pitch, ENTRY_PERMILLE),
@@ -572,7 +629,12 @@ fn openings(d: &Dims) -> (i64, i64, i64) {
 
 /// The lead-in's depth: a 45° chamfer from the lead-in to the entry.
 fn entry_depth(d: &Dims) -> i64 {
-    let (lead_in, entry, _) = openings(d);
+    entry_depth_at(tighter_pitch(d))
+}
+
+/// [`entry_depth`] at a tighter pitch of `pitch`.
+fn entry_depth_at(pitch: i64) -> i64 {
+    let (lead_in, entry, _) = openings_at(pitch);
     div_round(lead_in - entry, 2).unwrap_or(0)
 }
 
@@ -608,17 +670,192 @@ fn diagonal(side: i64) -> i64 {
 
 /// The drill and land diameters.
 fn drill_and_land(d: &Dims) -> (i64, i64) {
-    let diagonal = diagonal(d.pin_side);
+    drill_and_land_at(d.pin_side, tighter_pitch(d))
+}
+
+/// [`drill_and_land`] for posts of `pin_side` at a tighter pitch of
+/// `pitch`.
+fn drill_and_land_at(pin_side: i64, pitch: i64) -> (i64, i64) {
+    let diagonal = diagonal(pin_side);
     let drill = diagonal + DRILL_EXTRA_NM;
-    let pitch = if d.rows > 1 {
-        d.pitch.min(d.row_pitch)
-    } else {
-        d.pitch
-    };
     let land = (diagonal + LAND_EXTRA_NM)
         .min(pitch - LAND_GAP_NM)
         .max(drill + MIN_RING_NM);
     (drill, land)
+}
+
+/// A pin header's values at a standard pitch, as the presets give them:
+/// Samtec TSW at 2.54 mm, the 2.00 and 1.27 mm starter rows.
+struct PinRow {
+    pitch: i64,
+    pin_side: i64,
+    body_height: i64,
+    pin_above: i64,
+    pin_below: i64,
+}
+
+const PIN_ROWS: [PinRow; 3] = [
+    PinRow {
+        pitch: 1_270_000,
+        pin_side: 400_000,
+        body_height: 1_000_000,
+        pin_above: 3_000_000,
+        pin_below: 2_300_000,
+    },
+    PinRow {
+        pitch: 2_000_000,
+        pin_side: 500_000,
+        body_height: 2_000_000,
+        pin_above: 4_000_000,
+        pin_below: 2_800_000,
+    },
+    PinRow {
+        pitch: 2_540_000,
+        pin_side: 640_000,
+        body_height: 2_540_000,
+        pin_above: 5_840_000,
+        pin_below: 2_540_000,
+    },
+];
+
+/// The socket presets' pitch (Würth Elektronik WR-PHD, 2.54 mm), which
+/// their other values scale with.
+const SOCKET_PITCH_NM: i64 = 2_540_000;
+/// A through-hole socket strip's values at that pitch (its presets): body
+/// height, the tail below the seating plane (as a share of a pin header's
+/// there, 3.1 mm of 2.54 mm) and the oval land across a single row.
+const SOCKET_BODY_NM: i64 = 8_500_000;
+const SOCKET_TAIL_NM: i64 = 3_100_000;
+const SOCKET_LAND_NM: i64 = 2_800_000;
+/// A bottom-entry SMD socket's values at that pitch (its presets): tail
+/// width, body height, land length, width and span, mating hole, tails'
+/// span and standoff. Scaled together with the pitch they keep every rule
+/// of [`style_problem`] with margin (lands clear of the holes by 0.96 of
+/// the scale, tails outside the body by 2.12).
+const SMD_TAIL_NM: i64 = 500_000;
+const SMD_BODY_NM: i64 = 3_700_000;
+const SMD_LAND_LENGTH_NM: i64 = 1_800_000;
+const SMD_LAND_WIDTH_NM: i64 = 900_000;
+const SMD_LAND_SPAN_NM: i64 = 6_400_000;
+const SMD_MATING_HOLE_NM: i64 = 1_100_000;
+const SMD_TAIL_SPAN_NM: i64 = 7_200_000;
+const SMD_STANDOFF_NM: i64 = 200_000;
+
+/// `nm × pitch / at`, to the nearest nanometre: a value given at pitch
+/// `at` scaled to `pitch`.
+fn scaled(nm: i64, pitch: i64, at: i64) -> i64 {
+    div_round(nm.saturating_mul(pitch), at).unwrap_or(nm)
+}
+
+/// A pin header's value at `pitch` from [`PIN_ROWS`]: the row's own at a
+/// standard pitch, linear between neighbouring rows, and in proportion to
+/// the nearest row below 1.27 mm or above 2.54 mm.
+fn pin_value(pitch: i64, value: fn(&PinRow) -> i64) -> i64 {
+    let mut below: Option<&PinRow> = None;
+    for row in &PIN_ROWS {
+        if pitch <= row.pitch {
+            return match below {
+                None => scaled(value(row), pitch, row.pitch),
+                Some(b) => {
+                    let (lo, hi) = (value(b), value(row));
+                    lo + div_round(
+                        (hi - lo).saturating_mul(pitch - b.pitch),
+                        row.pitch - b.pitch,
+                    )
+                    .unwrap_or(0)
+                }
+            };
+        }
+        below = Some(row);
+    }
+    below.map_or(0, |row| scaled(value(row), pitch, row.pitch))
+}
+
+/// The values that follow style, pitch and rows (see [`Header`]'s
+/// `derive_params`), for a pitch in range. Row pitch: the pitch. Pin
+/// header: [`pin_value`] for the post, base and pin lengths, round lands.
+/// Through-hole socket: the post and tail of [`pin_value`] (the tail as
+/// the socket presets' share), the body and a single row's oval land in
+/// proportion to the presets' (the land never shorter than its width;
+/// several rows take round lands, an oval across the rows would reach the
+/// next row's land); the body at least the cavity's floor, entry, roof and
+/// leaf. Bottom-entry SMD socket: two rows, every value in proportion to
+/// the presets', the body at least the standoff, both entries and roofs and
+/// a leaf. Each value is kept inside its parameter's range.
+fn derived(style: Style, pitch: i64, rows: i64) -> Vec<(&'static str, i64)> {
+    let mut out = vec![("row_pitch", pitch)];
+    match style {
+        Style::Pin => {
+            out.push(("pin_side", pin_value(pitch, |r| r.pin_side)));
+            out.push(("body_height", pin_value(pitch, |r| r.body_height)));
+            out.push(("pin_above", pin_value(pitch, |r| r.pin_above)));
+            out.push(("pin_below", pin_value(pitch, |r| r.pin_below)));
+            out.push(("land_length", 0));
+        }
+        Style::Socket => {
+            let side = ux::clamp(pin_value(pitch, |r| r.pin_side), 100 * UM, 2 * MM);
+            let tail = scaled(
+                pin_value(pitch, |r| r.pin_below),
+                SOCKET_TAIL_NM,
+                SOCKET_PITCH_NM,
+            );
+            let cavity = SOCKET_FLOOR_NM + entry_depth_at(pitch) + SOCKET_ROOF_NM + LEAF_NM + UM;
+            let body = scaled(SOCKET_BODY_NM, pitch, SOCKET_PITCH_NM).max(cavity);
+            let land = if rows > 1 {
+                0
+            } else {
+                scaled(SOCKET_LAND_NM, pitch, SOCKET_PITCH_NM).max(drill_and_land_at(side, pitch).1)
+            };
+            out.push(("pin_side", side));
+            out.push(("pin_below", tail));
+            out.push(("body_height", body));
+            out.push(("land_length", land));
+        }
+        Style::SocketSmdBottom => {
+            let at = |nm: i64| scaled(nm, pitch, SOCKET_PITCH_NM);
+            let standoff = at(SMD_STANDOFF_NM);
+            let cavity = standoff + 2 * (entry_depth_at(pitch) + SOCKET_ROOF_NM) + LEAF_NM + UM;
+            out.push(("rows", 2));
+            out.push(("pin_side", at(SMD_TAIL_NM)));
+            out.push(("body_height", at(SMD_BODY_NM).max(cavity)));
+            out.push(("land_length", at(SMD_LAND_LENGTH_NM)));
+            out.push(("land_width", at(SMD_LAND_WIDTH_NM)));
+            out.push(("land_span", at(SMD_LAND_SPAN_NM)));
+            out.push(("mating_hole", at(SMD_MATING_HOLE_NM)));
+            out.push(("tail_span", at(SMD_TAIL_SPAN_NM)));
+            out.push(("standoff", standoff));
+        }
+    }
+    out
+}
+
+/// The suggestions at the form's `params`: [`derived`], each value
+/// clamped into its parameter's range. Nothing while the style or pitch is
+/// unreadable or out of range.
+fn derive(params: &v1::Params) -> v1::Params {
+    let mut out = v1::Params::new();
+    let style = ux::text(params, "style").and_then(Style::of);
+    let pitch = ux::int(params, "pitch").filter(|p| (500 * UM..=10 * MM).contains(p));
+    let (Some(style), Some(pitch)) = (style, pitch) else {
+        return out;
+    };
+    let rows = if style == Style::SocketSmdBottom {
+        2
+    } else {
+        ux::clamp(ux::int(params, "rows").unwrap_or(1), 1, MAX_ROWS)
+    };
+    let description = description_with(Vec::new());
+    for (key, value) in derived(style, pitch, rows) {
+        let range = description.params().iter().find_map(|p| match p.ty {
+            ParamType::Length { min_nm, max_nm, .. } if p.key == key => Some((min_nm, max_nm)),
+            ParamType::Count { min, max, .. } if p.key == key => Some((min, max)),
+            _ => None,
+        });
+        if let Some((min, max)) = range {
+            out.insert(key.into(), ParamValue::Int(ux::clamp(value, min, max)));
+        }
+    }
+    out
 }
 
 fn pads(d: &Dims) -> Vec<Pad> {
@@ -974,6 +1211,12 @@ impl Generator for Header {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    /// Rows, row pitch and every dimension follow the style and pitch
+    /// (and a socket strip's land the rows): see [`derived`].
+    fn derive_params(params: &v1::Params) -> v1::Params {
+        derive(params)
     }
 }
 

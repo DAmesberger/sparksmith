@@ -42,6 +42,8 @@ pub fn param() -> Param {
         default: ParamValue::List(Vec::new()),
         group: Some("marking".into()),
         context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 
@@ -59,6 +61,8 @@ pub fn dot_param() -> Param {
         default: ParamValue::Bool(false),
         group: Some("marking".into()),
         context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 
@@ -82,6 +86,8 @@ pub fn height_param() -> Param {
         default: ParamValue::Int(0),
         group: Some("marking".into()),
         context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 
@@ -109,6 +115,8 @@ pub fn codes_param() -> Param {
         default: ParamValue::List(Vec::new()),
         group: Some("marking".into()),
         context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 

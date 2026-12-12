@@ -45,6 +45,8 @@ pub fn mask_expansion_param(standalone_nm: i64) -> Param {
         default: ParamValue::Int(standalone_nm),
         group: Some("lands".into()),
         context: Some("project.mask.expansion".into()),
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 

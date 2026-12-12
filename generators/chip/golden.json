@@ -3,37 +3,37 @@
   {
    "name": "resistor 0603, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "resistor", "length": 1600000, "width": 800000, "height": 450000, "termination": 300000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "fa8a4973873ee12d09312bfacb70c08009429770f83f3a15209e0ec5f7edbeec"
+   "result": "491f6abefe27905b1a4460947cc6abeece1e18c3539779bf72a75a4f015aa798"
   },
   {
    "name": "resistor 0603 US symbol, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "resistor", "length": 1600000, "width": 800000, "height": 450000, "termination": 300000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "us", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "5ce0ddc17923dc9c7bfcbed6a59e4000fe735ec42b7dd3263476916adf38770e"
+   "result": "8576d77c23a15f6c19ae6487eccd0c052bfffd016cdc29596d3fa84e3b623723"
   },
   {
    "name": "resistor 0603, package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "part": "resistor", "length": 1600000, "width": 800000, "height": 450000, "termination": 300000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "b132d685c61327abac27a629c02fce2d5f02ad2a254295f21ce14ef5d191f202"
+   "result": "7134b1a6ce80bf14b251d194c4cda7a9cbe5a3a32d4eb27e71d76a3ef1bc9d52"
   },
   {
    "name": "resistor 0201 (trimmed heel), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "resistor", "length": 600000, "width": 300000, "height": 230000, "termination": 150000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "5dca97f36c28f1d1ce5a5e369a377bac7a4cd94c0f52be1fe4ce072d5d5272d1"
+   "result": "f1c5d67defdfdebdb5d07b94080fcd35a5325ce6459b040f25d5d6f89e241e9e"
   },
   {
    "name": "capacitor 0805, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "capacitor", "length": 2000000, "width": 1250000, "height": 1250000, "termination": 500000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "ef915fb77677db111b05eb339e9573d313047385e8a337676ffbce5d37a3ecd6"
+   "result": "0225daa26db1676e17c684359e6a317bd9bcd16c839771a458d76641781ac475"
   },
   {
    "name": "inductor 1206, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "inductor", "length": 3200000, "width": 1600000, "height": 1100000, "termination": 500000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "99b5c5084308c92f553e86541615de7fbacf9d466001a5476523d495ca14bc92"
+   "result": "30db6a72809c7d1bd5cb8572cca6557314a7b41d0b494391c2d179da3a45907b"
   },
   {
    "name": "ferrite bead 0603, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "ferrite", "length": 1600000, "width": 800000, "height": 800000, "termination": 300000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": [], "resistor_code": "auto", "marking_height": 0}},
-   "result": "c2ff132ad071dad19b676af98e4cc8fe19a24405b75528665ce3d501c92ae32f"
+   "result": "682810f3d431ed49c631ba7fa1c70d17365fc0be922c040c2531901928963c12"
   },
   {
    "name": "LED 0603 (given lands), component",
@@ -43,8 +43,8 @@
   {
    "name": "resistor 0603 marked, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "part": "resistor", "length": 1600000, "width": 800000, "height": 450000, "termination": 300000, "lands": "estimated", "land_length": 900000, "land_width": 1000000, "land_pitch": 1300000, "land_gap_min": 200000, "resistor_style": "iec", "marking": ["{field:Resistance|code3}"], "resistor_code": "auto", "marking_height": 0}},
-   "result": "fa8a4973873ee12d09312bfacb70c08009429770f83f3a15209e0ec5f7edbeec"
+   "result": "491f6abefe27905b1a4460947cc6abeece1e18c3539779bf72a75a4f015aa798"
   }
  ],
- "outputs": "0af5f20496e04ff6e499bb58977ba9e3b97e6085026e0643993b3302ee46451d"
+ "outputs": "96bcf97c54341997462a7ac8e3f56c875f36ae3a8399a2ef284d5d8b7bfb2f5b"
 }

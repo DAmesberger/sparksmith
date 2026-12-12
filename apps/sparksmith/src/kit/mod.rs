@@ -28,6 +28,7 @@ pub mod pick;
 pub mod review;
 mod rows;
 mod search;
+mod stepper;
 pub use sparksmith_ui::severity;
 pub mod text;
 pub mod toast;
@@ -39,6 +40,9 @@ pub use item_row::*;
 pub use pick::{PickResponse, PickRow, Tick, pick_row};
 pub use rows::*;
 pub use search::*;
+#[cfg(test)]
+pub use stepper::stepped;
+pub use stepper::{auto_tag, quick_picks, stepper};
 pub use toast::{PillResponse, pill, state_chip, status_chip};
 pub use tree::*;
 pub use {dialog::DialogPanel, issues::issue_line, severity::severity_glyph};

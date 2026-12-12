@@ -35,12 +35,13 @@ pub mod pins;
 #[cfg(feature = "step")]
 pub mod step;
 pub mod units;
+pub mod ux;
 
 pub use sparksmith_generator_abi as abi;
 pub use sparksmith_generator_abi::v1;
 
 use alloc::vec::Vec;
-use v1::{Description, Generation, Problem, Request};
+use v1::{Capability, Description, Effect, Generation, Params, Problem, Request};
 
 /// A generator: a pure function from complete parameters to a part body.
 pub trait Generator {
@@ -55,13 +56,54 @@ pub trait Generator {
     fn generate_for_given_lands(request: &Request) -> Result<Generation, Vec<Problem>> {
         Self::generate(request)
     }
+
+    /// Suggested values for the parameters that follow others
+    /// ([`v1::Param::derived_from`]), from the form's current `params`
+    /// (complete while a form edits them, but possibly out of range): the
+    /// [`v1::DERIVE_PARAMS`] capability. Integers only and deterministic,
+    /// like [`Generator::generate`]. The SDK keeps only suggestions of the
+    /// parameter's type and range that change a value ([`ux::derived`]);
+    /// a host applies them to the parameters the person has not set by
+    /// hand. None by default.
+    fn derive_params(_params: &Params) -> Params {
+        Params::new()
+    }
 }
 
 /// The description a module reports: the generator's own with the
 /// parameters the SDK applies around it (the land pattern, the pin table
 /// and the part numbers).
 pub fn described<G: Generator>() -> Description {
-    orderable::declare(pins::declare(land_pattern::declare(G::describe())))
+    let mut description = orderable::declare(pins::declare(land_pattern::declare(G::describe())));
+    if description
+        .params()
+        .iter()
+        .any(|p| !p.derived_from.is_empty())
+    {
+        description.capabilities.push(derive_capability());
+    }
+    description
+}
+
+/// The [`v1::DERIVE_PARAMS`] capability a module declares when any of its
+/// parameters follows others: of effect none, its parameters those of the
+/// part capability.
+fn derive_capability() -> Capability {
+    Capability {
+        name: v1::DERIVE_PARAMS.into(),
+        effect: Effect::None,
+        title: Some("Suggest the values that follow the parameters given".into()),
+        params: Vec::new(),
+        rules: Vec::new(),
+        presets: Vec::new(),
+        part: None,
+    }
+}
+
+/// `G`'s suggestions at `params` ([`Generator::derive_params`]), only those
+/// a form can take ([`ux::derived`]).
+pub fn derive<G: Generator>(params: &Params) -> Params {
+    ux::derived(&G::describe(), params, G::derive_params(params))
 }
 
 /// `G` run for `request` with every parameter the SDK applies around it.

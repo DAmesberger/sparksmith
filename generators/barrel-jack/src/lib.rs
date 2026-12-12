@@ -16,6 +16,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
@@ -76,6 +77,7 @@ fn len(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group: &s
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -86,6 +88,43 @@ fn coord(key: &str, label: &str, default: i64, group: &str) -> Param {
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "bezel_depth",
+    "bore_diameter",
+    "bore_z",
+    "bore_depth",
+    "tail_length",
+    "p1_x",
+    "p1_y",
+    "p1_pad_w",
+    "p1_pad_l",
+    "p1_slot_w",
+    "p1_slot_l",
+    "p2_x",
+    "p2_y",
+    "p2_pad_w",
+    "p2_pad_l",
+    "p2_slot_w",
+    "p2_slot_l",
+    "p3_x",
+    "p3_y",
+    "p3_pad_w",
+    "p3_pad_l",
+    "p3_slot_w",
+    "p3_slot_l",
+    "shield_x",
+    "shield_y",
+    "shield_pad_w",
+    "shield_pad_l",
+    "shield_slot_w",
+    "shield_slot_l",
+    "peg_y1",
+    "peg_y2",
+    "peg_hole",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     let params = vec![
@@ -106,6 +145,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("tht_3pin".into()),
             group: Some("body".into()),
             context: None,
+            ..Param::BLANK
         },
         len(
             "body_width",
@@ -138,7 +178,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             3_500_000,
             "body",
-        ),
+        )
+        .visible_unless("style", &["tht_shielded"]),
         len(
             "bore_diameter",
             "Front entry bore diameter",
@@ -170,7 +211,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             4 * MM,
             2 * MM,
             "body",
-        ),
+        )
+        .quick_lengths_nm(&[2_000_000, 2_100_000, 2_500_000]),
         len(
             "tail_length",
             "Through-hole blade length below board",
@@ -178,7 +220,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             3_500_000,
             "leads",
-        ),
+        )
+        .visible_unless("style", &["smd_3pin"]),
         coord("p1_x", "Pin 1 (VIN) center x", 0, "lands"),
         coord("p1_y", "Pin 1 (VIN) center y", 6_500_000, "lands"),
         len(
@@ -204,7 +247,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_600_000,
             "lands",
-        ),
+        )
+        .visible_unless("style", &["smd_3pin"]),
         len(
             "p1_slot_l",
             "Pin 1 slot length (y)",
@@ -212,7 +256,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_000_000,
             "lands",
-        ),
+        )
+        .visible_unless("style", &["smd_3pin"]),
         coord("p2_x", "Pin 2 (GND) center x", 0, "lands"),
         coord("p2_y", "Pin 2 (GND) center y", 500_000, "lands"),
         len(
@@ -238,7 +283,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_600_000,
             "lands",
-        ),
+        )
+        .visible_unless("style", &["smd_3pin"]),
         len(
             "p2_slot_l",
             "Pin 2 slot length (y)",
@@ -246,9 +292,12 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_000_000,
             "lands",
-        ),
-        coord("p3_x", "Pin 3 (SHUNT) center x", 4_700_000, "lands"),
-        coord("p3_y", "Pin 3 (SHUNT) center y", 3_500_000, "lands"),
+        )
+        .visible_unless("style", &["smd_3pin"]),
+        coord("p3_x", "Pin 3 (SHUNT) center x", 4_700_000, "lands")
+            .visible_unless("style", &["tht_shielded"]),
+        coord("p3_y", "Pin 3 (SHUNT) center y", 3_500_000, "lands")
+            .visible_unless("style", &["tht_shielded"]),
         len(
             "p3_pad_w",
             "Pin 3 pad width (x)",
@@ -256,7 +305,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             2_000_000,
             "lands",
-        ),
+        )
+        .visible_unless("style", &["tht_shielded"]),
         len(
             "p3_pad_l",
             "Pin 3 pad length (y)",
@@ -264,7 +314,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             4_000_000,
             "lands",
-        ),
+        )
+        .visible_unless("style", &["tht_shielded"]),
         len(
             "p3_slot_w",
             "Pin 3 slot width (x)",
@@ -272,7 +323,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_000_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &["tht_3pin"]),
         len(
             "p3_slot_l",
             "Pin 3 slot length (y)",
@@ -280,7 +332,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             3_000_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &["tht_3pin"]),
         len(
             "shield_x",
             "Shield tab half-span x",
@@ -288,8 +341,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             12 * MM,
             4_500_000,
             "shield",
-        ),
-        coord("shield_y", "Shield tab center y", -1_500_000, "shield"),
+        )
+        .visible_when_is("style", &["tht_shielded"]),
+        coord("shield_y", "Shield tab center y", -1_500_000, "shield")
+            .visible_when_is("style", &["tht_shielded"]),
         len(
             "shield_pad_w",
             "Shield pad width (x)",
@@ -297,7 +352,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             2_000_000,
             "shield",
-        ),
+        )
+        .visible_when_is("style", &["tht_shielded"]),
         len(
             "shield_pad_l",
             "Shield pad length (y)",
@@ -305,7 +361,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             3_500_000,
             "shield",
-        ),
+        )
+        .visible_when_is("style", &["tht_shielded"]),
         len(
             "shield_slot_w",
             "Shield slot width (x)",
@@ -313,7 +370,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_000_000,
             "shield",
-        ),
+        )
+        .visible_when_is("style", &["tht_shielded"]),
         len(
             "shield_slot_l",
             "Shield slot length (y)",
@@ -321,9 +379,12 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             2_500_000,
             "shield",
-        ),
-        coord("peg_y1", "Front locating peg y", -3_500_000, "mechanical"),
-        coord("peg_y2", "Rear locating peg y", 4_800_000, "mechanical"),
+        )
+        .visible_when_is("style", &["tht_shielded"]),
+        coord("peg_y1", "Front locating peg y", -3_500_000, "mechanical")
+            .visible_unless("style", &["tht_3pin"]),
+        coord("peg_y2", "Rear locating peg y", 4_800_000, "mechanical")
+            .visible_when_is("style", &["smd_3pin"]),
         len(
             "peg_hole",
             "Locating peg hole diameter",
@@ -331,7 +392,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             4 * MM,
             1_600_000,
             "mechanical",
-        ),
+        )
+        .visible_unless("style", &["tht_3pin"]),
     ];
     let rules = vec![
         Rule {
@@ -368,24 +430,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "barrel-jack".into(),
-        version: VERSION,
-        title: "DC power barrel jacks".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a DC power barrel jack".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "barrel-jack".into(),
+            version: VERSION,
+            title: "DC power barrel jacks".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a DC power barrel jack".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct PinSpec {

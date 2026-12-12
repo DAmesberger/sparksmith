@@ -35,6 +35,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Lead, Opening, Package, PackageGeometry, Pad,
@@ -104,6 +105,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -112,10 +114,15 @@ fn count(key: &str, label: &str, min: i64, max: i64, default: i64) -> Param {
         key: key.into(),
         label: label.into(),
         help: None,
-        ty: ParamType::Count { min, max },
+        ty: ParamType::Count {
+            min,
+            max,
+            step: None,
+        },
         default: ParamValue::Int(default),
         group: Some("leads".into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -124,6 +131,29 @@ fn count(key: &str, label: &str, min: i64, max: i64, default: i64) -> Param {
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "step_s",
+    "step_n",
+    "body_height",
+    "standoff",
+    "span",
+    "lead_width",
+    "lead_thickness",
+    "foot_length",
+    "tab_width",
+    "tab_length",
+    "flange",
+    "lands",
+    "land_width",
+    "land_length",
+    "land_span",
+    "tab_land_width",
+    "tab_land_length",
+    "construction",
+];
 
 /// The description, with `presets` (generate checks parameters against it
 /// without reading the preset table).
@@ -147,6 +177,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         default: ParamValue::Text("estimated".into()),
         group: Some("lands".into()),
         context: None,
+        ..Param::BLANK
     };
     let construction = Param {
         key: "construction".into(),
@@ -164,6 +195,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         default: ParamValue::Text("moulded".into()),
         group: Some("body".into()),
         context: None,
+        ..Param::BLANK
     };
     // The defaults: an original SOT-23-3 in round numbers, from no drawing
     // (the host's typical tabbed form).
@@ -245,8 +277,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("none".into()),
             group: Some("tab".into()),
             context: None,
+            ..Param::BLANK
         },
-        length("tab_width", "Tab width", 100 * UM, 50 * MM, 3 * MM, "tab"),
+        length("tab_width", "Tab width", 100 * UM, 50 * MM, 3 * MM, "tab")
+            .visible_unless("tab", &["none"]),
         length(
             "tab_length",
             "Tab length on the seating plane",
@@ -254,7 +288,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             50 * MM,
             900 * UM,
             "tab",
-        ),
+        )
+        .visible_unless("tab", &["none"]),
         length(
             "flange",
             "Flange beyond the body's +y edge",
@@ -262,7 +297,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             MM,
             "tab",
-        ),
+        )
+        .visible_when_is("tab", &["flange"]),
         lands,
         length(
             "land_width",
@@ -271,8 +307,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             600 * UM,
             "lands",
-        ),
-        length("land_length", "Land length", 50 * UM, 10 * MM, MM, "lands"),
+        )
+        .visible_when_is("lands", &["explicit"]),
+        length("land_length", "Land length", 50 * UM, 10 * MM, MM, "lands")
+            .visible_when_is("lands", &["explicit"]),
         length(
             "land_span",
             "Rows' land span, centre to centre",
@@ -280,7 +318,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             60 * MM,
             2_200_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
         length(
             "tab_land_width",
             "Tab land width",
@@ -288,7 +327,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             50 * MM,
             3_200_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
         length(
             "tab_land_length",
             "Tab land length",
@@ -296,7 +336,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             50 * MM,
             1_500_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
     ];
     params.push(construction);
     params.push(sparksmith_generator_sdk::marking::param());
@@ -361,24 +402,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "tabbed".into(),
-        version: VERSION,
-        title: "Tabbed small-outline and power packages".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a SOT, SOT-223 or DPAK package".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "tabbed".into(),
+            version: VERSION,
+            title: "Tabbed small-outline and power packages".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a SOT, SOT-223 or DPAK package".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 fn choice(key: &str, label: &str) -> Choice {

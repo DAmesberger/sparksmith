@@ -71,6 +71,15 @@ pub mod imports {
 /// in, a [`Generation`] out, hashed.
 pub const GENERATE_PART: &str = "generate-part";
 
+/// The capability that suggests dependent parameters: effect
+/// [`Effect::None`], the current parameters in ([`Invoke::params`], no
+/// scope), the suggested values of the parameters that follow them out,
+/// as canonical [`Params`]. A host offers each suggestion for a parameter
+/// whose [`Param::derived_from`] names a changed one, unless the person
+/// set that parameter by hand. Pure and deterministic like
+/// [`GENERATE_PART`]: integers only, the same answer on every host.
+pub const DERIVE_PARAMS: &str = "derive-params";
+
 /// The error code `call` answers in an invoke of effect [`Effect::None`].
 pub const REFUSED_PURE: &str = "plugin.pure";
 
@@ -314,6 +323,108 @@ pub struct Param {
     /// parameters. The module never reads project state itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Whether a form shows it up front or in its advanced section.
+    #[serde(default, skip_serializing_if = "ParamTier::is_primary")]
+    pub tier: ParamTier,
+    /// When the parameter applies at all: a form hides it otherwise. The
+    /// parameter still has its value, and the module still checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<VisibleWhen>,
+    /// The parameters whose change makes the module suggest a new value
+    /// for this one ([`DERIVE_PARAMS`]); empty for one it never suggests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<String>,
+    /// Standard values a form offers to pick at once (e.g. pitches of
+    /// 1.27, 2.00 and 2.54 mm), each of the parameter's type and range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_values: Vec<ParamValue>,
+}
+
+impl Param {
+    /// A parameter with every field empty and of no use on its own: the
+    /// base of a struct update that names the fields a parameter sets
+    /// (`Param { key, label, ty, default, ..Param::BLANK }`), so a field
+    /// added later defaults the same way it does on the wire.
+    pub const BLANK: Param = Param {
+        key: String::new(),
+        label: String::new(),
+        help: None,
+        ty: ParamType::Bool,
+        default: ParamValue::Bool(false),
+        group: None,
+        context: None,
+        tier: ParamTier::Primary,
+        visible_when: None,
+        derived_from: Vec::new(),
+        quick_values: Vec::new(),
+    };
+
+    /// Whether it applies at `params` ([`Param::visible_when`]): always
+    /// without a condition; with one, when the parameter it names has (or
+    /// has not) one of its values. A condition naming a parameter `params`
+    /// lacks never holds for `equals` and always for `not_equals`.
+    pub fn visible(&self, params: &Params) -> bool {
+        match &self.visible_when {
+            None => true,
+            Some(VisibleWhen::Equals { param, values }) => {
+                params.get(param).is_some_and(|v| values.contains(v))
+            }
+            Some(VisibleWhen::NotEquals { param, values }) => {
+                params.get(param).is_none_or(|v| !values.contains(v))
+            }
+        }
+    }
+}
+
+/// Where a form shows a parameter.
+#[cfg_attr(feature = "host-schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamTier {
+    /// Up front: what a person sets to choose the part.
+    #[default]
+    Primary,
+    /// In the advanced section: fine tuning most parts leave as they are.
+    Advanced,
+}
+
+impl ParamTier {
+    fn is_primary(&self) -> bool {
+        *self == ParamTier::Primary
+    }
+}
+
+/// When a parameter applies: by another parameter's value.
+#[cfg_attr(feature = "host-schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum VisibleWhen {
+    /// When `param` has one of `values`.
+    Equals {
+        param: String,
+        values: Vec<ParamValue>,
+    },
+    /// When `param` has none of `values`.
+    NotEquals {
+        param: String,
+        values: Vec<ParamValue>,
+    },
+}
+
+impl VisibleWhen {
+    /// The parameter the condition reads.
+    pub fn param(&self) -> &str {
+        match self {
+            Self::Equals { param, .. } | Self::NotEquals { param, .. } => param,
+        }
+    }
+
+    /// The values the condition compares with.
+    pub fn values(&self) -> &[ParamValue] {
+        match self {
+            Self::Equals { values, .. } | Self::NotEquals { values, .. } => values,
+        }
+    }
 }
 
 /// A parameter's type and range.
@@ -337,6 +448,11 @@ pub enum ParamType {
     Count {
         min: i64,
         max: i64,
+        /// The step a form's `−` and `+` take (e.g. 2 for a dual-row
+        /// package, 4 for a four-sided one); 1 when absent. A form steps
+        /// to the multiples of it; the module checks what it accepts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<i64>,
     },
     /// One of a fixed set of keys.
     Enum {
@@ -1289,4 +1405,118 @@ pub struct FieldValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
     pub basis: Basis,
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    use crate::{CodecError, codec};
+    use alloc::vec;
+
+    fn pitch() -> Param {
+        Param {
+            key: "pitch".into(),
+            label: "Pitch".into(),
+            ty: ParamType::Length {
+                min_nm: 500_000,
+                max_nm: 10_000_000,
+                step_nm: None,
+            },
+            default: ParamValue::Int(2_540_000),
+            tier: ParamTier::Advanced,
+            visible_when: Some(VisibleWhen::NotEquals {
+                param: "style".into(),
+                values: vec![ParamValue::Text("socket_smd_bottom".into())],
+            }),
+            derived_from: vec!["style".into()],
+            quick_values: vec![ParamValue::Int(1_270_000), ParamValue::Int(2_540_000)],
+            ..Param::BLANK
+        }
+    }
+
+    #[test]
+    fn form_metadata_round_trips_canonically() -> Result<(), CodecError> {
+        let param = pitch();
+        let bytes = codec::encode(&param)?;
+        assert_eq!(
+            core::str::from_utf8(&bytes).ok(),
+            Some(
+                r#"{"default":2540000,"derived_from":["style"],"key":"pitch","label":"Pitch","quick_values":[1270000,2540000],"tier":"advanced","type":{"length":{"max_nm":10000000,"min_nm":500000}},"visible_when":{"kind":"not_equals","param":"style","values":["socket_smd_bottom"]}}"#
+            )
+        );
+        let back: Param = codec::decode(&bytes, usize::MAX)?;
+        assert_eq!(back, param);
+        Ok(())
+    }
+
+    /// A parameter written before the form metadata existed reads as a
+    /// primary one, always shown, never suggested, with no quick picks; and
+    /// a primary one writes no `tier`, so such a parameter's bytes are
+    /// what they were.
+    #[test]
+    fn a_parameter_without_form_metadata_reads_with_the_defaults() -> Result<(), CodecError> {
+        let old =
+            br#"{"default":5,"key":"pins","label":"Pins","type":{"count":{"max":64,"min":1}}}"#;
+        let param: Param = codec::decode(old, usize::MAX)?;
+        assert_eq!(param.tier, ParamTier::Primary);
+        assert_eq!(param.visible_when, None);
+        assert!(param.derived_from.is_empty() && param.quick_values.is_empty());
+        assert_eq!(
+            param.ty,
+            ParamType::Count {
+                min: 1,
+                max: 64,
+                step: None
+            }
+        );
+        assert_eq!(codec::encode(&param)?, old.to_vec());
+        let stepped: Param = codec::decode(
+            br#"{"default":8,"key":"pins","label":"Pins","type":{"count":{"max":64,"min":4,"step":4}}}"#,
+            usize::MAX,
+        )?;
+        assert!(matches!(stepped.ty, ParamType::Count { step: Some(4), .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_condition_fields_are_refused() {
+        let wrong = br#"{"kind":"equals","param":"style","values":["pin"],"also":1}"#;
+        assert!(codec::decode::<VisibleWhen>(wrong, usize::MAX).is_err());
+        let unknown_kind = br#"{"kind":"greater","param":"style","values":["pin"]}"#;
+        assert!(codec::decode::<VisibleWhen>(unknown_kind, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn visibility_reads_the_named_parameter() {
+        let mut params = Params::new();
+        let param = pitch();
+        assert!(param.visible(&params), "not_equals holds when absent");
+        params.insert("style".into(), ParamValue::Text("pin".into()));
+        assert!(param.visible(&params));
+        params.insert("style".into(), ParamValue::Text("socket_smd_bottom".into()));
+        assert!(!param.visible(&params));
+        let smd_only = Param {
+            visible_when: Some(VisibleWhen::Equals {
+                param: "style".into(),
+                values: vec![ParamValue::Text("socket_smd_bottom".into())],
+            }),
+            ..pitch()
+        };
+        assert!(smd_only.visible(&params));
+        params.clear();
+        assert!(!smd_only.visible(&params), "equals fails when absent");
+        assert!(Param::BLANK.visible(&params));
+    }
+
+    #[test]
+    fn derive_params_is_its_own_capability_name() {
+        assert_ne!(DERIVE_PARAMS, GENERATE_PART);
+        let invoke = Invoke {
+            abi: ABI,
+            capability: DERIVE_PARAMS.into(),
+            params: Params::new(),
+            scope: None,
+        };
+        assert_eq!(invoke.request(), None, "it asks for no part");
+    }
 }

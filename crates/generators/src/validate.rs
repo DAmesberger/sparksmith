@@ -789,6 +789,9 @@ pub fn description(d: &Description) -> Result<(), Failure> {
             )));
         }
     }
+    for param in d.params() {
+        form_metadata(d, param)?;
+    }
     unique("preset", d.presets().iter().map(|p| p.key.as_str())).map_err(|f| bad(f.to_string()))?;
     for preset in d.presets() {
         for (key, value) in &preset.params {
@@ -805,6 +808,89 @@ pub fn description(d: &Description) -> Result<(), Failure> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Most quick picks, followed parameters and condition values one
+/// parameter declares.
+const MAX_FORM_ITEMS: usize = 32;
+
+/// A parameter's form metadata: quick picks of its type and range, a
+/// condition on another parameter by a value of that one's type, followed
+/// parameters that exist and are not itself, and a count's step from 1
+/// within its range.
+fn form_metadata(d: &Description, param: &v1::Param) -> Result<(), Failure> {
+    let named = |key: &str| d.params().iter().find(|p| p.key == key);
+    let over = |what: &str, n: usize| {
+        (n > MAX_FORM_ITEMS).then(|| {
+            bad(format!(
+                "Parameter \"{}\" declares {n} {what}, more than {MAX_FORM_ITEMS}.",
+                param.key
+            ))
+        })
+    };
+    for (what, n) in [
+        ("quick values", param.quick_values.len()),
+        ("parameters it follows", param.derived_from.len()),
+        (
+            "condition values",
+            param.visible_when.as_ref().map_or(0, |w| w.values().len()),
+        ),
+    ] {
+        if let Some(refusal) = over(what, n) {
+            return Err(refusal);
+        }
+    }
+    if let Some(value) = param
+        .quick_values
+        .iter()
+        .find(|v| !crate::params::fits(&param.ty, v))
+    {
+        return Err(bad(format!(
+            "Parameter \"{}\" offers the quick value {value:?}, outside its type or range.",
+            param.key
+        )));
+    }
+    if let Some(when) = &param.visible_when {
+        let Some(other) = named(when.param()).filter(|o| o.key != param.key) else {
+            return Err(bad(format!(
+                "Parameter \"{}\" is shown by \"{}\", which is not another parameter.",
+                param.key,
+                when.param()
+            )));
+        };
+        if when.values().is_empty()
+            || when
+                .values()
+                .iter()
+                .any(|v| !crate::params::fits(&other.ty, v))
+        {
+            return Err(bad(format!(
+                "Parameter \"{}\" is shown by values of \"{}\" that are not of its type.",
+                param.key, other.key
+            )));
+        }
+    }
+    for driver in &param.derived_from {
+        if driver == &param.key || named(driver).is_none() {
+            return Err(bad(format!(
+                "Parameter \"{}\" follows \"{driver}\", which is not another parameter.",
+                param.key
+            )));
+        }
+    }
+    if let ParamType::Count {
+        min,
+        max,
+        step: Some(step),
+    } = param.ty
+        && (step < 1 || step > max.saturating_sub(min).max(1))
+    {
+        return Err(bad(format!(
+            "Parameter \"{}\" steps by {step}, which is not from 1 to its range.",
+            param.key
+        )));
     }
     Ok(())
 }
@@ -977,9 +1063,6 @@ mod tests {
         d.capabilities[0].params.push(Param {
             key: "volts".into(),
             label: "Voltage".into(),
-            help: None,
-            group: None,
-            context: None,
             ty: ParamType::Quantity {
                 kind: "voltage".into(),
                 unit: "V".into(),
@@ -987,6 +1070,7 @@ mod tests {
                 max: Some("5".into()),
             },
             default: ParamValue::Text("200".into()),
+            ..Param::BLANK
         });
         assert!(refusal(&d).contains("volts"));
         d.capabilities[0].params[0].default = ParamValue::Text("3".into());
@@ -1002,6 +1086,88 @@ mod tests {
             params: [("volts".into(), ParamValue::Text("abc".into()))].into(),
         });
         assert!(refusal(&d).contains("sample"));
+    }
+
+    /// A form's metadata must name real parameters with values of their
+    /// types: a bad condition, quick pick, followed parameter or step is
+    /// refused at installation rather than met in a form.
+    #[test]
+    fn form_metadata_must_fit_the_parameters_it_names() {
+        use sparksmith_generator_abi::v1::{Param, ParamType, ParamValue, VisibleWhen};
+        let with = |extra: Param| {
+            let mut d = fixture();
+            d.capabilities[0].params.push(Param {
+                key: "style".into(),
+                label: "Style".into(),
+                ty: ParamType::Enum {
+                    choices: vec![sparksmith_generator_abi::v1::Choice {
+                        key: "pin".into(),
+                        label: "Pin".into(),
+                    }],
+                },
+                default: ParamValue::Text("pin".into()),
+                ..Param::BLANK
+            });
+            d.capabilities[0].params.push(extra);
+            d
+        };
+        let pins = Param {
+            key: "pins".into(),
+            label: "Pins".into(),
+            ty: ParamType::Count {
+                min: 2,
+                max: 64,
+                step: Some(2),
+            },
+            default: ParamValue::Int(8),
+            quick_values: vec![ParamValue::Int(8), ParamValue::Int(16)],
+            derived_from: vec!["style".into()],
+            visible_when: Some(VisibleWhen::Equals {
+                param: "style".into(),
+                values: vec![ParamValue::Text("pin".into())],
+            }),
+            ..Param::BLANK
+        };
+        assert!(description(&with(pins.clone())).is_ok());
+        let bad = [
+            Param {
+                quick_values: vec![ParamValue::Int(100)],
+                ..pins.clone()
+            },
+            Param {
+                derived_from: vec!["nothing".into()],
+                ..pins.clone()
+            },
+            Param {
+                derived_from: vec!["pins".into()],
+                ..pins.clone()
+            },
+            Param {
+                visible_when: Some(VisibleWhen::Equals {
+                    param: "nothing".into(),
+                    values: vec![ParamValue::Text("pin".into())],
+                }),
+                ..pins.clone()
+            },
+            Param {
+                visible_when: Some(VisibleWhen::NotEquals {
+                    param: "style".into(),
+                    values: vec![ParamValue::Int(3)],
+                }),
+                ..pins.clone()
+            },
+            Param {
+                ty: ParamType::Count {
+                    min: 2,
+                    max: 64,
+                    step: Some(0),
+                },
+                ..pins.clone()
+            },
+        ];
+        for param in bad {
+            assert!(refusal(&with(param.clone())).contains("pins"), "{param:?}");
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{DEG, MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux;
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Graphic, InstanceField, Lead, Opening, Package, PackageGeometry, Pad,
@@ -68,12 +69,25 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "terminal_width",
+    "terminal_rise",
+    "terminal_out",
+    "land_x",
+    "land_length",
+    "land_width",
+    "label",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // The defaults are CUI Devices' CMI-9653S-SMT.
@@ -144,6 +158,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Bool(false),
             group: Some("case".into()),
             context: None,
+            ..Param::BLANK
         },
     ];
     let rule = |text: &str, fields: &[&str]| Rule {
@@ -173,24 +188,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             when: v1::Params::new(),
         }],
     };
-    Description {
-        abi: v1::ABI,
-        id: "buzzer".into(),
-        version: VERSION,
-        title: "Magnetic buzzers (SMD)".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a surface-mount magnetic buzzer".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "buzzer".into(),
+            version: VERSION,
+            title: "Magnetic buzzers (SMD)".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a surface-mount magnetic buzzer".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

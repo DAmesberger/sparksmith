@@ -49,6 +49,8 @@ pub fn param() -> Param {
         default: ParamValue::List(Vec::new()),
         group: Some("lands".into()),
         context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
     }
 }
 

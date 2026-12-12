@@ -295,3 +295,194 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The form's values: every parameter's default (the SDK's too), then
+/// `overrides`, as the gallery fills them.
+fn form(overrides: &[(String, ParamValue)]) -> v1::Params {
+    let mut values: v1::Params = sparksmith_generator_sdk::described::<Tht>()
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    values.extend(overrides.iter().cloned());
+    values
+}
+
+/// The Primary parameters a form shows at `values`.
+fn primary_shown(values: &v1::Params) -> Vec<String> {
+    sparksmith_generator_sdk::described::<Tht>()
+        .params()
+        .iter()
+        .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(values))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
+#[test]
+fn the_form_opens_to_two_to_six_primary_fields() {
+    let mut cases = vec![("defaults".to_string(), form(&[]))];
+    for p in description().presets() {
+        cases.push((p.key.clone(), form(&preset(&p.key))));
+    }
+    for (name, values) in cases {
+        let shown = primary_shown(&values);
+        assert!(
+            (2..=6).contains(&shown.len()),
+            "{name}: {} primary fields shown: {shown:?}",
+            shown.len()
+        );
+    }
+}
+
+#[test]
+fn form_metadata_names_real_parameters() {
+    let description = sparksmith_generator_sdk::described::<Tht>();
+    let keys: Vec<&str> = description
+        .params()
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    for p in description.params() {
+        if let Some(when) = &p.visible_when {
+            assert!(
+                keys.contains(&when.param()) && when.param() != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(
+                keys.contains(&driver.as_str()) && *driver != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for quick in &p.quick_values {
+            assert!(
+                sparksmith_generator_sdk::abi::params::fits(&p.ty, quick),
+                "{}",
+                p.key
+            );
+        }
+    }
+}
+
+/// `values` with the suggestions applied, as a host applies them with
+/// nothing pinned; then a check that deriving again suggests nothing.
+fn apply_derived(values: &mut v1::Params, name: &str) {
+    let suggested = sparksmith_generator_sdk::derive::<Tht>(values);
+    values.extend(suggested);
+    let again = sparksmith_generator_sdk::derive::<Tht>(values);
+    assert!(again.is_empty(), "{name}: not a fixpoint, again {again:?}");
+}
+
+/// Every scope makes a part whose leads sit on their lands.
+fn makes_a_sound_part(values: &v1::Params, name: &str) {
+    for scope in [Scope::Component, Scope::Package] {
+        let g = sparksmith_generator_sdk::generate::<Tht>(&Request {
+            abi: v1::ABI,
+            scope,
+            params: values.clone(),
+        });
+        assert!(g.is_ok(), "{name} {scope:?}: {:?}", g.as_ref().err());
+        let Ok(g) = g else { return };
+        assert!(
+            golden::leads_off_their_lands(&g, 50_000).is_empty(),
+            "{name}"
+        );
+        assert!(golden::terminals_without_contacts(&g).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn changing_the_pins_derives_a_valid_part_from_every_dip_and_to_preset() {
+    for p in description().presets() {
+        let construction = p.params.get("construction").cloned();
+        let dip = construction == Some(ParamValue::Text("dip".into()));
+        let to = construction == Some(ParamValue::Text("to".into()));
+        if !dip && !to {
+            continue;
+        }
+        for pins in 8..=28 {
+            if dip && pins % 2 != 0 {
+                continue;
+            }
+            let mut values = form(&preset(&p.key));
+            values.insert("pins".into(), ParamValue::Int(pins));
+            let name = format!("{} at {pins} pins", p.key);
+            apply_derived(&mut values, &name);
+            makes_a_sound_part(&values, &name);
+        }
+    }
+}
+
+#[test]
+fn changing_the_drivers_derives_a_valid_part() {
+    let mut cases: Vec<(String, Vec<(String, ParamValue)>)> = Vec::new();
+    // A DIP's pitch and row pitch across their quick picks.
+    for pitch in [1_270_000, 1_778_000, 2_000_000, 2_540_000] {
+        for rows in [7_620_000, 10_160_000, 15_240_000] {
+            for pins in [8, 16, 28] {
+                cases.push((
+                    format!("DIP-{pins} at {pitch} nm, rows {rows} nm"),
+                    vec![
+                        kv("pins", pins),
+                        kv("lead_pitch", pitch),
+                        kv("row_pitch", rows),
+                    ],
+                ));
+            }
+        }
+    }
+    // An odd pin count on a DIP is rounded up to even.
+    cases.push(("DIP-9".into(), vec![kv("pins", 9)]));
+    // Each construction from the DIP default, and back.
+    for c in ["axial", "radial", "to"] {
+        cases.push((format!("dip to {c}"), vec![text("construction", c)]));
+    }
+    let mut from_axial = preset("tht-axial-do-35-7.62");
+    from_axial.push(text("construction", "dip"));
+    cases.push(("axial diode to dip".into(), from_axial));
+    // An axial part's pitch closing in on its body; a radial can's pitch
+    // opening past its body.
+    for pitch in [5_080_000, 7_620_000, 10_160_000] {
+        let mut axial = preset("tht-axial-resistor-0.5-w-12.7");
+        axial.push(kv("lead_pitch", pitch));
+        cases.push((format!("axial at {pitch} nm"), axial));
+    }
+    for pitch in [2_540_000, 5_000_000, 7_500_000] {
+        let mut radial = preset("tht-radial-5x11-2");
+        radial.push(kv("lead_pitch", pitch));
+        cases.push((format!("radial at {pitch} nm"), radial));
+    }
+    // A formed TO-92 given other than three leads straightens them.
+    for pins in [1, 2, 4] {
+        let mut to = preset("tht-to-92-3-2.54-formed");
+        to.push(kv("pins", pins));
+        cases.push((format!("formed TO-92 at {pins} pins"), to));
+    }
+    for (name, overrides) in cases {
+        let mut values = form(&overrides);
+        apply_derived(&mut values, &name);
+        makes_a_sound_part(&values, &name);
+    }
+}
+
+#[test]
+fn the_derived_pins_follow_the_construction() {
+    let mut values = form(&[kv("pins", 9)]);
+    apply_derived(&mut values, "DIP-9");
+    assert_eq!(values.get("pins"), Some(&ParamValue::Int(10)));
+    // DIP-28: 13 × 2.54 + 1.65 = 34.67 mm, rows 15.24 → body 13.97 mm.
+    let mut values = form(&[kv("pins", 28), kv("row_pitch", 15_240_000)]);
+    apply_derived(&mut values, "DIP-28");
+    assert_eq!(
+        values.get("body_length"),
+        Some(&ParamValue::Int(34_670_000))
+    );
+    assert_eq!(values.get("body_width"), Some(&ParamValue::Int(13_970_000)));
+    // The DIP-8 preset's own body is the formula's.
+    let values = form(&preset("tht-dip-8-300-mil"));
+    let suggested = sparksmith_generator_sdk::derive::<Tht>(&values);
+    assert!(suggested.is_empty(), "{suggested:?}");
+}

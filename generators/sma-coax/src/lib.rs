@@ -19,6 +19,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
@@ -72,12 +73,35 @@ fn len(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group: &s
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "flange_depth",
+    "barrel_od",
+    "ptfe_od",
+    "pin_diameter",
+    "sig_pad_w",
+    "sig_pad_l",
+    "sig_pad_y",
+    "leg_x",
+    "leg_pad_w",
+    "leg_pad_l",
+    "leg_pad_y",
+    "post_pitch",
+    "pin_drill",
+    "pin_pad",
+    "post_drill",
+    "post_pad",
+    "tail_length",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     let params = vec![
@@ -98,6 +122,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("edge_launch".into()),
             group: Some("body".into()),
             context: None,
+            ..Param::BLANK
         },
         len(
             "flange_width",
@@ -122,7 +147,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_600_000,
             "body",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "barrel_od",
             "Threaded barrel outer diameter",
@@ -162,7 +188,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3 * MM,
             1_100_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "sig_pad_l",
             "Edge-launch RF pad length",
@@ -170,7 +197,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             3_800_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "sig_pad_y",
             "Edge-launch RF pad center y",
@@ -178,7 +206,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             2_100_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "leg_x",
             "Edge-launch ground leg center |x|",
@@ -186,7 +215,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             2_600_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "leg_pad_w",
             "Edge-launch ground pad width",
@@ -194,7 +224,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             4 * MM,
             1_500_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "leg_pad_l",
             "Edge-launch ground pad length",
@@ -202,7 +233,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             4_200_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "leg_pad_y",
             "Edge-launch ground pad center y",
@@ -210,7 +242,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             2_200_000,
             "edge_lands",
-        ),
+        )
+        .visible_when_is("mount", &["edge_launch"]),
         len(
             "post_pitch",
             "Vertical ground post pitch (x and y)",
@@ -218,7 +251,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             5_080_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
         len(
             "pin_drill",
             "Vertical center pin drill",
@@ -226,7 +260,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2_500_000,
             1_300_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
         len(
             "pin_pad",
             "Vertical center pin pad diameter",
@@ -234,7 +269,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             4 * MM,
             2_100_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
         len(
             "post_drill",
             "Vertical ground post drill",
@@ -242,7 +278,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3 * MM,
             1_500_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
         len(
             "post_pad",
             "Vertical ground post pad diameter",
@@ -250,7 +287,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             4_500_000,
             2_300_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
         len(
             "tail_length",
             "Vertical through-hole tail length",
@@ -258,7 +296,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             8 * MM,
             3_800_000,
             "tht_lands",
-        ),
+        )
+        .visible_when_is("mount", &["vertical_tht"]),
     ];
     let rules = vec![
         Rule {
@@ -284,24 +323,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "sma-coax".into(),
-        version: VERSION,
-        title: "SMA RF coaxial connectors".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make an SMA RF connector".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "sma-coax".into(),
+            version: VERSION,
+            title: "SMA RF coaxial connectors".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make an SMA RF connector".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

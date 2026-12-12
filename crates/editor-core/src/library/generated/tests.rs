@@ -109,6 +109,7 @@ fn length_param() -> Param {
         default: ParamValue::Int(1_600_000),
         group: None,
         context: None,
+        ..Param::BLANK
     }
 }
 

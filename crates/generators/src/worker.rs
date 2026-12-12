@@ -19,7 +19,7 @@
 //! runtime.
 use crate::cancel::{self, Cancel};
 use crate::{Limits, WasmiRuntime};
-use sparksmith_generator_abi::v1::{Description, Request};
+use sparksmith_generator_abi::v1::{Description, Params, Request};
 use sparksmith_generator_abi::{Failure, Generated, GeneratorRuntime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -232,6 +232,15 @@ impl GeneratorRuntime for Worker {
             let module = module.to_vec();
             let request = request.clone();
             move |runtime: &WasmiRuntime| GeneratorRuntime::generate(runtime, &module, &request)
+        })
+    }
+
+    fn derive_params(&self, module: &[u8], params: &Params) -> Result<Params, Failure> {
+        crate::check_module_size(module.len(), self.limits.module_bytes)?;
+        self.run(|| {
+            let module = module.to_vec();
+            let params = params.clone();
+            move |runtime: &WasmiRuntime| GeneratorRuntime::derive_params(runtime, &module, &params)
         })
     }
 }

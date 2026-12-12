@@ -41,6 +41,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Lead, Opening, Package, PackageGeometry, Pad,
@@ -112,7 +113,7 @@ fn length(key: &str, label: &str, range: [i64; 2], default: i64, group: &str) ->
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -124,10 +125,11 @@ fn count(key: &str, label: &str, default: i64) -> Param {
         ty: ParamType::Count {
             min: 1,
             max: MAX_SIDE,
+            step: None,
         },
         default: ParamValue::Int(default),
         group: Some("matrix".into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -150,7 +152,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         },
         default: ParamValue::List(Vec::new()),
         group: Some("matrix".into()),
-        context: None,
+        ..Param::BLANK
     };
     depopulated.help = Some(
         "Positions without a contact, by name (E5, AA12); every other contact keeps its name."
@@ -165,7 +167,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         },
         default: ParamValue::Text(JEDEC_ROW_LETTERS.into()),
         group: Some("matrix".into()),
-        context: None,
+        ..Param::BLANK
     };
     letters.help = Some(
         "The letters rows are named with, in order; after the last, rows run AA, AB, … (JEDEC leaves out I, O, Q, S, X and Z)."
@@ -191,7 +193,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
             default: ParamValue::Text("ball".into()),
             group: Some("matrix".into()),
-            context: None,
+            ..Param::BLANK
         },
         count("rows", "Rows (y)", 4),
         count("columns", "Columns (x)", 5),
@@ -201,15 +203,17 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [100 * UM, 5 * MM],
             800_000,
             "matrix",
-        ),
+        )
+        .quick_lengths_nm(&[400_000, 500_000, 650_000, 800_000, 1_000_000]),
         length(
             "row_pitch",
             "Pitch between rows (y)",
             [100 * UM, 5 * MM],
             800_000,
             "matrix",
-        ),
-        depopulated,
+        )
+        .derived_from(&["pitch"]),
+        depopulated.derived_from(&["rows", "columns"]),
         letters,
         length(
             "body_length",
@@ -217,14 +221,16 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [300 * UM, 100 * MM],
             5 * MM,
             "body",
-        ),
+        )
+        .derived_from(&["columns", "pitch"]),
         length(
             "body_width",
             "Body width (y)",
             [300 * UM, 100 * MM],
             4 * MM,
             "body",
-        ),
+        )
+        .derived_from(&["rows", "pitch"]),
         length(
             "body_height",
             "Body height above the contacts",
@@ -238,14 +244,16 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [50 * UM, 3 * MM],
             400_000,
             "contacts",
-        ),
+        )
+        .derived_from(&["contact", "pitch"]),
         length(
             "contact_height",
             "Ball height (0 for lands)",
             [0, 3 * MM],
             300_000,
             "contacts",
-        ),
+        )
+        .derived_from(&["contact", "pitch"]),
     ];
     params.push(sparksmith_generator_sdk::marking::param());
     params.push(sparksmith_generator_sdk::marking::height_param());
@@ -292,7 +300,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
+    // Chosen by contacts, matrix and pitch; the body, the contacts' sizes,
+    // empty positions and row letters are in the form's advanced section.
+    let description = Description {
         abi: v1::ABI,
         id: "grid".into(),
         version: VERSION,
@@ -309,7 +319,20 @@ fn description_with(presets: Vec<Preset>) -> Description {
             part: Some(offer),
         }],
         needs: Vec::new(),
-    }
+    };
+    ux::advanced(
+        description,
+        &[
+            "row_pitch",
+            "depopulated",
+            "row_letters",
+            "body_length",
+            "body_width",
+            "body_height",
+            "contact_diameter",
+            "contact_height",
+        ],
+    )
 }
 
 type Point2 = [i64; 2];
@@ -636,6 +659,118 @@ fn void_box(d: &Dims, [r0, c0, r1, c1]: Block) -> [i64; 4] {
     [x0, y0, x1 - x0, y1 - y0]
 }
 
+/// A ball grid's ball at a standard pitch, as the presets give it:
+/// pitch, diameter and height.
+const BALL_ROWS: [[i64; 3]; 4] = [
+    [400_000, 250_000, 180_000],
+    [500_000, 300_000, 200_000],
+    [800_000, 450_000, 300_000],
+    [1_000_000, 600_000, 400_000],
+];
+
+/// A land grid's land: this share of the pitch, as the 0.65 mm LGA preset
+/// (0.35 mm lands), in 65ths.
+const LAND_SHARE_65THS: i64 = 35;
+
+/// `nm × pitch / at`, to the nearest nanometre.
+fn scaled(nm: i64, pitch: i64, at: i64) -> i64 {
+    div_round(nm.saturating_mul(pitch), at).unwrap_or(nm)
+}
+
+/// A ball's diameter (`column` 1) or height (2) at `pitch` from
+/// [`BALL_ROWS`]: the row's own at a standard pitch, linear between
+/// neighbouring rows, in proportion to the nearest row outside them.
+fn ball_value(pitch: i64, column: usize) -> i64 {
+    let mut below: Option<(i64, i64)> = None;
+    for row in &BALL_ROWS {
+        let (at, value) = (
+            row.first().copied().unwrap_or(1),
+            row.get(column).copied().unwrap_or(0),
+        );
+        if pitch <= at {
+            return match below {
+                None => scaled(value, pitch, at),
+                Some((lo_at, lo)) => {
+                    lo + div_round((value - lo).saturating_mul(pitch - lo_at), at - lo_at)
+                        .unwrap_or(0)
+                }
+            };
+        }
+        below = Some((at, value));
+    }
+    below.map_or(0, |(at, value)| scaled(value, pitch, at))
+}
+
+/// The suggestions at the form's `params` (see [`Grid`]'s
+/// `derive_params`). Nothing while the matrix or pitch is unreadable or
+/// out of range.
+fn derive(params: &v1::Params) -> v1::Params {
+    let mut out = v1::Params::new();
+    let side = |key: &str| ux::int(params, key).filter(|n| (1..=MAX_SIDE).contains(n));
+    let pitch = ux::int(params, "pitch").filter(|p| (100 * UM..=5 * MM).contains(p));
+    let (Some(rows), Some(cols), Some(pitch)) = (side("rows"), side("columns"), pitch) else {
+        return out;
+    };
+    let mut set = |key: &str, nm: i64, range: [i64; 2]| {
+        out.insert(
+            key.into(),
+            ParamValue::Int(ux::clamp(nm, range[0], range[1])),
+        );
+    };
+    // The rows at the pitch along them.
+    set("row_pitch", pitch, [100 * UM, 5 * MM]);
+    // The body: the array's span and one pitch beyond the outer contacts
+    // on each side, (n − 1) × pitch + 2 × pitch.
+    let body = |n: i64| n.saturating_add(1).saturating_mul(pitch);
+    set("body_length", body(cols), [300 * UM, 100 * MM]);
+    set("body_width", body(rows), [300 * UM, 100 * MM]);
+    // The contacts: a ball as the presets' at the pitch (about 0.6 of it,
+    // two thirds as high as wide); a land as the LGA preset's share of the
+    // pitch, with no ball height.
+    match ux::text(params, "contact") {
+        Some("ball") => {
+            set("contact_diameter", ball_value(pitch, 1), [50 * UM, 3 * MM]);
+            set("contact_height", ball_value(pitch, 2), [0, 3 * MM]);
+        }
+        Some("land") => {
+            set(
+                "contact_diameter",
+                scaled(pitch, LAND_SHARE_65THS, 65),
+                [50 * UM, 3 * MM],
+            );
+            set("contact_height", 0, [0, 3 * MM]);
+        }
+        _ => {}
+    }
+    // The empty positions still inside the matrix, each once.
+    if let Some(ParamValue::List(items)) = params.get("depopulated")
+        && let Some(letters) = ux::text(params, "row_letters").and_then(alphabet)
+    {
+        let d = Dims {
+            balls: true,
+            rows,
+            cols,
+            pitch: [pitch, pitch],
+            body: [0, 0, 0],
+            diameter: 0,
+            height: 0,
+            letters,
+            empty: BTreeSet::new(),
+        };
+        let mut seen = BTreeSet::new();
+        let kept: Vec<ParamValue> = items
+            .iter()
+            .filter(|item| match item {
+                ParamValue::Text(name) => d.position_of(name).is_some_and(|p| seen.insert(p)),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        out.insert("depopulated".into(), ParamValue::List(kept));
+    }
+    out
+}
+
 /// The estimated lands, in lead order.
 fn pads(d: &Dims) -> Vec<Pad> {
     let land = d.land();
@@ -906,6 +1041,12 @@ impl Generator for Grid {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    /// The row pitch, body and contacts follow the matrix, pitch and
+    /// contact kind, and the empty positions the matrix: see [`derive`].
+    fn derive_params(params: &v1::Params) -> v1::Params {
+        derive(params)
     }
 }
 

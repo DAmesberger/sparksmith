@@ -23,6 +23,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, InstanceField, Lead as LeadContact, Opening, Package,
@@ -174,6 +175,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64) -> Par
         default: ParamValue::Int(default),
         group: Some("body".into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -200,6 +202,7 @@ fn enumeration(
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -208,6 +211,16 @@ fn enumeration(
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "span",
+    "terminal_length",
+    "terminal_width",
+    "polarised",
+    "value_code",
+];
 
 /// The description, with `presets` (generate checks parameters against it
 /// without reading the preset table).
@@ -257,6 +270,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Bool(true),
             group: Some("body".into()),
             context: None,
+            ..Param::BLANK
         },
     ];
     params.push(sparksmith_generator_sdk::marking::param());
@@ -270,7 +284,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
         ],
         "pf_letter",
         "marking",
-    );
+    )
+    .visible_when_is("part", &["polarised_capacitor"]);
     code.help = Some(
         "The value code a polarised capacitor carries: the capacitance in pF as three digits and the rated voltage's letter (106 A: 10 µF, 10 V), as moulded tantalum capacitors are marked; none leaves it unmarked. Diodes carry none. Lines in Top marking replace it."
             .into(),
@@ -323,24 +338,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             when: v1::Params::new(),
         }],
     };
-    Description {
-        abi: v1::ABI,
-        id: "molded".into(),
-        version: VERSION,
-        title: "Molded two-terminal packages".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a molded diode or polarised capacitor".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "molded".into(),
+            version: VERSION,
+            title: "Molded two-terminal packages".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a molded diode or polarised capacitor".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 /// A package's values, checked.

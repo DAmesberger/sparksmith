@@ -18,6 +18,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
@@ -91,6 +92,7 @@ fn len(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group: &s
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -101,6 +103,25 @@ fn coord(key: &str, label: &str, default: i64, group: &str) -> Param {
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "pin_pitch",
+    "row_a_y",
+    "row_b_y",
+    "pin_drill",
+    "pin_pad",
+    "tail_length",
+    "shield_x",
+    "shield_y",
+    "shield_drill",
+    "shield_pad",
+    "peg_x",
+    "peg_y",
+    "peg_hole",
+    "led_y",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     let params = vec![
@@ -121,6 +142,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("shielded".into()),
             group: Some("body".into()),
             context: None,
+            ..Param::BLANK
         },
         len(
             "body_width",
@@ -197,8 +219,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             11 * MM,
             7_850_000,
             "shield",
-        ),
-        coord("shield_y", "Shield post y", -2_540_000, "shield"),
+        )
+        .visible_unless("variant", &["unshielded"]),
+        coord("shield_y", "Shield post y", -2_540_000, "shield")
+            .visible_unless("variant", &["unshielded"]),
         len(
             "shield_drill",
             "Shield post drill diameter",
@@ -206,7 +230,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2_500_000,
             1_600_000,
             "shield",
-        ),
+        )
+        .visible_unless("variant", &["unshielded"]),
         len(
             "shield_pad",
             "Shield post pad diameter",
@@ -214,7 +239,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3_600_000,
             2_600_000,
             "shield",
-        ),
+        )
+        .visible_unless("variant", &["unshielded"]),
         len(
             "peg_x",
             "Alignment peg |x|",
@@ -232,7 +258,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3_250_000,
             "mechanical",
         ),
-        coord("led_y", "Rear LED pin row y (MagJack)", 8_600_000, "leds"),
+        coord("led_y", "Rear LED pin row y (MagJack)", 8_600_000, "leds")
+            .visible_when_is("variant", &["magjack_led"]),
     ];
     let rules = vec![
         Rule {
@@ -265,24 +292,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "rj45".into(),
-        version: VERSION,
-        title: "RJ45 8P8C modular jacks".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make an RJ45 8P8C modular jack".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "rj45".into(),
+            version: VERSION,
+            title: "RJ45 8P8C modular jacks".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make an RJ45 8P8C modular jack".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

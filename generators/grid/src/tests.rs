@@ -393,3 +393,194 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The full description's defaults (the SDK's parameters too), overlaid
+/// with `overrides`: the values a form starts from.
+fn form(overrides: &[(String, ParamValue)]) -> v1::Params {
+    let mut params = v1::Params::new();
+    for param in sparksmith_generator_sdk::described::<Grid>().params() {
+        params.insert(param.key.clone(), param.default.clone());
+    }
+    for (key, value) in overrides {
+        params.insert(key.clone(), value.clone());
+    }
+    params
+}
+
+/// The primary parameters a form shows at `values`.
+fn primaries(values: &v1::Params) -> Vec<String> {
+    sparksmith_generator_sdk::described::<Grid>()
+        .params()
+        .iter()
+        .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(values))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
+#[test]
+fn the_form_opens_on_two_to_six_primary_controls() {
+    assert_eq!(
+        primaries(&form(&[])),
+        ["contact", "rows", "columns", "pitch"]
+    );
+    for p in description().presets() {
+        let shown = primaries(&form(&preset(&p.key)));
+        assert!((2..=6).contains(&shown.len()), "{}: {shown:?}", p.key);
+    }
+}
+
+#[test]
+fn the_form_metadata_is_valid() {
+    let description = sparksmith_generator_sdk::described::<Grid>();
+    let keys: Vec<&str> = description
+        .params()
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    for p in description.params() {
+        if let Some(when) = &p.visible_when {
+            assert!(
+                keys.contains(&when.param()) && when.param() != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(
+                keys.contains(&driver.as_str()) && driver != &p.key,
+                "{}",
+                p.key
+            );
+        }
+        for value in &p.quick_values {
+            assert!(
+                sparksmith_generator_sdk::abi::params::fits(&p.ty, value),
+                "{}",
+                p.key
+            );
+        }
+    }
+}
+
+/// Derive at `overrides` over the form's defaults, apply the suggestions
+/// as the host does with nothing pinned, then check the part in every
+/// scope: generated, every lead on its land, every terminal with a
+/// contact, and nothing further suggested.
+fn derives_a_valid_part(overrides: &[(String, ParamValue)]) -> Result<v1::Params, String> {
+    let mut values = form(overrides);
+    values.extend(sparksmith_generator_sdk::derive::<Grid>(&values));
+    let again = sparksmith_generator_sdk::derive::<Grid>(&values);
+    if !again.is_empty() {
+        return Err(format!("{overrides:?}: not a fixpoint, suggests {again:?}"));
+    }
+    for scope in [Scope::Component, Scope::Package] {
+        let request = Request {
+            abi: v1::ABI,
+            scope,
+            params: values.clone(),
+        };
+        let g = sparksmith_generator_sdk::generate::<Grid>(&request)
+            .map_err(|e| format!("{overrides:?}: {e:?}"))?;
+        let off = golden::leads_off_their_lands(&g, 50_000);
+        if !off.is_empty() {
+            return Err(format!("{overrides:?}: {off:?}"));
+        }
+        let missing = golden::terminals_without_contacts(&g);
+        if !missing.is_empty() {
+            return Err(format!("{overrides:?}: no contact for {missing:?}"));
+        }
+    }
+    Ok(values)
+}
+
+fn with(base: &str, changes: &[(String, ParamValue)]) -> Vec<(String, ParamValue)> {
+    let mut all = preset(base);
+    all.extend_from_slice(changes);
+    all
+}
+
+#[test]
+fn an_8x8_grid_made_12x12_derives_a_valid_part_at_each_pitch() -> Result<(), String> {
+    for pitch in [400_000, 500_000, 650_000, 800_000, 1_000_000] {
+        for contact in ["ball", "land"] {
+            for n in 8..=12 {
+                derives_a_valid_part(&with(
+                    "grid-bga-64-0.8-8x8-7x7",
+                    &[
+                        text("contact", contact),
+                        kv("rows", n),
+                        kv("columns", n),
+                        kv("pitch", pitch),
+                    ],
+                ))?;
+            }
+        }
+    }
+    // 12 × 12 at 0.5 mm: 6.5 mm a side, 0.3 mm balls 0.2 mm high.
+    let values = derives_a_valid_part(&with(
+        "grid-bga-64-0.8-8x8-7x7",
+        &[kv("rows", 12), kv("columns", 12), kv("pitch", 500_000)],
+    ))?;
+    for (key, nm) in [
+        ("row_pitch", 500_000),
+        ("body_length", 6_500_000),
+        ("body_width", 6_500_000),
+        ("contact_diameter", 300_000),
+        ("contact_height", 200_000),
+    ] {
+        assert_eq!(int(&values, key), nm, "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn derived_parts_stay_valid_across_presets_and_pitches() -> Result<(), String> {
+    for p in description().presets() {
+        let mut pitch = 100_000;
+        while pitch <= 5_000_000 {
+            for (rows, columns) in [(1, 1), (1, 6), (3, 7), (8, 8), (16, 20)] {
+                derives_a_valid_part(&with(
+                    &p.key,
+                    &[kv("rows", rows), kv("columns", columns), kv("pitch", pitch)],
+                ))?;
+            }
+            pitch += 170_000;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_smaller_matrix_drops_the_empty_positions_it_no_longer_has() -> Result<(), String> {
+    let values = derives_a_valid_part(&with(
+        "grid-bga-100-0.8-10x10-9x9",
+        &[
+            empty(&["A1", "e5", "E5", "J10"]),
+            kv("rows", 6),
+            kv("columns", 6),
+        ],
+    ))?;
+    assert_eq!(
+        values.get("depopulated"),
+        Some(&ParamValue::List(vec![
+            ParamValue::Text("A1".into()),
+            ParamValue::Text("e5".into())
+        ]))
+    );
+    Ok(())
+}
+
+#[test]
+fn derive_reads_unfinished_values_without_failing() {
+    let mut values = form(&[]);
+    values.insert("pitch".into(), ParamValue::Int(0));
+    assert!(sparksmith_generator_sdk::derive::<Grid>(&values).is_empty());
+    values.insert("pitch".into(), ParamValue::Int(800_000));
+    values.insert("rows".into(), ParamValue::Int(65));
+    assert!(sparksmith_generator_sdk::derive::<Grid>(&values).is_empty());
+    values.insert("rows".into(), ParamValue::Int(4));
+    values.insert("row_letters".into(), ParamValue::Text("zz".into()));
+    values.insert("contact".into(), ParamValue::Text("pins".into()));
+    let suggested = sparksmith_generator_sdk::derive::<Grid>(&values);
+    assert!(!suggested.contains_key("depopulated") && !suggested.contains_key("contact_diameter"));
+}

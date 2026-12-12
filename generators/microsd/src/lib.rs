@@ -27,6 +27,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Lead, Opening, Package, PackageGeometry, Pad, PadShape, Param, ParamType,
@@ -82,6 +83,7 @@ fn length(key: &str, label: String, min_nm: i64, max_nm: i64, default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -110,6 +112,24 @@ const FEET_DEFAULT: [[i64; 4]; 6] = [
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "first_x",
+    "land_width",
+    "land_length",
+    "shell_x0",
+    "shell_x1",
+    "front",
+    "sheet",
+    "foot",
+    "lead_width",
+    "lead_thickness",
+    "tip_y",
+    "foot_length",
+    "arm_length",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     let mut params = vec![
@@ -221,34 +241,46 @@ fn description_with(presets: Vec<Preset>) -> Description {
     ];
     for (i, (key, _, stem)) in FEET.iter().enumerate() {
         let d = FEET_DEFAULT.get(i).copied().unwrap_or_default();
-        params.push(coord(
-            &format!("{stem}_x"),
-            format!("{key} land's centre x"),
-            d[0],
-            "lands",
-        ));
-        params.push(coord(
-            &format!("{stem}_y"),
-            format!("{key} land's centre y"),
-            d[1],
-            "lands",
-        ));
-        params.push(length(
-            &format!("{stem}_w"),
-            format!("{key} land's width"),
-            300 * UM,
-            5 * MM,
-            d[2],
-            "lands",
-        ));
-        params.push(length(
-            &format!("{stem}_l"),
-            format!("{key} land's length"),
-            300 * UM,
-            5 * MM,
-            d[3],
-            "lands",
-        ));
+        params.push(
+            coord(
+                &format!("{stem}_x"),
+                format!("{key} land's centre x"),
+                d[0],
+                "lands",
+            )
+            .advanced(),
+        );
+        params.push(
+            coord(
+                &format!("{stem}_y"),
+                format!("{key} land's centre y"),
+                d[1],
+                "lands",
+            )
+            .advanced(),
+        );
+        params.push(
+            length(
+                &format!("{stem}_w"),
+                format!("{key} land's width"),
+                300 * UM,
+                5 * MM,
+                d[2],
+                "lands",
+            )
+            .advanced(),
+        );
+        params.push(
+            length(
+                &format!("{stem}_l"),
+                format!("{key} land's length"),
+                300 * UM,
+                5 * MM,
+                d[3],
+                "lands",
+            )
+            .advanced(),
+        );
     }
     let rules = vec![
         Rule {
@@ -276,24 +308,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "microsd".into(),
-        version: VERSION,
-        title: "MicroSD card sockets".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a microSD socket".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "microsd".into(),
+            version: VERSION,
+            title: "MicroSD card sockets".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a microSD socket".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 /// A socket's values, checked.

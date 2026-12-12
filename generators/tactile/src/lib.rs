@@ -35,6 +35,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{Drawing, LEFT, RIGHT, TWO_TERMINAL_PIN_X_NM, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Footprint,
     Generation, Grammar, InstanceField, Lead, Opening, Package, PackageGeometry, Pad, PadShape,
@@ -95,6 +96,7 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -115,6 +117,7 @@ fn choices(key: &str, label: &str, options: &[(&str, &str)], default: &str, grou
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -127,12 +130,36 @@ fn flag(key: &str, label: &str, help: &str, default: bool) -> Param {
         default: ParamValue::Bool(default),
         group: Some("terminals".into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "body_height",
+    "plunger_length",
+    "plunger_width",
+    "span",
+    "terminal_width",
+    "terminal_pitch",
+    "lead_thickness",
+    "common",
+    "separate",
+    "ground",
+    "ground_land",
+    "land_x",
+    "land_y",
+    "land_length",
+    "land_width",
+    "ground_land_y",
+    "ground_land_length",
+    "ground_land_width",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // The defaults are Panasonic's EVQP2V02M.
@@ -189,7 +216,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [300 * UM, 15 * MM],
             1_600_000,
             "body",
-        ),
+        )
+        .visible_when_is("style", &["mini"]),
         length(
             "span",
             "Overall length over the terminals",
@@ -242,13 +270,15 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Bool(false),
             group: Some("terminals".into()),
             context: None,
+            ..Param::BLANK
         },
         flag(
             "ground_land",
             "Ground tab soldered (mini)",
             "The ground tab has its land and package terminal; off, it is drawn but lands nothing.",
             true,
-        ),
+        )
+        .visible_when_flag("ground", true),
         length(
             "land_x",
             "Land centre x",
@@ -283,21 +313,24 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [200 * UM, 20 * MM],
             2_025_000,
             "lands",
-        ),
+        )
+        .visible_when_flag("ground", true),
         length(
             "ground_land_length",
             "Ground land length (x)",
             [200 * UM, 10 * MM],
             1_400_000,
             "lands",
-        ),
+        )
+        .visible_when_flag("ground", true),
         length(
             "ground_land_width",
             "Ground land width (y)",
             [200 * UM, 10 * MM],
             650_000,
             "lands",
-        ),
+        )
+        .visible_when_flag("ground", true),
     ];
     let rule = |text: &str, fields: &[&str]| Rule {
         text: text.into(),
@@ -334,24 +367,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             when: v1::Params::new(),
         }],
     };
-    Description {
-        abi: v1::ABI,
-        id: "tactile".into(),
-        version: VERSION,
-        title: "Tactile switches (SMD)".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a surface-mount tactile switch".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "tactile".into(),
+            version: VERSION,
+            title: "Tactile switches (SMD)".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a surface-mount tactile switch".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

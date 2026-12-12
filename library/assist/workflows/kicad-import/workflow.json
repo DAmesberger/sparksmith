@@ -37,7 +37,7 @@
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "891cc2db1facf66e4241db64001dbc7341bf3e878264a5b0d215b73b934a2e2f"
+    "sha256": "a2ab5b097bbf5767cbc27699ed2abb03a3ef606e6b4523be7455aff8b60e30ab"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

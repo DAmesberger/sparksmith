@@ -20,6 +20,8 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{Drawing, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
+use sparksmith_generator_sdk::v1::VisibleWhen;
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad, PadShape,
@@ -58,12 +60,17 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &["spigot_diameter", "land_diameter", "hole_diameter"];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // The defaults are Würth Elektronik's 9774100360R (M3, 10 mm).
@@ -96,7 +103,11 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [0, 20 * MM],
             4_200_000,
             "spigot",
-        ),
+        )
+        .visible_when(VisibleWhen::NotEquals {
+            param: "spigot_length".into(),
+            values: vec![ParamValue::Int(0)],
+        }),
         length(
             "spigot_length",
             "Spigot length below the board (0: none)",
@@ -145,24 +156,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "standoff".into(),
-        version: VERSION,
-        title: "SMD spacers with internal thread".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a surface-mount spacer with an internal thread".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "standoff".into(),
+            version: VERSION,
+            title: "SMD spacers with internal thread".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a surface-mount spacer with an internal thread".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

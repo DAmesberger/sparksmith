@@ -312,18 +312,78 @@ impl Session {
     /// on its fields while the values are edited. Runs the module but not
     /// its part file; call it off a UI thread.
     pub fn refusals(&self, params: GeneratePartParams) -> Result<Vec<generated::ParamProblem>> {
+        Ok(self.check_part(params)?.0)
+    }
+
+    /// [`Session::refusals`] with the module's part when it makes one:
+    /// the problems (empty then) and the generation, what a form previews
+    /// (its pads, outlines and envelope) without its part file. Runs the
+    /// module; call it off a UI thread.
+    pub fn check_part(
+        &self,
+        params: GeneratePartParams,
+    ) -> Result<(Vec<generated::ParamProblem>, Option<v1::Generation>)> {
         let (_, _, made) = self.run_request(params)?;
         Ok(match made {
-            Ok(_) => Vec::new(),
-            Err(failure) => failure
-                .problems
-                .into_iter()
-                .map(|p| generated::ParamProblem {
-                    field: p.field,
-                    message: p.message,
-                })
-                .collect(),
+            Ok(made) => (Vec::new(), Some(made.generation)),
+            Err(failure) => (
+                failure
+                    .problems
+                    .into_iter()
+                    .map(|p| generated::ParamProblem {
+                        field: p.field,
+                        message: p.message,
+                    })
+                    .collect(),
+                None,
+            ),
         })
+    }
+
+    /// The module's suggested values for the parameters that follow
+    /// others (`derive-params`), at the values `params` give over the
+    /// preset's and the module's defaults: what a form fills into the
+    /// parameters the person has not set by hand when a value they follow
+    /// changes. Only suggestions for parameters that declare
+    /// `derived_from`, of their type and range, that change a value, are
+    /// kept; a module without the capability suggests none. Changes
+    /// nothing; runs the module, so call it off a UI thread.
+    pub fn derive_params(&self, params: &GeneratePartParams) -> Result<GeneratorParams> {
+        let module = self.module_bytes(params.generator.as_deref(), params.module)?;
+        let description = self.describe(&module.bytes)?;
+        if !description
+            .params()
+            .iter()
+            .any(|p| !p.derived_from.is_empty())
+        {
+            return Ok(GeneratorParams::new());
+        }
+        let mut current: v1::Params = description
+            .params()
+            .iter()
+            .map(|p| (p.key.clone(), p.default.clone()))
+            .collect();
+        if let Some(key) = &params.preset
+            && let Some(preset) = description.presets().iter().find(|p| &p.key == key)
+        {
+            current.extend(preset.params.clone());
+        }
+        current.extend(params.params.iter().map(|(k, v)| (k.clone(), v.wire())));
+        let suggested = self
+            .runtime()
+            .derive_params(&module.bytes, &current)
+            .map_err(|f| crate::Error::Document(generated::failure(&f)))?;
+        Ok(suggested
+            .into_iter()
+            .filter(|(key, value)| {
+                description.params().iter().any(|p| {
+                    &p.key == key
+                        && !p.derived_from.is_empty()
+                        && sparksmith_generators::params::fits(&p.ty, value)
+                }) && current.get(key) != Some(value)
+            })
+            .map(|(key, value)| (key, ParamValue::from_wire(&value)))
+            .collect())
     }
 
     /// `params` as a `library.generate` without its model, the shipped

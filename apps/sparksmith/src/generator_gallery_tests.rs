@@ -304,25 +304,58 @@ fn one_form_shows_every_generators_parameters() -> TestResult {
         gallery.open_on(&request, String::new(), false);
         frame_of(&ctx, &mut gallery, &engine, vec![], 6000.0);
         let (texts, _) = frame_of(&ctx, &mut gallery, &engine, vec![], 6000.0);
-        // On a tall enough sheet every parameter's label shows.
-        let shown = offer
-            .summary
-            .params
-            .iter()
-            .filter(|p| texts.contains(&p.label))
-            .count();
-        assert!(
-            shown == offer.summary.params.len(),
-            "{}: {shown} of {} labels: {texts:?}",
-            offer.description.id,
-            offer.summary.params.len()
-        );
+        let id = &offer.description.id;
         let values = gallery
             .open
             .as_ref()
             .and_then(|o| o.values.clone())
             .ok_or("values")?;
-        assert_eq!(values.preset, preset, "{}", offer.description.id);
+        assert_eq!(values.preset, preset, "{id}");
+        // The primary values up front, 2 to 6 of them; the rest folded
+        // under the advanced section.
+        let (primary, advanced) = generator_form::form_params(offer, &values);
+        assert!(
+            (2..=6).contains(&primary.len()),
+            "{id}: {} primary values: {:?}",
+            primary.len(),
+            primary.iter().map(|p| &p.key).collect::<Vec<_>>()
+        );
+        for param in &primary {
+            assert!(
+                texts.contains(&param.label),
+                "{id}: {}: {texts:?}",
+                param.label
+            );
+        }
+        for param in advanced
+            .iter()
+            .filter(|a| !primary.iter().any(|p| p.label == a.label))
+        {
+            assert!(
+                !texts.contains(&param.label),
+                "{id}: {} shown folded",
+                param.label
+            );
+        }
+        if !advanced.is_empty() {
+            assert!(
+                texts.contains(&"ADVANCED GEOMETRY".to_owned()),
+                "{id}: {texts:?}"
+            );
+        }
+        // Opened, on a tall enough sheet every shown parameter's label shows.
+        if let Some(values) = gallery.open.as_mut().and_then(|o| o.values.as_mut()) {
+            values.reveal_advanced = true;
+        }
+        frame_of(&ctx, &mut gallery, &engine, vec![], 9000.0);
+        let (texts, _) = frame_of(&ctx, &mut gallery, &engine, vec![], 9000.0);
+        let all = primary.len() + advanced.len();
+        let labels = primary
+            .iter()
+            .chain(advanced.iter())
+            .filter(|p| texts.contains(&p.label))
+            .count();
+        assert_eq!(labels, all, "{id}: {labels} of {all} labels: {texts:?}");
     }
     Ok(())
 }
@@ -477,6 +510,18 @@ fn a_value_the_module_refuses_is_marked_before_create() -> TestResult {
     gallery.open_on(&request, String::new(), false);
     let message =
         "The ground array is turned 30°; the module's part files turn it by a multiple of 45°.";
+    // The banner names the field by its label, never its key.
+    let label = test_shelf()
+        .offer("module")
+        .and_then(|o| {
+            o.summary
+                .params
+                .iter()
+                .find(|p| p.key == "ground_rotation")
+                .map(|p| p.label.clone())
+        })
+        .ok_or("the ground rotation's label")?;
+    let banner = format!("{label}: {message}");
     let mut marked = false;
     for _ in 0..600 {
         let (texts, _) = frame(&ctx, &mut gallery, &engine, vec![]);
@@ -493,10 +538,15 @@ fn a_value_the_module_refuses_is_marked_before_create() -> TestResult {
     let (texts, _) = painted(&ctx, &mut gallery, &engine, 1024.0, 560.0);
     let shown: Vec<bool> = texts
         .iter()
-        .filter(|(t, _)| t == message)
+        .filter(|(t, _)| t == message || *t == banner)
         .map(|(_, cut)| *cut)
         .collect();
     assert_eq!(shown, [false, false], "{texts:?}");
+    assert!(texts.iter().any(|(t, _)| *t == banner), "{texts:?}");
+    assert!(
+        !texts.iter().any(|(t, _)| t.contains("ground_rotation")),
+        "{texts:?}"
+    );
     frame(&ctx, &mut gallery, &engine, vec![enter()]);
     for _ in 0..5 {
         let (_, sent) = frame(&ctx, &mut gallery, &engine, vec![]);
@@ -525,8 +575,11 @@ fn list_lengths_read_in_mm_under_whole_group_captions() -> TestResult {
         values: Vec::new(),
     };
     gallery.open_on(&request, String::new(), false);
-    frame_of(&ctx, &mut gallery, &engine, vec![], 6000.0);
-    let (texts, _) = frame_of(&ctx, &mut gallery, &engine, vec![], 6000.0);
+    if let Some(values) = gallery.open.as_mut().and_then(|o| o.values.as_mut()) {
+        values.reveal_advanced = true;
+    }
+    frame_of(&ctx, &mut gallery, &engine, vec![], 9000.0);
+    let (texts, _) = frame_of(&ctx, &mut gallery, &engine, vec![], 9000.0);
     for row in ["-8.4 mm, -5.715 mm, 8.4 mm", "5.5 mm, -11.9 mm, -11.01 mm"] {
         assert!(texts.iter().any(|t| t == row), "{row}: {texts:?}");
     }
@@ -534,12 +587,13 @@ fn list_lengths_read_in_mm_under_whole_group_captions() -> TestResult {
         !texts.iter().any(|t| t.contains("8400000")),
         "nanometres shown: {texts:?}"
     );
-    let mut groups: Vec<&str> = offer
-        .summary
-        .params
-        .iter()
-        .filter_map(|p| p.group.as_deref())
-        .collect();
+    let values = gallery
+        .open
+        .as_ref()
+        .and_then(|o| o.values.clone())
+        .ok_or("values")?;
+    let (_, advanced) = generator_form::form_params(&offer, &values);
+    let mut groups: Vec<&str> = advanced.iter().filter_map(|p| p.group.as_deref()).collect();
     groups.dedup();
     for group in groups {
         let caption = group.to_uppercase();
@@ -734,5 +788,244 @@ fn enter_in_package_scope_makes_a_new_component() -> TestResult {
         "{texts:?}"
     );
     assert!(texts.iter().any(|t| t == "Replace package"), "{texts:?}");
+    Ok(())
+}
+
+/// The header of `rows` × `columns` at `pitch` nm from the shipped presets.
+fn header_preset(
+    rows: i64,
+    columns: i64,
+    pitch: i64,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let offer = test_shelf().offer("header").ok_or("the header generator")?;
+    let int =
+        |p: &sparksmith_automation::session::generators::v1::Preset, k: &str| match p.params.get(k)
+        {
+            Some(sparksmith_automation::session::generators::v1::ParamValue::Int(v)) => Some(*v),
+            _ => None,
+        };
+    offer
+        .summary
+        .presets
+        .iter()
+        .find(|p| {
+            int(p, "rows") == Some(rows)
+                && int(p, "columns") == Some(columns)
+                && int(p, "pitch") == Some(pitch)
+        })
+        .map(|p| p.key.clone())
+        .ok_or_else(|| format!("no {rows}x{columns} header preset").into())
+}
+
+/// Frames until the module's suggestions are in and it has checked the
+/// values they give, with a preview of them when it makes the part.
+fn settled(
+    ctx: &egui::Context,
+    gallery: &mut GeneratorGallery,
+    engine: &Engine,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < generators::TEST_PATIENCE {
+        let (texts, _) = frame_of(ctx, gallery, engine, vec![], 3000.0);
+        let open = gallery.open.as_ref().ok_or("the sheet closed")?;
+        let request = open.values.as_ref().map(|v| v.request(None));
+        let checked = open
+            .checked
+            .as_ref()
+            .is_some_and(|(r, _)| Some(r) == request.as_ref());
+        if open.deriving.is_none() && !open.derive_due && open.checking.is_none() && checked {
+            return Ok(texts);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err("the form did not settle".into())
+}
+
+fn int(value: i64) -> sparksmith_core::library::generated::ParamValue {
+    sparksmith_core::library::generated::ParamValue::Int(value)
+}
+
+/// Edit `key` to `value` as the form does: pinned, and a change others
+/// may derive from.
+fn edit(
+    gallery: &mut GeneratorGallery,
+    key: &str,
+    value: sparksmith_core::library::generated::ParamValue,
+) {
+    if let Some(open) = gallery.open.as_mut()
+        && let Some(values) = open.values.as_mut()
+    {
+        values.params.insert(key.into(), value);
+        values.pinned.insert(key.into());
+        values.preset = None;
+        open.derive_due = true;
+    }
+}
+
+/// The founder's case: a 2×5 2.54 mm header made 2×14 at 1.27 mm by its
+/// two primary values alone. The module derives the row pitch, pin side,
+/// lands and body, so the part is made with no problem, its preview grows
+/// to 28 pads, and the derived values are marked Auto.
+#[test]
+fn changing_columns_and_pitch_derives_a_valid_header() -> TestResult {
+    let ctx = context();
+    let engine = engine();
+    let mut gallery = GeneratorGallery::default();
+    gallery.set_shelf(&test_shelf());
+    let preset = header_preset(2, 5, 2_540_000)?;
+    gallery.open_on(
+        &MakeRequest {
+            generator: "header".into(),
+            preset: Some(preset),
+            params: Default::default(),
+            name: None,
+            values: Vec::new(),
+        },
+        String::new(),
+        false,
+    );
+    settled(&ctx, &mut gallery, &engine)?;
+    let open = gallery.open.as_ref().ok_or("open")?;
+    assert_eq!(open.preview.as_ref().map(|(_, p)| p.pad_count), Some(10));
+    edit(&mut gallery, "columns", int(14));
+    edit(&mut gallery, "pitch", int(1_270_000));
+    let texts = settled(&ctx, &mut gallery, &engine)?;
+    assert_eq!(gallery.refused(), None, "the 2x14 1.27 mm header is made");
+    let open = gallery.open.as_ref().ok_or("open")?;
+    let values = open.values.as_ref().ok_or("values")?;
+    assert_eq!(values.params.get("row_pitch"), Some(&int(1_270_000)));
+    assert!(!values.pinned.contains("row_pitch"));
+    let (made, preview) = open.preview.as_ref().ok_or("a preview")?;
+    assert_eq!(
+        Some(made),
+        Some(&values.request(None)),
+        "the preview is of these values"
+    );
+    assert_eq!(preview.pad_count, 28);
+    assert!(texts.iter().any(|t| t == "Auto"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.ends_with("· 28 pads")), "{texts:?}");
+    Ok(())
+}
+
+/// A derived value set by hand stays as set when what it follows changes,
+/// until its ↺ Auto lets it follow again.
+#[test]
+fn a_value_set_by_hand_is_kept_until_it_follows_again() -> TestResult {
+    let ctx = context();
+    let engine = engine();
+    let mut gallery = GeneratorGallery::default();
+    gallery.set_shelf(&test_shelf());
+    gallery.open_on(
+        &MakeRequest {
+            generator: "header".into(),
+            preset: Some(header_preset(2, 5, 2_540_000)?),
+            params: Default::default(),
+            name: None,
+            values: Vec::new(),
+        },
+        String::new(),
+        false,
+    );
+    settled(&ctx, &mut gallery, &engine)?;
+    edit(&mut gallery, "row_pitch", int(2_540_000));
+    edit(&mut gallery, "pitch", int(2_000_000));
+    settled(&ctx, &mut gallery, &engine)?;
+    let values = gallery
+        .open
+        .as_ref()
+        .and_then(|o| o.values.clone())
+        .ok_or("values")?;
+    assert_eq!(
+        values.params.get("row_pitch"),
+        Some(&int(2_540_000)),
+        "pinned"
+    );
+    if let Some(values) = gallery.open.as_mut().and_then(|o| o.values.as_mut()) {
+        values.reveal_advanced = true;
+    }
+    let texts = settled(&ctx, &mut gallery, &engine)?;
+    assert!(texts.iter().any(|t| t == "↺ Auto"), "{texts:?}");
+    // Following again takes the module's value.
+    if let Some(open) = gallery.open.as_mut()
+        && let Some(values) = open.values.as_mut()
+    {
+        values.pinned.remove("row_pitch");
+        open.derive_due = true;
+    }
+    settled(&ctx, &mut gallery, &engine)?;
+    let values = gallery
+        .open
+        .as_ref()
+        .and_then(|o| o.values.clone())
+        .ok_or("values")?;
+    assert_eq!(values.params.get("row_pitch"), Some(&int(2_000_000)));
+    Ok(())
+}
+
+/// The bottom-entry socket's own fields show only for that style; switched
+/// to it, they show and the derived socket is made.
+#[test]
+fn socket_fields_show_only_for_the_style_that_uses_them() -> TestResult {
+    let ctx = context();
+    let engine = engine();
+    let shelf = test_shelf();
+    let offer = shelf.offer("header").ok_or("the header generator")?;
+    let label = |key: &str| {
+        offer
+            .summary
+            .params
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| p.label.clone())
+            .unwrap_or_default()
+    };
+    let smd = [
+        "land_width",
+        "land_span",
+        "mating_hole",
+        "tail_span",
+        "standoff",
+    ];
+    let mut gallery = GeneratorGallery::default();
+    gallery.set_shelf(&shelf);
+    gallery.open_on(
+        &MakeRequest {
+            generator: "header".into(),
+            preset: Some(header_preset(2, 5, 2_540_000)?),
+            params: Default::default(),
+            name: None,
+            values: Vec::new(),
+        },
+        String::new(),
+        false,
+    );
+    if let Some(values) = gallery.open.as_mut().and_then(|o| o.values.as_mut()) {
+        values.reveal_advanced = true;
+    }
+    let texts = settled(&ctx, &mut gallery, &engine)?;
+    for key in smd {
+        assert!(!texts.contains(&label(key)), "{key} shown for a pin header");
+    }
+    edit(
+        &mut gallery,
+        "style",
+        sparksmith_core::library::generated::ParamValue::Text("socket_smd_bottom".into()),
+    );
+    if let Some(values) = gallery.open.as_mut().and_then(|o| o.values.as_mut()) {
+        values.reveal_advanced = true;
+    }
+    settled(&ctx, &mut gallery, &engine)?;
+    let texts = settled(&ctx, &mut gallery, &engine)?;
+    for key in smd {
+        assert!(
+            texts.contains(&label(key)),
+            "{key} hidden for the SMD socket: {texts:?}"
+        );
+    }
+    assert!(
+        !texts.contains(&label("pin_above")),
+        "a socket has no pin above"
+    );
+    assert_eq!(gallery.refused(), None, "the derived SMD socket is made");
     Ok(())
 }

@@ -115,8 +115,7 @@ pub fn fits(ty: &ParamType, value: &ParamValue) -> bool {
         help: None,
         ty: ty.clone(),
         default: value.clone(),
-        group: None,
-        context: None,
+        ..Param::BLANK
     };
     check_value(&param, ty, value).is_ok()
 }
@@ -233,7 +232,7 @@ fn check_value(param: &Param, ty: &ParamType, value: &ParamValue) -> Result<(), 
             },
             ParamValue::Int(v),
         )
-        | (ParamType::Count { min, max }, ParamValue::Int(v)) => {
+        | (ParamType::Count { min, max, .. }, ParamValue::Int(v)) => {
             if v < min || v > max {
                 Err(problem(
                     "param.out_of_range",
@@ -328,8 +327,7 @@ mod tests {
                 help: None,
                 ty,
                 default,
-                group: None,
-                context: None,
+                ..Param::BLANK
             }
         }
 

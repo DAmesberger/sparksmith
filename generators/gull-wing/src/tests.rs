@@ -281,3 +281,188 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The values a form holds at `preset` (the defaults without one): every
+/// parameter of the module's description, the preset's values over them.
+fn form_values(preset_key: Option<&str>) -> v1::Params {
+    let described = sparksmith_generator_sdk::described::<GullWing>();
+    let mut values: v1::Params = described
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    if let Some(key) = preset_key {
+        values.extend(preset(key));
+    }
+    values
+}
+
+/// What the form shows up front at `values`.
+fn primary_shown(values: &v1::Params) -> Vec<String> {
+    sparksmith_generator_sdk::described::<GullWing>()
+        .params()
+        .iter()
+        .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(values))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
+#[test]
+fn the_form_opens_on_two_to_six_primary_controls() {
+    let mut sets = vec![(String::from("defaults"), form_values(None))];
+    for p in description().presets() {
+        sets.push((p.key.clone(), form_values(Some(&p.key))));
+    }
+    for (name, values) in &sets {
+        let shown = primary_shown(values);
+        assert!((2..=6).contains(&shown.len()), "{name}: {shown:?}");
+    }
+    assert_eq!(
+        primary_shown(&form_values(None)),
+        ["sides", "leads", "pitch", "body_width"]
+    );
+    assert_eq!(
+        primary_shown(&form_values(Some("gull-wing-lqfp-48-7x7-0.5"))),
+        ["sides", "leads", "leads_short", "pitch", "body_width"]
+    );
+}
+
+/// The form metadata names real parameters and fits their types, as the
+/// host's install check requires.
+#[test]
+fn form_metadata_fits_the_parameters_it_names() {
+    use sparksmith_generator_sdk::abi::params::fits;
+    let d = sparksmith_generator_sdk::described::<GullWing>();
+    let params = d.params();
+    let named = |key: &str| params.iter().find(|p| p.key == key);
+    for p in params {
+        if let Some(when) = &p.visible_when {
+            let other = named(when.param());
+            assert!(other.is_some_and(|o| o.key != p.key), "{}", p.key);
+            assert!(!when.values().is_empty(), "{}", p.key);
+            assert!(
+                when.values()
+                    .iter()
+                    .all(|v| other.is_some_and(|o| fits(&o.ty, v))),
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(driver != &p.key && named(driver).is_some(), "{}", p.key);
+        }
+        assert!(p.quick_values.iter().all(|v| fits(&p.ty, v)), "{}", p.key);
+    }
+    assert!(d.capabilities.iter().any(|c| c.name == v1::DERIVE_PARAMS));
+}
+
+/// `values` with the module's suggestions applied, as a form applies them
+/// with nothing pinned.
+fn derived(values: &v1::Params) -> v1::Params {
+    let mut out = values.clone();
+    out.extend(sparksmith_generator_sdk::derive::<GullWing>(values));
+    out
+}
+
+/// The part at `values` (drivers already changed) after one round of
+/// suggestions: made in every scope, every lead on its land, every terminal
+/// with a contact, and a fixpoint.
+fn check_derived(name: &str, values: &v1::Params) -> Result<(), String> {
+    let after = derived(values);
+    let again = sparksmith_generator_sdk::derive::<GullWing>(&after);
+    if !again.is_empty() {
+        return Err(format!("{name}: not a fixpoint, then {again:?}"));
+    }
+    for scope in [Scope::Component, Scope::Package] {
+        let request = Request {
+            abi: v1::ABI,
+            scope,
+            params: after.clone(),
+        };
+        let g = sparksmith_generator_sdk::generate::<GullWing>(&request)
+            .map_err(|e| format!("{name}: {e:?}"))?;
+        let off = golden::leads_off_their_lands(&g, 50_000);
+        if !off.is_empty() {
+            return Err(format!("{name}: {off:?}"));
+        }
+        let missing = golden::terminals_without_contacts(&g);
+        if !missing.is_empty() {
+            return Err(format!("{name}: {missing:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// 8 → 20 leads at every standard pitch, from the SOIC, TSSOP and QFP
+/// presets: two-sided 4 → 10 leads a side, four-sided 2 → 5 a side.
+#[test]
+fn changing_the_leads_and_pitch_derives_a_valid_part() -> Result<(), String> {
+    let mut checked = 0;
+    for key in [
+        "gull-wing-soic-8-3.9",
+        "gull-wing-soic-16-7.5-wide",
+        "gull-wing-tssop-8-4.4",
+        "gull-wing-ssop-20-5.3",
+        "gull-wing-lqfp-32-7x7-0.8",
+        "gull-wing-tqfp-64-10x10-0.5",
+    ] {
+        let start = form_values(Some(key));
+        let four = start.get("sides") == Some(&ParamValue::Text("four".into()));
+        for pitch in PITCHES_NM {
+            for pins in (8..=20).step_by(if four { 4 } else { 2 }) {
+                let mut values = start.clone();
+                values.insert("pitch".into(), ParamValue::Int(pitch));
+                if four {
+                    values.insert("leads".into(), ParamValue::Int(pins / 4));
+                    values.insert("leads_short".into(), ParamValue::Int(pins / 4));
+                } else {
+                    values.insert("leads".into(), ParamValue::Int(pins / 2));
+                }
+                check_derived(&format!("{key} {pins} pins at {pitch} nm"), &values)?;
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100);
+    Ok(())
+}
+
+/// A sweep from every preset: each driver alone across its range, and the
+/// sides switched both ways.
+#[test]
+fn every_preset_follows_each_driver() -> Result<(), String> {
+    for p in description().presets() {
+        let start = form_values(Some(&p.key));
+        let mut changes: Vec<(&str, ParamValue)> = vec![
+            ("sides", ParamValue::Text("two".into())),
+            ("sides", ParamValue::Text("four".into())),
+        ];
+        for n in [1, 3, 6, 12, 24, 40] {
+            changes.push(("leads", ParamValue::Int(n)));
+            changes.push(("leads_short", ParamValue::Int(n)));
+        }
+        for pitch in PITCHES_NM {
+            changes.push(("pitch", ParamValue::Int(pitch)));
+        }
+        for w in [2_000_000, 3_900_000, 7_500_000, 14_000_000] {
+            changes.push(("body_width", ParamValue::Int(w)));
+        }
+        for (key, value) in changes {
+            let mut values = start.clone();
+            values.insert(key.into(), value.clone());
+            check_derived(&format!("{} {key} = {value:?}", p.key), &values)?;
+        }
+    }
+    Ok(())
+}
+
+/// A body width set by hand on a quad is kept while it holds its row, so
+/// the span follows it.
+#[test]
+fn a_quad_body_set_by_hand_keeps_its_span_in_step() {
+    let mut values = form_values(Some("gull-wing-lqfp-48-7x7-0.5"));
+    values.insert("body_width".into(), ParamValue::Int(10_000_000));
+    let suggested = sparksmith_generator_sdk::derive::<GullWing>(&values);
+    assert_eq!(suggested.get("body_width"), None);
+    assert_eq!(suggested.get("span"), Some(&ParamValue::Int(12_000_000)));
+}

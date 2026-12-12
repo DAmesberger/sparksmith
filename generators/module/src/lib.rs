@@ -50,6 +50,8 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{DEG, MM, UM, div_round};
+use sparksmith_generator_sdk::ux::ParamUx;
+use sparksmith_generator_sdk::v1::VisibleWhen;
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Keepout, Lead, Opening, Package, PackageGeometry, Pad,
@@ -215,6 +217,7 @@ fn length(key: &str, label: &str, range: [i64; 2], default: i64, group: &str) ->
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -226,10 +229,12 @@ fn count(key: &str, label: &str, range: [i64; 2], default: i64, group: &str) -> 
         ty: ParamType::Count {
             min: range[0],
             max: range[1],
+            step: None,
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -242,6 +247,7 @@ fn flag(key: &str, label: &str, default: bool, group: &str) -> Param {
         default: ParamValue::Bool(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -262,6 +268,7 @@ fn pick(key: &str, label: &str, choices: &[(&str, &str)], default: &str, group: 
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -276,6 +283,7 @@ fn text(key: &str, label: &str, default: &str, group: &str) -> Param {
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -290,6 +298,7 @@ fn label_text(key: &str, label: &str, help: &str) -> Param {
         default: ParamValue::Text(String::new()),
         group: Some("marking".into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -408,6 +417,7 @@ fn list(
         default: ParamValue::List(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -427,6 +437,10 @@ const COORD: [i64; 2] = [-MAX_SIZE_NM / 2, MAX_SIZE_NM / 2];
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows up front: what a person chooses the module
+/// by. Every other parameter is in the form's advanced section.
+const PRIMARY: &[&str] = &["width", "length", "height", "pitch", "antenna_length"];
 
 /// The description, with `presets`. The defaults are the host module
 /// form's typical values: an original synthetic 18 × 25 mm castellated
@@ -474,6 +488,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         default: ParamValue::Int(0),
         group: Some("ground".into()),
         context: None,
+        ..Param::BLANK
     };
     ground_rotation.help =
         Some("Counter-clockwise about the array's centre, a multiple of 45°.".into());
@@ -520,21 +535,24 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [100 * UM, 2 * MM],
             TRACE_WIDTH_NM,
             "antenna",
-        ),
+        )
+.visible_when(VisibleWhen::NotEquals { param: "antenna_length".into(), values: vec![ParamValue::Int(0)] }),
         length(
             "antenna_margin",
             "Antenna meander inset in its region",
             [0, 10 * MM],
             ANTENNA_MARGIN_NM,
             "antenna",
-        ),
+        )
+.visible_when(VisibleWhen::NotEquals { param: "antenna_length".into(), values: vec![ParamValue::Int(0)] }),
         count(
             "antenna_turns",
             "Antenna meander turns (0: four per 10 mm of width)",
             [0, MAX_TURNS],
             0,
             "antenna",
-        ),
+        )
+.visible_when(VisibleWhen::NotEquals { param: "antenna_length".into(), values: vec![ParamValue::Int(0)] }),
         pick(
             "mask_colour",
             "Module board's soldermask colour",
@@ -554,7 +572,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [100 * UM, 20 * MM],
             MM,
             "can",
-        ),
+        )
+.visible_when_flag("can_emboss", true),
         length(
             "can_width",
             "Shield can width (x)",
@@ -597,14 +616,16 @@ fn description_with(presets: Vec<Preset>) -> Description {
             COORD,
             0,
             "antenna",
-        ),
+        )
+.visible_when_flag("connector", true),
         length(
             "connector_y",
             "Antenna connector centre y",
             COORD,
             0,
             "antenna",
-        ),
+        )
+.visible_when_flag("connector", true),
         length(
             "pitch",
             "Pad pitch within a row",
@@ -661,6 +682,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ParamType::Count {
                 min: 1,
                 max: MAX_ROW_PADS,
+                step: None,
             },
             ROW_SLOTS,
             ints(&[14, 10, 14]),
@@ -686,52 +708,61 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [1, MAX_GROUND_SIDE],
             3,
             "ground",
-        ),
+        )
+.visible_when_flag("ground", true),
         count(
             "ground_columns",
             "Ground array columns",
             [1, MAX_GROUND_SIDE],
             3,
             "ground",
-        ),
+        )
+.visible_when_flag("ground", true),
         length(
             "ground_pitch_x",
             "Ground pitch along the array's x",
             [50 * UM, 20 * MM],
             1_600_000,
             "ground",
-        ),
+        )
+.visible_when_flag("ground", true),
         length(
             "ground_pitch_y",
             "Ground pitch along the array's y",
             [50 * UM, 20 * MM],
             1_600_000,
             "ground",
-        ),
+        )
+.visible_when_flag("ground", true),
         length(
             "ground_size_x",
             "Ground pad size along the array's x",
             [50 * UM, 20 * MM],
             1_100_000,
             "ground",
-        ),
+        )
+.visible_when_flag("ground", true),
         length(
             "ground_size_y",
             "Ground pad size along the array's y",
             [50 * UM, 20 * MM],
             1_100_000,
             "ground",
-        ),
-        length("ground_x", "Ground array centre x", COORD, 0, "ground"),
+        )
+.visible_when_flag("ground", true),
+        length("ground_x", "Ground array centre x", COORD, 0, "ground")
+.visible_when_flag("ground", true),
         length(
             "ground_y",
             "Ground array centre y",
             COORD,
             -2 * MM,
             "ground",
-        ),
-        ground_rotation,
-        text("ground_number", "Ground terminal number", "39", "ground"),
+        )
+.visible_when_flag("ground", true),
+        ground_rotation.visible_when_flag("ground", true),
+        text("ground_number", "Ground terminal number", "39", "ground")
+.visible_when_flag("ground", true),
         single_list(
             "single_numbers",
             "Number of each single pad",
@@ -781,21 +812,24 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [0, 50 * MM],
             0,
             "keep-out",
-        ),
+        )
+.visible_when_flag("keepout", true),
         length(
             "keepout_right",
             "Keep-out beyond the +x edge",
             [0, 50 * MM],
             0,
             "keep-out",
-        ),
+        )
+.visible_when_flag("keepout", true),
         length(
             "keepout_top",
             "Keep-out beyond the +y edge",
             [0, 50 * MM],
             0,
             "keep-out",
-        ),
+        )
+.visible_when_flag("keepout", true),
         label_text(
             "label_name",
             "Shield label: module name",
@@ -861,6 +895,17 @@ fn description_with(presets: Vec<Preset>) -> Description {
         },
         sparksmith_generator_sdk::marking::codes_param(),
     ];
+    // Everything but what a person chooses the module by is advanced.
+    let params: Vec<Param> = params
+        .into_iter()
+        .map(|p| {
+            if PRIMARY.contains(&p.key.as_str()) {
+                p
+            } else {
+                p.advanced()
+            }
+        })
+        .collect();
     let rule = |text: &str, fields: &[&str]| Rule {
         text: text.into(),
         fields: fields.iter().map(|f| (*f).into()).collect(),

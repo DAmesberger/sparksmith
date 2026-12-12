@@ -7,6 +7,17 @@
 //! field (the core's `library::generated::complete` check, which runs no
 //! module). A preset fills every value; an edited value keeps the rest.
 //!
+//! The form shows what the module marks primary up front and the rest in a
+//! folded `Advanced geometry` section, which opens by itself when the
+//! module refuses a value in it; a parameter that does not apply to the
+//! values set (its `visible_when`) is not shown. A whole number has `−`
+//! and `+` that take its step, and a parameter with standard values offers
+//! them as chips. A parameter the module derives from others (its
+//! `derived_from`) follows them: when one changes, the module's
+//! suggestions (`derive-params`, off the UI thread) fill every such value
+//! the person has not set by hand, marked `Auto`; one set by hand is
+//! pinned until its `↺ Auto` lets it follow again.
+//!
 //! The form also says where the part stands in the project, as
 //! `library.generate` would decide it (G15): not yet made, held (nothing
 //! changes), made by an older version (making it again makes its next
@@ -18,7 +29,7 @@ use crate::kit;
 use egui::{Response, Ui};
 use sparksmith_automation::session::generators::v1;
 use sparksmith_core::library::generated::{GeneratorParams, ParamProblem, ParamValue, Standing};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// nm in one mm.
 const NM_PER_MM: f64 = 1e6;
@@ -40,6 +51,12 @@ pub struct Values {
     pub params: GeneratorParams,
     /// List parameters as typed, until they read.
     texts: BTreeMap<String, String>,
+    /// Parameters set by hand: the module's suggestions leave them as
+    /// they are. Empty when a preset is chosen.
+    pub pinned: BTreeSet<String>,
+    /// Open the advanced section when the form is next drawn (a refusal
+    /// of a value in it, or a test that reads every field).
+    pub reveal_advanced: bool,
 }
 
 impl Values {
@@ -61,6 +78,8 @@ impl Values {
                 .map(str::to_owned),
             params,
             texts: BTreeMap::new(),
+            pinned: BTreeSet::new(),
+            reveal_advanced: false,
         }
     }
 
@@ -75,6 +94,40 @@ impl Values {
             values.preset = None;
         }
         values
+    }
+
+    /// Take the module's `suggested` values for every parameter not set by
+    /// hand; whether any value changed. The preset is kept only while the
+    /// values are still its own.
+    pub fn apply_suggested(&mut self, offer: &Offer, suggested: &GeneratorParams) -> bool {
+        let mut changed = false;
+        for (key, value) in suggested {
+            if self.pinned.contains(key) || self.params.get(key) == Some(value) {
+                continue;
+            }
+            self.params.insert(key.clone(), value.clone());
+            self.texts.remove(key);
+            changed = true;
+        }
+        if changed {
+            self.preset = self
+                .preset
+                .take()
+                .filter(|k| offer.preset(k).is_some_and(|p| same_as(&self.params, p)));
+        }
+        changed
+    }
+
+    /// The values of the parameters others are derived from, by key: a
+    /// suggestion made at these values still applies while they hold.
+    pub fn drivers(&self, offer: &Offer) -> GeneratorParams {
+        let keys = drivers(offer);
+        let complete = complete(self, offer);
+        complete
+            .into_iter()
+            .filter(|(k, _)| keys.contains(k))
+            .map(|(k, v)| (k, ParamValue::from_wire(&v)))
+            .collect()
     }
 
     /// The request that makes these values, named `name`.
@@ -94,6 +147,72 @@ fn same_as(params: &GeneratorParams, preset: &v1::Preset) -> bool {
         && params
             .iter()
             .all(|(k, v)| preset.params.get(k) == Some(&v.wire()))
+}
+
+/// The keys other parameters are derived from.
+pub fn drivers(offer: &Offer) -> BTreeSet<String> {
+    offer
+        .summary
+        .params
+        .iter()
+        .flat_map(|p| p.derived_from.iter().cloned())
+        .collect()
+}
+
+/// Every parameter's value now, in wire form: the value set, else its
+/// default.
+fn complete(values: &Values, offer: &Offer) -> v1::Params {
+    offer
+        .summary
+        .params
+        .iter()
+        .map(|p| (p.key.clone(), current(values, p).wire()))
+        .collect()
+}
+
+/// The parameters the form shows at `values`, primary then advanced, in
+/// the module's order: those whose `visible_when` holds.
+pub fn form_params<'a>(
+    offer: &'a Offer,
+    values: &Values,
+) -> (Vec<&'a v1::Param>, Vec<&'a v1::Param>) {
+    let complete = complete(values, offer);
+    offer
+        .summary
+        .params
+        .iter()
+        .filter(|p| p.visible(&complete))
+        .partition(|p| p.tier == v1::ParamTier::Primary)
+}
+
+/// A problem in the person's words: the module's message after the label
+/// of the field it names (never the parameter's key), with any quoted key
+/// of the generator's parameters read as its label.
+pub fn problem_text(offer: &Offer, problem: &ParamProblem) -> String {
+    let mut message = problem.message.clone();
+    for param in &offer.summary.params {
+        message = message.replace(&format!("\"{}\"", param.key), &format!("“{}”", param.label));
+    }
+    match problem
+        .field
+        .as_deref()
+        .and_then(|f| offer.summary.params.iter().find(|p| p.key == f))
+    {
+        Some(param) => format!("{}: {message}", param.label),
+        None => message,
+    }
+}
+
+/// A length in mm as a quick pick shows it: at least two decimals
+/// (`1.27`, `2.00`), integers only.
+pub fn mm_label(nm: i64) -> String {
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let mut digits = format!("{:06}", abs % 1_000_000);
+    while digits.len() > 2 && digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{sign}{}.{digits}", abs / 1_000_000)
 }
 
 /// What a parameter holds now: the value set, else its default.
@@ -207,9 +326,15 @@ fn param_row(
                 number(ui, param, int, "°", MDEG_PER_DEG, (*min_mdeg, *max_mdeg));
             (new.map(ParamValue::Int), Some(response), invalid)
         }
-        v1::ParamType::Count { min, max } => {
-            let (new, response, invalid) = number(ui, param, int, "", 1.0, (*min, *max));
-            (new.map(ParamValue::Int), Some(response), invalid)
+        v1::ParamType::Count { min, max, step } => {
+            let (new, input) = kit::row(ui, &param.label, |ui| {
+                kit::stepper(ui, &param.key, int, *min, *max, step.unwrap_or(1))
+            });
+            (
+                new.map(ParamValue::Int),
+                Some(input.response),
+                input.invalid,
+            )
         }
         v1::ParamType::Enum { choices } => {
             let mut chosen = match &value {
@@ -296,11 +421,138 @@ fn param_row(
     }
 }
 
+/// The quick picks of a whole-number parameter under its field; the one
+/// clicked.
+fn quick_row(ui: &mut Ui, param: &v1::Param, value: &ParamValue) -> Option<ParamValue> {
+    let picks: Vec<(String, bool)> = param
+        .quick_values
+        .iter()
+        .map(|v| {
+            let label = match (&param.ty, v) {
+                (v1::ParamType::Length { .. }, v1::ParamValue::Int(nm)) => mm_label(*nm),
+                (v1::ParamType::Angle { .. }, v1::ParamValue::Int(mdeg)) => {
+                    format!("{}°", kit::number_text(shown(*mdeg, MDEG_PER_DEG)))
+                }
+                (_, v1::ParamValue::Int(n)) => n.to_string(),
+                (_, v1::ParamValue::Bool(b)) => b.to_string(),
+                (_, v1::ParamValue::Text(t)) => t.clone(),
+                (_, v1::ParamValue::List(_)) => String::new(),
+            };
+            (label, &ParamValue::from_wire(v) == value)
+        })
+        .collect();
+    if picks.is_empty() {
+        return None;
+    }
+    let unit = match param.ty {
+        v1::ParamType::Length { .. } => " mm",
+        _ => "",
+    };
+    let clicked = kit::row(ui, "", |ui| {
+        ui.horizontal(|ui| {
+            let clicked = kit::quick_picks(ui, &picks);
+            if !unit.is_empty() {
+                kit::note_line(ui, unit.trim());
+            }
+            clicked
+        })
+        .inner
+    })?;
+    param.quick_values.get(clicked).map(ParamValue::from_wire)
+}
+
+/// One parameter: its row, its quick picks, its `Auto` tag, its problem
+/// and its hint. Whether its value changed.
+fn param_block(
+    ui: &mut Ui,
+    offer: &Offer,
+    values: &mut Values,
+    param: &v1::Param,
+    problems: &[ParamProblem],
+    edited: &mut Edited,
+) {
+    let (mut new, response, invalid) = param_row(ui, values, param);
+    if new.is_none() {
+        new = quick_row(ui, param, &current(values, param));
+    }
+    if !param.derived_from.is_empty() {
+        let pinned = values.pinned.contains(&param.key);
+        let follows = param
+            .derived_from
+            .iter()
+            .map(|k| {
+                offer
+                    .summary
+                    .params
+                    .iter()
+                    .find(|p| &p.key == k)
+                    .map_or(k.as_str(), |p| p.label.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reset = kit::row(ui, "", |ui| kit::auto_tag(ui, pinned, &follows));
+        if reset {
+            values.pinned.remove(&param.key);
+            edited.derive = true;
+        }
+    }
+    if let Some(new) = new {
+        values.params.insert(param.key.clone(), new);
+        values.pinned.insert(param.key.clone());
+        values.preset = values
+            .preset
+            .take()
+            .filter(|k| offer.preset(k).is_some_and(|p| same_as(&values.params, p)));
+        edited.changed = true;
+        if drivers(offer).contains(&param.key) {
+            edited.derive = true;
+        }
+    }
+    let problem = invalid.or_else(|| {
+        problems
+            .iter()
+            .find(|p| p.field.as_deref() == Some(param.key.as_str()))
+            .map(|p| {
+                problem_text(
+                    offer,
+                    &ParamProblem {
+                        field: None,
+                        message: p.message.clone(),
+                    },
+                )
+            })
+    });
+    match (&response, &problem) {
+        // The module's sentence names values: read whole.
+        (Some(response), Some(message)) => {
+            kit::field_error_wrapped(ui, response, message, true);
+        }
+        (None, Some(message)) => {
+            kit::refusal_wrapped(ui, message);
+        }
+        _ => {}
+    }
+    if let Some(setting) = &param.context
+        && !values.params.contains_key(&param.key)
+    {
+        kit::hint(
+            ui,
+            "From the project's settings",
+            &format!("Filled from {setting} when the part is made"),
+        );
+    } else if let Some(help) = &param.help {
+        kit::hint(ui, help, help);
+    }
+}
+
 /// What the form did this frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edited {
     /// A value or the preset changed.
     pub changed: bool,
+    /// A value others are derived from changed, or a derived one was let
+    /// follow again: ask the module for its suggestions.
+    pub derive: bool,
 }
 
 /// The preset row, then every parameter grouped as the module groups
@@ -327,63 +579,77 @@ pub fn rows(ui: &mut Ui, offer: &Offer, values: &mut Values, problems: &[ParamPr
     if let Some(p) = values.preset.as_deref().and_then(|k| offer.preset(k)) {
         kit::hint(ui, &basis_line(p), &p.description);
     }
-    // Groups in the order the module first names them.
-    let mut groups: Vec<Option<&str>> = Vec::new();
-    for param in &offer.summary.params {
-        let group = param.group.as_deref();
-        if !groups.contains(&group) {
-            groups.push(group);
-        }
+    let (primary, advanced) = form_params(offer, values);
+    for param in &primary {
+        param_block(ui, offer, values, param, problems, &mut edited);
     }
-    for group in groups {
-        let title = group.map_or_else(|| "Values".to_owned(), capitalised);
+    // Problems of fields not shown (their condition does not hold), by
+    // label, so none is lost.
+    for problem in problems.iter().filter(|p| {
+        p.field
+            .as_deref()
+            .is_none_or(|f| !primary.iter().chain(advanced.iter()).any(|q| q.key == f))
+    }) {
+        kit::refusal_wrapped(ui, &problem_text(offer, problem));
+    }
+    if !advanced.is_empty() {
+        let section = ("generator-advanced", offer.description.id.as_str());
+        // A refusal of an advanced value opens the section, once per new
+        // refusal, so the field the module names is in view.
+        let refused: Vec<String> = advanced
+            .iter()
+            .filter(|p| {
+                problems
+                    .iter()
+                    .any(|q| q.field.as_deref() == Some(p.key.as_str()))
+            })
+            .map(|p| p.key.clone())
+            .collect();
+        let seen = egui::Id::unique(("generator-advanced-refused", offer.description.id.as_str()));
+        let before = ui
+            .data(|d| d.get_temp::<Vec<String>>(seen))
+            .unwrap_or_default();
+        if refused != before {
+            values.reveal_advanced |= !refused.is_empty();
+            ui.data_mut(|d| d.insert_temp(seen, refused));
+        }
+        if std::mem::take(&mut values.reveal_advanced) {
+            kit::open_section(ui, section);
+        }
         kit::section(
             ui,
-            ("generator-group", &offer.description.id, group),
-            &title,
-            true,
-            None,
+            section,
+            "Advanced geometry",
+            false,
+            Some(advanced.len()),
             |ui| {
-                for param in offer
-                    .summary
-                    .params
-                    .iter()
-                    .filter(|p| p.group.as_deref() == group)
-                {
-                    let (new, response, invalid) = param_row(ui, values, param);
-                    if let Some(new) = new {
-                        values.params.insert(param.key.clone(), new);
-                        values.preset = values.preset.take().filter(|k| {
-                            offer.preset(k).is_some_and(|p| same_as(&values.params, p))
-                        });
-                        edited.changed = true;
+                // Groups in the order the module first names them.
+                let mut groups: Vec<Option<&str>> = Vec::new();
+                for param in &advanced {
+                    let group = param.group.as_deref();
+                    if !groups.contains(&group) {
+                        groups.push(group);
                     }
-                    let problem = invalid.or_else(|| {
-                        problems
-                            .iter()
-                            .find(|p| p.field.as_deref() == Some(param.key.as_str()))
-                            .map(|p| p.message.clone())
-                    });
-                    match (&response, &problem) {
-                        // The module's sentence names values: read whole.
-                        (Some(response), Some(message)) => {
-                            kit::field_error_wrapped(ui, response, message, true);
+                }
+                let titled = groups.len() > 1;
+                for group in groups {
+                    let mut add = |ui: &mut Ui| {
+                        for param in advanced.iter().filter(|p| p.group.as_deref() == group) {
+                            param_block(ui, offer, values, param, problems, &mut edited);
                         }
-                        (None, Some(message)) => {
-                            kit::refusal_wrapped(ui, message);
-                        }
-                        _ => {}
-                    }
-                    if let Some(setting) = &param.context
-                        && !values.params.contains_key(&param.key)
-                    {
-                        kit::hint(
+                    };
+                    if titled {
+                        let title = group.map_or_else(|| "Values".to_owned(), capitalised);
+                        kit::section(
                             ui,
-                            "From the project's settings",
-                            &format!("Filled from {setting} when the part is made"),
+                            ("generator-group", &offer.description.id, group),
+                            &title,
+                            true,
+                            None,
+                            add,
                         );
-                    } else if let Some(help) = &param.help {
-                        kit::hint(ui, help, help);
+                    } else {
+                        add(ui);
                     }
                 }
             },
@@ -466,5 +732,186 @@ pub fn standing_line(standing: &Standing, name: &str) -> (String, bool) {
             sparksmith_core::catalog::generic::generators::refusal_of(standing).unwrap_or_default(),
             false,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_automation::session::generators::GeneratorSummary;
+
+    fn offer() -> Offer {
+        let length = |key: &str, label: &str| v1::Param {
+            key: key.into(),
+            label: label.into(),
+            ty: v1::ParamType::Length {
+                min_nm: 100_000,
+                max_nm: 10_000_000,
+                step_nm: None,
+            },
+            default: v1::ParamValue::Int(2_540_000),
+            ..v1::Param::BLANK
+        };
+        let style = v1::Param {
+            key: "style".into(),
+            label: "Style".into(),
+            ty: v1::ParamType::Enum {
+                choices: ["pin", "smd"]
+                    .map(|k| v1::Choice {
+                        key: k.into(),
+                        label: k.into(),
+                    })
+                    .to_vec(),
+            },
+            default: v1::ParamValue::Text("pin".into()),
+            ..v1::Param::BLANK
+        };
+        let params = vec![
+            style,
+            v1::Param {
+                quick_values: vec![
+                    v1::ParamValue::Int(1_270_000),
+                    v1::ParamValue::Int(2_000_000),
+                ],
+                ..length("pitch", "Pitch")
+            },
+            v1::Param {
+                derived_from: vec!["pitch".into()],
+                tier: v1::ParamTier::Advanced,
+                ..length("row_pitch", "Row pitch")
+            },
+            v1::Param {
+                visible_when: Some(v1::VisibleWhen::Equals {
+                    param: "style".into(),
+                    values: vec![v1::ParamValue::Text("smd".into())],
+                }),
+                derived_from: vec!["pitch".into()],
+                tier: v1::ParamTier::Advanced,
+                ..length("land_span", "Land span")
+            },
+        ];
+        let description = v1::Description {
+            abi: v1::ABI,
+            id: "fixture".into(),
+            version: 1,
+            title: "Fixture".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![v1::Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: v1::Effect::None,
+                title: None,
+                params,
+                rules: Vec::new(),
+                presets: Vec::new(),
+                part: Some(v1::PartOffer {
+                    families: Vec::new(),
+                    scopes: vec![v1::Scope::Package],
+                    grammar: Vec::new(),
+                    instance_fields: Vec::new(),
+                }),
+            }],
+            needs: Vec::new(),
+        };
+        let summary = GeneratorSummary::of(&description);
+        Offer {
+            name: "fixture".into(),
+            description: summary.description(),
+            summary,
+        }
+    }
+
+    #[test]
+    fn a_stepper_steps_to_multiples_of_its_step_within_range() {
+        assert_eq!(kit::stepped(8, 4, 64, 4, true), Some(12));
+        assert_eq!(kit::stepped(8, 4, 64, 4, false), Some(4));
+        assert_eq!(
+            kit::stepped(9, 4, 64, 4, true),
+            Some(12),
+            "off step rounds up"
+        );
+        assert_eq!(kit::stepped(9, 4, 64, 4, false), Some(8), "and down");
+        assert_eq!(kit::stepped(4, 4, 64, 4, false), None, "at the minimum");
+        assert_eq!(kit::stepped(64, 4, 64, 4, true), None, "at the maximum");
+        assert_eq!(kit::stepped(62, 2, 63, 4, true), Some(63), "clamped");
+        assert_eq!(
+            kit::stepped(3, 1, 9, 0, true),
+            Some(4),
+            "a step under 1 is 1"
+        );
+    }
+
+    #[test]
+    fn quick_picks_read_in_mm_with_two_decimals() {
+        assert_eq!(mm_label(1_270_000), "1.27");
+        assert_eq!(mm_label(2_000_000), "2.00");
+        assert_eq!(mm_label(650_000), "0.65");
+        assert_eq!(mm_label(1_234_500), "1.2345");
+        assert_eq!(mm_label(-500_000), "-0.50");
+    }
+
+    #[test]
+    fn problems_name_fields_by_label_never_by_key() {
+        let offer = offer();
+        let problem = ParamProblem {
+            field: Some("row_pitch".into()),
+            message: "It must exceed \"pitch\".".into(),
+        };
+        assert_eq!(
+            problem_text(&offer, &problem),
+            "Row pitch: It must exceed “Pitch”."
+        );
+        let general = ParamProblem {
+            field: None,
+            message: "Too many pins.".into(),
+        };
+        assert_eq!(problem_text(&offer, &general), "Too many pins.");
+    }
+
+    #[test]
+    fn only_applicable_fields_show_split_by_tier() {
+        let offer = offer();
+        let mut values = Values::of(&offer, None);
+        let keys = |list: Vec<&v1::Param>| list.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let (primary, advanced) = form_params(&offer, &values);
+        assert_eq!(keys(primary), ["style", "pitch"]);
+        assert_eq!(keys(advanced), ["row_pitch"], "the land span is SMD only");
+        values
+            .params
+            .insert("style".into(), ParamValue::Text("smd".into()));
+        let (_, advanced) = form_params(&offer, &values);
+        assert_eq!(keys(advanced), ["row_pitch", "land_span"]);
+    }
+
+    #[test]
+    fn suggestions_fill_what_was_not_set_by_hand() {
+        let offer = offer();
+        let mut values = Values::of(&offer, None);
+        assert_eq!(drivers(&offer), BTreeSet::from(["pitch".to_owned()]));
+        values.pinned.insert("land_span".into());
+        values
+            .params
+            .insert("land_span".into(), ParamValue::Int(5_000_000));
+        let suggested: GeneratorParams = [
+            ("row_pitch".to_owned(), ParamValue::Int(1_270_000)),
+            ("land_span".to_owned(), ParamValue::Int(3_000_000)),
+        ]
+        .into();
+        assert!(values.apply_suggested(&offer, &suggested));
+        assert_eq!(
+            values.params.get("row_pitch"),
+            Some(&ParamValue::Int(1_270_000))
+        );
+        assert_eq!(
+            values.params.get("land_span"),
+            Some(&ParamValue::Int(5_000_000))
+        );
+        assert!(
+            !values.apply_suggested(&offer, &suggested),
+            "nothing more to take"
+        );
+        let at = values.drivers(&offer);
+        assert_eq!(at.get("pitch"), Some(&ParamValue::Int(2_540_000)));
+        assert_eq!(at.len(), 1);
     }
 }

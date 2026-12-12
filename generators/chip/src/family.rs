@@ -8,6 +8,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{DEG, MM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, InstanceField, Lead, Opening, Package,
@@ -236,6 +237,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -266,6 +268,7 @@ fn enumeration(
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -275,12 +278,26 @@ pub(crate) fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
 
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "termination",
+    "lands",
+    "land_length",
+    "land_width",
+    "land_pitch",
+    "land_gap_min",
+    "resistor_style",
+    "resistor_code",
+];
+
 /// The description, with `presets` (generate checks parameters against it
 /// without reading the preset table, which costs most of describe's work).
 fn description_with(presets: Vec<Preset>) -> Description {
     let mut parts: Vec<(&str, &str)> = Part::ALL.iter().map(|(_, k, l)| (*k, *l)).collect();
     parts.push(("zero_ohm", "0 Ω link"));
-    let mut gap = length("land_gap_min", "Least land gap", 0, MM, 200_000, "lands");
+    let mut gap = length("land_gap_min", "Least land gap", 0, MM, 200_000, "lands")
+        .visible_when_is("lands", &["estimated"]);
     gap.help =
         Some("The least gap between the two lands; the project's land rules fill it.".into());
     gap.context = Some("project.land.chip_gap_min".into());
@@ -290,7 +307,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
         &[("iec", "IEC (rectangle)"), ("us", "US (zigzag)")],
         "iec",
         "symbol",
-    );
+    )
+    .visible_when_is("part", &["resistor", "zero_ohm"]);
     style.context = Some("project.symbols.resistor_style".into());
     let mut land_mode = enumeration(
         "lands",
@@ -330,7 +348,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             900_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
         length(
             "land_width",
             "Land width",
@@ -338,7 +357,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             6 * MM,
             1_000_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
         length(
             "land_pitch",
             "Land pitch",
@@ -346,7 +366,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             1_300_000,
             "lands",
-        ),
+        )
+        .visible_when_is("lands", &["explicit"]),
         gap,
         style,
     ];
@@ -364,7 +385,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
         ],
         "auto",
         "marking",
-    );
+    )
+    .visible_when_is("part", &["resistor"]);
     code.help = Some(
         "The value code a resistor carries (IEC 60062): by size none on 0402 and smaller, three digits up to 0603, four digits at 1 % on larger chips; EIA-96 at 1 % where the maker marks so. Three digits where the chosen code cannot hold the value. Lines in Top marking replace it."
             .into(),
@@ -399,24 +421,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
         ],
     };
-    Description {
-        abi: v1::ABI,
-        id: "chip".into(),
-        version: VERSION,
-        title: "Chip passives and LEDs".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a chip part".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "chip".into(),
+            version: VERSION,
+            title: "Chip passives and LEDs".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a chip part".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 /// A chip's dimensions, checked.
