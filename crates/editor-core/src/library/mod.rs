@@ -607,9 +607,18 @@ pub fn validate(library: &Library) -> Result<()> {
             return Err(Error::Invalid("missing published revision".into()));
         };
         check_bounds(&meta, &body)?;
+        // Existing `.sparksmith` files and KiCad-imported footprints (e.g.
+        // 16-pin USB-C receptacles whose `A1`/`B12` and `A4`/`B9` pads share
+        // physical copper on the same net) may carry overlapping lands of
+        // distinct terminals. Keep `footprint.pad_overlap` as a publish error
+        // (`library.publish`) and let board DRC (`board.overlap`) catch any
+        // cross-net shorts, without rejecting document load.
         let blocking: Vec<String> = publish_findings(library, r)
             .into_iter()
-            .filter(|f| f.blocks_stage(crate::diagnostics::Stage::Publish))
+            .filter(|f| {
+                f.blocks_stage(crate::diagnostics::Stage::Publish)
+                    && f.code != crate::diagnostics::FindingCode::FootprintPadOverlap
+            })
             .map(|f| f.message)
             .collect();
         if !blocking.is_empty() {

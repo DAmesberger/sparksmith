@@ -11,6 +11,8 @@
 //!     [--save-rerouted <path.sparksmith>]
 //!     [--profile <id>]
 //!     [--strict-exit]
+//!     [--som]
+//!     [--highlight-net <NET_NAME>]
 //!     [--prior-model <none|auto|DIR>] [--prior-config <prior-tuning.json>]
 //!     [--prior-strength <f64>] [--prior-waves <1|2>]
 //!
@@ -42,7 +44,8 @@ use sparksmith_core::layout::autoroute::synth::apply_plan_to_clone;
 use sparksmith_core::layout::connectivity::CopperGraph;
 use sparksmith_core::layout::fill::{FILL_CHORD_MM, FillCache, compute_stale};
 use sparksmith_core::layout::return_path::{
-    RefChangeClassMetrics, RefGapClassMetrics, audit_return_paths,
+    RefChangeClassMetrics, RefGapClassMetrics, ReferencePlaneIndex, ReturnPathStatus,
+    ViaReturnStatus, audit_return_paths, check_via_return_stitching,
 };
 use sparksmith_core::layout::signal_class::classify_all_nets;
 use sparksmith_core::layout::{
@@ -75,6 +78,8 @@ struct CliOptions {
     save_rerouted: Option<PathBuf>,
     profile: Option<String>,
     strict_exit: bool,
+    som: bool,
+    highlight_nets: Vec<String>,
     prior: PriorCli,
 }
 
@@ -96,6 +101,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut save_rerouted: Option<PathBuf> = None;
     let mut profile: Option<String> = None;
     let mut strict_exit = false;
+    let mut som = false;
+    let mut highlight_nets: Vec<String> = Vec::new();
     let mut prior = PriorCli::default();
 
     let mut i = 0;
@@ -177,13 +184,25 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
             "--strict-exit" => {
                 strict_exit = true;
             }
+            "--som" => {
+                som = true;
+            }
+            "--highlight-net" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or("--highlight-net requires a net name")?
+                    .clone();
+                highlight_nets.push(name);
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
                     "unknown route-grade flag '{other}'; usage: cargo xtask route-grade \
                      <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] \
                      [--reroute] [--save-import PATH] [--save-rerouted PATH] \
-                     [--profile ID] [--strict-exit] [--prior-model none|auto|DIR] \
-                     [--prior-config PATH] [--prior-strength F] [--prior-waves 1|2]"
+                     [--profile ID] [--strict-exit] [--som] [--highlight-net NET] \
+                     [--prior-model none|auto|DIR] [--prior-config PATH] \
+                     [--prior-strength F] [--prior-waves 1|2]"
                 )
                 .into());
             }
@@ -213,6 +232,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         save_rerouted,
         profile,
         strict_exit,
+        som,
+        highlight_nets,
         prior,
     })
 }
@@ -247,6 +268,16 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     if !opts.reroute {
+        if opts.som || !opts.highlight_nets.is_empty() {
+            let som_dir = opts.out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+            std::fs::create_dir_all(&som_dir)?;
+            if opts.som {
+                render_som_forensic_and_legend(&original_project, &original_eval, &som_dir)?;
+            }
+            if !opts.highlight_nets.is_empty() {
+                render_spotlight_nets(&original_project, &opts.highlight_nets, &som_dir)?;
+            }
+        }
         print_report(&original_eval.report, import_note.as_deref());
         if let Some(ref json_path) = opts.json_path {
             write_json(json_path, &original_eval.report)?;
@@ -277,6 +308,16 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(ref dir) = opts.out_dir {
         let png_path = dir.join("rerouted-forensic-6panel.png");
         render_forensic_6panel(&rerouted_project, &rerouted_eval, &png_path)?;
+    }
+    if opts.som || !opts.highlight_nets.is_empty() {
+        let som_dir = opts.out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&som_dir)?;
+        if opts.som {
+            render_som_forensic_and_legend(&rerouted_project, &rerouted_eval, &som_dir)?;
+        }
+        if !opts.highlight_nets.is_empty() {
+            render_spotlight_nets(&rerouted_project, &opts.highlight_nets, &som_dir)?;
+        }
     }
 
     let comparison = ComparisonReport {
@@ -1762,6 +1803,648 @@ pub fn render_forensic_6panel(
     eval: &EvaluatedBoard,
     out_path: &Path,
 ) -> Result<()> {
+    render_forensic_6panel_inner(project, eval, out_path, None)
+}
+
+/// Render Set-of-Mark `som-forensic-6panel.png` + paired `som-legend.json` into `out_dir`.
+pub fn render_som_forensic_and_legend(
+    project: &Project,
+    eval: &EvaluatedBoard,
+    out_dir: &Path,
+) -> Result<SomLegend> {
+    let ann = build_som_annotation(project, eval);
+    let png_path = out_dir.join("som-forensic-6panel.png");
+    render_forensic_6panel_inner(project, eval, &png_path, Some(&ann))?;
+    let legend = ann.to_legend(&eval.report.board, board_outer_bounds(project));
+    let legend_path = out_dir.join("som-legend.json");
+    write_json(&legend_path, &legend)?;
+    Ok(legend)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SomNetLegendEntry {
+    pub net_id: u64,
+    pub net_name: String,
+    pub signal_class: String,
+    pub routed_mm: f64,
+    pub detour_ratio: f64,
+    pub vias: usize,
+    pub layers: Vec<String>,
+    pub ref_gap_mm: f64,
+    pub unstitched_ref_changes: usize,
+    pub midpoint_mm: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SomViaLegendEntry {
+    pub net_name: String,
+    pub pos_mm: [f64; 2],
+    pub from_layer: String,
+    pub to_layer: String,
+    pub stitched: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SomLegend {
+    pub board: String,
+    pub board_bounds_mm: SomBoundsMm,
+    pub nets: BTreeMap<String, SomNetLegendEntry>,
+    pub vias: BTreeMap<String, SomViaLegendEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SomBoundsMm {
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+}
+
+struct SomNetBadge {
+    label: String,
+    net_id: Id,
+    net_name: String,
+    signal_class: SignalClass,
+    routed_mm: f64,
+    detour_ratio: f64,
+    vias: usize,
+    layers: Vec<CopperLayer>,
+    ref_gap_mm: f64,
+    unstitched_ref_changes: usize,
+    midpoint_mm: Point,
+    is_open: bool,
+    has_drc: bool,
+    is_diff_pair: bool,
+    is_critical: bool,
+}
+
+struct SomViaBadge {
+    label: String,
+    net_name: String,
+    pos_mm: Point,
+    from_layer: CopperLayer,
+    to_layer: CopperLayer,
+    stitched: bool,
+}
+
+struct SomAnnotation {
+    nets: Vec<SomNetBadge>,
+    vias: Vec<SomViaBadge>,
+}
+
+impl SomAnnotation {
+    fn to_legend(&self, board: &str, bounds: Bounds) -> SomLegend {
+        let mut nets = BTreeMap::new();
+        for nb in &self.nets {
+            nets.insert(
+                nb.label.clone(),
+                SomNetLegendEntry {
+                    net_id: nb.net_id,
+                    net_name: nb.net_name.clone(),
+                    signal_class: nb.signal_class.as_str().to_owned(),
+                    routed_mm: round2(nb.routed_mm),
+                    detour_ratio: round3(nb.detour_ratio),
+                    vias: nb.vias,
+                    layers: nb.layers.iter().copied().map(som_layer_label).collect(),
+                    ref_gap_mm: round2(nb.ref_gap_mm),
+                    unstitched_ref_changes: nb.unstitched_ref_changes,
+                    midpoint_mm: [round2(nb.midpoint_mm[0]), round2(nb.midpoint_mm[1])],
+                },
+            );
+        }
+        let mut vias = BTreeMap::new();
+        for vb in &self.vias {
+            vias.insert(
+                vb.label.clone(),
+                SomViaLegendEntry {
+                    net_name: vb.net_name.clone(),
+                    pos_mm: [round2(vb.pos_mm[0]), round2(vb.pos_mm[1])],
+                    from_layer: som_layer_label(vb.from_layer),
+                    to_layer: som_layer_label(vb.to_layer),
+                    stitched: vb.stitched,
+                },
+            );
+        }
+        SomLegend {
+            board: board.to_owned(),
+            board_bounds_mm: SomBoundsMm {
+                min: [round2(bounds.min[0]), round2(bounds.min[1])],
+                max: [round2(bounds.max[0]), round2(bounds.max[1])],
+            },
+            nets,
+            vias,
+        }
+    }
+}
+
+fn som_layer_label(layer: CopperLayer) -> String {
+    match layer {
+        CopperLayer::Top => "Top".into(),
+        CopperLayer::Bottom => "Bottom".into(),
+        CopperLayer::Inner(n) => format!("In{n}"),
+    }
+}
+
+fn build_som_annotation(project: &Project, eval: &EvaluatedBoard) -> SomAnnotation {
+    let graph = CopperGraph::of(project);
+    let pads = graph.pads();
+    let layers = project.stackup.layers();
+    let ref_index = ReferencePlaneIndex::of(project);
+    let (signal_classes, _) = resolve_grade_signal_classes(project);
+
+    let open_net_ids: BTreeSet<Id> = graph.airwires().into_iter().map(|(a, _)| a.net).collect();
+
+    // Identify DRC-flagged nets via board checks (only when strict DRC errors > 0).
+    let mut drc_net_ids: BTreeSet<Id> = BTreeSet::new();
+    if eval.report.drc_errors > 0 {
+        for f in sparksmith_core::layout::checks(project, &CheckSettings::default()) {
+            if f.code.severity() != Severity::Error {
+                continue;
+            }
+            for obj in &f.objects {
+                match *obj {
+                    ObjectRef::Track { id } => {
+                        if let Some(t) = project.tracks.iter().find(|t| t.id == id) {
+                            drc_net_ids.insert(t.net);
+                        }
+                    }
+                    ObjectRef::Via { id } => {
+                        if let Some(v) = project.vias.iter().find(|v| v.id == id) {
+                            drc_net_ids.insert(v.net);
+                        }
+                    }
+                    ObjectRef::Pad { instance, pad } => {
+                        if let Some(p) =
+                            pads.iter().find(|p| p.instance == instance && p.pad == pad)
+                        {
+                            drc_net_ids.insert(p.net);
+                        }
+                    }
+                    ObjectRef::Net { id } => {
+                        drc_net_ids.insert(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut pads_by_net: BTreeMap<Id, Vec<&WorldPad>> = BTreeMap::new();
+    for p in pads {
+        pads_by_net.entry(p.net).or_default().push(p);
+    }
+    let mut tracks_by_net: BTreeMap<Id, Vec<&Track>> = BTreeMap::new();
+    for t in &project.tracks {
+        tracks_by_net.entry(t.net).or_default().push(t);
+    }
+    let mut vias_by_net: BTreeMap<Id, Vec<&Via>> = BTreeMap::new();
+    for v in &project.vias {
+        vias_by_net.entry(v.net).or_default().push(v);
+    }
+    let board_bounds = board_outer_bounds(project);
+    let board_area = ((board_bounds.max[0] - board_bounds.min[0]).max(1.0))
+        * ((board_bounds.max[1] - board_bounds.min[1]).max(1.0));
+    let plane_nets: BTreeSet<Id> = collect_plane_fills(project, board_area)
+        .into_iter()
+        .map(|pf| pf.net)
+        .collect();
+
+    let net_name_of = |net_id: Id| -> String {
+        project
+            .nets
+            .iter()
+            .find(|n| n.id == net_id)
+            .filter(|n| !n.name.is_empty())
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("net_{net_id}"))
+    };
+
+    struct ViaInfo {
+        via_id: Id,
+        net_id: Id,
+        net_name: String,
+        pos_mm: Point,
+        from_layer: CopperLayer,
+        to_layer: CopperLayer,
+        stitched: bool,
+        is_critical: bool,
+        net_via_count: usize,
+    }
+    let mut unstitched_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut via_infos: Vec<ViaInfo> = Vec::new();
+    let has_non_plane_vias = project.vias.iter().any(|v| !plane_nets.contains(&v.net));
+    for v in &project.vias {
+        if has_non_plane_vias && plane_nets.contains(&v.net) {
+            continue;
+        }
+        let net_tracks = tracks_by_net.get(&v.net).map(Vec::as_slice).unwrap_or(&[]);
+        let (from_l, to_l) = som_via_incident_layers(v, net_tracks, &layers);
+        let stitched =
+            match check_via_return_stitching(project, &ref_index, v.position, from_l, to_l, 2.0) {
+                ViaReturnStatus::Unstitched { .. } => false,
+                ViaReturnStatus::SameReference | ViaReturnStatus::Stitched => true,
+            };
+        if !stitched {
+            *unstitched_by_net.entry(v.net).or_default() += 1;
+        }
+        let sc = signal_classes
+            .get(&v.net)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
+        via_infos.push(ViaInfo {
+            via_id: v.id,
+            net_id: v.net,
+            net_name: net_name_of(v.net),
+            pos_mm: v.position,
+            from_layer: from_l,
+            to_layer: to_l,
+            stitched,
+            is_critical: sc.is_critical() || eval.diff_pair_net_ids.contains(&v.net),
+            net_via_count: vias_by_net.get(&v.net).map_or(0, Vec::len),
+        });
+    }
+
+    struct NetCand {
+        badge: SomNetBadge,
+        priority_bucket: u8,
+        sort_score: f64,
+    }
+    let mut cands: Vec<NetCand> = Vec::new();
+    for net in &*project.nets {
+        let net_id = net.id;
+        let net_pads = pads_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(&[]);
+        let net_tracks = tracks_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(&[]);
+        let net_vias = vias_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(&[]);
+        if net_pads.len() < 2 && net_tracks.is_empty() {
+            continue;
+        }
+        let is_open = open_net_ids.contains(&net_id);
+        let has_drc = drc_net_ids.contains(&net_id);
+        if plane_nets.contains(&net_id) && !is_open && !has_drc {
+            continue;
+        }
+        let sc = if eval.diff_pair_net_ids.contains(&net_id) {
+            SignalClass::HighSpeedDiff
+        } else {
+            signal_classes
+                .get(&net_id)
+                .copied()
+                .unwrap_or(SignalClass::SlowDigital)
+        };
+        let is_diff_pair =
+            eval.diff_pair_net_ids.contains(&net_id) || sc == SignalClass::HighSpeedDiff;
+        let is_critical = sc.is_critical() || is_diff_pair;
+
+        let routed_mm: f64 = net_tracks.iter().map(|t| seg_len(t.start, t.end)).sum();
+        let mst_mm = manhattan_mst_length(net_pads);
+        let detour_ratio = if routed_mm > 1e-6 && mst_mm >= 0.5 {
+            routed_mm / mst_mm
+        } else {
+            1.0
+        };
+        let mut layer_set: BTreeSet<CopperLayer> = BTreeSet::new();
+        for t in net_tracks {
+            layer_set.insert(t.layer);
+        }
+        let mut ref_gap_mm = 0.0_f64;
+        for t in net_tracks {
+            if let ReturnPathStatus::Gap { uncovered_mm, .. } =
+                ref_index.check_segment(t.layer, t.start, t.end, 0.35, 0.35, 0.60)
+            {
+                ref_gap_mm += uncovered_mm;
+            }
+        }
+        let unstitched_ref_changes = unstitched_by_net.get(&net_id).copied().unwrap_or(0);
+        let midpoint_mm = som_net_midpoint(net_tracks, net_pads);
+
+        // Deterministic priority buckets:
+        // 0: open or DRC-error nets
+        // 1: high-speed differential pairs
+        // 2: clocks/critical nets with return-path gaps or unstitched ref changes
+        // 3: critical nets
+        // 4: worst detour / highest-via nets
+        let (bucket, score) = if is_open || has_drc {
+            (0u8, if is_open { 100.0 } else { 50.0 } + detour_ratio)
+        } else if is_diff_pair {
+            (
+                1u8,
+                10.0 + ref_gap_mm + (unstitched_ref_changes as f64) * 5.0 + detour_ratio,
+            )
+        } else if is_critical && (ref_gap_mm > 0.0 || unstitched_ref_changes > 0) {
+            (
+                2u8,
+                ref_gap_mm * 2.0 + (unstitched_ref_changes as f64) * 5.0 + detour_ratio,
+            )
+        } else if is_critical {
+            (3u8, detour_ratio * 2.0 + net_vias.len() as f64)
+        } else {
+            (
+                4u8,
+                (detour_ratio - 1.0).max(0.0) * 10.0
+                    + (net_vias.len() as f64) * 2.5
+                    + routed_mm * 0.02,
+            )
+        };
+
+        cands.push(NetCand {
+            badge: SomNetBadge {
+                label: String::new(),
+                net_id,
+                net_name: net_name_of(net_id),
+                signal_class: sc,
+                routed_mm,
+                detour_ratio,
+                vias: net_vias.len(),
+                layers: layer_set.into_iter().collect(),
+                ref_gap_mm,
+                unstitched_ref_changes,
+                midpoint_mm,
+                is_open,
+                has_drc,
+                is_diff_pair,
+                is_critical,
+            },
+            priority_bucket: bucket,
+            sort_score: score,
+        });
+    }
+
+    cands.sort_by(|a, b| {
+        a.priority_bucket
+            .cmp(&b.priority_bucket)
+            .then_with(|| b.sort_score.total_cmp(&a.sort_score))
+            .then(a.badge.net_id.cmp(&b.badge.net_id))
+    });
+    cands.truncate(12);
+    let nets: Vec<SomNetBadge> = cands
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut c)| {
+            c.badge.label = format!("[{}]", idx + 1);
+            c.badge
+        })
+        .collect();
+
+    let selected_net_ids: BTreeSet<Id> = nets.iter().map(|n| n.net_id).collect();
+    via_infos.sort_by(|a, b| {
+        let a_in = selected_net_ids.contains(&a.net_id);
+        let b_in = selected_net_ids.contains(&b.net_id);
+        a.stitched
+            .cmp(&b.stitched) // unstitched first
+            .then(b.is_critical.cmp(&a.is_critical))
+            .then(b_in.cmp(&a_in))
+            .then(b.net_via_count.cmp(&a.net_via_count))
+            .then(a.via_id.cmp(&b.via_id))
+    });
+    via_infos.truncate(8);
+    let vias: Vec<SomViaBadge> = via_infos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| SomViaBadge {
+            label: format!("V{}", idx + 1),
+            net_name: v.net_name,
+            pos_mm: v.pos_mm,
+            from_layer: v.from_layer,
+            to_layer: v.to_layer,
+            stitched: v.stitched,
+        })
+        .collect();
+
+    SomAnnotation { nets, vias }
+}
+
+fn som_via_incident_layers(
+    via: &Via,
+    net_tracks: &[&Track],
+    stack: &[CopperLayer],
+) -> (CopperLayer, CopperLayer) {
+    let reach = via.diameter * 0.5 + 0.15;
+    let mut found: Vec<CopperLayer> = Vec::new();
+    for t in net_tracks {
+        if (seg_len(via.position, t.start) <= reach || seg_len(via.position, t.end) <= reach)
+            && !found.contains(&t.layer)
+        {
+            found.push(t.layer);
+        }
+    }
+    found.sort();
+    match found.as_slice() {
+        [a, b, ..] => (*a, *b),
+        [a] => {
+            let other = stack
+                .iter()
+                .copied()
+                .find(|&l| l != *a)
+                .unwrap_or(CopperLayer::Bottom);
+            (*a, other)
+        }
+        [] => (
+            stack.first().copied().unwrap_or(CopperLayer::Top),
+            stack.last().copied().unwrap_or(CopperLayer::Bottom),
+        ),
+    }
+}
+
+fn som_net_midpoint(tracks: &[&Track], pads: &[&WorldPad]) -> Point {
+    if !tracks.is_empty() {
+        let total: f64 = tracks.iter().map(|t| seg_len(t.start, t.end)).sum();
+        let half = 0.5 * total;
+        let mut acc = 0.0_f64;
+        for t in tracks {
+            let l = seg_len(t.start, t.end);
+            if acc + l >= half && l > 1e-9 {
+                let frac = ((half - acc) / l).clamp(0.0, 1.0);
+                return [
+                    t.start[0] + (t.end[0] - t.start[0]) * frac,
+                    t.start[1] + (t.end[1] - t.start[1]) * frac,
+                ];
+            }
+            acc += l;
+        }
+        let t = tracks[0];
+        return [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])];
+    }
+    if !pads.is_empty() {
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        for p in pads {
+            sx += p.position[0];
+            sy += p.position[1];
+        }
+        return [sx / pads.len() as f64, sy / pads.len() as f64];
+    }
+    [0.0, 0.0]
+}
+
+/// Render a standalone spotlight PNG dimming all other copper to 15% opacity
+/// and highlighting the requested target net(s) at 100% brightness color-coded
+/// by layer with numbered via badges `V1..Vk` + board-edge mm ruler.
+pub fn render_spotlight_nets(
+    project: &Project,
+    net_names: &[String],
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    let mut target_ids: BTreeSet<Id> = BTreeSet::new();
+    for name in net_names {
+        let trimmed = name.trim();
+        for n in &*project.nets {
+            if n.name.eq_ignore_ascii_case(trimmed) {
+                target_ids.insert(n.id);
+            }
+        }
+    }
+    let slug: String = net_names
+        .join("_")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!(
+        "spotlight-{}.png",
+        if slug.is_empty() { "net" } else { &slug }
+    );
+    let out_path = out_dir.join(filename);
+
+    const SPOT_W: u32 = 1200;
+    const SPOT_H: u32 = 900;
+    const BANNER_H: u32 = 34;
+
+    let mut pix = Pixmap::new(SPOT_W, SPOT_H).ok_or("failed to allocate spotlight pixmap")?;
+    pix.fill(Color::from_rgba8(18, 19, 23, 255));
+
+    let layers = project.stackup.layers();
+    let board = project.board();
+    let outer_ring = board.outer.flatten(0.15);
+    let cutout_rings: Vec<Vec<Point>> = board
+        .cutouts
+        .iter()
+        .map(|c| c.outline.flatten(0.15))
+        .collect();
+    let full_bounds = board_outer_bounds(project);
+    let pads = placed_pads(project);
+
+    let mut body =
+        Pixmap::new(SPOT_W, SPOT_H - BANNER_H).ok_or("failed to allocate spotlight body pixmap")?;
+    body.fill(Color::from_rgba8(18, 19, 23, 255));
+    let vp = Viewport::fit(full_bounds, SPOT_W, SPOT_H - BANNER_H, 0.085);
+
+    fill_polygon_with_holes(
+        &mut body,
+        &vp,
+        &outer_ring,
+        &cutout_rings,
+        Color::from_rgba8(30, 38, 32, 255),
+    );
+    stroke_closed_ring(
+        &mut body,
+        &vp,
+        &outer_ring,
+        Color::from_rgba8(95, 115, 98, 255),
+        1.5,
+    );
+    draw_mm_grid_skia(&mut body, &vp, full_bounds);
+
+    let mut ordered_layers: Vec<CopperLayer> = layers.clone();
+    ordered_layers.sort_by_key(|l| match l {
+        CopperLayer::Bottom => 0usize,
+        CopperLayer::Inner(n) => (*n as usize).saturating_add(1),
+        CopperLayer::Top => 1000,
+    });
+
+    // Dim all background copper to ~15% opacity (alpha 38).
+    for &layer in &ordered_layers {
+        draw_fills_on_layer(&mut body, &vp, project, layer, 22);
+    }
+    for &layer in &ordered_layers {
+        draw_copper_on_layer(&mut body, &vp, project, &pads, layer, 38);
+    }
+
+    // Render spotlighted net(s) at 100% brightness color-coded by layer.
+    for &net_id in &target_ids {
+        draw_highlighted_net(&mut body, &vp, project, &pads, net_id, (255, 250, 210));
+    }
+    draw_drills(&mut body, &vp, project, &pads);
+    draw_mm_ruler_skia(&mut body, &vp, full_bounds);
+
+    // Stamp numbered via badges V1..Vk on target net vias.
+    let mut target_vias: Vec<&Via> = project
+        .vias
+        .iter()
+        .filter(|v| target_ids.contains(&v.net))
+        .collect();
+    target_vias.sort_by_key(|v| v.id);
+    let mut placed_pills = Vec::new();
+    for (idx, v) in target_vias.iter().enumerate() {
+        let (vx, vy) = vp.pt(v.position);
+        let border = Color::from_rgba8(80, 235, 255, 255);
+        stroke_circle(&mut body, vx, vy, 7.0, border, 2.0);
+        draw_som_pill_skia(
+            &mut body,
+            vx,
+            vy,
+            &format!("V{}", idx + 1),
+            border,
+            1,
+            &mut placed_pills,
+        );
+    }
+
+    // Header banner.
+    fill_rect(
+        &mut pix,
+        0.0,
+        0.0,
+        SPOT_W as f32,
+        BANNER_H as f32,
+        Color::from_rgba8(24, 27, 34, 255),
+    );
+    let routed_mm: f64 = project
+        .tracks
+        .iter()
+        .filter(|t| target_ids.contains(&t.net))
+        .map(|t| seg_len(t.start, t.end))
+        .sum();
+    let header = format!(
+        "SPOTLIGHT: {} | {:.1}MM | {} VIAS | TOP=RED BOT=BLUE IN1=YELLOW IN2=GREEN",
+        net_names.join(", "),
+        routed_mm,
+        target_vias.len()
+    );
+    draw_text(
+        &mut pix,
+        12,
+        10,
+        &truncate_str(&header, 95),
+        2,
+        (238, 242, 248),
+    );
+    pix.draw_pixmap(
+        0,
+        BANNER_H as i32,
+        body.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    pix.save_png(&out_path)?;
+    Ok(out_path)
+}
+
+fn render_forensic_6panel_inner(
+    project: &Project,
+    eval: &EvaluatedBoard,
+    out_path: &Path,
+    som: Option<&SomAnnotation>,
+) -> Result<()> {
     let layers = project.stackup.layers();
     let board = project.board();
     let outer_ring = board.outer.flatten(0.15);
@@ -1794,6 +2477,7 @@ pub fn render_forensic_6panel(
             zoom2: zoom2_bounds,
         },
         &eval.drc_hotspots,
+        som,
     )?;
     let p2 = render_panel(
         project,
@@ -1805,6 +2489,7 @@ pub fn render_forensic_6panel(
         full_bounds,
         PanelMode::SingleLayer(CopperLayer::Top),
         &[],
+        som,
     )?;
     let p3 = render_panel(
         project,
@@ -1816,6 +2501,7 @@ pub fn render_forensic_6panel(
         full_bounds,
         PanelMode::SingleLayer(CopperLayer::Bottom),
         &[],
+        som,
     )?;
     let p4 = render_panel(
         project,
@@ -1827,6 +2513,7 @@ pub fn render_forensic_6panel(
         full_bounds,
         PanelMode::InnerAndVias,
         &[],
+        som,
     )?;
     let p5 = render_panel(
         project,
@@ -1840,6 +2527,7 @@ pub fn render_forensic_6panel(
             highlight_net: zoom1_highlight_net,
         },
         &[],
+        None,
     )?;
     let p6 = render_panel(
         project,
@@ -1851,6 +2539,7 @@ pub fn render_forensic_6panel(
         zoom2_bounds,
         zoom2_mode,
         &eval.drc_hotspots,
+        None,
     )?;
 
     // Composite 3×2 grid + top header banner
@@ -2033,10 +2722,12 @@ fn render_panel(
     bounds: Bounds,
     mode: PanelMode,
     drc_hotspots: &[Point],
+    som: Option<&SomAnnotation>,
 ) -> Result<Pixmap> {
     let mut pix = Pixmap::new(PANEL_W, PANEL_H).ok_or("failed to allocate panel pixmap")?;
     pix.fill(Color::from_rgba8(18, 19, 23, 255));
-    let vp = Viewport::fit(bounds, PANEL_W, PANEL_H, 0.04);
+    let pad_frac = if som.is_some() { 0.085 } else { 0.04 };
+    let vp = Viewport::fit(bounds, PANEL_W, PANEL_H, pad_frac);
 
     // 1. Board substrate (dark green) + cutouts
     fill_polygon_with_holes(
@@ -2053,6 +2744,9 @@ fn render_panel(
         Color::from_rgba8(95, 115, 98, 255),
         1.5,
     );
+    if som.is_some() {
+        draw_mm_grid_skia(&mut pix, &vp, bounds);
+    }
 
     // Determine draw order (bottom -> inner -> top so top reads clearly)
     let mut ordered_layers: Vec<CopperLayer> = layers.to_vec();
@@ -2215,7 +2909,230 @@ fn render_panel(
         }
     }
 
+    if let Some(ann) = som {
+        draw_mm_ruler_skia(&mut pix, &vp, bounds);
+        let mut placed_pills: Vec<(f32, f32, f32, f32)> = Vec::new();
+        match &mode {
+            PanelMode::Overview { .. } => {
+                for vb in &ann.vias {
+                    let (vx, vy) = vp.pt(vb.pos_mm);
+                    let border = if vb.stitched {
+                        Color::from_rgba8(80, 225, 255, 255)
+                    } else {
+                        Color::from_rgba8(255, 80, 170, 255)
+                    };
+                    stroke_circle(&mut pix, vx, vy, 5.5, border, 1.6);
+                    draw_som_pill_skia(&mut pix, vx, vy, &vb.label, border, 1, &mut placed_pills);
+                }
+                for nb in &ann.nets {
+                    let (nx, ny) = vp.pt(nb.midpoint_mm);
+                    let border = if nb.is_open || nb.has_drc {
+                        Color::from_rgba8(255, 72, 108, 255)
+                    } else if nb.is_diff_pair || nb.is_critical {
+                        Color::from_rgba8(64, 232, 255, 255)
+                    } else {
+                        Color::from_rgba8(255, 212, 56, 255)
+                    };
+                    fill_circle(&mut pix, nx, ny, 3.0, border);
+                    draw_som_pill_skia(&mut pix, nx, ny, &nb.label, border, 1, &mut placed_pills);
+                }
+            }
+            PanelMode::SingleLayer(layer) => {
+                for nb in &ann.nets {
+                    if !nb.layers.contains(layer) {
+                        continue;
+                    }
+                    let (nx, ny) = vp.pt(nb.midpoint_mm);
+                    let border = if nb.is_open || nb.has_drc {
+                        Color::from_rgba8(255, 72, 108, 255)
+                    } else if nb.is_diff_pair || nb.is_critical {
+                        Color::from_rgba8(64, 232, 255, 255)
+                    } else {
+                        Color::from_rgba8(255, 212, 56, 255)
+                    };
+                    fill_circle(&mut pix, nx, ny, 2.8, border);
+                    draw_som_pill_skia(&mut pix, nx, ny, &nb.label, border, 1, &mut placed_pills);
+                }
+            }
+            PanelMode::InnerAndVias => {
+                for vb in &ann.vias {
+                    let (vx, vy) = vp.pt(vb.pos_mm);
+                    let border = if vb.stitched {
+                        Color::from_rgba8(80, 225, 255, 255)
+                    } else {
+                        Color::from_rgba8(255, 80, 170, 255)
+                    };
+                    stroke_circle(&mut pix, vx, vy, 7.5, border, 2.0);
+                    draw_som_pill_skia(&mut pix, vx, vy, &vb.label, border, 1, &mut placed_pills);
+                }
+            }
+            PanelMode::ZoomHighlightNet { .. } | PanelMode::ZoomDiffPairOrHotspot { .. } => {}
+        }
+    }
+
     Ok(pix)
+}
+
+fn draw_mm_grid_skia(pix: &mut Pixmap, vp: &Viewport, bounds: Bounds) {
+    let grid_col = Color::from_rgba8(255, 255, 255, 24);
+    let mut x = (bounds.min[0] / 5.0).ceil() * 5.0;
+    while x <= bounds.max[0] + 1e-6 {
+        let (px, py0) = vp.pt([x, bounds.min[1]]);
+        let (_, py1) = vp.pt([x, bounds.max[1]]);
+        stroke_line(pix, px, py0, px, py1, grid_col, 1.0);
+        x += 5.0;
+    }
+    let mut y = (bounds.min[1] / 5.0).ceil() * 5.0;
+    while y <= bounds.max[1] + 1e-6 {
+        let (px0, py) = vp.pt([bounds.min[0], y]);
+        let (px1, _) = vp.pt([bounds.max[0], y]);
+        stroke_line(pix, px0, py, px1, py, grid_col, 1.0);
+        y += 5.0;
+    }
+}
+
+fn draw_mm_ruler_skia(pix: &mut Pixmap, vp: &Viewport, bounds: Bounds) {
+    let bw = (bounds.max[0] - bounds.min[0]).max(1.0);
+    let bh = (bounds.max[1] - bounds.min[1]).max(1.0);
+    let step = if bw.max(bh) <= 32.0 {
+        5.0
+    } else if bw.max(bh) <= 140.0 {
+        10.0
+    } else {
+        20.0
+    };
+    let tick_col = Color::from_rgba8(185, 196, 210, 220);
+    let text_rgb = (205, 214, 226);
+
+    // Bottom X edge ruler
+    let (bx0, by_bot) = vp.pt([bounds.min[0], bounds.min[1]]);
+    let (bx1, _) = vp.pt([bounds.max[0], bounds.min[1]]);
+    let ry = by_bot + 5.0;
+    stroke_line(pix, bx0, ry, bx1, ry, tick_col, 1.0);
+    let mut x = (bounds.min[0] / step).ceil() * step;
+    while x <= bounds.max[0] + 1e-6 {
+        let (px, _) = vp.pt([x, bounds.min[1]]);
+        stroke_line(pix, px, ry, px, ry + 4.0, tick_col, 1.2);
+        let lbl = format!("{}", x.round() as i64);
+        let tw = (lbl.len() as i32) * 6;
+        draw_text(
+            pix,
+            (px as i32) - tw / 2,
+            (ry as i32) + 6,
+            &lbl,
+            1,
+            text_rgb,
+        );
+        x += step;
+    }
+    draw_text(
+        pix,
+        (bx1 as i32) + 6,
+        (ry as i32) + 2,
+        "MM",
+        1,
+        (145, 158, 174),
+    );
+
+    // Left Y edge ruler
+    let (_, by_top) = vp.pt([bounds.min[0], bounds.max[1]]);
+    let rx = bx0 - 5.0;
+    stroke_line(pix, rx, by_bot, rx, by_top, tick_col, 1.0);
+    let mut y = (bounds.min[1] / step).ceil() * step;
+    while y <= bounds.max[1] + 1e-6 {
+        let (_, py) = vp.pt([bounds.min[0], y]);
+        stroke_line(pix, rx - 4.0, py, rx, py, tick_col, 1.2);
+        let lbl = format!("{}", y.round() as i64);
+        let tw = (lbl.len() as i32) * 6;
+        draw_text(
+            pix,
+            (rx as i32) - tw - 6,
+            (py as i32) - 3,
+            &lbl,
+            1,
+            text_rgb,
+        );
+        y += step;
+    }
+}
+
+fn draw_som_pill_skia(
+    pix: &mut Pixmap,
+    target_x: f32,
+    target_y: f32,
+    label: &str,
+    border: Color,
+    scale: i32,
+    placed: &mut Vec<(f32, f32, f32, f32)>,
+) {
+    let pad_x = 4.0;
+    let pad_y = 3.0;
+    let text_w = (label.chars().count() as f32) * 6.0 * (scale as f32);
+    let text_h = 7.0 * (scale as f32);
+    let pill_w = text_w + 2.0 * pad_x;
+    let pill_h = text_h + 2.0 * pad_y;
+    let max_x = (pix.width() as f32 - pill_w - 4.0).max(4.0);
+    let max_y = (pix.height() as f32 - pill_h - 4.0).max(4.0);
+
+    let offsets: [(f32, f32); 9] = [
+        (0.0, 0.0),
+        (0.0, -(pill_h + 6.0)),
+        (0.0, pill_h + 6.0),
+        (pill_w + 6.0, 0.0),
+        (-(pill_w + 6.0), 0.0),
+        (pill_w + 4.0, -(pill_h + 4.0)),
+        (-(pill_w + 4.0), -(pill_h + 4.0)),
+        (pill_w + 4.0, pill_h + 4.0),
+        (-(pill_w + 4.0), pill_h + 4.0),
+    ];
+
+    let mut chosen = (
+        (target_x - 0.5 * pill_w).clamp(4.0, max_x),
+        (target_y - 0.5 * pill_h).clamp(4.0, max_y),
+    );
+    for (ox, oy) in offsets {
+        let cx = (target_x - 0.5 * pill_w + ox).clamp(4.0, max_x);
+        let cy = (target_y - 0.5 * pill_h + oy).clamp(4.0, max_y);
+        let collides = placed.iter().any(|&(px, py, pw, ph)| {
+            cx < px + pw + 2.0
+                && cx + pill_w + 2.0 > px
+                && cy < py + ph + 2.0
+                && cy + pill_h + 2.0 > py
+        });
+        if !collides {
+            chosen = (cx, cy);
+            break;
+        }
+    }
+
+    let (x, y) = chosen;
+    let cx = x + 0.5 * pill_w;
+    let cy = y + 0.5 * pill_h;
+    if (cx - target_x).hypot(cy - target_y) > 4.0 {
+        stroke_line(pix, target_x, target_y, cx, cy, border, 1.1);
+    }
+
+    fill_rect(
+        pix,
+        x,
+        y,
+        pill_w,
+        pill_h,
+        Color::from_rgba8(10, 12, 16, 238),
+    );
+    stroke_line(pix, x, y, x + pill_w, y, border, 1.4);
+    stroke_line(pix, x + pill_w, y, x + pill_w, y + pill_h, border, 1.4);
+    stroke_line(pix, x + pill_w, y + pill_h, x, y + pill_h, border, 1.4);
+    stroke_line(pix, x, y + pill_h, x, y, border, 1.4);
+    draw_text(
+        pix,
+        (x + pad_x) as i32,
+        (y + pad_y) as i32,
+        label,
+        scale,
+        (255, 255, 255),
+    );
+    placed.push((x, y, pill_w, pill_h));
 }
 
 fn draw_fills_on_layer(
@@ -3943,6 +4860,50 @@ mod tests {
             meta_report.weighted_return_path_penalty,
             heur_report.weighted_return_path_penalty
         );
+        Ok(())
+    }
+
+    #[test]
+    fn som_flag_renders_som_png_and_paired_legend_json_and_spotlight_png() -> Result<()> {
+        let args: Vec<String> = [
+            "board.sparksmith",
+            "--reroute",
+            "--som",
+            "--highlight-net",
+            "USB_DP",
+            "--out-dir",
+            "/tmp/out",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed = parse_args(&args)?;
+        assert!(parsed.som);
+        assert!(parsed.reroute);
+        assert_eq!(parsed.highlight_nets, vec!["USB_DP".to_owned()]);
+
+        let project = make_base_board(StackupKind::FourLayer)?;
+        let eval = evaluate_board(&project, "som-smoke");
+        let dir = tempfile::tempdir()?;
+        let legend = render_som_forensic_and_legend(&project, &eval, dir.path())?;
+        let png_bytes = std::fs::read(dir.path().join("som-forensic-6panel.png"))?;
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let legend_raw = std::fs::read_to_string(dir.path().join("som-legend.json"))?;
+        let legend_val: serde_json::Value = serde_json::from_str(&legend_raw)?;
+        assert_eq!(legend_val["board"], "som-smoke");
+        assert!(legend_val["nets"].is_object());
+        assert!(legend_val["vias"].is_object());
+        assert!(!legend.nets.is_empty(), "expected top-N SoM net badges");
+        let first_entry = &legend_val["nets"]["[1]"];
+        assert!(first_entry["net_id"].is_u64());
+        assert!(first_entry["net_name"].is_string());
+        assert!(first_entry["signal_class"].is_string());
+        assert!(first_entry["midpoint_mm"].is_array());
+
+        let target_net = project.nets[0].name.clone();
+        let spot_path = render_spotlight_nets(&project, &[target_net], dir.path())?;
+        let spot_bytes = std::fs::read(&spot_path)?;
+        assert_eq!(&spot_bytes[..8], b"\x89PNG\r\n\x1a\n");
         Ok(())
     }
 }

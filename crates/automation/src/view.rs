@@ -185,6 +185,16 @@ pub struct SnapshotParams {
     /// Optional camera preset (`top`, `bottom`, `iso`, or `current`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<SnapshotCamera>,
+    /// Overlay Set-of-Mark `[1]..[N]` net callout badges, `V1..Vk` via markers,
+    /// and a board-edge mm coordinate ruler on 2D `layout` snapshots (returning
+    /// the paired `som_legend` JSON mapping in the reply).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub som_overlay: bool,
+    /// Optional list of net names to spotlight in 2D `layout` snapshots (dims
+    /// all other copper to ~15% opacity and renders these nets at 100%
+    /// brightness color-coded by layer with numbered via badges + mm ruler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlight_nets: Vec<String>,
 }
 
 impl SnapshotParams {
@@ -210,12 +220,14 @@ impl SnapshotParams {
             width_px: Some(w),
             height_px: Some(h),
             camera: self.camera,
+            som_overlay: self.som_overlay,
+            highlight_nets: self.highlight_nets.clone(),
         }
     }
 }
 
 /// Reply returned by `view.render_snapshot`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotReply {
     /// Base64-encoded PNG image payload.
@@ -224,6 +236,11 @@ pub struct SnapshotReply {
     pub height_px: u32,
     /// Human-readable view descriptor (e.g. `"pcb:layout"`, `"pcb:3d"`, `"schematic"`).
     pub view: String,
+    /// Machine-readable Set-of-Mark legend mapping `"[1]".."[N]"` net badges
+    /// and `"V1".."Vk"` via badges to exact net/via metrics and coordinates
+    /// (populated when `som_overlay` or `highlight_nets` is active in `layout` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub som_legend: Option<serde_json::Value>,
 }
 
 /// What the window shows: `view.context`'s answer, and `view.open`'s.
@@ -805,11 +822,20 @@ mod snapshot_tests {
                 (SnapshotWorkspace::Pcb, Some(SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
                 (SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
             };
+            let som_legend = if params.som_overlay || !params.highlight_nets.is_empty() {
+                Some(json!({
+                    "nets": { "[1]": { "net_name": "SIG1" } },
+                    "vias": {}
+                }))
+            } else {
+                None
+            };
             Ok(SnapshotReply {
                 png_base64: "iVBORw0KGgo=".to_owned(),
                 width_px,
                 height_px,
                 view,
+                som_legend,
             })
         }
     }
@@ -835,6 +861,8 @@ mod snapshot_tests {
             width_px: Some(0),
             height_px: Some(32),
             camera: Some(SnapshotCamera::Top),
+            som_overlay: false,
+            highlight_nets: Vec::new(),
         };
         assert_eq!(too_small.clamped_dimensions(), (64, 64));
 
@@ -844,8 +872,13 @@ mod snapshot_tests {
             width_px: Some(4096),
             height_px: Some(2048),
             camera: Some(SnapshotCamera::Iso),
+            som_overlay: true,
+            highlight_nets: vec!["USB_DP".to_owned()],
         };
         assert_eq!(too_large.clamped_dimensions(), (1280, 1280));
+        let clamped_large = too_large.clamped();
+        assert!(clamped_large.som_overlay);
+        assert_eq!(clamped_large.highlight_nets, vec!["USB_DP".to_owned()]);
 
         let defaults = SnapshotParams {
             workspace: SnapshotWorkspace::Schematic,
@@ -853,6 +886,8 @@ mod snapshot_tests {
             width_px: None,
             height_px: None,
             camera: None,
+            som_overlay: false,
+            highlight_nets: Vec::new(),
         };
         assert_eq!(
             defaults.clamped_dimensions(),

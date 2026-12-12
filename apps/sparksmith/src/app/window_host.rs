@@ -309,16 +309,48 @@ pub(crate) fn render_snapshot_offscreen(
             _ => crate::viewport::SnapshotCameraPreset::Iso,
         },
     };
-    let png =
-        crate::viewport::capture_snapshot_png(project, view_mode, camera, width_px, height_px)
-            .map_err(|why| {
-                Box::new(sparksmith_automation::gate::refusal(
-                    "host.unavailable",
-                    "view.render_snapshot",
-                    &format!("offscreen snapshot render unavailable: {why}"),
-                    "Ensure a GPU or software Vulkan adapter is available and retry.",
-                ))
-            })?;
+    let (png, som_legend) = if matches!(
+        (params.workspace, params.mode),
+        (
+            view::SnapshotWorkspace::Pcb,
+            Some(view::SnapshotMode::Layout)
+        )
+    ) && (params.som_overlay || !params.highlight_nets.is_empty())
+    {
+        let overlay = sparksmith_solidcraft::snapshot::SnapshotOverlayOptions {
+            som_overlay: params.som_overlay,
+            highlight_nets: params.highlight_nets.clone(),
+        };
+        let out = sparksmith_solidcraft::snapshot::render_project_snapshot(
+            project,
+            sparksmith_solidcraft::snapshot::SnapshotMode::Layout,
+            sparksmith_solidcraft::snapshot::SnapshotCamera::Top,
+            width_px,
+            height_px,
+            &overlay,
+        )
+        .map_err(|why| {
+            Box::new(sparksmith_automation::gate::refusal(
+                "host.unavailable",
+                "view.render_snapshot",
+                &format!("offscreen SoM snapshot render failed: {why}"),
+                "Check that the project board outline is valid and retry.",
+            ))
+        })?;
+        (out.png, out.som_legend)
+    } else {
+        let png =
+            crate::viewport::capture_snapshot_png(project, view_mode, camera, width_px, height_px)
+                .map_err(|why| {
+                    Box::new(sparksmith_automation::gate::refusal(
+                        "host.unavailable",
+                        "view.render_snapshot",
+                        &format!("offscreen snapshot render unavailable: {why}"),
+                        "Ensure a GPU or software Vulkan adapter is available and retry.",
+                    ))
+                })?;
+        (png, None)
+    };
     let view_label = match (params.workspace, params.mode) {
         (view::SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
         (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
@@ -332,6 +364,7 @@ pub(crate) fn render_snapshot_offscreen(
         width_px,
         height_px,
         view: view_label,
+        som_legend,
     })
 }
 

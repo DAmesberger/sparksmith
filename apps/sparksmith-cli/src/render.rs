@@ -220,12 +220,17 @@ impl WindowHost for HeadlessRenderHost {
                 _ => RenderCamera::Iso,
             },
         };
-        let png_base64 = snapshot::render_project_png_base64(
+        let overlay = snapshot::SnapshotOverlayOptions {
+            som_overlay: params.som_overlay,
+            highlight_nets: params.highlight_nets.clone(),
+        };
+        let (png_base64, som_legend) = snapshot::render_project_snapshot_base64(
             engine.project(),
             mode,
             camera,
             width_px,
             height_px,
+            &overlay,
         )
         .map_err(|why| {
             Box::new(sparksmith_automation::gate::refusal(
@@ -246,6 +251,7 @@ impl WindowHost for HeadlessRenderHost {
             width_px,
             height_px,
             view: view_label,
+            som_legend,
         })
     }
 }
@@ -324,6 +330,33 @@ mod tests {
         );
         assert_eq!(ctx["ok"], false);
         assert_eq!(ctx["error"]["code"], "host.unavailable");
+
+        let som_snap = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "pcb",
+                    "mode": "layout",
+                    "som_overlay": true,
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(
+            som_snap["ok"], true,
+            "som render_snapshot failed: {som_snap}"
+        );
+        assert!(
+            som_snap["result"]["som_legend"]["nets"].is_object(),
+            "expected som_legend.nets in reply: {som_snap}"
+        );
+        assert!(
+            som_snap["result"]["som_legend"]["vias"].is_object(),
+            "expected som_legend.vias in reply: {som_snap}"
+        );
         Ok(())
     }
 }

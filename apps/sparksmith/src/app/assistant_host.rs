@@ -1371,6 +1371,8 @@ impl App {
                 camera: None,
                 width_px: None,
                 height_px: None,
+                som_overlay: false,
+                highlight_nets: Vec::new(),
             };
             if self.engine_worker.start_snapshot(
                 ctx.clone(),

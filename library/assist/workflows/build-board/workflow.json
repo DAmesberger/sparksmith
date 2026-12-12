@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "build-board",
-  "version": "1.10",
+  "version": "1.11",
   "harness_profile": "compact",
   "title": "Build board",
   "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
@@ -21,7 +21,7 @@
     {"module": "checks", "major": 5, "minor": 0},
     {"module": "fab", "major": 6, "minor": 0},
     {"module": "assist", "major": 2, "minor": 6},
-    {"module": "view", "major": 3, "minor": 1}
+    {"module": "view", "major": 3, "minor": 2}
   ],
   "reach": {
     "project": "edit",
