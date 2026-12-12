@@ -1,13 +1,16 @@
 {
-  "format": "solidcraft/57",
+  "format": "solidcraft/85",
   "format_pending": [
-    "cell-grid-margin",
-    "extrude-to-object-keeps-picked-placements",
-    "hole-thread-class",
-    "linked-configuration",
-    "linked-cosmetic-threads",
-    "plane-at-angle-follows-named-axis",
-    "thread-multiple-faces"
+    "cable-body",
+    "canvas-orientation",
+    "extrude-reference-points-name-no-face",
+    "frame-member-turns",
+    "hole-clearance-record",
+    "mixed-profile-picks",
+    "offset-plane-centres",
+    "symmetric-thicken-skin-names",
+    "thread-cone-tip",
+    "weld-point-source-ids"
   ],
   "name": "Aluminium electrolytic capacitor, SMD, vent",
   "units": "mm",
@@ -175,6 +178,27 @@
       "unit": "mm",
       "comment": "marking area across it",
       "model": false
+    },
+    {
+      "name": "marking_sleeve_r",
+      "expr": "can_diameter / 2",
+      "unit": "mm",
+      "comment": "marking-sleeve radius (the can's)",
+      "model": false
+    },
+    {
+      "name": "marking_sleeve_from",
+      "expr": "base_height + bead_height + bead_depth",
+      "unit": "mm",
+      "comment": "marking-sleeve start above the seating plane (above the seal bead)",
+      "model": false
+    },
+    {
+      "name": "marking_sleeve_l",
+      "expr": "height - base_height - bead_height - bead_depth - rim_round",
+      "unit": "mm",
+      "comment": "marking-sleeve length along the can, up to the rim's round",
+      "model": false
     }
   ],
   "features": [
@@ -183,6 +207,9 @@
       "name": "base",
       "suppressed": false,
       "body_names": [
+        "base"
+      ],
+      "requested_body_names": [
         "base"
       ],
       "param_names": [
@@ -210,38 +237,14 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -3.3,
-            -3.3,
-            0.0
-          ],
-          "max": [
-            3.3,
-            3.3,
-            1.0
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.3, -3.3, 0.0],
+          "max": [3.3, 3.3, 1.0]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -3.3,
-            -3.3,
-            0.0
-          ],
-          "max": [
-            3.3,
-            3.3,
-            1.0
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.3, -3.3, 0.0],
+          "max": [3.3, 3.3, 1.0]
         }
       ],
       "edge_names": [
@@ -250,16 +253,8 @@
       ],
       "type": "chamfer",
       "edges": [
-        [
-          -3.3,
-          -3.3,
-          0.5
-        ],
-        [
-          -3.3,
-          3.3,
-          0.5
-        ]
+        [-3.3, -3.3, 0.5],
+        [-3.3, 3.3, 0.5]
       ],
       "distance": "base_bevel",
       "body": "base"
@@ -284,18 +279,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "c1.center",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": false
           }
         ],
@@ -336,6 +325,9 @@
       "body_names": [
         "can"
       ],
+      "requested_body_names": [
+        "can"
+      ],
       "param_names": [
         "d7"
       ],
@@ -360,21 +352,9 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -3.15,
-            -3.15,
-            0.9999999999999999
-          ],
-          "max": [
-            3.15,
-            3.1500000000000004,
-            5.800000000000001
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.1500000000000004, -3.1500000000000004, 0.9999999999999999],
+          "max": [3.15, 3.1500000000000004, 5.800000000000002]
         }
       ],
       "edge_names": [
@@ -382,14 +362,11 @@
       ],
       "type": "fillet",
       "edges": [
-        [
-          3.15,
-          0.0,
-          5.8
-        ]
+        [3.15, 0.0, 5.8]
       ],
       "radius": "rim_round",
-      "body": "can"
+      "body": "can",
+      "turn": "auto"
     },
     {
       "id": 6,
@@ -411,18 +388,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "c1.center",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": false
           }
         ],
@@ -463,6 +434,9 @@
       "body_names": [
         "seal bead"
       ],
+      "requested_body_names": [
+        "seal bead"
+      ],
       "param_names": [
         "d11"
       ],
@@ -498,18 +472,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "c1.center",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": false
           }
         ],
@@ -597,18 +565,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "c1.center",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": false
           }
         ],
@@ -647,6 +609,9 @@
       "name": "print",
       "suppressed": false,
       "body_names": [
+        "print"
+      ],
+      "requested_body_names": [
         "print"
       ],
       "param_names": [
@@ -719,18 +684,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "p1",
-            "pos": [
-              -0.06,
-              5.8
-            ],
+            "pos": [-0.06, 5.8],
             "fixed": true,
             "exprs": {
               "x": "- vent_width / 2",
@@ -739,10 +698,7 @@
           },
           {
             "id": "p2",
-            "pos": [
-              0.0,
-              5.785
-            ],
+            "pos": [0.0, 5.785],
             "fixed": true,
             "exprs": {
               "y": "(height - vent_depth)"
@@ -750,10 +706,7 @@
           },
           {
             "id": "p3",
-            "pos": [
-              0.06,
-              5.8
-            ],
+            "pos": [0.06, 5.8],
             "fixed": true,
             "exprs": {
               "x": "vent_width / 2",
@@ -762,10 +715,7 @@
           },
           {
             "id": "p4",
-            "pos": [
-              0.06,
-              6.8
-            ],
+            "pos": [0.06, 6.8],
             "fixed": true,
             "exprs": {
               "x": "vent_width / 2",
@@ -774,10 +724,7 @@
           },
           {
             "id": "p5",
-            "pos": [
-              -0.06,
-              6.8
-            ],
+            "pos": [-0.06, 6.8],
             "fixed": true,
             "exprs": {
               "x": "- vent_width / 2",
@@ -872,18 +819,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "p1",
-            "pos": [
-              -0.06,
-              -5.8
-            ],
+            "pos": [-0.06, -5.8],
             "fixed": true,
             "exprs": {
               "x": "- vent_width / 2",
@@ -892,10 +833,7 @@
           },
           {
             "id": "p2",
-            "pos": [
-              0.0,
-              -5.785
-            ],
+            "pos": [0.0, -5.785],
             "fixed": true,
             "exprs": {
               "y": "-(height - vent_depth)"
@@ -903,10 +841,7 @@
           },
           {
             "id": "p3",
-            "pos": [
-              0.06,
-              -5.8
-            ],
+            "pos": [0.06, -5.8],
             "fixed": true,
             "exprs": {
               "x": "vent_width / 2",
@@ -915,10 +850,7 @@
           },
           {
             "id": "p4",
-            "pos": [
-              0.06,
-              -6.8
-            ],
+            "pos": [0.06, -6.8],
             "fixed": true,
             "exprs": {
               "x": "vent_width / 2",
@@ -927,10 +859,7 @@
           },
           {
             "id": "p5",
-            "pos": [
-              -0.06,
-              -6.8
-            ],
+            "pos": [-0.06, -6.8],
             "fixed": true,
             "exprs": {
               "x": "- vent_width / 2",
@@ -1012,6 +941,9 @@
       "body_names": [
         "terminal 1"
       ],
+      "requested_body_names": [
+        "terminal 1"
+      ],
       "param_names": [
         "d25",
         "d26",
@@ -1033,6 +965,9 @@
       "name": "terminal 2",
       "suppressed": false,
       "body_names": [
+        "terminal 2"
+      ],
+      "requested_body_names": [
         "terminal 2"
       ],
       "param_names": [
@@ -1081,32 +1016,37 @@
             "0 mm",
             "height"
           ],
-          "x_dir": [
-            1.0,
-            0.0,
-            0.0
-          ],
-          "y_dir": [
-            0.0,
-            1.0,
-            0.0
-          ]
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
         },
         "distance": "0 mm"
       }
+    },
+    {
+      "id": 23,
+      "name": "marking-sleeve",
+      "suppressed": false,
+      "type": "construction_axis",
+      "def": {
+        "type": "two_points",
+        "a": {
+          "type": "point",
+          "p": [0.0, 0.0, 0.0]
+        },
+        "b": {
+          "type": "point",
+          "p": [0.0, 0.0, 1.0]
+        }
+      }
     }
   ],
-  "next_id": 23,
+  "next_id": 24,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {
       "base": {
         "name": "pa9t",
-        "color": [
-          48,
-          48,
-          48
-        ],
+        "color": [48, 48, 48],
         "opacity": 1.0,
         "pbr": {
           "metallic": 0.0,
@@ -1116,11 +1056,7 @@
       },
       "can": {
         "name": "aluminium",
-        "color": [
-          245,
-          246,
-          246
-        ],
+        "color": [245, 246, 246],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1130,11 +1066,7 @@
       },
       "print": {
         "name": "marking-ink-black",
-        "color": [
-          39,
-          39,
-          41
-        ],
+        "color": [39, 39, 41],
         "opacity": 1.0,
         "pbr": {
           "metallic": 0.0,
@@ -1144,11 +1076,7 @@
       },
       "terminal 1": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1158,11 +1086,7 @@
       },
       "terminal 2": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,

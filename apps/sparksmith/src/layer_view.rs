@@ -327,42 +327,7 @@ pub fn button(
     let ctx = ui.ctx().clone();
     let open_id = response.id.with("layer-popover-open");
     let rect_id = response.id.with("layer-popover-rect");
-    // Open as the last frame left it; a popover not drawn last frame (the
-    // view was left meanwhile) is closed.
-    let pass = ctx.cumulative_pass_nr();
-    let was_open = ctx
-        .data(|d| d.get_temp::<(bool, u64)>(open_id))
-        .is_some_and(|(open, at)| open && at.saturating_add(1) >= pass);
-    // Another popup in egui's slot at the start of the frame is one of the
-    // popover's dropdowns: this frame's click or Esc is that dropdown's.
-    let nested = was_open && ctx.any_popup_open() && !egui::Popup::is_id_open(&ctx, open_id);
-    let last_rect = ctx.data(|d| d.get_temp::<egui::Rect>(rect_id));
-    let (click_at, escape) = ctx.input(|i| {
-        let click = i
-            .pointer
-            .any_click()
-            .then(|| i.pointer.interact_pos())
-            .flatten();
-        (click, i.key_pressed(egui::Key::Escape))
-    });
-    let mut open = was_open;
-    if response.clicked() {
-        open = !was_open;
-    } else if was_open && !nested {
-        let outside = click_at.is_some_and(|at| last_rect.is_none_or(|r| !r.contains(at)));
-        if outside || escape {
-            open = false;
-        }
-    }
-    eprintln!("DBG pass={pass} was={was_open} nested={nested} click={click_at:?} rect={last_rect:?} esc={escape} btn={} open={open} any={}", response.clicked(), ctx.any_popup_open());
-    ctx.data_mut(|d| d.insert_temp(open_id, (open, pass)));
-    // While no dropdown holds egui's popup slot the popover holds it, so
-    // the window's keys and the view's gestures still see a popup open.
-    if open && !nested {
-        egui::Popup::open_id(&ctx, open_id);
-    } else if !open && egui::Popup::is_id_open(&ctx, open_id) {
-        egui::Popup::close_id(&ctx, open_id);
-    }
+    let open = Container::nested_popover_open(&ctx, &response, open_id, rect_id);
     let shown = Container::new(ui.ctx(), Surface::Popup)
         .menu(&response)
         .open(open)

@@ -33,4 +33,4 @@ Layout and 3D show the same board.
 - Click a face of the cube to look from that side.
 - Select a part to see it in Properties. Go back with the Layout tab.
 
-[[command/file.export]] in the File menu writes the board as a .solidcraft model.
+[[command/file.export]] in the File menu writes the board as a .solidcraft, STEP (.step) or GLB (.glb) model.

@@ -401,7 +401,7 @@
   },
   {
     "id": "command/file.export",
-    "title": "Export to Solidcraft…",
+    "title": "Export 3D model…",
     "summary": "Export the board as a native parametric .solidcraft 3D model to a new file.",
     "since": "0.1.0",
     "facts": {
@@ -412,10 +412,15 @@
     },
     "keywords": [
       "solidcraft",
+      "step",
+      "stp",
+      "glb",
+      "gltf",
       "3d",
       "model",
       "native",
-      "parametric"
+      "parametric",
+      "export"
     ]
   },
   {

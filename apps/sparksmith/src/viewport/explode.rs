@@ -308,11 +308,19 @@ mod tests {
             .ok_or("the demo has no top copper")?;
         let lowest = seen
             .iter()
-            .filter(|(l, _)| !matches!(l, ViewLayer::Bodies | ViewLayer::Markings | ViewLayer::Vias))
+            .filter(|(l, _)| {
+                !matches!(l, ViewLayer::Bodies | ViewLayer::Markings | ViewLayer::Vias)
+            })
             .map(|(_, dz)| *dz)
             .fold(f64::INFINITY, f64::min);
-        assert!(top > 0.0 && lowest < 0.0, "top copper {top}, lowest film {lowest}");
-        assert!(top - lowest >= EXPLODE_GAP_MM, "the stack spreads a gap apart at least");
+        assert!(
+            top > 0.0 && lowest < 0.0,
+            "top copper {top}, lowest film {lowest}"
+        );
+        assert!(
+            top - lowest >= EXPLODE_GAP_MM,
+            "the stack spreads a gap apart at least"
+        );
         assert_eq!(seen.get(&ViewLayer::Vias).copied().unwrap_or(0.0), 0.0);
         let back = exploded(flat, &model.stack, 0.0);
         for (a, b) in flat.iter().zip(&back) {

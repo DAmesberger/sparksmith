@@ -1154,21 +1154,21 @@
       "module": "fab",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "f95242d5ae761fe0",
+      "schema_digest": "8a29636aea0666cc",
       "examples": []
     }
   },
   {
     "id": "entry/firmware.export_preview",
     "title": "Preview a firmware export",
-    "summary": "Emit an instance's firmware pin configuration as JSON, C, a Zephyr overlay, Rust or a template.",
+    "summary": "Emit an instance's firmware pin configuration as JSON, C, a Zephyr overlay, Rust, ESP-IDF, devicetree or a template.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "fab",
       "class": "read",
       "entry_kind": "action",
-      "schema_digest": "f95242d5ae761fe0",
+      "schema_digest": "8a29636aea0666cc",
       "examples": []
     }
   },
@@ -4174,7 +4174,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "ee897275b361b97f",
+      "schema_digest": "3c4118edd2eac5dd",
       "examples": []
     }
   },

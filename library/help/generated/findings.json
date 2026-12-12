@@ -705,6 +705,36 @@
     }
   },
   {
+    "id": "finding/board.legend_edge",
+    "title": "Legend text near the board edge",
+    "summary": "Legend text near the board edge",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Legend text near the board edge",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/board.legend_outside",
+    "title": "Legend text off the board",
+    "summary": "Legend text off the board",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Legend text off the board",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/board.mask_colour_not_offered",
     "title": "Solder mask colour not offered",
     "summary": "Solder mask colour not offered",
@@ -999,6 +1029,21 @@
       "severity": "error",
       "blocks": null,
       "group": "Board shape does not solve",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/board.silk_over_pad",
+    "title": "Silkscreen over pads",
+    "summary": "Silkscreen over pads",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Silkscreen over pads",
       "fix": "",
       "fixed_by": [],
       "checks": null

@@ -80,8 +80,9 @@ pub enum SilkOverPads {
 /// in an opening (mask the growth left) is not looked for, so ink there is
 /// reported too.
 pub fn silk_over_pads(project: &Project) -> SilkOverPads {
+    type MaskOpening = (Layer, Vec<Point>, Bounds, (Id, PadId));
     let rules = project.rules.effective();
-    let mut openings: Vec<(Layer, Vec<Point>, Bounds, (Id, PadId))> = Vec::new();
+    let mut openings: Vec<MaskOpening> = Vec::new();
     for pad in placed_pads(project) {
         let Some(by) = pad.mask_expansion(rules.mask.expansion) else {
             continue;

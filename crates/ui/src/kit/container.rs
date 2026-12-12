@@ -1065,6 +1065,39 @@ impl Container {
         BackingPopup(egui::Popup::context_menu(response))
     }
 
+    /// Open state for a popup that contains nested dropdowns of its own.
+    ///
+    /// Keeping the open state outside egui's single popup slot prevents a
+    /// nested dropdown from closing the outer popup when clicked, while still
+    /// holding the slot whenever no child dropdown is open so keys and canvas
+    /// gestures see a popup open.
+    pub fn nested_popover_open(ctx: &Context, trigger: &egui::Response, open_id: Id, rect_id: Id) -> bool {
+        let pass = ctx.cumulative_pass_nr();
+        let was_open = ctx.data(|d| d.get_temp::<(bool, u64)>(open_id)).is_some_and(|(open, at)| open && at.saturating_add(1) >= pass);
+        let nested = was_open && ctx.any_popup_open() && !egui::Popup::is_id_open(ctx, open_id);
+        let last_rect = ctx.data(|d| d.get_temp::<egui::Rect>(rect_id));
+        let (click_at, escape) = ctx.input(|i| {
+            let click = i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten();
+            (click, i.key_pressed(egui::Key::Escape))
+        });
+        let mut open = was_open;
+        if trigger.clicked() {
+            open = !was_open;
+        } else if was_open && !nested {
+            let outside = click_at.is_some_and(|at| last_rect.is_none_or(|r| !r.contains(at)));
+            if outside || escape {
+                open = false;
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(open_id, (open, pass)));
+        if open && !nested {
+            egui::Popup::open_id(ctx, open_id);
+        } else if !open && egui::Popup::is_id_open(ctx, open_id) {
+            egui::Popup::close_id(ctx, open_id);
+        }
+        open
+    }
+
     pub fn tooltip_frame(self, ctx: &Context) -> Frame {
         let t = Tokens::get();
         self.frame(ctx, t.dialog_body, crate::kit::frame::Side::Right)

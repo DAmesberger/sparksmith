@@ -676,11 +676,11 @@
   {
     "id": "term/firmware-pin-configuration",
     "title": "Firmware pin configuration",
-    "summary": "The format-1 description of one instance's configured pins (function, peripheral, role, mux code, GPIO, options and firmware name) derived from its function resolution, pin configuration and named nets, and emitted as JSON, a C header, a Zephyr overlay skeleton, Rust constants or a user template. It is a starting point, not clock, register or HAL setup.",
+    "summary": "The format-1 description of one instance's configured pins (function, peripheral, role, mux code, GPIO, options and firmware name) derived from its function resolution, pin configuration and named nets, and emitted as JSON, a C header, a Zephyr overlay skeleton, Rust constants, an ESP-IDF GPIO header, a generic devicetree include or a user template. It is a starting point, not clock, register or HAL setup.",
     "since": "0.1.0",
     "facts": {
       "kind": "term",
-      "definition": "The format-1 description of one instance's configured pins (function, peripheral, role, mux code, GPIO, options and firmware name) derived from its function resolution, pin configuration and named nets, and emitted as JSON, a C header, a Zephyr overlay skeleton, Rust constants or a user template. It is a starting point, not clock, register or HAL setup.",
+      "definition": "The format-1 description of one instance's configured pins (function, peripheral, role, mux code, GPIO, options and firmware name) derived from its function resolution, pin configuration and named nets, and emitted as JSON, a C header, a Zephyr overlay skeleton, Rust constants, an ESP-IDF GPIO header, a generic devicetree include or a user template. It is a starting point, not clock, register or HAL setup.",
       "avoid": [],
       "developer_only": false
     }
