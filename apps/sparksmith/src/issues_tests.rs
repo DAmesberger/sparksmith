@@ -1388,3 +1388,25 @@ fn a_refused_waive_s_reason_starts_with_a_capital() {
     assert_eq!(capitalised(""), "");
     assert_eq!(capitalised("Already"), "Already");
 }
+
+/// Beta.2 QA BUG-S5-13: in the Component workspace the area scope read
+/// "Component only" but listed every component's issues. It now says what
+/// it lists, and the open component is the "This component" scope.
+#[test]
+fn the_component_scopes_say_what_they_list() {
+    let labels = |w| scope_labels(w).map(|(scope, label)| (scope, label));
+    assert_eq!(
+        labels(Workspace::Part),
+        [
+            (Scope::Workspace, "All components".to_owned()),
+            (Scope::All, "Whole project".to_owned()),
+            (Scope::Selection, "This component".to_owned()),
+        ]
+    );
+    assert_eq!(labels(Workspace::Pcb)[0].1, "PCB only");
+    assert!(
+        scope_labels(Workspace::Part)
+            .iter()
+            .all(|(_, l)| l != "Component only")
+    );
+}

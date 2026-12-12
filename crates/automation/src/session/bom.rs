@@ -729,9 +729,11 @@ mod tests {
                 r1_resolved.component.definition.clone(),
             )
         };
+        // Pad 1 moves 2 mm outward, away from pad 2: moved inward it would
+        // lie on pad 2's copper, a short `footprint.pad_overlap` refuses.
         if let Some(first_pad) = bad_fp_def.pads.first_mut() {
             first_pad.position.x_nm =
-                sparksmith_core::units::Nm::new(first_pad.position.x_nm.get() + 2_000_000)?;
+                sparksmith_core::units::Nm::new(first_pad.position.x_nm.get() - 2_000_000)?;
         }
         let rev = engine.revision();
         let Outcome::DraftCreated { id: bad_fp_id } = engine.apply(

@@ -132,8 +132,10 @@ fn generation_with(
     let pad = |key: &str, at: Point| Pad {
         key: key.into(),
         terminal: key.into(),
+        // 0.8 mm wide: at the default 1.6 mm length the two lands stand
+        // 0.1 mm apart rather than meeting edge to edge.
         shape: PadShape::Rect {
-            size: [900_000, 1_000_000],
+            size: [800_000, 1_000_000],
         },
         at,
         rot_mdeg: 0,

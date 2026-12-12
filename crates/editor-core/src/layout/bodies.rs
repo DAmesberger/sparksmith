@@ -462,6 +462,164 @@ pub fn bodies(project: &Project) -> BodiesReport {
     report
 }
 
+/// One library footprint whose package's lead contacts miss its lands.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FootprintLeads {
+    pub footprint: crate::ids::DefinitionId,
+    /// The footprint as the user names it ("footprint ‘SOIC-8’").
+    pub name: String,
+    /// Each lead-fit finding's message (`package.lead_off_land`,
+    /// `package.lead_unseated`, `package.body_below_board`).
+    pub messages: Vec<String>,
+}
+
+/// What Check bodies reports: every placed body against its pads on the
+/// board ([`bodies`]), and the latest revision of every project footprint
+/// whose package stores lead contacts against its own lands
+/// (`package_fit::placement_findings`, the rule the Fit leads panel and
+/// the footprint lint use). Nothing is checked twice by another rule.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct BodyCheck {
+    pub placed: BodiesReport,
+    /// Footprints whose package has lead contacts, checked.
+    pub footprints_checked: usize,
+    /// The checked footprints with a lead finding.
+    pub footprints: Vec<FootprintLeads>,
+}
+
+impl BodyCheck {
+    /// Whether no body or footprint has a lead finding.
+    pub fn clean(&self) -> bool {
+        self.placed.off_pads() == 0 && self.footprints.is_empty() && self.flipped() == 0
+    }
+
+    /// Placed bodies whose pin 1 lead is not over pad 1.
+    fn flipped(&self) -> usize {
+        self.placed
+            .parts
+            .iter()
+            .filter(|p| matches!(p.pin_one, PinOne::Disagrees { .. }))
+            .count()
+    }
+
+    /// The report in plain words: a one-line headline (a toast shows it),
+    /// then one line per detail (the Messages log keeps them all).
+    pub fn summary(&self) -> String {
+        let placed = &self.placed;
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut out = if self.clean() {
+            format!(
+                "Check bodies: every lead is on its pad ({} placed, {} checked).",
+                plural(placed.parts.len(), "body", "bodies"),
+                plural(self.footprints_checked, "footprint", "footprints")
+            )
+        } else {
+            let mut head = format!(
+                "Check bodies: {} and {} with leads off their pads",
+                plural(placed.off_pads(), "placed body", "placed bodies"),
+                plural(self.footprints.len(), "footprint", "footprints")
+            );
+            let flipped = self.flipped();
+            if flipped > 0 {
+                head.push_str(&format!(
+                    "; {} with pin 1 away from pad 1",
+                    plural(flipped, "body", "bodies")
+                ));
+            }
+            head.push('.');
+            head
+        };
+        out.push_str(&format!(
+            "\nOn the board: {} with lead contacts checked, {} with a lead off its pad.",
+            plural(placed.parts.len(), "placed body", "placed bodies"),
+            placed.off_pads()
+        ));
+        for part in placed.parts.iter().filter(|p| p.off_pads > 0) {
+            out.push_str(&format!(
+                "\n{}: {} off {}, by up to {:.3} mm.",
+                part.designator,
+                plural(part.off_pads, "lead", "leads"),
+                if part.off_pads == 1 {
+                    "its pad"
+                } else {
+                    "their pads"
+                },
+                part.worst_miss_mm.unwrap_or(0.0)
+            ));
+        }
+        if !placed.without_leads.is_empty() {
+            out.push_str(&format!(
+                "\nNot checked, no lead contacts: {}.",
+                placed.without_leads.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "\nIn the library: {} checked against the package leads, {} with a lead off its land.",
+            plural(self.footprints_checked, "footprint", "footprints"),
+            self.footprints.len()
+        ));
+        for f in &self.footprints {
+            out.push_str(&format!(
+                "\n{}: {}",
+                crate::library::names::capitalised(&f.name),
+                f.messages.join(" ")
+            ));
+        }
+        out
+    }
+}
+
+/// Run Check bodies over `project` ([`BodyCheck`]).
+pub fn check(project: &Project) -> BodyCheck {
+    let library = &project.library;
+    let mut latest: BTreeMap<
+        crate::ids::DefinitionId,
+        &crate::library::Published<FootprintDefinition>,
+    > = BTreeMap::new();
+    for footprint in library.footprints.iter() {
+        latest
+            .entry(footprint.id)
+            .and_modify(|f| {
+                if footprint.revision > f.revision {
+                    *f = footprint;
+                }
+            })
+            .or_insert(footprint);
+    }
+    let mut out = BodyCheck {
+        placed: bodies(project),
+        ..BodyCheck::default()
+    };
+    for (id, footprint) in latest {
+        let Some(package) = library.package(footprint.definition.package) else {
+            continue;
+        };
+        let package = &package.definition;
+        if package.leads.is_empty() || matches!(package.model, PackageModel::NoBody) {
+            continue;
+        }
+        out.footprints_checked += 1;
+        let messages: Vec<String> =
+            crate::library::package_fit::placement_findings(package, &footprint.definition, id)
+                .into_iter()
+                .map(|f| f.message)
+                .collect();
+        if !messages.is_empty() {
+            out.footprints.push(FootprintLeads {
+                footprint: id,
+                name: library.describe(crate::ids::DefinitionRef {
+                    kind: crate::ids::DefinitionKind::Footprint,
+                    id,
+                    revision: footprint.revision,
+                }),
+                messages,
+            });
+        }
+    }
+    out
+}
+
 /// `board.body_off_pads`: one finding per placed part whose body has a
 /// lead contact off its land.
 pub fn checks(project: &Project) -> Vec<Finding> {
@@ -583,6 +741,58 @@ mod tests {
             .into_iter()
             .find(|b| b.instance == r1)
             .ok_or_else(|| missing("R1 body"))
+    }
+
+    /// Beta.2 QA BUG-S5-12: the desktop app had no Check bodies. Its one
+    /// run reports placed bodies and every library footprint's package
+    /// leads; a lead moved off its land shows in both.
+    #[test]
+    fn check_bodies_reports_placed_bodies_and_library_footprints() -> Result<()> {
+        let (mut project, r1) = asymmetric(&ModelPlacement::default())?;
+        let clean = check(&project);
+        assert!(clean.clean(), "{}", clean.summary());
+        assert!(clean.footprints_checked >= 1);
+        assert!(clean.placed.parts.iter().any(|b| b.instance == r1));
+        assert!(
+            clean
+                .summary()
+                .starts_with("Check bodies: every lead is on its pad"),
+            "{}",
+            clean.summary()
+        );
+        let instance = project.instance(r1).ok_or_else(|| missing("R1"))?;
+        let package = instances::resolve(&project.library, instance)?
+            .physical
+            .ok_or_else(|| missing("R1 package"))?
+            .package
+            .id;
+        for p in project.library.packages.iter_mut() {
+            if p.id == package
+                && let Some(lead) = p.definition.leads.first_mut()
+            {
+                let [x, y] = lead.contact.to_mm_f64();
+                lead.contact = PointNm::from_mm_f64_rounded([x - 3.0, y])?;
+            }
+        }
+        let off = check(&project);
+        assert!(!off.clean());
+        // R1 and R2 share the package: both placed bodies miss, and the
+        // one footprint does.
+        let placed = off.placed.off_pads();
+        assert!(placed >= 1, "{}", off.summary());
+        assert_eq!(off.footprints.len(), 1, "{}", off.summary());
+        let summary = off.summary();
+        let head = summary.lines().next().unwrap_or_default();
+        assert_eq!(
+            head,
+            format!(
+                "Check bodies: {placed} placed bod{} and 1 footprint with leads off their pads.",
+                if placed == 1 { "y" } else { "ies" }
+            )
+        );
+        assert!(summary.contains("R1: 1 lead off its pad"), "{summary}");
+        assert!(summary.contains("lie off their lands"), "{summary}");
+        Ok(())
     }
 
     /// Top and bottom, every quarter turn and an odd angle, with an

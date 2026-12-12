@@ -2475,6 +2475,21 @@
     }
   },
   {
+    "id": "finding/footprint.pad_overlap",
+    "title": "Overlapping pads of different terminals",
+    "summary": "Overlapping pads of different terminals",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": "publish",
+      "group": "Overlapping pads of different terminals",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/footprint.pad_shape",
     "title": "Pad shape",
     "summary": "Pad shape",
@@ -3594,6 +3609,21 @@
       "severity": "info",
       "blocks": null,
       "group": "Markings that do not fit",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/marking.overlap",
+    "title": "Marking items that overlap",
+    "summary": "Marking items that overlap",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "info",
+      "blocks": null,
+      "group": "Marking items that overlap",
       "fix": "",
       "fixed_by": [],
       "checks": null

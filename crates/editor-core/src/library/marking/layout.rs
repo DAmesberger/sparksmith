@@ -48,6 +48,22 @@ impl Context<'_> {
         };
         self.findings.push(Finding::new(code, message, Vec::new()));
     }
+    /// Two drawn items overlap (`marking.overlap`): both are drawn, one
+    /// over the other, so the marking may not read as meant.
+    fn overlap(&mut self, a: &str, b: &str) {
+        let message =
+            format!("{a} overlaps {b}; move one (At, Offset) or enlarge the marking area");
+        let message = if self.inputs.designator.is_empty() {
+            format!("{message}.")
+        } else {
+            format!("{}: {message}.", self.inputs.designator)
+        };
+        self.findings.push(Finding::new(
+            FindingCode::MarkingOverlap,
+            message,
+            Vec::new(),
+        ));
+    }
     fn unrepresentable(&mut self, message: String) {
         self.note(FindingCode::MarkingUnrepresentable, message);
     }
@@ -183,7 +199,7 @@ fn electrolytic(
                 None
             }
             None => {
-                cx.unrepresentable(format!("field {id} has no {what}"));
+                cx.unrepresentable(format!("{} has no {what}", cx.inputs.field_label(id)));
                 None
             }
         }
@@ -346,7 +362,8 @@ fn code_line(
 ) -> Option<Line> {
     let Some((text, si)) = cx.inputs.fields.get(&field).cloned() else {
         cx.unrepresentable(format!(
-            "field {field} has no value for its {} code",
+            "{} has no value for its {} code",
+            cx.inputs.field_label(field),
             scheme.label()
         ));
         return None;
@@ -431,6 +448,34 @@ fn fit(cx: &mut Context<'_>, lines: &mut Vec<Line>, rect: Rect) -> f64 {
     }
 }
 
+/// Note each pair of drawn marks (a 2D code, artwork) that overlap one
+/// another or the text, at most once per pair of kinds; text lines never
+/// overlap each other (they stack).
+fn overlaps(cx: &mut Context<'_>, boxes: &[(&'static str, Rect)]) {
+    // Touching edges within a rounding allowance do not overlap.
+    const EPS: f64 = 1e-6;
+    let mut noted = std::collections::BTreeSet::new();
+    for (i, (a, ra)) in boxes.iter().enumerate() {
+        for (b, rb) in boxes.iter().skip(i + 1) {
+            if *a == "the text" && *b == "the text" {
+                continue;
+            }
+            let apart = ra[1] <= rb[0] + EPS
+                || rb[1] <= ra[0] + EPS
+                || ra[3] <= rb[2] + EPS
+                || rb[3] <= ra[2] + EPS;
+            if !apart && noted.insert((*a, *b)) {
+                let mut first = a.to_string();
+                if let Some(c) = first.get(..1) {
+                    let upper = c.to_uppercase();
+                    first.replace_range(..1, &upper);
+                }
+                cx.overlap(&first, b);
+            }
+        }
+    }
+}
+
 pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingLayout> {
     // Stored sizes are whole nanometres: finite by type.
     let min_height = spec.min_text_height_mm();
@@ -505,6 +550,16 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
     // Generated marks that take room before the text: an electrolytic's
     // stripe, 2D codes and artwork at a side.
     let mut texts: Vec<Line> = Vec::new();
+    // Drawn marks' boxes ([x0, x1, y0, y1]) for the overlap note.
+    let mut boxes: Vec<(&'static str, Rect)> = Vec::new();
+    let boxed_at = |origin: [f64; 2], size: [f64; 2]| -> Rect {
+        [
+            origin[0] - size[0] / 2.0,
+            origin[0] + size[0] / 2.0,
+            origin[1] - size[1] / 2.0,
+            origin[1] + size[1] / 2.0,
+        ]
+    };
     for item in &spec.items {
         match item {
             MarkingItem::Electrolytic {
@@ -535,6 +590,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
                     } else {
                         let origin = anchored(*anchor, boxed, area, 0.0, pin1_corner);
                         shrink(&mut rect, *anchor, origin, boxed, margin);
+                        boxes.push(("the 2D code", boxed_at(origin, boxed)));
                         out.elements.push(LaidElement::Matrix {
                             symbol,
                             origin,
@@ -564,6 +620,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
                 } else {
                     let origin = anchored(*anchor, size_mm, area, margin, pin1_corner);
                     shrink(&mut rect, *anchor, origin, size_mm, margin);
+                    boxes.push(("the artwork", boxed_at(origin, size_mm)));
                     out.elements.push(LaidElement::Artwork {
                         svg: *svg,
                         origin,
@@ -631,6 +688,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
             Align::End => rect[1] - line_width,
         };
         let y = top - height;
+        boxes.push(("the text", [x, x + line_width, y, y + height]));
         out.elements.push(LaidElement::Text(LaidText {
             text: line.text,
             height_mm: height,
@@ -638,6 +696,7 @@ pub(super) fn run(spec: &MarkingSpec, inputs: &MarkingInputs) -> Result<MarkingL
         }));
         top = y - gap;
     }
+    overlaps(&mut cx, &boxes);
     out.findings = cx.findings;
     Ok(out)
 }

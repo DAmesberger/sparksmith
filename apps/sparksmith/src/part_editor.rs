@@ -17,6 +17,7 @@ mod footprint_canvas;
 mod footprint_card;
 pub(crate) mod footprint_dims;
 mod footprint_dims_ui;
+mod footprint_draw;
 mod footprint_geometry;
 pub(crate) mod footprint_params;
 mod footprint_params_ui;
@@ -228,6 +229,8 @@ pub struct PartEditor {
     /// Footprint view pan and zoom; fitted when unset.
     footprint_view: Option<symbol_canvas::ViewState>,
     pad_drag: Option<footprint_canvas::PadDrag>,
+    /// Drawing on an explicit footprint (Line, Rectangle, layers).
+    footprint_draw: footprint_draw::Draw,
     footprint_layers: footprint_canvas::Layers,
     /// The armed Footprint sketch tool and its pending points.
     footprint_tool: footprint_tools::ToolState,
@@ -330,6 +333,7 @@ impl Default for PartEditor {
             selected_pad: None,
             footprint_view: None,
             pad_drag: None,
+            footprint_draw: Default::default(),
             footprint_layers: Default::default(),
             footprint_tool: Default::default(),
             template_picker: Default::default(),
@@ -680,7 +684,8 @@ impl PartEditor {
                 groups.extend(sketch);
                 groups.extend([terminals, artwork, show]);
             } else {
-                groups.extend([terminals, pads, artwork, library, show]);
+                let draw = self.footprint_draw_group();
+                groups.extend([terminals, pads, draw, artwork, library, show]);
             }
         } else {
             groups.extend([terminals, library]);
@@ -983,6 +988,9 @@ impl PartEditor {
         if self.footprint_layer_tool(tool) {
             return None;
         }
+        if self.footprint_draw_tool(tool) {
+            return None;
+        }
         if tool == footprint_dims::ALL_DIMS_TOOL {
             let d = &mut self.footprint_dims.detail;
             *d = match d {
@@ -1162,6 +1170,21 @@ impl PartEditor {
             return None;
         }
         self.lineage
+    }
+
+    /// Every definition of the open component (its component, symbol,
+    /// package, footprint and binding), for the Issues "This component"
+    /// scope; empty for a read-only library item.
+    pub fn definitions(&self) -> Vec<DefinitionId> {
+        let mut out: Vec<DefinitionId> = self.lineage().into_iter().collect();
+        if let Some(set) = self.draft.as_ref().filter(|_| !self.is_read_only()) {
+            for id in set.ids.all() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
     /// Author a component lineage, drafting it from its latest revision when

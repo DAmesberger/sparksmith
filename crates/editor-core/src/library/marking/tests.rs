@@ -1495,3 +1495,73 @@ fn a_fitted_part_marks_by_its_own_rated_tolerance() -> Fallible<()> {
     assert_eq!(shown(&b)?, ["01C"]);
     Ok(())
 }
+
+/// Beta.2 QA (shard 5, low): a QR code at the far end and SVG artwork in
+/// the centre of a 5 × 5 mm area were drawn over each other without a word.
+#[test]
+fn overlapping_marks_are_noted_and_apart_ones_are_not() -> Fallible<()> {
+    let qr = MarkingItem::Code2d {
+        symbology: Symbology::Qr,
+        payload: Template("QA-S5".into()),
+        size_nm: nm(3.0),
+        anchor: Anchor::End,
+        ecc: Ecc::Medium,
+    };
+    let artwork = |anchor| MarkingItem::Artwork {
+        svg: ContentHash([7; 32]),
+        size_nm: [nm(3.0), nm(3.0)],
+        anchor,
+        licence: Some("CC0-1.0".into()),
+    };
+    let spec = MarkingSpec {
+        items: vec![qr.clone(), artwork(Anchor::Centre)],
+        ..Default::default()
+    };
+    let laid = layout(&spec, &inputs([5.0, 5.0], None))?;
+    assert_eq!(laid.elements.len(), 2, "both are still drawn");
+    let notes: Vec<&str> = laid
+        .findings
+        .iter()
+        .filter(|f| f.code == "marking.overlap")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "R1: The 2D code overlaps the artwork; move one (At, Offset) or enlarge the marking area."
+        ]
+    );
+    // On a long area, the artwork at the start and the code at the end
+    // keep apart.
+    let apart = MarkingSpec {
+        items: vec![qr, artwork(Anchor::Start)],
+        ..Default::default()
+    };
+    let laid = layout(&apart, &inputs([16.0, 6.0], None))?;
+    assert!(!finding_codes(&laid).contains(&"marking.overlap"));
+    Ok(())
+}
+
+/// Beta.2 QA (shard 5, low): the marking preview said "field D15 has no
+/// capacitance", naming a field by its internal id.
+#[test]
+fn messages_name_fields_as_the_user_sees_them() -> Fallible<()> {
+    let mut missing = electrolytic_inputs(Chart::Flat, [6.0, 4.0]);
+    missing.fields.clear();
+    missing
+        .field_names
+        .insert(CAPACITANCE, "Capacitance".into());
+    let laid = layout(&electrolytic_spec(), &missing)?;
+    let message = laid.findings.first().map(|f| f.message.clone());
+    assert_eq!(
+        message.as_deref(),
+        Some("C1: field ‘Capacitance’ has no capacitance; nothing is drawn.")
+    );
+    assert!(laid.findings.iter().all(|f| !f.message.contains("D72")));
+    // A field without a name is never shown by id either.
+    let mut unnamed = missing;
+    unnamed.field_names.clear();
+    let laid = layout(&electrolytic_spec(), &unnamed)?;
+    assert!(laid.findings.iter().all(|f| !f.message.contains("D72")));
+    Ok(())
+}
