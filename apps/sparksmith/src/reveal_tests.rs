@@ -174,3 +174,86 @@ fn a_letter_key_is_a_tip_and_others_are_not() {
     assert_eq!(single_letter(Chord::key(K::Num1)), None);
     assert_eq!(single_letter(Chord::key(K::Slash)), None);
 }
+
+/// Beta.2 QA S1-08: a description that wraps grows its row, so no text of
+/// the "Keys without a button" panel overlaps another.
+#[test]
+fn a_wrapped_panel_row_does_not_overlap_its_neighbours() {
+    let ctx = egui::Context::default();
+    sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+    let rows: Vec<(String, String)> = [
+        ("Esc", "Cancel the tool or gesture, else deselect"),
+        (
+            "Delete",
+            "Delete the selection's tracks, vias, fills and blocks, or a dimension",
+        ),
+        ("Ctrl+R", "Rotate the selected part or block 90°"),
+        (
+            "Shift+B",
+            "Cycle block detail (by zoom, border, parts, pads and copper)",
+        ),
+        ("D", "Switch Layout and 3D"),
+    ]
+    .iter()
+    .map(|(k, w)| ((*k).to_owned(), (*w).to_owned()))
+    .collect();
+    let mut texts: Vec<Rect> = Vec::new();
+    for _ in 0..2 {
+        let out = crate::test_frame::run(&ctx, Default::default(), |ui| {
+            let painter = ui.painter().clone();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0));
+            paint_panel(
+                &painter,
+                screen,
+                egui::pos2(16.0, 600.0),
+                "Keys without a button",
+                &rows,
+                Some("Middle-drag pans\nEvery key: Ctrl+/"),
+            );
+        });
+        texts = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.visual_bounding_rect()),
+                _ => None,
+            })
+            .collect();
+    }
+    assert!(texts.len() > rows.len(), "{texts:?}");
+    for (i, a) in texts.iter().enumerate() {
+        for b in texts.iter().skip(i + 1) {
+            assert!(
+                !a.shrink(0.5).intersects(b.shrink(0.5)),
+                "texts overlap: {a:?} and {b:?}"
+            );
+        }
+    }
+}
+
+/// Beta.2 QA S1-08: the app bar's caps ("Ctrl+S", "Ctrl+Z",
+/// "Ctrl+Shift+Z", …) are wider than its buttons are apart; placed, no two
+/// overlap, a free one keeps its place and a stepped one stays under its
+/// button.
+#[test]
+fn caps_that_would_overlap_step_down() {
+    let size = vec2(90.0, 18.0);
+    let wanted: Vec<(egui::Pos2, egui::Vec2)> = (0..6)
+        .map(|i| (egui::pos2(140.0 + 34.0 * i as f32, 40.0), size))
+        .chain([(egui::pos2(900.0, 40.0), size)])
+        .collect();
+    let placed = place_caps(&wanted);
+    assert_eq!(placed.len(), wanted.len());
+    assert_eq!(placed[0], wanted[0].0, "the first keeps its place");
+    assert_eq!(placed[6], wanted[6].0, "a cap with room keeps its place");
+    for (i, a) in placed.iter().enumerate() {
+        assert_eq!(a.x, wanted[i].0.x, "a cap stays under its button");
+        for b in placed.iter().skip(i + 1) {
+            let (ra, rb) = (
+                Rect::from_center_size(*a, size),
+                Rect::from_center_size(*b, size),
+            );
+            assert!(!ra.intersects(rb), "caps overlap: {ra:?} and {rb:?}");
+        }
+    }
+}

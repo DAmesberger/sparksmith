@@ -368,6 +368,41 @@ pub fn single_letter(chord: crate::commands::Chord) -> Option<char> {
     (chars.next().is_none() && c.is_ascii_alphabetic()).then(|| c.to_ascii_uppercase())
 }
 
+/// The size [`paint_cap`] gives a cap of `text`.
+pub fn cap_size(painter: &egui::Painter, text: &str) -> egui::Vec2 {
+    let t = Tokens::get();
+    let font = egui::FontId::monospace(t.font_body);
+    painter
+        .layout_no_wrap(text.to_owned(), font, t.text_dim)
+        .size()
+        + vec2(10.0, 2.0)
+}
+
+/// Where caps of `sizes`, each wanted centred at its point, go so no two
+/// overlap: in the order given, each keeps its place when that is free,
+/// else steps down a cap's height (and a gap) until it is. The app bar's
+/// buttons sit closer than their "Ctrl+Shift+Z" caps are wide (beta.2 QA
+/// S1-08); stepped caps stay under their own button.
+pub fn place_caps(caps: &[(egui::Pos2, egui::Vec2)]) -> Vec<egui::Pos2> {
+    const GAP: f32 = 2.0;
+    let mut placed: Vec<Rect> = Vec::with_capacity(caps.len());
+    let mut out = Vec::with_capacity(caps.len());
+    for (at, size) in caps {
+        let mut centre = *at;
+        // Bounded: each step clears at least one placed cap.
+        for _ in 0..=placed.len() {
+            let rect = Rect::from_center_size(centre, *size).expand(GAP / 2.0);
+            match placed.iter().find(|r| r.intersects(rect)) {
+                Some(hit) => centre.y = hit.bottom() + size.y / 2.0 + GAP,
+                None => break,
+            }
+        }
+        placed.push(Rect::from_center_size(centre, *size).expand(GAP / 2.0));
+        out.push(centre);
+    }
+    out
+}
+
 /// A key cap painted at `rect`'s position (Solidcraft's ribbon tooltip
 /// cap, `shell::key_cap`), centred on `at`; `strong` for key tips.
 pub fn paint_cap(painter: &egui::Painter, at: egui::Pos2, text: &str, strong: bool) -> Rect {
@@ -430,9 +465,19 @@ pub fn paint_panel(
         .min(320.0);
     let caption_h = t.font_small + t.space_8;
     let footer_h = footer.map_or(0.0, |f| (f.lines().count() as f32) * caption_h + t.space_4);
+    // A description that wraps makes its row taller, so the rows below
+    // move down instead of overlapping it (beta.2 QA S1-08).
+    let laid: Vec<(f32, std::sync::Arc<egui::Galley>)> = rows
+        .iter()
+        .map(|(_, what)| {
+            let text = painter.layout(what.clone(), text_font.clone(), t.text, text_w);
+            (row_h.max(text.size().y + t.space_4), text)
+        })
+        .collect();
+    let rows_h: f32 = laid.iter().map(|(h, _)| *h).sum();
     let size = vec2(
         pad * 3.0 + key_w + text_w,
-        pad * 2.0 + caption_h + rows.len() as f32 * row_h + footer_h,
+        pad * 2.0 + caption_h + rows_h + footer_h,
     );
     let mut rect = Rect::from_min_size(anchor, size);
     // Keep it on screen.
@@ -456,23 +501,20 @@ pub fn paint_panel(
         t.text_dim,
     );
     let mut y = rect.top() + pad + caption_h;
-    for (key, what) in rows {
+    for ((key, _), (height, text)) in rows.iter().zip(laid) {
         paint_cap(
             painter,
             pos2(rect.left() + pad + key_w / 2.0, y + row_h / 2.0),
             key,
             false,
         );
-        let text = painter.layout(what.clone(), text_font.clone(), t.text, text_w);
-        painter.galley(
-            pos2(
-                rect.left() + pad * 2.0 + key_w,
-                y + (row_h - text.size().y) / 2.0,
-            ),
-            text,
-            t.text,
-        );
-        y += row_h;
+        let top = if height > row_h {
+            y + t.space_4 / 2.0
+        } else {
+            y + (row_h - text.size().y) / 2.0
+        };
+        painter.galley(pos2(rect.left() + pad * 2.0 + key_w, top), text, t.text);
+        y += height;
     }
     if let Some(footer) = footer {
         painter.text(

@@ -434,6 +434,16 @@ pub fn list_row(ui: &mut Ui, item: &Item) -> Option<Item> {
     list_row_lit(ui, item, false)
 }
 
+/// A row that opens a flyout of `add`'s rows, drawn as [`list_row`]'s rows are (icon column,
+/// label, arrow), with egui's submenu behaviour (hover opens it). Returns what `add` returned
+/// while the flyout is open.
+pub fn submenu<R>(ui: &mut Ui, id: &str, label: &str, icon: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let mut row = MenuItem::new(id, label, icon);
+    row.submenu = true;
+    let response = row.show(ui);
+    egui::containers::menu::SubMenu::new().show(ui, &response, add).map(|shown| shown.inner)
+}
+
 /// [`list_row`] with the row lit (chosen with the keys, or its flyout open).
 pub fn list_row_lit(ui: &mut Ui, item: &Item, lit: bool) -> Option<Item> {
     if item.is_sep() {

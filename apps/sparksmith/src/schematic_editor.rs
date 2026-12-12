@@ -5744,6 +5744,40 @@ mod tests {
         Ok(())
     }
 
+    /// Beta.2 QA S1-10: the sheet card's "N unresolved" counts the parts
+    /// Issues lists as needing a Part: on the shipped example (whose
+    /// fiducials and mounting holes are kept off the bill of materials) the
+    /// two agree.
+    #[test]
+    fn unresolved_parts_agree_with_issues() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        let mut engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+        engine.set_context(sparksmith_io::standards::shipped_context()?);
+        let project = engine.project();
+        let report = engine.issue_report()?;
+        let mut listed = std::collections::BTreeSet::new();
+        for row in &report.rows {
+            for finding in std::iter::once(&row.finding).chain(&row.also) {
+                if finding.code.as_str().starts_with("purchasing.") {
+                    for object in &finding.objects {
+                        if let sparksmith_core::ObjectRef::Instance { id } = object {
+                            listed.insert(*id);
+                        }
+                    }
+                }
+            }
+        }
+        let off_bom = project
+            .instances
+            .iter()
+            .filter(|i| !sparksmith_core::completeness::assembly(project, i).purchasing)
+            .count();
+        assert!(off_bom > 0, "the example keeps parts off the BOM");
+        assert_eq!(sheet_card::unresolved_parts(project), listed.len());
+        Ok(())
+    }
+
     /// A located instance is brought into view: the canvas centres it.
     #[test]
     fn a_located_instance_is_framed_on_the_canvas() -> Result<(), Box<dyn std::error::Error>> {

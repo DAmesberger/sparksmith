@@ -52,8 +52,17 @@ pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &Row<'_>) -> RowResponse {
         vec2(ui.available_width().max(0.0), TREE_ROW_HEIGHT),
         Sense::hover(),
     );
+    // A row the keys moved to (see [`TreeNav`]) acts as clicked, and is
+    // scrolled into view when it lies outside it.
+    let keyed = nav_row(ui.ctx(), id, row);
+    if keyed {
+        ui.scroll_to_rect(r, None);
+    }
     if !ui.is_rect_visible(r) {
-        return RowResponse::default();
+        return RowResponse {
+            clicked: keyed,
+            ..RowResponse::default()
+        };
     }
     let response = ui.interact(r, id, Sense::click());
     let accent = t.accent;
@@ -188,12 +197,155 @@ pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &Row<'_>) -> RowResponse {
         (true, true) => response,
     };
     out.clicked = response.clicked() && !on_fold(response.interact_pointer_pos());
+    if response.clicked() {
+        nav_clicked(ui.ctx(), id, row.fold.is_none());
+    }
+    out.clicked |= keyed;
     out.double = response.double_clicked() && !on_fold(response.interact_pointer_pos());
     out.menu = response
         .secondary_clicked()
         .then(|| response.interact_pointer_pos())
         .flatten();
     out
+}
+
+/// Keyboard navigation over one tree of [`tree_row`]s (beta.2 QA S1-04):
+/// after a row of the tree was clicked, the list's Up, Down, Home and End
+/// keys move to the previous, next, first or last row that selects (folder
+/// rows are stepped over). The row moved to acts as clicked on the next
+/// frame, so the tree's own click handling picks it. A click anywhere else
+/// or a focused text field hands the keys back to the rest of the window.
+///
+/// The tree calls [`TreeNav::begin`] before its rows and [`TreeNav::end`]
+/// after them; rows drawn outside that span are not navigated.
+#[derive(Clone, Debug, Default)]
+pub struct TreeNav {
+    scope: Option<egui::Id>,
+    /// The rows that select, in drawing order: id and whether it is lit.
+    rows: Vec<(egui::Id, bool)>,
+    /// A row of the tree was clicked this frame.
+    clicked: bool,
+}
+
+/// What a tree's navigation keeps between frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NavState {
+    /// The keys go to the tree.
+    active: bool,
+    /// The row last clicked or moved to.
+    cursor: Option<egui::Id>,
+    /// The row to act on as clicked this frame.
+    pending: Option<egui::Id>,
+}
+
+fn nav_id() -> egui::Id {
+    egui::Id::unique("kit-tree-nav")
+}
+
+fn state_id(scope: egui::Id) -> egui::Id {
+    scope.with("kit-tree-nav-state")
+}
+
+impl TreeNav {
+    /// Start collecting the rows of the tree `scope`.
+    pub fn begin(ctx: &egui::Context, scope: egui::Id) {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                nav_id(),
+                TreeNav {
+                    scope: Some(scope),
+                    ..TreeNav::default()
+                },
+            );
+        });
+    }
+
+    /// Stop collecting, and read the keys for the next frame.
+    pub fn end(ctx: &egui::Context) {
+        let nav = ctx.data_mut(|d| d.remove_temp::<TreeNav>(nav_id()));
+        let Some(TreeNav {
+            scope: Some(scope),
+            rows,
+            clicked,
+        }) = nav
+        else {
+            return;
+        };
+        let mut state = ctx
+            .data(|d| d.get_temp::<NavState>(state_id(scope)))
+            .unwrap_or_default();
+        state.pending = None;
+        let elsewhere = ctx.input(|i| i.pointer.any_pressed()) && !clicked;
+        if clicked {
+            state.active = true;
+        } else if elsewhere || ctx.text_edit_focused() {
+            state.active = false;
+        }
+        if state.active && !rows.is_empty() {
+            let current = state
+                .cursor
+                .and_then(|c| rows.iter().position(|(id, lit)| *id == c && *lit))
+                .or_else(|| rows.iter().position(|(_, lit)| *lit));
+            let last = rows.len() - 1;
+            let target = if crate::keys::pressed_focused(ctx, "list.down") {
+                Some(current.map_or(0, |i| (i + 1).min(last)))
+            } else if crate::keys::pressed_focused(ctx, "list.up") {
+                Some(current.map_or(last, |i| i.saturating_sub(1)))
+            } else if crate::keys::pressed_focused(ctx, "list.home") {
+                Some(0)
+            } else if crate::keys::pressed_focused(ctx, "list.end") {
+                Some(last)
+            } else {
+                None
+            };
+            if let Some(target) = target.filter(|t| Some(*t) != current)
+                && let Some((id, _)) = rows.get(target)
+            {
+                state.pending = Some(*id);
+                state.cursor = Some(*id);
+                ctx.request_repaint();
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(state_id(scope), state));
+    }
+}
+
+/// Collect `row` into the tree being drawn; whether the keys moved to it.
+fn nav_row(ctx: &egui::Context, id: egui::Id, row: &Row<'_>) -> bool {
+    let selects = row.fold.is_none();
+    ctx.data_mut(|d| {
+        let Some(scope) = d.get_temp_mut_or_default::<TreeNav>(nav_id()).scope else {
+            return false;
+        };
+        if selects {
+            d.get_temp_mut_or_default::<TreeNav>(nav_id())
+                .rows
+                .push((id, row.selected));
+        }
+        let state = d.get_temp_mut_or_default::<NavState>(state_id(scope));
+        if state.pending == Some(id) {
+            state.pending = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// A row of the tree being drawn was clicked; one that `selects` becomes
+/// the cursor.
+fn nav_clicked(ctx: &egui::Context, id: egui::Id, selects: bool) {
+    ctx.data_mut(|d| {
+        let nav = d.get_temp_mut_or_default::<TreeNav>(nav_id());
+        let Some(scope) = nav.scope else {
+            return;
+        };
+        nav.clicked = true;
+        if selects {
+            d.get_temp_mut_or_default::<NavState>(state_id(scope))
+                .cursor = Some(id);
+        }
+    });
 }
 
 /// How a row's label and secondary text share `room`: their widths, a

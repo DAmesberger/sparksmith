@@ -500,6 +500,44 @@ pub fn summary_row(ui: &mut Ui, summary: &str, action: Option<&str>) -> bool {
     summary_line(ui, summary, Tokens::get().form_ink, action, None)
 }
 
+/// [`summary_row`] whose summary wraps onto more lines instead of ending
+/// in "…", for a summary that is the only place its words are shown (a
+/// profile's models; beta.2 QA S1-18). Returns whether the action was
+/// clicked.
+pub fn summary_row_wrapped(ui: &mut Ui, summary: &str, action: Option<&str>) -> bool {
+    let t = Tokens::get();
+    let width = ui.available_width().max(0.0);
+    let mut clicked = false;
+    ui.allocate_ui_with_layout(
+        vec2(width, t.control_height),
+        Layout::right_to_left(Align::Min),
+        |ui| {
+            ui.set_min_height(t.control_height);
+            if let Some(action) = action {
+                clicked = ui_kit::button(ui, action, ui_kit::Button::Enabled(true)).clicked();
+                ui.add_space(t.space_8 - ui.spacing().item_spacing.x);
+            }
+            let room = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(
+                vec2(room, t.control_height),
+                Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_min_size(vec2(room, t.control_height));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(summary)
+                                .font(FontId::proportional(t.font_label))
+                                .color(t.form_ink),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+        },
+    );
+    clicked
+}
+
 /// One action at the right of a row with no summary, saying what it does
 /// on hover ("Delete sheet": what goes with it). Returns whether it was
 /// clicked.

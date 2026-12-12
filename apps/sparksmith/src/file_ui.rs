@@ -1673,7 +1673,12 @@ impl FileUi {
                                 | Kind::SchematicPdf
                         ) =>
                     {
-                        chosen(path)
+                        let path = chosen(path);
+                        if matches!(kind, Kind::Save | Kind::SaveAsFolder | Kind::ShareZip) {
+                            with_project_extension(path)
+                        } else {
+                            path
+                        }
                     }
                     Ok(path) => path,
                     Err(error) => {
@@ -2335,6 +2340,26 @@ pub(crate) fn chosen(path: PathBuf) -> PathBuf {
         once
     } else {
         path
+    }
+}
+
+/// A project saved under a plain name ("folder-copy") gets the project
+/// extension appended, so Save as Folder and Save As accept the name a
+/// person types (beta.2 QA S1-01). A name that already ends in it is kept;
+/// so is one whose extended form exists, which the panel never asked about
+/// replacing: the save then refuses the name instead of overwriting.
+pub(crate) fn with_project_extension(path: PathBuf) -> PathBuf {
+    if sparksmith_core::format::is_project_path(&path) || path.file_name().is_none() {
+        return path;
+    }
+    let mut extended = path.clone().into_os_string();
+    extended.push(".");
+    extended.push(sparksmith_core::format::EXTENSION);
+    let extended = PathBuf::from(extended);
+    if extended.symlink_metadata().is_ok() {
+        path
+    } else {
+        extended
     }
 }
 

@@ -643,11 +643,21 @@ pub fn header(ui: &mut Ui, id: egui::Id, rect: Rect, key: RowKey, caption: &str,
     let mut job = LayoutJob::default();
     let format = TextFormat { font_id: font.clone(), color: l.fg_dim, extra_letter_spacing: l.fs_xs * l.caption_tracking, ..Default::default() };
     job.append(&caption.to_uppercase(), 0.0, format);
+    // The count keeps its place; a caption too long for the rest ends in an
+    // ellipsis, whole on hover (beta.2 QA S1-11), never cut mid-letter.
+    let n = painter.layout_no_wrap(count.to_string(), FontId::monospace(l.fs_xs), l.fg_faint);
+    job.wrap = egui::text::TextWrapping {
+        max_width: (rect.right() - l.pad_x - n.size().x - l.gap - x).max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
     let g = painter.layout_job(job);
     let w = g.size().x;
+    let elided = g.elided;
     painter.galley(pos2(x, cy - g.size().y / 2.0), g, l.fg_dim);
-    let n = painter.layout_no_wrap(count.to_string(), FontId::monospace(l.fs_xs), l.fg_faint);
     painter.galley(pos2(x + w + l.gap, cy - n.size().y / 2.0), n, l.fg_faint);
+    let response = if elided { response.on_hover_text(caption.to_uppercase()) } else { response };
     let label = format!("{caption}, {count}");
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TreeItem, true, &label);
@@ -730,4 +740,38 @@ pub(super) fn paint_error(ui: &Ui, list: egui::Id, rect: Rect, reveal: Option<f3
     ui.data_mut(|d| d.insert_temp(id, (now, text.to_owned())));
     let response = ui.interact(rect, id, Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beta.2 QA S1-11: a group caption longer than its header ends in an
+    /// ellipsis and the count stays inside the header ("…IMPEDANCE CHEC"
+    /// was cut mid-letter and its count hidden).
+    #[test]
+    fn a_long_group_caption_ends_in_an_ellipsis_and_keeps_its_count() -> Result<(), String> {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(220.0, 22.0));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                header(ui, egui::Id::unique("issues"), rect, RowKey::of("g"), "Pair lengths excluded from the impedance check", 12, false, false);
+            });
+            texts = out
+                .shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Text(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+        }
+        let caption = texts.iter().find(|t| t.galley.text().starts_with("PAIR")).ok_or("no caption")?;
+        assert!(caption.galley.elided, "the caption is cut with an ellipsis");
+        let count = texts.iter().find(|t| t.galley.text() == "12").ok_or("no count")?;
+        assert!(count.visual_bounding_rect().right() <= rect.right(), "{:?}", count.visual_bounding_rect());
+        assert!(caption.visual_bounding_rect().right() <= count.visual_bounding_rect().left(), "caption and count overlap");
+        Ok(())
+    }
 }

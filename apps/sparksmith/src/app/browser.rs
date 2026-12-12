@@ -659,7 +659,10 @@ pub fn show(
     badges: &Badges,
     menu: &mut crate::context_menu::State<MenuTarget>,
 ) -> Option<Pick> {
+    // Up and Down step through the rows after one was clicked (S1-04).
+    kit::TreeNav::begin(ui.ctx(), egui::Id::unique("project-browser-tree"));
     let pick = tree(ui, engine, lit, updates, badges, menu);
+    kit::TreeNav::end(ui.ctx());
     // The open row menu; a row gone from the project closes it.
     let rows = match menu.target() {
         Some(MenuTarget::Component(id)) if !components(engine).iter().any(|c| c.id == *id) => {

@@ -145,6 +145,16 @@ fn issues_expanded_min_height() -> f32 {
     ISSUES_BAR_HEIGHT + 2.0 * band
 }
 
+/// The expanded Issues card's least height beside a docked dialog: its
+/// bar, toolbar, [`ISSUES_DIALOG_ROWS`] list rows and footer, so it is
+/// never a sliver whose footer is cut (beta.2 QA S1-11).
+pub fn issues_beside_dialog_height() -> f32 {
+    issues_expanded_min_height() + ISSUES_DIALOG_ROWS * Tokens::get().control_height
+}
+
+/// The list rows an expanded Issues keeps beside a docked dialog.
+const ISSUES_DIALOG_ROWS: f32 = 2.0;
+
 /// Split the column: collapsed, Issues is a [`ISSUES_BAR_HEIGHT`] bar at the
 /// bottom and the subject has the rest. Expanded, Issues takes only the
 /// height its content uses and the subject the rest, but the subject
@@ -168,7 +178,13 @@ pub fn column(rect: Rect, issues_expanded: bool, wants: Wants) -> Column {
         let issues = usable(wants.issues).unwrap_or(f32::INFINITY).max(bar);
         let keep = match usable(wants.dialog) {
             Some(dialog) => {
-                let min_issues = issues_expanded_min_height().min(issues).max(bar);
+                // An expanded Issues keeps its first rows and its footer
+                // beside a tall dialog too (beta.2 QA S1-11), up to half the
+                // column; the dialog's body scrolls and its footer stays.
+                let least = issues_beside_dialog_height()
+                    .min((height - gap()) / 2.0)
+                    .max(issues_expanded_min_height());
+                let min_issues = least.min(issues).max(bar);
                 let dialog_room = (height - gap() - min_issues).max(0.0).min(room);
                 dialog.min(dialog_room)
             }
@@ -600,5 +616,28 @@ mod tests {
             "dialog and issues must not overlap: {c:?}"
         );
         assert_eq!(c.issues.bottom(), rect.bottom());
+    }
+
+    /// Beta.2 QA S1-11: Issues expanded beside Production files keeps its
+    /// bar, toolbar, first rows and footer, not a 100 pt sliver; in a short
+    /// column the dialog still keeps half of it.
+    #[test]
+    fn expanded_issues_keeps_its_rows_beside_a_tall_docked_dialog() {
+        let wants = Wants {
+            subject: None,
+            issues: Some(420.0),
+            dialog: Some(796.0),
+        };
+        let c = column(column_rect(830.0), true, wants);
+        assert!(
+            c.issues.height() >= issues_beside_dialog_height() - 1e-3,
+            "Issues keeps its rows: {c:?}"
+        );
+        assert!(c.subject.bottom() + gap() <= c.issues.top() + 1e-3, "{c:?}");
+        let short = column(column_rect(300.0), true, wants);
+        assert!(
+            short.subject.height() >= (300.0 - gap()) / 2.0 - 1e-3,
+            "the dialog keeps half a short column: {short:?}"
+        );
     }
 }

@@ -1216,3 +1216,59 @@ fn save_as_folder_switches_active_path_and_share_zip_preserves_it() -> Fallible 
     );
     Ok(())
 }
+
+/// Beta.2 QA S1-01: Save as Folder takes the plain folder name a person
+/// types in its panel ("folder-copy") and saves it as
+/// `folder-copy.sparksmith` instead of refusing the name.
+#[test]
+fn save_as_folder_appends_the_project_extension_to_a_plain_name() -> Fallible {
+    let mut h = Harness::new()?;
+    h.edit("Folder Copy")?;
+    let typed = h.dir.path().join("folder-copy");
+    let saved = h.dir.path().join("folder-copy.sparksmith");
+    let ticket = h
+        .files
+        .begin(Kind::SaveAsFolder, None)
+        .ok_or("no save started")?;
+    h.files.event_sender.send(Event::Picked(
+        ticket,
+        Kind::SaveAsFolder,
+        Some(typed.clone()),
+    ))?;
+    h.until("the folder save", |h| !h.files.busy())?;
+    let status = h.files.take_status();
+    assert!(
+        matches!(&status, Some((Level::Ok, text)) if text.starts_with("Saved folder")),
+        "{status:?}"
+    );
+    assert!(saved.is_dir(), "the folder project carries its extension");
+    assert!(!typed.exists(), "nothing is written under the bare name");
+    assert_eq!(h.files.path(), Some(saved.as_path()));
+    assert_eq!(
+        sparksmith_io::read_project(&saved)?.project.name,
+        "Folder Copy"
+    );
+    Ok(())
+}
+
+/// The extension is added once and never over a project that exists: a
+/// name whose extended form is taken is kept, so the save refuses it
+/// rather than replacing a project the panel never asked about.
+#[test]
+fn a_plain_project_name_gets_its_extension_once() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    assert_eq!(with_project_extension(at("a")), at("a.sparksmith"));
+    assert_eq!(with_project_extension(at("a.v2")), at("a.v2.sparksmith"));
+    assert_eq!(
+        with_project_extension(at("a.sparksmith")),
+        at("a.sparksmith")
+    );
+    assert_eq!(
+        with_project_extension(at("A.SPARKSMITH")),
+        at("A.SPARKSMITH")
+    );
+    std::fs::create_dir(at("taken.sparksmith"))?;
+    assert_eq!(with_project_extension(at("taken")), at("taken"));
+    Ok(())
+}
