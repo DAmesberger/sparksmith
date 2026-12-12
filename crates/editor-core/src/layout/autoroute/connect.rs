@@ -546,6 +546,7 @@ fn route_single_net_connect(
                 reason,
                 blocker,
                 cuts,
+                ..
             } => {
                 return Ok(ConnectReport {
                     routed: false,
@@ -655,6 +656,7 @@ fn route_single_net_connect(
                         reason,
                         blocker,
                         cuts,
+                        ..
                     } => {
                         failed_pairs.insert(key);
                         last_blocked = Some(reason);
@@ -1037,6 +1039,10 @@ pub enum SingleOutcome {
     Blocked {
         reason: String,
         blocker: Option<ObjectRef>,
+        /// Net of `blocker`, resolved where the router saw it: the blocker
+        /// may be shoved copper of a scratch copy whose id the caller's
+        /// project does not have.
+        blocker_net: Option<Id>,
         cuts: Vec<CutReport>,
     },
 }
@@ -1126,6 +1132,7 @@ pub(crate) fn connect_pad_pair_cached(
                     work.net_name(net)
                 ),
                 blocker: None,
+                blocker_net: None,
                 cuts: Vec::new(),
             },
             Vec::new(),
@@ -1302,7 +1309,7 @@ pub(crate) fn connect_pad_pair_cached(
                         failed_vias,
                     );
                 }
-                Err((_, blocker, failed_via)) => {
+                Err((_, blocker, failed_via, _)) => {
                     if let Some(vid) = failed_via {
                         failed_vias.push(vid);
                         params.banned_vias.insert(vid);
@@ -1337,6 +1344,7 @@ pub(crate) fn connect_pad_pair_cached(
 
     let mut last_reason = String::new();
     let mut last_blocker: Option<ObjectRef> = None;
+    let mut last_blocker_net: Option<Id> = None;
     let mut last_cuts: Vec<CutReport> = Vec::new();
 
     // Up to 5 topological attempts on the current RouteSpace (banning the exact
@@ -1401,9 +1409,10 @@ pub(crate) fn connect_pad_pair_cached(
                             failed_vias,
                         );
                     }
-                    Err((reason, blocker, failed_via)) => {
+                    Err((reason, blocker, failed_via, bnet)) => {
                         last_reason = reason;
                         last_blocker = blocker;
+                        last_blocker_net = bnet;
                         let mut banned_any = false;
                         if let Some(vid) = failed_via {
                             failed_vias.push(vid);
@@ -1544,6 +1553,7 @@ pub(crate) fn connect_pad_pair_cached(
                     {
                         last_reason = msg;
                         last_blocker = plan.blocker;
+                        last_blocker_net = None;
                     }
                 }
             }
@@ -1579,6 +1589,7 @@ pub(crate) fn connect_pad_pair_cached(
             } else {
                 last_reason
             },
+            blocker_net: last_blocker_net.or_else(|| blocker_net_of(work, last_blocker)),
             blocker: last_blocker,
             cuts: last_cuts,
         },
@@ -1588,7 +1599,10 @@ pub(crate) fn connect_pad_pair_cached(
 }
 
 type RealizeOk = (Project, f64, usize, Vec<CopperLayer>);
-type RealizeSingleErr = (String, Option<ObjectRef>, Option<u32>);
+/// `(reason, blocker, failed via site, blocker net)`. The blocker may name
+/// copper of the realization's scratch copy (shoved copper gets fresh ids);
+/// the net is resolved there so callers can still act on it.
+type RealizeSingleErr = (String, Option<ObjectRef>, Option<u32>, Option<Id>);
 type RealizePairErr = (String, Option<ObjectRef>);
 
 /// Exact 0-via, 0-shove minimal octilinear fast-path (`1`-seg straight/45°,
@@ -1987,6 +2001,15 @@ fn try_direct_ignore_step(
     best.map(|(_, trial, end, dir, len)| (trial, end, dir, len))
 }
 
+/// Net of a blocking track or via in `project`.
+fn blocker_net_of(project: &Project, blocker: Option<ObjectRef>) -> Option<Id> {
+    match blocker? {
+        ObjectRef::Track { id } => project.tracks.iter().find(|t| t.id == id).map(|t| t.net),
+        ObjectRef::Via { id } => project.vias.iter().find(|v| v.id == id).map(|v| v.net),
+        _ => None,
+    }
+}
+
 /// Realize a topological path (`TopoPath`) into concrete copper strictly via
 /// `router::plan` and `apply_routes` on a cloned candidate project.
 #[allow(clippy::too_many_arguments)]
@@ -2013,7 +2036,7 @@ fn realize_topo_path(
     let mut layers_used = BTreeSet::new();
 
     let Some(first_leg) = path.legs.first() else {
-        return Err(("Empty topological path".into(), None, None));
+        return Err(("Empty topological path".into(), None, None, None));
     };
     let path_start = first_leg.start;
     let path_end = path.legs.last().map_or(first_leg.end, |l| l.end);
@@ -2115,7 +2138,10 @@ fn realize_topo_path(
                     total_shoved += shoved;
                     wi += 1;
                 }
-                Err((msg, blocker)) => return Err((msg, blocker, None)),
+                Err((msg, blocker)) => {
+                    let bnet = blocker_net_of(&cand, blocker);
+                    return Err((msg, blocker, None, bnet));
+                }
             }
         }
 
@@ -2238,7 +2264,10 @@ fn realize_topo_path(
                     total_len += len;
                     total_shoved += shoved;
                 }
-                Err((msg, blocker)) => return Err((msg, blocker, Some(via_site_id))),
+                Err((msg, blocker)) => {
+                    let bnet = blocker_net_of(&cand, blocker);
+                    return Err((msg, blocker, Some(via_site_id), bnet));
+                }
             }
         }
     }
@@ -2266,7 +2295,10 @@ fn realize_topo_path(
                 total_len += len;
                 total_shoved += shoved;
             }
-            Err((msg, blocker)) => return Err((msg, blocker, None)),
+            Err((msg, blocker)) => {
+                let bnet = blocker_net_of(&cand, blocker);
+                return Err((msg, blocker, None, bnet));
+            }
         }
     }
 
@@ -2275,6 +2307,7 @@ fn realize_topo_path(
     {
         return Err((
             "Detailed router stopped short of destination pad".into(),
+            None,
             None,
             None,
         ));
@@ -2292,6 +2325,7 @@ fn realize_topo_path(
             ),
             None,
             None,
+            None,
         ));
     }
 
@@ -2299,6 +2333,7 @@ fn realize_topo_path(
         return Err((
             "Candidate route introduced a clearance, hole spacing, or open via-in-pad violation"
                 .into(),
+            None,
             None,
             None,
         ));
@@ -2977,6 +3012,7 @@ pub(crate) fn route_pair_connect_with_context(
                 reason,
                 blocker,
                 cuts,
+                ..
             } => {
                 last_blocked = Some(reason);
                 last_blocker = blocker;
@@ -3061,6 +3097,7 @@ pub(crate) fn route_pair_connect_with_context(
                         reason,
                         blocker,
                         cuts,
+                        ..
                     } => {
                         failed_half.insert(key);
                         last_blocked = Some(reason);
@@ -4029,6 +4066,7 @@ fn connect_pair_endpoints_with_profile(
         return SingleOutcome::Blocked {
             reason: format!("No allowed layer reaches both ends of pair {}", pair.name),
             blocker: None,
+            blocker_net: None,
             cuts: Vec::new(),
         };
     }
@@ -4431,6 +4469,7 @@ fn connect_pair_endpoints_with_profile(
             last_reason
         },
         blocker: last_blocker,
+        blocker_net: None,
         cuts: last_cuts,
     }
 }

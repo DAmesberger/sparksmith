@@ -126,6 +126,12 @@ const HOP_BLOCKER_REACH_MM: f64 = 0.2;
 /// Nets with more pads than this (power and ground rails) are never ripped
 /// up to improve another net: they rarely re-route as well as before.
 const MAX_VICTIM_PADS: usize = 6;
+/// Blocking nets Stage 4c may rip up, one at a time, to open one connection
+/// onto a plane.
+const PLANE_FALLBACK_VICTIMS: usize = 2;
+/// Neighbouring nets Stage 4c rips up at once when ripping the reported
+/// blockers one at a time did not close the connection.
+const PLANE_FALLBACK_NEIGHBOURS: usize = 4;
 /// Nets ripped up around one improved net.
 const MAX_IMPROVEMENT_VICTIMS: usize = 3;
 
@@ -728,6 +734,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 reason,
                 blocker,
                 cuts,
+                ..
             } => {
                 // Feed detailed realization failures back into global PathFinder history.
                 for fp in fail_portals {
@@ -956,6 +963,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         reason,
                         blocker,
                         cuts,
+                        ..
                     } => {
                         failed_plane_pairs.insert(key);
                         failed_tasks.push(FailedTask { net, blocker });
@@ -1258,6 +1266,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     reason,
                     blocker,
                     cuts,
+                    ..
                 } = res
                 {
                     if let Some(ft) = failed_tasks.iter_mut().find(|t| t.net == net) {
@@ -1398,34 +1407,113 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
             continue;
         }
-        let pref = brief.net_pref(&work, net);
-        let Ok((allowed_layers, via_budget)) = net_constraints_with_inner_planes(
-            &work,
-            net,
-            pref.and_then(|p| p.max_vias)
-                .or(brief.max_vias)
-                .or(Some(profile.default_max_vias)),
-        ) else {
-            continue;
+        // The plane opens the layer change, but the pad escape on the outer
+        // layer can still be walled by foreign copper. Two trials, first kept
+        // wins: (1) rip up whatever the router reports in the way, one net at
+        // a time; (2) rip up the Stage 4 victim set around the connection.
+        // Either way the open net is routed first and every victim after it,
+        // on the outer layers when they take it back, else on the planes too.
+        let neighbours: Vec<Id> = {
+            let cut_slice: Vec<CutReport> = blockers
+                .get(&net)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default();
+            let blocker_obj = failed_tasks
+                .iter()
+                .find(|t| t.net == net)
+                .and_then(|t| t.blocker);
+            choose_ripup_victims(
+                &work,
+                net,
+                net_tiers
+                    .get(&net)
+                    .copied()
+                    .unwrap_or(RoutingTier::GlobalSignal),
+                pa.position,
+                pb.position,
+                blocker_obj,
+                &cut_slice,
+                &pair_nets,
+                &bp_commit.protected.nets,
+                &net_tiers,
+                &l3a_victim_rank,
+                PLANE_FALLBACK_NEIGHBOURS,
+            )
+            .into_iter()
+            .filter(|&v| {
+                own_plane_layers(&work, v).is_empty()
+                    && layout::pads(&work).iter().filter(|p| p.net == v).count() <= MAX_VICTIM_PADS
+            })
+            .collect()
         };
-        let class = layout::net_class(&work, net);
-        let width = work.rules.track_width(class).value;
-        if let SingleOutcome::Routed { .. } = connect_pad_pair(
-            &mut work,
-            net,
-            width,
-            &pa,
-            &pb,
-            &allowed_layers,
-            &[],
-            &[],
-            via_budget,
-            brief.max_detour,
-            brief.mode,
-            &PortalPricing::default(),
-            None,
-        ) {
+        let mut seeds: Vec<Vec<Id>> = vec![Vec::new()];
+        if !neighbours.is_empty() {
+            seeds.push(neighbours);
+        }
+        let open_now = count_total_open(&work, &scope);
+        for seed in seeds {
+            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+            let mut trial = work.clone();
+            if !seed.is_empty() {
+                let _ = unroute::apply(
+                    &mut trial,
+                    &UnrouteRequest {
+                        nets: seed.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let max_victims = seed.len() + PLANE_FALLBACK_VICTIMS;
+            let mut victims = seed.clone();
+            // A stack: the open net first, then the victims in order.
+            let mut queue: Vec<Id> = seed.iter().rev().copied().collect();
+            queue.push(net);
+            while let Some(cur) = queue.pop() {
+                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+                if cur != net {
+                    let _ = reroute_victims(
+                        &mut trial,
+                        &[cur],
+                        brief,
+                        profile,
+                        use_floorplan,
+                        &bp_guides,
+                        &bp_plan.barriers,
+                    );
+                }
+                if !plane_fallback_route_net(
+                    &mut trial,
+                    cur,
+                    brief,
+                    profile,
+                    &pair_nets,
+                    &bp_commit.protected.nets,
+                    max_victims,
+                    &mut victims,
+                    &mut queue,
+                ) {
+                    // Kept only if it still closes more than it opened.
+                    break;
+                }
+            }
+            if count_total_open(&trial, &scope) >= open_now {
+                continue;
+            }
+            if !victims.is_empty() {
+                let findings_now = copper_finding_keys(&work);
+                if copper_finding_keys(&trial)
+                    .keys()
+                    .any(|k| !findings_now.contains_key(k))
+                {
+                    continue;
+                }
+            }
+            work = trial;
             blockers.remove(&net);
+            for v in victims {
+                blockers.remove(&v);
+            }
+            break;
         }
     }
 
@@ -1788,6 +1876,187 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             diagnostics: Some(diag),
         },
     })
+}
+
+/// Routes `pa -> pb` with foreign inner reference planes allowed (Stage 4c).
+fn plane_fallback_connect(
+    work: &mut Project,
+    net: Id,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+) -> SingleOutcome {
+    let pref = brief.net_pref(work, net);
+    let Ok((allowed_layers, via_budget)) = net_constraints_with_inner_planes(
+        work,
+        net,
+        pref.and_then(|p| p.max_vias)
+            .or(brief.max_vias)
+            .or(Some(profile.default_max_vias)),
+    ) else {
+        return SingleOutcome::Blocked {
+            reason: "no allowed layers".into(),
+            blocker: None,
+            blocker_net: None,
+            cuts: Vec::new(),
+        };
+    };
+    let class = layout::net_class(work, net);
+    let width = work.rules.track_width(class).value;
+    connect_pad_pair(
+        work,
+        net,
+        width,
+        pa,
+        pb,
+        &allowed_layers,
+        &[],
+        &[],
+        via_budget,
+        brief.max_detour,
+        brief.mode,
+        &PortalPricing::default(),
+        None,
+    )
+}
+
+/// Closes every open connection of `net` with inner planes allowed (Stage
+/// 4c). A connection blocked by an eligible foreign net rips that net up
+/// (while `victims` is below `max_victims`), records it in `victims` and
+/// queues it for re-routing; returns `false` when a connection stays blocked.
+#[allow(clippy::too_many_arguments)]
+fn plane_fallback_route_net(
+    work: &mut Project,
+    net: Id,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    pair_nets: &BTreeSet<Id>,
+    protected: &BTreeSet<Id>,
+    max_victims: usize,
+    victims: &mut Vec<Id>,
+    queue: &mut Vec<Id>,
+) -> bool {
+    if inner_reference_planes_for(work, &[net]).is_empty() {
+        return !CopperGraph::of(work)
+            .airwires()
+            .iter()
+            .any(|(a, _)| a.net == net);
+    }
+    // Each pass closes one connection or rips one victim.
+    for _ in 0..(8 + PLANE_FALLBACK_VICTIMS) {
+        let Some((pa, pb)) = CopperGraph::of(work)
+            .airwires()
+            .into_iter()
+            .find(|(a, _)| a.net == net)
+        else {
+            return true;
+        };
+        match plane_fallback_connect(work, net, &pa, &pb, brief, profile) {
+            SingleOutcome::Routed { .. } => {}
+            SingleOutcome::Blocked {
+                blocker,
+                blocker_net,
+                cuts,
+                ..
+            } => {
+                if victims.len() >= max_victims {
+                    return false;
+                }
+                let Some(victim) = plane_fallback_victim(
+                    work,
+                    net,
+                    &pa,
+                    &pb,
+                    blocker,
+                    blocker_net,
+                    &cuts,
+                    pair_nets,
+                    protected,
+                    victims,
+                ) else {
+                    return false;
+                };
+                victims.push(victim);
+                queue.push(victim);
+                let _ = unroute::apply(
+                    work,
+                    &UnrouteRequest {
+                        nets: vec![victim],
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    false
+}
+
+/// The net Stage 4c rips up for a connection `pa -> pb` of `net` that the
+/// plane fallback reported blocked: the blocker's net (as the router resolved
+/// it, since shoved copper of its scratch copy has ids `work` lacks), else the
+/// foreign net nearest the connection. Never a diff-pair member, a protected
+/// blueprint net, a plane net, a multi-pad rail, a net with locked copper in
+/// the way, or a net already ripped for this connection.
+#[allow(clippy::too_many_arguments)]
+fn plane_fallback_victim(
+    work: &Project,
+    net: Id,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    blocker: Option<ObjectRef>,
+    blocker_net: Option<Id>,
+    cuts: &[CutReport],
+    pair_nets: &BTreeSet<Id>,
+    protected: &BTreeSet<Id>,
+    already: &[Id],
+) -> Option<Id> {
+    let eligible = |victim: Id| {
+        victim != net
+            && !pair_nets.contains(&victim)
+            && !protected.contains(&victim)
+            && !already.contains(&victim)
+            && own_plane_layers(work, victim).is_empty()
+            && layout::pads(work)
+                .iter()
+                .filter(|p| p.net == victim)
+                .count()
+                <= MAX_VICTIM_PADS
+    };
+    let locked = match blocker {
+        Some(ObjectRef::Track { id }) => work.tracks.iter().any(|t| t.id == id && t.locked),
+        Some(ObjectRef::Via { id }) => work.vias.iter().any(|v| v.id == id && v.locked),
+        _ => false,
+    };
+    if locked {
+        return None;
+    }
+    let resolved = blocker_net.or_else(|| match blocker {
+        Some(ObjectRef::Track { id }) => work.tracks.iter().find(|t| t.id == id).map(|t| t.net),
+        Some(ObjectRef::Via { id }) => work.vias.iter().find(|v| v.id == id).map(|v| v.net),
+        _ => None,
+    });
+    if let Some(victim) = resolved {
+        return eligible(victim).then_some(victim);
+    }
+    let mut excluded = pair_nets.clone();
+    excluded.extend(already.iter().copied());
+    choose_ripup_victims(
+        work,
+        net,
+        RoutingTier::GlobalSignal,
+        pa.position,
+        pb.position,
+        None,
+        cuts,
+        &excluded,
+        protected,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        6,
+    )
+    .into_iter()
+    .find(|&v| eligible(v))
 }
 
 /// Re-route ripped-up victim nets in Stage 4 while preserving floorplan
