@@ -52,6 +52,37 @@ const MAX_WINDOWS_PER_BOARD: usize = 2;
 /// are the ones that close the last connection on dense boards, so this
 /// stays at the original depth; it stops at the first success.
 const MAX_CP_REALIZATIONS: usize = 8;
+/// Routing work one window may spend on detailed realization, shared by the
+/// PBS/CBS and exact CP stages. One unit is one pad-pair route, one route
+/// space rebuild or one exact DRC check. A realization of a window with `n`
+/// nets costs about `2n + 2` units, so small windows keep every CP retry
+/// while a dense 12-net window stops after a few realizations instead of
+/// spending minutes on attempts that fail the same way.
+const MAX_WINDOW_WORK: usize = 128;
+
+/// Remaining realization work of one window (see [`MAX_WINDOW_WORK`]).
+struct WindowWork(std::cell::Cell<usize>);
+
+impl WindowWork {
+    fn new() -> Self {
+        Self(std::cell::Cell::new(MAX_WINDOW_WORK))
+    }
+
+    /// Spend `units`; false (spending nothing) once the budget is exhausted.
+    fn take(&self, units: usize) -> bool {
+        let left = self.0.get();
+        if left < units {
+            self.0.set(0);
+            return false;
+        }
+        self.0.set(left - units);
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.0.get() == 0
+    }
+}
 
 /// One bottleneck portal proven to be over-subscribed in a minimal UNSAT core.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -313,6 +344,7 @@ fn solve_local_window_cancellable(
     };
     let rules = BoardRules::of(&base_project);
     let baseline_drc = repair_drc_keys(&base_project);
+    let window_work = WindowWork::new();
 
     // Stage A: Priority-Based Search (PBS) / Conflict-Based Search (CBS)
     // over net priority DAGs.
@@ -328,6 +360,7 @@ fn solve_local_window_cancellable(
         profile,
         &baseline_drc,
         pbs_budget,
+        &window_work,
         cancel,
     ) {
         *work = solved_proj;
@@ -353,6 +386,7 @@ fn solve_local_window_cancellable(
         profile,
         &baseline_drc,
         cp_budget,
+        &window_work,
         cancel,
     )
 }
@@ -792,6 +826,7 @@ fn run_pbs_cbs_stage(
     profile: &RoutingProfile,
     baseline_drc: &BTreeMap<String, String>,
     node_budget: usize,
+    window_work: &WindowWork,
     cancel: Option<&AtomicBool>,
 ) -> Option<(Project, usize)> {
     let n = window.nets.len();
@@ -815,6 +850,7 @@ fn run_pbs_cbs_stage(
     while let Some(Reverse((_, _, node_idx))) = heap.pop() {
         if explored >= node_budget
             || realizations >= MAX_PBS_REALIZATIONS
+            || window_work.exhausted()
             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
             break;
@@ -874,6 +910,7 @@ fn run_pbs_cbs_stage(
                 brief,
                 profile,
                 baseline_drc,
+                window_work,
             ) {
                 return Some((solved, explored));
             }
@@ -1200,6 +1237,7 @@ fn run_exact_cp_stage(
     profile: &RoutingProfile,
     baseline_drc: &BTreeMap<String, String>,
     node_budget: usize,
+    window_work: &WindowWork,
     cancel: Option<&AtomicBool>,
 ) -> WindowRepairOutcome {
     let all_active: Vec<usize> = (0..window.nets.len()).collect();
@@ -1208,7 +1246,7 @@ fn run_exact_cp_stage(
 
     // Conflict-directed nogood refinement loop (bounded realization-nogood retries).
     for _ in 0..MAX_CP_REALIZATIONS {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if window_work.exhausted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return WindowRepairOutcome::BudgetExhausted {
                 nodes_explored: total_nodes,
             };
@@ -1246,6 +1284,7 @@ fn run_exact_cp_stage(
                     brief,
                     profile,
                     baseline_drc,
+                    window_work,
                 ) {
                     *work = solved;
                     return WindowRepairOutcome::Solved {
@@ -1523,6 +1562,7 @@ fn realize_window_assignment(
     brief: &AutorouteBrief,
     profile: &RoutingProfile,
     baseline_drc: &BTreeMap<String, String>,
+    window_work: &WindowWork,
 ) -> Option<Project> {
     let mut trial = base_project.clone();
     let mut space = base_space.clone();
@@ -1558,6 +1598,9 @@ fn realize_window_assignment(
         let need_primary = own_planes.is_empty()
             || !pads_joined_in_graph(&CopperGraph::of(&trial), &wn.pad_a, &wn.pad_b);
         if need_primary {
+            if !window_work.take(1) {
+                return None;
+            }
             let t_before = trial.tracks.len();
             let v_before = trial.vias.len();
             let (outcome, _, _) = connect_pad_pair_cached(
@@ -1597,6 +1640,9 @@ fn realize_window_assignment(
             for (ea, eb) in &wn.extra_pad_pairs {
                 if pads_joined_in_graph(&CopperGraph::of(&trial), ea, eb) {
                     continue;
+                }
+                if !window_work.take(2) {
+                    return None;
                 }
                 let fresh_space = RouteSpace::of(&trial);
                 let fresh_ref = ReferencePlaneIndex::of(&trial);
@@ -1647,6 +1693,9 @@ fn realize_window_assignment(
         .iter()
         .any(|(a, _)| w_set.contains(&a.net))
     {
+        return None;
+    }
+    if !window_work.take(1) {
         return None;
     }
     let after_drc = repair_drc_keys(&trial);
@@ -2251,5 +2300,15 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn window_work_budget_stops_without_overdrawing() {
+        let work = WindowWork::new();
+        assert!(work.take(MAX_WINDOW_WORK - 1));
+        assert!(!work.exhausted());
+        assert!(!work.take(2));
+        assert!(work.exhausted());
+        assert!(!work.take(1));
     }
 }

@@ -65,6 +65,17 @@ const SAWTOOTH_OFFSET_STEPS: usize = 30;
 const SAWTOOTH_COMMITS_PER_CHAIN: usize = 3;
 const MAX_SAWTOOTH_ATTEMPTS: usize = 768;
 const MAX_CHAIN_FIXED_POINT_ITERS: usize = 12;
+/// Segments shorter than this read as a jog (the grader's micro-jog length).
+const JOG_MM: f64 = 0.8;
+/// 45° chamfer lengths tried, longest first, when a short chamfer on a 90°
+/// corner is enlarged; squaring the corner is the last resort.
+const CORNER_CHAMFERS_MM: [f64; 2] = [1.0, JOG_MM];
+/// Most points one line-intersection collapse replaces.
+const MAX_COLLAPSE_WINDOW: usize = 6;
+/// Length a jog collapse may add (squaring a 0.4 mm chamfer adds 0.17 mm;
+/// moving a run across a Z offset adds nothing).
+const COLLAPSE_SLACK_MM: f64 = 0.3;
+const MAX_COLLAPSE_ATTEMPTS: usize = 1024;
 
 /// Summary of gloss improvements applied by [`gloss_board`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -96,14 +107,19 @@ pub fn gloss_board(
     scope: Option<&BTreeSet<Id>>,
     protected_nets: &BTreeSet<Id>,
 ) -> PolishReport {
-    gloss_board_cancellable(project, scope, protected_nets, None)
+    gloss_board_cancellable(project, scope, protected_nets, &BTreeSet::new(), None)
 }
 
 /// Cancellable variant of [`gloss_board`].
+///
+/// `jog_nets` are protected nets whose short jogs may still be collapsed
+/// (differential pairs: the exact gate holds their gap, coupling and skew,
+/// so a collapse that splits a pair is refused).
 pub fn gloss_board_cancellable(
     project: &mut Project,
     scope: Option<&BTreeSet<Id>>,
     protected_nets: &BTreeSet<Id>,
+    jog_nets: &BTreeSet<Id>,
     cancel: Option<&AtomicBool>,
 ) -> PolishReport {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -130,6 +146,18 @@ pub fn gloss_board_cancellable(
         .into_iter()
         .collect();
     target_nets.sort_unstable();
+    let mut collapse_nets: Vec<Id> = target_nets.clone();
+    collapse_nets.extend(
+        project
+            .tracks
+            .iter()
+            .filter(|t| !t.locked && jog_nets.contains(&t.net))
+            .map(|t| t.net)
+            .filter(|n| scope.is_none_or(|s| s.contains(n)))
+            .collect::<BTreeSet<Id>>(),
+    );
+    collapse_nets.sort_unstable();
+    collapse_nets.dedup();
 
     // Fold-backs and duplicates first: they are pure overlap, so removing
     // them changes no copper outline and never needs the exact DRC budget.
@@ -237,6 +265,19 @@ pub fn gloss_board_cancellable(
             );
         }
 
+        // 4b. Jog collapse by line intersection (Z offsets, short corner
+        //     chamfers, staircases).
+        if !is_cancelled() {
+            report.micro_jogs_collapsed += collapse_jogs(
+                project,
+                &collapse_nets,
+                open_before,
+                &mut anchor,
+                &baseline_drc,
+                cancel,
+            );
+        }
+
         // 4a. Sawtooth / bump flattening by lateral segment sliding.
         if !is_cancelled() {
             report.stairsteps_cleaned += flatten_sawtooth(
@@ -289,6 +330,19 @@ pub fn gloss_board_cancellable(
         if centered == 0 {
             break;
         }
+    }
+
+    // 6b. Pad-exit alignment and centering slide segments and leave new
+    //     short jogs behind; collapse them again.
+    if !is_cancelled() {
+        report.micro_jogs_collapsed += collapse_jogs(
+            project,
+            &collapse_nets,
+            open_before,
+            &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
     }
 
     // 7. Final acute-bend sweep: pad-exit alignment and centering may leave
@@ -1767,6 +1821,224 @@ fn flatten_sawtooth(
                         changed = true;
                         obstacles = Obstacles::of(project);
                         break 'chains;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+// ---------------------------------------------------------------------------
+// Sub-pass 3c: Jog collapse by line intersection (L-merge, Z-straighten)
+// ---------------------------------------------------------------------------
+
+/// Candidate rewrites of `pts` that remove a jog (a segment shorter than
+/// [`JOG_MM`]) by dropping the points of a window `pts[i..=j]` around it and
+/// extending the segments entering and leaving the window along their own
+/// lines until they meet. Every kept segment keeps its direction, so an
+/// octilinear chain stays octilinear:
+/// - a short 45° chamfer between two parallel runs (a Z offset) becomes one
+///   straight run, the shorter run sliding onto the longer one's line;
+/// - a short chamfer on a 90° corner becomes a chamfer of at least
+///   [`JOG_MM`], or a square corner when the longer chamfer does not fit;
+/// - a staircase of several short steps becomes one bend.
+///
+/// Candidates come smallest window first, each with the new polyline and
+/// the bridge segments to pre-check against obstacles.
+fn jog_collapses(pts: &[Point], width: f64) -> Vec<(Vec<Point>, Vec<Point>)> {
+    let n = pts.len();
+    let mut out = Vec::new();
+    if n < 4 {
+        return out;
+    }
+    let old_len = poly_len(pts);
+    let seg = |k: usize| distance(pts[k], pts[k + 1]);
+    let jog = JOG_MM.max(2.5 * width);
+    for span in 1..=MAX_COLLAPSE_WINDOW {
+        for i in 1..n.saturating_sub(1 + span) {
+            let j = i + span;
+            if j + 1 >= n {
+                break;
+            }
+            // Only windows that own a jog (a segment inside the window).
+            if !(i..j).any(|k| seg(k) < jog) {
+                continue;
+            }
+            let (Some(u1), Some(u2)) = (unit(pts[i - 1], pts[i]), unit(pts[j], pts[j + 1])) else {
+                continue;
+            };
+            // Mean of the window's points: a staircase is replaced by one
+            // 45° run through its middle.
+            let span_pts = &pts[i..=j];
+            let inv = 1.0 / span_pts.len() as f64;
+            let mean = [
+                span_pts.iter().map(|p| p[0]).sum::<f64>() * inv,
+                span_pts.iter().map(|p| p[1]).sum::<f64>() * inv,
+            ];
+            let Some(x) = line_intersection(pts[i - 1], pts[i], pts[j], pts[j + 1]) else {
+                // Parallel entry and exit: a Z offset larger than one jog
+                // becomes a single 45° connector through the window's middle.
+                for centre in std::iter::once(mean).chain(span_pts.iter().copied()) {
+                    if dot(u1, u2) <= 0.999 {
+                        break;
+                    }
+                    let Some(mid) = parallel_offset_connector(pts, i, j, u1, centre) else {
+                        continue;
+                    };
+                    let mut cand = pts[..i].to_vec();
+                    cand.extend(mid.iter().copied());
+                    cand.extend_from_slice(&pts[(j + 1)..]);
+                    let cand = simplify_polyline(&cand);
+                    if interior_jogs(&cand, jog) < interior_jogs(pts, jog)
+                        && poly_len(&cand) <= old_len + COLLAPSE_SLACK_MM
+                        && !has_acute(&cand)
+                    {
+                        let mut bridge = vec![pts[i - 1]];
+                        bridge.extend(mid.iter().copied());
+                        bridge.push(pts[j + 1]);
+                        out.push((cand, bridge));
+                    }
+                }
+                continue;
+            };
+            let reach_in = dot([x[0] - pts[i - 1][0], x[1] - pts[i - 1][1]], u1);
+            let reach_out = dot([pts[j + 1][0] - x[0], pts[j + 1][1] - x[1]], u2);
+            // Turning more than 90° at the meeting point would be acute.
+            if reach_in < MIN_SEGMENT_MM || reach_out < MIN_SEGMENT_MM || dot(u1, u2) < -1e-6 {
+                continue;
+            }
+            let mut middles: Vec<Vec<Point>> = Vec::new();
+            if dot(u1, u2).abs() < 1e-6 {
+                // Chamfer legs: the fixed lengths, then the one whose 45° run
+                // passes through the window's middle (a staircase's own line).
+                // and each one through a window corner, so one hugging the
+                // obstacle the staircase stepped around can still clear it.
+                let bisector = [u2[0] - u1[0], u2[1] - u1[1]];
+                let through = |p: Point| dot([p[0] - x[0], p[1] - x[1]], bisector);
+                let mut legs: Vec<f64> = CORNER_CHAMFERS_MM
+                    .iter()
+                    .map(|c| c * std::f64::consts::FRAC_1_SQRT_2)
+                    .collect();
+                legs.push(through(mean));
+                legs.extend(span_pts.iter().map(|&p| through(p)));
+                legs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+                for t in legs {
+                    if t * std::f64::consts::SQRT_2 < JOG_MM {
+                        continue;
+                    }
+                    if reach_in - t >= MIN_SEGMENT_MM && reach_out - t >= MIN_SEGMENT_MM {
+                        middles.push(vec![
+                            [x[0] - u1[0] * t, x[1] - u1[1] * t],
+                            [x[0] + u2[0] * t, x[1] + u2[1] * t],
+                        ]);
+                    }
+                }
+            }
+            middles.push(vec![x]);
+            for mid in middles {
+                let mut cand = pts[..i].to_vec();
+                cand.extend(mid.iter().copied());
+                cand.extend_from_slice(&pts[(j + 1)..]);
+                let cand = simplify_polyline(&cand);
+                let (old_jogs, new_jogs) = (interior_jogs(pts, jog), interior_jogs(&cand, jog));
+                if new_jogs > old_jogs
+                    || (new_jogs == old_jogs && cand.len() >= n)
+                    || poly_len(&cand) > old_len + COLLAPSE_SLACK_MM
+                    || has_acute(&cand)
+                {
+                    continue;
+                }
+                let mut bridge = vec![pts[i - 1]];
+                bridge.extend(mid.iter().copied());
+                bridge.push(pts[j + 1]);
+                out.push((cand, bridge));
+            }
+        }
+    }
+    out
+}
+
+/// The two points of a 45° connector replacing the window `pts[i..=j]`
+/// between parallel runs (direction `u`) offset sideways, centred on `mean`
+/// along the run. `None` when it does not fit between `pts[i - 1]` and
+/// `pts[j + 1]`.
+fn parallel_offset_connector(
+    pts: &[Point],
+    i: usize,
+    j: usize,
+    u: Point,
+    mean: Point,
+) -> Option<Vec<Point>> {
+    let a = pts[i - 1];
+    let d = [pts[j][0] - a[0], pts[j][1] - a[1]];
+    let along = dot(d, u);
+    let off = [d[0] - u[0] * along, d[1] - u[1] * along];
+    let side = off[0].hypot(off[1]);
+    if side < MIN_SEGMENT_MM {
+        return None;
+    }
+    let s = dot([mean[0] - a[0], mean[1] - a[1]], u) - 0.5 * side;
+    let p = [a[0] + u[0] * s, a[1] + u[1] * s];
+    let q = [p[0] + u[0] * side + off[0], p[1] + u[1] * side + off[1]];
+    let room_out = dot([pts[j + 1][0] - q[0], pts[j + 1][1] - q[1]], u);
+    (s >= MIN_SEGMENT_MM && room_out >= MIN_SEGMENT_MM).then(|| vec![p, q])
+}
+
+/// Segments of `pts` shorter than `jog`, not counting the two end segments
+/// (pad and via entries).
+fn interior_jogs(pts: &[Point], jog: f64) -> usize {
+    let n = pts.len();
+    if n < 4 {
+        return 0;
+    }
+    (1..n - 2)
+        .filter(|&k| distance(pts[k], pts[k + 1]) < jog)
+        .count()
+}
+
+fn collapse_jogs(
+    project: &mut Project,
+    nets: &[Id],
+    open_before: usize,
+    anchor: &mut LocalDrcAnchor,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let mut fixed = 0usize;
+    let mut attempts = 0usize;
+    let mut obstacles = Obstacles::of(project);
+    for &net in nets {
+        for _iter in 0..MAX_CHAIN_FIXED_POINT_ITERS {
+            if attempts >= MAX_COLLAPSE_ATTEMPTS
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return fixed;
+            }
+            let mut changed = false;
+            'chains: for chain in extract_chains(project, net) {
+                let pts = simplify_polyline(&chain.points);
+                let cands = jog_collapses(&pts, chain.width);
+                for (cand, bridge) in cands {
+                    let clear = {
+                        let rules = BoardRules::of(project);
+                        bridge_obstacles_clear(&obstacles, &rules, &chain, &bridge)
+                    };
+                    if !clear {
+                        continue;
+                    }
+                    attempts += 1;
+                    if try_commit_chain(project, &chain, &cand, open_before, anchor, baseline_drc) {
+                        fixed += 1;
+                        changed = true;
+                        obstacles = Obstacles::of(project);
+                        break 'chains;
+                    }
+                    if attempts >= MAX_COLLAPSE_ATTEMPTS {
+                        return fixed;
                     }
                 }
             }
@@ -3374,6 +3646,88 @@ mod tests {
             polish_drc_keys(&p).keys().all(|k| baseline.contains_key(k)),
             "gloss must introduce 0 new DRC findings"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn jog_collapse_straightens_z_offset_onto_one_line() {
+        // H run, 0.3 mm 45° jog, H run: one straight run remains.
+        let pts = vec![[0.0, 0.0], [5.0, 0.0], [5.3, 0.3], [10.0, 0.3], [10.0, 5.0]];
+        let cands = jog_collapses(&pts, 0.25);
+        assert!(
+            cands
+                .iter()
+                .any(|(c, _)| c.len() == 3 && is_all_octilinear(c)),
+            "expected a 3-point straightened candidate, got {cands:?}"
+        );
+        for (c, _) in &cands {
+            assert!(is_all_octilinear(c) && !has_acute(c));
+            assert!(interior_jogs(c, 0.8) < interior_jogs(&pts, 0.8));
+        }
+    }
+
+    #[test]
+    fn jog_collapse_enlarges_short_corner_chamfer_before_squaring() -> Fallible {
+        // H run, 0.42 mm chamfer, V run.
+        let pts = vec![[0.0, 0.0], [5.0, 0.0], [5.3, 0.3], [5.3, 6.0], [8.0, 6.0]];
+        let cands = jog_collapses(&pts, 0.25);
+        let first = &cands.first().ok_or("no candidate")?.0;
+        // The first candidate keeps a 45° chamfer of at least the jog length.
+        assert_eq!(first.len(), 5);
+        assert!(distance(first[1], first[2]) >= JOG_MM - 1e-9);
+        // Squaring the corner is offered as a fallback.
+        assert!(cands.iter().any(|(c, _)| c.len() == 4));
+        Ok(())
+    }
+
+    #[test]
+    fn jog_collapse_never_reverses_or_turns_acute() {
+        // A U-turn: collapsing the short base would fold the run back.
+        let pts = vec![[0.0, 0.0], [5.0, 0.0], [5.0, 0.5], [0.0, 0.5], [0.0, 3.0]];
+        for (c, _) in jog_collapses(&pts, 0.25) {
+            assert!(!has_acute(&c), "acute candidate {c:?}");
+        }
+    }
+
+    #[test]
+    fn jog_collapse_turns_a_staircase_into_one_diagonal() -> Fallible {
+        // Vertical in, four 0.5 mm steps averaging 45°, horizontal out.
+        let pts = vec![
+            [0.0, 0.0],
+            [0.0, 5.0],
+            [0.5, 5.5],
+            [0.5, 6.0],
+            [1.0, 6.5],
+            [1.0, 7.0],
+            [1.5, 7.5],
+            [6.0, 7.5],
+        ];
+        let cands = jog_collapses(&pts, 0.25);
+        let best = cands
+            .iter()
+            .map(|(c, _)| c)
+            .filter(|c| interior_jogs(c, 0.8) == 0)
+            .min_by_key(|c| c.len())
+            .ok_or("no jog-free candidate")?;
+        assert!(best.len() <= 4, "staircase left {best:?}");
+        assert!(is_all_octilinear(best) && !has_acute(best));
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_offset_connector_centres_on_the_window() -> Fallible {
+        let pts = vec![
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.4, 0.4],
+            [4.8, 0.4],
+            [5.2, 0.8],
+            [10.0, 0.8],
+        ];
+        let mid = parallel_offset_connector(&pts, 1, 4, [1.0, 0.0], [4.6, 0.4])
+            .ok_or("connector does not fit")?;
+        assert!((mid[1][1] - 0.8).abs() < 1e-9 && mid[0][1].abs() < 1e-9);
+        assert!(is_octilinear_seg(mid[0], mid[1]));
         Ok(())
     }
 }

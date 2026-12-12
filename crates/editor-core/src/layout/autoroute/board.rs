@@ -95,6 +95,8 @@ pub struct AutorouteProgress {
 /// Detour ratio (routed length over straight pad distance) above which a
 /// short two-pad connection counts as a hairpin worth a targeted rip-up.
 const HAIRPIN_DETOUR_RATIO: f64 = 2.2;
+/// Hairpin check applies to two-pad nets closer than this.
+const HAIRPIN_MAX_SPAN_MM: f64 = 10.0;
 /// Rip-up-and-reroute trials (each re-routes the blocked net plus up to six
 /// victims) across all Stage 4 rounds. Bounds dense boards where every round
 /// retries every open net.
@@ -105,16 +107,27 @@ const MAX_RIPUP_TRIALS: usize = 16;
 /// row means wider rip-up is not converging, and on dense boards each round
 /// costs tens of seconds.
 const MAX_STALLED_RIPUP_ROUNDS: usize = 2;
-/// Hairpin repairs attempted per board (worst first).
-const MAX_HAIRPIN_REPAIRS: usize = 8;
-
-/// Whether `after` has a copper finding that `before` lacks.
-fn adds_finding(before: &Project, after: &Project) -> bool {
-    let b = copper_finding_keys(before);
-    copper_finding_keys(after)
-        .keys()
-        .any(|k| !b.contains_key(k))
-}
+/// Stage 4d rip-up improvements attempted per board (worst first).
+const MAX_RIPUP_IMPROVEMENTS: usize = 12;
+/// Detour ratio (routed length over pad MST length) above which a net whose
+/// MST is shorter than [`DETOUR_MAX_MST_MM`] is worth a targeted rip-up. A
+/// direct route is 1.0-1.15 (octilinear legs); 1.55 is a net that visibly
+/// wraps around something.
+const DETOUR_RATIO: f64 = 1.55;
+/// Longest pad MST considered for detour rip-up. Longer nets legitimately
+/// route around blocks, and a rip-up of their neighbours costs too much.
+const DETOUR_MAX_MST_MM: f64 = 30.0;
+/// Longest single-layer excursion between two vias treated as a via hop.
+const VIA_HOP_MAX_MM: f64 = 5.0;
+/// Gap (beyond both half widths) within which a foreign track on another
+/// layer counts as crossed by a via hop. Only selects rip-up victims; the
+/// trial itself is DRC-checked.
+const HOP_BLOCKER_REACH_MM: f64 = 0.2;
+/// Nets with more pads than this (power and ground rails) are never ripped
+/// up to improve another net: they rarely re-route as well as before.
+const MAX_VICTIM_PADS: usize = 6;
+/// Nets ripped up around one improved net.
+const MAX_IMPROVEMENT_VICTIMS: usize = 3;
 
 /// Optional cooperative cancellation flag and live progress callback passed
 /// into the unified autorouter entry points.
@@ -1416,48 +1429,21 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         }
     }
 
-    // Stage 4d: Short-connection hairpin repair. A two-pad net whose pads are
-    // close (< 10 mm) but whose copper runs more than 2.2x the straight
-    // distance was walled off by earlier nets: rip up the nets nearest the
-    // straight line, route the hairpin net first, re-route the victims, and
-    // keep the result only when nothing opens, vias do not grow and the
-    // hairpin shortens.
-    let mut hairpins: Vec<(f64, Id, WorldPad, WorldPad)> = Vec::new();
-    {
-        let g_now = CopperGraph::of(&work);
-        let mut pads_by_net: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
-        for p in g_now.pads() {
-            pads_by_net.entry(p.net).or_default().push(p.clone());
-        }
-        for (net, pads) in pads_by_net {
-            if pads.len() != 2
-                || !in_scope(net)
-                || pair_nets.contains(&net)
-                || bp_commit.protected.nets.contains(&net)
-                || !own_plane_layers(&work, net).is_empty()
-                || !pads_joined(&g_now, &pads[0], &pads[1])
-            {
-                continue;
-            }
-            let d = crate::geometry::distance(pads[0].position, pads[1].position);
-            if !(0.5..10.0).contains(&d) {
-                continue;
-            }
-            let len: f64 = work
-                .tracks
-                .iter()
-                .filter(|t| t.net == net)
-                .map(|t| crate::geometry::distance(t.start, t.end))
-                .sum();
-            let ratio = len / d.max(1.0);
-            if ratio > HAIRPIN_DETOUR_RATIO {
-                hairpins.push((ratio, net, pads[0].clone(), pads[1].clone()));
-            }
-        }
-    }
-    hairpins.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    hairpins.truncate(MAX_HAIRPIN_REPAIRS);
-    if !hairpins.is_empty() {
+    // Stage 4d: Rip-up improvement of finished but ugly nets. Two shapes are
+    // targeted, both caused by nets routed earlier walling off a later one:
+    // - detours: copper much longer than the net's pad MST (a long hairpin on
+    //   a short connection, or a mid-length net wrapping around a block);
+    // - via hops: a net that dives to another layer for a few millimetres
+    //   only to cross one or two foreign tracks.
+    // The nets nearest the straight line are ripped up, the improved net is
+    // routed first and the victims after it. A trial is kept only when no
+    // connection opens, no copper finding appears, vias do not grow and the
+    // ripped nets get shorter in total (or, for hops, lose vias without a
+    // long detour); see `ripup_improvement_kept`.
+    let improvements = ripup_improvement_candidates(&work, &CopperGraph::of(&work), &|net| {
+        in_scope(net) && !pair_nets.contains(&net) && !bp_commit.protected.nets.contains(&net)
+    });
+    if !improvements.is_empty() {
         hooks.emit(AutorouteProgress {
             stage: AutorouteStage::RipupReroute,
             routed_nets: total_nets_count,
@@ -1466,98 +1452,86 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             pass: ripup_rounds + 3,
         });
     }
-    for (ratio, net, pa, pb) in hairpins {
+    let mut findings_now = copper_finding_keys(&work);
+    let mut pad_counts: BTreeMap<Id, usize> = BTreeMap::new();
+    for p in layout::pads(&work) {
+        *pad_counts.entry(p.net).or_default() += 1;
+    }
+    for cand in improvements {
         check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-        let open_now = count_total_open(&work, &scope);
+        let net = cand.net;
         let target_tier = net_tiers
             .get(&net)
             .copied()
             .unwrap_or(RoutingTier::GlobalSignal);
-        let victims = choose_ripup_victims(
-            &work,
-            net,
-            target_tier,
-            pa.position,
-            pb.position,
-            None,
-            &[],
-            &pair_nets,
-            &bp_commit.protected.nets,
-            &net_tiers,
-            &l3a_victim_rank,
-            2,
-        );
-        if victims.is_empty() {
-            continue;
+        let mut victims: Vec<Id> = Vec::new();
+        match &cand.kind {
+            ImprovementKind::Detour { edges, .. } => {
+                for &(a, b) in edges {
+                    for v in choose_ripup_victims(
+                        &work,
+                        net,
+                        target_tier,
+                        a,
+                        b,
+                        None,
+                        &[],
+                        &pair_nets,
+                        &bp_commit.protected.nets,
+                        &net_tiers,
+                        &l3a_victim_rank,
+                        2,
+                    ) {
+                        if !victims.contains(&v) {
+                            victims.push(v);
+                        }
+                    }
+                }
+            }
+            ImprovementKind::Hop { blockers, .. } => victims.extend(blockers.iter().copied()),
         }
-        let mut ripped = victims.clone();
-        ripped.push(net);
-        let vias_before: usize = work.vias.iter().filter(|v| ripped.contains(&v.net)).count();
-        let mut trial = work.clone();
-        let _ = unroute::apply(
-            &mut trial,
-            &UnrouteRequest {
-                nets: ripped.clone(),
-                ..Default::default()
-            },
-        );
-        let pref = brief.net_pref(&trial, net);
-        let Ok((allowed_layers, via_budget)) = net_constraints(
-            &trial,
-            net,
-            pref.and_then(|p| p.max_vias)
-                .or(brief.max_vias)
-                .or(Some(profile.default_max_vias)),
-        ) else {
-            continue;
-        };
-        let class = layout::net_class(&trial, net);
-        let width = trial.rules.track_width(class).value;
-        let res = connect_pad_pair(
-            &mut trial,
-            net,
-            width,
-            &pa,
-            &pb,
-            &allowed_layers,
-            &[],
-            &[],
-            via_budget,
-            brief.max_detour,
-            brief.mode,
-            &PortalPricing::default(),
-            None,
-        );
-        if !matches!(res, SingleOutcome::Routed { .. }) {
-            continue;
-        }
-        let _ = reroute_victims(
-            &mut trial,
-            &victims,
-            brief,
-            profile,
-            use_floorplan,
-            &bp_guides,
-            &bp_plan.barriers,
-        );
-        let d = crate::geometry::distance(pa.position, pb.position).max(1.0);
-        let new_len: f64 = trial
-            .tracks
-            .iter()
-            .filter(|t| t.net == net)
-            .map(|t| crate::geometry::distance(t.start, t.end))
-            .sum();
-        let vias_after: usize = trial
-            .vias
-            .iter()
-            .filter(|v| ripped.contains(&v.net))
-            .count();
-        if count_total_open(&trial, &scope) <= open_now
-            && vias_after <= vias_before
-            && new_len / d + 0.25 < ratio
-            && !adds_finding(&work, &trial)
-        {
+        victims.retain(|&v| {
+            own_plane_layers(&work, v).is_empty()
+                && pad_counts.get(&v).copied().unwrap_or(0) <= MAX_VICTIM_PADS
+        });
+        victims.truncate(MAX_IMPROVEMENT_VICTIMS);
+        let open_now = count_total_open(&work, &scope);
+        // Smallest rip first: one victim, then two, then three.
+        for k in 1..=victims.len() {
+            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
+            let used = &victims[..k];
+            let mut ripped = used.to_vec();
+            ripped.insert(0, net);
+            let mut trial = work.clone();
+            let _ = unroute::apply(
+                &mut trial,
+                &UnrouteRequest {
+                    nets: ripped.clone(),
+                    ..Default::default()
+                },
+            );
+            // Target first, then the victims around it.
+            let _ = reroute_victims(
+                &mut trial,
+                &ripped,
+                brief,
+                profile,
+                use_floorplan,
+                &bp_guides,
+                &bp_plan.barriers,
+            );
+            let open_after = count_total_open(&trial, &scope);
+            let kept = open_after <= open_now && ripup_improvement_kept(&work, &trial, &cand, used);
+            if !kept {
+                continue;
+            }
+            let trial_findings = copper_finding_keys(&trial);
+            if trial_findings.keys().any(|k| !findings_now.contains_key(k)) {
+                continue;
+            }
             work = trial;
+            findings_now = trial_findings;
+            break;
         }
     }
 
@@ -1577,10 +1551,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
     let mut protected_polish_nets = pair_nets.clone();
     protected_polish_nets.extend(bp_commit.protected.nets.iter().copied());
+    let pair_jog_nets: BTreeSet<Id> = pair_nets
+        .difference(&bp_commit.protected.nets)
+        .copied()
+        .collect();
     let _polish_report = polish::gloss_board_cancellable(
         &mut work,
         scope.as_ref(),
         &protected_polish_nets,
+        &pair_jog_nets,
         hooks.cancel,
     );
     check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
@@ -1931,6 +1910,282 @@ fn reroute_victims(
         }
     }
     new_blockers
+}
+
+/// A finished net that Stage 4d tries to improve by rip-up.
+struct ImprovementCandidate {
+    net: Id,
+    /// Ordering key: larger is worse and tried first.
+    badness: f64,
+    kind: ImprovementKind,
+}
+
+enum ImprovementKind {
+    /// Copper `ratio` times the pad MST; `edges` are the MST edges.
+    Detour {
+        ratio: f64,
+        edges: Vec<(Point, Point)>,
+    },
+    /// Short excursions between vias; `blockers` are the foreign nets they
+    /// cross.
+    Hop { blockers: Vec<Id> },
+}
+
+fn net_track_len(project: &Project, net: Id) -> f64 {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.net == net)
+        .map(|t| crate::geometry::distance(t.start, t.end))
+        .sum()
+}
+
+fn net_via_count(project: &Project, nets: &[Id]) -> usize {
+    project
+        .vias
+        .iter()
+        .filter(|v| nets.contains(&v.net))
+        .count()
+}
+
+/// Euclidean minimum spanning tree over `points` (Prim, O(n^2); pad counts
+/// per net are small).
+fn euclid_mst(points: &[Point]) -> Vec<(Point, Point)> {
+    let n = points.len();
+    let mut edges = Vec::new();
+    if n < 2 {
+        return edges;
+    }
+    let mut in_tree = vec![false; n];
+    let mut best: Vec<(f64, usize)> = vec![(f64::INFINITY, 0); n];
+    in_tree[0] = true;
+    for j in 1..n {
+        best[j] = (crate::geometry::distance(points[0], points[j]), 0);
+    }
+    for _ in 1..n {
+        let Some(k) = (0..n)
+            .filter(|&j| !in_tree[j])
+            .min_by(|&a, &b| best[a].0.total_cmp(&best[b].0))
+        else {
+            break;
+        };
+        in_tree[k] = true;
+        edges.push((points[best[k].1], points[k]));
+        for j in 0..n {
+            if !in_tree[j] {
+                let d = crate::geometry::distance(points[k], points[j]);
+                if d < best[j].0 {
+                    best[j] = (d, k);
+                }
+            }
+        }
+    }
+    edges
+}
+
+fn quant_mm(p: Point) -> (i64, i64) {
+    (
+        (p[0] * 10_000.0).round() as i64,
+        (p[1] * 10_000.0).round() as i64,
+    )
+}
+
+/// Single-layer excursions of `net` between two of its own vias shorter
+/// than [`VIA_HOP_MAX_MM`], each as `(via_a, via_b, excursion layer)`. Only
+/// unbranched excursions count: each end via carries exactly that one track
+/// on the excursion layer.
+fn via_hops(project: &Project, net: Id) -> Vec<(Point, Point, CopperLayer)> {
+    let vias: Vec<Point> = project
+        .vias
+        .iter()
+        .filter(|v| v.net == net && !v.locked)
+        .map(|v| v.position)
+        .collect();
+    if vias.len() < 2 {
+        return Vec::new();
+    }
+    let via_keys: BTreeSet<(i64, i64)> = vias.iter().map(|&p| quant_mm(p)).collect();
+    let mut adj: BTreeMap<(CopperLayer, (i64, i64)), Vec<usize>> = BTreeMap::new();
+    let tracks: Vec<&crate::model::Track> =
+        project.tracks.iter().filter(|t| t.net == net).collect();
+    for (i, t) in tracks.iter().enumerate() {
+        adj.entry((t.layer, quant_mm(t.start))).or_default().push(i);
+        adj.entry((t.layer, quant_mm(t.end))).or_default().push(i);
+    }
+    let mut hops = Vec::new();
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    for &start in &vias {
+        let qs = quant_mm(start);
+        for layer in project.stackup.layers() {
+            let Some(first) = adj.get(&(layer, qs)) else {
+                continue;
+            };
+            if first.len() != 1 || seen.contains(&first[0]) {
+                continue;
+            }
+            let mut cur = qs;
+            let mut idx = first[0];
+            let mut len = 0.0;
+            let mut used = vec![idx];
+            let end = loop {
+                let t = tracks[idx];
+                len += crate::geometry::distance(t.start, t.end);
+                let (next_q, next_p) = if quant_mm(t.start) == cur {
+                    (quant_mm(t.end), t.end)
+                } else {
+                    (quant_mm(t.start), t.start)
+                };
+                cur = next_q;
+                if len > VIA_HOP_MAX_MM {
+                    break None;
+                }
+                let inc = adj.get(&(layer, cur)).map(Vec::as_slice).unwrap_or(&[]);
+                if via_keys.contains(&cur) {
+                    break (inc.len() == 1).then_some(next_p);
+                }
+                let nexts: Vec<usize> = inc.iter().copied().filter(|i| !used.contains(i)).collect();
+                if inc.len() != 2 || nexts.len() != 1 {
+                    break None;
+                }
+                idx = nexts[0];
+                used.push(idx);
+            };
+            seen.extend(used.iter().copied());
+            if let Some(end) = end
+                && quant_mm(end) != qs
+            {
+                hops.push((start, end, layer));
+            }
+        }
+    }
+    hops
+}
+
+/// Stage 4d candidates, worst first, at most [`MAX_RIPUP_IMPROVEMENTS`].
+fn ripup_improvement_candidates(
+    project: &Project,
+    graph: &CopperGraph,
+    eligible: &dyn Fn(Id) -> bool,
+) -> Vec<ImprovementCandidate> {
+    let open_nets: BTreeSet<Id> = graph.airwires().iter().map(|(a, _)| a.net).collect();
+    let mut pads_by_net: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+    for p in graph.pads() {
+        let list = pads_by_net.entry(p.net).or_default();
+        if !list
+            .iter()
+            .any(|&q| crate::geometry::distance(q, p.position) < 1e-6)
+        {
+            list.push(p.position);
+        }
+    }
+    let mut out = Vec::new();
+    for (net, pads) in pads_by_net {
+        if pads.len() < 2
+            || !eligible(net)
+            || open_nets.contains(&net)
+            || !own_plane_layers(project, net).is_empty()
+        {
+            continue;
+        }
+        let edges = euclid_mst(&pads);
+        let mst: f64 = edges
+            .iter()
+            .map(|&(a, b)| crate::geometry::distance(a, b))
+            .sum();
+        if mst >= 0.5 {
+            let ratio = net_track_len(project, net) / mst.max(1.0);
+            let hairpin =
+                pads.len() == 2 && mst < HAIRPIN_MAX_SPAN_MM && ratio > HAIRPIN_DETOUR_RATIO;
+            let detour = mst < DETOUR_MAX_MST_MM && ratio > DETOUR_RATIO;
+            if hairpin || detour {
+                out.push(ImprovementCandidate {
+                    net,
+                    badness: (ratio - 1.0) * mst,
+                    kind: ImprovementKind::Detour { ratio, edges },
+                });
+                continue;
+            }
+        }
+        let hops = via_hops(project, net);
+        if hops.is_empty() {
+            continue;
+        }
+        let mut blockers: BTreeSet<Id> = BTreeSet::new();
+        for &(a, b, hop_layer) in &hops {
+            let reach = 0.5
+                * project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.net == net)
+                    .map(|t| t.width)
+                    .fold(0.0, f64::max)
+                + HOP_BLOCKER_REACH_MM;
+            for t in &project.tracks {
+                if t.net != net
+                    && t.layer != hop_layer
+                    && crate::geometry::segments_gap(a, b, t.start, t.end) < reach + 0.5 * t.width
+                {
+                    blockers.insert(t.net);
+                }
+            }
+        }
+        if blockers.is_empty()
+            || blockers.len() > MAX_IMPROVEMENT_VICTIMS
+            || !blockers.iter().all(|&b| eligible(b))
+        {
+            continue;
+        }
+        out.push(ImprovementCandidate {
+            net,
+            badness: 2.0 * hops.len() as f64,
+            kind: ImprovementKind::Hop {
+                blockers: blockers.into_iter().collect(),
+            },
+        });
+    }
+    out.sort_by(|a, b| b.badness.total_cmp(&a.badness).then(a.net.cmp(&b.net)));
+    out.truncate(MAX_RIPUP_IMPROVEMENTS);
+    out
+}
+
+/// Whether Stage 4d keeps `after` (the rip-up of `cand.net` and `victims`)
+/// over `before`, apart from opens and copper findings the caller checks.
+fn ripup_improvement_kept(
+    before: &Project,
+    after: &Project,
+    cand: &ImprovementCandidate,
+    victims: &[Id],
+) -> bool {
+    let mut ripped = victims.to_vec();
+    ripped.push(cand.net);
+    let vias_before = net_via_count(before, &ripped);
+    let vias_after = net_via_count(after, &ripped);
+    let len_before: f64 = ripped.iter().map(|&n| net_track_len(before, n)).sum();
+    let len_after: f64 = ripped.iter().map(|&n| net_track_len(after, n)).sum();
+    // No victim may turn into a new detour.
+    let victims_ok = victims
+        .iter()
+        .all(|&v| net_track_len(after, v) <= 1.25 * net_track_len(before, v) + 1.0);
+    if !victims_ok {
+        return false;
+    }
+    match &cand.kind {
+        ImprovementKind::Detour { ratio, edges } => {
+            let mst: f64 = edges
+                .iter()
+                .map(|&(a, b)| crate::geometry::distance(a, b))
+                .sum::<f64>()
+                .max(1.0);
+            vias_after <= vias_before
+                && net_track_len(after, cand.net) / mst + 0.1 < *ratio
+                && len_after < len_before
+        }
+        ImprovementKind::Hop { .. } => {
+            vias_after < vias_before
+                && len_after <= len_before + 3.0
+                && via_hops(after, cand.net).len() < via_hops(before, cand.net).len()
+        }
+    }
 }
 
 fn pad_pair_key(a: &WorldPad, b: &WorldPad) -> (usize, usize) {
@@ -2350,5 +2605,17 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn euclid_mst_spans_points_with_minimum_length() {
+        let pts = [[0.0, 0.0], [10.0, 0.0], [1.0, 0.0], [1.0, 3.0]];
+        let edges = euclid_mst(&pts);
+        assert_eq!(edges.len(), 3);
+        let total: f64 = edges
+            .iter()
+            .map(|&(a, b)| crate::geometry::distance(a, b))
+            .sum();
+        assert!((total - 13.0).abs() < 1e-9, "mst length {total}");
     }
 }
