@@ -98,6 +98,16 @@ pub fn layout(project: &Project, instance: Id) -> Result<Option<MarkingLayout>> 
         let value_type = library.field(field.field).map(|f| &f.definition.value_type);
         fields.insert(field.field.id, (text.clone(), numeric(value, value_type)));
     }
+    let field_names = component
+        .definition
+        .fields
+        .iter()
+        .filter_map(|s| {
+            library
+                .field_view(s.field)
+                .map(|v| (s.field.id, v.field.meta.name.clone()))
+        })
+        .collect();
     // The fitted Part's own rated values over them, the default part's as
     // a substitute's: the part carries its own value and tolerance, which
     // the instance's requirements only bound (a ±5 % requirement may be met
@@ -122,6 +132,7 @@ pub fn layout(project: &Project, instance: Id) -> Result<Option<MarkingLayout>> 
             .map(|p| p.definition.manufacturer.clone())
             .filter(|s| !s.is_empty()),
         fields,
+        field_names,
         vars: target.marking.vars.clone(),
         codes: Default::default(),
         area_mm: [0.0, 0.0],

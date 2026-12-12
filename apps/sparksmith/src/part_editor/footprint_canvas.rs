@@ -205,7 +205,8 @@ impl PartEditor {
         // Pick on press, then move the picked pad while dragging.
         // A drag picks where the button went down, not where it started
         // counting as a drag.
-        let sketch_took = self.footprint_sketch_input(ui, response, view, panning);
+        let sketch_took = self.footprint_sketch_input(ui, response, view, panning)
+            || self.footprint_draw_input(ui, response, view, grid, panning);
         let pressed_at = if response.drag_started() {
             ui.input(|i| i.pointer.press_origin())
         } else {
@@ -371,6 +372,7 @@ impl PartEditor {
         }
         // The sketch: curves, points, dimensions and constraint glyphs.
         let hover = response.hover_pos();
+        self.paint_footprint_draw(&painter, view, hover, colors.selected, grid);
         self.paint_footprint_sketch(&painter, rect, view, hover);
         let Some(set) = &self.draft else {
             return;

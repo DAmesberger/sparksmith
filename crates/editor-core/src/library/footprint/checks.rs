@@ -497,8 +497,60 @@ impl FootprintDefinition {
                 containment_findings(id, pad, out);
             }
         }
+        self.overlap_findings(id, out);
         graphic_findings(self, id, out);
         source_findings(self, id, out);
+    }
+
+    /// Copper of pads landing different package terminals that overlaps
+    /// on a shared copper side (`footprint.pad_overlap`): the lands would
+    /// short the terminals on every board. Pads of one terminal may join
+    /// (a split land); mechanical pads land none and are not compared.
+    /// Lands that only meet along an edge are a deliberate join, the way
+    /// a land pattern draws the comb of a package's internally joined
+    /// pins (a no-lead package's output pins and the lugs between them), so only
+    /// copper that reaches into the other land is flagged. At most 64
+    /// pairs are reported.
+    fn overlap_findings(&self, id: DefinitionId, out: &mut Vec<Finding>) {
+        let lands: Vec<_> = self
+            .pads
+            .iter()
+            .filter(|p| {
+                p.terminal.is_some()
+                    && p.kind != PadKind::NonPlatedHole
+                    && p.shape.finite()
+                    && size_valid(&p.shape.extent())
+            })
+            .filter_map(|p| {
+                let ring = p.outline(CHECK_CHORD_MM * 10.0);
+                let bounds = crate::geometry::Bounds::of(ring.iter().copied())?;
+                Some((p, inset(&ring, &bounds), bounds))
+            })
+            .collect();
+        let mut reported = 0usize;
+        for (i, (a, ra, ba)) in lands.iter().enumerate() {
+            for (b, rb, bb) in lands.iter().skip(i + 1) {
+                if reported >= 64 {
+                    return;
+                }
+                let shared = a.kind.through_hole() || b.kind.through_hole() || a.side == b.side;
+                if a.terminal == b.terminal || !shared || !ba.inflated(1e-6).intersects(bb) {
+                    continue;
+                }
+                if ring_gap(ra, rb) <= 0.0 {
+                    reported += 1;
+                    out.push(issue(
+                        FindingCode::FootprintPadOverlap,
+                        format!(
+                            "Pads {} and {} overlap but land different terminals; their copper would short them.",
+                            pad_label(a),
+                            pad_label(b)
+                        ),
+                        vec![object(id, a.id.0), object(id, b.id.0)],
+                    ));
+                }
+            }
+        }
     }
 
     /// [`Self::lint_with`] under the default profile, for a footprint
@@ -775,6 +827,26 @@ impl FootprintDefinition {
     }
 }
 
+/// `ring` drawn in towards its bounds' centre by about 0.1 µm, so lands
+/// that only meet along an edge are apart and lands whose copper reaches
+/// into each other still overlap.
+fn inset(
+    ring: &[crate::geometry::Point],
+    bounds: &crate::geometry::Bounds,
+) -> Vec<crate::geometry::Point> {
+    const INSET_MM: f64 = 1e-4;
+    let c = bounds.center();
+    let size = bounds.size();
+    let reach = size[0].max(size[1]) / 2.0;
+    if reach.is_nan() || reach <= INSET_MM {
+        return ring.to_vec();
+    }
+    let k = 1.0 - INSET_MM / reach;
+    ring.iter()
+        .map(|p| [c[0] + (p[0] - c[0]) * k, c[1] + (p[1] - c[1]) * k])
+        .collect()
+}
+
 #[cfg(test)]
 mod rules_tests {
     use super::*;
@@ -827,6 +899,56 @@ mod rules_tests {
             .filter(|x| x.code == code)
             .map(|x| x.message)
             .collect()
+    }
+
+    fn local_codes(f: &FootprintDefinition) -> Vec<String> {
+        let mut out = Vec::new();
+        f.local_findings(DefinitionId(1), &mut out);
+        out.into_iter()
+            .filter(|x| x.code == "footprint.pad_overlap")
+            .map(|x| x.message)
+            .collect()
+    }
+
+    /// Beta.2 QA BUG-S5-04: pads 4 and 5 dragged onto each other in the
+    /// footprint editor, landing different terminals, were not flagged
+    /// (the mask-web lint treats touching copper as one land).
+    #[test]
+    fn overlapping_pads_of_different_terminals_are_an_error() {
+        let apart = footprint();
+        assert!(local_codes(&apart).is_empty());
+        let mut over = apart.clone();
+        over.pads[1].position = pt([0.3, 0.0]);
+        assert_eq!(
+            local_codes(&over),
+            vec![
+                "Pads 1 and 2 overlap but land different terminals; their copper would short them."
+                    .to_string()
+            ]
+        );
+        assert!(
+            FindingCode::FootprintPadOverlap.blocks().is_some(),
+            "a short blocks publishing"
+        );
+        // Lands that only meet along an edge are a deliberate join (the
+        // comb of internally joined pins); a hair further in shorts.
+        let mut touching = apart.clone();
+        touching.pads[1].position = pt([0.5, 0.0]);
+        assert!(local_codes(&touching).is_empty());
+        touching.pads[1].position = pt([0.499, 0.0]);
+        assert_eq!(local_codes(&touching).len(), 1);
+        // A split land of one terminal is fine.
+        let mut split = over.clone();
+        split.pads[1].terminal = Some(PackageTerminalId(1));
+        assert!(local_codes(&split).is_empty());
+        // Opposite copper sides never touch.
+        let mut sides = over.clone();
+        sides.pads[1].side = PadSide::Bottom;
+        assert!(local_codes(&sides).is_empty());
+        // A mechanical pad lands no terminal and is not compared.
+        let mut mechanical = over;
+        mechanical.pads[1].terminal = None;
+        assert!(local_codes(&mechanical).is_empty());
     }
 
     #[test]

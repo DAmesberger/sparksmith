@@ -484,6 +484,9 @@ pub enum AppCommand {
     CompareProjects,
     /// Open the opt-in anonymized stuck-route reproducer modal (`pcb.report-stuck-route`).
     ReportStuckRoute,
+    /// Check every placed body and every footprint's package leads against
+    /// their pads, and report (`project.check-bodies`).
+    CheckBodies,
     Export,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
@@ -691,6 +694,7 @@ impl Command {
                 A::Save | A::SaveAs | A::SaveAsFolder | A::ShareZip => "entry/project.save",
                 A::ProjectSync | A::CompareProjects => "guide/project-sync",
                 A::ReportStuckRoute => "entry/layout.autoroute",
+                A::CheckBodies => "panel/issues",
                 A::Export => "entry/project.export_native",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
                 A::ExportFirmware => "entry/firmware.export",
@@ -1465,6 +1469,9 @@ fn defaults() -> Vec<Command> {
         )
         .icon("export")
         .keywords("stuck route reproducer anonymized telemetry diagnostics autoroute"),
+        app("project.check-bodies", "Check bodies", A::CheckBodies)
+            .icon("component")
+            .keywords("check bodies leads pads 3d model lead fit off land pin 1 footprint package"),
         app("file.export", "Export to Solidcraft…", A::Export)
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")

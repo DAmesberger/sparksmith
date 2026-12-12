@@ -1157,11 +1157,7 @@ impl Surface {
     /// column's width, so the card never grows wider than the column.
     fn toolbar(&mut self, ui: &mut Ui, workspace: Workspace) {
         let t = Tokens::get();
-        let scopes = [
-            (Scope::Workspace, format!("{} only", workspace.label())),
-            (Scope::All, "Whole project".to_owned()),
-            (Scope::Selection, "Selection".to_owned()),
-        ];
+        let scopes = scope_labels(workspace);
         let filters = [
             (None, "Every kind".to_owned()),
             (Some(Severity::Error), "Errors".to_owned()),
@@ -1807,6 +1803,26 @@ impl IssueSource for Listed<'_> {
             objects: self.names.rows.get(i).map_or(&[], Vec::as_slice),
         }
     }
+}
+
+/// The Issues scope dropdown's choices in `workspace`. In the Component
+/// workspace the area scope holds every component of the project, and the
+/// selection scope is the open component (its definitions, [`selection`]),
+/// so they say so (Beta.2 QA BUG-S5-13: "Component only" listed other
+/// components' issues).
+pub fn scope_labels(workspace: Workspace) -> [(Scope, String); 3] {
+    let (area, selection) = match workspace {
+        Workspace::Part => ("All components".to_owned(), "This component".to_owned()),
+        Workspace::Schematic | Workspace::Pcb => (
+            format!("{} only", workspace.label()),
+            "Selection".to_owned(),
+        ),
+    };
+    [
+        (Scope::Workspace, area),
+        (Scope::All, "Whole project".to_owned()),
+        (Scope::Selection, selection),
+    ]
 }
 
 /// The objects of the Component or Schematic editor's selection, for the

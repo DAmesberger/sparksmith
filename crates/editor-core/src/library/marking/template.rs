@@ -477,10 +477,9 @@ fn one(piece: &Piece, inputs: &MarkingInputs, out: &mut String) -> Result<(), Mi
             return Err(last);
         }
         Piece::Field(id, format) => {
-            let (text, si) = inputs
-                .fields
-                .get(id)
-                .ok_or_else(|| Missing::Value(format!("field {id} has no value")))?;
+            let (text, si) = inputs.fields.get(id).ok_or_else(|| {
+                Missing::Value(format!("{} has no value", inputs.field_label(*id)))
+            })?;
             match format {
                 None => out.push_str(text),
                 Some(Format::Number { exponent }) => {

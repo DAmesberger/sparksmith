@@ -1480,6 +1480,36 @@ pub fn author_electrolytic(vent: bool) -> Vec<u8> {
             "0.6 * can_diameter",
         ],
     );
+    // The can's side as a marking cylinder (Beta.2 QA BUG-S5-11): above
+    // the seal bead's groove up to the rim's round, angle 0 facing +x.
+    params(
+        &mut s,
+        &[
+            (
+                "marking_sleeve_r",
+                "can_diameter / 2",
+                "mm",
+                "marking-sleeve radius (the can's)",
+            ),
+            (
+                "marking_sleeve_from",
+                "base_height + bead_height + bead_depth",
+                "mm",
+                "marking-sleeve start above the seating plane (above the seal bead)",
+            ),
+            (
+                "marking_sleeve_l",
+                "height - base_height - bead_height - bead_depth - rim_round",
+                "mm",
+                "marking-sleeve length along the can, up to the rim's round",
+            ),
+        ],
+    );
+    run(
+        &mut s,
+        "construct.axis.two_points",
+        json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 1]}, "name": "marking-sleeve"}),
+    );
     finish(&mut s)
 }
 

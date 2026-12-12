@@ -977,3 +977,123 @@ fn issues_locate_their_objects_on_the_component_tabs() -> Result<(), Box<dyn std
     assert!(!editor.locate_model(&elsewhere));
     Ok(())
 }
+
+fn committed_footprint(
+    engine: &Engine,
+    editor: &PartEditor,
+) -> Option<sparksmith_core::library::FootprintDefinition> {
+    let id = editor.draft.as_ref()?.ids.footprint;
+    match &engine.drafts().get(id)?.definition {
+        sparksmith_core::library::Definition::Footprint(f) => Some(f.clone()),
+        _ => None,
+    }
+}
+
+/// Beta.2 QA BUG-S5-05: an explicit footprint had no way to draw or edit
+/// its courtyard, silkscreen or assembly drawing, and those layers could
+/// not be chosen. The Draw group draws a rectangle on the chosen layer,
+/// picks a drawing, moves it to another layer and removes it, each change
+/// committed once through `library.edit`.
+#[test]
+fn an_explicit_footprint_draws_and_edits_courtyard_silk_and_assembly()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sparksmith_core::library::graphics::{DrawingLayer, Item};
+    let ctx = egui::Context::default();
+    let mut engine = Engine::demo()?;
+    let mut editor = footprint_editor(&ctx, &engine)?;
+    assert!(
+        editor
+            .draft
+            .as_ref()
+            .is_some_and(|s| s.footprint.source.is_none()),
+        "the demo footprint is explicit"
+    );
+    let tools: Vec<(&str, bool)> = editor
+        .ribbon(&engine)
+        .groups
+        .iter()
+        .filter(|g| g.label == "Draw")
+        .flat_map(|g| g.tools.iter().map(|t| (t.id, t.enabled)))
+        .collect();
+    for id in [
+        "fp-draw-line",
+        "fp-draw-rect",
+        "fp-draw-on-silk",
+        "fp-draw-on-courtyard",
+        "fp-draw-on-assembly",
+    ] {
+        assert!(tools.contains(&(id, true)), "{id} in {tools:?}");
+    }
+    assert!(tools.contains(&("fp-draw-remove", false)), "{tools:?}");
+    let before = editor
+        .draft
+        .as_ref()
+        .map(|s| s.footprint.graphics.len())
+        .unwrap_or_default();
+    // A courtyard rectangle from two clicks, well outside the lands.
+    editor.on_tool("fp-draw-on-courtyard", &engine);
+    editor.on_tool("fp-draw-rect", &engine);
+    let at = |e: &PartEditor, p: Point| footprint_canvas::screen(e, CANVAS, p).ok_or("not fitted");
+    let lands = pads(&editor)
+        .iter()
+        .map(|p| p.bounds())
+        .reduce(|a, b| a.union(b))
+        .ok_or("pads")?;
+    let grid = engine.drafts().grid.footprint_mm();
+    let out = |v: f64, by: f64| ((v + by) / grid).round() * grid;
+    let (a, b) = (
+        [out(lands.min[0], -0.5), out(lands.min[1], -0.5)],
+        [out(lands.max[0], 0.5), out(lands.max[1], 0.5)],
+    );
+    let (pa, pb) = (at(&editor, a)?, at(&editor, b)?);
+    click(&mut editor, &engine, &ctx, pa);
+    click(&mut editor, &engine, &ctx, pb);
+    let graphics = editor
+        .draft
+        .as_ref()
+        .map(|s| s.footprint.graphics.clone())
+        .unwrap_or_default();
+    assert_eq!(graphics.len(), before + 1, "{graphics:?}");
+    let drawn = graphics.last().ok_or("drawn")?;
+    assert_eq!(drawn.layer, DrawingLayer::Courtyard);
+    let Item::Shape { shape, .. } = &drawn.item else {
+        return Err("a shape".into());
+    };
+    assert!(shape.to_mm().is_closed(), "a courtyard is closed");
+    let bounds = shape.to_mm().bounds(0.0);
+    assert!(
+        (bounds.size()[0] - (b[0] - a[0])).abs() < 1e-6,
+        "{bounds:?}"
+    );
+    assert!(commit(&mut editor, &mut engine, &ctx)?);
+    let stored = committed_footprint(&engine, &editor).ok_or("stored")?;
+    assert!(
+        stored
+            .graphics
+            .iter()
+            .any(|g| g.id == drawn.id && g.layer == DrawingLayer::Courtyard)
+    );
+    // Pick it by its edge with no tool armed, move it to the silkscreen.
+    editor.on_tool("fp-draw-rect", &engine);
+    assert_eq!(editor.footprint_draw.tool, None, "a second press disarms");
+    editor.footprint_draw.selected = None;
+    let edge = at(&editor, [(a[0] + b[0]) / 2.0, b[1]])?;
+    click(&mut editor, &engine, &ctx, edge);
+    assert_eq!(editor.footprint_draw.selected, Some(drawn.id));
+    editor.on_tool("fp-draw-on-silk", &engine);
+    assert!(commit(&mut editor, &mut engine, &ctx)?);
+    let stored = committed_footprint(&engine, &editor).ok_or("stored")?;
+    assert!(
+        stored
+            .graphics
+            .iter()
+            .any(|g| g.id == drawn.id && g.layer == DrawingLayer::Silkscreen)
+    );
+    // Remove drawing takes it out.
+    editor.on_tool("fp-draw-remove", &engine);
+    assert!(commit(&mut editor, &mut engine, &ctx)?);
+    let stored = committed_footprint(&engine, &editor).ok_or("stored")?;
+    assert!(stored.graphics.iter().all(|g| g.id != drawn.id));
+    assert_eq!(stored.graphics.len(), before);
+    Ok(())
+}

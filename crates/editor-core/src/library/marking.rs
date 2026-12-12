@@ -590,6 +590,9 @@ pub struct MarkingInputs {
     /// Field values by field lineage, as typed text and (for quantities)
     /// the SI value.
     pub fields: BTreeMap<DefinitionId, (String, Option<f64>)>,
+    /// Field names by field lineage, so a message names a field as the
+    /// user sees it (‘Capacitance’), never by its internal id.
+    pub field_names: BTreeMap<DefinitionId, String>,
     pub vars: BTreeMap<String, String>,
     /// The spec's code table ([`MarkingSpec::codes`]); the layout fills it
     /// from the spec it lays out.
@@ -603,6 +606,17 @@ pub struct MarkingInputs {
     /// marking surface; defaults to `[-1.0, -1.0]` (`-x, -y`, matching
     /// JEDEC/IPC leaded packages such as SOT-23, SOIC, QFP, QFN, DIP).
     pub pin1_corner: Option<[f64; 2]>,
+}
+
+impl MarkingInputs {
+    /// A field as a message names it: `field ‘Capacitance’`, or `a field
+    /// this component no longer lists` when its name is unknown.
+    pub fn field_label(&self, id: DefinitionId) -> String {
+        match self.field_names.get(&id) {
+            Some(name) if !name.trim().is_empty() => format!("field ‘{name}’"),
+            _ => "a field this component no longer lists".into(),
+        }
+    }
 }
 
 /// The spec that applies: instance `replace`, then Part, then component.

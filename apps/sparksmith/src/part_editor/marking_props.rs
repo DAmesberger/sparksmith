@@ -339,6 +339,9 @@ fn preview_inputs(
         let Some(view) = library.field_view(selection.field) else {
             continue;
         };
+        inputs
+            .field_names
+            .insert(selection.field.id, view.field.meta.name.clone());
         let Some(value) = selection
             .default
             .as_ref()
@@ -677,7 +680,7 @@ fn item_rows(ui: &mut Ui, item: &mut MarkingItem, fields: &[(FieldRef, String)])
             let missing = text.trim().is_empty();
             let response = kit::row(ui, "Licence", |ui| {
                 ui.spacing_mut().text_edit_width = ui.available_width().max(0.0);
-                kit::text_field(ui, "artwork-licence", &mut text, "CC0-1.0", false)
+                kit::text_field(ui, "artwork-licence", &mut text, LICENCE_HINT, false)
                     .on_hover_text("The artwork's licence: an SPDX id or the owner's terms")
             });
             if response.changed() && text.len() <= sparksmith_core::MAX_LABEL {
@@ -691,6 +694,11 @@ fn item_rows(ui: &mut Ui, item: &mut MarkingItem, fields: &[(FieldRef, String)])
         }
     }
 }
+
+/// The empty Licence field's prompt: plainly a request, never a value a
+/// reader could take for a stated licence (Beta.2 QA BUG-S5-15: "CC0-1.0"
+/// greyed in the field read as pre-filled).
+const LICENCE_HINT: &str = "Required: SPDX id or terms";
 
 /// The rows editing `spec`: items, then finish, area and smallest height.
 /// Whether it changed.
@@ -1376,6 +1384,10 @@ mod tests {
                 .any(|t| t == "State the artwork's licence before publishing"),
             "{shown:?}"
         );
+        // Beta.2 QA BUG-S5-15: the empty field prompts for a licence; it
+        // never shows one that reads as already stated.
+        assert!(shown.iter().any(|t| t == LICENCE_HINT), "{shown:?}");
+        assert!(shown.iter().all(|t| t != "CC0-1.0"), "{shown:?}");
         h.engine.undo()?;
         assert_eq!(h.engine.to_file(), before, "one undo step");
         Ok(())

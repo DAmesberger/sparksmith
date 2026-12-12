@@ -149,7 +149,13 @@ fn selection(
     engine: &Engine,
 ) -> Vec<ObjectRef> {
     match workspace {
-        Workspace::Part => issues::selection(workspace, part.lineage(), None, None, vec![]),
+        // The open component: every one of its definitions, so a footprint
+        // or symbol finding is the component's too (Beta.2 QA BUG-S5-13).
+        Workspace::Part => part
+            .definitions()
+            .into_iter()
+            .map(|id| ObjectRef::Definition { id })
+            .collect(),
         Workspace::Schematic => schematic.selected_objects(engine),
         // Every selected object, a group's too, then the lit net apart.
         Workspace::Pcb => {

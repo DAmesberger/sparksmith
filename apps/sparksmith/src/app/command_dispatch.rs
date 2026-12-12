@@ -388,6 +388,7 @@ impl App {
             AppCommand::SelectAll => self.schematic.select_all(&self.engine),
             AppCommand::ToggleBrowser => self.toggle_browser(),
             AppCommand::ToggleIssues => self.issues.toggle(),
+            AppCommand::CheckBodies => self.check_bodies(),
             AppCommand::ToggleParts => self.parts_band = !self.parts_band,
             AppCommand::Messages => self.messages_open = true,
             AppCommand::Settings => self.settings_window.toggle(),
@@ -420,6 +421,21 @@ impl App {
                 self.files.request(file_ui::Action::Close)
             }
         }
+    }
+
+    /// Check bodies (Beta.2 QA BUG-S5-12): every placed body against its
+    /// pads and every footprint against its package's leads, by the one
+    /// lead-on-land rule (`layout::bodies::check`). Reads only; the result
+    /// goes to a toast and Messages, and Issues opens on its findings.
+    pub(super) fn check_bodies(&mut self) {
+        let check = sparksmith_core::layout::bodies::check(self.engine.project());
+        let level = if check.clean() {
+            Level::Ok
+        } else {
+            Level::Warning
+        };
+        self.say(level, check.summary());
+        self.issues.open();
     }
 
     /// Switch the PCB 3D view's look, opening the 3D view if needed: a view

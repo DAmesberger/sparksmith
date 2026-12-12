@@ -179,12 +179,13 @@ impl PartEditor {
                         && let Some((leads, pads)) =
                             package_fit::spacing_mismatch(pairs, FIT_TOLERANCE_MM)
                     {
-                        kit::warning_row(
-                            ui,
-                            &format!(
-                                "Lead spacing {leads:.2} mm vs pad spacing {pads:.2} mm: placement cannot close this. Change the body, or use Lands from body."
-                            ),
-                        );
+                        let on_lands = leads_on_lands(&package, &footprint);
+                        let text = spacing_note(leads, pads, on_lands);
+                        if on_lands {
+                            kit::note(ui, &text);
+                        } else {
+                            kit::warning_row(ui, &text);
+                        }
                     }
                     let unchanged = fit.placement == package.placement;
                     kit::actions(ui, |ui| {
@@ -203,6 +204,35 @@ impl PartEditor {
         // Placement checks (leads off their lands, body below the board)
         // are footprint findings: they show in Issues, not here.
         operation
+    }
+}
+
+/// Whether every stored lead contact of `package`, as placed, sits on its
+/// land by the one lead-on-land rule (`package_fit::land_miss`, the rule
+/// behind `package.lead_off_land`).
+fn leads_on_lands(
+    package: &sparksmith_core::library::PackageDefinition,
+    footprint: &sparksmith_core::library::FootprintDefinition,
+) -> bool {
+    package_fit::lead_states(package, footprint, &package.placement)
+        .iter()
+        .all(|lead| lead.miss_mm.is_none_or(|miss| miss <= 1e-9))
+}
+
+/// The Fit panel's note on a lead/pad spacing residual. With every lead on
+/// its land the residual is the lands' own shape, such as a toe fillet
+/// past the lead's tip, so nothing is wrong and Issues raises nothing
+/// (Beta.2 QA BUG-S5-14); off its land, the body or the lands must change,
+/// and Issues names the leads (`package.lead_off_land`).
+fn spacing_note(leads: f64, pads: f64, on_lands: bool) -> String {
+    if on_lands {
+        format!(
+            "Lead spacing {leads:.2} mm vs pad spacing {pads:.2} mm: every lead is on its land, the lands extend past the leads (as for a solder fillet), so the residual needs no change."
+        )
+    } else {
+        format!(
+            "Lead spacing {leads:.2} mm vs pad spacing {pads:.2} mm: placement cannot close this. Change the body, or use Lands from body."
+        )
     }
 }
 
@@ -249,5 +279,19 @@ mod tests {
             ),
             "Cannot fit: a Generic package has no typed lead contacts; pass lead pairs."
         );
+    }
+
+    /// Beta.2 QA BUG-S5-14: the 1.27 mm board-to-board strip's tails sit on
+    /// their lands, short of the lands' centres (the lands run 0.53 mm past
+    /// the tail tips for the toe fillet, per the manufacturer's layout).
+    /// The panel no longer calls that a defect Issues failed to raise; a
+    /// lead off its land still reads as one.
+    #[test]
+    fn a_spacing_residual_is_a_defect_only_off_the_lands() {
+        let on = spacing_note(3.95, 4.26, true);
+        assert!(on.contains("every lead is on its land"), "{on}");
+        assert!(!on.contains("cannot close"), "{on}");
+        let off = spacing_note(3.95, 4.26, false);
+        assert!(off.contains("placement cannot close this"), "{off}");
     }
 }

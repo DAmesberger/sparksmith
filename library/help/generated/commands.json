@@ -4049,6 +4049,34 @@
     ]
   },
   {
+    "id": "command/project.check-bodies",
+    "title": "Check bodies",
+    "summary": "Check bodies from any workspace.",
+    "since": "0.1.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "panel/issues"
+    },
+    "keywords": [
+      "check",
+      "bodies",
+      "leads",
+      "pads",
+      "3d",
+      "model",
+      "lead",
+      "fit",
+      "off",
+      "land",
+      "pin",
+      "1",
+      "footprint",
+      "package"
+    ]
+  },
+  {
     "id": "command/project.compare",
     "title": "Compare / Hardware Diff…",
     "summary": "Compare / Hardware Diff from any workspace.",
