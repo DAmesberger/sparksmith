@@ -143,6 +143,38 @@ pub fn terminals_without_contacts(generation: &v1::Generation) -> Vec<&str> {
     missing
 }
 
+/// Each lead contact of `generation` that lies off every land of its
+/// terminal (the land's box, [`crate::land::pad_box`], grown by
+/// `tolerance_nm`), in words: the native form of the board check's
+/// `board.body_off_pads` rule, for a generator's own tests. A part without
+/// a body has no leads.
+pub fn leads_off_their_lands(generation: &v1::Generation, tolerance_nm: i64) -> Vec<String> {
+    if matches!(generation.model, Some(v1::Model::NoBody)) {
+        return Vec::new();
+    }
+    let mut off = Vec::new();
+    for lead in &generation.package.geometry.leads {
+        let [x, y, _] = lead.contact;
+        let on = generation
+            .footprint
+            .pads
+            .iter()
+            .filter(|p| p.terminal == lead.key)
+            .map(crate::land::pad_box)
+            .any(|b| {
+                (b.min[0] - tolerance_nm..=b.max[0] + tolerance_nm).contains(&x)
+                    && (b.min[1] - tolerance_nm..=b.max[1] + tolerance_nm).contains(&y)
+            });
+        if !on {
+            off.push(format!(
+                "lead {} at ({x}, {y}) nm is off every land of its terminal",
+                lead.key
+            ));
+        }
+    }
+    off
+}
+
 /// The native side of the module parity check
 /// ([`sparksmith_generator_abi::parity`]): `golden.json` also keeps
 /// `outputs`, the digest of the generator's description and its reply to
@@ -157,13 +189,14 @@ pub mod parity {
     use alloc::format;
     use alloc::string::String;
     use sparksmith_generator_abi::codec;
-    use sparksmith_generator_abi::parity::{Outputs, cases};
+    use sparksmith_generator_abi::parity::{Outputs, cases, derive_cases};
     use sparksmith_generator_abi::v1::{self, ErrorBody};
 
     /// The record of `G` run natively: the description as
     /// `sparksmith_describe` returns it and the reply to each
     /// [`cases`] request as `sparksmith_invoke` returns it (status byte,
-    /// then the part or the errors).
+    /// then the part or the errors), then the reply to each
+    /// [`derive_cases`] request.
     pub fn outputs<G: Generator>() -> Result<Outputs, String> {
         let description = crate::described::<G>();
         let bytes = codec::encode(&description).map_err(|e| format!("describe: {e}"))?;
@@ -175,6 +208,11 @@ pub mod parity {
             };
             let body = body.map_err(|e| format!("{}: {e}", case.name))?;
             out.reply(&case.name, status, &body);
+        }
+        for (name, invoke) in derive_cases(&description) {
+            let body = codec::encode(&crate::derive::<G>(&invoke.params))
+                .map_err(|e| format!("{name}: {e}"))?;
+            out.reply(&name, v1::STATUS_OK, &body);
         }
         Ok(out)
     }

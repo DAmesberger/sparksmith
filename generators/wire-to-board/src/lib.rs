@@ -29,6 +29,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Lead, Opening, Package, PackageGeometry, Pad,
@@ -47,6 +48,10 @@ const VERSION: u32 = 5;
 
 /// Most contacts in the row.
 const MAX_PINS: i64 = 20;
+
+/// The pitches a form offers at once: the 1.0 and 2.0 mm of the presets
+/// and the 1.25, 1.5 and 2.5 mm of other wire-to-board series.
+const PITCHES_NM: [i64; 5] = [1_000_000, 1_250_000, 1_500_000, 2_000_000, 2_500_000];
 
 /// The polarising grooves in the cavity's floor (side entry) or rear wall
 /// (top entry): this wide, at most 0.4 of the pitch, and half the wall
@@ -83,7 +88,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -102,7 +107,7 @@ fn pick(key: &str, label: &str, choices: Vec<Choice>, default: &str, group: &str
         ty: ParamType::Enum { choices },
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -124,12 +129,13 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ty: ParamType::Count {
                 min: 2,
                 max: MAX_PINS,
+                step: None,
             },
             default: ParamValue::Int(4),
             group: Some("pins".into()),
-            context: None,
+            ..Param::BLANK
         },
-        length("pitch", "Pitch", 500 * UM, 5 * MM, MM, "pins"),
+        length("pitch", "Pitch", 500 * UM, 5 * MM, MM, "pins").quick_lengths_nm(&PITCHES_NM),
         pick(
             "entry",
             "Entry",
@@ -158,7 +164,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             6 * MM,
             "shroud",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pins", "pitch", "entry"]),
         length(
             "body_depth",
             "Shroud depth (across the pins)",
@@ -166,7 +174,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             4_250_000,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "body_height",
             "Height above the seating plane",
@@ -174,8 +183,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             2_900_000,
             "shroud",
-        ),
-        length("standoff", "Standoff", 0, MM, 50_000, "shroud"),
+        )
+        .advanced(),
+        length("standoff", "Standoff", 0, MM, 50_000, "shroud").advanced(),
         length(
             "front",
             "Signal lands' centre to the shroud face away from the tails",
@@ -183,7 +193,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             4_575_000,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "cavity_width",
             "Mating cavity width",
@@ -191,7 +202,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             5_100_000,
             "shroud",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pins", "pitch"]),
         length(
             "cavity_height",
             "Mating cavity height (side entry) or depth across the pins (top entry)",
@@ -199,7 +212,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             2_350_000,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "cavity_depth",
             "Mating cavity depth from the mating face",
@@ -207,7 +221,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             3_500_000,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "floor",
             "Wall under the cavity",
@@ -215,7 +230,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             300_000,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "latch_width",
             "Latch window width",
@@ -223,7 +239,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             3 * MM,
             "shroud",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pins", "pitch"]),
         length(
             "latch_length",
             "Latch window length from the mating face",
@@ -231,7 +249,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             MM,
             "shroud",
-        ),
+        )
+        .advanced(),
         length(
             "lead_width",
             "Contact width",
@@ -239,7 +258,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3 * MM,
             300_000,
             "contacts",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch"]),
         length(
             "lead_thickness",
             "Contact thickness",
@@ -247,7 +268,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2 * MM,
             150_000,
             "contacts",
-        ),
+        )
+        .advanced(),
         length(
             "lead_reach",
             "Tail tips past the shroud's rear",
@@ -255,7 +277,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             700_000,
             "contacts",
-        ),
+        )
+        .advanced(),
         length(
             "post_length",
             "Contact length in the cavity",
@@ -263,7 +286,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             2 * MM,
             "contacts",
-        ),
+        )
+        .advanced(),
         length(
             "land_width",
             "Signal land width",
@@ -271,7 +295,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             600_000,
             "lands",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch"]),
         length(
             "land_length",
             "Signal land length",
@@ -279,7 +305,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             1_550_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "tab_land_width",
             "Tab land width (along the pins)",
@@ -287,7 +314,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             1_200_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "tab_land_length",
             "Tab land length (across the pins)",
@@ -295,7 +323,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             1_800_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "tab_land_gap",
             "Outer pin's centre to the tab land's inner edge",
@@ -303,7 +332,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             700_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "tab_land_offset",
             "Signal lands' centre to the tab lands' centre (towards the front)",
@@ -311,7 +341,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             3_875_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "tab_thickness",
             "Tab sheet thickness",
@@ -319,7 +350,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             MM,
             150_000,
             "tabs",
-        ),
+        )
+        .advanced(),
         length(
             "tab_height",
             "Tab height",
@@ -327,7 +359,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             2 * MM,
             "tabs",
-        ),
+        )
+        .advanced(),
     ];
     let rules = vec![
         Rule {
@@ -1096,6 +1129,131 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     })
 }
 
+/// A series' shroud past its contact row, as its presets give it at every
+/// number of contacts: its pitch, the entry it is for (any when `None`),
+/// the cavity's and the shroud's ends past the outer contacts' centres
+/// (`(cavity width − (pins − 1) × pitch) / 2`, and the same for the
+/// shroud) and the latch window's width (`None`: the row's,
+/// `(pins − 1) × pitch`).
+struct Series {
+    pitch: i64,
+    entry: Option<&'static str>,
+    cavity_end: i64,
+    body_end: i64,
+    latch: Option<i64>,
+}
+
+/// The presets' series: JST SH (1.0 mm, cavity 2.1 mm and shroud 3.0 mm
+/// longer than the row, the latch as wide as it) and JST PH (2.0 mm,
+/// cavity 4.0 mm and shroud 5.9 mm side entry or 5.95 mm top entry longer,
+/// the latch 1.6 mm).
+const SERIES: [Series; 3] = [
+    Series {
+        pitch: 1_000_000,
+        entry: None,
+        cavity_end: 1_050_000,
+        body_end: 1_500_000,
+        latch: None,
+    },
+    Series {
+        pitch: 2_000_000,
+        entry: Some("side"),
+        cavity_end: 2_000_000,
+        body_end: 2_950_000,
+        latch: Some(1_600_000),
+    },
+    Series {
+        pitch: 2_000_000,
+        entry: Some("top"),
+        cavity_end: 2_000_000,
+        body_end: 2_975_000,
+        latch: Some(1_600_000),
+    },
+];
+
+/// How far a suggested cavity end keeps inside the tabs, and a suggested
+/// shroud end outside them.
+const TAB_CLEARANCE_NM: i64 = 50_000;
+
+/// The largest value [`derive_params`] reads; a larger one (out of every
+/// range here) suggests nothing that depends on it, so no product below
+/// can overflow.
+const READ_LIMIT_NM: i64 = 100 * MM;
+
+/// `v × num / den` to the nearest nanometre, 0 when it cannot be had.
+fn share(v: i64, num: i64, den: i64) -> i64 {
+    div_round(v.saturating_mul(num), den).unwrap_or(0)
+}
+
+/// The values that follow the contacts, the pitch and the entry, so that a
+/// header changed by any of them still passes [`dims`]' checks. Read
+/// defensively: a value missing or out of range suggests nothing that
+/// depends on it. With `row = (pins − 1) × pitch`:
+///
+/// - `lead_width` and `land_width`, when not under the pitch: SH's 0.3
+///   and 0.6 mm per 1.0 mm of pitch.
+/// - `cavity_width = row + 2 × cavity end` and `body_length = row + 2 ×
+///   shroud end`, the ends those of the [`SERIES`] of this pitch (and
+///   entry), at another pitch SH's in proportion (1.05 and 1.5 pitches);
+///   then the cavity end kept [`TAB_CLEARANCE_NM`] inside each tab and the
+///   shroud end as far outside it, so the tabs stand in the end walls
+///   wherever the tab lands sit (they follow the outer contacts).
+/// - `latch_width`: the series' (the row's at SH), at another pitch the
+///   current one kept under `cavity width − pitch`.
+fn derive_params(params: &v1::Params) -> v1::Params {
+    let mut out = v1::Params::new();
+    let int = |key: &str| ux::int(params, key).filter(|v| (1..=READ_LIMIT_NM).contains(v));
+    let (Some(pins), Some(pitch)) = (int("pins"), int("pitch")) else {
+        return out;
+    };
+    let pins = ux::clamp(pins, 2, MAX_PINS);
+    let mut set = |key: &str, v: i64| {
+        out.insert(key.into(), ParamValue::Int(v));
+    };
+    let mut lead_width = int("lead_width").unwrap_or(0);
+    if lead_width >= pitch {
+        lead_width = share(pitch, 3, 10);
+        set("lead_width", lead_width);
+    }
+    if int("land_width").is_some_and(|w| w >= pitch) {
+        set("land_width", share(pitch, 3, 5));
+    }
+    let entry = ux::text(params, "entry");
+    let series = SERIES
+        .iter()
+        .find(|s| s.pitch == pitch && s.entry.is_none_or(|e| Some(e) == entry));
+    let (cavity_end, body_end) = series.map_or((share(pitch, 21, 20), share(pitch, 3, 2)), |s| {
+        (s.cavity_end, s.body_end)
+    });
+    let row = (pins - 1) * pitch;
+    let (Some(gap), Some(tab_land), Some(tab)) = (
+        ux::int(params, "tab_land_gap").filter(|v| (0..=READ_LIMIT_NM).contains(v)),
+        int("tab_land_width"),
+        int("tab_thickness"),
+    ) else {
+        return out;
+    };
+    // The tab's faces past the outer contact, as `Dims::tab_x` places it.
+    let tab_in = gap + half(tab_land) - half(tab);
+    let tab_out = gap + half(tab_land) + half(tab);
+    let cavity_end = cavity_end
+        .max(half(lead_width) + TAB_CLEARANCE_NM)
+        .min(tab_in - TAB_CLEARANCE_NM);
+    let body_end = body_end.max(tab_out + TAB_CLEARANCE_NM);
+    let cavity_width = row + 2 * cavity_end;
+    set("cavity_width", cavity_width);
+    set("body_length", row + 2 * body_end);
+    let latch = match series.map(|s| s.latch) {
+        Some(Some(latch)) => Some(latch),
+        Some(None) => Some(row),
+        None => int("latch_width").map(|w| w.min(cavity_width - pitch)),
+    };
+    if let Some(latch) = latch {
+        set("latch_width", latch);
+    }
+    out
+}
+
 impl Generator for WireToBoard {
     fn describe() -> Description {
         description()
@@ -1103,6 +1261,10 @@ impl Generator for WireToBoard {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    fn derive_params(params: &v1::Params) -> v1::Params {
+        derive_params(params)
     }
 }
 

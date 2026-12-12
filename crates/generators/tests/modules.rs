@@ -161,6 +161,13 @@ fn module_outputs_match_the_native_build() -> TestResult {
                 .map_err(|f| format!("{}: {}: {f}", golden.name, case.name))?;
             outputs.reply(&case.name, raw.status, &raw.body);
         }
+        for (name, invoke) in parity::derive_cases(&description) {
+            let request = codec::encode(&invoke).map_err(|e| e.to_string())?;
+            let raw = loaded
+                .invoke_raw(&request)
+                .map_err(|f| format!("{}: {name}: {f}", golden.name))?;
+            outputs.reply(&name, raw.status, &raw.body);
+        }
         if outputs.digest() != golden.outputs {
             problems.push(format!(
                 "{}: the module's outputs digest {}, golden.json has {}; by entry:\n  {}",

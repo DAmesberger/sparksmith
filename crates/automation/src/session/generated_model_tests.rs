@@ -901,3 +901,158 @@ fn tabbed_marking_pin1_dot_sits_over_pad_1_not_opposite_y_corner() -> TestResult
     }
     Ok(())
 }
+
+/// Parametric stress of the derived dimensions (`derive-params`): each
+/// multi-pin family's preset with its primary values changed and the
+/// module's suggestions taken (nothing set by hand, as the form does) makes
+/// a part whose every lead lands its pad when placed on either side at
+/// every quarter turn, as `check-bodies` checks it: no lead off its pad,
+/// none missing its land by more than 0.05 mm, pin 1 agreeing.
+#[test]
+fn derived_dimensions_make_valid_parts_as_primary_values_change() -> TestResult {
+    use super::generators::GeneratePartParams;
+    use rayon::prelude::*;
+    use sparksmith_core::layout::bodies::{PinOne, placed_body};
+    use sparksmith_core::library::generated::GeneratorScope;
+    let context = sparksmith_core::library::standards::Context::fixture()?;
+    let mut cases: Vec<(&str, &str, Value)> = vec![
+        (
+            "header",
+            "header-2x5-2.54",
+            json!({"columns": 14, "pitch": 1_270_000}),
+        ),
+        (
+            "header",
+            "header-2x5-2.54",
+            json!({"rows": 1, "columns": 8}),
+        ),
+        (
+            "header",
+            "header-2x5-2.54",
+            json!({"style": "socket_smd_bottom"}),
+        ),
+        (
+            "header",
+            "header-2x5-2.54",
+            json!({"style": "socket_smd_bottom", "columns": 14, "pitch": 1_270_000}),
+        ),
+        (
+            "header",
+            "header-2x5-2.54",
+            json!({"style": "socket", "columns": 20, "pitch": 2_000_000}),
+        ),
+        (
+            "grid",
+            "grid-bga-64-0.8-8x8-7x7",
+            json!({"rows": 12, "columns": 12}),
+        ),
+        (
+            "grid",
+            "grid-bga-64-0.8-8x8-7x7",
+            json!({"rows": 12, "columns": 12, "pitch": 500_000, "row_pitch": 500_000}),
+        ),
+        ("tht", "tht-dip-8-300-mil", json!({"pins": 28})),
+        ("tht", "tht-dip-8-300-mil", json!({"pins": 16})),
+    ];
+    for leads in [5, 7, 10] {
+        cases.push((
+            "gull-wing",
+            "gull-wing-soic-8-3.9",
+            json!({ "leads": leads }),
+        ));
+        cases.push((
+            "gull-wing",
+            "gull-wing-tssop-8-4.4",
+            json!({ "leads": leads }),
+        ));
+    }
+    for terminals in [5, 6, 8] {
+        cases.push((
+            "no-lead",
+            "no-lead-qfn-16-3x3-0.5",
+            json!({ "terminals": terminals, "terminals_short": terminals }),
+        ));
+        cases.push((
+            "no-lead",
+            "no-lead-qfn-16-3x3-0.5",
+            json!({ "terminals": terminals, "terminals_short": terminals, "exposed_pad": false }),
+        ));
+    }
+    for pins in 2..=8 {
+        cases.push(("wire-to-board", "wtb-sh-side-2", json!({ "pins": pins })));
+        cases.push(("wire-to-board", "wtb-ph-side-2", json!({ "pins": pins })));
+        cases.push(("wire-to-board", "wtb-sh-top-2", json!({ "pins": pins })));
+    }
+    for positions in [10, 16, 24] {
+        cases.push((
+            "board-to-board",
+            "b2b-ftsh-10-01",
+            json!({ "positions": positions }),
+        ));
+        cases.push((
+            "board-to-board",
+            "b2b-tsm-10-01",
+            json!({ "positions": positions }),
+        ));
+    }
+    let shipped = ShippedLibrary::at(Path::new(SHIPPED))?;
+    let failures: Vec<String> = cases
+        .par_iter()
+        .map(|(generator, preset, changed)| -> Result<(), String> {
+            let _scope = context.enter();
+            let what = format!("{generator} {preset} {changed}");
+            let mut values: sparksmith_core::library::generated::GeneratorParams =
+                serde_json::from_value(changed.clone()).map_err(|e| format!("{what}: {e}"))?;
+            let mut asking = Session::fixture(Engine::default());
+            asking.set_shipped(shipped.clone());
+            let suggested = asking
+                .derive_params(&GeneratePartParams {
+                    generator: Some((*generator).to_owned()),
+                    module: None,
+                    scope: GeneratorScope::Component,
+                    preset: Some((*preset).to_owned()),
+                    params: values.clone(),
+                    name: None,
+                    replaces: None,
+                    expected_revision: 0,
+                })
+                .map_err(|e| format!("{what}: derive: {e}"))?;
+            for (key, value) in suggested {
+                values.entry(key).or_insert(value);
+            }
+            let params = serde_json::to_value(&values).map_err(|e| e.to_string())?;
+            let session = made(generator, preset, &params).map_err(|e| format!("{what}: {e}"))?;
+            let project = session.engine().project();
+            let (package, footprint) =
+                landed(&session, generator, preset, &params).map_err(|e| format!("{what}: {e}"))?;
+            for layer in ["Top", "Bottom"] {
+                for rotation in [0.0, 90.0, 180.0, 270.0] {
+                    let placement = serde_json::from_value(json!({"instance": 1,
+                        "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
+                        "locked": false}))
+                    .map_err(|e| format!("{what} {layer} {rotation}°: {e}"))?;
+                    let body = placed_body(project, &placement, preset, &package, &footprint, None)
+                        .ok_or_else(|| format!("{what}: no lead contacts"))?;
+                    let miss = body.worst_miss_mm.unwrap_or(0.0);
+                    if body.off_pads != 0 || miss > 0.05 {
+                        return Err(format!(
+                            "{what} {layer} {rotation}°: off_pads={} worst miss {miss} mm {:?}",
+                            body.off_pads, body.leads
+                        ));
+                    }
+                    if !(matches!(body.pin_one, PinOne::Agrees)
+                        || (*generator == "grid" && body.pin_one == PinOne::Unknown))
+                    {
+                        return Err(format!("{what} {layer} {rotation}°: {:?}", body.pin_one));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}

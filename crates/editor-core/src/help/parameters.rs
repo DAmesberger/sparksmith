@@ -4,7 +4,12 @@ pub fn parameter_type(ty: &sparksmith_generator_abi::v1::ParamType) -> String {
     match ty {
         Length { min_nm, max_nm, .. } => format!("Length, {min_nm}–{max_nm} nm"),
         Angle { min_mdeg, max_mdeg } => format!("Angle, {min_mdeg}–{max_mdeg} m°"),
-        Count { min, max } => format!("Count, {min}–{max}"),
+        Count {
+            min,
+            max,
+            step: Some(step),
+        } if *step > 1 => format!("Count, {min}–{max} in steps of {step}"),
+        Count { min, max, .. } => format!("Count, {min}–{max}"),
         Enum { choices } => choices
             .iter()
             .map(|c| c.label.as_str())

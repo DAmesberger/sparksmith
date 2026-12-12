@@ -16,6 +16,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
@@ -74,6 +75,7 @@ fn len(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group: &s
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -84,6 +86,32 @@ fn coord(key: &str, label: &str, default: i64, group: &str) -> Param {
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "shell_bot_width",
+    "shell_thickness",
+    "bevel_height",
+    "front_y",
+    "pitch",
+    "sig_pad_y",
+    "sig_pad_w",
+    "sig_pad_l",
+    "s_front_x",
+    "s_front_y",
+    "s_front_pad_w",
+    "s_front_pad_l",
+    "s_front_slot_w",
+    "s_front_slot_l",
+    "s_rear_x",
+    "s_rear_y",
+    "s_rear_pad_w",
+    "s_rear_pad_l",
+    "s_rear_slot_w",
+    "s_rear_slot_l",
+    "stake_length",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     let params = vec![
@@ -104,6 +132,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("hybrid".into()),
             group: Some("shell".into()),
             context: None,
+            ..Param::BLANK
         },
         len(
             "shell_width",
@@ -216,7 +245,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             1_500_000,
             550 * UM,
             "shield",
-        ),
+        )
+        .visible_when_is("mount", &["hybrid"]),
         len(
             "s_front_slot_l",
             "Front shield slot length (y)",
@@ -224,7 +254,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2_800_000,
             1_350_000,
             "shield",
-        ),
+        )
+        .visible_when_is("mount", &["hybrid"]),
         len(
             "s_rear_x",
             "Rear shield tab |x|",
@@ -257,7 +288,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             1_500_000,
             550 * UM,
             "shield",
-        ),
+        )
+        .visible_when_is("mount", &["hybrid"]),
         len(
             "s_rear_slot_l",
             "Rear shield slot length (y)",
@@ -265,7 +297,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2_800_000,
             1_350_000,
             "shield",
-        ),
+        )
+        .visible_when_is("mount", &["hybrid"]),
         len(
             "stake_length",
             "Shield stake length (hybrid) or foot thickness (SMD)",
@@ -299,24 +332,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "usb-micro-b".into(),
-        version: VERSION,
-        title: "Micro-USB-B receptacles".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a Micro-USB-B receptacle".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "usb-micro-b".into(),
+            version: VERSION,
+            title: "Micro-USB-B receptacles".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a Micro-USB-B receptacle".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

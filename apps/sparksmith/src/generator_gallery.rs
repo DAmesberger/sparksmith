@@ -24,7 +24,9 @@
 //! comes back to the sheet's refusal line, success closes the sheet.
 use crate::document_version::DocumentVersion;
 use crate::generator_form::{self, Values};
-use crate::generators::{self, Checking, Into, MakeRequest, Making, Offer, Shelf};
+use crate::generators::{
+    self, Checking, Deriving, Into, MakeRequest, Making, Offer, Preview, Shelf,
+};
 use crate::kit::severity::Level;
 use crate::kit::toast::{ToastAction, post};
 use crate::kit::{self, Tone};
@@ -238,6 +240,13 @@ struct Open {
     checking: Option<Checking>,
     /// The last values the module checked and its problems with them.
     checked: Option<(MakeRequest, Vec<ParamProblem>)>,
+    /// The part the module last made from valid values, and those values:
+    /// the live preview (kept while newer values are checked).
+    preview: Option<(MakeRequest, Preview)>,
+    /// The module's suggestions being made off the UI thread.
+    deriving: Option<Deriving>,
+    /// A value others derive from changed since suggestions were asked.
+    derive_due: bool,
 }
 
 impl Open {
@@ -263,6 +272,9 @@ impl Open {
             refusal: None,
             checking: None,
             checked: None,
+            preview: None,
+            deriving: None,
+            derive_due: false,
         }
     }
 
@@ -273,6 +285,9 @@ impl Open {
     /// A new highlighted row: its own values and name.
     fn moved(&mut self, offers: &[Offer]) {
         self.refusal = None;
+        self.deriving = None;
+        self.derive_due = false;
+        self.preview = None;
         self.scroll = true;
         let row = self.row().cloned();
         self.kept = row
@@ -358,6 +373,7 @@ impl GeneratorGallery {
         open.making = None;
         open.checking = None;
         open.checked = None;
+        open.deriving = None;
         open.refusal = Some("The project changed. Review the package replacement again.".into());
         true
     }
@@ -587,10 +603,39 @@ impl GeneratorGallery {
             return;
         };
         if let Some(checking) = &mut open.checking
-            && let Some(problems) = checking.poll()
+            && let Some(checked) = checking.poll()
         {
-            open.checked = Some((checking.request.clone(), problems));
+            if let Some(preview) = checked.preview {
+                open.preview = Some((checking.request.clone(), preview));
+            }
+            open.checked = Some((checking.request.clone(), checked.problems));
             open.checking = None;
+        }
+        let offer = open
+            .values
+            .as_ref()
+            .and_then(|v| self.shelf.offer(&v.generator));
+        // The module's suggestions apply while the values they were made
+        // for still hold; a later change of those asks again.
+        if let Some(deriving) = &mut open.deriving
+            && let Some(suggested) = deriving.poll()
+        {
+            let drivers = std::mem::take(&mut deriving.drivers);
+            open.deriving = None;
+            if let (Some(values), Some(offer)) = (open.values.as_mut(), offer.as_ref())
+                && values.drivers(offer) == drivers
+                && values.apply_suggested(offer, &suggested)
+            {
+                open.refusal = None;
+            }
+        }
+        if open.derive_due
+            && open.deriving.is_none()
+            && let (Some(values), Some(offer)) = (open.values.as_ref(), offer.as_ref())
+        {
+            open.derive_due = false;
+            open.deriving =
+                generators::derive(ctx, engine, values.request(None), values.drivers(offer));
         }
         let Some(request) = open.values.as_ref().map(|v| v.request(None)) else {
             return;
@@ -638,6 +683,10 @@ impl GeneratorGallery {
                 // A working set takes the package's content whatever the
                 // project holds; only values the module refuses block it.
                 (Scope::Package { .. }, Standing::Newer { .. }) => None,
+                (_, Standing::Invalid { problems }) => Some(problems.first().map_or_else(
+                    || "These values cannot be made".to_owned(),
+                    |p| generator_form::problem_text(&offer, p),
+                )),
                 _ => sparksmith_core::catalog::generic::generators::refusal_of(&standing),
             }
         };
@@ -837,6 +886,143 @@ impl GeneratorGallery {
     }
 }
 
+/// Height of the live preview's drawing, in control heights.
+const PREVIEW_ROWS: f32 = 6.0;
+
+/// The live 2D preview of the part the values make: its pads (pin 1
+/// filled), drills, silkscreen and courtyard, fitted to the card (board
+/// frame, y up), and its size and pad count. `stale` dims it while newer
+/// values are checked or are refused.
+fn preview_card(ui: &mut Ui, preview: &Preview, stale: bool) {
+    let t = Tokens::get();
+    let width = ui.available_width().max(t.control_height);
+    let height = t.control_height * PREVIEW_ROWS;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    t.container_rect(&painter, rect, t.radius_md, t.input_fill(), t.form_dim);
+    let fade = |c: egui::Color32| if stale { c.gamma_multiply(0.45) } else { c };
+    let inner = rect.shrink(t.space_8);
+    let Some((min, max)) = preview_bounds(preview) else {
+        return;
+    };
+    let span = [(max[0] - min[0]).max(0.1), (max[1] - min[1]).max(0.1)];
+    let scale = (inner.width() / span[0]).min(inner.height() / span[1]);
+    let centre = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
+    let at = |p: [f32; 2]| {
+        pos2(
+            inner.center().x + (p[0] - centre[0]) * scale,
+            inner.center().y - (p[1] - centre[1]) * scale,
+        )
+    };
+    let thin = egui::Stroke::new(1.0, fade(t.form_dim));
+    if preview.courtyard.len() > 2 {
+        let mut points: Vec<egui::Pos2> = preview.courtyard.iter().map(|p| at(*p)).collect();
+        if let Some(first) = points.first().copied() {
+            points.push(first);
+        }
+        painter.add(egui::Shape::dashed_line(&points, thin, 4.0, 3.0));
+    }
+    for pad in &preview.pads {
+        let (fill, stroke) = if pad.pin_one {
+            (
+                fade(t.form_primary),
+                egui::Stroke::new(1.5, fade(t.form_ink)),
+            )
+        } else if pad.mechanical {
+            (fade(t.form_dim.gamma_multiply(0.5)), thin)
+        } else {
+            (
+                fade(t.form_primary_fill),
+                egui::Stroke::new(1.0, fade(t.form_primary)),
+            )
+        };
+        let turn = |p: [f32; 2]| {
+            let (sin, cos) = pad.rotation.to_radians().sin_cos();
+            at([
+                pad.at[0] + p[0] * cos - p[1] * sin,
+                pad.at[1] + p[0] * sin + p[1] * cos,
+            ])
+        };
+        match &pad.shape {
+            generators::PreviewShape::Circle { diameter } => {
+                painter.circle(at(pad.at), diameter / 2.0 * scale, fill, stroke);
+            }
+            generators::PreviewShape::Rect { size, radius } => {
+                let quarter = pad.rotation.rem_euclid(90.0).abs() < 0.01;
+                if quarter {
+                    let swap = (pad.rotation.rem_euclid(180.0) - 90.0).abs() < 0.01;
+                    let [w, h] = if swap { [size[1], size[0]] } else { *size };
+                    let r = egui::Rect::from_center_size(at(pad.at), vec2(w * scale, h * scale));
+                    painter.rect(r, radius * scale, fill, stroke, egui::StrokeKind::Middle);
+                } else {
+                    let [w, h] = [size[0] / 2.0, size[1] / 2.0];
+                    let corners = [[-w, -h], [w, -h], [w, h], [-w, h]].map(turn).to_vec();
+                    painter.add(egui::Shape::convex_polygon(corners, fill, stroke));
+                }
+            }
+            generators::PreviewShape::Polygon { points } => {
+                let corners: Vec<egui::Pos2> = points.iter().map(|p| turn(*p)).collect();
+                painter.add(egui::Shape::closed_line(corners.clone(), stroke));
+                painter.add(egui::Shape::convex_polygon(
+                    corners,
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+        if let Some(drill) = pad.drill {
+            painter.circle_filled(at(pad.at), drill / 2.0 * scale, t.input_fill());
+        }
+    }
+    let silk = egui::Stroke::new(1.2, fade(t.form_ink));
+    for line in &preview.silk {
+        let points: Vec<egui::Pos2> = line.iter().map(|p| at(*p)).collect();
+        painter.add(egui::Shape::line(points, silk));
+    }
+    let summary = preview.summary();
+    painter.text(
+        rect.left_bottom() + vec2(t.space_6, -t.space_4),
+        egui::Align2::LEFT_BOTTOM,
+        &summary,
+        egui::FontId::proportional(t.font_small),
+        fade(t.form_dim),
+    );
+    response.on_hover_text(if stale {
+        format!("{summary} (the values shown last made this part)")
+    } else {
+        summary
+    });
+}
+
+/// The extent of a preview's pads and courtyard, mm.
+fn preview_bounds(preview: &Preview) -> Option<([f32; 2], [f32; 2])> {
+    let reach = |p: &generators::PreviewPad| match &p.shape {
+        generators::PreviewShape::Circle { diameter } => diameter / 2.0,
+        generators::PreviewShape::Rect { size, .. } => (size[0].hypot(size[1])) / 2.0,
+        generators::PreviewShape::Polygon { points } => {
+            points.iter().map(|q| q[0].hypot(q[1])).fold(0.0, f32::max)
+        }
+    };
+    let points = preview
+        .pads
+        .iter()
+        .flat_map(|p| {
+            let r = reach(p);
+            [[p.at[0] - r, p.at[1] - r], [p.at[0] + r, p.at[1] + r]]
+        })
+        .chain(preview.courtyard.iter().copied())
+        .filter(|p| p[0].is_finite() && p[1].is_finite());
+    points.fold(None, |acc, p| {
+        Some(match acc {
+            None => (p, p),
+            Some((lo, hi)) => (
+                [f32::min(lo[0], p[0]), f32::min(lo[1], p[1])],
+                [f32::max(hi[0], p[0]), f32::max(hi[1], p[1])],
+            ),
+        })
+    })
+}
+
 /// Whether `component` is a tie whose every footprint is without pads: a
 /// Kelvin tie, whose ends are anchored on other parts' pads.
 fn landless(engine: &Engine, component: &sparksmith_core::library::ComponentDefinition) -> bool {
@@ -889,6 +1075,12 @@ fn form_column(
         &format!("{} · version {}", offer.summary.name, offer.summary.version),
         Tone::Note,
     );
+    let current = open.values.as_ref().map(|v| v.request(None));
+    if let Some((made, preview)) = &open.preview
+        && made.generator == generator
+    {
+        preview_card(ui, preview, current.as_ref() != Some(made));
+    }
     let problems = match standing {
         Some((Standing::Invalid { problems }, _)) => problems.clone(),
         _ => Vec::new(),
@@ -968,7 +1160,11 @@ fn form_column(
     let Some(values) = open.values.as_mut() else {
         return cancel;
     };
-    if generator_form::rows(ui, offer, values, &problems).changed {
+    let edited = generator_form::rows(ui, offer, values, &problems);
+    if edited.derive {
+        open.derive_due = true;
+    }
+    if edited.changed {
         open.refusal = None;
         if !open.named {
             open.name = values

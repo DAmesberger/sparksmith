@@ -2,6 +2,7 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::{Generator, export_generator, v1::*};
 use sparksmith_generator_sdk::{
     args::{checked, problem},
@@ -31,6 +32,7 @@ fn choice(key: &str, label: &str, options: &[(&str, &str)], default: &str) -> Pa
         help: None,
         group: None,
         context: None,
+        ..Param::BLANK
     }
 }
 fn length(key: &str, label: &str, context: Option<&str>) -> Param {
@@ -46,8 +48,14 @@ fn length(key: &str, label: &str, context: Option<&str>) -> Param {
         help: Some("Enter the dimension for this board. A Kelvin tie has none.".into()),
         group: None,
         context: context.map(String::from),
+        ..Param::BLANK
     }
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &["bridge_width", "bridge_length", "gap", "solder_height"];
+
 fn describe() -> Description {
     let chip = chip::description();
     let chip_sizes = chip
@@ -89,40 +97,55 @@ fn describe() -> Description {
         Param {
             key: "ends".into(),
             label: "Number of lands or Kelvin ends".into(),
-            ty: ParamType::Count { min: 2, max: 8 },
+            ty: ParamType::Count {
+                min: 2,
+                max: 8,
+                step: None,
+            },
             default: ParamValue::Int(2),
             group: None,
             help: None,
             context: None,
-        },
+            ..Param::BLANK
+        }
+        .visible_unless("form", &["zero_ohm"]),
         choice(
             "state",
             "Default jumper state",
             &[("open", "Open"), ("closed", "Closed")],
             "open",
-        ),
+        )
+        .visible_when_is("form", &["solder", "trace"]),
         choice(
             "pair",
             "Jumper lands",
             &[("first", "1–2"), ("last", "2–3")],
             "first",
-        ),
+        )
+        .visible_when_is("form", &["solder", "trace"]),
         choice(
             "chip_size",
             "Resistor package",
             &chip_sizes,
             "resistor-0603",
-        ),
-        length("pad_length", "Pad length", None),
-        length("pad_width", "Pad width", None),
-        length("bridge_width", "Bridge width", None),
+        )
+        .visible_when_is("form", &["zero_ohm"]),
+        length("pad_length", "Pad length", None)
+            .visible_when_is("form", &["copper", "solder", "trace"]),
+        length("pad_width", "Pad width", None)
+            .visible_when_is("form", &["copper", "solder", "trace"]),
+        length("bridge_width", "Bridge width", None)
+            .visible_when_is("form", &["copper", "solder", "trace"]),
         length(
             "bridge_length",
             "Copper bridge length (0 joins land centres)",
             None,
-        ),
-        length("gap", "Gap between lands", Some("project.copper.pad_gap")),
-        length("solder_height", "Illustrative solder height", None),
+        )
+        .visible_when_is("form", &["copper", "solder", "trace"]),
+        length("gap", "Gap between lands", Some("project.copper.pad_gap"))
+            .visible_when_is("form", &["copper", "solder", "trace"]),
+        length("solder_height", "Illustrative solder height", None)
+            .visible_when_is("form", &["solder"]),
     ];
     params.extend(
         chip.params()
@@ -133,31 +156,42 @@ fn describe() -> Description {
                     "resistor_style" | "land_gap_min" | BOARD_MASK_EXPANSION
                 )
             })
-            .cloned(),
-    );
-    Description {
-        abi: ABI,
-        id: "tie".into(),
-        version: 2,
-        title: "Net ties and jumpers".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        needs: vec![],
-        capabilities: vec![Capability {
-            name: GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a tie".into()),
-            params,
-            rules: vec![],
-            presets,
-            part: Some(PartOffer {
-                families: vec!["tie".into()],
-                scopes: vec![Scope::Component],
-                grammar: vec![],
-                instance_fields: vec![],
+            .cloned()
+            // The chip's own parameters apply here to a 0 Ω link only.
+            .map(|p| {
+                if p.key == BOARD_MASK_EXPANSION {
+                    p
+                } else {
+                    p.advanced().visible_when_is("form", &["zero_ohm"])
+                }
             }),
-        }],
-    }
+    );
+    ux::advanced(
+        Description {
+            abi: ABI,
+            id: "tie".into(),
+            version: 2,
+            title: "Net ties and jumpers".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            needs: vec![],
+            capabilities: vec![Capability {
+                name: GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a tie".into()),
+                params,
+                rules: vec![],
+                presets,
+                part: Some(PartOffer {
+                    families: vec!["tie".into()],
+                    scopes: vec![Scope::Component],
+                    grammar: vec![],
+                    instance_fields: vec![],
+                }),
+            }],
+        },
+        ADVANCED,
+    )
 }
 
 fn zero_ohm(size: &str, request: &Request) -> Result<Generation, Vec<Problem>> {
@@ -581,5 +615,37 @@ mod tests {
         ))?;
         assert_eq!(count, 5);
         Ok(())
+    }
+
+    /// The form opens to 2 to 6 visible Primary parameters at the defaults and
+    /// at every preset; everything else is Advanced or hidden in its mode.
+    #[test]
+    fn the_form_opens_to_a_few_primary_parameters() {
+        use sparksmith_generator_sdk::v1::ParamTier;
+        let d = sparksmith_generator_sdk::described::<TieGenerator>();
+        let defaults: Params = d
+            .params()
+            .iter()
+            .map(|p| (p.key.clone(), p.default.clone()))
+            .collect();
+        let mut forms = vec![(String::from("defaults"), defaults.clone())];
+        for preset in d.presets() {
+            let mut values = defaults.clone();
+            values.extend(preset.params.clone());
+            forms.push((preset.key.clone(), values));
+        }
+        for (name, values) in forms {
+            let primary: Vec<&str> = d
+                .params()
+                .iter()
+                .filter(|p| p.tier == ParamTier::Primary && p.visible(&values))
+                .map(|p| p.key.as_str())
+                .collect();
+            assert!(
+                (2..=6).contains(&primary.len()),
+                "{name}: {} primary parameters {primary:?}",
+                primary.len()
+            );
+        }
     }
 }

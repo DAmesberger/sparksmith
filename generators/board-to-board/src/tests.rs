@@ -211,3 +211,149 @@ fn mm_keeps_the_sign_of_a_length_below_one_millimetre() {
     assert_eq!(mm(2_540_000), "2.54");
     assert_eq!(mm(2_000_000), "2.0");
 }
+
+/// The form's values: every parameter's default (the SDK's too), then
+/// `overrides`, as the gallery fills them.
+fn form(overrides: &[(String, ParamValue)]) -> v1::Params {
+    let mut values: v1::Params = sparksmith_generator_sdk::described::<BoardToBoard>()
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    values.extend(overrides.iter().cloned());
+    values
+}
+
+#[test]
+fn the_form_opens_to_two_to_six_primary_fields() {
+    let description = sparksmith_generator_sdk::described::<BoardToBoard>();
+    let mut cases = vec![("defaults".to_string(), form(&[]))];
+    for p in description.presets() {
+        cases.push((p.key.clone(), form(&preset(&p.key))));
+    }
+    for (name, values) in cases {
+        let shown: Vec<&str> = description
+            .params()
+            .iter()
+            .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(&values))
+            .map(|p| p.key.as_str())
+            .collect();
+        assert!((2..=6).contains(&shown.len()), "{name}: {shown:?}");
+    }
+}
+
+#[test]
+fn form_metadata_names_real_parameters() {
+    let description = sparksmith_generator_sdk::described::<BoardToBoard>();
+    let keys: Vec<&str> = description
+        .params()
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    for p in description.params() {
+        if let Some(when) = &p.visible_when {
+            assert!(
+                keys.contains(&when.param()) && when.param() != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(
+                keys.contains(&driver.as_str()) && *driver != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for quick in &p.quick_values {
+            assert!(
+                sparksmith_generator_sdk::abi::params::fits(&p.ty, quick),
+                "{}",
+                p.key
+            );
+        }
+    }
+}
+
+/// `values` with the suggestions applied, as a host applies them with
+/// nothing pinned, then checked to be a fixpoint and to make a sound part
+/// in every scope.
+fn derive_and_make(mut values: v1::Params, name: &str) -> v1::Params {
+    let suggested = sparksmith_generator_sdk::derive::<BoardToBoard>(&values);
+    values.extend(suggested);
+    let again = sparksmith_generator_sdk::derive::<BoardToBoard>(&values);
+    assert!(again.is_empty(), "{name}: not a fixpoint, again {again:?}");
+    for scope in [Scope::Component, Scope::Package] {
+        let g = sparksmith_generator_sdk::generate::<BoardToBoard>(&Request {
+            abi: v1::ABI,
+            scope,
+            params: values.clone(),
+        });
+        assert!(g.is_ok(), "{name} {scope:?}: {:?}", g.as_ref().err());
+        let Ok(g) = g else { return values };
+        assert!(
+            golden::leads_off_their_lands(&g, 50_000).is_empty(),
+            "{name}"
+        );
+        assert!(golden::terminals_without_contacts(&g).is_empty(), "{name}");
+    }
+    values
+}
+
+/// One preset of each family (the presets differ only in positions).
+fn families() -> Vec<&'static str> {
+    vec![
+        "b2b-ftsh-5-01",
+        "b2b-tsm-5-01",
+        "b2b-tsm-5-03-a",
+        "b2b-tsm-5-03",
+    ]
+}
+
+#[test]
+fn changing_the_positions_derives_a_valid_strip_in_every_family() {
+    for family in families() {
+        // The required 10 → 24 pins, then the whole range.
+        for positions in (5..=12).chain(2..=MAX_POSITIONS) {
+            let mut values = form(&preset(family));
+            values.insert("positions".into(), ParamValue::Int(positions));
+            derive_and_make(values, &format!("{family} 2×{positions}"));
+        }
+    }
+}
+
+#[test]
+fn changing_the_pitches_and_pins_derives_a_valid_strip() {
+    for family in families() {
+        for pitch in PITCHES_NM {
+            for row_pitch in PITCHES_NM {
+                for alignment in ["none", "pins"] {
+                    let mut values = form(&preset(family));
+                    values.insert("pitch".into(), ParamValue::Int(pitch));
+                    values.insert("row_pitch".into(), ParamValue::Int(row_pitch));
+                    values.insert("alignment".into(), ParamValue::Text(alignment.into()));
+                    derive_and_make(
+                        values,
+                        &format!("{family} at {pitch} × {row_pitch} nm, {alignment}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preset_needs_no_suggestion() {
+    for p in description().presets() {
+        let suggested = sparksmith_generator_sdk::derive::<BoardToBoard>(&form(&preset(&p.key)));
+        assert!(suggested.is_empty(), "{}: {suggested:?}", p.key);
+    }
+    // Two positions leave no room between them for alignment pins.
+    let mut values = form(&preset("b2b-tsm-3-03-a"));
+    values.insert("positions".into(), ParamValue::Int(2));
+    let values = derive_and_make(values, "TSM-A 2×2");
+    assert_eq!(
+        values.get("alignment"),
+        Some(&ParamValue::Text("none".into()))
+    );
+}

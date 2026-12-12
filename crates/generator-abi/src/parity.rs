@@ -61,6 +61,42 @@ pub fn cases(description: &Description) -> Vec<Case> {
     out
 }
 
+/// The [`v1::DERIVE_PARAMS`] requests of the record, when the generator
+/// offers that capability: the defaults, then each preset's parameters
+/// over the defaults, with no scope.
+pub fn derive_cases(description: &Description) -> Vec<(String, v1::Invoke)> {
+    if !description
+        .capabilities
+        .iter()
+        .any(|c| c.name == v1::DERIVE_PARAMS)
+    {
+        return Vec::new();
+    }
+    let mut seen = Vec::new();
+    for case in cases(description) {
+        if seen
+            .iter()
+            .any(|(_, i): &(String, v1::Invoke)| i.params == case.request.params)
+        {
+            continue;
+        }
+        let name = case
+            .name
+            .rsplit_once(", ")
+            .map_or(case.name.as_str(), |(set, _)| set);
+        seen.push((
+            format!("derive {name}"),
+            v1::Invoke {
+                abi: v1::ABI,
+                capability: v1::DERIVE_PARAMS.into(),
+                params: case.request.params,
+                scope: None,
+            },
+        ));
+    }
+    seen
+}
+
 /// The record being built: each entry's name and the SHA-256 of its bytes.
 pub struct Outputs {
     entries: Vec<(String, [u8; 32])>,

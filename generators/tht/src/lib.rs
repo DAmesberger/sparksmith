@@ -31,6 +31,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text, round_to};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, HAlign, Hole, HoleShape, Lead, Opening, Package,
@@ -64,6 +65,17 @@ fn marking(d: &Dims, text_height: Option<i64>) -> Option<v1::Marking> {
         )
     })
 }
+
+/// The constructions of two leads, whatever `pins` says.
+const TWO_LEAD: &[&str] = &["axial", "radial"];
+
+/// The lead pitches a form offers at once: the 0.05 in grid and its
+/// multiples the presets use, and the metric 2.0 and 5.0 mm of radial cans.
+const LEAD_PITCHES_NM: [i64; 7] = [
+    1_270_000, 2_000_000, 2_540_000, 5_000_000, 5_080_000, 7_620_000, 10_160_000,
+];
+/// A DIP's standard row pitches: 0.3, 0.4 and 0.6 in.
+const ROW_PITCHES_NM: [i64; 3] = [7_620_000, 10_160_000, 15_240_000];
 
 /// Most pins of a DIP (both rows) and of a TO row.
 const MAX_DIP_PINS: i64 = 128;
@@ -195,7 +207,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -230,7 +242,7 @@ fn enumeration(
         },
         default: ParamValue::Text(default.into()),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -271,13 +283,17 @@ fn description_with(presets: Vec<Preset>) -> Description {
                 ty: ParamType::Count {
                     min: 1,
                     max: MAX_DIP_PINS,
+                    step: None,
                 },
                 default: ParamValue::Int(8),
                 group: Some("leads".into()),
-                context: None,
+                ..Param::BLANK
             },
             "A DIP's pins in both rows, a TO row's leads; an axial or radial part has two.",
-        ),
+        )
+        .step(2)
+        .visible_unless("construction", TWO_LEAD)
+        .derived_from(&["construction"]),
         length(
             "lead_pitch",
             "Lead pitch",
@@ -285,7 +301,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             2_540_000,
             "leads",
-        ),
+        )
+        .quick_lengths_nm(&LEAD_PITCHES_NM),
         helped(
             length(
                 "lead_diameter",
@@ -296,7 +313,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
                 "leads",
             ),
             "A DIP lead's width; a TO lead's square side.",
-        ),
+        )
+        .advanced(),
         length(
             "lead_below",
             "Lead length below the board",
@@ -304,7 +322,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             3_300_000,
             "leads",
-        ),
+        )
+        .advanced(),
         helped(
             length(
                 "body_pitch",
@@ -315,11 +334,14 @@ fn description_with(presets: Vec<Preset>) -> Description {
                 "leads",
             ),
             "Formed leads (radial, TO): the pitch where the leads leave the body; 0 is straight leads.",
-        ),
+        )
+        .advanced()
+        .derived_from(&["construction", "pins"]),
         helped(
             length("bend_radius", "Bend radius", 0, 5 * MM, 0, "leads"),
             "The centreline radius of the lead bends; 0 is one lead diameter (est.).",
-        ),
+        )
+        .advanced(),
         helped(
             enumeration(
                 "standoff_basis",
@@ -332,7 +354,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
                 "body",
             ),
             "Estimated: an axial or radial body on the board, a DIP 0.5 mm and a TO body 1 mm above it.",
-        ),
+        )
+        .advanced(),
         length(
             "standoff",
             "Body underside above the board",
@@ -340,7 +363,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             0,
             "body",
-        ),
+        )
+        .advanced(),
         length(
             "row_pitch",
             "Row pitch (DIP)",
@@ -348,7 +372,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             7_620_000,
             "body",
-        ),
+        )
+        .visible_when_is("construction", &["dip"])
+        .quick_lengths_nm(&ROW_PITCHES_NM),
         length(
             "body_length",
             "Body length",
@@ -356,7 +382,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             9_270_000,
             "body",
-        ),
+        )
+        .visible_unless("construction", &["radial"])
+        .derived_from(&["construction", "pins", "lead_pitch"]),
         length(
             "body_width",
             "Body width (DIP, TO)",
@@ -364,7 +392,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             50 * MM,
             6_350_000,
             "body",
-        ),
+        )
+        .advanced()
+        .visible_when_is("construction", &["dip", "to"])
+        .derived_from(&["construction", "row_pitch"]),
         length(
             "body_height",
             "Body height (radial, DIP, TO)",
@@ -372,7 +403,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             100 * MM,
             3_300_000,
             "body",
-        ),
+        )
+        .advanced()
+        .visible_unless("construction", &["axial"]),
         length(
             "body_diameter",
             "Body diameter (axial, radial)",
@@ -380,9 +413,14 @@ fn description_with(presets: Vec<Preset>) -> Description {
             50 * MM,
             2_500_000,
             "body",
-        ),
-        enumeration("symbol", "Symbol", &symbols, "box", "symbol"),
-        style,
+        )
+        .visible_when_is("construction", TWO_LEAD)
+        .derived_from(&["construction", "lead_pitch"]),
+        enumeration("symbol", "Symbol", &symbols, "box", "symbol")
+            .derived_from(&["construction", "pins"]),
+        style
+            .advanced()
+            .visible_when_is("symbol", &["resistor"]),
         sparksmith_generator_sdk::marking::height_param(),
     ];
     let rules = vec![
@@ -1273,6 +1311,121 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     })
 }
 
+/// A DIP body's end beyond the centre of its outer leads: (9.27 − 3 ×
+/// 2.54) / 2 mm, the DIP-8 300 mil preset's (JEDEC MS-001).
+const DIP_END_NM: i64 = 825_000;
+/// How much narrower a DIP body is than its row pitch: 7.62 − 6.35 mm and
+/// 15.24 − 13.97 mm, both preset row pitches alike.
+const DIP_ROW_INSET_NM: i64 = 1_270_000;
+
+/// The values that follow the construction, the pins, the lead pitch and
+/// the row pitch, so that a part changed by any of them still passes
+/// [`consistency`]. Read defensively: a value missing or out of range
+/// suggests nothing for what depends on it. In order, each from the
+/// values derived before it:
+///
+/// - `pins`: a DIP's rounded up to even, from 2 to [`MAX_DIP_PINS`]; a TO
+///   row's from 1 to [`MAX_TO_PINS`]; an axial or radial part has two.
+/// - `body_pitch`: 0 (straight leads) on an axial part or a DIP, and on a
+///   TO row of other than three leads (formed TO leads are TO-92's).
+/// - `symbol`: the box when the part has other than two leads.
+/// - `body_length`: a DIP's `(pins/2 − 1) × pitch + 2 ×` [`DIP_END_NM`]
+///   (at least `(pins/2 − 1) × pitch +` the lead diameter, the fit rule);
+///   a TO body grows, never shrinks, to `pins ×` its pitch at the body,
+///   half a pitch beyond each outer lead (and at least the fit rule's
+///   `(pins − 1) × pitch + lead`); an axial body that leaves no room to
+///   bend its leads shrinks to `pitch − 4 × lead`, a lead diameter of
+///   room each side past the rule's minimum.
+/// - `body_width`: a DIP's row pitch − [`DIP_ROW_INSET_NM`].
+/// - `body_diameter`: a radial body grows, never shrinks, to cover its
+///   leads at the body (`pitch at the body + lead`).
+fn derive_params(params: &v1::Params) -> v1::Params {
+    let mut out = v1::Params::new();
+    let Some(construction) = ux::text(params, "construction").and_then(Construction::from_key)
+    else {
+        return out;
+    };
+    let int = |key: &str| ux::int(params, key);
+    let mut set = |key: &str, v: ParamValue| {
+        out.insert(key.into(), v);
+    };
+    let lead = int("lead_diameter").filter(|d| *d > 0);
+    let pitch = int("lead_pitch").filter(|p| *p > 0);
+    let pins = match construction {
+        Construction::Axial | Construction::Radial => 2,
+        Construction::Dip => {
+            let n = ux::clamp(int("pins").unwrap_or(8), 2, MAX_DIP_PINS);
+            let even = if n % 2 == 0 { n } else { n.saturating_add(1) };
+            set("pins", ParamValue::Int(even));
+            even
+        }
+        Construction::To => {
+            let n = ux::clamp(int("pins").unwrap_or(3), 1, MAX_TO_PINS);
+            set("pins", ParamValue::Int(n));
+            n
+        }
+    };
+    let given_body_pitch = int("body_pitch").unwrap_or(0);
+    let body_pitch = match construction {
+        Construction::Axial | Construction::Dip => 0,
+        Construction::To if pins != 3 => 0,
+        _ => given_body_pitch,
+    };
+    set("body_pitch", ParamValue::Int(body_pitch));
+    if pins != 2 && ux::text(params, "symbol").is_some_and(|s| s != "box") {
+        set("symbol", ParamValue::Text("box".into()));
+    }
+    // The pitch where the leads leave the body (the board's when straight).
+    let at_body = if body_pitch == 0 {
+        pitch
+    } else {
+        Some(body_pitch)
+    };
+    match (construction, pitch, lead) {
+        (Construction::Dip, Some(p), Some(d)) => {
+            let gaps = (pins / 2 - 1).max(0);
+            let row = gaps.saturating_mul(p);
+            let length = row
+                .saturating_add(2 * DIP_END_NM)
+                .max(row.saturating_add(d));
+            set("body_length", ParamValue::Int(length));
+            if let Some(rows) = int("row_pitch") {
+                set(
+                    "body_width",
+                    ParamValue::Int(rows.saturating_sub(DIP_ROW_INSET_NM)),
+                );
+            }
+        }
+        (Construction::To, _, Some(d)) => {
+            if let (Some(bp), Some(current)) = (at_body, int("body_length")) {
+                let fit = (pins - 1).max(0).saturating_mul(bp).saturating_add(d);
+                let length = current.max(pins.saturating_mul(bp)).max(fit);
+                set("body_length", ParamValue::Int(length));
+            }
+        }
+        (Construction::Axial, Some(p), Some(d)) => {
+            if let Some(current) = int("body_length")
+                && p.saturating_sub(current) <= d.saturating_mul(2)
+            {
+                set(
+                    "body_length",
+                    ParamValue::Int(p.saturating_sub(d.saturating_mul(4))),
+                );
+            }
+        }
+        (Construction::Radial, _, Some(d)) => {
+            if let (Some(bp), Some(current)) = (at_body, int("body_diameter")) {
+                set(
+                    "body_diameter",
+                    ParamValue::Int(current.max(bp.saturating_add(d))),
+                );
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 impl Generator for Tht {
     fn describe() -> Description {
         description()
@@ -1280,6 +1433,10 @@ impl Generator for Tht {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    fn derive_params(params: &v1::Params) -> v1::Params {
+        derive_params(params)
     }
 }
 

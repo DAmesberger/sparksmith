@@ -60,8 +60,8 @@ pub fn describe<G: Generator>() -> u64 {
     }
 }
 
-/// `sparksmith_invoke`: a generator offers one capability,
-/// [`v1::GENERATE_PART`].
+/// `sparksmith_invoke`: a generator offers [`v1::GENERATE_PART`] and
+/// answers [`v1::DERIVE_PARAMS`] (with no suggestion unless it makes any).
 pub fn invoke<G: Generator>(ptr: u32, len: u32) -> u64 {
     let request = core::mem::take(&mut *INPUT.lock());
     let named = usize::try_from(ptr).ok() == Some(request.as_ptr() as usize)
@@ -83,6 +83,9 @@ pub fn invoke<G: Generator>(ptr: u32, len: u32) -> u64 {
             });
         }
     };
+    if invoke.capability == v1::DERIVE_PARAMS {
+        return derive::<G>(&invoke);
+    }
     let Some(request) = invoke.request() else {
         return error(Problem {
             code: "capability.unknown".into(),
@@ -120,6 +123,35 @@ pub fn invoke<G: Generator>(ptr: u32, len: u32) -> u64 {
             }),
         },
         Err(errors) => errors_reply(errors),
+    }
+}
+
+/// [`v1::DERIVE_PARAMS`]: the suggestions at the invoke's parameters, as
+/// canonical [`v1::Params`].
+fn derive<G: Generator>(invoke: &Invoke) -> u64 {
+    if invoke.abi != v1::ABI {
+        return error(Problem {
+            code: "request.abi".into(),
+            field: None,
+            message: alloc::format!(
+                "The request is for generator ABI {}; this generator speaks ABI {}.",
+                invoke.abi,
+                v1::ABI
+            ),
+        });
+    }
+    match codec::encode(&crate::derive::<G>(&invoke.params)) {
+        Ok(body) => {
+            let mut bytes = Vec::with_capacity(body.len() + 1);
+            bytes.push(v1::STATUS_OK);
+            bytes.extend_from_slice(&body);
+            reply(bytes)
+        }
+        Err(e) => error(Problem {
+            code: "generator.encode".into(),
+            field: None,
+            message: e.to_string(),
+        }),
     }
 }
 

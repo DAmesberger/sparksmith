@@ -24,6 +24,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux;
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Graphic, InstanceField, Lead, Opening, Package, PackageGeometry, Pad,
@@ -73,6 +74,7 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -81,6 +83,19 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "base_length",
+    "base_width",
+    "terminal_gap",
+    "terminal_width",
+    "land_gap",
+    "land_length",
+    "land_width",
+    "vent",
+];
 
 /// The description, with `presets`.
 fn description_with(presets: Vec<Preset>) -> Description {
@@ -159,6 +174,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Bool(true),
             group: Some("can".into()),
             context: None,
+            ..Param::BLANK
         },
         sparksmith_generator_sdk::marking::height_param(),
     ];
@@ -199,24 +215,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             when: v1::Params::new(),
         }],
     };
-    Description {
-        abi: v1::ABI,
-        id: "electrolytic".into(),
-        version: VERSION,
-        title: "Aluminium electrolytic capacitors (SMD)".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a surface-mount aluminium electrolytic capacitor".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "electrolytic".into(),
+            version: VERSION,
+            title: "Aluminium electrolytic capacitors (SMD)".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a surface-mount aluminium electrolytic capacitor".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 /// A part's values, checked.

@@ -13,7 +13,7 @@
 //! made in the background is applied without a second run.
 use crate::cancel::Cancel;
 use crate::worker::{self, Worker};
-use sparksmith_generator_abi::v1::{Description, Request};
+use sparksmith_generator_abi::v1::{Description, Params, Request};
 use sparksmith_generator_abi::{Failure, Generated, GeneratorRuntime, codec};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +29,7 @@ type Key = [u8; 32];
 enum Answer {
     Description(Result<Description, Failure>),
     Generated(Box<Result<Generated, Failure>>),
+    Derived(Result<Params, Failure>),
 }
 
 impl Answer {
@@ -36,6 +37,7 @@ impl Answer {
         match self {
             Self::Description(answer) => answer.as_ref().err(),
             Self::Generated(answer) => (**answer).as_ref().err(),
+            Self::Derived(answer) => answer.as_ref().err(),
         }
     }
 }
@@ -199,7 +201,7 @@ impl GeneratorRuntime for Deferred {
         })?;
         match answer {
             Answer::Description(answer) => answer,
-            Answer::Generated(_) => Err(mixed()),
+            Answer::Generated(_) | Answer::Derived(_) => Err(mixed()),
         }
     }
 
@@ -216,7 +218,24 @@ impl GeneratorRuntime for Deferred {
         })?;
         match answer {
             Answer::Generated(answer) => *answer,
-            Answer::Description(_) => Err(mixed()),
+            Answer::Description(_) | Answer::Derived(_) => Err(mixed()),
+        }
+    }
+
+    fn derive_params(&self, module: &[u8], params: &Params) -> Result<Params, Failure> {
+        let wire = codec::encode(params).map_err(|e| {
+            Failure::one(
+                "generator.request_refused",
+                format!("The request could not be written ({e}). It was not run."),
+            )
+        })?;
+        let (bytes, params) = (module.to_vec(), params.clone());
+        let answer = self.answer(key(b"derive", module, &wire), move |worker| {
+            Answer::Derived(worker.derive_params(&bytes, &params))
+        })?;
+        match answer {
+            Answer::Derived(answer) => answer,
+            Answer::Description(_) | Answer::Generated(_) => Err(mixed()),
         }
     }
 }

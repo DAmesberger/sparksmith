@@ -25,11 +25,12 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Graphic, Lead, Opening, Package, PackageGeometry, Pad, PadShape, Param,
-    ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule, Scope, Side,
-    Symbol, SymbolPin, Terminal,
+    ParamType, ParamValue, Params, PartOffer, Preset, Primitive, Problem, Request, Rule, Scope,
+    Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -61,6 +62,44 @@ const LAND_LENGTH_EXTRA_NM: i64 = 600_000;
 /// host's template marks pin 1 of a package of more than two terminals).
 const PIN_ONE_DOT_RADIUS_NM: i64 = 200_000;
 
+/// The standard pitches a form offers at once: 0.4, 0.5, 0.65, 0.8 and
+/// 1.27 mm.
+const PITCHES_NM: [i64; 5] = [400_000, 500_000, 650_000, 800_000, 1_270_000];
+
+/// The lead width the presets give each standard pitch (JEDEC MS-012,
+/// MO-150, MO-137, MO-153, MO-187, MS-026 as the starter table cites them):
+/// what `derive_params` suggests when the pitch changes.
+const LEAD_WIDTHS_NM: [(i64, i64); 6] = [
+    (1_270_000, 410_000),
+    (800_000, 370_000),
+    (650_000, 300_000),
+    (635_000, 250_000),
+    (500_000, 220_000),
+    (400_000, 180_000),
+];
+/// At another pitch a lead is this many hundredths of it wide (the 0.5 and
+/// 0.4 mm rows' 0.44–0.45), at most the widest preset lead, 0.41 mm.
+const LEAD_WIDTH_PERCENT: i64 = 45;
+const LEAD_WIDTH_MAX_NM: i64 = 410_000;
+
+/// A two-sided body's end margin beyond its row of leads (the SOIC-14,
+/// SOIC-16 and TSSOP-24 presets' 0.25–0.3 mm), the length rounded up to
+/// 0.05 mm.
+const TWO_SIDED_END_NM: i64 = 250_000;
+const TWO_SIDED_ROUND_NM: i64 = 50_000;
+/// A quad body's least margin beyond each row, rounded up to the next
+/// standard MS-026 body size: every QFP preset is the first of these at
+/// least its row + 2 × 0.4 mm.
+const QUAD_END_NM: i64 = 400_000;
+const QUAD_BODIES_MM: [i64; 10] = [5, 7, 10, 12, 14, 20, 24, 28, 32, 40];
+/// How far a lead reaches beyond the body (the QFP and TSSOP presets' 1.0
+/// mm), at least the foot plus a lead thickness plus 0.05 mm, so the lead
+/// has room to bend.
+const LEAD_REACH_NM: i64 = 1_000_000;
+const BEND_MARGIN_NM: i64 = 50_000;
+/// The longest reach a span keeps (the SSOP presets reach 1.25 mm).
+const LEAD_REACH_MAX_NM: i64 = 1_500_000;
+
 pub struct GullWing;
 
 export_generator!(GullWing);
@@ -77,7 +116,7 @@ fn length(key: &str, label: &str, min_nm: i64, default: i64, group: &str) -> Par
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -89,10 +128,11 @@ fn count(key: &str, label: &str, min: i64, default: i64) -> Param {
         ty: ParamType::Count {
             min,
             max: MAX_LEADS_PER_SIDE,
+            step: None,
         },
         default: ParamValue::Int(default),
         group: Some("leads".into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -123,7 +163,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         },
         default: ParamValue::Text("two".into()),
         group: Some("leads".into()),
-        context: None,
+        ..Param::BLANK
     };
     let mut extra = length(
         "land_width_extra",
@@ -131,16 +171,17 @@ fn description_with(presets: Vec<Preset>) -> Description {
         0,
         200_000,
         "lands",
-    );
+    )
+    .advanced();
     extra.help =
         Some("How much wider than its lead a land is; the project's land rules fill it.".into());
     extra.context = Some("project.land.gull_wing_width_extra".into());
-    let mut land_width = length("land_width", "Land width", 0, 0, "lands");
+    let mut land_width = length("land_width", "Land width", 0, 0, "lands").advanced();
     land_width.help = Some(
         "The recommended land pattern's land width; 0 for the lead plus the land rule's extra."
             .into(),
     );
-    let mut land_length = length("land_length", "Land length", 0, 0, "lands");
+    let mut land_length = length("land_length", "Land length", 0, 0, "lands").advanced();
     land_length.help =
         Some("The recommended land pattern's land length; 0 for the foot plus 0.6 mm.".into());
     let land_offset = Param {
@@ -157,63 +198,95 @@ fn description_with(presets: Vec<Preset>) -> Description {
         },
         default: ParamValue::Int(0),
         group: Some("lands".into()),
-        context: None,
-    };
-    let mut short = count("leads_short", "Leads per short side", 0, 0);
+        ..Param::BLANK
+    }
+    .advanced();
+    let mut short = count("leads_short", "Leads per short side", 0, 0)
+        .visible_when_is("sides", &["four"])
+        .derived_from(&["sides"]);
     short.help = Some("Four sides only; 0 for two.".into());
-    let mut span_x = length("span_x", "Lead span across x", 0, 0, "leads");
+    let mut span_x = length("span_x", "Lead span across x", 0, 0, "leads")
+        .advanced()
+        .visible_when_is("sides", &["four"])
+        .derived_from(&[
+            "sides",
+            "leads",
+            "pitch",
+            "body_length",
+            "lead_width",
+            "foot_length",
+            "lead_thickness",
+        ]);
     span_x.help = Some("Four sides only: tip to tip across the short sides; 0 for two.".into());
     let mut params = vec![
         land::mask_expansion_param(include!("../../standalone-mask-expansion-nm.json")),
         sides,
         count("leads", "Leads per long side", 1, 4),
         short,
-        length("pitch", "Pitch", MIN_LENGTH_NM, 1_270_000, "leads"),
+        length("pitch", "Pitch", MIN_LENGTH_NM, 1_270_000, "leads").quick_lengths_nm(&PITCHES_NM),
         length(
             "body_length",
             "Body length (x)",
             MIN_LENGTH_NM,
             4_900_000,
             "body",
-        ),
+        )
+        .advanced()
+        .derived_from(&["sides", "leads", "pitch", "lead_width"]),
         length(
             "body_width",
             "Body width (y)",
             MIN_LENGTH_NM,
             3_900_000,
             "body",
-        ),
+        )
+        .derived_from(&["sides", "leads_short", "pitch", "lead_width"]),
         length(
             "body_height",
             "Body height",
             MIN_LENGTH_NM,
             1_450_000,
             "body",
-        ),
-        length("standoff", "Standoff", 0, 175_000, "body"),
+        )
+        .advanced(),
+        length("standoff", "Standoff", 0, 175_000, "body").advanced(),
         length(
             "span",
             "Lead span across y",
             MIN_LENGTH_NM,
             6_000_000,
             "leads",
-        ),
+        )
+        .advanced()
+        .derived_from(&[
+            "sides",
+            "leads_short",
+            "pitch",
+            "body_width",
+            "lead_width",
+            "foot_length",
+            "lead_thickness",
+        ]),
         span_x,
-        length("lead_width", "Lead width", MIN_LENGTH_NM, 410_000, "leads"),
+        length("lead_width", "Lead width", MIN_LENGTH_NM, 410_000, "leads")
+            .advanced()
+            .derived_from(&["pitch"]),
         length(
             "lead_thickness",
             "Lead thickness",
             MIN_LENGTH_NM,
             200_000,
             "leads",
-        ),
+        )
+        .advanced(),
         length(
             "foot_length",
             "Foot length",
             MIN_LENGTH_NM,
             835_000,
             "leads",
-        ),
+        )
+        .advanced(),
         extra,
         land_width,
         land_length,
@@ -225,8 +298,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ty: ParamType::Bool,
             default: ParamValue::Bool(false),
             group: Some("body".into()),
-            context: None,
-        },
+            ..Param::BLANK
+        }
+        .advanced()
+        .visible_when_is("sides", &["two"]),
     ];
     params.push(sparksmith_generator_sdk::marking::param());
     params.push(sparksmith_generator_sdk::marking::height_param());
@@ -723,6 +798,157 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     })
 }
 
+/// `value` rounded up to a multiple of `step` (`step` > 0, `value` ≥ 0).
+fn ceil_to(value: i64, step: i64) -> i64 {
+    if step <= 0 {
+        return value;
+    }
+    value
+        .max(0)
+        .saturating_add(step - 1)
+        .checked_div(step)
+        .unwrap_or(0)
+        .saturating_mul(step)
+}
+
+/// `current` when it lies in `[low, high]`, else `nominal`: a derived value
+/// keeps what the person (or the preset) chose while it still suits the
+/// drivers, so only a change that needs it moves it.
+fn keep_or(current: Option<i64>, low: i64, high: i64, nominal: i64) -> i64 {
+    match current {
+        Some(v) if (low..=high).contains(&v) => v,
+        _ => nominal,
+    }
+}
+
+/// The lead width at `pitch`: the presets' width for a standard pitch,
+/// else 45 % of it up to 0.41 mm, to 0.01 mm. The current width stays while
+/// it is within a quarter of that and narrower than the pitch.
+fn lead_width_for(pitch: i64, current: Option<i64>) -> i64 {
+    let nominal = LEAD_WIDTHS_NM
+        .iter()
+        .find(|(p, _)| *p == pitch)
+        .map_or_else(
+            || {
+                let w = pitch.saturating_mul(LEAD_WIDTH_PERCENT) / 100;
+                (w / (10 * UM) * (10 * UM)).min(LEAD_WIDTH_MAX_NM)
+            },
+            |(_, w)| *w,
+        )
+        .max(MIN_LENGTH_NM);
+    let low = nominal.saturating_mul(3) / 4;
+    let high = (nominal.saturating_mul(5) / 4).min(pitch - 1);
+    keep_or(current, low, high, nominal)
+}
+
+/// The body edge `k` leads at `pitch` run along. The row, the lead width
+/// plus (k − 1) × pitch, must fit it (the module's rule); a nominal body is the row
+/// plus 2 × 0.25 mm rounded up to 0.05 mm on two sides, and on four the
+/// first standard MS-026 size of the row plus 2 × 0.4 mm. The current body
+/// stays while it holds the row and is at most 1.5 × the nominal.
+fn body_for(four: bool, k: i64, pitch: i64, lead_width: i64, current: Option<i64>) -> i64 {
+    let row = (k - 1)
+        .max(0)
+        .saturating_mul(pitch)
+        .saturating_add(lead_width);
+    let nominal = if four {
+        let least = row.saturating_add(2 * QUAD_END_NM);
+        if least <= 4 * MM {
+            ceil_to(least, MM)
+        } else {
+            QUAD_BODIES_MM
+                .iter()
+                .map(|s| s * MM)
+                .find(|s| *s >= least)
+                .unwrap_or_else(|| ceil_to(least, MM))
+        }
+    } else {
+        ceil_to(row.saturating_add(2 * TWO_SIDED_END_NM), TWO_SIDED_ROUND_NM)
+    };
+    let nominal = nominal.clamp(MIN_LENGTH_NM, MAX_LENGTH_NM);
+    keep_or(current, row, nominal.saturating_mul(3) / 2, nominal)
+}
+
+/// The lead span across a body edge `body`: the body plus 2 × the reach,
+/// 1.0 mm or the foot + a lead thickness + 0.05 mm if more. The current
+/// span stays while its reach leaves the lead more than a thickness to bend
+/// beyond its foot (the module's rule) and is at most 1.5 mm.
+fn span_for(body: i64, foot: i64, thickness: i64, current: Option<i64>) -> i64 {
+    let least = foot.saturating_add(thickness);
+    let reach = LEAD_REACH_NM.max(least.saturating_add(BEND_MARGIN_NM));
+    let nominal = body
+        .saturating_add(reach.saturating_mul(2))
+        .clamp(MIN_LENGTH_NM, MAX_LENGTH_NM);
+    keep_or(
+        current,
+        body.saturating_add(least.saturating_mul(2))
+            .saturating_add(1),
+        body.saturating_add(LEAD_REACH_MAX_NM.saturating_mul(2)),
+        nominal,
+    )
+}
+
+fn put(out: &mut Params, key: &str, value: i64) {
+    out.insert(key.into(), ParamValue::Int(value));
+}
+
+/// The values that follow the lead count, sides and pitch, in one pass:
+/// the short-side count (the long side's for a new quad, 0 on two sides),
+/// the lead width (from the pitch), the body edges (from the rows), and the
+/// spans (from the body edges). Integers only; a value that does not read
+/// leaves what follows it alone.
+fn derive(params: &Params) -> Params {
+    let mut out = Params::new();
+    let (Some(sides), Some(n), Some(pitch)) = (
+        ux::text(params, "sides"),
+        ux::int(params, "leads"),
+        ux::int(params, "pitch"),
+    ) else {
+        return out;
+    };
+    if pitch < MIN_LENGTH_NM || !(1..=MAX_LEADS_PER_SIDE).contains(&n) {
+        return out;
+    }
+    let four = sides == "four";
+    let m = match ux::int(params, "leads_short") {
+        _ if !four => 0,
+        Some(m) if (1..=MAX_LEADS_PER_SIDE).contains(&m) => m,
+        _ => n,
+    };
+    put(&mut out, "leads_short", m);
+    let lead_width = lead_width_for(pitch, ux::int(params, "lead_width"));
+    put(&mut out, "lead_width", lead_width);
+    let body_length = body_for(four, n, pitch, lead_width, ux::int(params, "body_length"));
+    put(&mut out, "body_length", body_length);
+    let body_width = if four {
+        let w = body_for(true, m, pitch, lead_width, ux::int(params, "body_width"));
+        put(&mut out, "body_width", w);
+        Some(w)
+    } else {
+        ux::int(params, "body_width")
+    };
+    let (Some(foot), Some(thickness)) = (
+        ux::int(params, "foot_length"),
+        ux::int(params, "lead_thickness"),
+    ) else {
+        return out;
+    };
+    if let Some(w) = body_width {
+        put(
+            &mut out,
+            "span",
+            span_for(w, foot, thickness, ux::int(params, "span")),
+        );
+    }
+    let span_x = if four {
+        span_for(body_length, foot, thickness, ux::int(params, "span_x"))
+    } else {
+        0
+    };
+    put(&mut out, "span_x", span_x);
+    out
+}
+
 impl Generator for GullWing {
     fn describe() -> Description {
         description()
@@ -730,6 +956,10 @@ impl Generator for GullWing {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    fn derive_params(params: &Params) -> Params {
+        derive(params)
     }
 }
 

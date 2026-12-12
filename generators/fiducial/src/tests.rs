@@ -170,3 +170,35 @@ fn an_opening_not_wider_than_the_dot_or_a_clear_area_inside_it_is_refused() {
     );
     assert!(fields(&[kv("clear_diameter", 3_000_000)]).is_empty());
 }
+
+/// The form opens to 2 to 6 visible Primary parameters at the defaults and
+/// at every preset; everything else is Advanced or hidden in its mode.
+#[test]
+fn the_form_opens_to_a_few_primary_parameters() {
+    use sparksmith_generator_sdk::v1::{ParamTier, Params};
+    let d = sparksmith_generator_sdk::described::<Fiducial>();
+    let defaults: Params = d
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    let mut forms = vec![(String::from("defaults"), defaults.clone())];
+    for preset in d.presets() {
+        let mut values = defaults.clone();
+        values.extend(preset.params.clone());
+        forms.push((preset.key.clone(), values));
+    }
+    for (name, values) in forms {
+        let primary: Vec<&str> = d
+            .params()
+            .iter()
+            .filter(|p| p.tier == ParamTier::Primary && p.visible(&values))
+            .map(|p| p.key.as_str())
+            .collect();
+        assert!(
+            (2..=6).contains(&primary.len()),
+            "{name}: {} primary parameters {primary:?}",
+            primary.len()
+        );
+    }
+}

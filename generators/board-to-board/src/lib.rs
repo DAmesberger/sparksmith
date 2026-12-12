@@ -27,6 +27,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package,
@@ -45,6 +46,10 @@ const VERSION: u32 = 6;
 
 /// Most positions per row.
 const MAX_POSITIONS: i64 = 50;
+
+/// The pitches a form offers at once, along a row and between the rows:
+/// the 1.27 and 2.54 mm of the presets and the metric 1.0 and 2.0 mm.
+const PITCHES_NM: [i64; 4] = [1_000_000, 1_270_000, 2_000_000, 2_540_000];
 
 /// The insulator's upright corners' round (est.).
 const CORNER_ROUND_NM: i64 = 100_000;
@@ -73,7 +78,7 @@ fn length(key: &str, label: &str, min_nm: i64, max_nm: i64, default: i64, group:
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -102,10 +107,11 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ty: ParamType::Count {
                 min: 2,
                 max: MAX_POSITIONS,
+                step: None,
             },
             default: ParamValue::Int(5),
             group: Some("pins".into()),
-            context: None,
+            ..Param::BLANK
         },
         length(
             "pitch",
@@ -114,7 +120,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             1_270_000,
             "pins",
-        ),
+        )
+        .quick_lengths_nm(&PITCHES_NM),
         length(
             "row_pitch",
             "Row pitch",
@@ -122,7 +129,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             1_270_000,
             "pins",
-        ),
+        )
+        .quick_lengths_nm(&PITCHES_NM),
         Param {
             key: "alignment".into(),
             label: "Alignment pins".into(),
@@ -132,8 +140,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
             default: ParamValue::Text("none".into()),
             group: Some("pins".into()),
-            context: None,
-        },
+            ..Param::BLANK
+        }
+        .derived_from(&["positions"]),
         length(
             "body_trim",
             "Insulator shorter than positions × pitch by",
@@ -141,7 +150,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2 * MM,
             0,
             "insulator",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch"]),
         length(
             "body_width",
             "Insulator width",
@@ -149,7 +160,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             3_430_000,
             "insulator",
-        ),
+        )
+        .advanced()
+        .derived_from(&["row_pitch", "pitch"]),
         length(
             "body_height",
             "Insulator height",
@@ -157,7 +170,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             2_510_000,
             "insulator",
-        ),
+        )
+        .advanced(),
         length(
             "standoff",
             "Insulator's bottom over the seating plane",
@@ -165,7 +179,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             410_000,
             "insulator",
-        ),
+        )
+        .advanced(),
         length(
             "post_side",
             "Square post side",
@@ -173,7 +188,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             2 * MM,
             410_000,
             "pins",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch", "row_pitch"]),
         length(
             "post_height",
             "Post above the insulator",
@@ -181,7 +198,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             3_050_000,
             "pins",
-        ),
+        )
+        .advanced(),
         length(
             "tail_span",
             "Tails' span, tip to tip",
@@ -189,7 +207,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             5_800_000,
             "pins",
-        ),
+        )
+        .advanced()
+        .derived_from(&["row_pitch", "pitch"]),
         length(
             "land_width",
             "Land width",
@@ -197,7 +217,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             740_000,
             "lands",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch"]),
         length(
             "land_length",
             "Land length",
@@ -205,7 +227,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             2_790_000,
             "lands",
-        ),
+        )
+        .advanced(),
         length(
             "land_span",
             "Lands' outer edges, row to row",
@@ -213,7 +236,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             30 * MM,
             6_860_000,
             "lands",
-        ),
+        )
+        .advanced()
+        .derived_from(&["row_pitch", "pitch"]),
         length(
             "peg_diameter",
             "Alignment pin diameter at the insulator",
@@ -221,7 +246,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             1_600_000,
             "alignment",
-        ),
+        )
+        .advanced()
+        .visible_when_is("alignment", &["pins"])
+        .derived_from(&["pitch", "row_pitch", "alignment"]),
         length(
             "peg_tip",
             "Alignment pin diameter at its tip",
@@ -229,7 +257,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             5 * MM,
             1_210_000,
             "alignment",
-        ),
+        )
+        .advanced()
+        .visible_when_is("alignment", &["pins"])
+        .derived_from(&["pitch", "row_pitch", "alignment"]),
         length(
             "peg_length",
             "Alignment pin length under the insulator",
@@ -237,7 +268,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             2_540_000,
             "alignment",
-        ),
+        )
+        .advanced()
+        .visible_when_is("alignment", &["pins"]),
         length(
             "peg_inset",
             "Alignment pins inside the outer positions by",
@@ -245,7 +278,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
             10 * MM,
             635_000,
             "alignment",
-        ),
+        )
+        .advanced()
+        .visible_when_is("alignment", &["pins"])
+        .derived_from(&["pitch", "alignment"]),
     ];
     let rules = vec![
         Rule {
@@ -771,6 +807,144 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     })
 }
 
+/// The FTSH preset's proportions the suggestions keep (Samtec FTSH-DV,
+/// 1.27 mm): a post side of 0.41 and a land width of 0.74 per 1.27 mm of
+/// pitch; an insulator 3.43 − 1.27 − 0.41 = 1.75 mm wider than its rows'
+/// outer post faces; tails reaching (5.8 − 1.27) / 2 = 2.265 mm past their
+/// row; lands' outer edges (6.86 − 5.8) / 2 = 0.53 mm past the tips.
+const FTSH_PITCH_NM: i64 = 1_270_000;
+const FTSH_POST_NM: i64 = 410_000;
+const FTSH_LAND_WIDTH_NM: i64 = 740_000;
+const FTSH_BODY_SIDE_NM: i64 = 1_750_000;
+const FTSH_FOOT_NM: i64 = 2_265_000;
+const FTSH_LAND_PAST_TIP_NM: i64 = 530_000;
+/// The TSM -A alignment pin's tip over its diameter: 1.21 of 1.6 mm.
+const PEG_TIP_SHARE: [i64; 2] = [1_210_000, 1_600_000];
+/// How far a suggested alignment pin keeps inside the room the tails
+/// leave it.
+const PEG_CLEARANCE_NM: i64 = 50_000;
+
+/// The largest value [`derive_params`] reads; a larger one (out of every
+/// range here) suggests nothing that depends on it.
+const READ_LIMIT_NM: i64 = 100 * MM;
+
+/// `v × num / den` to the nearest nanometre, 0 when it cannot be had.
+fn share(v: i64, num: i64, den: i64) -> i64 {
+    div_round(v.saturating_mul(num), den).unwrap_or(0)
+}
+
+/// The values that follow the positions, the pitches and the alignment
+/// pins, so that a strip changed by any of them still passes [`dims`]'
+/// checks; a value already in order stays. Read defensively: a value
+/// missing or not positive suggests nothing that depends on it. In order,
+/// each from those before it:
+///
+/// - `post_side`, when it does not fit the grid: the FTSH share of the
+///   smaller pitch (`min(pitch, row pitch) × 0.41 / 1.27`).
+/// - `land_width`, when not under the pitch: `pitch × 0.74 / 1.27`.
+/// - `body_trim`, when not under the pitch: 0.
+/// - `body_width`, when the rows do not fit it: `row pitch + post +
+///   1.75 mm`.
+/// - `tail_span`, when the tails leave no foot past the rows (two post
+///   sides and a bend): `row pitch + 2 × max(2.265 mm, 2 × post)`.
+/// - `land_span`, when the tips end off the lands: `tail span + 2 ×
+///   min(0.53 mm, land length / 2)`.
+/// - With alignment pins: `alignment` none below three positions (the
+///   pins stand between the outer two positions each end); `peg_inset` half
+///   a pitch (the TSM -A layout: between two positions); `peg_diameter`,
+///   when it would not clear the tails, the room they leave less
+///   [`PEG_CLEARANCE_NM`] (and under the insulator's width); `peg_tip` at
+///   most the diameter, in the TSM -A share.
+fn derive_params(params: &v1::Params) -> v1::Params {
+    let mut out = v1::Params::new();
+    // Every length here ranges to at most 30 mm, so values kept under
+    // `READ_LIMIT_NM` keep every product below (squares included) far from
+    // overflowing.
+    let int = |key: &str| ux::int(params, key).filter(|v| (1..=READ_LIMIT_NM).contains(v));
+    let (Some(n), Some(p), Some(rp)) = (int("positions"), int("pitch"), int("row_pitch")) else {
+        return out;
+    };
+    let n = ux::clamp(n, 2, MAX_POSITIONS);
+    let mut set = |key: &str, v: i64| {
+        out.insert(key.into(), ParamValue::Int(v));
+    };
+    let mut post = int("post_side").unwrap_or(0);
+    if post >= p || post >= rp {
+        post = share(p.min(rp), FTSH_POST_NM, FTSH_PITCH_NM);
+        set("post_side", post);
+    }
+    if int("land_width").is_some_and(|w| w >= p) {
+        set("land_width", share(p, FTSH_LAND_WIDTH_NM, FTSH_PITCH_NM));
+    }
+    if int("body_trim").is_some_and(|t| t >= p) {
+        set("body_trim", 0);
+    }
+    let mut body_width = int("body_width").unwrap_or(0);
+    if rp.saturating_add(post) >= body_width {
+        body_width = rp.saturating_add(post).saturating_add(FTSH_BODY_SIDE_NM);
+        set("body_width", body_width);
+    }
+    if let Some(mut tail) = int("tail_span") {
+        let foot = half(tail) - half(rp);
+        let standoff = int("standoff").unwrap_or(0);
+        let drop = standoff.saturating_add(half(int("body_height").unwrap_or(0))) - half(post);
+        let bend = post.min(foot * 2 / 5).min(drop * 2 / 5);
+        if foot < post.saturating_mul(2) || bend.saturating_mul(5) < post.saturating_mul(3) {
+            let foot = FTSH_FOOT_NM.max(post.saturating_mul(2));
+            tail = rp.saturating_add(foot.saturating_mul(2));
+            set("tail_span", tail);
+        }
+        if let (Some(span), Some(land)) = (int("land_span"), int("land_length")) {
+            let tip = half(tail);
+            let y = half(span - land);
+            if land >= span || tip < y - half(land) || tip > y + half(land) {
+                let past = FTSH_LAND_PAST_TIP_NM.min(land / 2);
+                set("land_span", tail.saturating_add(past.saturating_mul(2)));
+            }
+        }
+    }
+    if ux::text(params, "alignment") == Some("pins") {
+        if n < 3 {
+            out.insert("alignment".into(), ParamValue::Text("none".into()));
+            return out;
+        }
+        let inset = half(p);
+        set("peg_inset", inset);
+        let peg_x = half((n - 1).saturating_mul(p)) - inset;
+        let column = (0..n)
+            .map(|k| (centred(k, n, p) - peg_x).abs())
+            .min()
+            .unwrap_or(0);
+        let dx = (column - half(post)).max(0);
+        let dy = (half(rp) - half(post)).max(0);
+        let room = dy.max(
+            dx.saturating_mul(dx)
+                .saturating_add(dy.saturating_mul(dy))
+                .isqrt(),
+        );
+        if let Some(diameter) = int("peg_diameter") {
+            let r = half(diameter);
+            let clear = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+                > r.saturating_mul(r)
+                || dy > r;
+            let mut diameter = diameter;
+            if !clear || diameter >= body_width {
+                diameter = (room - PEG_CLEARANCE_NM)
+                    .saturating_mul(2)
+                    .min(body_width - 2 * PEG_CLEARANCE_NM);
+                set("peg_diameter", diameter);
+            }
+            if int("peg_tip").is_some_and(|t| t > diameter) {
+                set(
+                    "peg_tip",
+                    share(diameter, PEG_TIP_SHARE[0], PEG_TIP_SHARE[1]),
+                );
+            }
+        }
+    }
+    out
+}
+
 impl Generator for BoardToBoard {
     fn describe() -> Description {
         description()
@@ -778,6 +952,10 @@ impl Generator for BoardToBoard {
 
     fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request)
+    }
+
+    fn derive_params(params: &v1::Params) -> v1::Params {
+        derive_params(params)
     }
 }
 

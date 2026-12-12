@@ -18,6 +18,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
@@ -130,6 +131,7 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
@@ -140,6 +142,35 @@ fn coord(key: &str, label: &str, default: i64, group: &str) -> Param {
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "opening_z",
+    "pitch",
+    "land_y",
+    "row_b_y",
+    "land_width",
+    "power_land_width",
+    "land_length",
+    "hole_diameter",
+    "shield_x",
+    "front_shield_y",
+    "rear_shield_y",
+    "front_shield_w",
+    "front_shield_l",
+    "rear_shield_w",
+    "rear_shield_l",
+    "front_slot_w",
+    "front_slot_l",
+    "rear_slot_w",
+    "rear_slot_l",
+    "stake_length",
+    "foot_outer_x",
+    "peg_x",
+    "peg_y",
+    "peg_hole",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // Defaults: GCT USB4105-GF-A (16-pin SMD/THT hybrid).
@@ -172,6 +203,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("16p_hybrid".into()),
             group: Some("shell".into()),
             context: None,
+            ..Param::BLANK
         },
         length(
             "width",
@@ -214,7 +246,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3_680_000,
             "lands",
         ),
-        coord("row_b_y", "Front signal row y (dual-row)", 0, "lands"),
+        coord("row_b_y", "Front signal row y (dual-row)", 0, "lands")
+            .visible_when_is("style", &["16p_tht", "24p_hybrid"]),
         length(
             "land_width",
             "Signal land width (or THT pad diameter)",
@@ -228,7 +261,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [200 * UM, 1_500 * UM],
             600_000,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &["16p_hybrid", "16p_smd"]),
         length(
             "land_length",
             "Signal land length (y)",
@@ -242,7 +276,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [0, MM],
             0,
             "lands",
-        ),
+        )
+        .visible_when_is("style", &["16p_tht"]),
         length(
             "shield_x",
             "Shield mount centre |x|",
@@ -296,57 +331,66 @@ fn description_with(presets: Vec<Preset>) -> Description {
             [0, 2 * MM],
             600_000,
             "shield",
-        ),
+        )
+        .visible_unless("style", &["16p_smd"]),
         length(
             "front_slot_l",
             "Front shield slot drill length (0 for SMD)",
             [0, 3 * MM],
             1_400_000,
             "shield",
-        ),
+        )
+        .visible_unless("style", &["16p_smd"]),
         length(
             "rear_slot_w",
             "Rear shield slot drill width (0 for SMD)",
             [0, 2 * MM],
             600_000,
             "shield",
-        ),
+        )
+        .visible_unless("style", &["16p_smd"]),
         length(
             "rear_slot_l",
             "Rear shield slot drill length (0 for SMD)",
             [0, 3 * MM],
             1_700_000,
             "shield",
-        ),
+        )
+        .visible_unless("style", &["16p_smd"]),
         length(
             "stake_length",
             "THT shield stake reach below seating plane",
             [0, 4 * MM],
             950_000,
             "shield",
-        ),
+        )
+        .visible_unless("style", &["16p_smd"]),
         length(
             "foot_outer_x",
             "Outer shield foot |x| (for SMD feet)",
             [4 * MM, 8 * MM],
             4_470_000,
             "shield",
-        ),
+        )
+        .visible_when_is("style", &["16p_smd"]),
         length(
             "peg_x",
             "Locating peg centre |x| (0 for none)",
             [0, 5 * MM],
             2_890_000,
             "pegs",
-        ),
-        coord("peg_y", "Locating peg centre y", 2_605_000, "pegs"),
+        )
+        .visible_unless("style", &["16p_tht"]),
+        coord("peg_y", "Locating peg centre y", 2_605_000, "pegs")
+            .visible_unless("style", &["16p_tht"]),
         length(
             "peg_hole",
             "Locating peg NPTH drill diameter (0 for none)",
             [0, 1_500 * UM],
             650_000,
             "pegs",
-        ),
+        )
+        .visible_unless("style", &["16p_tht"]),
     ];
     let rules = vec![
         Rule {
@@ -381,24 +425,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "usb-c-receptacle".into(),
-        version: VERSION,
-        title: "USB Type-C receptacles (16-pin & 24-pin)".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a USB Type-C receptacle".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "usb-c-receptacle".into(),
+            version: VERSION,
+            title: "USB Type-C receptacles (16-pin & 24-pin)".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a USB Type-C receptacle".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

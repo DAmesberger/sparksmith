@@ -255,3 +255,150 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The form's values: every parameter's default (the SDK's too), then
+/// `overrides`, as the gallery fills them.
+fn form(overrides: &[(String, ParamValue)]) -> v1::Params {
+    let mut values: v1::Params = sparksmith_generator_sdk::described::<WireToBoard>()
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    values.extend(overrides.iter().cloned());
+    values
+}
+
+#[test]
+fn the_form_opens_to_two_to_six_primary_fields() {
+    let description = sparksmith_generator_sdk::described::<WireToBoard>();
+    let mut cases = vec![("defaults".to_string(), form(&[]))];
+    for p in description.presets() {
+        cases.push((p.key.clone(), form(&preset(&p.key))));
+    }
+    for (name, values) in cases {
+        let shown: Vec<&str> = description
+            .params()
+            .iter()
+            .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(&values))
+            .map(|p| p.key.as_str())
+            .collect();
+        assert!((2..=6).contains(&shown.len()), "{name}: {shown:?}");
+    }
+}
+
+#[test]
+fn form_metadata_names_real_parameters() {
+    let description = sparksmith_generator_sdk::described::<WireToBoard>();
+    let keys: Vec<&str> = description
+        .params()
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    for p in description.params() {
+        if let Some(when) = &p.visible_when {
+            assert!(
+                keys.contains(&when.param()) && when.param() != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(
+                keys.contains(&driver.as_str()) && *driver != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for quick in &p.quick_values {
+            assert!(
+                sparksmith_generator_sdk::abi::params::fits(&p.ty, quick),
+                "{}",
+                p.key
+            );
+        }
+    }
+}
+
+/// `values` with the suggestions applied, as a host applies them with
+/// nothing pinned, then checked to be a fixpoint and to make a sound part
+/// in every scope.
+fn derive_and_make(mut values: v1::Params, name: &str) -> v1::Params {
+    let suggested = sparksmith_generator_sdk::derive::<WireToBoard>(&values);
+    values.extend(suggested);
+    let again = sparksmith_generator_sdk::derive::<WireToBoard>(&values);
+    assert!(again.is_empty(), "{name}: not a fixpoint, again {again:?}");
+    for scope in [Scope::Component, Scope::Package] {
+        let g = sparksmith_generator_sdk::generate::<WireToBoard>(&Request {
+            abi: v1::ABI,
+            scope,
+            params: values.clone(),
+        });
+        assert!(g.is_ok(), "{name} {scope:?}: {:?}", g.as_ref().err());
+        let Ok(g) = g else { return values };
+        assert!(
+            golden::leads_off_their_lands(&g, 50_000).is_empty(),
+            "{name}"
+        );
+        assert!(golden::terminals_without_contacts(&g).is_empty(), "{name}");
+    }
+    values
+}
+
+/// One preset of each series and entry (the presets of one differ only in
+/// their contacts and the lengths that follow them).
+const FAMILIES: [&str; 4] = [
+    "wtb-sh-side-4",
+    "wtb-sh-top-4",
+    "wtb-ph-side-4",
+    "wtb-ph-top-4",
+];
+
+#[test]
+fn changing_the_contacts_derives_a_valid_header_from_every_preset() {
+    // The required 2 → 8 contacts from every preset, then every series
+    // over the whole range.
+    for p in description().presets() {
+        for pins in 2..=8 {
+            let mut values = form(&preset(&p.key));
+            values.insert("pins".into(), ParamValue::Int(pins));
+            derive_and_make(values, &format!("{} at {pins}", p.key));
+        }
+    }
+    for family in FAMILIES {
+        for pins in 2..=MAX_PINS {
+            let mut values = form(&preset(family));
+            values.insert("pins".into(), ParamValue::Int(pins));
+            derive_and_make(values, &format!("{family} at {pins}"));
+        }
+    }
+}
+
+#[test]
+fn changing_the_pitch_derives_a_valid_header() {
+    for family in FAMILIES {
+        for pitch in PITCHES_NM {
+            for pins in [2, 5, 8, 20] {
+                let mut values = form(&preset(family));
+                values.insert("pitch".into(), ParamValue::Int(pitch));
+                values.insert("pins".into(), ParamValue::Int(pins));
+                derive_and_make(values, &format!("{family} at {pins} × {pitch} nm"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_series_keeps_its_presets_lengths() {
+    for p in description().presets() {
+        let suggested = sparksmith_generator_sdk::derive::<WireToBoard>(&form(&preset(&p.key)));
+        assert!(suggested.is_empty(), "{}: {suggested:?}", p.key);
+    }
+    // SH 4 → 9 way: the 9-way preset's lengths.
+    let mut values = form(&preset("wtb-sh-side-4"));
+    values.insert("pins".into(), ParamValue::Int(9));
+    let values = derive_and_make(values, "SH 9");
+    let nine = form(&preset("wtb-sh-side-9"));
+    for key in ["body_length", "cavity_width", "latch_width"] {
+        assert_eq!(values.get(key), nine.get(key), "{key}");
+    }
+}

@@ -22,6 +22,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{DEG, MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Footprint,
     Generation, Grammar, InstanceField, Lead, Opening, Package, PackageGeometry, Pad, PadShape,
@@ -77,12 +78,25 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64, grou
         default: ParamValue::Int(default),
         group: Some(group.into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &[
+    "terminal_length",
+    "terminal_width",
+    "terminal_gap",
+    "window",
+    "land_x",
+    "land_length",
+    "land_width",
+];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // The defaults are Coilcraft's XEL4030.
@@ -107,6 +121,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("molded".into()),
             group: Some("body".into()),
             context: None,
+            ..Param::BLANK
         },
         length(
             "body_length",
@@ -152,7 +167,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Bool(false),
             group: Some("body".into()),
             context: None,
-        },
+            ..Param::BLANK
+        }
+        .visible_when_is("style", &["shielded"]),
         length(
             "land_x",
             "Land centre from the middle (x)",
@@ -208,24 +225,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
             when: v1::Params::new(),
         }],
     };
-    Description {
-        abi: v1::ABI,
-        id: "power-inductor".into(),
-        version: VERSION,
-        title: "Power inductors (SMD)".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a surface-mount power inductor".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "power-inductor".into(),
+            version: VERSION,
+            title: "Power inductors (SMD)".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a surface-mount power inductor".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

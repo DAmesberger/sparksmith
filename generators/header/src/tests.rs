@@ -401,3 +401,267 @@ fn a_bottom_entry_socket_refuses_one_row_and_lands_over_the_holes() {
         vec![("param.inconsistent".into(), Some("land_length".into()))]
     );
 }
+
+/// The full description's defaults (the SDK's parameters too), overlaid
+/// with `overrides`: the values a form starts from.
+fn form(overrides: &[(String, ParamValue)]) -> v1::Params {
+    let mut params = v1::Params::new();
+    for param in sparksmith_generator_sdk::described::<Header>().params() {
+        params.insert(param.key.clone(), param.default.clone());
+    }
+    for (key, value) in overrides {
+        params.insert(key.clone(), value.clone());
+    }
+    params
+}
+
+fn text(key: &str, value: &str) -> (String, ParamValue) {
+    (key.into(), ParamValue::Text(value.into()))
+}
+
+/// The primary parameters a form shows at `values`.
+fn primaries(values: &v1::Params) -> Vec<String> {
+    sparksmith_generator_sdk::described::<Header>()
+        .params()
+        .iter()
+        .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(values))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
+#[test]
+fn the_form_opens_on_two_to_six_primary_controls() {
+    let defaults = form(&[]);
+    assert_eq!(primaries(&defaults), ["style", "rows", "columns", "pitch"]);
+    for p in description().presets() {
+        let values = form(&preset(&p.key));
+        let shown = primaries(&values);
+        assert!((2..=6).contains(&shown.len()), "{}: {shown:?}", p.key);
+    }
+}
+
+#[test]
+fn the_form_metadata_is_valid() {
+    let description = sparksmith_generator_sdk::described::<Header>();
+    let keys: Vec<&str> = description
+        .params()
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    for p in description.params() {
+        if let Some(when) = &p.visible_when {
+            assert!(
+                keys.contains(&when.param()) && when.param() != p.key,
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(
+                keys.contains(&driver.as_str()) && driver != &p.key,
+                "{}",
+                p.key
+            );
+        }
+        for value in &p.quick_values {
+            assert!(
+                sparksmith_generator_sdk::abi::params::fits(&p.ty, value),
+                "{}",
+                p.key
+            );
+        }
+    }
+    // Hidden fields: the SMD socket's own only for it, the post above only
+    // for a pin header, the tail below for the through-hole styles.
+    let shown = |style: &str, key: &str| {
+        let values = form(&[text("style", style)]);
+        description
+            .params()
+            .iter()
+            .any(|p| p.key == key && p.visible(&values))
+    };
+    for key in [
+        "land_width",
+        "land_span",
+        "mating_hole",
+        "tail_span",
+        "standoff",
+    ] {
+        assert!(shown(SMD_BOTTOM, key) && !shown(PIN, key) && !shown("socket", key));
+    }
+    assert!(shown(PIN, "pin_above") && !shown("socket", "pin_above"));
+    assert!(shown("socket", "pin_below") && !shown(SMD_BOTTOM, "pin_below"));
+    assert!(shown(SMD_BOTTOM, "land_length") && shown(PIN, "land_length"));
+}
+
+/// `values` with the module's suggestions applied, as the host applies
+/// them with nothing pinned.
+fn derive_over(mut values: v1::Params) -> v1::Params {
+    let suggested = sparksmith_generator_sdk::derive::<Header>(&values);
+    values.extend(suggested);
+    values
+}
+
+/// Derive at `overrides` over the form's defaults, then check the part in
+/// every scope: generated, every lead on its land, every terminal with a
+/// contact, and nothing further suggested.
+fn derives_a_valid_part(overrides: &[(String, ParamValue)]) -> Result<v1::Params, String> {
+    let values = derive_over(form(overrides));
+    let again = sparksmith_generator_sdk::derive::<Header>(&values);
+    if !again.is_empty() {
+        return Err(format!("{overrides:?}: not a fixpoint, suggests {again:?}"));
+    }
+    for scope in [Scope::Component, Scope::Package] {
+        let request = Request {
+            abi: v1::ABI,
+            scope,
+            params: values.clone(),
+        };
+        let g = sparksmith_generator_sdk::generate::<Header>(&request)
+            .map_err(|e| format!("{overrides:?}: {e:?}"))?;
+        let off = golden::leads_off_their_lands(&g, 50_000);
+        if !off.is_empty() {
+            return Err(format!("{overrides:?}: {off:?}"));
+        }
+        let missing = golden::terminals_without_contacts(&g);
+        if !missing.is_empty() {
+            return Err(format!("{overrides:?}: no contact for {missing:?}"));
+        }
+    }
+    Ok(values)
+}
+
+fn with(base: &str, changes: &[(String, ParamValue)]) -> Vec<(String, ParamValue)> {
+    let mut all = preset(base);
+    all.extend_from_slice(changes);
+    all
+}
+
+fn int_of(values: &v1::Params, key: &str) -> i64 {
+    match values.get(key) {
+        Some(ParamValue::Int(v)) => *v,
+        _ => i64::MIN,
+    }
+}
+
+/// The founder's case: the 2×5 2.54 mm header made 2×14 at 1.27 mm.
+#[test]
+fn a_2x5_header_made_2x14_at_1_27_mm_derives_a_valid_part() -> Result<(), String> {
+    let values = derives_a_valid_part(&with(
+        "header-2x5-2.54",
+        &[kv("columns", 14), kv("pitch", 1_270_000)],
+    ))?;
+    // The 1.27 mm starter row's own values.
+    for (key, nm) in [
+        ("row_pitch", 1_270_000),
+        ("pin_side", 400_000),
+        ("body_height", 1_000_000),
+        ("pin_above", 3_000_000),
+        ("pin_below", 2_300_000),
+    ] {
+        assert_eq!(int_of(&values, key), nm, "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_to_a_bottom_entry_socket_derives_a_valid_one() -> Result<(), String> {
+    for base in ["header-2x5-2.54", "header-1x8-2.54", "header-2x5-1.27"] {
+        let values = derives_a_valid_part(&with(base, &[text("style", SMD_BOTTOM)]))?;
+        assert_eq!(int_of(&values, "rows"), 2, "{base}");
+        let g = sparksmith_generator_sdk::generate::<Header>(&Request {
+            abi: v1::ABI,
+            scope: Scope::Package,
+            params: values,
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            g.footprint
+                .pads
+                .iter()
+                .any(|p| p.hole.as_ref().is_some_and(|h| !h.plated)),
+            "{base}: no mating holes"
+        );
+    }
+    // At 2.54 mm the derived socket is the Würth preset's.
+    let values = derives_a_valid_part(&with("header-2x5-2.54", &[text("style", SMD_BOTTOM)]))?;
+    for (key, value) in preset("socket-smd-bottom-2x5-2.54") {
+        assert_eq!(values.get(&key), Some(&value), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn derived_parts_stay_valid_across_styles_rows_and_pitches() -> Result<(), String> {
+    let standard = [1_270_000, 2_000_000, 2_540_000];
+    // The lead's cases.
+    derives_a_valid_part(&[kv("rows", 2), kv("columns", 14), kv("pitch", 1_270_000)])?;
+    derives_a_valid_part(&[kv("rows", 1), kv("columns", 8), kv("pitch", 2_540_000)])?;
+    for pitch in standard {
+        for columns in [3, 5, 14, 25, 40] {
+            derives_a_valid_part(&with(
+                "socket-smd-bottom-2x3-2.54",
+                &[kv("columns", columns), kv("pitch", pitch)],
+            ))?;
+        }
+    }
+    // Every style × rows 1–4 × the standard pitches (a bottom-entry socket
+    // derives its two rows), from the defaults and from a socket preset.
+    for style in [PIN, "socket", SMD_BOTTOM] {
+        for rows in 1..=MAX_ROWS {
+            for pitch in standard {
+                for base in [
+                    "header-2x5-2.54",
+                    "socket-1x10-2.54",
+                    "socket-smd-bottom-2x5-2.54",
+                ] {
+                    derives_a_valid_part(&with(
+                        base,
+                        &[text("style", style), kv("rows", rows), kv("pitch", pitch)],
+                    ))?;
+                }
+            }
+        }
+    }
+    // A sweep across the pitch's range: valid parts, and below the post's
+    // pitch the lands keep copper between them from 1 mm up.
+    for style in [PIN, "socket", SMD_BOTTOM] {
+        for rows in [1, 2, 3] {
+            let mut pitch = 500_000;
+            while pitch <= 10_000_000 {
+                let values = derives_a_valid_part(&[
+                    text("style", style),
+                    kv("rows", rows),
+                    kv("columns", 7),
+                    kv("pitch", pitch),
+                ])?;
+                if pitch >= 1_000_000 {
+                    let g = sparksmith_generator_sdk::generate::<Header>(&Request {
+                        abi: v1::ABI,
+                        scope: Scope::Package,
+                        params: values,
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                    for pad in g.footprint.pads.iter().filter(|p| !p.terminal.is_empty()) {
+                        let size = sparksmith_generator_sdk::land::pad_box(pad).size();
+                        assert!(size[0] < pitch, "{style} {rows} {pitch}: {size:?}");
+                    }
+                }
+                pitch += 130_000;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn derive_reads_unfinished_values_without_failing() {
+    let mut values = form(&[]);
+    values.insert("pitch".into(), ParamValue::Int(-1));
+    assert!(sparksmith_generator_sdk::derive::<Header>(&values).is_empty());
+    values.insert("pitch".into(), ParamValue::Text("2.54".into()));
+    assert!(sparksmith_generator_sdk::derive::<Header>(&values).is_empty());
+    values.remove("pitch");
+    values.insert("style".into(), ParamValue::Text("nothing".into()));
+    assert!(sparksmith_generator_sdk::derive::<Header>(&values).is_empty());
+}

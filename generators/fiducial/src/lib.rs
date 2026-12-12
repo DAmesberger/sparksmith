@@ -23,6 +23,7 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing};
 use sparksmith_generator_sdk::land;
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
+use sparksmith_generator_sdk::ux;
 use sparksmith_generator_sdk::v1::{
     self, Capability, Choice, Component, Description, Effect, Fill, Footprint, Generation, Grammar,
     Keepout, Opening, Package, PackageGeometry, Pad, PadKind, PadShape, Param, ParamType,
@@ -66,12 +67,17 @@ fn length(key: &str, label: &str, [min_nm, max_nm]: [i64; 2], default: i64) -> P
         default: ParamValue::Int(default),
         group: Some("fiducial".into()),
         context: None,
+        ..Param::BLANK
     }
 }
 
 fn description() -> Description {
     description_with(sparksmith_generator_sdk::presets(PRESETS).unwrap_or_default())
 }
+
+/// The parameters a form shows in its advanced section: everything but
+/// what a person chooses the part by.
+const ADVANCED: &[&str] = &["clear_diameter"];
 
 fn description_with(presets: Vec<Preset>) -> Description {
     // The defaults are JLCPCB's: a 1 mm dot in a 2 mm opening, the clear
@@ -109,6 +115,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("global".into()),
             group: Some("fiducial".into()),
             context: None,
+            ..Param::BLANK
         },
         Param {
             key: "sides".into(),
@@ -131,6 +138,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             default: ParamValue::Text("one".into()),
             group: Some("fiducial".into()),
             context: None,
+            ..Param::BLANK
         },
     ];
     let rule = |text: &str, fields: &[&str]| Rule {
@@ -151,24 +159,27 @@ fn description_with(presets: Vec<Preset>) -> Description {
         }],
         instance_fields: Vec::new(),
     };
-    Description {
-        abi: v1::ABI,
-        id: "fiducial".into(),
-        version: VERSION,
-        title: "Fiducials".into(),
-        licence: "MIT OR Apache-2.0".into(),
-        deterministic: true,
-        capabilities: vec![Capability {
-            name: v1::GENERATE_PART.into(),
-            effect: Effect::None,
-            title: Some("Make a fiducial: a bare copper dot in a clear area".into()),
-            params,
-            rules,
-            presets,
-            part: Some(offer),
-        }],
-        needs: Vec::new(),
-    }
+    ux::advanced(
+        Description {
+            abi: v1::ABI,
+            id: "fiducial".into(),
+            version: VERSION,
+            title: "Fiducials".into(),
+            licence: "MIT OR Apache-2.0".into(),
+            deterministic: true,
+            capabilities: vec![Capability {
+                name: v1::GENERATE_PART.into(),
+                effect: Effect::None,
+                title: Some("Make a fiducial: a bare copper dot in a clear area".into()),
+                params,
+                rules,
+                presets,
+                part: Some(offer),
+            }],
+            needs: Vec::new(),
+        },
+        ADVANCED,
+    )
 }
 
 struct Dims {

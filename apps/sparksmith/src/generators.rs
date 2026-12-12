@@ -453,16 +453,13 @@ pub fn make(
     })
 }
 
-/// The module's refusal of `request`'s values, by field (empty when the
-/// module makes the part): `request`'s parameters run through the module
-/// on a session over a fork of `engine`, without its part file.
-pub fn refusals(
+/// `request` as `library.generate_part`'s parameters in `scope` (no name).
+fn part_params(
     engine: &Engine,
     request: &MakeRequest,
     scope: GeneratorScope,
-) -> Result<Vec<ParamProblem>, String> {
-    let mut fork = engine.fork();
-    let params = GeneratePartParams {
+) -> GeneratePartParams {
+    GeneratePartParams {
         generator: Some(request.generator.clone()),
         module: None,
         scope,
@@ -471,19 +468,248 @@ pub fn refusals(
         name: None,
         replaces: None,
         expected_revision: engine.revision(),
-    };
+    }
+}
+
+/// What the module said of a request's values: its problems, or the
+/// preview of the part it makes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checked {
+    pub problems: Vec<ParamProblem>,
+    pub preview: Option<Preview>,
+}
+
+/// The module's refusal of `request`'s values, by field, and the part's
+/// preview when the module makes it: `request`'s parameters run through
+/// the module on a session over a fork of `engine`, without its part file.
+pub fn checked(
+    engine: &Engine,
+    request: &MakeRequest,
+    scope: GeneratorScope,
+) -> Result<Checked, String> {
+    let mut fork = engine.fork();
+    let params = part_params(engine, request, scope);
     let mut session = Session::lending();
-    session
-        .lend(&mut fork, None, |s| s.refusals(params))
-        .map_err(|e| crate::refusal::automation_error(&e))
+    let (problems, generation) = session
+        .lend(&mut fork, None, |s| s.check_part(params))
+        .map_err(|e| crate::refusal::automation_error(&e))?;
+    Ok(Checked {
+        problems,
+        preview: generation.as_ref().map(Preview::of),
+    })
+}
+
+/// A pad's outline in a preview, in mm about its centre before rotation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewShape {
+    /// A rectangle `size`, corners rounded by `radius` (half the shorter
+    /// side for an oval).
+    Rect {
+        size: [f32; 2],
+        radius: f32,
+    },
+    Circle {
+        diameter: f32,
+    },
+    /// A polygon's vertices.
+    Polygon {
+        points: Vec<[f32; 2]>,
+    },
+}
+
+/// One pad of a preview.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewPad {
+    /// Its centre, mm.
+    pub at: [f32; 2],
+    /// Its rotation, degrees counter-clockwise.
+    pub rotation: f32,
+    pub shape: PreviewShape,
+    /// The drill's diameter (mm) of a through-hole pad.
+    pub drill: Option<f32>,
+    /// Whether it lands pin 1.
+    pub pin_one: bool,
+    /// Copper of no terminal (a mounting tab, a fiducial) or a bare hole.
+    pub mechanical: bool,
+}
+
+/// A footprint at a glance, for the form's live preview: its pads, pin 1,
+/// courtyard and silkscreen in mm (board frame, y up), the body's
+/// envelope and the count of the pads that land terminals.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preview {
+    pub pads: Vec<PreviewPad>,
+    pub courtyard: Vec<[f32; 2]>,
+    /// Silkscreen strokes, each a polyline (closed when its last point is
+    /// its first).
+    pub silk: Vec<Vec<[f32; 2]>>,
+    /// The body's length, width and height, mm.
+    pub envelope: [f32; 3],
+    /// Pads that land a terminal.
+    pub pad_count: usize,
+}
+
+fn mm(nm: i64) -> f32 {
+    (nm as f64 / 1e6) as f32
+}
+
+fn mm2(p: &[i64; 2]) -> [f32; 2] {
+    [mm(p[0]), mm(p[1])]
+}
+
+/// Points along an arc about `c` of radius `r` from angle `a0` sweeping
+/// `sweep` radians.
+fn arc_points(c: [f32; 2], r: f32, a0: f32, sweep: f32) -> Vec<[f32; 2]> {
+    let steps = ((sweep.abs() / std::f32::consts::TAU) * 32.0)
+        .ceil()
+        .clamp(4.0, 64.0) as usize;
+    (0..=steps)
+        .map(|i| {
+            let a = a0 + sweep * i as f32 / steps as f32;
+            [c[0] + r * a.cos(), c[1] + r * a.sin()]
+        })
+        .collect()
+}
+
+/// A silkscreen primitive as a polyline.
+fn stroke(shape: &v1::Primitive) -> Vec<[f32; 2]> {
+    use v1::Primitive;
+    match shape {
+        Primitive::Line { a, b } => vec![mm2(a), mm2(b)],
+        Primitive::Rect { min, max } => {
+            let (a, b) = (mm2(min), mm2(max));
+            vec![a, [b[0], a[1]], b, [a[0], b[1]], a]
+        }
+        Primitive::Polyline { points } => points.iter().map(mm2).collect(),
+        Primitive::Polygon { points } => {
+            let mut line: Vec<[f32; 2]> = points.iter().map(mm2).collect();
+            if let Some(first) = line.first().copied() {
+                line.push(first);
+            }
+            line
+        }
+        Primitive::Circle { center, radius_nm } => {
+            arc_points(mm2(center), mm(*radius_nm), 0.0, std::f32::consts::TAU)
+        }
+        Primitive::Arc {
+            center,
+            start,
+            end,
+            clockwise,
+        } => {
+            let (c, s, e) = (mm2(center), mm2(start), mm2(end));
+            let r = ((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2)).sqrt();
+            let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+            let a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
+            let tau = std::f32::consts::TAU;
+            let mut sweep = a1 - a0;
+            if start == end {
+                sweep = tau;
+            } else if *clockwise {
+                while sweep >= 0.0 {
+                    sweep -= tau;
+                }
+            } else {
+                while sweep <= 0.0 {
+                    sweep += tau;
+                }
+            }
+            arc_points(c, r, a0, sweep)
+        }
+        // Text and other drawings are not part of the outline at a glance.
+        _ => Vec::new(),
+    }
+}
+
+impl Preview {
+    /// The preview of a made part.
+    pub fn of(generation: &v1::Generation) -> Self {
+        let pin1 = generation.package.geometry.pin1.as_str();
+        let footprint = &generation.footprint;
+        let mut pin_one_marked = false;
+        let pads = footprint
+            .pads
+            .iter()
+            .map(|pad| {
+                let shape = match &pad.shape {
+                    v1::PadShape::Rect { size } => PreviewShape::Rect {
+                        size: mm2(size),
+                        radius: 0.0,
+                    },
+                    v1::PadShape::RoundRect { size, radius_nm } => PreviewShape::Rect {
+                        size: mm2(size),
+                        radius: mm(*radius_nm),
+                    },
+                    v1::PadShape::Oval { size } => PreviewShape::Rect {
+                        size: mm2(size),
+                        radius: mm(size[0].min(size[1])) / 2.0,
+                    },
+                    v1::PadShape::Circle { diameter_nm } => PreviewShape::Circle {
+                        diameter: mm(*diameter_nm),
+                    },
+                    v1::PadShape::Polygon { points } => PreviewShape::Polygon {
+                        points: points.iter().map(mm2).collect(),
+                    },
+                    v1::PadShape::Outline { start, segments } => PreviewShape::Polygon {
+                        points: std::iter::once(start)
+                            .chain(segments.iter().map(|s| &s.to))
+                            .map(mm2)
+                            .collect(),
+                    },
+                };
+                let drill = pad.hole.as_ref().map(|h| match &h.shape {
+                    v1::HoleShape::Round { diameter_nm } => mm(*diameter_nm),
+                    v1::HoleShape::Slot { size, .. } => mm(size[0].min(size[1])),
+                });
+                let unplated = pad.hole.as_ref().is_some_and(|h| !h.plated);
+                let pin_one = !pin_one_marked && !pin1.is_empty() && pad.terminal == pin1;
+                pin_one_marked |= pin_one;
+                PreviewPad {
+                    at: mm2(&pad.at),
+                    rotation: pad.rot_mdeg as f32 / 1000.0,
+                    shape,
+                    drill,
+                    pin_one,
+                    mechanical: pad.kind.is_some() || pad.terminal.is_empty() || unplated,
+                }
+            })
+            .collect::<Vec<_>>();
+        let [l, w, h] = generation.package.geometry.envelope_nm;
+        Self {
+            pad_count: pads.iter().filter(|p| !p.mechanical).count(),
+            pads,
+            courtyard: footprint.courtyard.iter().map(mm2).collect(),
+            silk: footprint
+                .silk
+                .iter()
+                .map(|g| stroke(&g.shape))
+                .filter(|line| line.len() > 1)
+                .collect(),
+            envelope: [mm(l), mm(w), mm(h)],
+        }
+    }
+
+    /// The overall size line: `L × W × H mm · N pads`.
+    pub fn summary(&self) -> String {
+        let [l, w, h] = self.envelope;
+        let n = |v: f32| crate::kit::number_text(f64::from(v));
+        format!(
+            "{} × {} × {} mm · {}",
+            n(l),
+            n(w),
+            n(h),
+            crate::kit::counted(self.pad_count, "pad", "pads")
+        )
+    }
 }
 
 /// A check of a request's values by its module, off the UI thread (D1:
-/// a value the module refuses is marked on its field as it is edited).
+/// a value the module refuses is marked on its field as it is edited),
+/// with the part's preview when the module makes it.
 pub struct Checking {
     /// The request being checked.
     pub request: MakeRequest,
-    receiver: Receiver<Vec<ParamProblem>>,
+    receiver: Receiver<Checked>,
 }
 
 impl std::fmt::Debug for Checking {
@@ -493,13 +719,13 @@ impl std::fmt::Debug for Checking {
 }
 
 impl Checking {
-    /// The module's problems once the check is done. A check that could
+    /// The module's answer once the check is done. A check that could
     /// not run reports nothing: the make itself still refuses.
-    pub fn poll(&mut self) -> Option<Vec<ParamProblem>> {
+    pub fn poll(&mut self) -> Option<Checked> {
         match self.receiver.try_recv() {
-            Ok(problems) => Some(problems),
+            Ok(checked) => Some(checked),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Vec::new()),
+            Err(TryRecvError::Disconnected) => Some(Checked::default()),
         }
     }
 }
@@ -515,15 +741,74 @@ pub fn check(
     let fork = engine.fork();
     let (sender, receiver) = std::sync::mpsc::channel();
     let repaint = ctx.clone();
-    let checked = request.clone();
+    let asked = request.clone();
     std::thread::Builder::new()
         .name("sparksmith-check-part".into())
         .spawn(sparksmith_core::library::standards::carried(move || {
-            let _ = sender.send(refusals(&fork, &checked, scope).unwrap_or_default());
+            let _ = sender.send(checked(&fork, &asked, scope).unwrap_or_default());
             repaint.request_repaint();
         }))
         .ok()?;
     Some(Checking { request, receiver })
+}
+
+/// The module's suggestions for the parameters derived from others, at
+/// `request`'s values (`derive-params`), on a session over a fork of
+/// `engine`. Changes nothing.
+pub fn suggestions(engine: &Engine, request: &MakeRequest) -> Result<GeneratorParams, String> {
+    let mut fork = engine.fork();
+    let params = part_params(engine, request, GeneratorScope::Component);
+    let mut session = Session::lending();
+    session
+        .lend(&mut fork, None, |s| s.derive_params(&params))
+        .map_err(|e| crate::refusal::automation_error(&e))
+}
+
+/// The module's suggestions being made off the UI thread, at the values
+/// of the parameters they derive from (`drivers`).
+pub struct Deriving {
+    /// The driver values the suggestions are for: they apply while the
+    /// form still holds these.
+    pub drivers: GeneratorParams,
+    receiver: Receiver<GeneratorParams>,
+}
+
+impl std::fmt::Debug for Deriving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deriving")
+    }
+}
+
+impl Deriving {
+    /// The suggestions once made; none when they could not be.
+    pub fn poll(&mut self) -> Option<GeneratorParams> {
+        match self.receiver.try_recv() {
+            Ok(suggested) => Some(suggested),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(GeneratorParams::new()),
+        }
+    }
+}
+
+/// Ask `request`'s module for its suggestions off the UI thread; `None`
+/// when no thread could start.
+pub fn derive(
+    ctx: &egui::Context,
+    engine: &Engine,
+    request: MakeRequest,
+    drivers: GeneratorParams,
+) -> Option<Deriving> {
+    let fork = engine.fork();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let repaint = ctx.clone();
+    std::thread::Builder::new()
+        .name("sparksmith-derive-part".into())
+        .spawn(sparksmith_core::library::standards::carried(move || {
+            let _ = sender.send(suggestions(&fork, &request).unwrap_or_default());
+            repaint.request_repaint();
+        }))
+        .ok()?;
+    Some(Deriving { drivers, receiver })
 }
 
 /// The component lineages the project has published.

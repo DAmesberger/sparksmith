@@ -33,11 +33,12 @@ use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
+use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
     Footprint, Generation, Grammar, Graphic, Lead, Opening, Package, PackageGeometry, Pad,
-    PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule,
-    Scope, Side, Symbol, SymbolPin, Terminal,
+    PadShape, Param, ParamType, ParamValue, Params, PartOffer, Preset, Primitive, Problem, Request,
+    Rule, Scope, Side, Symbol, SymbolPin, Terminal, VisibleWhen,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -82,6 +83,49 @@ const TOP_EDGE_NM: i64 = 30_000;
 const DOT_DEPTH_NM: i64 = 5_000;
 const DOT_RADIUS_NM: [i64; 2] = [100_000, 250_000];
 
+/// The pitch's range.
+const PITCH_RANGE_NM: [i64; 2] = [100 * UM, 3 * MM];
+/// The standard pitches a form offers at once: 0.4, 0.5, 0.65 and 0.8 mm.
+const PITCHES_NM: [i64; 4] = [400_000, 500_000, 650_000, 800_000];
+/// The terminal width's, body's and exposed pad's ranges.
+const TERMINAL_WIDTH_RANGE_NM: [i64; 2] = [50 * UM, 2 * MM];
+const BODY_RANGE_NM: [i64; 2] = [300 * UM, 30 * MM];
+const PAD_RANGE_NM: [i64; 2] = [50 * UM, 30 * MM];
+/// What the body edges follow: the rows (and the terminal width, length
+/// and pull-back, which set the corner room).
+const BODY_DRIVERS: [&str; 7] = [
+    "sides",
+    "terminals",
+    "terminals_short",
+    "pitch",
+    "terminal_width",
+    "terminal_length",
+    "pullback",
+];
+/// What the exposed pad follows: the body inside the terminals and the
+/// pad clearance.
+const PAD_DRIVERS: [&str; 9] = [
+    "sides",
+    "terminals",
+    "terminals_short",
+    "pitch",
+    "exposed_pad",
+    "body_length",
+    "body_width",
+    "terminal_length",
+    "pad_clearance",
+];
+/// A derived terminal width is at least this many eighths of the pitch to
+/// stay (the presets give 3/8 to 5/8: 0.3 mm at 0.8, 0.25 at 0.5).
+const TERMINAL_WIDTH_LEAST_EIGHTHS: i64 = 3;
+/// A suggested terminal width is rounded down to 5 µm.
+const TERMINAL_WIDTH_ROUND_NM: i64 = 5 * UM;
+/// A suggested exposed pad leaves 0.1 mm more than twice the pad clearance
+/// inside the terminals, rounded down to 0.05 mm (the QFN-16 3 × 3 mm
+/// preset's 1.7 mm pad).
+const PAD_MARGIN_NM: i64 = 100_000;
+const PAD_ROUND_NM: i64 = 50_000;
+
 pub struct NoLead;
 
 export_generator!(NoLead);
@@ -98,7 +142,7 @@ fn length(key: &str, label: &str, range: [i64; 2], default: i64, group: &str) ->
         },
         default: ParamValue::Int(default),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -107,7 +151,7 @@ const MAX_LAND_NM: i64 = 10_000_000;
 
 /// A parameter of a given land pattern (0: estimated).
 fn given(key: &str, label: &str, range: [i64; 2], help: &str) -> Param {
-    let mut param = length(key, label, range, 0, "lands");
+    let mut param = length(key, label, range, 0, "lands").advanced();
     param.help = Some(help.into());
     param
 }
@@ -120,10 +164,11 @@ fn count(key: &str, label: &str, min: i64, default: i64) -> Param {
         ty: ParamType::Count {
             min,
             max: MAX_PER_SIDE,
+            step: None,
         },
         default: ParamValue::Int(default),
         group: Some("terminals".into()),
-        context: None,
+        ..Param::BLANK
     }
 }
 
@@ -136,7 +181,7 @@ fn description() -> Description {
 /// The description, with `presets` (generate checks parameters against it
 /// without reading the preset table).
 fn description_with(presets: Vec<Preset>) -> Description {
-    let mut web = length("mask_web", "Least mask web", [0, MM], 100_000, "lands");
+    let mut web = length("mask_web", "Least mask web", [0, MM], 100_000, "lands").advanced();
     web.help = Some(
         "The least solder-mask web between two lands; the project's mask rules fill it.".into(),
     );
@@ -147,7 +192,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
         [0, MM],
         200_000,
         "lands",
-    );
+    )
+    .advanced()
+    .visible_when_flag("exposed_pad", true);
     clearance.help = Some(
         "The least gap between the exposed pad and a perimeter land; the project's land rules fill it."
             .into(),
@@ -173,7 +220,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
             default: ParamValue::Text("four".into()),
             group: Some("terminals".into()),
-            context: None,
+            ..Param::BLANK
         },
         count("terminals", "Terminals per long side", 1, 4),
         count(
@@ -181,43 +228,42 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "Terminals per short side (0 on two sides)",
             0,
             4,
-        ),
-        length("pitch", "Pitch", [100 * UM, 3 * MM], 500_000, "terminals"),
+        )
+        .visible_when_is("sides", &["four"])
+        .derived_from(&["sides"]),
+        length("pitch", "Pitch", PITCH_RANGE_NM, 500_000, "terminals")
+            .quick_lengths_nm(&PITCHES_NM),
         length(
             "terminal_length",
             "Terminal length",
             [50 * UM, 3 * MM],
             400_000,
             "terminals",
-        ),
+        )
+        .advanced(),
         length(
             "terminal_width",
             "Terminal width",
-            [50 * UM, 2 * MM],
+            TERMINAL_WIDTH_RANGE_NM,
             250_000,
             "terminals",
-        ),
-        length(
-            "body_length",
-            "Body length (x)",
-            [300 * UM, 30 * MM],
-            3 * MM,
-            "body",
-        ),
-        length(
-            "body_width",
-            "Body width (y)",
-            [300 * UM, 30 * MM],
-            3 * MM,
-            "body",
-        ),
+        )
+        .advanced()
+        .derived_from(&["pitch", "mask_web", "land_width"]),
+        length("body_length", "Body length (x)", BODY_RANGE_NM, 3 * MM, "body")
+            .advanced()
+            .derived_from(&BODY_DRIVERS),
+        length("body_width", "Body width (y)", BODY_RANGE_NM, 3 * MM, "body")
+            .advanced()
+            .derived_from(&BODY_DRIVERS),
         length(
             "body_height",
             "Body height",
             [100 * UM, 5 * MM],
             900_000,
             "body",
-        ),
+        )
+        .advanced(),
         Param {
             key: "exposed_pad".into(),
             label: "Exposed pad".into(),
@@ -225,22 +271,28 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ty: ParamType::Bool,
             default: ParamValue::Bool(true),
             group: Some("exposed pad".into()),
-            context: None,
+            ..Param::BLANK
         },
         length(
             "pad_length",
             "Exposed pad length (x)",
-            [50 * UM, 30 * MM],
+            PAD_RANGE_NM,
             1_700_000,
             "exposed pad",
-        ),
+        )
+        .advanced()
+        .visible_when_flag("exposed_pad", true)
+        .derived_from(&PAD_DRIVERS),
         length(
             "pad_width",
             "Exposed pad width (y)",
-            [50 * UM, 30 * MM],
+            PAD_RANGE_NM,
             1_700_000,
             "exposed pad",
-        ),
+        )
+        .advanced()
+        .visible_when_flag("exposed_pad", true)
+        .derived_from(&PAD_DRIVERS),
         web,
         clearance,
         given("land_width", "Land width", [0, MAX_LAND_NM], "The recommended land pattern's land width; 0 for the estimate from the terminal."),
@@ -268,8 +320,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             },
             default: ParamValue::Text("sawn".into()),
             group: Some("body".into()),
-            context: None,
-        },
+            ..Param::BLANK
+        }
+        .advanced(),
         Param {
             key: "wettable_flank".into(),
             label: "Wettable flanks".into(),
@@ -277,22 +330,26 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ty: ParamType::Bool,
             default: ParamValue::Bool(false),
             group: Some("terminals".into()),
-            context: None,
-        },
+            ..Param::BLANK
+        }
+        .advanced(),
         length(
             "pullback",
             "Terminal pull-back",
             [0, MM],
             0,
             "terminals",
-        ),
+        )
+        .advanced(),
         length(
             "window_diameter",
             "Sensor opening diameter",
             [100 * UM, 5 * MM],
             600_000,
             "body",
-        ),
+        )
+        .advanced()
+        .visible_when_is("construction", &["sensor_window"]),
     ];
     params.extend(explicit_params());
     params.push(sparksmith_generator_sdk::marking::param());
@@ -371,8 +428,9 @@ fn list(key: &str, label: &str, help: &str, of: ParamType, max: usize, group: &s
         },
         default: ParamValue::List(Vec::new()),
         group: Some(group.into()),
-        context: None,
+        ..Param::BLANK
     }
+    .advanced()
 }
 
 /// The parameters of terminals and lands given one by one.
@@ -394,7 +452,7 @@ fn explicit_params() -> Vec<Param> {
     let most = explicit::MAX_LANDS;
     let t = "terminals given one by one";
     let l = "lands given one by one";
-    vec![
+    let params = vec![
         list(
             "terminal_numbers",
             "Number of each terminal rectangle",
@@ -518,7 +576,22 @@ fn explicit_params() -> Vec<Param> {
             most,
             l,
         ),
-    ]
+    ];
+    // The rest of a package given one by one applies once its terminal
+    // numbers are given.
+    params
+        .into_iter()
+        .map(|p| {
+            if p.key == "terminal_numbers" {
+                p
+            } else {
+                p.visible_when(VisibleWhen::NotEquals {
+                    param: "terminal_numbers".into(),
+                    values: vec![ParamValue::List(Vec::new())],
+                })
+            }
+        })
+        .collect()
 }
 
 type Point2 = [i64; 2];
@@ -1256,6 +1329,198 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
     })
 }
 
+/// `value` rounded up to a multiple of `step` (`step` > 0, `value` ≥ 0).
+fn ceil_to(value: i64, step: i64) -> i64 {
+    if step <= 0 {
+        return value;
+    }
+    value
+        .max(0)
+        .saturating_add(step - 1)
+        .checked_div(step)
+        .unwrap_or(0)
+        .saturating_mul(step)
+}
+
+/// `value` rounded down to a multiple of `step` (`step` > 0, `value` ≥ 0).
+fn floor_to(value: i64, step: i64) -> i64 {
+    value
+        .max(0)
+        .checked_div(step)
+        .unwrap_or(0)
+        .saturating_mul(step)
+}
+
+/// `current` when it lies in `[low, high]`, else `nominal`: a derived value
+/// keeps what the person (or the preset) chose while it still suits the
+/// drivers, so only a change that needs it moves it.
+fn keep_or(current: Option<i64>, low: i64, high: i64, nominal: i64) -> i64 {
+    match current {
+        Some(v) if (low..=high).contains(&v) => v,
+        _ => nominal,
+    }
+}
+
+fn put(out: &mut Params, key: &str, value: i64) {
+    out.insert(key.into(), ParamValue::Int(value));
+}
+
+/// The terminal width at `pitch`: half the pitch to 5 µm (the presets'
+/// 0.2 mm at 0.4, 0.25 at 0.5), and, when the lands are estimated, at most
+/// the pitch less the least copper gap (`gap`, the mask web and the mask
+/// expansion on both sides; the module's mask-web rule). The current width
+/// stays while it keeps those rules and is at least 3/8 of the pitch.
+fn terminal_width_for(pitch: i64, gap: Option<i64>, current: Option<i64>) -> i64 {
+    let most = match gap {
+        Some(gap) => pitch.saturating_sub(gap),
+        None => pitch - 1,
+    }
+    .min(pitch - 1);
+    let nominal = floor_to(pitch / 2, TERMINAL_WIDTH_ROUND_NM)
+        .min(most)
+        .clamp(TERMINAL_WIDTH_RANGE_NM[0], TERMINAL_WIDTH_RANGE_NM[1]);
+    let least = pitch.saturating_mul(TERMINAL_WIDTH_LEAST_EIGHTHS) / 8;
+    keep_or(current, least, most, nominal)
+}
+
+/// The body edge `k` terminals at `pitch` run along. The row, (k − 1) ×
+/// pitch + terminal width, must fit it (the module's rule), and on four
+/// sides with room at each end for the crossing row's terminals (`corner`,
+/// their length and pull-back). The nominal body is the first whole mm of at
+/// least (k + 2) × pitch on four sides and k × pitch on two (every QFN and
+/// DFN starter row is that size), and at least the row with its corners. The
+/// current body stays while it holds the row and is at most 1.5 × the
+/// nominal.
+fn body_for(four: bool, k: i64, pitch: i64, width: i64, corner: i64) -> (i64, i64, i64) {
+    let row = (k - 1).max(0).saturating_mul(pitch).saturating_add(width);
+    let least = if four {
+        row.saturating_add(corner.saturating_mul(2))
+    } else {
+        row
+    };
+    let rows = if four { k.saturating_add(2) } else { k };
+    let nominal = ceil_to(rows.saturating_mul(pitch).max(least), MM)
+        .clamp(BODY_RANGE_NM[0], BODY_RANGE_NM[1]);
+    (least, nominal.saturating_mul(3) / 2, nominal)
+}
+
+/// One side of the exposed pad: `inner` is the body inside the terminals
+/// across it, `most` the largest the module and the trimmed lands allow
+/// (inside the terminals, the pad clearance from lands whose heels are
+/// pulled back to the terminal centres). The nominal leaves twice the pad
+/// clearance and 0.1 mm inside the terminals, to 0.05 mm; the current size
+/// stays while it is at least 3/4 of that and at most `most`.
+fn pad_for(inner: i64, most: i64, clearance: i64, current: Option<i64>) -> i64 {
+    let nominal = floor_to(
+        inner
+            .saturating_sub(clearance.saturating_mul(2))
+            .saturating_sub(PAD_MARGIN_NM),
+        PAD_ROUND_NM,
+    )
+    .clamp(PAD_RANGE_NM[0], PAD_RANGE_NM[1]);
+    let least = nominal.saturating_mul(3) / 4;
+    keep_or(current, least, most.min(inner - 1), nominal)
+}
+
+/// The values that follow the rows, in one pass: the short-side count (the
+/// long side's for a new QFN, 0 on two sides), the terminal width (from the
+/// pitch), the body edges (from the rows) and the exposed pad (from the
+/// body). Nothing for a package given terminal by terminal. Integers only;
+/// a value that does not read leaves what follows it alone.
+fn derive(params: &Params) -> Params {
+    let mut out = Params::new();
+    if matches!(params.get("terminal_numbers"), Some(ParamValue::List(l)) if !l.is_empty()) {
+        return out;
+    }
+    let (Some(sides), Some(n), Some(pitch)) = (
+        ux::text(params, "sides"),
+        ux::int(params, "terminals"),
+        ux::int(params, "pitch"),
+    ) else {
+        return out;
+    };
+    if !(PITCH_RANGE_NM[0]..=PITCH_RANGE_NM[1]).contains(&pitch) || !(1..=MAX_PER_SIDE).contains(&n)
+    {
+        return out;
+    }
+    let four = sides == "four";
+    let m = match ux::int(params, "terminals_short") {
+        _ if !four => 0,
+        Some(m) if (1..=MAX_PER_SIDE).contains(&m) => m,
+        _ => n,
+    };
+    put(&mut out, "terminals_short", m);
+    // The least copper gap the module's mask-web rule keeps between
+    // estimated lands; none with a given land width.
+    let gap = match (
+        ux::int(params, "land_width"),
+        ux::int(params, "mask_web"),
+        ux::int(params, v1::BOARD_MASK_EXPANSION),
+    ) {
+        (Some(0), Some(web), Some(expansion)) => {
+            Some(web.saturating_add(expansion.saturating_mul(2)).max(0))
+        }
+        _ => None,
+    };
+    let width = terminal_width_for(pitch, gap, ux::int(params, "terminal_width"));
+    put(&mut out, "terminal_width", width);
+    let (Some(tl), Some(pullback)) = (
+        ux::int(params, "terminal_length"),
+        ux::int(params, "pullback"),
+    ) else {
+        return out;
+    };
+    let corner = tl.saturating_add(pullback);
+    let (least, most, nominal) = body_for(four, n, pitch, width, corner);
+    let bl = keep_or(ux::int(params, "body_length"), least, most, nominal);
+    put(&mut out, "body_length", bl);
+    let bw = if four {
+        let (least, most, nominal) = body_for(true, m, pitch, width, corner);
+        keep_or(ux::int(params, "body_width"), least, most, nominal)
+    } else {
+        // Two sides: the width is the person's, while opposite terminals
+        // do not meet across it (the module's rule); else the first whole
+        // mm past them.
+        let meet = corner.saturating_mul(2);
+        keep_or(
+            ux::int(params, "body_width"),
+            meet.saturating_add(1),
+            BODY_RANGE_NM[1],
+            ceil_to(meet.saturating_add(1), MM),
+        )
+    }
+    .clamp(BODY_RANGE_NM[0], BODY_RANGE_NM[1]);
+    put(&mut out, "body_width", bw);
+    let (Some(true), Some(clearance)) = (
+        ux::flag(params, "exposed_pad"),
+        ux::int(params, "pad_clearance"),
+    ) else {
+        return out;
+    };
+    // Lands sit across y on both rows; across x only on four sides.
+    let heel = |body: i64| {
+        body.saturating_sub(tl)
+            .saturating_sub(pullback.saturating_mul(2))
+            .saturating_sub(clearance.saturating_mul(2))
+    };
+    let tl2 = tl.saturating_mul(2);
+    let (inner_x, most_x) = if four {
+        (bl.saturating_sub(tl2), heel(bl))
+    } else {
+        (bl, bl.saturating_sub(clearance.saturating_mul(2)))
+    };
+    let length = pad_for(inner_x, most_x, clearance, ux::int(params, "pad_length"));
+    put(&mut out, "pad_length", length);
+    let width = pad_for(
+        bw.saturating_sub(tl2),
+        heel(bw),
+        clearance,
+        ux::int(params, "pad_width"),
+    );
+    put(&mut out, "pad_width", width);
+    out
+}
+
 impl Generator for NoLead {
     fn describe() -> Description {
         description()
@@ -1267,6 +1532,10 @@ impl Generator for NoLead {
 
     fn generate_for_given_lands(request: &Request) -> Result<Generation, Vec<Problem>> {
         generate(request, false)
+    }
+
+    fn derive_params(params: &Params) -> Params {
+        derive(params)
     }
 }
 

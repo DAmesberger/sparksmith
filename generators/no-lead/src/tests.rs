@@ -658,3 +658,246 @@ fn part_presets_name_and_type_their_pins() -> Result<(), Vec<Problem>> {
     assert!(named(&g).iter().all(|(k, n, d)| k == n && *d == Passive));
     Ok(())
 }
+
+/// The values a form holds at `preset` (the defaults without one): every
+/// parameter of the module's description, the preset's values over them.
+fn form_values(preset_key: Option<&str>) -> v1::Params {
+    let described = sdk::described::<NoLead>();
+    let mut values: v1::Params = described
+        .params()
+        .iter()
+        .map(|p| (p.key.clone(), p.default.clone()))
+        .collect();
+    if let Some(key) = preset_key {
+        values.extend(preset(key));
+    }
+    values
+}
+
+/// What the form shows up front at `values`.
+fn primary_shown(values: &v1::Params) -> Vec<String> {
+    sdk::described::<NoLead>()
+        .params()
+        .iter()
+        .filter(|p| p.tier == v1::ParamTier::Primary && p.visible(values))
+        .map(|p| p.key.clone())
+        .collect()
+}
+
+#[test]
+fn the_form_opens_on_two_to_six_primary_controls() {
+    let mut sets = vec![(String::from("defaults"), form_values(None))];
+    for p in description().presets() {
+        sets.push((p.key.clone(), form_values(Some(&p.key))));
+    }
+    for (name, values) in &sets {
+        let shown = primary_shown(values);
+        assert!((2..=6).contains(&shown.len()), "{name}: {shown:?}");
+    }
+    assert_eq!(
+        primary_shown(&form_values(None)),
+        [
+            "sides",
+            "terminals",
+            "terminals_short",
+            "pitch",
+            "exposed_pad"
+        ]
+    );
+    assert_eq!(
+        primary_shown(&form_values(Some("no-lead-dfn-8-2x2-0.5"))),
+        ["sides", "terminals", "pitch", "exposed_pad"]
+    );
+}
+
+/// The exposed pad's geometry shows only with the pad, the terminals given
+/// one by one only once their numbers are, the sensor opening only on a
+/// sensor.
+#[test]
+fn mode_fields_show_only_in_their_mode() {
+    let shown = |values: &v1::Params| -> Vec<String> {
+        sdk::described::<NoLead>()
+            .params()
+            .iter()
+            .filter(|p| p.visible(values))
+            .map(|p| p.key.clone())
+            .collect()
+    };
+    let rows = shown(&form_values(None));
+    for key in [
+        "pad_length",
+        "pad_width",
+        "pad_clearance",
+        "terminal_numbers",
+    ] {
+        assert!(rows.iter().any(|k| k == key), "{key}");
+    }
+    for key in ["terminal_x", "given_land_numbers", "window_diameter"] {
+        assert!(!rows.iter().any(|k| k == key), "{key}");
+    }
+    let mut no_pad = form_values(None);
+    no_pad.insert("exposed_pad".into(), ParamValue::Bool(false));
+    let no_pad = shown(&no_pad);
+    for key in ["pad_length", "pad_width", "pad_clearance"] {
+        assert!(!no_pad.iter().any(|k| k == key), "{key}");
+    }
+    let given = shown(&form_values(Some("no-lead-ti-dml0010a")));
+    for key in ["terminal_x", "given_land_numbers", "given_land_drill"] {
+        assert!(given.iter().any(|k| k == key), "{key}");
+    }
+    let sensor = shown(&form_values(Some(
+        "no-lead-dfn-4-1.5x1.5-0.8-sensirion-sht4x",
+    )));
+    assert!(sensor.iter().any(|k| k == "window_diameter"));
+    assert!(!sensor.iter().any(|k| k == "terminals_short"));
+}
+
+/// The form metadata names real parameters and fits their types, as the
+/// host's install check requires.
+#[test]
+fn form_metadata_fits_the_parameters_it_names() {
+    use sdk::abi::params::fits;
+    let d = sdk::described::<NoLead>();
+    let params = d.params();
+    let named = |key: &str| params.iter().find(|p| p.key == key);
+    for p in params {
+        if let Some(when) = &p.visible_when {
+            let other = named(when.param());
+            assert!(other.is_some_and(|o| o.key != p.key), "{}", p.key);
+            assert!(!when.values().is_empty(), "{}", p.key);
+            assert!(
+                when.values()
+                    .iter()
+                    .all(|v| other.is_some_and(|o| fits(&o.ty, v))),
+                "{}",
+                p.key
+            );
+        }
+        for driver in &p.derived_from {
+            assert!(driver != &p.key && named(driver).is_some(), "{}", p.key);
+        }
+        assert!(p.quick_values.iter().all(|v| fits(&p.ty, v)), "{}", p.key);
+    }
+    assert!(d.capabilities.iter().any(|c| c.name == v1::DERIVE_PARAMS));
+}
+
+/// `values` with the module's suggestions applied, as a form applies them
+/// with nothing pinned.
+fn derived(values: &v1::Params) -> v1::Params {
+    let mut out = values.clone();
+    out.extend(sdk::derive::<NoLead>(values));
+    out
+}
+
+/// The part at `values` (drivers already changed) after one round of
+/// suggestions: made in every scope, every terminal on its land, every
+/// terminal with a contact, and a fixpoint.
+fn check_derived(name: &str, values: &v1::Params) -> Result<(), String> {
+    let after = derived(values);
+    let again = sdk::derive::<NoLead>(&after);
+    if !again.is_empty() {
+        return Err(format!("{name}: not a fixpoint, then {again:?}"));
+    }
+    for scope in [Scope::Component, Scope::Package] {
+        let request = Request {
+            abi: v1::ABI,
+            scope,
+            params: after.clone(),
+        };
+        let g = sdk::generate::<NoLead>(&request).map_err(|e| format!("{name}: {e:?}"))?;
+        let off = golden::leads_off_their_lands(&g, 50_000);
+        if !off.is_empty() {
+            return Err(format!("{name}: {off:?}"));
+        }
+        let missing = golden::terminals_without_contacts(&g);
+        if !missing.is_empty() {
+            return Err(format!("{name}: {missing:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// 16 → 32 terminals at every standard pitch, with the exposed pad on and
+/// off: QFN 4 → 8 a side, DFN 8 → 16 a side.
+#[test]
+fn changing_the_terminals_and_pitch_derives_a_valid_part() -> Result<(), String> {
+    let mut checked = 0;
+    for key in [
+        "no-lead-qfn-16-3x3-0.5",
+        "no-lead-qfn-32-5x5-0.5",
+        "no-lead-qfn-16-4x4-0.65-ti-rgv",
+        "no-lead-dfn-10-3x3-0.5",
+        "no-lead-dfn-6-2x2-0.65",
+    ] {
+        let start = form_values(Some(key));
+        let four = start.get("sides") == Some(&ParamValue::Text("four".into()));
+        for pitch in PITCHES_NM {
+            for pad in [true, false] {
+                for pins in (16..=32).step_by(if four { 4 } else { 2 }) {
+                    let mut values = start.clone();
+                    values.insert("pitch".into(), ParamValue::Int(pitch));
+                    values.insert("exposed_pad".into(), ParamValue::Bool(pad));
+                    if four {
+                        values.insert("terminals".into(), ParamValue::Int(pins / 4));
+                        values.insert("terminals_short".into(), ParamValue::Int(pins / 4));
+                    } else {
+                        values.insert("terminals".into(), ParamValue::Int(pins / 2));
+                    }
+                    let name = format!("{key} {pins} terminals at {pitch} nm, pad {pad}");
+                    check_derived(&name, &values)?;
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 100);
+    Ok(())
+}
+
+/// A sweep from every row preset: each driver alone across its range, the
+/// sides switched both ways and the exposed pad turned on and off.
+#[test]
+fn every_row_preset_follows_each_driver() -> Result<(), String> {
+    for p in description().presets() {
+        if p.key.starts_with("no-lead-ti-") {
+            continue;
+        }
+        let construction = p.params.get("construction").cloned();
+        let start = form_values(Some(&p.key));
+        let mut changes: Vec<(&str, ParamValue)> = Vec::new();
+        // An LGA has four sides and no pad; a sensor two and no pad.
+        if construction.is_none() {
+            changes.push(("sides", ParamValue::Text("two".into())));
+            changes.push(("sides", ParamValue::Text("four".into())));
+            changes.push(("exposed_pad", ParamValue::Bool(true)));
+            changes.push(("exposed_pad", ParamValue::Bool(false)));
+        }
+        for n in [1, 2, 5, 9, 16, 24] {
+            changes.push(("terminals", ParamValue::Int(n)));
+            changes.push(("terminals_short", ParamValue::Int(n)));
+        }
+        for pitch in PITCHES_NM {
+            changes.push(("pitch", ParamValue::Int(pitch)));
+        }
+        for (key, value) in changes {
+            let mut values = start.clone();
+            values.insert(key.into(), value.clone());
+            // Other terminals make another part: a datasheet's pin table
+            // no longer applies, and a person clears it (the module
+            // refuses a table naming pins the package lacks).
+            if key != "pitch" {
+                values.insert(sdk::pins::KEY.into(), ParamValue::List(Vec::new()));
+            }
+            check_derived(&format!("{} {key} = {value:?}", p.key), &values)?;
+        }
+    }
+    Ok(())
+}
+
+/// A package given terminal by terminal follows nothing.
+#[test]
+fn a_package_given_terminal_by_terminal_derives_nothing() {
+    let mut values = form_values(Some("no-lead-ti-dml0010a"));
+    values.insert("pitch".into(), ParamValue::Int(400_000));
+    assert!(sdk::derive::<NoLead>(&values).is_empty());
+}

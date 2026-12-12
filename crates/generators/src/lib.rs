@@ -27,7 +27,7 @@ pub mod validate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod worker;
 
-use sparksmith_generator_abi::v1::{self, Description, ErrorBody, Generation, Request};
+use sparksmith_generator_abi::v1::{self, Description, ErrorBody, Generation, Params, Request};
 use sparksmith_generator_abi::{CodecError, Failure, Generated, GeneratorRuntime, codec};
 use wasmi::errors::{ErrorKind, MemoryError};
 use wasmi::{
@@ -693,6 +693,70 @@ impl Loaded<'_> {
     }
 }
 
+/// Most suggestions one [`v1::DERIVE_PARAMS`] reply may carry: no more than
+/// a description may declare parameters.
+const MAX_SUGGESTIONS: usize = 512;
+
+impl Loaded<'_> {
+    /// Run the [`v1::DERIVE_PARAMS`] capability at `params` and return the
+    /// module's suggestions, decoded and bounded. A module built before the
+    /// capability existed refuses it as unknown: it suggests nothing. A
+    /// suggestion is checked against the description by whoever applies it.
+    pub fn derive_params(&self, params: &Params) -> Result<Params, Failure> {
+        check_module_size(self.bytes, self.runtime.limits.module_bytes)?;
+        let invoke = v1::Invoke {
+            abi: v1::ABI,
+            capability: v1::DERIVE_PARAMS.into(),
+            params: params.clone(),
+            scope: None,
+        };
+        let bytes = codec::encode(&invoke).map_err(|e| {
+            fail(
+                "generator.request_invalid",
+                format!("The request could not be written: {e}. It was not run."),
+            )
+        })?;
+        let raw = self.invoke_raw(&bytes)?;
+        let limit = self.runtime.limits.response_bytes;
+        match raw.status {
+            v1::STATUS_OK => {
+                let suggested: Params = codec::decode(&raw.body, limit)
+                    .map_err(|e| invalid_output("suggestion", &e))?;
+                if suggested.len() > MAX_SUGGESTIONS {
+                    return Err(fail(
+                        "generator.invalid_output",
+                        format!(
+                            "The generator suggested {} values, more than the {MAX_SUGGESTIONS} allowed. Nothing was changed.",
+                            suggested.len()
+                        ),
+                    ));
+                }
+                Ok(suggested)
+            }
+            v1::STATUS_ERR => {
+                let body: ErrorBody = codec::decode(&raw.body, limit)
+                    .map_err(|e| invalid_output("error report", &e))?;
+                if body.errors.iter().any(|p| p.code == "capability.unknown") {
+                    return Ok(Params::new());
+                }
+                if body.errors.is_empty() {
+                    return Err(fail(
+                        "generator.invalid_output",
+                        "The generator refused the suggestion without saying why. Nothing was changed.",
+                    ));
+                }
+                Err(Failure {
+                    problems: body.errors,
+                })
+            }
+            other => Err(fail(
+                "generator.invalid_output",
+                format!("The generator returned an unknown status {other}. Nothing was changed."),
+            )),
+        }
+    }
+}
+
 /// What one step of a harness plugin returned and took.
 #[cfg(feature = "step")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -863,5 +927,10 @@ impl GeneratorRuntime for WasmiRuntime {
         // A generator is held to its bound before it is parsed.
         check_module_size(module.len(), self.limits.module_bytes)?;
         self.load(module)?.generate(request)
+    }
+
+    fn derive_params(&self, module: &[u8], params: &Params) -> Result<Params, Failure> {
+        check_module_size(module.len(), self.limits.module_bytes)?;
+        self.load(module)?.derive_params(params)
     }
 }
