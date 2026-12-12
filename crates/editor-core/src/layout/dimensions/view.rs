@@ -7,11 +7,11 @@ use super::{FeatureGeometry, board_sketch, features, model, reference_status};
 use crate::Layer;
 use crate::geometry::{Point, Transform2};
 use crate::layout::outline::BoardShapeEvaluator;
-use crate::library::footprint_source::{SketchCurveId, SketchRef};
+use crate::library::footprint_source::{SketchCurveId, SketchPointId, SketchRef};
 use crate::library::{Outline, Segment};
 use crate::model::board::ConstraintTarget;
 use crate::model::dimension::{BoardRef, ReferenceStatus};
-use crate::model::{Placement, Project};
+use crate::model::{BoardShape, Placement, Project};
 
 /// A placement's part frame → board: its position, turn and (on the
 /// bottom) mirror.
@@ -127,6 +127,44 @@ pub fn board_curve_at(
         .map(|(_, c, g)| (c, g))
 }
 
+/// Each mounting hole of a sketch board: its centre's sketch point and
+/// where the stored solve puts it. A dimension to a hole names that point
+/// (`BoardRef::Board(SketchRef::Point)`), which the parts solve holds.
+pub fn board_hole_centres(project: &Project) -> Vec<(SketchPointId, Point)> {
+    let BoardShape::Sketch(sketch) = &project.board_shape else {
+        return Vec::new();
+    };
+    let solved = project.board();
+    sketch
+        .holes
+        .iter()
+        .filter_map(|role| {
+            let hole = solved.holes.iter().find(|h| h.id == role.id)?;
+            Some((role.center.clone(), hole.at))
+        })
+        .collect()
+}
+
+/// The mounting hole under `at` (board mm): within its drill, or within
+/// `reach` of its centre for a small one; the nearest centre wins. Returns
+/// its centre point and where that is.
+pub fn board_hole_at(project: &Project, at: Point, reach: f64) -> Option<(SketchPointId, Point)> {
+    let solved = project.board();
+    let BoardShape::Sketch(sketch) = &project.board_shape else {
+        return None;
+    };
+    sketch
+        .holes
+        .iter()
+        .filter_map(|role| {
+            let hole = solved.holes.iter().find(|h| h.id == role.id)?;
+            let d = (hole.at[0] - at[0]).hypot(hole.at[1] - at[1]);
+            (d <= reach.max(hole.drill / 2.0)).then(|| (d, role.center.clone(), hole.at))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p, c)| (p, c))
+}
+
 /// A reference's geometry in the board and how it resolves. A lost or
 /// inexact 3D model reference gives the geometry it had last; a lost one
 /// with none, `None`.
@@ -142,6 +180,10 @@ pub fn reference_geometry(
             .into_iter()
             .find(|(c, _)| c == curve)
             .map(|(_, g)| g)?,
+        BoardRef::Board(SketchRef::Point(point)) => board_hole_centres(project)
+            .into_iter()
+            .find(|(p, _)| p == point)
+            .map(|(_, at)| FeatureGeometry::Point { at })?,
         BoardRef::Board(_) | BoardRef::FollowedFace(_) => return None,
         BoardRef::Part(f) => {
             let local = if f.is_model() {

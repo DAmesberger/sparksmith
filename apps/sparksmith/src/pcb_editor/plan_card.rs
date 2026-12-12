@@ -389,11 +389,11 @@ fn describe_plan_element(project: &Project, id: Id) -> String {
         if let Some(corr) = lm.corridor(id) {
             return format!("{} ({})", corr.name, lm.layer.name());
         }
-        if lm.edge(id).is_some() {
-            return format!("Edge #{id} ({})", lm.layer.name());
+        if let Some(edge) = lm.edge(id) {
+            return format!("{} ({})", edge_name(lm, edge), lm.layer.name());
         }
         if lm.corner(id).is_some() {
-            return format!("Corner #{id} ({})", lm.layer.name());
+            return format!("{} ({})", corner_name(lm, id), lm.layer.name());
         }
     }
     if let Some(inst) = project.instance(id) {
@@ -552,7 +552,7 @@ pub(super) fn floorplan_hover_target(
             if edge.locked {
                 rows.push(("Locked", "Yes".into()));
             }
-            let content = Content::new(format!("{kind} #{id}"), rows);
+            let content = Content::new(kind.to_owned(), rows);
             let pts: Vec<Pos2> = edge_polyline_on_board(&board, lm, edge)
                 .map(|poly| poly.iter().map(|p| view.screen(p.to_mm_f64())).collect())
                 .unwrap_or_default();
@@ -584,7 +584,7 @@ pub(super) fn floorplan_hover_target(
             if locked {
                 rows.push(("Locked", "Held by locked edge".into()));
             }
-            let content = Content::new(format!("Corner #{id}"), rows);
+            let content = Content::new(corner_name(lm, id), rows);
             let over = Over::Rect(egui::Rect::from_center_size(
                 pointer,
                 egui::vec2(14.0, 14.0),
@@ -2136,7 +2136,7 @@ impl PcbEditor {
                         PlanEdgeKind::Interior => "Shared interior edge",
                         PlanEdgeKind::BoardOutline => "Board outline edge",
                     };
-                    kit::value_row(ui, "Edge", &format!("#{id} ({kind})"));
+                    kit::value_row(ui, "Edge", kind);
                     kit::value_row(ui, "Layer", &layer.name());
                     let adj = adjacent_area_names(lm, edge);
                     if !adj.is_empty() {
@@ -2161,7 +2161,7 @@ impl PcbEditor {
                         return;
                     };
                     let board = project.board();
-                    kit::value_row(ui, "Corner", &format!("#{id}"));
+                    kit::value_row(ui, "Corner", &corner_name(lm, id));
                     kit::value_row(ui, "Layer", &layer.name());
                     if let Some(pt) = resolve_corner_on_board(&board, &corner.position) {
                         let mm = pt.to_mm_f64();
@@ -2943,6 +2943,38 @@ fn build_power_rail_set(
     let mut cand = project.clone();
     sparksmith_core::plan::apply(&mut cand, cmd.clone()).map_err(|e| e.to_string())?;
     Ok(cmd)
+}
+
+/// A floorplan corner in words, by the areas whose edges meet at it
+/// ("Corner of Area 1 · Area 2"), never its internal id.
+pub(super) fn corner_name(lm: &sparksmith_core::model::floorplan::LayerMap, id: Id) -> String {
+    let mut areas: Vec<&str> = Vec::new();
+    for edge in lm.edges.iter().filter(|e| e.start == id || e.end == id) {
+        for name in adjacent_area_names(lm, edge) {
+            if !areas.contains(&name) {
+                areas.push(name);
+            }
+        }
+    }
+    if areas.is_empty() {
+        "Corner".to_owned()
+    } else {
+        format!("Corner of {}", areas.join(" · "))
+    }
+}
+
+/// A floorplan edge in words, by the areas it bounds ("Edge of Area 1"),
+/// never its internal id.
+pub(super) fn edge_name(
+    lm: &sparksmith_core::model::floorplan::LayerMap,
+    edge: &PlanEdge,
+) -> String {
+    let areas = adjacent_area_names(lm, edge);
+    if areas.is_empty() {
+        "Edge".to_owned()
+    } else {
+        format!("Edge of {}", areas.join(" · "))
+    }
 }
 
 fn adjacent_area_names<'a>(

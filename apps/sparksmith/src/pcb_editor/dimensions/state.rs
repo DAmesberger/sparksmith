@@ -214,6 +214,13 @@ pub(super) fn words(
                 })
             })
             .unwrap_or_else(|| "Board · edge".into()),
+        BoardRef::Board(SketchRef::Point(p))
+            if dimensions::view::board_hole_centres(project)
+                .iter()
+                .any(|(c, _)| c == p) =>
+        {
+            "Board · mounting hole".into()
+        }
         BoardRef::Board(_) => "Board · point".into(),
         BoardRef::FollowedFace(_) => "the linked design".into(),
         BoardRef::Part(f) if f.is_model() => {

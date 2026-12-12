@@ -189,7 +189,9 @@ impl PcbEditor {
                     at: PadPoint::Centre,
                 },
             ),
-            Target::Board { curve, geometry } => Ok(self.pick_board(project, curve, *geometry)),
+            Target::Board { curve, geometry } => {
+                Ok(self.pick_board(project, SketchRef::Curve(curve.clone()), *geometry))
+            }
         }
     }
 
@@ -256,10 +258,10 @@ impl PcbEditor {
     pub(super) fn pick_board(
         &self,
         project: &Project,
-        curve: &SketchCurveId,
+        board: SketchRef,
         geometry: FeatureGeometry,
     ) -> Picked {
-        let reference = BoardRef::Board(SketchRef::Curve(curve.clone()));
+        let reference = BoardRef::Board(board);
         Picked {
             words: words(project, self.shape.evaluator, &reference, None, true),
             reference,

@@ -1701,3 +1701,147 @@ fn gui21_board_shape_h_shortcut_arms_mounting_hole_with_pointer_over_ribbon() ->
     );
     Ok(())
 }
+
+/// QA BUG-S3-12 (GUI-13): Design rules closes like its siblings, with the
+/// header's × and with Esc; Esc in one of its fields only leaves the field.
+#[test]
+fn design_rules_closes_on_its_close_button_and_escape() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.app.pcb.open_design_rules();
+    ax.settle();
+    assert!(ax.app.pcb.design_rules_open());
+    ax.button("Close")?;
+    ax.settle();
+    assert!(
+        !ax.app.pcb.design_rules_open(),
+        "Design rules must close on its × button"
+    );
+    ax.app.pcb.open_design_rules();
+    ax.settle();
+    // Esc in a focused field leaves the field, and the card stays.
+    let field = ax
+        .all_prefix(Role::TextInput, "")
+        .first()
+        .map(|n| n.rect)
+        .ok_or("no rule field")?;
+    ax.click_at(field.center());
+    assert!(
+        ax.ctx.text_edit_focused(),
+        "the rule's field has the keyboard"
+    );
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(!ax.ctx.text_edit_focused());
+    assert!(
+        ax.app.pcb.design_rules_open(),
+        "Esc in a field must not close Design rules"
+    );
+    ax.hover(egui::pos2(600.0, 500.0));
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(
+        !ax.app.pcb.design_rules_open(),
+        "Design rules must close on Escape"
+    );
+    Ok(())
+}
+
+/// Beta.2 QA BUG-S3-11: a part placed on the board at the view centre,
+/// where another part stands, moves to the nearest spot where its
+/// courtyard is clear, and one undo takes back the placement and the
+/// move together.
+#[test]
+fn a_part_placed_over_another_moves_clear_in_the_same_undo_step() -> Fallible {
+    use sparksmith_core::layout::LayoutCommand;
+    use sparksmith_core::layout::courtyard;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let mut engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+    engine.refill_stale()?;
+    let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
+    ax.settle();
+    let centre = ax.app.pcb.view_centre().ok_or("Layout was drawn")?;
+    let at = centre.map(|v| (v * 2.0).round() / 2.0);
+    // A part with a courtyard at the view centre.
+    let project = ax.app.engine.project();
+    let fiducial = project
+        .instances
+        .iter()
+        .find(|i| i.designator.starts_with("FID"))
+        .ok_or("a fiducial")?;
+    let component = fiducial.component;
+    let fiducial = fiducial.id;
+    let there = project
+        .placements
+        .iter()
+        .find(|p| p.instance != fiducial && !p.locked)
+        .ok_or("a part")?
+        .clone();
+    // Freed of its dimensions, so it can be moved to the centre.
+    let holds = |d: &sparksmith_core::model::dimension::PartDimension| {
+        d.refs.iter().any(|r| {
+            matches!(r, sparksmith_core::model::dimension::BoardRef::Part(f)
+                if f.target()
+                    == sparksmith_core::model::board::ConstraintTarget::Placement(there.instance))
+        })
+    };
+    let held: Vec<sparksmith_core::Id> = project
+        .part_dimensions
+        .iter()
+        .filter(|d| holds(d))
+        .map(|d| d.id)
+        .collect();
+    let hosted = || sparksmith_core::Evaluators {
+        footprint: None,
+        board: crate::pcb_editor::board_shape::host_evaluator(),
+    };
+    for id in held {
+        ax.app.engine.apply_hosted(
+            ax.app.engine.revision(),
+            Operation::Dimension(
+                sparksmith_core::layout::dimensions::DimensionCommand::Delete { id },
+            ),
+            hosted(),
+        )?;
+    }
+    ax.app.engine.apply_hosted(
+        ax.app.engine.revision(),
+        Operation::Layout(LayoutCommand::Move {
+            instance: there.instance,
+            position: at,
+            rotation_deg: there.rotation_deg,
+            layer: there.layer,
+        }),
+        hosted(),
+    )?;
+    ax.settle();
+    let before = ax.app.engine.project().instances.len();
+    let ctx = ax.ctx.clone();
+    let place = ax
+        .app
+        .pcb
+        .place_board_part(&ctx, &ax.app.engine, component, false);
+    assert!(place.is_some(), "a fiducial goes on the board alone");
+    ax.app.apply(&ctx, crate::refusal::Origin::Canvas, place);
+    ax.settle();
+    ax.settle();
+    let project = ax.app.engine.project();
+    assert_eq!(project.instances.len(), before + 1, "placed");
+    let placed = project.instances.last().ok_or("the new part")?.id;
+    let moved = project.placement_of(placed).ok_or("it is on the board")?;
+    assert_ne!(moved.position, at, "it moved off the part at the centre");
+    let overlap = courtyard::findings(project).into_iter().find(|f| {
+        f.code == courtyard::COURTYARD_OVERLAP
+            && f.objects
+                .contains(&sparksmith_core::diagnostics::ObjectRef::Instance { id: placed })
+    });
+    assert!(overlap.is_none(), "{overlap:?}");
+    ax.command_key(Key::Z);
+    ax.settle();
+    assert_eq!(
+        ax.app.engine.project().instances.len(),
+        before,
+        "one undo takes back the placement and the move"
+    );
+    Ok(())
+}

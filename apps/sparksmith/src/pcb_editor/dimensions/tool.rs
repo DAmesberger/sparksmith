@@ -48,10 +48,14 @@ impl PcbEditor {
         let picked = match found {
             None => {
                 // Say so: a click that picks nothing is not lost silently.
-                self.dims.error = Some(
+                self.dims.error = Some(if self.is_3d() {
                     "Nothing to dimension there: pick a part's face, edge or pad, or a board edge"
-                        .into(),
-                );
+                        .into()
+                } else {
+                    "Nothing to dimension there: pick a part's face, edge or pad, a board edge or \
+                     mounting hole"
+                        .into()
+                });
                 return;
             }
             Some(Err(why)) => {
@@ -257,7 +261,9 @@ impl PcbEditor {
     /// the last pick or value was refused.
     pub(in crate::pcb_editor) fn dimension_card(&mut self, ui: &mut Ui) -> Option<Operation> {
         let hint = match self.dims.picks.len() {
-            0 => "Pick a part's face, edge, hole or pad, or a board edge",
+            // Layout picks the board's mounting holes too (QA BUG-S3-10).
+            0 if self.is_3d() => "Pick a part's face, edge, hole or pad, or a board edge",
+            0 => "Pick a part's face, edge, hole or pad, a board edge or mounting hole",
             1 => "Pick what to dimension it to",
             _ => "Type the distance and press Enter; Esc starts again",
         };

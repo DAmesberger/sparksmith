@@ -562,6 +562,10 @@ pub struct PcbEditor {
     /// The revision before a 3D part was placed: the new part is selected
     /// once the engine is past it.
     select_placed: Option<u64>,
+    /// The part just placed and the revision that placed it: moved clear
+    /// of the parts there, joined to its placement, unless the document
+    /// changed since (QA BUG-S3-11).
+    clear_placed: Option<(Id, u64)>,
     /// Place component (`pcb.place`) was chosen: the app opens the Place
     /// palette over the board, once.
     place_request: bool,
@@ -775,6 +779,7 @@ impl Default for PcbEditor {
             part_chooser: Default::default(),
             part_section: Default::default(),
             select_placed: None,
+            clear_placed: None,
             place_request: false,
             place_join: None,
             view_centre: None,
@@ -2375,6 +2380,9 @@ impl PcbEditor {
 
     pub fn canvas(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         self.sync(engine);
+        if let Some(operation) = self.clear_placed_move(engine) {
+            return Some(operation);
+        }
         if self.shape.active {
             return self.shape_canvas(ui, engine);
         }

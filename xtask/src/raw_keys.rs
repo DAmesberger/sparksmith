@@ -105,7 +105,7 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "pcb_editor/rules_panel.rs",
-        3,
+        2,
         "text field: Esc reverts a rule value or the tie temperature rise",
     ),
     (

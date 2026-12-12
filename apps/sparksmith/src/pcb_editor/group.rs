@@ -632,16 +632,95 @@ impl PcbEditor {
         }))
     }
 
-    /// The card's body: what the group holds, and its lock.
+    /// The card's body: what the group holds, its lock, and, for two or
+    /// more parts, Arrange.
     pub(super) fn group_section(&mut self, ui: &mut Ui, project: &Project) -> Option<Operation> {
         let group = self.group.clone();
-        kit::section(ui, "pcb-selection", "Selection", true, None, |ui| {
+        let lock = kit::section(ui, "pcb-selection", "Selection", true, None, |ui| {
             kit::value_row(ui, "Holds", &group.summary());
             let mut locked = group.all_locked(project);
             kit::check_row(ui, "Locked", &mut locked).then_some(locked)
         })
         .flatten()
-        .and_then(|locked| self.take_group_lock(locked))
+        .and_then(|locked| self.take_group_lock(locked));
+        lock.or_else(|| self.arrange_section(ui))
+    }
+
+    /// ARRANGE: the selected parts lined up or spaced, the commands
+    /// `pcb.align-*` and `pcb.distribute-*` the Command Palette runs too
+    /// (QA Beta.2: they were reachable only there). Shown for two or more
+    /// parts in Layout.
+    fn arrange_section(&self, ui: &mut Ui) -> Option<Operation> {
+        use sparksmith_core::layout::arrange::{AlignTo, Axis};
+        use sparksmith_ui::ui_kit::{self, Button};
+        if self.view_3d || self.selected().parts.len() < 2 {
+            return None;
+        }
+        type Row<'a> = &'a [(&'a str, &'a str, PcbArrange)];
+        let align: Row<'_> = &[
+            ("Left", "pcb.align-left", PcbArrange::Align(AlignTo::Left)),
+            (
+                "Right",
+                "pcb.align-right",
+                PcbArrange::Align(AlignTo::Right),
+            ),
+            ("Top", "pcb.align-top", PcbArrange::Align(AlignTo::Top)),
+            (
+                "Bottom",
+                "pcb.align-bottom",
+                PcbArrange::Align(AlignTo::Bottom),
+            ),
+            (
+                "H centres",
+                "pcb.align-centres-x",
+                PcbArrange::Align(AlignTo::CentreX),
+            ),
+            (
+                "V centres",
+                "pcb.align-centres-y",
+                PcbArrange::Align(AlignTo::CentreY),
+            ),
+        ];
+        let distribute: Row<'_> = &[
+            (
+                "Horizontally",
+                "pcb.distribute-x",
+                PcbArrange::Distribute(Axis::Horizontal),
+            ),
+            (
+                "Vertically",
+                "pcb.distribute-y",
+                PcbArrange::Distribute(Axis::Vertical),
+            ),
+        ];
+        let registry = crate::keys::registry(ui.ctx());
+        let mut chosen = None;
+        kit::section(ui, "pcb-arrange", "Arrange", true, None, |ui| {
+            for (label, row) in [("Align", align), ("Distribute", distribute)] {
+                kit::row(ui, label, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (text, id, how) in row {
+                            let ready = self.arrange(*how);
+                            let title = registry.get(id).map_or(*text, |c| c.title.as_str());
+                            let tip = crate::keys::labelled(ui.ctx(), title, id);
+                            let response = ui
+                                .add_enabled_ui(ready.is_ok(), |ui| {
+                                    ui_kit::button(ui, *text, Button::Small)
+                                })
+                                .inner
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(
+                                    ready.as_ref().err().cloned().unwrap_or_default(),
+                                );
+                            if response.clicked() {
+                                chosen = ready.ok();
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        chosen
     }
 
     /// The card's footer: Flip for parts, Delete for copper.

@@ -31,7 +31,7 @@ use sparksmith_core::ids::PackageRef;
 use sparksmith_core::layout::dimensions::model::{self, BodyFace};
 use sparksmith_core::layout::dimensions::{FeatureGeometry, features, view};
 use sparksmith_core::layout::outline::BoardShapeEvaluator;
-use sparksmith_core::library::footprint_source::SketchCurveId;
+use sparksmith_core::library::footprint_source::SketchRef;
 use sparksmith_core::model::board::ConstraintTarget;
 use sparksmith_core::model::dimension::{BoardRef, BoxSide, FeatureRef, PadPoint};
 use sparksmith_core::{Engine, Id, Operation, Project};
@@ -165,7 +165,8 @@ enum Found {
     Faces(Vec<FaceHit>, Option<(FeatureRef, FeatureGeometry)>),
     /// An origin, pad centre or courtyard side.
     Feature(FeatureRef, FeatureGeometry),
-    Board(SketchCurveId, FeatureGeometry),
+    /// A board edge (a curve) or a mounting hole (its centre point).
+    Board(SketchRef, FeatureGeometry),
 }
 
 /// How far `p` is from `g` on screen (points): a line or arc along it, a
@@ -351,9 +352,18 @@ impl PcbEditor {
         if let Some(found) = nearest(origins, reach) {
             return Some(found);
         }
+        // A mounting hole, from its centre to its rim: its centre point
+        // (QA BUG-S3-10).
+        let at = view.world(p);
+        let mm = f64::from(reach / view.view.scale.max(1e-6));
+        if let Some((point, centre)) = view::board_hole_at(project, at, mm) {
+            return Some(Found::Board(
+                SketchRef::Point(point),
+                FeatureGeometry::Point { at: centre },
+            ));
+        }
         // The pad the pointer is in, and at its centre: a point, offered
         // before the faces there.
-        let at = view.world(p);
         let layers = self.seen();
         let pad = self.pick_pad(at, |pad| layers.pad(pad)).map(|pad| {
             let feature = FeatureRef::Pad {
@@ -414,9 +424,8 @@ impl PcbEditor {
             return Some(Found::Feature(feature, centre));
         }
         // A board edge.
-        let mm = f64::from(reach / view.view.scale.max(1e-6));
         view::board_curve_at(project, self.shape.evaluator, at, mm)
-            .map(|(curve, geometry)| Found::Board(curve, geometry))
+            .map(|(curve, geometry)| Found::Board(SketchRef::Curve(curve), geometry))
     }
 
     /// A body face picked as the 3D view picks it: by the host, at the
@@ -472,12 +481,10 @@ impl PcbEditor {
             Found::Feature(f, _) => {
                 words(project, evaluator, &BoardRef::Part(f.clone()), None, true)
             }
-            Found::Board(curve, _) => words(
+            Found::Board(board, _) => words(
                 project,
                 evaluator,
-                &BoardRef::Board(
-                    sparksmith_core::library::footprint_source::SketchRef::Curve(curve.clone()),
-                ),
+                &BoardRef::Board(board.clone()),
                 None,
                 true,
             ),
@@ -559,8 +566,8 @@ impl PcbEditor {
                 .first()
                 .map(|h| self.pick_face(project, h.instance, &h.face, false)),
             Some(Found::Feature(f, _)) => Some(self.pick_feature(project, f)),
-            Some(Found::Board(curve, geometry)) => {
-                Some(Ok(self.pick_board(project, &curve, geometry)))
+            Some(Found::Board(board, geometry)) => {
+                Some(Ok(self.pick_board(project, board, geometry)))
             }
         };
         self.take_pick(picked);
