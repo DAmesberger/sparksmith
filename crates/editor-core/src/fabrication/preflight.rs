@@ -10,17 +10,17 @@
 //! (`Project::production`).
 use super::snapshot::ProductionSnapshot;
 use crate::diagnostics::{Error, Measured, ObjectRef, Result, Unit};
-use crate::geometry::{Bounds, Point, polyline_polygon_distance};
 use crate::ids::{DefinitionId, Id};
 use crate::issues::{IssueArea, IssueRow, Severity};
-use crate::layout::board_edge::{BoardEdges, EdgeLoopKind, EdgeVerdict};
-use crate::layout::{self, BoardDrawing, CopperRing, PlacedItem};
+use crate::layout;
+use crate::layout::board_edge::EdgeLoopKind;
+use crate::layout::legend_check::{self, LegendFault, SilkOverPads};
 use crate::library::{Drafts, PackageModel};
 use crate::model::board::CutoutKind;
 use crate::model::production::{
     Acceptance, MAX_ACCEPTED, MAX_WAIVE_KEYS, MAX_WAIVER_TEXT, Production, Subject, Waiver,
 };
-use crate::model::{CopperLayer, Layer, Project, Track};
+use crate::model::{Layer, Project};
 use crate::rules::RuleProfile;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -468,6 +468,17 @@ pub fn check(
     let mut items = Vec::new();
     let p: &Project = snapshot.project();
     for row in &crate::issues::production_rows(p, drafts, settings)? {
+        // The live legend findings are reported below under their
+        // production codes, which waivers name.
+        if [
+            legend_check::SILK_OVER_PAD,
+            legend_check::LEGEND_OUTSIDE,
+            legend_check::LEGEND_EDGE,
+        ]
+        .contains(&row.finding.code.as_str())
+        {
+            continue;
+        }
         let Some(severity) = severity(row) else {
             continue;
         };
@@ -703,27 +714,6 @@ fn production_findings(project: &Project, drafts: &Drafts, items: &mut Vec<Prefl
     legend_against_the_board(project, items);
 }
 
-/// How far a legend item is from staying on the board. Worse is greater.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LegendFault {
-    /// Closer than the silkscreen edge clearance.
-    Close { gap: f64, near: EdgeLoopKind },
-    /// Over a cutout or slot.
-    Inside(CutoutKind),
-    /// Past the outer outline.
-    Outside,
-}
-
-impl LegendFault {
-    fn rank(self) -> u8 {
-        match self {
-            Self::Close { .. } => 0,
-            Self::Inside(_) => 1,
-            Self::Outside => 2,
-        }
-    }
-}
-
 /// The name a legend finding gives a part's legend text: at most
 /// `board_text::MAX_NAME_CHARS` characters of its own text.
 fn legend_name(text: &str, designator: &str) -> String {
@@ -736,15 +726,11 @@ fn legend_name(text: &str, designator: &str) -> String {
     )
 }
 
-/// Legend text past the board's outline or over a cutout or slot: the
-/// fabricator trims it, so the text can't be read. With a silkscreen edge
-/// clearance in the rules, text closer than that to an edge is reported too.
-/// One finding per text on the printed sides. Legend lines may run past an
-/// edge: a part that overhangs the board, such as a module's antenna end,
-/// draws its outline there, and a trimmed line loses nothing.
+/// Legend text past the board's outline or over a cutout or slot, or closer
+/// to an edge than the silkscreen edge clearance
+/// ([`legend_check::legend_off_board`]), under its production codes.
 fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
     let limit = project.rules.effective().silkscreen.edge_clearance;
-    let edges = BoardEdges::of(project);
     let names: BTreeMap<Id, (&str, DefinitionId)> = project
         .instances
         .iter()
@@ -757,65 +743,12 @@ fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
             Some((instance.id, (instance.designator.as_str(), footprint)))
         })
         .collect();
-    for graphic in layout::placed_graphics(project) {
-        let BoardDrawing::Silkscreen(side) = graphic.layer else {
-            continue;
-        };
-        let printed = match side {
-            Layer::Top => project.stackup.silkscreen_top,
-            Layer::Bottom => project.stackup.silkscreen_bottom,
-        };
-        if !printed {
-            continue;
-        }
-        let PlacedItem::Text(text) = &graphic.item else {
-            continue;
-        };
-        let strokes = layout::legend::text_strokes(text, &project.rules.effective().silkscreen);
-        let mut worst: Option<LegendFault> = None;
-        for points in &strokes.strokes {
-            let single = points.first().map(|p| [*p, *p]);
-            let pairs = points
-                .windows(2)
-                .map(|w| [w[0], w[1]])
-                .chain(single.filter(|_| points.len() == 1));
-            for [start, end] in pairs {
-                let ink = CopperRing::of_track(&Track {
-                    id: Id::default(),
-                    net: Id::default(),
-                    start,
-                    end,
-                    width: strokes.width,
-                    layer: CopperLayer::from(side),
-                    locked: false,
-                });
-                let fault = match edges.verdict(&ink, limit) {
-                    EdgeVerdict::Clear => continue,
-                    EdgeVerdict::Outside => LegendFault::Outside,
-                    EdgeVerdict::Inside(kind) => LegendFault::Inside(kind),
-                    EdgeVerdict::TooClose { gap, near } => LegendFault::Close { gap, near },
-                };
-                let worse = match (worst, fault) {
-                    (None, _) => true,
-                    (
-                        Some(LegendFault::Close { gap: a, .. }),
-                        LegendFault::Close { gap: b, .. },
-                    ) => b < a,
-                    (Some(w), f) => f.rank() > w.rank(),
-                };
-                if worse {
-                    worst = Some(fault);
-                }
-            }
-        }
-        let Some(fault) = worst else {
-            continue;
-        };
-        let (name, hint, objects) = match graphic.owner {
+    for off in legend_check::legend_off_board(project) {
+        let (name, hint, objects) = match off.owner {
             layout::GraphicOwner::BoardText { id } => (
                 format!(
                     "Board text {}",
-                    crate::model::board_text::first_line(&text.text)
+                    crate::model::board_text::first_line(&off.text)
                 ),
                 "Move the text",
                 vec![ObjectRef::BoardText { id }],
@@ -826,7 +759,7 @@ fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
                     continue;
                 };
                 (
-                    legend_name(&text.text, designator),
+                    legend_name(&off.text, designator),
                     "Move the text on the part's Placement card, or move the part",
                     vec![
                         ObjectRef::Instance { id: instance },
@@ -838,7 +771,7 @@ fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
                 )
             }
         };
-        let (code, title) = match fault {
+        let (code, title) = match off.fault {
             LegendFault::Outside => (
                 "fabrication.legend_outside",
                 format!("{name} runs outside the board"),
@@ -856,7 +789,7 @@ fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
             ),
         };
         let mut finding = item(code, Severity::Warning, title, Some(hint.into()), objects);
-        if let LegendFault::Close { gap, .. } = fault {
+        if let LegendFault::Close { gap, .. } = off.fault {
             finding.measured = vec![Measured::at_least(gap, limit, Unit::Mm, 1e-8)];
         }
         items.push(finding);
@@ -864,131 +797,29 @@ fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
 }
 
 /// Legend strokes that reach into a solder-mask opening of a pad on the
-/// same side: the fabricator clips that ink.
+/// same side ([`legend_check::silk_over_pads`]): the fabricator clips that
+/// ink.
 fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
-    let rules = project.rules.effective();
-    let tol = 0.01;
-    let mut openings: Vec<(Layer, Vec<Point>, Bounds)> = Vec::new();
-    for pad in layout::placed_pads(project) {
-        let Some(by) = pad.mask_expansion(rules.mask.expansion) else {
-            continue;
-        };
-        // A hole in an opening (mask the growth left) is not looked for:
-        // ink there is reported too.
-        for piece in pad.pad.shape.offset_pieces(by, tol) {
-            let ring = piece.outer.transformed(&pad.pad_transform()).flatten(tol);
-            let Some(bounds) = Bounds::of(ring.iter().copied()) else {
-                continue;
-            };
-            if pad.pad.kind.through_hole() {
-                openings.push((Layer::Top, ring.clone(), bounds));
-                openings.push((Layer::Bottom, ring, bounds));
-            } else {
-                openings.push((pad.layer, ring, bounds));
-            }
+    let found = match legend_check::silk_over_pads(project) {
+        SilkOverPads::Found(found) => found,
+        SilkOverPads::Limit => {
+            items.push(item(
+                "fabrication.silk_check_limit",
+                Severity::Warning,
+                "The legend-over-pad check stopped at its limit".into(),
+                None,
+                Vec::new(),
+            ));
+            return;
         }
-    }
-    let graphics = layout::placed_graphics(project);
-    // Openings near each stroke from a bounds grid, not every opening;
-    // at most the copper checks' pair budget for this many shapes
-    // (`layout::check_pair_budget`), which only ink piled on pads reaches.
-    let grid = layout::grid::BoundsGrid::new(openings.iter().map(|o| Some(o.2)), 0.0);
-    let budget = layout::check_pair_budget(openings.len().saturating_add(graphics.len()));
-    let mut near = Vec::new();
-    let mut flagged: BTreeSet<(layout::Whose, Layer)> = BTreeSet::new();
-    let mut pairs = 0usize;
-    for graphic in graphics {
-        let BoardDrawing::Silkscreen(side) = graphic.layer else {
-            continue;
-        };
-        let printed = match side {
-            Layer::Top => project.stackup.silkscreen_top,
-            Layer::Bottom => project.stackup.silkscreen_bottom,
-        };
-        if !printed {
-            continue;
-        }
-        let whose = graphic.whose();
-        if flagged.contains(&(whose, side)) {
-            continue;
-        }
-        let strokes: Vec<(Vec<Point>, f64, bool, bool)> = match &graphic.item {
-            PlacedItem::Shape {
-                shape,
-                width,
-                filled,
-            } => {
-                let closed = matches!(
-                    shape,
-                    crate::geometry::Shape::Rect { .. }
-                        | crate::geometry::Shape::Circle { .. }
-                        | crate::geometry::Shape::Polygon { .. }
-                );
-                vec![(shape.flatten(tol), *width, closed, *filled)]
-            }
-            PlacedItem::Text(text) => {
-                let s = layout::legend::text_strokes(text, &rules.silkscreen);
-                s.strokes
-                    .into_iter()
-                    .map(|p| (p, s.width, false, false))
-                    .collect()
-            }
-        };
-        'strokes: for (points, width, closed, filled) in strokes {
-            let Some(bounds) = Bounds::of(points.iter().copied()) else {
-                continue;
-            };
-            let reach = width / 2.0;
-            let bounds = bounds.inflated(reach);
-            grid.near(&bounds, 0.0, &mut near);
-            for (s, ring, b) in near.iter().filter_map(|k| openings.get(*k)) {
-                if *s != side || !b.intersects(&bounds) {
-                    continue;
-                }
-                pairs += 1;
-                if pairs > budget {
-                    items.push(item(
-                        "fabrication.silk_check_limit",
-                        Severity::Warning,
-                        "The legend-over-pad check stopped at its limit".into(),
-                        None,
-                        Vec::new(),
-                    ));
-                    return;
-                }
-                let mut path: Vec<Point> = if points.len() == 1 {
-                    vec![points[0], points[0]]
-                } else {
-                    points.clone()
-                };
-                if closed && points.len() >= 3 {
-                    path.push(points[0]);
-                }
-                let inside_filled = filled
-                    && points.len() >= 3
-                    && ring
-                        .iter()
-                        .any(|q| crate::geometry::polygon_contains(&points, *q));
-                let threshold = if filled {
-                    reach.max(1e-9)
-                } else {
-                    reach - 1e-9
-                };
-                let hits = inside_filled || polyline_polygon_distance(&path, ring) < threshold;
-                if hits {
-                    flagged.insert((whose, side));
-                    break 'strokes;
-                }
-            }
-        }
-    }
+    };
     let names: BTreeMap<Id, &str> = project
         .instances
         .iter()
         .map(|i| (i.id, i.designator.as_str()))
         .collect();
-    for (whose, side) in flagged {
-        let (name, object) = match whose {
+    for f in found {
+        let (name, object) = match f.whose {
             layout::Whose::Part(id) => (
                 names.get(&id).copied().unwrap_or("a part").to_owned(),
                 ObjectRef::Instance { id },
@@ -1008,7 +839,7 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
             Severity::Warning,
             format!(
                 "Legend of {name} runs into a pad opening on the {} side",
-                match side {
+                match f.side {
                     Layer::Top => "top",
                     Layer::Bottom => "bottom",
                 }
