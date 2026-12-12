@@ -124,14 +124,14 @@ fn header_2x5_lands_number_across_the_rows() -> Result<(), Vec<Problem>> {
 
 #[test]
 fn tight_pitch_lands_keep_the_gap_and_a_ring() -> Result<(), Vec<Problem>> {
-    // 1.27 mm, 0.4 mm posts: diagonal 0.565 685 mm, drill 0.665 685 mm;
-    // radial annular ring must stay >= 0.205 mm per side (drill + 0.410 mm =
-    // 1.075 685 mm), leaving 0.194 mm copper gap (>= 0.15 mm JLCPCB).
+    // 1.27 mm, 0.4 mm posts: diagonal 0.565 685 mm, trimmed drill 0.605 mm;
+    // radial annular ring stays >= 0.255 mm per side (land 1.115 mm),
+    // leaving 0.155 mm copper gap (>= 0.15 mm) and satisfying Standard + JLCPCB 2L (0.25 mm).
     let g = Header::generate(&request(Scope::Package, &preset("header-2x5-1.27")))?;
     assert_eq!(
         g.footprint.pads.get(1).map(|p| p.shape.clone()),
         Some(PadShape::Circle {
-            diameter_nm: 1_075_685
+            diameter_nm: 1_115_000
         })
     );
     // A single row of two: no pin-1 dot.
@@ -693,9 +693,10 @@ fn pitch_1_27mm_header_meets_standard_jlcpcb_annular_ring_and_clearance() -> Res
         };
         let annular_ring_nm = (pad_dia - drill) / 2;
         let gap_nm = 1_270_000 - pad_dia;
+        let pad_to_pth_nm = 1_270_000 - (pad_dia + drill) / 2;
         assert!(
-            annular_ring_nm >= 200_000,
-            "pad {} annular ring {} nm < 200_000 nm (drill={drill}, pad={pad_dia})",
+            annular_ring_nm >= 250_000,
+            "pad {} annular ring {} nm < 250_000 nm (drill={drill}, pad={pad_dia})",
             pad.key,
             annular_ring_nm
         );
@@ -704,6 +705,12 @@ fn pitch_1_27mm_header_meets_standard_jlcpcb_annular_ring_and_clearance() -> Res
             "pad {} copper gap {} nm < 150_000 nm (pad={pad_dia})",
             pad.key,
             gap_nm
+        );
+        assert!(
+            pad_to_pth_nm >= 350_000,
+            "pad {} pad-to-PTH gap {} nm < 350_000 nm (drill={drill}, pad={pad_dia})",
+            pad.key,
+            pad_to_pth_nm
         );
     }
     Ok(())

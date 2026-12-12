@@ -23,7 +23,7 @@
   {
    "name": "header 2x10 1.27 mm (tight-pitch lands), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 2, "columns": 10, "pitch": 1270000, "row_pitch": 1270000, "body_height": 1000000, "pin_side": 400000, "pin_above": 3000000, "pin_below": 2300000}},
-   "result": "a1c74d6434cbefe3bfcc664025019d22b15659b12508694cb545271c3e7d26da"
+   "result": "d3a984115361e2e81f13359454fce017d3d02a194a0ce6aa77934adf46fbd746"
   },
   {
    "name": "socket 1x10 2.54 mm (oval lands), component",
@@ -41,5 +41,5 @@
    "result": "11b1cc7cc269c2906879daa36baae9dca4d935644d6e44275c712ebc1c6f3a05"
   }
  ],
- "outputs": "d5c4aa82faf58ed8a2a05c284f63b448f76f86ccd2fa1fd69a19c9b5eb07cccc"
+ "outputs": "09273c8e2a14787d28d347be149c8fa49137fcafe710c6170ccb2dd2ab292c43"
 }

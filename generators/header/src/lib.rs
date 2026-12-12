@@ -55,16 +55,16 @@ const MAX_COLUMNS: i64 = 64;
 const DRILL_EXTRA_NM: i64 = 100_000;
 /// Minimum drill clearance over the post's diagonal when fine pitch requires
 /// trimming the drill to preserve a manufacturable annular ring.
-const MIN_DRILL_EXTRA_NM: i64 = 50_000;
+const MIN_DRILL_EXTRA_NM: i64 = 35_000;
 /// The land: the post's diagonal plus this…
 const LAND_EXTRA_NM: i64 = 800_000;
 /// …leaving this much copper between neighbouring lands…
 const LAND_GAP_NM: i64 = 250_000;
-/// Minimum copper gap between neighbouring lands at fine pitch (0.15 mm).
-const MIN_LAND_GAP_NM: i64 = 150_000;
-/// Minimum radial annular ring on each side of a plated drill (0.205 mm per
-/// side, satisfying JLCPCB / default fab 0.20 mm rules with rounding margin).
-const MIN_ANNULAR_RING_NM: i64 = 205_000;
+/// Minimum copper gap between neighbouring lands at fine pitch (0.155 mm >= 0.15 mm rule).
+const MIN_LAND_GAP_NM: i64 = 155_000;
+/// Minimum radial annular ring on each side of a plated drill (0.255 mm per
+/// side, satisfying Standard / JLCPCB 2-layer 0.25 mm recommended rules with rounding margin).
+const MIN_ANNULAR_RING_NM: i64 = 255_000;
 
 /// The pin-1 dot: a filled silkscreen circle of this radius beyond pad 1's
 /// −x edge, clear of its mask opening by the silkscreen clearance (as the
