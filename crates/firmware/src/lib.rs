@@ -13,6 +13,8 @@
 //! counter limits. Rhai, already a dependency, caps every string, array
 //! and map and counts operations.
 mod c_header;
+mod devicetree;
+mod esp_idf;
 mod rust_consts;
 pub mod template;
 mod text;
@@ -46,6 +48,14 @@ pub enum Emitter {
     ZephyrOverlay,
     /// `pub const` items.
     RustConsts,
+    /// A C header for ESP-IDF's GPIO driver: `GPIO_NUM_<n>` per pin, its
+    /// `gpio_pull_mode_t` and initial level, and a `gpio_num_t` table.
+    EspIdf,
+    /// A generic devicetree include: `&pinctrl` states in the generic pin
+    /// configuration binding (`pins`, `function`, `bias-*`, `output-*`)
+    /// and each peripheral enabled with its state ("starting point; check
+    /// names against your SoC's pin controller binding").
+    Devicetree,
     /// A user text template: a Rhai script over the IR ([`template`]),
     /// named by the SHA-256 of its text. The caller reads the text (the
     /// `firmware.export` command reads it from its `template_file` path)
@@ -57,7 +67,7 @@ pub enum Emitter {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Emitted {
-    /// Suggested file name ("pins.h", "board.overlay").
+    /// Suggested file name ("pins.h", "pins.overlay").
     pub file_name: String,
     pub text: String,
 }
@@ -66,7 +76,8 @@ pub struct Emitted {
 /// for [`Emitter::User`]; its SHA-256 must equal the emitter's hash, so the
 /// hash names exactly the text that ran.
 ///
-/// The code emitters (C header, Zephyr overlay, Rust consts) refuse a
+/// The code emitters (C header, Zephyr overlay, Rust consts, ESP-IDF,
+/// devicetree) refuse a
 /// report with name conflicts: they never rename a pin, and duplicate
 /// identifiers would not compile. JSON and user templates carry the
 /// conflicts as data.
@@ -83,7 +94,11 @@ pub fn emit(
     }
     let code = matches!(
         emitter,
-        Emitter::CHeader | Emitter::ZephyrOverlay | Emitter::RustConsts
+        Emitter::CHeader
+            | Emitter::ZephyrOverlay
+            | Emitter::RustConsts
+            | Emitter::EspIdf
+            | Emitter::Devicetree
     );
     if code && !report.name_conflicts.is_empty() {
         let names: Vec<String> = report
@@ -115,6 +130,14 @@ pub fn emit(
         Emitter::RustConsts => Emitted {
             file_name: "pins.rs".into(),
             text: rust_consts::emit(report)?,
+        },
+        Emitter::EspIdf => Emitted {
+            file_name: "pins_esp_idf.h".into(),
+            text: esp_idf::emit(report),
+        },
+        Emitter::Devicetree => Emitted {
+            file_name: "pins.dtsi".into(),
+            text: devicetree::emit(report),
         },
         Emitter::User { template: hash } => {
             let source = template.ok_or_else(|| {

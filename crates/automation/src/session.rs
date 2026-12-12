@@ -1176,8 +1176,8 @@ impl Request {
             ),
             entry!(
                 FirmwarePreview,
-                "Emit an instance's firmware pin configuration as JSON, C, a Zephyr overlay, Rust or a template.",
-                "Emit one instance's firmware pin configuration (project.pin_config) as JSON, a C header, a Zephyr overlay skeleton, Rust consts or a user template. Pin configuration only; a starting point, never a claim to configure clocks or registers.",
+                "Emit an instance's firmware pin configuration as JSON, C, a Zephyr overlay, Rust, ESP-IDF, devicetree or a template.",
+                "Emit one instance's firmware pin configuration (project.pin_config) as JSON, a C header, a Zephyr overlay skeleton, Rust consts, an ESP-IDF GPIO header, a generic devicetree include or a user template. Pin configuration only; a starting point, never a claim to configure clocks or registers.",
             ),
             entry!(
                 FirmwareExport,

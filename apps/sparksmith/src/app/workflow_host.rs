@@ -119,6 +119,7 @@ impl App {
                 }
             }
         }
+        self.poll_kicad_check(ctx);
         let mut surfaced = false;
         for key in self.workflow_cards.take_new() {
             self.assistant
@@ -147,10 +148,60 @@ impl App {
         }
     }
 
-    /// Hand a chosen KiCad project, board, or schematic file to the existing
-    /// KiCad import pipeline (`kicad-import` workflow card in the assistant).
+    /// A chosen KiCad project, board, or schematic file: its project is read
+    /// off the UI thread first ([`check_kicad_project`]), saying so, and a
+    /// project that cannot be read is refused at once with the reader's
+    /// reason (Beta.2 QA BUG-S2-09); a readable one is offered to the
+    /// KiCad import plugin ([`App::offer_kicad_import`]).
     pub(crate) fn import_kicad_path(&mut self, path: std::path::PathBuf) {
         let resolved = resolve_kicad_import_path(path);
+        let name = file_name(&resolved);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.ctx.clone();
+        let checked = resolved.clone();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let result = check_kicad_project(&checked);
+            let _ = tx.send((checked, result));
+            wake.request_repaint();
+        }));
+        self.kicad_check = Some(rx);
+        let line = format!("Reading the KiCad project {name}…");
+        self.messages.push(Level::Info, &line, self.now);
+        self.toast(Level::Info, line, Vec::new());
+    }
+
+    /// The answer of [`App::import_kicad_path`]'s read.
+    fn poll_kicad_check(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.kicad_check else {
+            return;
+        };
+        let refused = match receiver.try_recv() {
+            Ok((path, Ok(()))) => {
+                self.kicad_check = None;
+                self.offer_kicad_import(path);
+                return;
+            }
+            Ok((path, Err(why))) => format!("Can't import {}: {why}", file_name(&path)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                "Can't import the KiCad project: reading it stopped unexpectedly".to_owned()
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+        };
+        self.kicad_check = None;
+        self.messages.push(Level::Error, &refused, self.now);
+        self.toast(
+            Level::Error,
+            crate::refusal::clip(&refused, crate::refusal::MAX_SHOWN),
+            Vec::new(),
+        );
+    }
+
+    /// Hand a KiCad project that reads to the KiCad import pipeline
+    /// (`kicad-import` workflow card in the assistant).
+    pub(crate) fn offer_kicad_import(&mut self, resolved: std::path::PathBuf) {
         let refused = self.workflow_cards.drop_files(vec![resolved.clone()]);
         if !refused.is_empty() {
             let has_kicad_workflow = self
@@ -289,6 +340,36 @@ mod tests;
 /// Normalize a user-picked KiCad file (`.kicad_pro`, `.kicad_pcb`, or `.kicad_sch`)
 /// to its sibling `.kicad_pro` when present so the `kicad-import` workflow picks
 /// up the full project (board, schematic, rules).
+/// The answer of a KiCad project's read: its path and whether it imports.
+pub(super) type KicadCheck = std::sync::mpsc::Receiver<(std::path::PathBuf, Result<(), String>)>;
+
+/// `path`'s file name as shown.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Whether the KiCad project at `path` can be imported: it is a project
+/// file (`.kicad_pro`, as the import takes), and its board, project file
+/// and schematics read and parse ([`sparksmith_automation::kicad_import`],
+/// bounded by the reader's own limits). The reason when not, as the
+/// reader words it.
+pub(crate) fn check_kicad_project(path: &std::path::Path) -> Result<(), String> {
+    let project = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pro"));
+    if !project {
+        return Err(
+            "the import starts from a KiCad project file (.kicad_pro); none is beside this file"
+                .into(),
+        );
+    }
+    let source = sparksmith_automation::kicad_import::read(path)?;
+    source.inventory().map(|_| ())
+}
+
 pub(crate) fn resolve_kicad_import_path(path: std::path::PathBuf) -> std::path::PathBuf {
     let ext = path
         .extension()

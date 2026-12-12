@@ -9,12 +9,12 @@
 //! candidate (AGENTS.md: never infer electrical compatibility from names).
 use crate::kit::severity::Level;
 use crate::refusal;
+use sparksmith_core::functions::rules::MAX_VERDICT_MESSAGE;
 use sparksmith_core::functions::{
     Conflict, FunctionEdit, MAX_FUNCTION_EDITS, Requirement, Resolution, ResourceRole, apply_edits,
 };
 use sparksmith_core::ids::{FunctionId, ResourceId, RoleId, RuleId, TerminalId};
 use sparksmith_core::instances;
-use sparksmith_core::issues::MAX_TITLE;
 use sparksmith_core::{ComponentInstance, Endpoint, Project, Result};
 use std::collections::BTreeMap;
 
@@ -266,7 +266,8 @@ pub fn settle(instance: &ComponentInstance, staged: &mut Staged) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub level: Level,
-    /// One line, at most [`MAX_TITLE`] characters, naming objects.
+    /// The whole message, at most [`MAX_LINE_TEXT`] characters, naming
+    /// objects; the panel wraps it.
     pub text: String,
     pub terminals: Vec<TerminalId>,
 }
@@ -349,15 +350,23 @@ pub fn preview(
     })
 }
 
+/// Characters of one explanation line: a rule verdict's whole message
+/// ([`MAX_VERDICT_MESSAGE`]) with its rule's name. The panel wraps a line,
+/// so it is never cut to an issue title's length (Beta.2 QA BUG-S2-07).
+pub const MAX_LINE_TEXT: usize = MAX_VERDICT_MESSAGE + 128;
+
 /// The preview's explanation lines, worded by the core: a rule script's
-/// verdict is prefixed with the rule's label.
+/// verdict is prefixed with the rule's label, unless the core's message
+/// already names the rule ("Pin rule ‘jtag_pins’: …").
 pub fn explain(model: &Model, resolution: &Resolution) -> Vec<Line> {
     let ruled = |rule: Option<RuleId>, message: &str| {
         let text = match rule.and_then(|r| model.rules.get(&r)) {
-            Some(label) => format!("{label}: {message}"),
-            None => message.to_owned(),
+            Some(label) if !message.contains(&format!("‘{label}’")) => {
+                format!("{label}: {message}")
+            }
+            _ => message.to_owned(),
         };
-        refusal::clip(&text, MAX_TITLE)
+        refusal::clip(&text, MAX_LINE_TEXT)
     };
     let mut lines = Vec::new();
     for conflict in &resolution.conflicts {

@@ -562,6 +562,23 @@ impl WorkflowCards {
         out
     }
 
+    /// Card `card` was accepted but its run could not start: it asks again
+    /// (Accept and continue, Just chat). Returns its workflow's title.
+    pub(crate) fn reopen(&mut self, card: &str) -> Option<String> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::Offer {
+                card: c,
+                offer,
+                state,
+                ..
+            } if c == card => {
+                *state = State::Waiting;
+                Some(offer.title.clone())
+            }
+            _ => None,
+        })
+    }
+
     /// The event the chat sends the model for card `card`, when it is a
     /// workflow card.
     pub(crate) fn offered_event(&self, card: &str, by: OfferedBy) -> Option<WorkflowEvent> {

@@ -577,6 +577,36 @@ pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
     .inner
 }
 
+/// A checkbox from the left edge whose label wraps (up to three rows)
+/// rather than being cut: for a narrow column of checkboxes with long
+/// labels (the pin-mux panel's peripherals and their pins).
+pub fn check_wrapped(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
+    let t = Tokens::get();
+    let width = ui.available_width().max(0.0);
+    let spacing = ui.spacing();
+    let icon_and_gap = spacing.icon_width + spacing.icon_spacing;
+    let text_width = (width - t.space_4 - icon_and_gap).max(1.0);
+    let font = egui::FontId::proportional(t.font_label);
+    let galley = super::text::wrapped(ui, label, font, t.form_ink, text_width, 3);
+    let height = (galley.size().y + 2.0 * t.space_4).max(t.control_height);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let inner = egui::Rect::from_min_max(
+        egui::pos2((rect.left() + t.space_4).min(rect.right()), rect.top()),
+        rect.max,
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt(label)
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.checkbox(value, label).changed()
+        },
+    )
+    .inner
+}
+
 /// A checkbox row from the left edge, for a list of checkboxes alone (a
 /// popover of toggles), where no label column lines up with it.
 pub fn check(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
