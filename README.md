@@ -92,7 +92,7 @@ Driven by hand means a test agent using the window as a designer would, not a ma
 - No IPC-2581 yet (Gerber X2 and ODB++ v8.1 are built). A KiCad project comes in through the assistant only: there is no menu, palette or command-line import.
 - Windows, exFAT drives, network shares, OneDrive folders and other desktops or graphics cards on Linux have not been tried by hand.
 
-Open source under MIT OR Apache-2.0. The part models, the exact 3D export and the viewport come from [Solidcraft](https://github.com/tangency-labs/solidcraft), a parametric CAD application in Rust, and the interface code started from its MIT or Apache sources. Its native file format holds the saved 3D model, and its interface conventions shape this one. We are grateful to its authors.
+Open source under **`AGPL-3.0-only`** (with a [commercial dual license](COMMERCIAL-LICENSE.md) available; outputs you design are 100% yours under whatever licence you choose). The part models, the exact 3D export and the viewport come from [Solidcraft](https://github.com/tangency-labs/solidcraft), a parametric CAD application in Rust, and the interface code started from its MIT or Apache sources. Its native file format holds the saved 3D model, and its interface conventions shape this one. We are grateful to its authors.
 
 ## Download and install
 
@@ -122,8 +122,11 @@ cargo run --locked --profile ci -p sparksmith -- examples/esp32-s31-devboard/esp
 
 ## Licence and attribution
 
-Licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option, like Solidcraft. Third-party notices are in [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md).
+- **Sparksmith core software** (desktop app, CLI, engine, SparkRoute autorouter, `route-infer`, automation/MCP, assistant, UI, generators, and internal crates) is dual-licensed under the **[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE-AGPL-3.0)** or a **[Sparksmith Commercial License](COMMERCIAL-LICENSE.md)** (see [`LICENSE`](LICENSE)).
+- **Outputs you design are 100% yours.** Schematics, PCB layouts, Gerbers, ODB++, 3D models, BOMs, and firmware pinmaps created with Sparksmith are yours under whatever open or commercial licence you choose, with zero AGPL obligations.
+- **Public SDK, ABI & contract crates** (`crates/generator-abi`, `crates/generator-sdk`, `crates/hub-contract`) are dual-licensed under the **[MIT License](LICENSE-MIT)** or the **[Apache License, Version 2.0](LICENSE-APACHE)**, at your option, so third-party plugin and Hub authors have zero friction.
+- **Shipped library data** in [`library/`](library) is dedicated to the public domain under `CC0-1.0` (with shipped parametric part files under `MIT OR Apache-2.0`), apart from the compiled generator plugins and the assistant and help texts; see [library/LICENSE.md](library/LICENSE.md).
+- **Trained neural weights** (`*.safetensors`, `model.json`) are governed by the **[Sparksmith Model License](MODEL-LICENSE.md)** (free for personal and commercial PCB design inside Sparksmith; non-competing).
+- **Contributions, notices & trademarks:** External contributions are governed by [CLA.md](CLA.md). Third-party notices are in [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md). The name and logo are covered by [TRADEMARKS.md](TRADEMARKS.md).
 
-The shipped part library in [`library/`](library) is dedicated to the public domain under CC0-1.0, apart from the compiled generator plugins and the assistant and help texts; see [library/LICENSE.md](library/LICENSE.md). The name and logo are covered by [TRADEMARKS.md](TRADEMARKS.md).
-
-This is an independent clean-room implementation. It uses public specifications and permissively licensed dependencies, and contains no code or library data from GPL-family or commercial EDA tools. Manufacturer CAD data is used only like a datasheet, with its source and licence recorded.
+This is an independent clean-room implementation. It uses public specifications and strictly permissive third-party dependencies (enforced by `cargo xtask licences --check`), and contains no code or library data from GPL-family or commercial EDA tools. Manufacturer CAD data is used only like a datasheet, with its source and licence recorded.

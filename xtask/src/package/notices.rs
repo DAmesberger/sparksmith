@@ -273,12 +273,14 @@ fn collect(folder: &Path, depth: usize, texts: &mut Vec<String>) -> Result<()> {
 fn render(crates: &[Crate]) -> Result<String> {
     let mut out = format!(
         "Third-party software in {name}\n\n\
-         {name} itself is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). NOTICE and\n\
-         ATTRIBUTION.md say what was adapted, and licenses/ holds the notices of the fonts, the\n\
-         search model and the certificate data. The programs and the shipped generator modules\n\
-         also contain the Rust standard library (MIT OR Apache-2.0, https://www.rust-lang.org)\n\
-         and the {count} packages below. Where a package offers a choice of licences with GPL,\n\
-         LGPL or AGPL among them, another one is taken.\n\n",
+         {name} itself is dual-licensed under AGPL-3.0-only (LICENSE-AGPL-3.0) and a commercial\n\
+         license (COMMERCIAL-LICENSE.md); its public SDK, ABI and contract crates are\n\
+         MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). NOTICE and ATTRIBUTION.md say what\n\
+         was adapted, and licenses/ holds the notices of the fonts, the search model and the\n\
+         certificate data. The programs and the shipped generator modules also contain the Rust\n\
+         standard library (MIT OR Apache-2.0, https://www.rust-lang.org) and the {count} packages\n\
+         below. Where a package offers a choice of licences with GPL, LGPL or AGPL among them,\n\
+         another one is taken.\n\n",
         name = sparksmith_core::product::NAME,
         count = crates.len(),
     );

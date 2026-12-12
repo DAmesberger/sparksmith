@@ -1,9 +1,9 @@
 # Trademarks
 
 "Sparksmith" and the Sparksmith logo identify this project and its services
-(sparksmith.io, parts.sparksmith.io). The code licences (MIT, Apache-2.0) and
-the library's CC0 dedication do not grant rights to them; Apache-2.0 §6 says
-the same.
+(sparksmith.io, parts.sparksmith.io). The code licences (AGPL-3.0-only, MIT,
+Apache-2.0) and the library's CC0 dedication do not grant rights to them;
+AGPL-3.0 §7(e) and Apache-2.0 §6 say the same.
 
 You may:
 

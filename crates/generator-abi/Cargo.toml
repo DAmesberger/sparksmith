@@ -4,7 +4,8 @@ description = "Generator plugin ABI: wire types and the canonical JSON codec sha
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Permissive SDK/ABI carve-out (see root LICENSE and COMMERCIAL-LICENSE.md).
+license = "MIT OR Apache-2.0"
 
 [lints]
 workspace = true

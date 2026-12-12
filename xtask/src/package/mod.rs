@@ -31,7 +31,15 @@ const PROGRAMS: [(&str, &str); 2] = [
 const PROFILE: &str = "dist";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Licence files of the repository that every package holds.
-const OWN_NOTICES: [&str; 4] = ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md"];
+const OWN_NOTICES: [&str; 7] = [
+    "LICENSE",
+    "LICENSE-AGPL-3.0",
+    "COMMERCIAL-LICENSE.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "NOTICE",
+    "ATTRIBUTION.md",
+];
 /// The file of the crates' licences and notices.
 const THIRD_PARTY: &str = "THIRD-PARTY-NOTICES.txt";
 

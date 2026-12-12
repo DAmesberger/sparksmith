@@ -211,7 +211,7 @@ fn predefined(system: System) -> PredefinedMenuItem {
                 name: Some(sparksmith_core::product::NAME.into()),
                 version: Some(crate::build_info::version()),
                 credits: Some(format!(
-                    "Built on Solidcraft's engine (github.com/tangency-labs/solidcraft).\n{}",
+                    "AGPL-3.0-only Open Source (commercial license available). Designs you create are 100% yours.\nBuilt on Solidcraft's engine (github.com/tangency-labs/solidcraft).\n{}",
                     sparksmith_core::product::WEBSITE
                 )),
                 ..Default::default()

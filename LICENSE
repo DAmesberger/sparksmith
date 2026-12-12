@@ -1,0 +1,63 @@
+Sparksmith Dual License
+=======================
+
+Copyright (c) 2026 Sparksmith contributors.
+
+Sparksmith is dual-licensed so hardware engineers can use it freely as genuine
+OSI Open Source while organizations that want to embed Sparksmith in
+proprietary or cloud-EDA products can obtain a commercial license.
+
+1. Core Software (`AGPL-3.0-only` OR Commercial License)
+--------------------------------------------------------
+
+Unless explicitly stated otherwise below, all Sparksmith software in this
+repository — including the desktop application (`apps/sparksmith`), CLI
+(`apps/sparksmith-cli`), core engine (`crates/editor-core`), SparkRoute
+autorouter, neural inference (`crates/route-infer`), automation/MCP server,
+assistant, UI (`crates/ui`), generators, plugins, and internal crates — is
+licensed under your choice of:
+
+  (a) GNU Affero General Public License, Version 3 (`AGPL-3.0-only`),
+      whose complete official text is in `LICENSE-AGPL-3.0`; OR
+
+  (b) A Sparksmith Commercial License, described in `COMMERCIAL-LICENSE.md`.
+
+YOUR DESIGNS ARE 100% YOURS:
+Outputs you create with Sparksmith — schematics, PCB layouts, Gerber X2,
+Excellon drill files, ODB++ archives, BOMs, pick-and-place files, 3D exports
+(STEP, GLB, `.solidcraft`), fabrication and assembly drawings, and firmware
+pinmaps — are NOT derivative works of Sparksmith. They belong 100% to you under
+whatever open or proprietary license you choose, with zero AGPL obligations.
+
+2. Public SDK, ABI & Contract Crates (`MIT OR Apache-2.0`)
+----------------------------------------------------------
+
+To ensure zero friction for third-party plugin, generator, and Hub integration
+authors, the following crates are explicitly licensed under the MIT License
+(`LICENSE-MIT`) OR the Apache License, Version 2.0 (`LICENSE-APACHE`), at your
+option:
+
+  - `crates/generator-abi` (`sparksmith-generator-abi`)
+  - `crates/generator-sdk` (`sparksmith-generator-sdk`)
+  - `crates/hub-contract`  (`sparksmith-hub-contract`)
+
+3. Shipped Library Data (`library/`)
+------------------------------------
+
+The shipped part library data (parts, symbols, footprints, 3D bodies, presets,
+profiles, stackups, standards, and showcase data) is dedicated to the public
+domain under `CC0-1.0` (with shipped parametric part files under
+`MIT OR Apache-2.0`). See `library/LICENSE.md` for exact scope.
+
+4. Trained Neural Weights (`*.safetensors`, `model.json`)
+---------------------------------------------------------
+
+Trained routing and placement neural weights distributed by Sparksmith are
+governed by the Sparksmith Model License in `MODEL-LICENSE.md`.
+
+5. Contributions, Notices & Trademarks
+--------------------------------------
+
+  - Contributions: `CLA.md`
+  - Third-party notices & clean-room statement: `NOTICE` and `ATTRIBUTION.md`
+  - Trademarks: `TRADEMARKS.md`

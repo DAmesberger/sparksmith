@@ -1,7 +1,11 @@
 Sparksmith
 Copyright (c) 2026 Sparksmith contributors.
-Licensed under the MIT License or the Apache License, Version 2.0, at your option
-(LICENSE-MIT, LICENSE-APACHE).
+Core software is dual-licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0-only, see LICENSE-AGPL-3.0) or a Sparksmith Commercial License
+(see COMMERCIAL-LICENSE.md). Public SDK, ABI and contract crates
+(crates/generator-abi, crates/generator-sdk, crates/hub-contract) are licensed
+under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE). See LICENSE for the full license map.
 
 Third-party material
 

@@ -1,12 +1,20 @@
 //! `cargo xtask licences --check`: license gate over the resolved dependency graph.
 //!
-//! Sparksmith is MIT OR Apache-2.0 and stays independent of GPL-family code. The gate reads
-//! `cargo metadata --locked` and fails when:
-//! - a workspace member does not declare exactly `MIT OR Apache-2.0`;
-//! - a resolved package's SPDX expression cannot be satisfied without a GPL, LGPL or AGPL
-//!   license (`X OR GPL-…` passes only when `X` is a reviewed permissive license);
-//! - a license id is not in the reviewed list, or a package declares no license expression,
-//!   unless that exact package version has a reviewed exception with a reason.
+//! Sparksmith core crates are `AGPL-3.0-only` (+ commercial dual license, see
+//! `COMMERCIAL-LICENSE.md`), while its public SDK, ABI and contract crates are
+//! `MIT OR Apache-2.0`. Third-party dependencies stay strictly permissive and
+//! independent of GPL-family code so Sparksmith retains clean commercial
+//! dual-licensing rights over every byte. The gate reads `cargo metadata --locked`
+//! and fails when:
+//! - a public SDK/contract workspace member (`SDK_PACKAGES`) does not declare
+//!   exactly `MIT OR Apache-2.0`;
+//! - any other workspace member does not declare exactly `AGPL-3.0-only`;
+//! - a resolved third-party package's SPDX expression cannot be satisfied without
+//!   a GPL, LGPL or AGPL license (`X OR GPL-…` passes only when `X` is a reviewed
+//!   permissive license);
+//! - a third-party license id is not in the reviewed list, or a package declares
+//!   no license expression, unless that exact package version has a reviewed
+//!   exception with a reason.
 //!
 //! Every resolved package is checked (all targets and dependency kinds), so a dev-only or
 //! platform-specific dependency cannot slip through.
@@ -15,8 +23,19 @@ use crate::{Result, root};
 use serde_json::Value;
 use std::process::Command;
 
-/// The license every workspace member must declare.
-const PROJECT_LICENSE: &str = "MIT OR Apache-2.0";
+/// The license every core workspace member must declare (`license.workspace = true`).
+const CORE_LICENSE: &str = "AGPL-3.0-only";
+
+/// The permissive license public SDK, ABI and contract workspace members must declare.
+const SDK_LICENSE: &str = "MIT OR Apache-2.0";
+
+/// Public SDK, ABI and contract crates carved out under `MIT OR Apache-2.0`.
+/// An entry that matches no workspace member is itself an error, so the list cannot go stale.
+const SDK_PACKAGES: &[&str] = &[
+    "sparksmith-generator-abi",
+    "sparksmith-generator-sdk",
+    "sparksmith-hub-contract",
+];
 
 /// Upper bounds on untrusted metadata, so a malformed manifest cannot exhaust the gate.
 const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
@@ -25,7 +44,8 @@ const MAX_EXPRESSION_BYTES: usize = 512;
 const MAX_TOKENS: usize = 128;
 const MAX_DEPTH: usize = 16;
 
-/// SPDX ids reviewed as compatible with distributing Sparksmith under MIT OR Apache-2.0.
+/// SPDX ids reviewed as compatible with Sparksmith's permissive third-party dependency policy
+/// (allowing both AGPL-3.0-only and commercial dual licensing, as well as MIT OR Apache-2.0 SDKs).
 /// Add an id only after reading its terms; unlisted ids fail the gate.
 const PERMITTED: &[&str] = &[
     "0BSD",
@@ -87,7 +107,7 @@ pub fn check() -> Result<()> {
         return Err(format!("cargo metadata exceeds {MAX_METADATA_BYTES} bytes").into());
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
-    let report = review(&metadata, EXCEPTIONS)?;
+    let report = review(&metadata, SDK_PACKAGES, EXCEPTIONS)?;
     if !report.problems.is_empty() {
         return Err(format!("license gate failed:\n  {}", report.problems.join("\n  ")).into());
     }
@@ -102,7 +122,7 @@ struct Report {
 }
 
 /// Review every resolved package in `cargo metadata` output.
-fn review(metadata: &Value, exceptions: &[Exception]) -> Result<Report> {
+fn review(metadata: &Value, sdk_packages: &[&str], exceptions: &[Exception]) -> Result<Report> {
     let packages = metadata
         .get("packages")
         .and_then(Value::as_array)
@@ -126,6 +146,7 @@ fn review(metadata: &Value, exceptions: &[Exception]) -> Result<Report> {
     }
 
     let mut problems = Vec::new();
+    let mut used_sdk = vec![false; sdk_packages.len()];
     let mut used = vec![false; exceptions.len()];
     let mut checked = 0usize;
     for package in packages {
@@ -138,9 +159,19 @@ fn review(metadata: &Value, exceptions: &[Exception]) -> Result<Report> {
         let version = field(package, "version")?;
         let license = package.get("license").and_then(Value::as_str);
         if members.contains(&id) {
-            if license != Some(PROJECT_LICENSE) {
+            if let Some(index) = sdk_packages.iter().position(|&sdk| sdk == name) {
+                if let Some(flag) = used_sdk.get_mut(index) {
+                    *flag = true;
+                }
+                if license != Some(SDK_LICENSE) {
+                    problems.push(format!(
+                        "workspace SDK/contract member {name} must declare \
+                         license = \"{SDK_LICENSE}\"; found {license:?}"
+                    ));
+                }
+            } else if license != Some(CORE_LICENSE) {
                 problems.push(format!(
-                    "workspace member {name} must declare license = \"{PROJECT_LICENSE}\" \
+                    "workspace member {name} must declare license = \"{CORE_LICENSE}\" \
                      (use license.workspace = true); found {license:?}"
                 ));
             }
@@ -163,6 +194,13 @@ fn review(metadata: &Value, exceptions: &[Exception]) -> Result<Report> {
                 }
                 _ => problems.push(format!("{name} {version}: {rejection}")),
             }
+        }
+    }
+    for (sdk, used) in sdk_packages.iter().zip(&used_sdk) {
+        if !used {
+            problems.push(format!(
+                "unused SDK license override {sdk}; remove it from SDK_PACKAGES"
+            ));
         }
     }
     for (exception, used) in exceptions.iter().zip(&used) {
@@ -504,48 +542,74 @@ mod tests {
     }
 
     #[test]
-    fn workspace_members_must_use_the_project_license() -> Result<()> {
+    fn workspace_members_enforce_core_and_sdk_license_split() -> Result<()> {
         let data = metadata(
             vec![
-                package("a", "sparksmith-a", Some("MIT OR Apache-2.0")),
-                package("b", "sparksmith-b", None),
-                package("c", "sparksmith-c", Some("MIT")),
+                package("core_ok", "sparksmith-core", Some("AGPL-3.0-only")),
+                package(
+                    "sdk_ok",
+                    "sparksmith-generator-sdk",
+                    Some("MIT OR Apache-2.0"),
+                ),
+                package("core_none", "sparksmith-b", None),
+                package("core_mit", "sparksmith-c", Some("MIT OR Apache-2.0")),
+                package("sdk_agpl", "sparksmith-hub-contract", Some("AGPL-3.0-only")),
             ],
-            &["a", "b", "c"],
-            &["a", "b", "c"],
+            &["core_ok", "sdk_ok", "core_none", "core_mit", "sdk_agpl"],
+            &["core_ok", "sdk_ok", "core_none", "core_mit", "sdk_agpl"],
         );
-        let report = review(&data, &[])?;
-        assert_eq!(report.checked, 3);
-        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        let sdk = [
+            "sparksmith-generator-sdk",
+            "sparksmith-hub-contract",
+            "sparksmith-stale-sdk",
+        ];
+        let report = review(&data, &sdk, &[])?;
+        assert_eq!(report.checked, 5);
+        assert_eq!(report.problems.len(), 4, "{:?}", report.problems);
+        assert!(report.problems.iter().any(|p| p.contains("sparksmith-b")));
+        assert!(report.problems.iter().any(|p| p.contains("sparksmith-c")));
         assert!(
             report
                 .problems
                 .iter()
-                .all(|p| p.contains("workspace member"))
+                .any(|p| p.contains("workspace SDK/contract member sparksmith-hub-contract"))
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("unused SDK license override sparksmith-stale-sdk"))
         );
         Ok(())
     }
 
     #[test]
-    fn dependencies_are_checked_only_when_resolved() -> Result<()> {
+    fn dependencies_are_checked_only_when_resolved_and_reject_third_party_agpl() -> Result<()> {
         let data = metadata(
             vec![
                 package("ok", "fine", Some("MIT")),
                 package("gpl", "copyleft", Some("GPL-3.0-only")),
+                package("agpl", "third-party-agpl", Some("AGPL-3.0-only")),
                 package("none", "unlabelled", None),
                 package("unused", "not-resolved", Some("AGPL-3.0-only")),
             ],
             &[],
-            &["ok", "gpl", "none"],
+            &["ok", "gpl", "agpl", "none"],
         );
-        let report = review(&data, &[])?;
-        assert_eq!(report.checked, 3);
-        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        let report = review(&data, &[], &[])?;
+        assert_eq!(report.checked, 4);
+        assert_eq!(report.problems.len(), 3, "{:?}", report.problems);
         assert!(
             report
                 .problems
                 .iter()
                 .any(|p| p.starts_with("copyleft 1.0.0"))
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.starts_with("third-party-agpl 1.0.0"))
         );
         assert!(
             report
@@ -583,7 +647,7 @@ mod tests {
                 reason: "no longer resolved",
             },
         ];
-        let report = review(&data, &exceptions)?;
+        let report = review(&data, &[], &exceptions)?;
         assert_eq!(report.problems.len(), 3, "{:?}", report.problems);
         assert!(
             report
@@ -604,7 +668,14 @@ mod tests {
 
     #[test]
     fn malformed_metadata_is_an_error() {
-        assert!(review(&json!({}), &[]).is_err());
-        assert!(review(&json!({ "packages": [], "workspace_members": [] }), &[]).is_err());
+        assert!(review(&json!({}), &[], &[]).is_err());
+        assert!(
+            review(
+                &json!({ "packages": [], "workspace_members": [] }),
+                &[],
+                &[]
+            )
+            .is_err()
+        );
     }
 }

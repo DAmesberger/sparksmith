@@ -30,4 +30,5 @@ Settings, recovery files and the cache are in the folders above; delete them
 too if you want nothing left.
 
 LICENCES
-Sparksmith is MIT OR Apache-2.0. @LICENCES@
+Sparksmith is open source under AGPL-3.0-only (commercial license also available;
+designs you create are 100% yours). @LICENCES@

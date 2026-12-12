@@ -7,8 +7,10 @@ profiles, stackups, standards, standard fields, defaults and the showcase. Use
 it for anything, in open or closed designs and products, without having to
 name anyone.
 
-Not covered, and licensed like the rest of Sparksmith under
-[MIT](../LICENSE-MIT) OR [Apache-2.0](../LICENSE-APACHE):
+Not covered by `CC0-1.0`, and licensed like the rest of Sparksmith core under
+[AGPL-3.0-only](../LICENSE-AGPL-3.0) or a [Sparksmith Commercial License](../COMMERCIAL-LICENSE.md)
+(while the footprints, symbols, and 3D models they generate into your designs remain
+`MIT OR Apache-2.0` / `CC0-1.0` with zero AGPL obligations on your hardware):
 
 - `generators/**/*.wasm`: the generator plugins, compiled from the source in
   [`generators/`](../generators);

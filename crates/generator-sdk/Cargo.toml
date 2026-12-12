@@ -4,7 +4,8 @@ description = "Toolkit for writing Sparksmith generator modules: exports, parame
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Permissive SDK carve-out (see root LICENSE and COMMERCIAL-LICENSE.md).
+license = "MIT OR Apache-2.0"
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so the
 # host-function import block (`host`) can allow it; an import has no safe

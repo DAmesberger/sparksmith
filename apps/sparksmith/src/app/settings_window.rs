@@ -434,8 +434,10 @@ impl SettingsWindow {
                     kit::value_row(ui, "Website", sparksmith_core::product::WEBSITE);
                     kit::note(
                         ui,
-                        "MIT OR Apache-2.0. Built on Solidcraft's engine. The licences and \
-                         notices of everything in it come with the package.",
+                        "AGPL-3.0-only Open Source (commercial license also available). Designs \
+                         you create are 100% yours under any licence you choose. Built on \
+                         Solidcraft's engine. The licences and notices of everything in it come \
+                         with the package.",
                     );
                 });
             });
