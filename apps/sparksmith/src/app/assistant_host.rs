@@ -760,9 +760,14 @@ impl App {
         }
         let page = &self.settings_window.ai;
         let registry_url = self.sources.registry_setting().url;
+        let known_signed_in = self.signed_in_handle().is_some();
         if let Ok((settings, ..)) = ai_settings(page.config_dir())
-            && let Some(setting) =
-                super::settings_ai::effective_run_endpoint(&settings, page.keyring(), &registry_url)
+            && let Some(setting) = super::settings_ai::effective_run_endpoint_with_signed_in(
+                &settings,
+                page.keyring(),
+                &registry_url,
+                known_signed_in,
+            )
         {
             let is_ss = setting.provider == sparksmith_assist::settings::Wire::SparksmithAccount;
             self.assistant.active_is_sparksmith = is_ss;
@@ -803,16 +808,24 @@ impl App {
         if self.assistant.model.is_some() {
             return;
         }
-        let state = &mut self.assistant.conversation.state;
-        if !matches!(state, State::Idle | State::NotSetUp(_)) {
+        if !matches!(
+            self.assistant.conversation.state,
+            State::Idle | State::NotSetUp(_)
+        ) {
             return;
         }
         let registry_url = self.sources.registry_setting().url;
+        let known_signed_in = self.signed_in_handle().is_some();
         let page = &self.settings_window.ai;
         let ready = ai_settings(page.config_dir()).and_then(|(settings, ..)| {
-            super::settings_ai::readiness_for(&settings, page.keyring(), &registry_url)
+            super::settings_ai::readiness_for_with_signed_in(
+                &settings,
+                page.keyring(),
+                &registry_url,
+                known_signed_in,
+            )
         });
-        *state = match ready {
+        self.assistant.conversation.state = match ready {
             Ok(()) => State::Idle,
             Err(why) => State::NotSetUp(why),
         };

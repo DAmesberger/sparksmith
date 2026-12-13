@@ -843,10 +843,12 @@ impl super::App {
         if page.my_parts.is_none() {
             page.confirm = None;
         }
-        page.e2ee_fingerprint = sparksmith_assist::e2ee::keychain_load_keypair(&page.url)
-            .ok()
-            .flatten()
-            .map(|kp| kp.fingerprint());
+        if self.settings_window.open {
+            page.e2ee_fingerprint = sparksmith_assist::e2ee::keychain_load_keypair(&page.url)
+                .ok()
+                .flatten()
+                .map(|kp| kp.fingerprint());
+        }
         page.e2ee_init_requested = false;
         page.e2ee_import_requested = false;
         page.may_sign_in = self.sources.online().is_some_and(|o| o.may_sign_in());
@@ -919,7 +921,6 @@ impl super::App {
             changed: false,
             pending_pick,
         };
-        self.libraries_page();
         let updates = self.sources.update_settings();
         self.settings_window.updates = super::settings_window::UpdatesPage {
             automatic: updates.automatic,

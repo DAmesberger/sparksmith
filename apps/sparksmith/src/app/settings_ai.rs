@@ -268,7 +268,18 @@ pub(crate) fn effective_run_endpoint(
     keyring: Keyring,
     registry_url: &str,
 ) -> Option<EndpointSetting> {
-    effective_run_endpoint_with_account(settings, keyring, registry_url).0
+    effective_run_endpoint_with_account(settings, keyring, registry_url, false).0
+}
+
+/// Like [`effective_run_endpoint`], taking `known_signed_in` when the host
+/// already knows the account is signed in (avoiding an extra keyring lookup).
+pub(crate) fn effective_run_endpoint_with_signed_in(
+    settings: &AssistSettings,
+    keyring: Keyring,
+    registry_url: &str,
+    known_signed_in: bool,
+) -> Option<EndpointSetting> {
+    effective_run_endpoint_with_account(settings, keyring, registry_url, known_signed_in).0
 }
 
 /// Like [`effective_run_endpoint`], also returning any already-performed
@@ -277,17 +288,18 @@ fn effective_run_endpoint_with_account(
     settings: &AssistSettings,
     keyring: Keyring,
     registry_url: &str,
+    known_signed_in: bool,
 ) -> (Option<EndpointSetting>, Option<bool>) {
     // Respect an explicitly chosen connection first.
     if let Some(name) = settings.connection.as_deref()
         && let Some(explicit) = settings.endpoints.iter().find(|e| e.name == name)
     {
-        return (Some(explicit.clone()), None);
+        return (Some(explicit.clone()), known_signed_in.then_some(true));
     }
     // When no explicit connection is selected and the user is signed into a
     // Sparksmith account, default to Sparksmith AI instead of silently picking
     // a stale BYOK endpoint.
-    let has_acct = keyring.has_account(registry_url);
+    let has_acct = known_signed_in || keyring.has_account(registry_url);
     if has_acct {
         if let Some(saved_account) = settings
             .endpoints
@@ -344,8 +356,20 @@ pub(crate) fn readiness_for(
     keyring: Keyring,
     registry_url: &str,
 ) -> Result<(), String> {
+    readiness_for_with_signed_in(settings, keyring, registry_url, false)
+}
+
+/// Like [`readiness_for`], taking `known_signed_in` when the host already
+/// knows the user is signed into Sparksmith Hub so we never re-probe the OS
+/// keychain or BYOK entries unnecessarily.
+pub(crate) fn readiness_for_with_signed_in(
+    settings: &AssistSettings,
+    keyring: Keyring,
+    registry_url: &str,
+    known_signed_in: bool,
+) -> Result<(), String> {
     let (Some(setting), account_checked) =
-        effective_run_endpoint_with_account(settings, keyring, registry_url)
+        effective_run_endpoint_with_account(settings, keyring, registry_url, known_signed_in)
     else {
         return Err(NOT_CONNECTED.into());
     };
@@ -353,7 +377,8 @@ pub(crate) fn readiness_for(
         .model_profile()
         .map_err(|_| NOT_CONNECTED.to_owned())?;
     if setting.provider == Wire::SparksmithAccount {
-        let signed_in = account_checked.unwrap_or_else(|| keyring.has_account(registry_url));
+        let signed_in =
+            known_signed_in || account_checked.unwrap_or_else(|| keyring.has_account(registry_url));
         return if signed_in {
             Ok(())
         } else {
@@ -428,8 +453,15 @@ fn same_server(preset: &EndpointSetting, e: &EndpointSetting) -> bool {
 
 impl Quick {
     /// The form for what the chat uses now; the first choice when nothing
-    /// is set up.
-    fn read(state: &State, settings: &AssistSettings, shipped: &Shipped, keyring: Keyring) -> Self {
+    /// is set up (or Sparksmith account when signed in with no explicit
+    /// connection, avoiding unnecessary BYOK keychain probes).
+    fn read(
+        state: &State,
+        settings: &AssistSettings,
+        shipped: &Shipped,
+        keyring: Keyring,
+        account_signed_in: bool,
+    ) -> Self {
         let agent = settings
             .connection
             .as_deref()
@@ -443,7 +475,7 @@ impl Quick {
         if let Some(index) = agent {
             return Self::open(Choice::Agent(index), state, settings, shipped, keyring);
         }
-        let saved = settings.run_endpoint().and_then(|e| {
+        let endpoint_choice = |e: &EndpointSetting| {
             let at = settings.endpoints.iter().position(|s| s == e)?;
             Some(
                 match shipped
@@ -455,14 +487,25 @@ impl Quick {
                     None => Choice::Saved(at),
                 },
             )
-        });
-        Self::open(
-            saved.unwrap_or(Choice::Model(0)),
-            state,
-            settings,
-            shipped,
-            keyring,
-        )
+        };
+        let explicit = settings
+            .connection
+            .as_deref()
+            .and_then(|name| settings.endpoints.iter().find(|e| e.name == name))
+            .and_then(endpoint_choice);
+        let choice = explicit
+            .or_else(|| {
+                account_signed_in.then(|| {
+                    shipped
+                        .endpoint_presets
+                        .iter()
+                        .position(|p| p.endpoint.provider == Wire::SparksmithAccount)
+                        .map(Choice::Model)
+                })?
+            })
+            .or_else(|| settings.endpoints.first().and_then(endpoint_choice))
+            .unwrap_or(Choice::Model(0));
+        Self::open(choice, state, settings, shipped, keyring)
     }
 
     /// The form for `choice`: a saved connection it matches, else a new
@@ -519,10 +562,15 @@ impl Quick {
                 reasoning: None,
                 thinking_budget: None,
             });
+        let stored = if matches!(choice, Choice::Agent(_)) {
+            false
+        } else {
+            has_key(keyring, &draft)
+        };
         Self {
             choice,
             at,
-            stored: has_key(keyring, &draft),
+            stored,
             draft,
             key: String::new(),
             show: false,
@@ -1216,9 +1264,10 @@ fn connection(
     account_action: &mut Option<AccountAction>,
     focus: bool,
 ) -> bool {
+    let account_signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
     let mut quick = match state.quick.take() {
         Some(quick) => quick,
-        None => Quick::read(state, settings, shipped, keyring),
+        None => Quick::read(state, settings, shipped, keyring, account_signed_in),
     };
     // The choices: the shipped models, then the agents, then a connection
     // of the person's own that none of them is.
@@ -1269,7 +1318,7 @@ fn connection(
         // Read again from what was saved; the test's outcome stays.
         let check = std::mem::replace(&mut quick.check, Check::Idle);
         if let Ok(now) = state.settings.clone() {
-            quick = Quick::read(state, &now, shipped, keyring);
+            quick = Quick::read(state, &now, shipped, keyring, account_signed_in);
         }
         quick.check = check;
     }
@@ -2445,7 +2494,7 @@ fn save_endpoint(
             .filter(|&i| i < settings.endpoints.len())
             .unwrap_or(settings.endpoints.len()),
     );
-    edit.stored = keyring.has(&endpoint);
+    edit.stored = has_key(keyring, &edit.draft);
     if let Some(key) = key {
         if let Err(why) = (keyring.store)(&endpoint, &key) {
             let why = why.replace(typed.trim(), "[redacted]");
@@ -2488,6 +2537,9 @@ fn remove_endpoint(
 
 /// A keychain entry belongs to every model using the parsed endpoint base.
 fn clean_unused_key(state: &mut State, keyring: Keyring, old: &EndpointSetting) {
+    if old.provider == Wire::SparksmithAccount {
+        return;
+    }
     let (Ok(settings), Ok(endpoint)) = (&state.settings, old.endpoint()) else {
         return;
     };
@@ -2781,18 +2833,30 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod track_d_keychain_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
-    static BYOK_PROBES: AtomicUsize = AtomicUsize::new(0);
-    static ACCOUNT_PROBES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static BYOK_PROBES: Cell<usize> = const { Cell::new(0) };
+        static ACCOUNT_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn count_byok(_: &Endpoint) -> bool {
-        BYOK_PROBES.fetch_add(1, Ordering::SeqCst);
+        BYOK_PROBES.with(|c| c.set(c.get() + 1));
         false
     }
     fn count_account(_: &str) -> bool {
-        ACCOUNT_PROBES.fetch_add(1, Ordering::SeqCst);
+        ACCOUNT_PROBES.with(|c| c.set(c.get() + 1));
         true
+    }
+    fn reset_probes() {
+        BYOK_PROBES.with(|c| c.set(0));
+        ACCOUNT_PROBES.with(|c| c.set(0));
+    }
+    fn byok_probes() -> usize {
+        BYOK_PROBES.with(Cell::get)
+    }
+    fn account_probes() -> usize {
+        ACCOUNT_PROBES.with(Cell::get)
     }
     fn noop_store(_: &Endpoint, _: &Secret) -> Result<(), String> {
         Ok(())
@@ -2810,8 +2874,7 @@ mod track_d_keychain_tests {
 
     #[test]
     fn sparksmith_account_readiness_never_probes_byok_and_checks_account_once() {
-        BYOK_PROBES.store(0, Ordering::SeqCst);
-        ACCOUNT_PROBES.store(0, Ordering::SeqCst);
+        reset_probes();
 
         // Even if a stale BYOK endpoint exists in `endpoints`, when `connection`
         // is None and the user is signed into Sparksmith Account, Sparksmith AI
@@ -2841,9 +2904,9 @@ mod track_d_keychain_tests {
             Some(Wire::SparksmithAccount),
             "signed-in account must prefer Sparksmith AI over unselected BYOK"
         );
-        assert_eq!(BYOK_PROBES.load(Ordering::SeqCst), 0);
+        assert_eq!(byok_probes(), 0);
 
-        ACCOUNT_PROBES.store(0, Ordering::SeqCst);
+        reset_probes();
         let ready = readiness_for(
             &settings,
             COUNTING_KEYRING,
@@ -2851,14 +2914,99 @@ mod track_d_keychain_tests {
         );
         assert!(ready.is_ok(), "readiness failed: {ready:?}");
         assert_eq!(
-            BYOK_PROBES.load(Ordering::SeqCst),
+            byok_probes(),
             0,
             "BYOK keychain must never be probed for SparksmithAccount"
         );
         assert_eq!(
-            ACCOUNT_PROBES.load(Ordering::SeqCst),
+            account_probes(),
             1,
             "readiness_for must query has_account at most once"
+        );
+    }
+
+    #[test]
+    fn known_signed_in_and_explicit_sparksmith_account_never_probe_byok() {
+        reset_probes();
+
+        // 1. When host already knows the user is signed in (`known_signed_in = true`),
+        // neither BYOK (`sparksmith-llm`) nor `has_account` needs to be probed.
+        let stale_byok = AssistSettings {
+            endpoints: vec![EndpointSetting {
+                harness_profile: None,
+                name: "Anthropic".into(),
+                provider: Wire::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                model: "claude-sonnet-4-5".into(),
+                timeout_minutes: None,
+                capabilities: None,
+                reasoning: None,
+                thinking_budget: None,
+            }],
+            connection: None,
+            ..AssistSettings::default()
+        };
+        let chosen = effective_run_endpoint_with_signed_in(
+            &stale_byok,
+            COUNTING_KEYRING,
+            sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+            true,
+        );
+        assert_eq!(
+            chosen.as_ref().map(|e| e.provider),
+            Some(Wire::SparksmithAccount)
+        );
+        let ready = readiness_for_with_signed_in(
+            &stale_byok,
+            COUNTING_KEYRING,
+            sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+            true,
+        );
+        assert!(ready.is_ok(), "readiness failed: {ready:?}");
+        assert_eq!(byok_probes(), 0);
+        assert_eq!(account_probes(), 0);
+
+        // 2. Explicit `Wire::SparksmithAccount` connection also never probes BYOK.
+        let explicit_ss = AssistSettings {
+            endpoints: vec![EndpointSetting {
+                harness_profile: None,
+                name: "Sparksmith account".into(),
+                provider: Wire::SparksmithAccount,
+                base_url: "https://ai.sparksmith.io/v1".into(),
+                model: "auto".into(),
+                timeout_minutes: None,
+                capabilities: None,
+                reasoning: None,
+                thinking_budget: None,
+            }],
+            connection: Some("Sparksmith account".into()),
+            ..AssistSettings::default()
+        };
+        let ready_explicit = readiness_for_with_signed_in(
+            &explicit_ss,
+            COUNTING_KEYRING,
+            sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+            true,
+        );
+        assert!(
+            ready_explicit.is_ok(),
+            "readiness failed: {ready_explicit:?}"
+        );
+        assert_eq!(byok_probes(), 0);
+        assert_eq!(account_probes(), 0);
+
+        // 3. Opening Settings › AI (`Quick::read`) while signed in defaults to
+        // SparksmithAccount and never probes BYOK keychain entries.
+        let Ok(shipped) = Shipped::locate() else {
+            return;
+        };
+        let state = State::read(None);
+        let quick = Quick::read(&state, &stale_byok, &shipped, COUNTING_KEYRING, true);
+        assert_eq!(quick.draft.provider, Wire::SparksmithAccount);
+        assert_eq!(
+            byok_probes(),
+            0,
+            "Quick::read while signed in must not probe BYOK keychain"
         );
     }
 }

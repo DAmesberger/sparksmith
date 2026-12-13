@@ -495,7 +495,7 @@ fn a_local_server_asks_for_its_address_and_no_key() -> Fallible {
         ..AssistSettings::default()
     };
     assert!(state.commit(saved.clone()));
-    let read = Quick::read(state, &saved, &shipped, test_keyring::MEMORY);
+    let read = Quick::read(state, &saved, &shipped, test_keyring::MEMORY, false);
     assert_eq!(read.choice, Choice::Model(index));
     // Ready without a key: the server is on this computer.
     assert_eq!(readiness(&saved, test_keyring::MEMORY), Ok(()));
