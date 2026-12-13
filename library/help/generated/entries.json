@@ -947,7 +947,7 @@
       "module": "fab",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c7cbc3263d6d72a8",
+      "schema_digest": "a3e44e29a444ea71",
       "examples": []
     }
   },
@@ -4118,7 +4118,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "acf52ccc248daeb6",
+      "schema_digest": "b8aff1e5b651cedb",
       "examples": []
     }
   },
@@ -4132,7 +4132,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4e0f37506361241f",
+      "schema_digest": "dd5310b0346b11a8",
       "examples": []
     }
   },
