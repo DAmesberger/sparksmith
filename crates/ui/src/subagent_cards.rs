@@ -5,11 +5,10 @@
 //! using pure borrowed view structs so it works identically offline, with BYO
 //! models, local Ollama, or `ai.sparksmith.io`, with zero horizontal clipping
 //! from narrow (`320px`) to wide (`480px+`) assistant widths.
-use crate::kit::metrics::dimension;
-use crate::kit::{Button, Container, button, type_face};
-use crate::severity::{self, Level};
+use crate::chat_cards::{self, CardRowTone, CardVariant, ChipTone, StepState};
+use crate::kit::{Button, button, disclosure_button, type_face};
 use crate::tokens::Tokens;
-use egui::{Color32, RichText, Stroke, Ui, vec2};
+use egui::{RichText, Ui, vec2};
 
 /// Specialist role badge shown on a subagent row and collapsed header chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,12 +69,14 @@ impl SubagentTaskStatus {
         matches!(self, Self::Queued | Self::Running)
     }
 
-    const fn level(self) -> Level {
+    /// Map this subagent task status to the canonical [`StepState`].
+    pub const fn step_state(self) -> StepState {
         match self {
-            Self::Queued => Level::ToDo,
-            Self::Running => Level::Info,
-            Self::Completed => Level::Ok,
-            Self::Failed | Self::Cancelled => Level::Warning,
+            Self::Queued => StepState::Pending,
+            Self::Running => StepState::Running,
+            Self::Completed => StepState::Done,
+            Self::Failed => StepState::Failed,
+            Self::Cancelled => StepState::Skipped,
         }
     }
 
@@ -87,6 +88,12 @@ impl SubagentTaskStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
+    }
+}
+
+impl From<SubagentTaskStatus> for StepState {
+    fn from(status: SubagentTaskStatus) -> Self {
+        status.step_state()
     }
 }
 
@@ -147,44 +154,32 @@ pub fn subagent_group_card(ui: &mut Ui, id: egui::Id, view: &SubagentGroupView<'
     let running = view.tasks.iter().any(|task| task.status.is_active());
     let has_warning = view.tasks.iter().any(|task| matches!(task.status, SubagentTaskStatus::Failed | SubagentTaskStatus::Cancelled));
 
-    let group_level = if running {
-        Level::Info
+    let group_state = if running {
+        StepState::Running
     } else if has_warning {
-        Level::Warning
+        StepState::Check
     } else {
-        Level::Ok
+        StepState::Done
     };
-    let border = if running { t.form_primary } else { t.border };
-
-    let frame = egui::Frame::NONE
-        .fill(t.panel_header)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(t.radius_md)
-        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8));
-    let inner_w = dimension(ui.available_width() - 2.0 * t.space_8 - 2.0);
+    let variant = if running { CardVariant::Running } else { CardVariant::Decision };
 
     ui.push_id(id.with(view.group_id), |ui| {
-        Container::show_backing(ui, frame, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
+        let _ = chat_cards::card_frame(ui, variant, |ui| {
             ui.spacing_mut().item_spacing.y = t.space_6;
 
-            // Header row: status dot + headline + right-aligned expand/collapse chevron.
+            // Header row: status mark + headline + right-aligned unified disclosure chevron.
             let noun = if total == 1 { "parallel specialist" } else { "parallel specialists" };
             let headline = format!("{total} {noun} · {done}/{total} done");
             ui.horizontal(|ui| {
-                ui.set_width(inner_w);
+                ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_text = if view.expanded { "▾" } else { "▸" };
                     let toggle_tip = if view.expanded { "Collapse specialists" } else { "Expand specialists" };
-                    if button(ui, toggle_text, Button::Small).on_hover_text(toggle_tip).clicked() {
+                    if disclosure_button(ui, id.with(("toggle", view.group_id)), view.expanded, toggle_tip).clicked() {
                         action = Some(SubagentGroupAction::ToggleExpanded);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let dot_size = t.space_8;
-                        let (rect, _) = ui.allocate_exact_size(vec2(dot_size, dot_size), egui::Sense::hover());
-                        severity::severity_glyph(ui.painter(), rect.center(), dot_size, group_level);
+                        let _ = chat_cards::render_step_mark_sized(ui, group_state, t.space_8);
                         ui.add(egui::Label::new(RichText::new(&headline).font(type_face::semibold(t.font_label)).color(t.form_ink)).truncate());
                     });
                 });
@@ -203,7 +198,7 @@ pub fn subagent_group_card(ui: &mut Ui, id: egui::Id, view: &SubagentGroupView<'
                     for role in seen_roles {
                         let count = view.tasks.iter().filter(|task| task.role == role).count();
                         let text = if count > 1 { format!("{} ×{count}", role.label()) } else { role.label().to_owned() };
-                        chip(ui, &text, t.input_fill(), t.form_dim, Some(t.border));
+                        let _ = chat_cards::chip(ui, &text, ChipTone::Muted);
                     }
                 });
             }
@@ -216,35 +211,24 @@ pub fn subagent_group_card(ui: &mut Ui, id: egui::Id, view: &SubagentGroupView<'
 
             // Expanded body: one compact row per task.
             if view.expanded {
-                let row_outer_w = inner_w;
                 for task in view.tasks {
-                    let row_border = if task.is_winner { t.form_primary } else { t.border };
-                    let row_frame = egui::Frame::NONE
-                        .fill(t.input_fill())
-                        .stroke(Stroke::new(1.0, row_border))
-                        .corner_radius(t.radius_sm)
-                        .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_6 as i8));
-                    let row_inner_w = dimension(row_outer_w - 2.0 * t.space_6 - 2.0);
-                    Container::show_backing(ui, row_frame, |ui| {
-                        ui.set_width(row_inner_w);
-                        ui.set_max_width(row_inner_w);
+                    let row_tone = if task.is_winner { CardRowTone::Accent } else { CardRowTone::Neutral };
+                    let _ = chat_cards::card_row(ui, row_tone, |ui| {
                         ui.spacing_mut().item_spacing.y = t.space_4;
 
-                        // Task header: status dot + role badge + isolation tag + optional Winner + status.
+                        // Task header: status mark + role badge + isolation tag + optional Winner + status.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_2);
-                            let dot_size = t.space_8;
-                            let (rect, _) = ui.allocate_exact_size(vec2(dot_size, dot_size), egui::Sense::hover());
-                            severity::severity_glyph(ui.painter(), rect.center(), dot_size, task.status.level());
+                            let _ = chat_cards::render_step_mark_sized(ui, task.status.step_state(), t.space_8);
 
-                            chip(ui, task.role.label(), t.selected_bg, t.selected_ink, Some(t.form_primary));
-                            let iso_border = match task.isolation {
-                                SubagentIsolationTag::ReadOnly => Some(t.border),
-                                SubagentIsolationTag::BoardClone => Some(t.accent),
+                            let _ = chat_cards::chip(ui, task.role.label(), ChipTone::Accent);
+                            let iso_tone = match task.isolation {
+                                SubagentIsolationTag::ReadOnly => ChipTone::Muted,
+                                SubagentIsolationTag::BoardClone => ChipTone::Neutral,
                             };
-                            chip(ui, task.isolation.label(), t.panel, t.form_dim, iso_border);
+                            let _ = chat_cards::chip(ui, task.isolation.label(), iso_tone);
                             if task.is_winner {
-                                chip(ui, "Winner", t.panel, t.form_success, Some(t.form_success));
+                                let _ = chat_cards::chip(ui, "Winner", ChipTone::Success);
                             }
                             let meta = if task.turns_used > 0 {
                                 format!("{} · {}t", task.status.label(), task.turns_used)
@@ -260,14 +244,14 @@ pub fn subagent_group_card(ui: &mut Ui, id: egui::Id, view: &SubagentGroupView<'
 
                         // Deterministic ERC/DRC scorecard pills for `board_clone` tasks.
                         if let Some(sc) = task.scorecard {
+                            let ok_tone = |ok: bool| if ok { ChipTone::Success } else { ChipTone::Warning };
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_2);
-                                metric_chip(ui, &format!("{} ERC", sc.erc_errors), sc.erc_errors == 0);
-                                metric_chip(ui, &format!("{} DRC", sc.drc_errors), sc.drc_errors == 0);
-                                metric_chip(ui, &format!("{} unrouted", sc.unrouted_nets), sc.unrouted_nets == 0);
-                                let score_label = format!("score {:.1}", sc.score);
+                                let _ = chat_cards::metric_chip(ui, &sc.erc_errors.to_string(), "ERC", ok_tone(sc.erc_errors == 0));
+                                let _ = chat_cards::metric_chip(ui, &sc.drc_errors.to_string(), "DRC", ok_tone(sc.drc_errors == 0));
+                                let _ = chat_cards::metric_chip(ui, &sc.unrouted_nets.to_string(), "unrouted", ok_tone(sc.unrouted_nets == 0));
                                 let tip = format!("Wire length: {:.2} mm · {} vias · {} ops", sc.total_wire_length_mm, sc.via_count, sc.ops_count);
-                                let _ = chip(ui, &score_label, t.panel, t.form_ink, Some(t.border)).on_hover_text(tip);
+                                let _ = chat_cards::metric_chip(ui, "score", &format!("{:.1}", sc.score), ChipTone::Neutral).on_hover_text(tip);
                             });
                         }
 
@@ -308,23 +292,6 @@ fn one_line_summary(summary: &str, fallback_id: &str) -> String {
         clipped.push('\u{2026}');
     }
     clipped
-}
-
-fn chip(ui: &mut Ui, label: &str, fill: Color32, ink: Color32, border: Option<Color32>) -> egui::Response {
-    let t = Tokens::get();
-    let stroke = Stroke::new(1.0, border.unwrap_or(t.border));
-    let frame = egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(t.radius_sm)
-        .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8));
-    Container::show_backing(ui, frame, |ui| ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(ink)))).inner
-}
-
-fn metric_chip(ui: &mut Ui, label: &str, ok: bool) {
-    let t = Tokens::get();
-    let ink = if ok { t.form_success } else { t.warning };
-    let _ = chip(ui, label, t.panel, ink, Some(ink));
 }
 
 #[cfg(test)]
@@ -543,8 +510,8 @@ mod tests {
                 h.names()
             );
 
-            // 2. Click chevron to expand.
-            h.click(Role::Button, "▸", &mut draw);
+            // 2. Click unified disclosure chevron to expand.
+            h.click(Role::DisclosureTriangle, "Expand specialists", &mut draw);
             assert!(expanded.get(), "card should expand on chevron click");
             assert_eq!(*last_action.borrow(), Some(SubagentGroupAction::ToggleExpanded));
 

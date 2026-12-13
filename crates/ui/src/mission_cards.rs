@@ -4,12 +4,11 @@
 //! and [`crate::tokens::Tokens`] using borrowed view structs so every card works
 //! identically offline, with BYO API keys, local Ollama, or `ai.sparksmith.io`.
 //! Relay telemetry pills silently hide when absent (`None`).
-use crate::chat_cards::{self, CardKey, FooterButton};
+use crate::chat_cards::{self, CardKey, CardRowTone, CardVariant, ChipTone, FooterButton, StepState};
 use crate::kit::metrics::dimension;
-use crate::kit::{Button, Container, button, checkbox, type_face};
-use crate::severity::{self, Level};
+use crate::kit::{Button, button, checkbox, type_face};
 use crate::tokens::Tokens;
-use egui::{Color32, RichText, Stroke, Ui, vec2};
+use egui::{RichText, Ui, vec2};
 
 /// Status of one step in the Mission-Control checklist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +17,29 @@ pub enum MissionStepStatus {
     Active,
     Done,
     Warning,
+}
+
+impl From<MissionStepStatus> for StepState {
+    fn from(status: MissionStepStatus) -> Self {
+        match status {
+            MissionStepStatus::Pending => Self::Pending,
+            MissionStepStatus::Active => Self::Running,
+            MissionStepStatus::Done => Self::Done,
+            MissionStepStatus::Warning => Self::Check,
+        }
+    }
+}
+
+impl MissionStepStatus {
+    /// Map this mission step status to the canonical [`StepState`].
+    pub const fn step_state(self) -> StepState {
+        match self {
+            Self::Pending => StepState::Pending,
+            Self::Active => StepState::Running,
+            Self::Done => StepState::Done,
+            Self::Warning => StepState::Check,
+        }
+    }
 }
 
 /// One step in the Mission-Control checklist (`1/6` .. `6/6`).
@@ -99,54 +121,27 @@ pub enum MissionHeaderAction {
 pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<MissionHeaderAction> {
     let t = Tokens::get();
     let mut action = None;
-    let frame = egui::Frame::NONE
-        .fill(t.panel_header)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(t.radius_md)
-        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8));
-    let inner_w = dimension(ui.available_width() - 2.0 * t.space_8 - 2.0);
-    Container::show_backing(ui, frame, |ui| {
-        ui.set_width(inner_w);
-        ui.set_max_width(inner_w);
+    let has_active = view.steps.iter().any(|s| s.status == MissionStepStatus::Active);
+    let variant = if has_active { CardVariant::Running } else { CardVariant::Decision };
+    chat_cards::card_frame(ui, variant, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_4;
 
         // Row 1: Phase pill + step progress checklist summary.
         ui.horizontal_wrapped(|ui| {
             if !view.phase_label.is_empty() {
-                pill(ui, view.phase_label, t.selected_bg, t.selected_ink, Some(t.form_primary));
+                let _ = chat_cards::chip(ui, view.phase_label, ChipTone::Accent);
             }
             if !view.steps.is_empty() {
                 let done = view.steps.iter().filter(|s| s.status == MissionStepStatus::Done).count();
                 let total = view.steps.len();
                 let progress_text = format!("{done}/{total} steps");
-                let resp = pill(ui, &progress_text, t.input_fill(), t.form_ink, Some(t.border));
-                let tooltip = view
-                    .steps
-                    .iter()
-                    .map(|s| {
-                        let mark = match s.status {
-                            MissionStepStatus::Done => "✓",
-                            MissionStepStatus::Active => "▸",
-                            MissionStepStatus::Warning => "!",
-                            MissionStepStatus::Pending => "○",
-                        };
-                        format!("{mark} {}", s.title)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let resp = chat_cards::chip(ui, &progress_text, ChipTone::Neutral);
+                let tooltip = view.steps.iter().map(|s| format!("{} {}", s.status.step_state().glyph(), s.title)).collect::<Vec<_>>().join("\n");
                 let _ = resp.on_hover_text(tooltip);
 
-                // Compact step status dots beside the counter.
+                // Compact step status marks beside the counter.
                 for step in view.steps {
-                    let level = match step.status {
-                        MissionStepStatus::Done => Level::Ok,
-                        MissionStepStatus::Active => Level::Info,
-                        MissionStepStatus::Warning => Level::Warning,
-                        MissionStepStatus::Pending => Level::ToDo,
-                    };
-                    let dot_size = t.space_8;
-                    let (rect, dot_resp) = ui.allocate_exact_size(vec2(dot_size, dot_size), egui::Sense::hover());
-                    severity::severity_glyph(ui.painter(), rect.center(), dot_size, level);
+                    let dot_resp = chat_cards::render_step_mark_sized(ui, step.status.step_state(), t.space_8);
                     let _ = dot_resp.on_hover_text(step.title);
                 }
             }
@@ -157,13 +152,13 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
             && let Some(mode) = meta.mode
         {
             ui.horizontal_wrapped(|ui| {
-                let (label, accent) = match mode {
-                    "eu-sovereign" => ("EU Sovereign (Locked)", Some(t.form_success)),
-                    "eu-hybrid" => ("EU Hybrid", Some(t.accent)),
-                    "frontier" => ("Frontier", Some(t.form_primary)),
-                    other => (other, None),
+                let (label, tone) = match mode {
+                    "eu-sovereign" => ("EU Sovereign (Locked)", ChipTone::Success),
+                    "eu-hybrid" => ("EU Hybrid", ChipTone::Accent),
+                    "frontier" => ("Frontier", ChipTone::Accent),
+                    other => (other, ChipTone::Neutral),
                 };
-                pill(ui, label, t.input_fill(), t.form_ink, accent);
+                let _ = chat_cards::chip(ui, label, tone);
             });
         }
 
@@ -228,25 +223,9 @@ pub struct MissionStageCard<'a> {
     pub status: MissionStepStatus,
 }
 
-/// Soft translucent status pill (no heavy border) matching the website workflow cards.
-fn soft_status_pill(ui: &mut Ui, text: &str, fg: Color32, tinted: bool) {
-    let t = Tokens::get();
-    let [r, g, b, _] = fg.to_srgba_unmultiplied();
-    let bg = if tinted { Color32::from_rgba_unmultiplied(r, g, b, 34) } else { t.input_fill() };
-    let stroke = if tinted { Stroke::NONE } else { Stroke::new(1.0, t.border) };
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(stroke)
-        .corner_radius(t.radius_sm)
-        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_2 as i8))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).font(type_face::semibold(t.font_small)).color(fg)).selectable(false));
-        });
-}
-
 /// Render the calm, numbered `01..06` stage card stack matching `sparksmith.io`'s
 /// guided board workflow cards: monospace index on the left, bold title + muted
-/// 1-line engineering readout in the middle, soft translucent status pill on the
+/// 1-line engineering readout in the middle, theme-aware status chip on the
 /// right, generous inner padding, and zero horizontal clipping.
 pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
     if stages.is_empty() {
@@ -259,21 +238,13 @@ pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
         ui.set_max_width(outer_w);
         ui.spacing_mut().item_spacing.y = t.space_6;
         for stage in stages {
-            let (badge_fg, tinted, border) = match stage.status {
-                MissionStepStatus::Done => (t.form_success, true, t.border),
-                MissionStepStatus::Active => (t.accent, true, t.form_primary),
-                MissionStepStatus::Warning => (t.warning, true, t.warning),
-                MissionStepStatus::Pending => (t.form_dim, false, t.border),
+            let state = stage.status.step_state();
+            let row_tone = match state {
+                StepState::Running => CardRowTone::Accent,
+                StepState::Check => CardRowTone::Warning,
+                _ => CardRowTone::Neutral,
             };
-            let frame = egui::Frame::NONE
-                .fill(t.input_fill())
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(t.radius_md)
-                .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
-            let inner_w = dimension(outer_w - 2.0 * t.space_12 - 2.0);
-            Container::show_backing(ui, frame, |ui| {
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
+            let _ = chat_cards::card_row(ui, row_tone, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_8;
                     ui.add(
@@ -281,7 +252,7 @@ pub fn mission_stage_stack(ui: &mut Ui, stages: &[MissionStageCard<'_>]) {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !stage.badge.is_empty() {
-                            soft_status_pill(ui, stage.badge, badge_fg, tinted);
+                            let _ = chat_cards::chip(ui, stage.badge, state.tone());
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = t.space_2;
@@ -352,7 +323,8 @@ pub enum AnchorLockAction {
 /// `plan.edge_lock` intents).
 pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, selected: &mut Vec<String>, active: bool) -> Option<AnchorLockAction> {
     let t = Tokens::get();
-    chat_cards::card(ui, view.title, "Anchor Lock", |ui| {
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
+    chat_cards::card_with_variant(ui, variant, view.title, "Anchor Lock", |ui| {
         if let Some(status) = view.status_note {
             if !view.summary.is_empty() {
                 chat_cards::note(ui, view.summary);
@@ -467,7 +439,8 @@ pub fn placement_picker_card(ui: &mut Ui, view: &PlacementPickerView<'_>, _activ
     let t = Tokens::get();
     let mut action = None;
     let mut hovered = None;
-    chat_cards::card(ui, view.title, "Placement Picker", |ui| {
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
+    chat_cards::card_with_variant(ui, variant, view.title, "Placement Picker", |ui| {
         if let Some(status) = view.status_note {
             if !view.summary.is_empty() {
                 chat_cards::note(ui, view.summary);
@@ -479,29 +452,19 @@ pub fn placement_picker_card(ui: &mut Ui, view: &PlacementPickerView<'_>, _activ
             chat_cards::note(ui, view.summary);
         }
         for (index, opt) in view.options.iter().enumerate() {
-            let opt_frame = egui::Frame::NONE
-                .fill(t.input_fill())
-                .stroke(Stroke::new(1.0, if opt.recommended { t.form_primary } else { t.border }))
-                .corner_radius(t.radius_sm)
-                .inner_margin(egui::Margin::same(t.space_6 as i8));
-            let opt_inner_w = dimension(ui.available_width() - 2.0 * t.space_6 - 2.0);
-            let scoped = Container::show_backing(ui, opt_frame, |ui| {
-                ui.set_width(opt_inner_w);
-                ui.set_max_width(opt_inner_w);
+            let row_tone = if opt.recommended { CardRowTone::Accent } else { CardRowTone::Neutral };
+            let scoped = chat_cards::card_row(ui, row_tone, |ui| {
                 ui.spacing_mut().item_spacing.y = t.space_4;
                 let heading = if opt.title.is_empty() { opt.label.to_owned() } else { format!("{} · {}", opt.label, opt.title) };
                 ui.add(egui::Label::new(RichText::new(heading).font(type_face::semibold(t.font_label)).color(t.form_ink)).wrap());
                 ui.horizontal(|ui| {
                     if opt.recommended {
-                        pill(ui, "Recommended", t.selected_bg, t.selected_ink, Some(t.form_primary));
+                        let _ = chat_cards::chip(ui, "Recommended", ChipTone::Accent);
                     }
-                    let notes_ink = if opt.plan_notes_short == 0 { t.form_success } else { t.warning };
-                    let notes_text = if opt.plan_notes_label.is_empty() {
-                        format!("plan.notes: {} short", opt.plan_notes_short)
-                    } else {
-                        format!("plan.notes: {}", opt.plan_notes_label)
-                    };
-                    pill(ui, &notes_text, t.panel, notes_ink, Some(notes_ink));
+                    let notes_tone = if opt.plan_notes_short == 0 { ChipTone::Success } else { ChipTone::Warning };
+                    let notes_val =
+                        if opt.plan_notes_label.is_empty() { format!("{} short", opt.plan_notes_short) } else { opt.plan_notes_label.to_owned() };
+                    let _ = chat_cards::metric_chip(ui, "plan.notes:", &notes_val, notes_tone);
                 });
                 let metrics_line = format!("HPWL {:.1} mm · {} crossings · {}% routable", opt.hpwl_mm, opt.airwire_crossings, opt.routability_pct);
                 chat_cards::line(ui, &metrics_line);
@@ -566,31 +529,25 @@ pub enum AutorouteRepairAction {
 /// (`plan.decide`).
 pub fn autoroute_repair_card(ui: &mut Ui, view: &AutorouteRepairView<'_>, active: bool) -> Option<AutorouteRepairAction> {
     let t = Tokens::get();
-    chat_cards::card(ui, view.title, "Route Diagnostics", |ui| {
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
+    chat_cards::card_with_variant(ui, variant, view.title, "Route Diagnostics", |ui| {
         if let Some(status) = view.status_note {
             chat_cards::line(ui, status);
             return None;
         }
+        let ok_tone = |ok: bool| if ok { ChipTone::Success } else { ChipTone::Warning };
         ui.horizontal(|ui| {
-            metric_pill(ui, &format!("{} open nets", view.open_nets), view.open_nets == 0);
-            metric_pill(ui, &format!("{} portal overflows", view.portal_overflows), view.portal_overflows == 0);
+            let _ = chat_cards::metric_chip(ui, &view.open_nets.to_string(), "open nets", ok_tone(view.open_nets == 0));
+            let _ = chat_cards::metric_chip(ui, &view.portal_overflows.to_string(), "portal overflows", ok_tone(view.portal_overflows == 0));
         });
         ui.horizontal(|ui| {
-            metric_pill(ui, &format!("{} return breaks", view.return_path_breaks), view.return_path_breaks == 0);
-            metric_pill(ui, &format!("{} DRC errors", view.drc_errors), view.drc_errors == 0);
+            let _ = chat_cards::metric_chip(ui, &view.return_path_breaks.to_string(), "return breaks", ok_tone(view.return_path_breaks == 0));
+            let _ = chat_cards::metric_chip(ui, &view.drc_errors.to_string(), "DRC errors", ok_tone(view.drc_errors == 0));
         });
         if !view.conflict_cores.is_empty() {
             ui.add(egui::Label::new(RichText::new("Conflict cores (A9)").font(type_face::medium(t.font_small)).color(t.form_dim)));
             for core in view.conflict_cores.iter().take(6) {
-                let row_frame = egui::Frame::NONE
-                    .fill(t.input_fill())
-                    .stroke(Stroke::new(1.0, t.border))
-                    .corner_radius(t.radius_sm)
-                    .inner_margin(egui::Margin::same(t.space_4 as i8));
-                let row_inner_w = dimension(ui.available_width() - 2.0 * t.space_4 - 2.0);
-                Container::show_backing(ui, row_frame, |ui| {
-                    ui.set_width(row_inner_w);
-                    ui.set_max_width(row_inner_w);
+                let _ = chat_cards::card_row(ui, CardRowTone::Neutral, |ui| {
                     let header = if core.region.is_empty() {
                         format!("{} · {}", core.id, core.nets)
                     } else {
@@ -650,11 +607,11 @@ pub enum CritiqueStatus {
 }
 
 impl CritiqueStatus {
-    const fn level(self) -> Level {
+    const fn step_state(self) -> StepState {
         match self {
-            Self::Pass => Level::Ok,
-            Self::Warn => Level::Warning,
-            Self::Fixable => Level::Info,
+            Self::Pass => StepState::Done,
+            Self::Warn => StepState::Check,
+            Self::Fixable => StepState::Running,
         }
     }
 
@@ -707,7 +664,8 @@ pub enum VisualCritiqueFabAction {
 /// **"Generate Fab / ODB++ / Panel"** CTA.
 pub fn visual_critique_fab_card(ui: &mut Ui, view: &VisualCritiqueFabView<'_>, active: bool) -> Option<VisualCritiqueFabAction> {
     let t = Tokens::get();
-    chat_cards::card(ui, view.title, "Visual Critique & Fab", |ui| {
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
+    chat_cards::card_with_variant(ui, variant, view.title, "Visual Critique & Fab", |ui| {
         if let Some(status) = view.status_note {
             chat_cards::line(ui, status);
             return None;
@@ -716,16 +674,11 @@ pub fn visual_critique_fab_card(ui: &mut Ui, view: &VisualCritiqueFabView<'_>, a
             && preview.width > 0
             && preview.height > 0
         {
-            let max_w = dimension(ui.available_width() - 2.0 * t.space_4);
-            let aspect = (preview.height as f32) / (preview.width as f32);
-            let draw_w = max_w.min(preview.width as f32);
-            let draw_h = (draw_w * aspect).clamp(48.0, 220.0);
-            let frame = egui::Frame::NONE
-                .fill(t.input_fill())
-                .stroke(Stroke::new(1.0, t.border))
-                .corner_radius(t.radius_sm)
-                .inner_margin(egui::Margin::same(t.space_4 as i8));
-            Container::show_backing(ui, frame, |ui| {
+            let _ = chat_cards::card_row(ui, CardRowTone::Neutral, |ui| {
+                let max_w = dimension(ui.available_width());
+                let aspect = (preview.height as f32) / (preview.width as f32);
+                let draw_w = max_w.min(preview.width as f32);
+                let draw_h = (draw_w * aspect).clamp(48.0, 220.0);
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(preview.texture, vec2(draw_w, draw_h))));
                 if !view.snapshot_caption.is_empty() {
                     chat_cards::note(ui, view.snapshot_caption);
@@ -737,11 +690,10 @@ pub fn visual_critique_fab_card(ui: &mut Ui, view: &VisualCritiqueFabView<'_>, a
 
         for item in view.items {
             ui.horizontal(|ui| {
-                let glyph_size = t.font_label;
-                let (rect, _) = ui.allocate_exact_size(vec2(glyph_size, glyph_size), egui::Sense::hover());
-                severity::severity_glyph(ui.painter(), rect.center(), glyph_size, item.status.level());
+                let state = item.status.step_state();
+                let _ = chat_cards::render_step_mark(ui, state);
                 ui.add(egui::Label::new(RichText::new(item.title).font(type_face::medium(t.font_label)).color(t.form_ink)));
-                pill(ui, item.status.label(), t.input_fill(), severity::ink(item.status.level()), Some(severity::ink(item.status.level())));
+                let _ = chat_cards::chip(ui, item.status.label(), state.tone());
             });
             if !item.detail.is_empty() {
                 chat_cards::note(ui, item.detail);
@@ -761,23 +713,6 @@ pub fn visual_critique_fab_card(ui: &mut Ui, view: &VisualCritiqueFabView<'_>, a
             _ => None,
         }
     })
-}
-
-fn pill(ui: &mut Ui, label: &str, fill: Color32, ink: Color32, border: Option<Color32>) -> egui::Response {
-    let t = Tokens::get();
-    let stroke = Stroke::new(1.0, border.unwrap_or(t.border));
-    let frame = egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(t.radius_sm)
-        .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8));
-    Container::show_backing(ui, frame, |ui| ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(ink)))).inner
-}
-
-fn metric_pill(ui: &mut Ui, label: &str, ok: bool) {
-    let t = Tokens::get();
-    let ink = if ok { t.form_success } else { t.warning };
-    let _ = pill(ui, label, t.input_fill(), ink, Some(ink));
 }
 
 #[cfg(test)]

@@ -12,8 +12,9 @@ use crate::kit::frame::Side;
 use crate::kit::layout::{LABEL, Text, scope, text};
 use crate::kit::metrics::{dimension, row_height};
 use crate::kit::{BackingTooltipExt as _, Button, Container, Surface, button, checkbox, type_face};
+use crate::severity::{self, Level};
 use crate::tokens::Tokens;
-use egui::{Response, RichText, Ui, vec2};
+use egui::{Color32, Pos2, Response, RichText, Stroke, Ui, vec2};
 
 /// A field's heading: its title, help and whether it may stay empty.
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,24 +79,237 @@ pub fn entered(ui: &Ui, response: &Response) -> bool {
     response.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
 }
 
-/// The card's outer chrome: the kit container's panel frame without its shadow, holding a header
-/// (title, and `aside` on the right, such as the workflow's version) and the body.
-pub fn card<R>(ui: &mut Ui, title: &str, aside: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+/// Visual variant for an in-chat card container.
+///
+/// - [`Plain`](Self::Plain): calm informational surface (`t.panel` fill, `t.border` stroke).
+/// - [`Decision`](Self::Decision): elevated decision/review surface (`t.panel_header` fill, `t.border` stroke).
+/// - [`Running`](Self::Running): active/running surface (`t.panel_header` fill, `t.form_primary` stroke).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CardVariant {
+    #[default]
+    Plain,
+    Decision,
+    Running,
+}
+
+/// Resolved theme styling for a [`CardVariant`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardStyle {
+    pub fill: Color32,
+    pub stroke: Stroke,
+    pub corner_radius: u8,
+    pub margin_x: i8,
+    pub margin_y: i8,
+}
+
+impl CardVariant {
+    /// Every card variant in canonical order.
+    pub const ALL: [Self; 3] = [Self::Plain, Self::Decision, Self::Running];
+
+    /// Resolve fill, stroke, radius and padding from `t` (theme-aware for Dark and Light).
+    pub fn style(self, t: &Tokens) -> CardStyle {
+        match self {
+            Self::Plain => CardStyle {
+                fill: t.panel,
+                stroke: t.primary_border(t.border),
+                corner_radius: t.radius_md,
+                margin_x: t.space_8 as i8,
+                margin_y: t.space_8 as i8,
+            },
+            Self::Decision => CardStyle {
+                fill: t.panel_header,
+                stroke: t.primary_border(t.border),
+                corner_radius: t.radius_md,
+                margin_x: t.space_8 as i8,
+                margin_y: t.space_8 as i8,
+            },
+            Self::Running => CardStyle {
+                fill: t.panel_header,
+                stroke: Stroke::new(1.0, t.form_primary),
+                corner_radius: t.radius_md,
+                margin_x: t.space_8 as i8,
+                margin_y: t.space_6 as i8,
+            },
+        }
+    }
+}
+
+/// Outer card container without an automatic header, parameterized by [`CardVariant`].
+/// Returns [`egui::InnerResponse`] so callers can inspect the whole card rectangle.
+pub fn card_frame<R>(ui: &mut Ui, variant: CardVariant, body: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     let t = Tokens::get();
+    let style = variant.style(&t);
     let frame = Container::floating_card(Surface::Panel)
-        .frame(ui.ctx(), t.panel, Side::Right)
+        .frame(ui.ctx(), style.fill, Side::Right)
         .shadow(egui::Shadow::NONE)
-        .corner_radius(t.radius_md)
-        .inner_margin(egui::Margin::same(t.space_8 as i8));
-    let width = dimension(ui.available_width() - 2.0 * t.space_8 - 2.0);
+        .stroke(style.stroke)
+        .corner_radius(style.corner_radius)
+        .inner_margin(egui::Margin::symmetric(style.margin_x, style.margin_y));
+    let width = dimension(ui.available_width() - 2.0 * f32::from(style.margin_x) - 2.0);
     Container::show_backing(ui, frame, |ui| {
         ui.set_width(width);
         ui.set_max_width(width);
+        body(ui)
+    })
+}
+
+/// The card's outer chrome with an explicit [`CardVariant`], holding an optional header
+/// (`title`, and `aside` on the right, such as the workflow's version) and the body.
+pub fn card_with_variant<R>(ui: &mut Ui, variant: CardVariant, title: &str, aside: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get();
+    card_frame(ui, variant, |ui| {
         scope(ui, |ui| {
             ui.spacing_mut().item_spacing.y = t.space_6;
-            header(ui, title, aside);
+            if !title.is_empty() || !aside.is_empty() {
+                header(ui, title, aside);
+            }
             body(ui)
         })
+    })
+    .inner
+}
+
+/// The card's outer chrome: the kit container's panel frame without its shadow, holding a header
+/// (title, and `aside` on the right, such as the workflow's version) and the body.
+pub fn card<R>(ui: &mut Ui, title: &str, aside: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    card_with_variant(ui, CardVariant::Plain, title, aside, body)
+}
+
+/// Visual emphasis for an inner [`card_row`] inside a chat card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CardRowTone {
+    #[default]
+    Neutral,
+    Accent,
+    Warning,
+}
+
+impl CardRowTone {
+    /// Resolve border stroke colour for this row tone from `t`.
+    pub fn border_color(self, t: &Tokens) -> Color32 {
+        match self {
+            Self::Neutral => t.border,
+            Self::Accent => t.form_primary,
+            Self::Warning => t.warning,
+        }
+    }
+}
+
+/// One framed inner row inside a chat card (e.g. a placement candidate, conflict core,
+/// stage summary, snapshot preview well, or specialist row). Returns [`egui::InnerResponse`]
+/// so callers can check hover over the entire row rect.
+pub fn card_row<R>(ui: &mut Ui, tone: CardRowTone, body: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let t = Tokens::get();
+    let pad = t.space_6;
+    let frame = egui::Frame::NONE
+        .fill(t.input_fill())
+        .stroke(Stroke::new(1.0, tone.border_color(&t)))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::same(pad as i8));
+    let width = dimension(ui.available_width() - 2.0 * pad - 2.0);
+    Container::show_backing(ui, frame, |ui| {
+        ui.set_width(width);
+        ui.set_max_width(width);
+        body(ui)
+    })
+}
+
+/// Semantic colour tone for a compact status or metadata [`chip`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChipTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Muted,
+}
+
+/// Resolved theme colours for a [`ChipTone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChipStyle {
+    pub fill: Color32,
+    pub ink: Color32,
+    pub border: Color32,
+}
+
+/// Blend `preferred_fill` toward `fallback_fill` just enough to guarantee WCAG AA small-text
+/// contrast (>= 4.5:1) with `ink` across both Dark and Light palettes.
+fn ensure_chip_fill(ink: Color32, preferred_fill: Color32, fallback_fill: Color32) -> Color32 {
+    if crate::tokens::contrast_ratio(ink, preferred_fill) >= 4.5 {
+        return preferred_fill;
+    }
+    for step in 1..=20 {
+        let candidate = preferred_fill.lerp_to_gamma(fallback_fill, step as f32 / 20.0);
+        if crate::tokens::contrast_ratio(ink, candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    fallback_fill
+}
+
+impl ChipTone {
+    /// Every chip tone in canonical order.
+    pub const ALL: [Self; 6] = [Self::Neutral, Self::Accent, Self::Success, Self::Warning, Self::Danger, Self::Muted];
+
+    /// Resolve fill, foreground ink, and subtle border colour from `t` (Dark & Light theme aware).
+    pub fn style(self, t: &Tokens) -> ChipStyle {
+        match self {
+            Self::Neutral => ChipStyle { fill: t.input_fill(), ink: t.form_ink, border: t.border },
+            Self::Accent => ChipStyle { fill: t.selected_bg, ink: t.selected_ink, border: t.form_primary },
+            Self::Success => {
+                ChipStyle { fill: ensure_chip_fill(t.form_success, t.form_success_fill, t.input_fill()), ink: t.form_success, border: t.form_success }
+            }
+            Self::Warning => {
+                ChipStyle { fill: ensure_chip_fill(t.pref_note, t.pref_note_fill, t.input_fill()), ink: t.pref_note, border: t.pref_note }
+            }
+            Self::Danger => {
+                ChipStyle { fill: ensure_chip_fill(t.form_error, t.form_error_fill, t.input_fill()), ink: t.form_error, border: t.form_error }
+            }
+            Self::Muted => ChipStyle { fill: t.pref_well, ink: t.form_dim, border: t.border },
+        }
+    }
+}
+
+fn chip_frame(style: ChipStyle, radius: u8) -> egui::Frame {
+    let t = Tokens::get();
+    egui::Frame::NONE
+        .fill(style.fill)
+        .stroke(Stroke::new(1.0, style.border))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8))
+}
+
+/// Compact theme-aware status or metadata chip shared across chat, mission, and subagent cards.
+pub fn chip(ui: &mut Ui, text: &str, tone: ChipTone) -> Response {
+    let t = Tokens::get();
+    let style = tone.style(&t);
+    let frame = chip_frame(style, t.radius_sm);
+    Container::show_backing(ui, frame, |ui| {
+        ui.add(egui::Label::new(RichText::new(text).font(type_face::medium(t.font_small)).color(style.ink)).selectable(false))
+    })
+    .inner
+}
+
+/// Compact two-part metric chip (`label` + `value`, or a single string when either side is empty).
+/// Renders as one accessible label node with semibold emphasis on the value.
+pub fn metric_chip(ui: &mut Ui, label: &str, value: &str, tone: ChipTone) -> Response {
+    let t = Tokens::get();
+    let style = tone.style(&t);
+    let frame = chip_frame(style, t.radius_sm);
+    Container::show_backing(ui, frame, |ui| {
+        let mut job = egui::text::LayoutJob::default();
+        if !label.is_empty() {
+            job.append(label, 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), style.ink));
+        }
+        if !label.is_empty() && !value.is_empty() {
+            job.append(" ", 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), style.ink));
+        }
+        if !value.is_empty() {
+            job.append(value, 0.0, egui::TextFormat::simple(type_face::semibold(t.font_small), style.ink));
+        }
+        ui.add(egui::Label::new(job).selectable(false))
     })
     .inner
 }
@@ -401,7 +615,7 @@ pub const IMPACT_ROWS: usize = 8;
 /// Deny for a call that asks. Enter applies or allows once, Esc declines or denies.
 pub fn impact(ui: &mut Ui, id: egui::Id, view: &Impact<'_>, leave_out: &mut Vec<String>, active: bool) -> Option<GateChoice> {
     let t = Tokens::get();
-    card(ui, view.title, "", |ui| {
+    card_with_variant(ui, CardVariant::Decision, view.title, "", |ui| {
         if !view.counts.is_empty() {
             let counts: Vec<String> = view.counts.iter().map(|c| format!("{} {}", c.n, c.label)).collect();
             line(ui, &counts.join(" · "));
@@ -631,7 +845,7 @@ pub enum ConfirmChoice {
 /// continue]. Enter accepts, Esc declines, while `active`.
 pub fn confirm(ui: &mut Ui, view: &Confirm<'_>, active: bool, rows: impl FnOnce(&mut Ui) -> bool) -> Option<ConfirmChoice> {
     let aside = if view.version.is_empty() { String::new() } else { format!("v{}", view.version) };
-    card(ui, view.title, &aside, |ui| {
+    card_with_variant(ui, CardVariant::Decision, view.title, &aside, |ui| {
         if !view.why.is_empty() {
             note(ui, view.why);
         }
@@ -917,18 +1131,18 @@ pub fn file_value(ui: &mut Ui, id: egui::Id, shown: &str, options: &[FileOption<
 }
 
 /// A file attached to a message being written: its name and × to take it out. Answers whether ×
-/// was pressed.
+/// was pressed. Built on the shared [`ChipTone::Accent`] chip style.
 pub fn file_chip(ui: &mut Ui, name: &str, removable: bool) -> bool {
     let t = Tokens::get();
-    let frame =
-        egui::Frame::NONE.fill(t.selected_bg).corner_radius(t.radius_lg).inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8));
+    let style = ChipTone::Accent.style(&t);
+    let frame = chip_frame(style, t.radius_lg).stroke(Stroke::NONE);
     let mut removed = false;
     Container::show_backing(ui, frame, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
-            ui.add(egui::Label::new(RichText::new(format!("@{name}")).size(t.font_small).color(t.selected_ink)).truncate()).on_hover_text(name);
+            ui.add(egui::Label::new(RichText::new(format!("@{name}")).size(t.font_small).color(style.ink)).truncate()).on_hover_text(name);
             if removable {
-                let response = ui.add(egui::Label::new(RichText::new("×").size(t.font_small).color(t.selected_ink)).sense(egui::Sense::click()));
+                let response = ui.add(egui::Label::new(RichText::new("×").size(t.font_small).color(style.ink)).sense(egui::Sense::click()));
                 let label = format!("Remove {name}");
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                 removed = response.on_hover_text(label).clicked();
@@ -938,13 +1152,131 @@ pub fn file_chip(ui: &mut Ui, name: &str, removable: bool) -> bool {
     removed
 }
 
-/// A step row's state in a running workflow's block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Canonical execution state of a workflow step, stage, or specialist task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StepState {
-    Waiting,
+    Pending,
     Running,
     Done,
+    Check,
     Failed,
+    Skipped,
+}
+
+impl StepState {
+    /// Compatibility alias for [`Self::Pending`] so callers using the legacy `Waiting` name
+    /// compile unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const Waiting: Self = Self::Pending;
+
+    /// Every step state in canonical lifecycle order.
+    pub const ALL: [Self; 6] = [Self::Pending, Self::Running, Self::Done, Self::Check, Self::Failed, Self::Skipped];
+
+    /// Plain-text status glyph for tooltips, copied text, and compact summaries.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::Running => "◌",
+            Self::Done => "✓",
+            Self::Check => "!",
+            Self::Failed => "×",
+            Self::Skipped => "–",
+        }
+    }
+
+    /// Plain-English status word for labels and accessible descriptions.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Done => "Done",
+            Self::Check => "Check",
+            Self::Failed => "Failed",
+            Self::Skipped => "Skipped",
+        }
+    }
+
+    /// Semantic [`ChipTone`] matching this step state.
+    pub const fn tone(self) -> ChipTone {
+        match self {
+            Self::Pending | Self::Skipped => ChipTone::Muted,
+            Self::Running => ChipTone::Accent,
+            Self::Done => ChipTone::Success,
+            Self::Check => ChipTone::Warning,
+            Self::Failed => ChipTone::Danger,
+        }
+    }
+
+    /// Harmonized [`severity::Level`] for this step state.
+    pub const fn severity_level(self) -> Level {
+        match self {
+            Self::Pending | Self::Skipped => Level::ToDo,
+            Self::Running => Level::Info,
+            Self::Done => Level::Ok,
+            Self::Check => Level::Warning,
+            Self::Failed => Level::Error,
+        }
+    }
+
+    /// Foreground ink for drawing this state's mark or label against a panel surface.
+    pub fn ink(self, t: &Tokens) -> Color32 {
+        match self {
+            Self::Pending | Self::Skipped => t.form_dim,
+            Self::Running => t.form_primary,
+            Self::Done => t.form_success,
+            Self::Check => t.pref_note,
+            Self::Failed => t.form_error,
+        }
+    }
+}
+
+/// Paint a crisp vector step status mark in a square of `size` centred on `center`,
+/// harmonized with [`severity::severity_glyph`].
+pub fn paint_step_mark(painter: &egui::Painter, center: Pos2, size: f32, state: StepState) {
+    if !(size.is_finite() && size > 0.0) {
+        return;
+    }
+    let t = Tokens::get();
+    match state {
+        StepState::Pending => severity::severity_glyph(painter, center, size, Level::ToDo),
+        StepState::Done => severity::severity_glyph(painter, center, size, Level::Ok),
+        StepState::Check => severity::severity_glyph(painter, center, size, Level::Warning),
+        StepState::Failed => severity::severity_glyph(painter, center, size, Level::Error),
+        StepState::Running => {
+            let ink = t.form_primary;
+            let r = size * 0.42;
+            let dot_r = (size * 0.095).max(1.0);
+            painter.circle_filled(center, size * 0.5, ink.gamma_multiply(0.14));
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::TAU / 8.0;
+                let p = center + vec2(angle.cos() * r, angle.sin() * r);
+                let fade = 0.45 + 0.55 * ((i as f32) / 7.0);
+                painter.circle_filled(p, dot_r, ink.gamma_multiply(fade));
+            }
+        }
+        StepState::Skipped => {
+            let ink = t.text_dim;
+            let r = size * 0.5;
+            let stroke = Stroke::new((size * 0.12).max(1.0), ink);
+            painter.circle_stroke(center, r * 0.78, stroke);
+            let h = r * 0.42;
+            painter.line_segment([center + vec2(-h, 0.0), center + vec2(h, 0.0)], stroke);
+        }
+    }
+}
+
+/// Render a step status mark at the default label icon size with accessible status metadata.
+pub fn render_step_mark(ui: &mut Ui, state: StepState) -> Response {
+    render_step_mark_sized(ui, state, Tokens::get().font_label)
+}
+
+/// Render a step status mark in a square of `size` points.
+pub fn render_step_mark_sized(ui: &mut Ui, state: StepState, size: f32) -> Response {
+    let side = size.max(1.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
+    paint_step_mark(ui.painter(), rect.center(), side, state);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, state.label()));
+    response
 }
 
 /// One row of a running workflow's step list.
@@ -971,16 +1303,11 @@ pub struct Run<'a> {
 /// The run block. Answers whether Stop was pressed.
 pub fn run_block(ui: &mut Ui, view: &Run<'_>) -> bool {
     let t = Tokens::get();
-    card(ui, view.title, &format!("v{}", view.version), |ui| {
+    let variant = if view.running { CardVariant::Running } else { CardVariant::Plain };
+    card_with_variant(ui, variant, view.title, &format!("v{}", view.version), |ui| {
         let mut current = None;
         let mut done = 0u32;
         for (index, step) in view.steps.iter().enumerate() {
-            let (mark, ink) = match step.state {
-                StepState::Done => ("✓", t.form_success),
-                StepState::Running => ("◌", t.form_primary),
-                StepState::Failed => ("✕", t.form_error),
-                StepState::Waiting => ("·", t.form_dim),
-            };
             if step.state == StepState::Done {
                 done = done.saturating_add(1);
             }
@@ -988,8 +1315,8 @@ pub fn run_block(ui: &mut Ui, view: &Run<'_>) -> bool {
                 current = Some(index);
             }
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(mark).size(t.font_label).color(ink)));
-                let title_ink = if step.state == StepState::Waiting { t.form_dim } else { t.form_ink };
+                let _ = render_step_mark(ui, step.state);
+                let title_ink = if matches!(step.state, StepState::Pending | StepState::Skipped) { t.form_dim } else { t.form_ink };
                 ui.add(egui::Label::new(RichText::new(step.title).size(t.font_label).color(title_ink)).truncate());
                 if !step.summary.is_empty() {
                     ui.add(egui::Label::new(RichText::new(step.summary).size(t.font_small).color(t.form_dim)).truncate());
@@ -1170,8 +1497,9 @@ pub enum ProposalCardAction {
 /// [`ProposalCardAction::Accept`]. Returns `(action, hovered)`.
 pub fn proposal_card(ui: &mut Ui, view: &ProposalCardView<'_>, active: bool) -> (Option<ProposalCardAction>, bool) {
     let t = Tokens::get();
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
     let scoped = ui.scope(|ui| {
-        card(ui, view.title, view.kind_badge, |ui| {
+        card_with_variant(ui, variant, view.title, view.kind_badge, |ui| {
             if let Some(status) = view.status_note {
                 if !view.summary.is_empty() {
                     note(ui, view.summary);

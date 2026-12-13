@@ -12,7 +12,6 @@ pub(crate) mod type_face;
 
 pub(crate) mod actions;
 pub(crate) mod assistant;
-pub(crate) mod assistant_entry;
 pub(crate) mod attention;
 pub(crate) mod blur;
 pub(crate) mod checks;
@@ -65,7 +64,7 @@ pub(crate) use actions::*;
 pub(crate) use checks::*;
 pub(crate) use confirm::Confirm;
 pub(crate) use container::input_blocked;
-pub(crate) use container::{BackingTooltipExt, Container, DockEdges, LayoutMode, Surface};
+pub(crate) use container::{BackingTooltipExt, Container, DockEdges, Surface};
 pub(crate) use disclosure::*;
 pub(crate) use fields::*;
 pub(crate) use file_view::Icon;
