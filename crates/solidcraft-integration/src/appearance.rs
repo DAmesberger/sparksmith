@@ -626,18 +626,31 @@ pub fn board_with(
                 h.write_nm(via.diameter);
                 h.write_nm(via.drill);
                 h.write_bool(via.capped);
+                h.write_bool(via.tented);
+                h.write_u8(match land.layer {
+                    Layer::Top => 0,
+                    Layer::Bottom => 1,
+                });
                 h.write_f64(z0);
                 h.write_f64(z1);
                 let key = h.finish();
+                let local_via = ViaMark {
+                    at: [0.0, 0.0],
+                    ..*via
+                };
                 shared.place(&mut out, key, Some(via.pick), via.at, |made| {
-                    let local = region.shifted([-via.at[0], -via.at[1]]);
+                    let mesh =
+                        via::finish_ring(board, &local_via, land.layer).unwrap_or_else(|| {
+                            let local = region.shifted([-via.at[0], -via.at[1]]);
+                            slab(&local, z0, z1, f64::MAX)
+                        });
                     push(
                         made,
                         Some(board),
                         BodyKind::PadFinish,
                         Some(via.pick),
                         None,
-                        slab(&local, z0, z1, f64::MAX),
+                        mesh,
                     )
                 })?;
             }
@@ -1060,6 +1073,142 @@ impl Frame<'_> {
         let (a, b) = (self.z(min[2]), self.z(max[2]));
         prism(&outline, a.min(b), a.max(b))
     }
+
+    /// A chamfered box in the package frame with `bevel` edge break on the top
+    /// and vertical corners (clamped safely to 20% of the shortest side so
+    /// thin features never invert, while keeping the exact outer bounding box).
+    fn chamfered_cuboid(&self, min: [f64; 3], max: [f64; 3], bevel: f64) -> Mesh {
+        let dx = max[0] - min[0];
+        let dy = max[1] - min[1];
+        let dz = max[2] - min[2];
+        let c = bevel.min(dx * 0.2).min(dy * 0.2).min(dz * 0.25);
+        if c < 0.004 {
+            return self.cuboid(min, max);
+        }
+        // Octagonal plan with 45° vertical corner breaks.
+        let oct = |inset: f64| -> Vec<Point> {
+            let x0 = min[0] + inset;
+            let x1 = max[0] - inset;
+            let y0 = min[1] + inset;
+            let y1 = max[1] - inset;
+            let cc = (c - inset * 0.5)
+                .max(0.002)
+                .min((x1 - x0) * 0.25)
+                .min((y1 - y0) * 0.25);
+            [
+                [x0 + cc, y0],
+                [x1 - cc, y0],
+                [x1, y0 + cc],
+                [x1, y1 - cc],
+                [x1 - cc, y1],
+                [x0 + cc, y1],
+                [x0, y1 - cc],
+                [x0, y0 + cc],
+            ]
+            .into_iter()
+            .map(|p| self.xy(p))
+            .collect()
+        };
+        let outer = oct(0.0);
+        let top_inner = oct(c);
+        let z0 = self.z(min[2]);
+        let z_mid = self.z(max[2] - c);
+        let z1 = self.z(max[2]);
+        let down = z1 < z0;
+        let sz = if down { -1.0 } else { 1.0 };
+        let mirrored = {
+            let x = self.direction(Vec3::X);
+            let y = self.direction(Vec3::Y);
+            x.x * y.y - x.y * y.x < 0.0
+        };
+        let flip = down != mirrored;
+        let mut mesh = Mesh::default();
+        let push_v = |mesh: &mut Mesh, p: Vec3, n: Vec3| -> u32 {
+            mesh.positions.push(p);
+            mesh.normals.push(n);
+            u32::try_from(mesh.positions.len() - 1).unwrap_or(u32::MAX)
+        };
+        let push_tri = |mesh: &mut Mesh, a: u32, b: u32, c: u32, face: u32| {
+            mesh.triangles
+                .push(if flip { [a, c, b] } else { [a, b, c] });
+            mesh.tri_face.push(face);
+        };
+        let n = outer.len();
+        // Bottom cap (at z0, normal -sz).
+        let bot_center = self.xy([(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5]);
+        let bc = push_v(
+            &mut mesh,
+            Vec3::new(bot_center[0], bot_center[1], z0),
+            Vec3::new(0.0, 0.0, -sz),
+        );
+        let bot_ring: Vec<u32> = outer
+            .iter()
+            .map(|p| {
+                push_v(
+                    &mut mesh,
+                    Vec3::new(p[0], p[1], z0),
+                    Vec3::new(0.0, 0.0, -sz),
+                )
+            })
+            .collect();
+        for i in 0..n {
+            push_tri(&mut mesh, bc, bot_ring[(i + 1) % n], bot_ring[i], 0);
+        }
+        // Top cap (at z1, normal +sz).
+        let tc = push_v(
+            &mut mesh,
+            Vec3::new(bot_center[0], bot_center[1], z1),
+            Vec3::new(0.0, 0.0, sz),
+        );
+        let top_ring: Vec<u32> = top_inner
+            .iter()
+            .map(|p| {
+                push_v(
+                    &mut mesh,
+                    Vec3::new(p[0], p[1], z1),
+                    Vec3::new(0.0, 0.0, sz),
+                )
+            })
+            .collect();
+        for i in 0..n {
+            push_tri(&mut mesh, tc, top_ring[i], top_ring[(i + 1) % n], 1);
+        }
+        // Side vertical walls (z0 -> z_mid) + 45° top bevel (z_mid -> z1).
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (ao, bo) = (outer[i], outer[j]);
+            let (ai, bi) = (top_inner[i], top_inner[j]);
+            let dx = bo[0] - ao[0];
+            let dy = bo[1] - ao[1];
+            let len = dx.hypot(dy);
+            if len < 1e-9 {
+                continue;
+            }
+            let out_n = if mirrored {
+                Vec3::new(-dy / len, dx / len, 0.0)
+            } else {
+                Vec3::new(dy / len, -dx / len, 0.0)
+            };
+            let bevel_n = (out_n + Vec3::new(0.0, 0.0, sz))
+                .normalized()
+                .unwrap_or(Vec3::new(0.0, 0.0, sz));
+
+            let w0 = push_v(&mut mesh, Vec3::new(ao[0], ao[1], z0), out_n);
+            let w1 = push_v(&mut mesh, Vec3::new(bo[0], bo[1], z0), out_n);
+            let w2 = push_v(&mut mesh, Vec3::new(bo[0], bo[1], z_mid), out_n);
+            let w3 = push_v(&mut mesh, Vec3::new(ao[0], ao[1], z_mid), out_n);
+            push_tri(&mut mesh, w0, w1, w2, 2);
+            push_tri(&mut mesh, w0, w2, w3, 2);
+
+            let b0 = push_v(&mut mesh, Vec3::new(ao[0], ao[1], z_mid), bevel_n);
+            let b1 = push_v(&mut mesh, Vec3::new(bo[0], bo[1], z_mid), bevel_n);
+            let b2 = push_v(&mut mesh, Vec3::new(bi[0], bi[1], z1), bevel_n);
+            let b3 = push_v(&mut mesh, Vec3::new(ai[0], ai[1], z1), bevel_n);
+            push_tri(&mut mesh, b0, b1, b2, 3);
+            push_tri(&mut mesh, b0, b2, b3, 3);
+        }
+        mesh
+    }
 }
 
 /// Terminations, overcoat and solder fillets of one package.
@@ -1097,7 +1246,8 @@ fn package(out: &mut Vec<Geometry>, board: Option<&Board>, part: &Part<'_>) -> R
             };
             let top = offset[2] + sizes.lead_band_height_share.value * height;
             if top > 0.001 {
-                let mesh = frame.cuboid([min[0], min[1], 0.0], [max[0], max[1], top]);
+                let mesh =
+                    frame.chamfered_cuboid([min[0], min[1], 0.0], [max[0], max[1], top], 0.04);
                 push(out, board, BodyKind::Termination, part.pick, None, mesh)?;
             }
         }
@@ -1132,7 +1282,7 @@ fn package(out: &mut Vec<Geometry>, board: Option<&Board>, part: &Part<'_>) -> R
             BodyKind::Termination,
             part.pick,
             None,
-            frame.cuboid(min, max),
+            frame.chamfered_cuboid(min, max, 0.04),
         )?;
     }
     if part.body == Body::Resistor && !part.generated {
@@ -1178,7 +1328,15 @@ fn package(out: &mut Vec<Geometry>, board: Option<&Board>, part: &Part<'_>) -> R
         }
         let rise = (sizes.fillet_height_share.value * height).min(sizes.fillet_max_mm.value);
         let mid = (a + b) / 2.0;
-        let half = (b - a) / 2.0 * sizes.fillet_width_share.value;
+        let pad_lo = center[across] - extent[across] / 2.0;
+        let pad_hi = center[across] + extent[across] / 2.0;
+        // Let the chip end-cap solder meniscus wrap slightly wider onto the
+        // exposed pad shoulders while staying strictly within the pad bounds
+        // and meeting the termination's outer end face cleanly.
+        let half = ((b - a) / 2.0 * (sizes.fillet_width_share.value * 1.06).min(0.99))
+            .min(mid - pad_lo)
+            .min(pad_hi - mid)
+            .max((b - a) / 2.0 * sizes.fillet_width_share.value);
         let mesh = fillet(
             &frame,
             axis,
@@ -1311,7 +1469,7 @@ fn feet(
                 toe,
                 sign,
                 sign * (land_toe - toe),
-                sizes.foot_toe_share.value * foot.thickness,
+                (sizes.foot_toe_share.value * 1.15).min(1.3) * foot.thickness,
             ),
             (
                 heel,
@@ -1325,6 +1483,37 @@ fn feet(
             }
             let mesh = fillet(frame, axis, side, face, reach, rise, span, FOOT_STEPS);
             push(out, Some(board), BodyKind::Solder, part.pick, None, mesh)?;
+        }
+        // Concave side-flank reflow solder fillets along both flanks of the
+        // gull-wing lead foot wherever the land extends wider than the lead.
+        // Clamped strictly to [heel, toe] along `axis` so side fillets never
+        // overlap the toe/heel menisci on the pad plane.
+        let land_lo = center[across] - extent[across] / 2.0;
+        let land_hi = center[across] + extent[across] / 2.0;
+        let foot_lo = lead[across] - foot.width / 2.0;
+        let foot_hi = lead[across] + foot.width / 2.0;
+        let along_lo = heel.min(toe).max(land_heel.min(land_toe));
+        let along_hi = heel.max(toe).min(land_heel.max(land_toe));
+        if along_hi - along_lo >= sizes.fillet_min_toe_mm.value {
+            let flank_rise = 0.72 * foot.thickness;
+            for (side_face, flank_sign, side_reach) in [
+                (foot_hi, 1.0, land_hi - foot_hi),
+                (foot_lo, -1.0, foot_lo - land_lo),
+            ] {
+                if side_reach >= sizes.fillet_min_toe_mm.value {
+                    let mesh = fillet(
+                        frame,
+                        across,
+                        flank_sign,
+                        side_face,
+                        side_reach,
+                        flank_rise,
+                        [along_lo, along_hi],
+                        FOOT_STEPS,
+                    );
+                    push(out, Some(board), BodyKind::Solder, part.pick, None, mesh)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1976,6 +2165,103 @@ mod tests {
             near(film.max[2], laminate + PROUD_MM);
             assert!((film.volume() - area * PROUD_MM).abs() < 1e-9, "{area}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gull_wing_feet_emit_toe_heel_and_side_flank_solder_fillets() -> Result<()> {
+        use sparksmith_core::library::{
+            FootprintDefinition, MaskRule, PackageDefinition, PackageJoints, PackageLead, Pad,
+            PadKind, PadShape, PadSide, PasteRule,
+        };
+        use sparksmith_core::units::{Angle, Nm, PointNm};
+        use sparksmith_core::{PackageTerminalId, PadId};
+
+        let _context = crate::looks::test_context().map(|c| c.enter());
+        let nm = |mm: f64| Nm::try_new((mm * 1_000_000.0).round() as i64).unwrap_or(Nm::ZERO);
+        let pt = |x: f64, y: f64| PointNm {
+            x_nm: nm(x),
+            y_nm: nm(y),
+        };
+        let board = Board {
+            width: 20.0,
+            depth: 20.0,
+            shape: None,
+            stack: Stack::standard()?,
+            fabrication: Fabrication::default(),
+        };
+        let frame = Frame {
+            board: Some(&board),
+            placement: None,
+        };
+        let package = PackageDefinition {
+            envelope_nm: [nm(4.0), nm(4.0), nm(1.2)],
+            joints: Some(PackageJoints::Feet {
+                length_nm: nm(0.6),
+                width_nm: nm(0.30),
+                thickness_nm: nm(0.15),
+            }),
+            leads: vec![PackageLead {
+                terminal: PackageTerminalId(1),
+                contact: pt(2.4, 0.0),
+            }],
+            ..PackageDefinition::default()
+        };
+        let mut footprint = FootprintDefinition::default();
+        footprint.pads.push(Pad {
+            id: PadId(1),
+            kind: PadKind::Smd,
+            fiducial_role: None,
+            terminal: Some(PackageTerminalId(1)),
+            number: "1".into(),
+            position: pt(2.4, 0.0),
+            rotation_mdeg: Angle::ZERO,
+            side: PadSide::Top,
+            shape: PadShape::Rect {
+                size: pt(1.2, 0.55),
+            },
+            hole: None,
+            mask: MaskRule::default(),
+            paste: PasteRule::default(),
+            vias: Vec::new(),
+        });
+        let part = Part {
+            pick: Some(42),
+            body: Body::Moulded,
+            package: &package,
+            footprint: Some(&footprint),
+            placement: None,
+            generated: true,
+        };
+        let sizes = &crate::looks::get()?.appearance;
+        let mut out = Vec::new();
+        lead_joints(&mut out, Some(&board), &frame, &part, sizes)?;
+        // 1 toe + 1 heel + 2 side-flank concave reflow solder menisci.
+        assert_eq!(out.len(), 4, "expected toe + heel + 2 side-flank fillets");
+        assert!(out.iter().all(|g| g.kind == BodyKind::Solder));
+        assert!(out.iter().all(|g| g.volume() > 0.0));
+        // Side-flank fillets extend beyond ±foot.width/2 along Y.
+        assert!(out.iter().any(|g| g.max[1] > 0.24));
+        assert!(out.iter().any(|g| g.min[1] < -0.24));
+        Ok(())
+    }
+
+    #[test]
+    fn chamfered_cuboid_preserves_bounds_and_adds_bevel_normals() -> Result<()> {
+        let _context = crate::looks::test_context().map(|c| c.enter());
+        let frame = Frame {
+            board: None,
+            placement: None,
+        };
+        let mesh = frame.chamfered_cuboid([-0.8, -0.4, 0.0], [0.8, 0.4, 0.45], 0.04);
+        let mut out = Vec::new();
+        push(&mut out, None, BodyKind::Termination, None, None, mesh)?;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].volume() > 0.0);
+        assert!(
+            out[0].mesh.normals.iter().any(|n| n.z > 0.5 && n.z < 0.85),
+            "chamfered cuboid carries 45° bevel normals"
+        );
         Ok(())
     }
 }

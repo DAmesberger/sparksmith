@@ -151,6 +151,40 @@ pub fn author_pin_header() -> Vec<u8> {
         json!({"corner": post, "length": "pin_side", "width": "pin_side",
             "height": "pin_below + body_height + pin_above", "name": "pin", "body_name": "pin"}),
     );
+    // Pyramid-chamfered gold pin tips (top mating end & bottom solder tail),
+    // applied before patterning so every post inherits chamfered tips.
+    let (px, py, hs) = (-5.08, -1.27, 0.32);
+    let (z_top, z_bot) = (8.54, -3.0);
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "name": "pin tip chamfer",
+            "body": "pin",
+            "distance": "pin_side * 0.22",
+            "edges": [
+                [px, py - hs, z_top],
+                [px, py + hs, z_top],
+                [px - hs, py, z_top],
+                [px + hs, py, z_top]
+            ]
+        }),
+    );
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "name": "pin tail chamfer",
+            "body": "pin",
+            "distance": "pin_side * 0.18",
+            "edges": [
+                [px, py - hs, z_bot],
+                [px, py + hs, z_bot],
+                [px - hs, py, z_bot],
+                [px + hs, py, z_bot]
+            ]
+        }),
+    );
     run(
         &mut s,
         "solid.box",
@@ -190,6 +224,96 @@ pub fn author_pin_header() -> Vec<u8> {
         json!({"name": "edge round", "body": "body", "radius": "edge_round",
             "edges": [[0.0, -y, z], [x, 0.0, z], [0.0, y, z], [-x, 0.0, z]]}),
     );
+    // Modular breakaway V-grooves between adjacent pin blocks (top & side walls).
+    // Depths (> 0.414 * fillet radius) intersect cleanly even at the outer
+    // edges for 1×1 headers while carving crisp 90° V-grooves between every
+    // adjacent pin block and row.
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": "XZ", "offset": "-rows * row_pitch / 2", "name": "v-groove x sketch"}),
+    );
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [
+                ["-pins * pitch / 2 - edge_round * 0.72", "-(body_height + 0.02 mm)"],
+                ["-pins * pitch / 2 + edge_round * 0.72", "-(body_height + 0.02 mm)"],
+                ["-pins * pitch / 2", "-(body_height - edge_round * 0.72)"]
+            ],
+            "closed": true
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "v-groove x sketch",
+            "distance": "rows * row_pitch",
+            "operation": "cut",
+            "targets": ["body"],
+            "name": "v-groove x"
+        }),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "dir1": [1, 0, 0],
+            "count1": "pins + 1",
+            "spacing1": "pitch",
+            "dir2": [0, 1, 0],
+            "count2": "1",
+            "spacing2": "row_pitch",
+            "features": ["v-groove x"],
+            "name": "v-grooves x"
+        }),
+    );
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": "YZ", "offset": "-pins * pitch / 2", "name": "v-groove y sketch"}),
+    );
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [
+                ["-rows * row_pitch / 2 - edge_round * 0.72", "body_height + 0.02 mm"],
+                ["-rows * row_pitch / 2 + edge_round * 0.72", "body_height + 0.02 mm"],
+                ["-rows * row_pitch / 2", "body_height - edge_round * 0.72"]
+            ],
+            "closed": true
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "v-groove y sketch",
+            "distance": "pins * pitch",
+            "operation": "cut",
+            "targets": ["body"],
+            "name": "v-groove y"
+        }),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "dir1": [0, 1, 0],
+            "count1": "rows + 1",
+            "spacing1": "row_pitch",
+            "dir2": [1, 0, 0],
+            "count2": "1",
+            "spacing2": "pitch",
+            "features": ["v-groove y"],
+            "name": "v-grooves y"
+        }),
+    );
     // Looks are kept by body name, and a pattern names its copies
     // `pin (2)`, `pin (3)`, …: every post the generator can ask for (its
     // 4 × 64 most) gets the gold look at that count, then the file goes
@@ -215,6 +339,14 @@ pub fn author_pin_header() -> Vec<u8> {
     let pins: Vec<&str> = pins.iter().map(String::as_str).collect();
     assign_look(&mut s, &["body"], MaterialId::Pbt);
     assign_look(&mut s, &pins, MaterialId::Gold);
+    counts(&mut s, 1, 1);
+    let errors_1x1: Vec<String> = s
+        .model
+        .results
+        .iter()
+        .filter_map(|r| r.error.clone().map(|e| format!("{}: {e}", r.name)))
+        .collect();
+    assert!(errors_1x1.is_empty(), "1x1 header errors: {errors_1x1:?}");
     counts(&mut s, 2, 5);
     let errors: Vec<String> = s
         .model
@@ -5462,6 +5594,52 @@ pub fn author_usb4105() -> Vec<u8> {
                 "operation": "join", "targets": ["Shell"], "name": name}),
         );
     }
+    // Stamped top EMI retention windows + recessed spring-retention tabs and
+    // center seam recess in the top shell plate (added after Shell so Shell
+    // retains feature id F2 and its mating face F2:start stays invariant).
+    for (name, x0) in [("EMI slot L", "-2.4 mm"), ("EMI slot R", "1.3 mm")] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": [x0, "-depth / 2 + 1.55 mm", "height - shell_t - 0.08 mm"],
+                "length": "1.1 mm",
+                "width": "0.85 mm",
+                "height": "shell_t + 0.16 mm",
+                "operation": "cut",
+                "targets": ["Shell"],
+                "name": name
+            }),
+        );
+    }
+    for (name, x0) in [("EMI tab L", "-2.25 mm"), ("EMI tab R", "1.45 mm")] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": [x0, "-depth / 2 + 1.72 mm", "height - shell_t - 0.04 mm"],
+                "length": "0.80 mm",
+                "width": "0.52 mm",
+                "height": "shell_t * 0.65",
+                "operation": "join",
+                "targets": ["Shell"],
+                "name": name
+            }),
+        );
+    }
+    run(
+        &mut s,
+        "solid.box",
+        json!({
+            "corner": ["-0.07 mm", "-depth / 2 + 2.8 mm", "height - 0.09 mm"],
+            "length": "0.14 mm",
+            "width": "depth - 3.3 mm",
+            "height": "0.14 mm",
+            "operation": "cut",
+            "targets": ["Shell"],
+            "name": "Shell top seam"
+        }),
+    );
     // The insulator closing the rear: the opening's stadium, behind the
     // cavity.
     run(
@@ -5497,6 +5675,64 @@ pub fn author_usb4105() -> Vec<u8> {
         json!({"sketch": "Tongue profile", "distance": "tongue_t", "operation": "new",
             "name": "Tongue", "body_name": "Tongue"}),
     );
+    // Brushed metallic EMC mid-plate along both tongue edges + visible gold
+    // contact stripes on top & bottom faces of the recessed LCP tongue.
+    for (name, x0) in [
+        ("Midplate L", "-tongue_w / 2 - 0.08 mm"),
+        ("Midplate R", "tongue_w / 2 - 0.02 mm"),
+    ] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": [x0, "-depth / 2 + tongue_recess + 0.35 mm", "opening_z - 0.075 mm"],
+                "length": "0.10 mm",
+                "width": "cavity_depth - tongue_recess - 0.35 mm",
+                "height": "0.15 mm",
+                "name": name,
+                "body_name": name
+            }),
+        );
+    }
+    let mut contact_bodies: Vec<String> = Vec::new();
+    for (side_tag, z0) in [
+        ("Contacts top", "opening_z + tongue_t / 2"),
+        ("Contacts bottom", "opening_z - tongue_t / 2 - 0.035 mm"),
+    ] {
+        for pin in 0..12 {
+            let x0 = format!("({pin} - 5.5) * pitch - 0.12 mm");
+            let fname = format!("{side_tag} {}", pin + 1);
+            if pin == 0 {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({
+                        "corner": [x0, "-depth / 2 + tongue_recess + 0.32 mm", z0],
+                        "length": "0.24 mm",
+                        "width": "2.05 mm",
+                        "height": "0.035 mm",
+                        "name": fname,
+                        "body_name": side_tag
+                    }),
+                );
+                contact_bodies.push(side_tag.into());
+            } else {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({
+                        "corner": [x0, "-depth / 2 + tongue_recess + 0.32 mm", z0],
+                        "length": "0.24 mm",
+                        "width": "2.05 mm",
+                        "height": "0.035 mm",
+                        "operation": "join",
+                        "targets": [side_tag],
+                        "name": fname
+                    }),
+                );
+            }
+        }
+    }
     // The solder tails in the drawing's x order (the footprint's lands).
     let mut centres: Vec<(String, &str)> = vec![
         ("-gnd_x".into(), "power_tail_w"),
@@ -5521,8 +5757,13 @@ pub fn author_usb4105() -> Vec<u8> {
         );
         tails.push(name);
     }
-    let tails: Vec<&str> = tails.iter().map(String::as_str).collect();
-    assign_look(&mut s, &["Shell"], MaterialId::Nickel);
+    let mut gold_all: Vec<&str> = tails.iter().map(String::as_str).collect();
+    gold_all.extend(contact_bodies.iter().map(String::as_str));
+    assign_look(
+        &mut s,
+        &["Shell", "Midplate L", "Midplate R"],
+        MaterialId::Nickel,
+    );
     assign_look(&mut s, &["Insulator", "Tongue"], MaterialId::Lcp);
     // The opening plane on the mating face at the opening's centre: x
     // across, y up, so its normal (x × y) is −y, out along the plug's way
@@ -5534,7 +5775,7 @@ pub fn author_usb4105() -> Vec<u8> {
         json!({"base": {"origin": ["0 mm", "-depth / 2", "opening_z"], "x_dir": [1, 0, 0],
             "y_dir": [0, 0, 1]}, "offset": "0 mm", "name": "opening"}),
     );
-    assign_look(&mut s, &tails, MaterialId::Gold);
+    assign_look(&mut s, &gold_all, MaterialId::Gold);
     finish_part(s, "height")
 }
 

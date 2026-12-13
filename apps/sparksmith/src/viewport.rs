@@ -474,7 +474,7 @@ impl Viewport {
 
     /// Frame the bounds' eight corners inside both the vertical and the
     /// horizontal field of view, with [`FIT_MARGIN`] to spare.
-    fn fit_to(&mut self, aspect: f64) {
+    pub(crate) fn fit_to(&mut self, aspect: f64) {
         let b = self.bounds;
         if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
             return;
@@ -686,7 +686,7 @@ impl Viewport {
     }
 
     /// Take a finished repack if it is still current; whether one is due.
-    fn receive_repack(&mut self) -> bool {
+    pub(crate) fn receive_repack(&mut self) -> bool {
         let Some(repack) = &self.repack else {
             return false;
         };
@@ -823,7 +823,7 @@ impl Viewport {
 
     /// Rebuild the shadow slot when the theme, the side seen or the shown
     /// layers changed. The model's PBR buffer is not touched.
-    fn publish_shadows(&mut self) {
+    pub(crate) fn publish_shadows(&mut self) {
         let view = self.current_shadow_view();
         if self.shadow_view == Some(view) {
             return;

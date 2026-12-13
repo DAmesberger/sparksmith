@@ -17,6 +17,7 @@ pub mod heatmap;
 pub mod ibl;
 mod renderer;
 pub mod scene;
+pub mod studio_render;
 
 pub use copper_relief::CopperReliefMap;
 #[allow(unused_imports)]
@@ -24,3 +25,7 @@ pub use heatmap::{PdnHeatmapMode, PdnHeatmapOverlay, encode_pdn_heatmap_rgba};
 pub use ibl::{ProductLook, StudioEnvironment, StudioPreset, StudioRoom};
 pub use renderer::{PcbFrame, PcbRenderer, PcbViewportCallback};
 pub use scene::{PcbScene, PcbSlot, PdnHeatmapSlot};
+pub use studio_render::{
+    StudioBitDepth, StudioCameraPreset, StudioRenderOptions, StudioRenderWatch, StudioResolution,
+    StudioSamples, render_studio_png,
+};

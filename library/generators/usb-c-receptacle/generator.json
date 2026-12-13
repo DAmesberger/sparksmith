@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "usb-c-receptacle.wasm",
-    "sha256": "a436daf161a3ce329bd77784e8e9810ee722b967a7b858ca4b52bfdd8fe8d56c"
+    "sha256": "75de6e3019b41a9ccfce1721df870361290507e1919fafdea91f33690431853c"
   },
   "name": "usb-c-receptacle",
   "parts": [
@@ -10,28 +10,28 @@
       "file": "parts/usbc-16p-hybrid.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at GCT USB4105-GF-A starter dimensions); the usb-c-receptacle generator supplies every value. Dimensions follow GCT's public USB4105 drawing rev B4 (https://gct.co/files/drawings/usb4105.pdf, sheet 1); internal tongue, contact array, lip flare and rear insulator proportions are estimated. No vendor CAD, image or EDA library data copied.",
-      "sha256": "42d02ba0f4b067d63a2e9e26298bee1980ff16b0c30ecc3dd06d024716c00d51",
+      "sha256": "307b0f9c0efc0178dee5b83a4e0a22eaf564a0e1ce28b605f78b2c29b3a54bc3",
       "title": "USB Type-C receptacle, 16-pin SMD/THT hybrid"
     },
     {
       "file": "parts/usbc-16p-smd.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at GCT USB4110-GF-A starter dimensions); the usb-c-receptacle generator supplies every value. Dimensions follow GCT's public USB4110 drawing rev B4 (https://gct.co/files/drawings/usb4110.pdf, sheet 1); internal tongue, contact array, lip flare and rear insulator proportions are estimated. No vendor CAD, image or EDA library data copied.",
-      "sha256": "62de21f7ef1c62425da01ea3d48da179010204a88826bac823959ef5484a8c86",
+      "sha256": "02f8beaf7cf0a6251d5f846c3816c30d35c21de39ab01fabf547af44d1f99736",
       "title": "USB Type-C receptacle, 16-pin pure SMD"
     },
     {
       "file": "parts/usbc-16p-tht.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at GCT USB4085-GF-A starter dimensions); the usb-c-receptacle generator supplies every value. Dimensions follow GCT's public USB4085 drawing rev B (https://gct.co/files/drawings/usb4085.pdf, sheets 1–2); internal tongue, contact array, lip flare and rear insulator proportions are estimated. No vendor CAD, image or EDA library data copied.",
-      "sha256": "ccad524c7210215ab60057becc01b69db9da967c1a49ef658898c08a6dd28525",
+      "sha256": "c4785bc1f43663605b39ee10051ca5cae3abd0e1f6e2578c53c2b2a7357eb1f5",
       "title": "USB Type-C receptacle, 16-pin DIP/THT"
     },
     {
       "file": "parts/usbc-24p-hybrid.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at standard 24-pin USB Type-C starter dimensions); the usb-c-receptacle generator supplies every value. Shell dimensions follow the USB Type-C standard mating interface; dual-row 0.50 mm SMD tail layout, tongue, contact array and rear insulator proportions are clean-room standard estimates. No vendor CAD, image or EDA library data copied.",
-      "sha256": "b55fcbc2047e569e27cc8ea67ec164f289987168d9064fdb5eebff736638bcbf",
+      "sha256": "32135baa2f44b5bfd66feb0abe15a3f3b3aa7b8fab8c22a0743bdb6cd51ab8f4",
       "title": "USB Type-C receptacle, 24-pin full-feature hybrid"
     }
   ]

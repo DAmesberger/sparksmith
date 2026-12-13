@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "header.wasm",
-    "sha256": "8162b372f4c9e855ddbabdd628fd00c561329ae459665afe4fc74c3e43231d0c"
+    "sha256": "f25e2c79ef0b9bf3e0959b20654bf2b05073c54d9a604547614609f1a9d3d7e1"
   },
   "name": "header",
   "parts": [
@@ -10,7 +10,7 @@
       "file": "parts/pin-header.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work: the in-code header builder's construction (crates/solidcraft-integration/src/models/header.rs, retired with this file) made parametric in its counts, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` at a 2 × 5 header of 2.54 mm; the header generator gives every parameter its value. Typical square-post proportions and estimated rounds; no vendor drawing or EDA/CAD library data copied.",
-      "sha256": "24c5a7d604724a2ce1ccbf00bdb8cdaf31a6c469f564a585059a83a0bc9241bc",
+      "sha256": "24430293695b4cb076710695f95264d46a8165779f3c701ff08089951c644634",
       "title": "Straight pin header"
     },
     {

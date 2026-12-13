@@ -227,6 +227,7 @@ impl App {
                 | AppCommand::ShareZip
                 | AppCommand::ProjectSync
                 | AppCommand::Export
+                | AppCommand::ExportStudioRender
                 | AppCommand::ExportSchematicPdf
                     if self.files.busy() =>
                 {
@@ -371,6 +372,16 @@ impl App {
             AppCommand::MultiBoardAssembly => self.assembly.open = true,
             AppCommand::ReportStuckRoute => self.open_stuck_route_reproducer(),
             AppCommand::Export => self.files.request(file_ui::Action::Export),
+            AppCommand::ExportStudioRender => {
+                let backdrop = self.scene.viewport.backdrop();
+                let preset = self.scene.viewport.studio_preset();
+                let cam = self
+                    .scene
+                    .viewport
+                    .has_model()
+                    .then(|| self.scene.viewport.camera());
+                self.files.open_studio_render(backdrop, preset, cam);
+            }
             AppCommand::ExportSchematicPdf => {
                 self.files.request(file_ui::Action::ExportSchematicPdf)
             }

@@ -141,7 +141,7 @@ fn tone_agx_studio(colour: vec3<f32>) -> vec3<f32> {
     let p_neutral = max(neutral.r, max(neutral.g, neutral.b));
     let p_agx = max(max(agx_lin.r, max(agx_lin.g, agx_lin.b)), 1e-5);
     let agx_peak_matched = agx_lin * (p_neutral / p_agx);
-    let hi_blend = smoothstep(0.95, 3.2, peak) * 0.45;
+    let hi_blend = smoothstep(0.85, 2.8, peak) * 0.56;
     return clamp(mix(neutral, agx_peak_matched, hi_blend), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -150,7 +150,7 @@ fn bloom_extract(sample: vec4<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let straight = sample.rgb / sample.a;
-    let excess = max(straight - vec3<f32>(1.35), vec3<f32>(0.0));
+    let excess = max(straight - vec3<f32>(1.45), vec3<f32>(0.0));
     return excess * sample.a;
 }
 
@@ -193,6 +193,15 @@ fn fs_post(i: PostOut) -> @location(0) vec4<f32> {
         out_rgb = clamp(enc + vec3<f32>(post_dither(i.pos.xy) * post.params.w / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return vec4<f32>(out_rgb * hdr.a, hdr.a);
+}
+
+// Linear HDR additive sample accumulation pass for progressive Halton Studio
+// Render export (weights each sub-pixel + area-light sample by 1/N before
+// running fs_post once; strictly pinhole, zero DoF blur).
+@fragment
+fn fs_accum(i: PostOut) -> @location(0) vec4<f32> {
+    let hdr = textureSample(hdr_tex, hdr_smp, i.uv);
+    return hdr * post.texel.z;
 }
 "#;
 
@@ -497,6 +506,10 @@ pub struct PcbRenderer {
     hl_line: wgpu::RenderPipeline,
     // Fullscreen AgX Studio HDR post-process pipeline
     post: wgpu::RenderPipeline,
+    // Progressive linear HDR Halton sample accumulation pipeline
+    accum: wgpu::RenderPipeline,
+    // Suppress 8-bit dither when targeting 16-bit HDR/Studio PNG output
+    suppress_dither: bool,
     // Dynamic GPU state
     shadow: ShadowMap,
     ao: AoMaps,
@@ -1155,6 +1168,7 @@ impl PcbRenderer {
         let msaa_samples = if requested_samples >= 4 { 4 } else { 1 };
         let max_texture = device.limits().max_texture_dimension_2d;
         let linear_target = is_srgb_format(format);
+        let suppress_dither = format == wgpu::TextureFormat::Rgba16Float;
 
         let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcb_group0"),
@@ -1705,6 +1719,42 @@ impl PcbRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let accum = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pcb_hdr_accum"),
+            layout: Some(&post_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &post_module,
+                entry_point: Some("vs_post"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &post_module,
+                entry_point: Some("fs_accum"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let shadow = make_shadow_map(device, max_texture);
         let ao = make_ao_maps(device, &ao_shadow_layout, &shadow, [1, 1]);
@@ -1757,6 +1807,8 @@ impl PcbRenderer {
             hl_inst,
             hl_line,
             post,
+            accum,
+            suppress_dither,
             shadow,
             ao,
             offscreen: None,
@@ -2221,8 +2273,14 @@ impl PcbRenderer {
         queue.write_buffer(&self.highlight.uniform, 0, &u_bytes);
         queue.write_buffer(&self.preview.uniform, 0, &u_bytes);
 
-        let post_bytes =
-            build_post_uniform_bytes(self.linear_target, pf.tonemap, pf.backdrop, ss_px);
+        let post_bytes = build_post_uniform_bytes(
+            self.linear_target,
+            pf.tonemap,
+            pf.backdrop,
+            ss_px,
+            if self.suppress_dither { 0.0 } else { 1.0 },
+            1.0,
+        );
         queue.write_buffer(&self.post_uniform, 0, &post_bytes);
 
         self.ensure_studio_bind(device, pf.product_look.sanitized().studio);
@@ -2603,6 +2661,120 @@ impl PcbRenderer {
         pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
         pass.set_pipeline(&self.post);
         pass.set_bind_group(0, &offscreen.post_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Maximum 2D texture dimension supported by this device.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.max_texture
+    }
+
+    /// Additively accumulate the latest prepared linear HDR offscreen render
+    /// scaled by `weight` into `dst` (`Rgba16Float`), clearing `dst` on the
+    /// first sample (`clear == true`). Used by progressive Halton Studio Render
+    /// export so AgX tone-mapping & bloom run exactly once on the averaged HDR.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accumulate_hdr(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dst: &wgpu::TextureView,
+        tonemap: ToneMapMode,
+        backdrop: StudioBackdrop,
+        weight: f32,
+        clear: bool,
+    ) {
+        let Some(offscreen) = &self.offscreen else {
+            return;
+        };
+        let ss_px = [offscreen.size[0] as f32, offscreen.size[1] as f32];
+        let post_bytes = build_post_uniform_bytes(
+            self.linear_target,
+            tonemap,
+            backdrop,
+            ss_px,
+            if self.suppress_dither { 0.0 } else { 1.0 },
+            weight,
+        );
+        queue.write_buffer(&self.post_uniform, 0, &post_bytes);
+        let load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pcb_hdr_accum"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.accum);
+        pass.set_bind_group(0, &offscreen.post_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Bind an arbitrary linear HDR texture (`Rgba16Float`, e.g. the Halton
+    /// accumulation target) for the fullscreen AgX Studio post-process pass.
+    pub fn make_post_bind(
+        &self,
+        device: &wgpu::Device,
+        hdr_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pcb_post_accum"),
+            layout: &self.post_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.post_uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Run the fullscreen AgX Studio post-process pass reading from `post_bind`.
+    pub fn paint_with_bind(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        post_bind: &wgpu::BindGroup,
+        tonemap: ToneMapMode,
+        backdrop: StudioBackdrop,
+        viewport: [f32; 4],
+    ) {
+        if viewport[2] < 1.0 || viewport[3] < 1.0 {
+            return;
+        }
+        let post_bytes = build_post_uniform_bytes(
+            self.linear_target,
+            tonemap,
+            backdrop,
+            [viewport[2], viewport[3]],
+            if self.suppress_dither { 0.0 } else { 1.0 },
+            1.0,
+        );
+        queue.write_buffer(&self.post_uniform, 0, &post_bytes);
+        pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
+        pass.set_pipeline(&self.post);
+        pass.set_bind_group(0, post_bind, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -3018,6 +3190,8 @@ fn build_post_uniform_bytes(
     tonemap: ToneMapMode,
     backdrop: StudioBackdrop,
     size_px: [f32; 2],
+    dither_strength: f32,
+    accum_weight: f32,
 ) -> [u8; POST_UNIFORM_BYTES] {
     let bloom_weight = match backdrop {
         StudioBackdrop::StudioLight => 0.032_f32,
@@ -3028,10 +3202,10 @@ fn build_post_uniform_bytes(
         if linear_target { 1.0 } else { 0.0 },
         tonemap.id() as f32,
         bloom_weight,
-        1.0,
+        dither_strength,
         1.0 / size_px[0].max(1.0),
         1.0 / size_px[1].max(1.0),
-        0.0,
+        accum_weight,
         0.0,
     ];
     let mut out = [0u8; POST_UNIFORM_BYTES];
@@ -3240,5 +3414,6 @@ mod tests {
         assert!(PCB_SHADER_SOURCE.contains("sample_copper_relief_grad"));
         assert!(PCB_SHADER_SOURCE.contains("gtao_scale"));
         assert!(POST_SHADER_SOURCE.contains("tone_agx_studio"));
+        assert!(POST_SHADER_SOURCE.contains("fs_accum"));
     }
 }

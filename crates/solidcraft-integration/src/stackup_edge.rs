@@ -25,6 +25,13 @@ use sparksmith_core::{CopperLayer, DielectricKind, GlassStyle, Layer, Point, Sta
 const COPPER_PROUD_SHARE: f64 = 1.5;
 /// Thinner band pieces than this are left out.
 const MIN_BAND_MM: f64 = 1e-4;
+/// Width and height of the 45° display-only chamfer along top and bottom PCB
+/// perimeter edges, mm.
+pub const EDGE_CHAMFER_MM: f64 = 0.06;
+/// The perimeter chamfer's outer toe stands just proud of the stackup edge
+/// bands (`COPPER_PROUD_SHARE * PROUD_MM`) so it cleanly breaks the sharp 90°
+/// corner without z-fighting.
+const CHAMFER_PROUD_MM: f64 = 2.0 * PROUD_MM;
 
 /// How strongly a glass style's weave shows at the edge (est.): the
 /// coarse, heavy 7628 yarns most, the fine 106 least; prepreg's resin-rich
@@ -113,6 +120,164 @@ pub fn bands(stackup: &Stackup, board: &Board) -> Result<Vec<Geometry>> {
         }
     }
     Ok(out)
+}
+
+/// Display-only `0.06 mm` 45° perimeter edge chamfers along the board's top
+/// and bottom outer edges, catching a subtle continuous rim highlight without
+/// altering the physical `.solidcraft` board body or stackup band layout.
+pub fn perimeter_chamfers(stackup: &Stackup, board: &Board) -> Result<Vec<Geometry>> {
+    let mut out = Vec::new();
+    let laminate = (board.z(Layer::Top, 0.0) - board.z(Layer::Bottom, 0.0)).abs();
+    let chamfer = EDGE_CHAMFER_MM.min(laminate * 0.25);
+    if chamfer < MIN_BAND_MM {
+        return Ok(out);
+    }
+    let outer: Vec<Point> = match &board.shape {
+        Some(shape) => shape.outer.clone(),
+        None => vec![
+            [0.0, 0.0],
+            [board.width, 0.0],
+            [board.width, board.depth],
+            [0.0, board.depth],
+        ],
+    };
+    let (Some(outer_lip), Some(inner_lip)) = (
+        offset_polygon(&outer, CHAMFER_PROUD_MM),
+        offset_polygon(&outer, -chamfer),
+    ) else {
+        return Ok(out);
+    };
+    if outer_lip.len() < 3 || outer_lip.len() != inner_lip.len() {
+        return Ok(out);
+    }
+    for side in [Layer::Bottom, Layer::Top] {
+        let masked = board.mask(side);
+        let rim_h = if masked { board.crown(side) } else { 0.0 };
+        let z_high = board.z(side, rim_h);
+        let z_low = board.z(side, rim_h - chamfer);
+        let mesh = chamfer_ribbon(&inner_lip, &outer_lip, z_high, z_low, side == Layer::Bottom);
+        if mesh.triangles.is_empty() {
+            continue;
+        }
+        let (kind, layer) = if masked {
+            (BodyKind::MaskCap, Some(CopperLayer::from(side)))
+        } else {
+            (BodyKind::EdgeDielectric, None)
+        };
+        let before = out.len();
+        appearance::push(&mut out, Some(board), kind, None, layer, mesh)?;
+        if !masked
+            && let Some(geometry) = out.get_mut(before)
+            && let Some(idx) = board.stack.outer_dielectric(side)
+        {
+            geometry.dielectric = Some(idx);
+            if let Some(d) = stackup.dielectrics.get(idx) {
+                geometry.detail = laminate_detail(d.kind, d.glass);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Merge each side's `0.06 mm` 45° perimeter chamfer ribbon into its matching
+/// edge lip band in `edge_bands` (keeping one `MaskCap` lip per masked side
+/// and avoiding extra display geometry objects per board).
+pub fn merge_perimeter_chamfers(
+    stackup: &Stackup,
+    board: &Board,
+    edge_bands: &mut Vec<Geometry>,
+) -> Result<()> {
+    for chamfer in perimeter_chamfers(stackup, board)? {
+        if let Some(target) = edge_bands.iter_mut().find(|g| {
+            g.kind == chamfer.kind && g.layer == chamfer.layer && g.dielectric == chamfer.dielectric
+        }) {
+            let mut merged = (*target.mesh).clone();
+            append(&mut merged, std::sync::Arc::unwrap_or_clone(chamfer.mesh));
+            target.mesh = std::sync::Arc::new(merged);
+            for k in 0..3 {
+                target.min[k] = target.min[k].min(chamfer.min[k]);
+                target.max[k] = target.max[k].max(chamfer.max[k]);
+            }
+        } else {
+            edge_bands.push(chamfer);
+        }
+    }
+    Ok(())
+}
+
+/// A closed triangular-section 45° bevel ribbon running around a CCW loop
+/// pair `(inner, outer)` from `z_high` (at `inner`) down to `z_low` (at
+/// `outer`), with outward 45° bevel normals on the sloped rim face.
+fn chamfer_ribbon(inner: &[Point], outer: &[Point], z_high: f64, z_low: f64, bottom: bool) -> Mesh {
+    use crate::geom::Vec3;
+    use crate::geom::prelude::*;
+
+    let n = inner.len();
+    let mut mesh = Mesh::default();
+    if n < 3 || outer.len() != n {
+        return mesh;
+    }
+    let sz = if bottom { -1.0 } else { 1.0 };
+    let push_v = |mesh: &mut Mesh, p: Vec3, norm: Vec3| -> u32 {
+        mesh.positions.push(p);
+        mesh.normals.push(norm);
+        u32::try_from(mesh.positions.len() - 1).unwrap_or(u32::MAX)
+    };
+    let push_tri = |mesh: &mut Mesh, a: u32, b: u32, c: u32, face: u32| {
+        mesh.triangles
+            .push(if bottom { [a, c, b] } else { [a, b, c] });
+        mesh.tri_face.push(face);
+    };
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (ai, bi) = (inner[i], inner[j]);
+        let (ao, bo) = (outer[i], outer[j]);
+        let dx = bo[0] - ao[0];
+        let dy = bo[1] - ao[1];
+        let len = dx.hypot(dy);
+        if len < 1e-9 {
+            continue;
+        }
+        // CCW loop: outward right-hand normal in XY is (dy, -dx) / len.
+        let out_xy = [dy / len, -dx / len];
+        let bevel_n = Vec3::new(out_xy[0], out_xy[1], sz)
+            .normalized()
+            .unwrap_or(Vec3::new(0.0, 0.0, sz));
+        let inner_n = Vec3::new(-out_xy[0], -out_xy[1], 0.0);
+        let back_n = Vec3::new(0.0, 0.0, -sz);
+
+        let p_ih_a = Vec3::new(ai[0], ai[1], z_high);
+        let p_ih_b = Vec3::new(bi[0], bi[1], z_high);
+        let p_ol_a = Vec3::new(ao[0], ao[1], z_low);
+        let p_ol_b = Vec3::new(bo[0], bo[1], z_low);
+        let p_il_a = Vec3::new(ai[0], ai[1], z_low);
+        let p_il_b = Vec3::new(bi[0], bi[1], z_low);
+
+        // 1. Sloped 45° chamfer face (inner-high -> outer-low).
+        let v0 = push_v(&mut mesh, p_ol_a, bevel_n);
+        let v1 = push_v(&mut mesh, p_ol_b, bevel_n);
+        let v2 = push_v(&mut mesh, p_ih_b, bevel_n);
+        let v3 = push_v(&mut mesh, p_ih_a, bevel_n);
+        push_tri(&mut mesh, v0, v1, v2, 0);
+        push_tri(&mut mesh, v0, v2, v3, 0);
+
+        // 2. Inner backing wall (inner-high -> inner-low) closing the prism.
+        let w0 = push_v(&mut mesh, p_ih_a, inner_n);
+        let w1 = push_v(&mut mesh, p_ih_b, inner_n);
+        let w2 = push_v(&mut mesh, p_il_b, inner_n);
+        let w3 = push_v(&mut mesh, p_il_a, inner_n);
+        push_tri(&mut mesh, w0, w1, w2, 1);
+        push_tri(&mut mesh, w0, w2, w3, 1);
+
+        // 3. Underside closing face (inner-low -> outer-low).
+        let b0 = push_v(&mut mesh, p_il_a, back_n);
+        let b1 = push_v(&mut mesh, p_il_b, back_n);
+        let b2 = push_v(&mut mesh, p_ol_b, back_n);
+        let b3 = push_v(&mut mesh, p_ol_a, back_n);
+        push_tri(&mut mesh, b0, b1, b2, 2);
+        push_tri(&mut mesh, b0, b2, b3, 2);
+    }
+    mesh
 }
 
 /// Frames from `inside` within each routed edge to `proud` outside it:
@@ -323,6 +488,32 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn perimeter_chamfers_build_beveled_top_and_bottom_rims() -> Result<()> {
+        let _context = crate::looks::test_context().map(|c| c.enter());
+        let stackup = Stackup::preset(4).map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        let board = board(&stackup)?;
+        let chamfers = perimeter_chamfers(&stackup, &board)?;
+        assert_eq!(chamfers.len(), 2, "bottom and top perimeter chamfers");
+        for (g, side) in chamfers.iter().zip([Layer::Bottom, Layer::Top]) {
+            assert_eq!(g.kind, BodyKind::MaskCap);
+            assert_eq!(g.layer, Some(CopperLayer::from(side)));
+            assert!(g.volume() > 0.0, "closed outward chamfer ribbon");
+            assert!(
+                g.mesh
+                    .normals
+                    .iter()
+                    .any(|n| n.z.abs() > 0.5 && n.z.abs() < 0.85),
+                "bevel face carries ~45° rim normals"
+            );
+            assert!(
+                (g.max[2] - g.min[2] - EDGE_CHAMFER_MM).abs() < 1e-6,
+                "chamfer height matches EDGE_CHAMFER_MM"
+            );
+        }
         Ok(())
     }
 }

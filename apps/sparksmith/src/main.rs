@@ -47,6 +47,7 @@ mod open_documents;
 mod palette;
 mod part_chooser;
 mod part_editor;
+mod studio_render_export;
 mod system_quit;
 // Wired into the Place palette by the registry slice.
 mod part_issue_modal;

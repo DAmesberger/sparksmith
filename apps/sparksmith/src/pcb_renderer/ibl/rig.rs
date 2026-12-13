@@ -291,7 +291,7 @@ pub(crate) const MACRO_TENT: Rig = Rig {
             height_axis: [0.572434971110, 0.389255780355, 0.721661860662],
             half_width: 0.48,
             half_height: 0.62,
-            radiance: tint(WARM, 280.0),
+            radiance: tint(WARM, 235.0),
             grade: 0.55,
         },
         // Broad cool-white fill panel (right-front).
@@ -312,7 +312,7 @@ pub(crate) const MACRO_TENT: Rig = Rig {
             height_axis: [0.0, -1.0, 0.0],
             half_width: 1.45,
             half_height: 1.45,
-            radiance: grey(22.0),
+            radiance: grey(15.5),
             grade: 0.70,
         },
         // Rear grazing rim softbox reaching down to the tabletop so both
