@@ -263,6 +263,17 @@ fn extra_hit_text(state: &State, text: Option<&str>) -> bool {
     text.is_some_and(|text| setting_score(&state.query, text) > 0 || english_hit(&state.query, text))
 }
 
+/// Score `query` against `text` using the settings search matcher (prefix = 1000, word start = 800,
+/// 3+ char substring = 600, diacritic- and case-insensitive; 0 = no match).
+pub fn score_query(query: &str, text: &str) -> u32 {
+    setting_score(query, text)
+}
+
+/// Whether `query` matches `text` (or its known English/keyword synonyms).
+pub fn matches_query(query: &str, text: &str) -> bool {
+    text_matches(query, text)
+}
+
 /// Whether any of `texts` matches the current query. Does not draw a heading.
 pub fn texts_hit(ui: &Ui, texts: &[&str]) -> bool {
     texts.iter().any(|text| text_hit(ui, text))

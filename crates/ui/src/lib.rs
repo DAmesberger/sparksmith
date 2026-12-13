@@ -36,6 +36,8 @@ pub mod items;
 mod kit;
 pub mod list;
 pub mod mission_cards;
+#[cfg(test)]
+mod primitives_tests;
 mod proj;
 pub mod severity;
 pub mod subagent_cards;
@@ -70,11 +72,17 @@ pub mod text {
 /// The UI kit's controls (SolidCraft's `crates/ui-kit`).
 pub mod ui_kit {
     pub use crate::kit::actions::{Button, button};
+    pub use crate::kit::assistant::{
+        ModeControlStyle, ModeSegment, ModeTooltips, StarterRow, mode_control_style, mode_segmented_control, starter_list_row,
+    };
+    pub use crate::kit::checks::{ToggleStyle, ToggleSwitch, toggle_style, toggle_switch};
     pub use crate::kit::container::{Container, Edge, Surface};
+    pub use crate::kit::disclosure::{chevron, disclosure, disclosure_button, disclosure_button_at, disclosure_header};
     pub use crate::kit::fields::cell_editor;
     pub use crate::kit::layout::section_heading;
     pub use crate::kit::menu::{Item, LIST_W};
     pub use crate::kit::panel::Window;
+    pub use crate::kit::stages::{StageProgressBar, StageSegment, stage_progress_bar, stage_progress_bar_with_states, stage_segment_color};
 
     /// Weighted interface type (SolidCraft's `ui-kit/src/type_face.rs`).
     pub mod type_face {
@@ -84,6 +92,16 @@ pub mod ui_kit {
     /// Menu rows and frames (SolidCraft's `ui-kit/src/menu.rs`).
     pub mod menu {
         pub use crate::kit::menu::{list_row, menu_frame, submenu};
+    }
+
+    /// File/start presentation primitives (`RecentRow`, `RecoveryMessage`, `SampleCard`, `FileView`).
+    pub mod file_view {
+        pub use crate::kit::file_view::{FileView, Icon, RecentRow, RecoveryMessage, SampleCard};
+    }
+
+    /// Cross-page settings search scoring and state helpers.
+    pub mod settings_search {
+        pub use crate::kit::settings_search::{NavHit, Reveal, SearchFrame, matches_query, score_query};
     }
 }
 

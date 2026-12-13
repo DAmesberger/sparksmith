@@ -112,3 +112,88 @@ fn check_row(ui: &mut Ui, label: &str, icon: &str, value: &mut bool, mixed: bool
     super::layout::publish_geometry(ui, &response);
     response
 }
+
+/// Resolved theme colours for a [`ToggleSwitch`] in Dark and Light palettes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToggleStyle {
+    pub track_fill: egui::Color32,
+    pub track_border: egui::Color32,
+    pub thumb_fill: egui::Color32,
+}
+
+/// Resolve theme-aware track and thumb colours for [`toggle_switch`].
+pub fn toggle_style(t: &Tokens, on: bool, hovered: bool) -> ToggleStyle {
+    if on {
+        let fill = if hovered { t.form_primary_fill.lerp_to_gamma(t.form_ink, 0.12) } else { t.form_primary_fill };
+        ToggleStyle { track_fill: fill, track_border: fill, thumb_fill: t.on_accent }
+    } else {
+        let dark_surface = u16::from(t.panel.r()) + u16::from(t.panel.g()) + u16::from(t.panel.b()) < 384;
+        let base_fill = if dark_surface { t.input_fill() } else { t.pref_well };
+        let fill = if hovered { t.hover } else { base_fill };
+        let border = if hovered { t.form_primary } else { t.control_border };
+        ToggleStyle { track_fill: fill, track_border: border, thumb_fill: t.form_dim }
+    }
+}
+
+/// Clean theme-aware pill toggle switch matching Settings rows.
+#[derive(Clone, Copy, Debug)]
+pub struct ToggleSwitch<'a> {
+    pub label: &'a str,
+}
+
+impl<'a> ToggleSwitch<'a> {
+    pub const fn new(label: &'a str) -> Self {
+        Self { label }
+    }
+
+    pub fn show(self, ui: &mut Ui, on: &mut bool) -> Response {
+        toggle_switch_labelled(ui, self.label, on)
+    }
+}
+
+/// Bare theme-aware pill toggle switch (reads the enclosing row's `LABEL` tag for accessibility
+/// when present).
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    toggle_switch_labelled(ui, "", on)
+}
+
+fn toggle_switch_labelled(ui: &mut Ui, label: &str, on: &mut bool) -> Response {
+    let t = Tokens::get();
+    let track_w = 34.0_f32;
+    let track_h = 18.0_f32;
+    let hit_h = track_h.max(t.form_checkbox_height);
+    let (rect, mut response) = ui.allocate_exact_size(vec2(track_w, hit_h), egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    let hovered = enabled && response.hovered();
+    let style = toggle_style(&t, *on, hovered);
+    let track = Rect::from_center_size(rect.center(), vec2(track_w, track_h));
+    let radius = (track_h * 0.5).round() as u8;
+    ui.painter().rect(track, radius, style.track_fill, egui::Stroke::new(1.0, style.track_border), egui::StrokeKind::Inside);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            track.expand(t.space_2),
+            radius.saturating_add(2),
+            egui::Stroke::new(1.0, t.form_primary),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let inset = 2.5_f32;
+    let thumb_r = (track_h * 0.5) - inset;
+    let thumb_x = if *on { track.right() - inset - thumb_r } else { track.left() + inset + thumb_r };
+    let thumb_fill = if enabled { style.thumb_fill } else { t.form_dim };
+    ui.painter().circle_filled(pos2(thumb_x, track.center().y), thumb_r, thumb_fill);
+    if enabled && hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let is_on = *on;
+    response.widget_info(|| {
+        let accessible = if label.is_empty() { solidcraft_ui_text::tr_label(super::row_label(ui)) } else { label };
+        egui::WidgetInfo::selected(egui::Role::Switch, enabled, is_on, accessible)
+    });
+    super::layout::publish_geometry(ui, &response);
+    response
+}
