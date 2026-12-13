@@ -4,7 +4,8 @@
 use super::Endpoint;
 use crate::{Error, Result};
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// The keychain service every Sparksmith model key is stored under; the entry
 /// is the connection's base URL, so a key is only ever used for its endpoint.
@@ -98,7 +99,56 @@ pub(crate) trait Store: Send + Sync {
     fn delete(&self, service: &str, account: &str) -> Result<bool>;
 }
 
-type KeychainCache = RwLock<HashMap<(String, String), Option<Secret>>>;
+#[derive(Clone, Debug)]
+enum CachedEntry {
+    Present(Secret),
+    Missing,
+    Denied(String),
+}
+
+impl CachedEntry {
+    fn to_result(&self) -> Result<Option<String>> {
+        match self {
+            Self::Present(secret) => Ok(Some(secret.expose().to_owned())),
+            Self::Missing => Ok(None),
+            Self::Denied(msg) => Err(Error::Config(msg.clone())),
+        }
+    }
+}
+
+struct KeychainCache {
+    entries: RwLock<HashMap<(String, String), CachedEntry>>,
+    /// Serializes cache-miss lookups and mutations so concurrent callers never
+    /// trigger stacked OS keyring prompts.
+    flight: Mutex<()>,
+    /// Monotonic invalidation counter so an in-flight read never writes stale
+    /// data back after `clear_keychain_cache()` or `invalidate_keychain_cache()`.
+    generation: AtomicU64,
+}
+
+impl KeychainCache {
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            flight: Mutex::new(()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+
+    fn invalidate(&self, service: &str, account: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.entries.write() {
+            guard.remove(&(service.to_owned(), account.to_owned()));
+        }
+    }
+}
 
 /// Process-wide in-memory cache for OS keychain lookups so macOS never prompts
 /// repeatedly for the same `(service, account)` entry during a session.
@@ -106,25 +156,23 @@ type KeychainCache = RwLock<HashMap<(String, String), Option<Secret>>>;
 static KEYCHAIN_CACHE: OnceLock<KeychainCache> = OnceLock::new();
 
 fn cache() -> &'static KeychainCache {
-    KEYCHAIN_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    KEYCHAIN_CACHE.get_or_init(KeychainCache::new)
 }
 
 /// Clear every cached OS keychain entry in this process (e.g., on sign-out).
 pub fn clear_keychain_cache() {
-    if let Ok(mut guard) = cache().write() {
-        guard.clear();
-    }
+    cache().clear();
 }
 
 /// Drop one cached `(service, account)` entry so the next read queries the OS keychain.
 pub fn invalidate_keychain_cache(service: &str, account: &str) {
-    if let Ok(mut guard) = cache().write() {
-        guard.remove(&(service.to_owned(), account.to_owned()));
-    }
+    cache().invalidate(service, account);
 }
 
 /// A caching [`Store`] wrapper that hits the inner store at most once per
-/// `(service, account)` until invalidated by [`Store::set`] or [`Store::delete`].
+/// `(service, account)` until invalidated by [`Store::set`] or [`Store::delete`],
+/// serializing concurrent cache misses (single-flight) and memoizing OS keyring
+/// errors (e.g. user denied / keychain locked) so a denied prompt never loops.
 struct CachedStore<'a, S: Store> {
     inner: &'a S,
     cache: &'a KeychainCache,
@@ -133,30 +181,77 @@ struct CachedStore<'a, S: Store> {
 impl<S: Store> Store for CachedStore<'_, S> {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
         let key = (service.to_owned(), account.to_owned());
-        if let Ok(guard) = self.cache.read()
+        if let Ok(guard) = self.cache.entries.read()
             && let Some(cached) = guard.get(&key)
         {
-            return Ok(cached.as_ref().map(|s| s.expose().to_owned()));
+            return cached.to_result();
         }
-        let fetched = self.inner.get(service, account)?;
-        let secret = fetched.as_deref().and_then(Secret::new);
-        if let Ok(mut guard) = self.cache.write() {
-            guard.insert(key, secret);
+        let _flight = self
+            .cache
+            .flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Double-checked locking: another thread may have populated the cache
+        // while we waited on the single-flight lock.
+        if let Ok(guard) = self.cache.entries.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return cached.to_result();
         }
-        Ok(fetched)
+        let gen_before = self.cache.generation.load(Ordering::SeqCst);
+        match self.inner.get(service, account) {
+            Ok(fetched) => {
+                let entry = match fetched.as_deref().and_then(Secret::new) {
+                    Some(secret) => CachedEntry::Present(secret),
+                    None => CachedEntry::Missing,
+                };
+                if self.cache.generation.load(Ordering::SeqCst) == gen_before
+                    && let Ok(mut guard) = self.cache.entries.write()
+                {
+                    guard.insert(key, entry);
+                }
+                Ok(fetched)
+            }
+            Err(err) => {
+                let msg = match &err {
+                    Error::Config(m) => m.clone(),
+                    other => other.to_string(),
+                };
+                if self.cache.generation.load(Ordering::SeqCst) == gen_before
+                    && let Ok(mut guard) = self.cache.entries.write()
+                {
+                    guard.insert(key, CachedEntry::Denied(msg));
+                }
+                Err(err)
+            }
+        }
     }
 
     fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+        let _flight = self
+            .cache
+            .flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.inner.set(service, account, text)?;
-        if let Ok(mut guard) = self.cache.write() {
-            guard.insert((service.to_owned(), account.to_owned()), Secret::new(text));
+        let entry = match Secret::new(text) {
+            Some(secret) => CachedEntry::Present(secret),
+            None => CachedEntry::Missing,
+        };
+        if let Ok(mut guard) = self.cache.entries.write() {
+            guard.insert((service.to_owned(), account.to_owned()), entry);
         }
         Ok(())
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<bool> {
+        let _flight = self
+            .cache
+            .flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = self.inner.delete(service, account);
-        if let Ok(mut guard) = self.cache.write() {
+        if let Ok(mut guard) = self.cache.entries.write() {
             guard.remove(&(service.to_owned(), account.to_owned()));
         }
         res
@@ -421,8 +516,7 @@ mod tests {
             gets: AtomicUsize::new(0),
         };
         backing.inner.set("svc", "acct", "tok-1")?;
-        let local_cache: RwLock<HashMap<(String, String), Option<Secret>>> =
-            RwLock::new(HashMap::new());
+        let local_cache = KeychainCache::new();
         let cached = CachedStore {
             inner: &backing,
             cache: &local_cache,
@@ -448,6 +542,149 @@ mod tests {
         assert!(cached.delete("svc", "acct")?);
         assert!(cached.get("svc", "acct")?.is_none());
         assert_eq!(backing.gets.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_store_single_flight_deduplicates_concurrent_gets() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct SlowStore {
+            inner: Memory,
+            gets: AtomicUsize,
+        }
+
+        impl Store for SlowStore {
+            fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                self.inner.get(service, account)
+            }
+            fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+                self.inner.set(service, account, text)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<bool> {
+                self.inner.delete(service, account)
+            }
+        }
+
+        let backing = Arc::new(SlowStore {
+            inner: Memory::default(),
+            gets: AtomicUsize::new(0),
+        });
+        backing.inner.set("svc", "acct", "tok-concurrent")?;
+        let local_cache = Arc::new(KeychainCache::new());
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let backing = Arc::clone(&backing);
+            let local_cache = Arc::clone(&local_cache);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let cached = CachedStore {
+                    inner: backing.as_ref(),
+                    cache: local_cache.as_ref(),
+                };
+                barrier.wait();
+                cached.get("svc", "acct")
+            }));
+        }
+
+        for handle in handles {
+            let value = handle
+                .join()
+                .map_err(|_| Error::Config("worker thread panicked".into()))??;
+            assert_eq!(value.as_deref(), Some("tok-concurrent"));
+        }
+        assert_eq!(
+            backing.gets.load(Ordering::SeqCst),
+            1,
+            "concurrent callers on a cold cache must invoke inner.get exactly once"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_store_memoizes_denied_error_until_set_or_clear() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DenyingStore {
+            inner: Memory,
+            deny: AtomicBool,
+            gets: AtomicUsize,
+        }
+
+        impl Store for DenyingStore {
+            fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                if self.deny.load(Ordering::SeqCst) {
+                    return Err(Error::Config("the system keychain: user denied".into()));
+                }
+                self.inner.get(service, account)
+            }
+            fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+                self.inner.set(service, account, text)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<bool> {
+                self.inner.delete(service, account)
+            }
+        }
+
+        let backing = DenyingStore {
+            inner: Memory::default(),
+            deny: AtomicBool::new(true),
+            gets: AtomicUsize::new(0),
+        };
+        let local_cache = KeychainCache::new();
+        let cached = CachedStore {
+            inner: &backing,
+            cache: &local_cache,
+        };
+
+        // First get hits backing and caches Denied.
+        let first = cached.get("svc", "acct");
+        assert!(first.is_err_and(|e| e.to_string().contains("user denied")));
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 1);
+
+        // Subsequent gets return cached Err without hitting backing again.
+        let second = cached.get("svc", "acct");
+        assert!(second.is_err_and(|e| e.to_string().contains("user denied")));
+        let third = cached.get("svc", "acct");
+        assert!(third.is_err_and(|e| e.to_string().contains("user denied")));
+        assert_eq!(
+            backing.gets.load(Ordering::SeqCst),
+            1,
+            "denied keyring error must be memoized without re-prompting"
+        );
+
+        // clear() drops the denied entry so the next get queries backing again.
+        local_cache.clear();
+        let after_clear = cached.get("svc", "acct");
+        assert!(after_clear.is_err_and(|e| e.to_string().contains("user denied")));
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 2);
+
+        // invalidate() drops the denied entry as well.
+        backing.deny.store(false, Ordering::SeqCst);
+        backing.inner.set("svc", "acct", "tok-after-unlock")?;
+        local_cache.invalidate("svc", "acct");
+        assert_eq!(
+            cached.get("svc", "acct")?.as_deref(),
+            Some("tok-after-unlock")
+        );
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 3);
+
+        // set() replaces a cached Denied entry immediately without another get.
+        local_cache.clear();
+        backing.deny.store(true, Ordering::SeqCst);
+        assert!(cached.get("svc", "acct").is_err());
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 4);
+        cached.set("svc", "acct", "tok-fresh")?;
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-fresh"));
+        assert_eq!(backing.gets.load(Ordering::SeqCst), 4);
+
         Ok(())
     }
 }

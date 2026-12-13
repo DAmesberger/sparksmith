@@ -751,14 +751,10 @@ impl FeedbackModal {
         serde_json::to_string_pretty(&preview).unwrap_or_else(|_| "{}".to_owned())
     }
 
-    /// Poll background submission / zip export and draw the modal when open.
+    /// Poll background submission / zip export / screenshot channels without
+    /// drawing the modal or probing the OS keychain.
     /// Returns a confirmation toast message when a report succeeds.
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        signed_in: bool,
-        registry_url: &str,
-    ) -> Option<String> {
+    pub fn poll_pending(&mut self, ctx: &egui::Context) -> Option<String> {
         let mut toast = None;
         if let Some(rx) = &self.pending_submit
             && let Ok(result) = rx.try_recv()
@@ -827,6 +823,19 @@ impl FeedbackModal {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+
+        toast
+    }
+
+    /// Poll background submission / zip export and draw the modal when open.
+    /// Returns a confirmation toast message when a report succeeds.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        signed_in: bool,
+        registry_url: &str,
+    ) -> Option<String> {
+        let toast = self.poll_pending(ctx);
 
         if !self.open {
             return toast;

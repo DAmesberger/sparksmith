@@ -47,8 +47,8 @@ impl PartIssueModal {
         self.category.unwrap_or(PartIssueCategory::PinoutError)
     }
 
-    /// Poll background submission and draw the modal when open.
-    pub fn show(&mut self, ctx: &egui::Context, signed_in: bool, registry_url: &str) {
+    /// Poll background submission without drawing or probing the OS keychain.
+    pub fn poll_pending(&mut self) {
         if let Some(rx) = &self.pending
             && let Ok(result) = rx.try_recv()
         {
@@ -64,6 +64,11 @@ impl PartIssueModal {
                 }
             }
         }
+    }
+
+    /// Poll background submission and draw the modal when open.
+    pub fn show(&mut self, ctx: &egui::Context, signed_in: bool, registry_url: &str) {
+        self.poll_pending();
         if !self.open {
             return;
         }

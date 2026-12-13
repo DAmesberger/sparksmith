@@ -2322,6 +2322,12 @@ impl App {
     }
 
     fn feedback_modal_window(&mut self, ctx: &egui::Context) {
+        if !self.feedback_modal.open {
+            if let Some(toast) = self.feedback_modal.poll_pending(ctx) {
+                self.say(Level::Ok, toast);
+            }
+            return;
+        }
         let registry_url = sparksmith_io::settings::effective_registry_url(
             self.sources
                 .online()
@@ -3046,7 +3052,7 @@ impl eframe::App for App {
         self.reproducer_window(&ctx);
         self.firmware_export_window(&ctx);
         self.hub_part_publish_window(&ctx);
-        {
+        if self.part_issue_modal.open {
             let registry_url = sparksmith_io::settings::effective_registry_url(
                 self.sources
                     .online()
@@ -3056,6 +3062,8 @@ impl eframe::App for App {
             let signed_in = self.project_sync.is_signed_in()
                 || sparksmith_assist::model::keys::account_token_has(&registry_url);
             self.part_issue_modal.show(&ctx, signed_in, &registry_url);
+        } else {
+            self.part_issue_modal.poll_pending();
         }
         self.poll_feedback_capture(&ctx);
         self.feedback_modal_window(&ctx);
