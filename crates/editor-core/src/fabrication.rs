@@ -22,6 +22,7 @@ pub mod drill;
 pub mod excellon;
 pub mod gerber;
 pub mod job;
+pub mod mixed_panel;
 pub mod odb;
 pub mod order;
 pub mod panel;

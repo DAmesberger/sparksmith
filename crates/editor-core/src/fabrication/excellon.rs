@@ -153,6 +153,117 @@ pub fn files_panel(
     Ok(out)
 }
 
+/// Unified drill files for a heterogeneous / mixed-board panel (all distinct
+/// board holes transformed into every slot + tooling + mouse-bite NPTHs).
+pub(super) fn files_mixed_panel(
+    ref_project: &Project,
+    boards: &std::collections::BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<Vec<FabFile>> {
+    let holes = super::mixed_panel::mixed_panel_holes(boards, resolved);
+    let table = drill::table(&holes);
+    let layers = ref_project.stackup.copper.len();
+    let mut out = Vec::new();
+    for plated in [true, false] {
+        if !holes.iter().any(|h| h.plated == plated) {
+            continue;
+        }
+        let (name, description) = if plated {
+            (
+                "plated",
+                "Mixed panel plated drill (PTH, vias, plated slots)",
+            )
+        } else {
+            (
+                "non-plated",
+                "Mixed panel non-plated drill (NPTH, tooling, mouse-bite)",
+            )
+        };
+        out.push(FabFile {
+            name: format!("{stem}-{name}.drl"),
+            group: FileGroup::Drill,
+            description: description.into(),
+            bytes: excellon(
+                ref_project,
+                identity,
+                options,
+                &holes,
+                &table,
+                plated,
+                layers,
+            )?,
+        });
+    }
+    if !holes.is_empty() {
+        out.push(FabFile {
+            name: format!("{stem}-drill-map.gbr"),
+            group: FileGroup::Drill,
+            description: "Mixed panel drill map (one symbol per tool)".into(),
+            bytes: drill_map_mixed_panel(boards, resolved, identity, options, &holes, &table)?,
+        });
+    }
+    out.push(FabFile {
+        name: format!("{stem}-drill-table.txt"),
+        group: FileGroup::Drill,
+        description: "Mixed panel drill table".into(),
+        bytes: drill_table_text(ref_project, &table).into_bytes(),
+    });
+    Ok(out)
+}
+
+fn drill_map_mixed_panel(
+    boards: &std::collections::BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    holes: &[DrillHole],
+    table: &DrillTable,
+) -> Result<Vec<u8>> {
+    let mut attributes = artwork::common_attributes(identity, options);
+    attributes.push(("FileFunction", "Drillmap".into()));
+    attributes.push(("FilePolarity", "Positive".into()));
+    let mut w = Writer::new(&attributes);
+    let pen = w.aperture(Aperture::circle(PEN_MM)?, None);
+    let pb = resolved.panel_bounds;
+    w.stroke(
+        pen,
+        [pb.min[0], pb.min[1]],
+        &[
+            Seg::Line([pb.max[0], pb.min[1]]),
+            Seg::Line([pb.max[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.min[1]]),
+        ],
+    )?;
+    for slot in &resolved.slots {
+        if let Some(project) = boards.get(&slot.board_id).copied() {
+            let (start, segs) = artwork::outline_path(&project.board().outer, &slot.transform);
+            w.stroke(pen, start, &segs)?;
+        }
+    }
+    for hole in holes {
+        let Some(index) = table
+            .tool_of(hole)
+            .and_then(|t| table.tools.iter().position(|u| std::ptr::eq(t, u)))
+        else {
+            continue;
+        };
+        let symbol = SYMBOLS[index % SYMBOLS.len()];
+        match hole.feature {
+            HoleFeature::Round { at, .. } => mark(&mut w, pen, symbol, at)?,
+            HoleFeature::Slot { from, to, .. } => {
+                mark(&mut w, pen, symbol, from)?;
+                mark(&mut w, pen, symbol, to)?;
+                w.stroke(pen, from, &[Seg::Line(to)])?;
+            }
+        }
+    }
+    w.finish()
+}
+
 fn drill_map_panel(
     project: &Project,
     resolved: &super::panel::ResolvedPanel,

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum grid columns or rows in one panel.
 pub const MAX_PANEL_DIM: u32 = 64;
+/// Maximum distinct board definitions in one heterogeneous panel.
+pub const MAX_PANEL_BOARDS: usize = 32;
 /// Maximum unit slots in one panel.
 pub const MAX_PANEL_SLOTS: usize = 256;
 /// Maximum tooling holes or fiducials on one panel.
@@ -102,16 +104,65 @@ pub enum PanelLayout {
     Mixed { slots: Vec<PanelSlot> },
 }
 
+/// One distinct board definition participating in a heterogeneous / mixed-board
+/// panel (`PanelSpec::boards`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PanelBoardRef {
+    /// Stable identifier referenced by [`PanelSlot::board_id`] (e.g. `"mainboard"`, `"B1"`).
+    pub id: String,
+    /// Optional project file path (relative to the panel/assembly manifest or absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Optional human-readable board title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Short designator prefix used in unified panel CPL/BOM (defaults to `id`, e.g. `"B1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Unit board bounding-box width in integer nanometres.
+    pub width_nm: Nm,
+    /// Unit board bounding-box height in integer nanometres.
+    pub height_nm: Nm,
+    /// Target copy count of this board on the panel (defaults to 1).
+    #[serde(default = "default_board_count")]
+    pub count: u32,
+}
+
+fn default_board_count() -> u32 {
+    1
+}
+
+/// Optional sub-array repetition attached to a [`PanelSlot`], allowing a mixed
+/// panel to place a compact `cols × rows` grid of one board definition at a
+/// given origin and rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotArray {
+    pub cols: u32,
+    pub rows: u32,
+    pub pitch_x_nm: Nm,
+    pub pitch_y_nm: Nm,
+}
+
 /// One placed unit-board slot in a [`PanelLayout::Mixed`] panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PanelSlot {
+    /// Optional board identifier referencing [`PanelSpec::boards`]. When
+    /// `None`, the slot places the primary/single project board (backwards
+    /// compatible with single-board mixed-rotation panels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
     /// Lower-left corner of the slot's unit bounding box in panel coordinates.
     pub origin: PointNm,
     /// Counter-clockwise rotation in whole degrees: `0`, `90`, `180`, or `270`.
     #[serde(default)]
     pub rotation_deg: u16,
-    /// Optional human-readable slot label (e.g. `"A1"`).
+    /// Optional sub-array repetition (`cols × rows`) starting at `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<SlotArray>,
+    /// Optional human-readable slot label (e.g. `"A1"`, `"B1_1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -265,16 +316,44 @@ pub struct PanelSpec {
     /// use V-score (`true`) or mouse-bite (`false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_vscore_vertical: Option<bool>,
+    /// Distinct board definitions for heterogeneous / mixed-board panels.
+    /// Empty for standard single-board panels (100% backwards-compatible).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<PanelBoardRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<PanelRationale>,
 }
 
 impl PanelSpec {
-    /// Total number of unit boards in the panel.
+    /// Returns `true` when this panel combines multiple distinct board
+    /// definitions or explicitly declares [`PanelSpec::boards`].
+    pub fn is_mixed_boards(&self) -> bool {
+        if !self.boards.is_empty() {
+            return true;
+        }
+        matches!(
+            &self.layout,
+            PanelLayout::Mixed { slots } if slots.iter().any(|s| s.board_id.is_some())
+        )
+    }
+
+    /// Look up a board definition by `id`.
+    pub fn board_ref(&self, id: &str) -> Option<&PanelBoardRef> {
+        self.boards.iter().find(|b| b.id == id)
+    }
+
+    /// Total number of unit boards in the panel (expanding any [`SlotArray`]).
     pub fn unit_count(&self) -> usize {
         match &self.layout {
             PanelLayout::Grid { cols, rows, .. } => (*cols as usize).saturating_mul(*rows as usize),
-            PanelLayout::Mixed { slots } => slots.len(),
+            PanelLayout::Mixed { slots } => slots
+                .iter()
+                .map(|s| {
+                    s.array.map_or(1usize, |a| {
+                        (a.cols as usize).saturating_mul(a.rows as usize)
+                    })
+                })
+                .fold(0usize, usize::saturating_add),
         }
     }
 
@@ -306,6 +385,47 @@ impl PanelSpec {
                 "fabrication.panel_bounds: a panel must hold 1–{MAX_PANEL_SLOTS} unit boards"
             )));
         }
+        if self.boards.len() > MAX_PANEL_BOARDS {
+            return Err(Error::Invalid(format!(
+                "fabrication.panel_bounds: at most {MAX_PANEL_BOARDS} distinct board definitions per panel"
+            )));
+        }
+        let mut board_ids = std::collections::BTreeSet::new();
+        for b in &self.boards {
+            if b.id.is_empty() || b.id.len() > MAX_PANEL_TEXT || b.id.chars().any(char::is_control)
+            {
+                return Err(Error::Invalid(
+                    "fabrication.panel_bounds: board id must be non-empty bounded printable text"
+                        .into(),
+                ));
+            }
+            if !board_ids.insert(b.id.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "fabrication.panel_bounds: duplicate board id '{}'",
+                    b.id
+                )));
+            }
+            if b.width_nm.get() <= 0 || b.height_nm.get() <= 0 {
+                return Err(Error::Invalid(format!(
+                    "fabrication.panel_bounds: board '{}' dimensions must be positive",
+                    b.id
+                )));
+            }
+            if b.count == 0 || b.count as usize > MAX_PANEL_SLOTS {
+                return Err(Error::Invalid(format!(
+                    "fabrication.panel_bounds: board '{}' count must be 1–{MAX_PANEL_SLOTS}",
+                    b.id
+                )));
+            }
+            for text in [&b.project_path, &b.title, &b.prefix].into_iter().flatten() {
+                if text.len() > MAX_PANEL_TEXT || text.chars().any(char::is_control) {
+                    return Err(Error::Invalid(format!(
+                        "fabrication.panel_bounds: board '{}' metadata must be bounded printable text",
+                        b.id
+                    )));
+                }
+            }
+        }
         match &self.layout {
             PanelLayout::Grid {
                 cols,
@@ -332,6 +452,39 @@ impl PanelSpec {
                             "fabrication.panel_bounds: slot rotation {}° must be 0, 90, 180 or 270",
                             slot.rotation_deg
                         )));
+                    }
+                    if let Some(board_id) = &slot.board_id {
+                        if board_id.is_empty()
+                            || board_id.len() > MAX_PANEL_TEXT
+                            || board_id.chars().any(char::is_control)
+                        {
+                            return Err(Error::Invalid(
+                                "fabrication.panel_bounds: slot board_id must be non-empty bounded printable text"
+                                    .into(),
+                            ));
+                        }
+                        if !board_ids.is_empty() && !board_ids.contains(board_id.as_str()) {
+                            return Err(Error::Invalid(format!(
+                                "fabrication.panel_bounds: slot references unknown board_id '{board_id}'"
+                            )));
+                        }
+                    }
+                    if let Some(arr) = slot.array {
+                        if arr.cols == 0
+                            || arr.rows == 0
+                            || arr.cols > MAX_PANEL_DIM
+                            || arr.rows > MAX_PANEL_DIM
+                        {
+                            return Err(Error::Invalid(format!(
+                                "fabrication.panel_bounds: slot array dimensions must be 1–{MAX_PANEL_DIM}"
+                            )));
+                        }
+                        if arr.pitch_x_nm.get() <= 0 || arr.pitch_y_nm.get() <= 0 {
+                            return Err(Error::Invalid(
+                                "fabrication.panel_bounds: slot array pitches must be positive"
+                                    .into(),
+                            ));
+                        }
                     }
                     if let Some(label) = &slot.label
                         && (label.len() > MAX_PANEL_TEXT || label.chars().any(char::is_control))

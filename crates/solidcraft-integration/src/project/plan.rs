@@ -2075,6 +2075,7 @@ mod panel_plan_tests {
             hybrid_mouse_bite: Some(MouseBiteSpec::default()),
             hybrid_vscore_horizontal: Some(false),
             hybrid_vscore_vertical: Some(true),
+            boards: Vec::new(),
             rationale: None,
         });
 
@@ -2166,23 +2167,31 @@ mod panel_plan_tests {
             layout: PanelLayout::Mixed {
                 slots: vec![
                     PanelSlot {
+                        board_id: None,
                         origin: pt(0.0, 0.0),
                         rotation_deg: 0,
+                        array: None,
                         label: Some("A".into()),
                     },
                     PanelSlot {
+                        board_id: None,
                         origin: pt(step, 0.0),
                         rotation_deg: 90,
+                        array: None,
                         label: Some("B".into()),
                     },
                     PanelSlot {
+                        board_id: None,
                         origin: pt(0.0, step),
                         rotation_deg: 180,
+                        array: None,
                         label: Some("C".into()),
                     },
                     PanelSlot {
+                        board_id: None,
                         origin: pt(step, step),
                         rotation_deg: 270,
+                        array: None,
                         label: Some("D".into()),
                     },
                 ],
@@ -2194,6 +2203,7 @@ mod panel_plan_tests {
             hybrid_mouse_bite: None,
             hybrid_vscore_horizontal: None,
             hybrid_vscore_vertical: None,
+            boards: Vec::new(),
             rationale: None,
         });
         let panel = panel_plan(&project, &base_plan)?

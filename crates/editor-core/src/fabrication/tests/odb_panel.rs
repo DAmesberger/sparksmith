@@ -134,6 +134,7 @@ fn panel_2x3_step_and_repeat_odb_and_gerber_readback_parity() -> Fallible<()> {
         hybrid_mouse_bite: None,
         hybrid_vscore_horizontal: None,
         hybrid_vscore_vertical: None,
+        boards: Vec::new(),
         rationale: None,
     };
 

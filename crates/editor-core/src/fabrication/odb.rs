@@ -394,6 +394,388 @@ pub fn build_tree(
     Ok(OdbTree { root, files })
 }
 
+/// Build the `{stem}-odb.tgz` [`FabFile`] for a heterogeneous / mixed-board
+/// panel with one ODB++ step per distinct board (`steps/pcb_<id>/`) and a
+/// `steps/panel/` step referencing each board via native `STEP-REPEAT`.
+pub fn mixed_panel_archive_file(
+    ref_project: &Project,
+    boards: &BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<FabFile> {
+    let tree = build_mixed_panel_tree(ref_project, boards, resolved, identity, options, stem)?;
+    let bytes = tree.to_tgz()?;
+    Ok(FabFile {
+        name: format!("{stem}-odb.tgz"),
+        group: FileGroup::Odb,
+        description: "Mixed-board panel ODB++ v8.1 multi-step manufacturing archive".into(),
+        bytes,
+    })
+}
+
+/// Build the complete deterministic multi-step ODB++ v8.1 directory tree for
+/// a heterogeneous / mixed-board panel.
+pub fn build_mixed_panel_tree(
+    ref_project: &Project,
+    boards: &BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<OdbTree> {
+    let root = stem.to_owned();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut put = |rel: &str, content: String| {
+        files.insert(format!("{root}/{rel}"), content.into_bytes());
+    };
+
+    put("misc/info", render_info(identity, options));
+    put("misc/attrlist", render_misc_attrlist(ref_project, identity));
+
+    let copper_layers = ref_project.stackup.layers();
+    let first_copper = copper_layers
+        .first()
+        .map(|l| copper_layer_name(ref_project, *l))
+        .unwrap_or_else(|| "l1_top".into());
+    let last_copper = copper_layers
+        .last()
+        .map(|l| copper_layer_name(ref_project, *l))
+        .unwrap_or_else(|| "l2_bottom".into());
+
+    let mut matrix_layers: Vec<MatrixLayerSpec> = Vec::new();
+    let mut layer_registered: BTreeSet<String> = BTreeSet::new();
+    let mut ensure_layer = |spec: MatrixLayerSpec| {
+        if layer_registered.insert(spec.name.clone()) {
+            matrix_layers.push(spec);
+        }
+    };
+
+    // Register shared stackup layers in deterministic board order.
+    if ref_project.stackup.silkscreen_top {
+        ensure_layer(MatrixLayerSpec::board("SILK_SCREEN", "sst", "POSITIVE"));
+    }
+    ensure_layer(MatrixLayerSpec::board("SOLDER_PASTE", "spt", "POSITIVE"));
+    if ref_project.stackup.mask_top {
+        ensure_layer(MatrixLayerSpec::board("SOLDER_MASK", "smt", "POSITIVE"));
+    }
+    for layer in &copper_layers {
+        let name = copper_layer_name(ref_project, *layer);
+        ensure_layer(MatrixLayerSpec::board("SIGNAL", &name, "POSITIVE"));
+    }
+    if ref_project.stackup.mask_bottom {
+        ensure_layer(MatrixLayerSpec::board("SOLDER_MASK", "smb", "POSITIVE"));
+    }
+    ensure_layer(MatrixLayerSpec::board("SOLDER_PASTE", "spb", "POSITIVE"));
+    if ref_project.stackup.silkscreen_bottom {
+        ensure_layer(MatrixLayerSpec::board("SILK_SCREEN", "ssb", "POSITIVE"));
+    }
+
+    let mut any_pth = false;
+    let mut any_npth = !resolved.tooling_holes.is_empty() || !resolved.mouse_bite_holes.is_empty();
+    let mut any_top_comp = false;
+    let mut any_bot_comp = false;
+    let mut step_names: Vec<String> = Vec::new();
+
+    // Emit one complete ODB++ step per distinct board in the panel.
+    for (bid, meta) in &resolved.boards {
+        let project = boards.get(bid).copied().ok_or_else(|| {
+            Error::Invalid(format!(
+                "fabrication.odb: missing project for mixed-panel board '{bid}'"
+            ))
+        })?;
+        super::representable(project)?;
+        let step = &meta.step_name;
+        step_names.push(step.clone());
+        let board = OdbBoard::of(project);
+        let unit_holes = drill::holes(project);
+        let unit_drill_table = drill::table(&unit_holes);
+
+        if ref_project.stackup.silkscreen_top
+            && let Some(layer_text) = render_legend_layer(&board, Layer::Top)?
+        {
+            put(&format!("steps/{step}/layers/sst/features"), layer_text);
+            put(
+                &format!("steps/{step}/layers/sst/attrlist"),
+                layer_attrlist("Legend,Top"),
+            );
+        }
+        if let Some(layer_text) = render_paste_layer(&board, Layer::Top)? {
+            put(&format!("steps/{step}/layers/spt/features"), layer_text);
+            put(
+                &format!("steps/{step}/layers/spt/attrlist"),
+                layer_attrlist("Paste,Top"),
+            );
+        }
+        if ref_project.stackup.mask_top {
+            put(
+                &format!("steps/{step}/layers/smt/features"),
+                render_mask_layer(&board, Layer::Top)?,
+            );
+            put(
+                &format!("steps/{step}/layers/smt/attrlist"),
+                layer_attrlist("Soldermask,Top"),
+            );
+        }
+
+        let mut eda_layer_names = Vec::new();
+        let mut net_feature_refs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        for (layer_idx, layer) in copper_layers.iter().enumerate() {
+            let name = copper_layer_name(ref_project, *layer);
+            eda_layer_names.push(name.clone());
+            let (feat_text, net_fids) = render_copper_layer(&board, *layer)?;
+            for (net_name, fid) in net_fids {
+                net_feature_refs
+                    .entry(net_name)
+                    .or_default()
+                    .push((layer_idx, fid));
+            }
+            put(&format!("steps/{step}/layers/{name}/features"), feat_text);
+            put(
+                &format!("steps/{step}/layers/{name}/attrlist"),
+                layer_attrlist(&artwork::copper_function(project, *layer)),
+            );
+        }
+
+        if ref_project.stackup.mask_bottom {
+            put(
+                &format!("steps/{step}/layers/smb/features"),
+                render_mask_layer(&board, Layer::Bottom)?,
+            );
+            put(
+                &format!("steps/{step}/layers/smb/attrlist"),
+                layer_attrlist("Soldermask,Bot"),
+            );
+        }
+        if let Some(layer_text) = render_paste_layer(&board, Layer::Bottom)? {
+            put(&format!("steps/{step}/layers/spb/features"), layer_text);
+            put(
+                &format!("steps/{step}/layers/spb/attrlist"),
+                layer_attrlist("Paste,Bot"),
+            );
+        }
+        if ref_project.stackup.silkscreen_bottom
+            && let Some(layer_text) = render_legend_layer(&board, Layer::Bottom)?
+        {
+            put(&format!("steps/{step}/layers/ssb/features"), layer_text);
+            put(
+                &format!("steps/{step}/layers/ssb/attrlist"),
+                layer_attrlist("Legend,Bot"),
+            );
+        }
+
+        if unit_holes.iter().any(|h| h.plated) {
+            any_pth = true;
+            put(
+                &format!("steps/{step}/layers/drill_pth/features"),
+                render_drill_layer(project, &unit_holes, true)?,
+            );
+            put(
+                &format!("steps/{step}/layers/drill_pth/tools"),
+                render_drill_tools(project, &unit_drill_table, true),
+            );
+            put(
+                &format!("steps/{step}/layers/drill_pth/attrlist"),
+                layer_attrlist("Plated,PTH"),
+            );
+        }
+        if unit_holes.iter().any(|h| !h.plated) {
+            any_npth = true;
+            put(
+                &format!("steps/{step}/layers/drill_npth/features"),
+                render_drill_layer(project, &unit_holes, false)?,
+            );
+            put(
+                &format!("steps/{step}/layers/drill_npth/tools"),
+                render_drill_tools(project, &unit_drill_table, false),
+            );
+            put(
+                &format!("steps/{step}/layers/drill_npth/attrlist"),
+                layer_attrlist("NonPlated,NPTH"),
+            );
+        }
+
+        let comp_data =
+            render_components_and_eda(project, &board, &eda_layer_names, &net_feature_refs)?;
+        if !comp_data.top_components.is_empty() {
+            any_top_comp = true;
+            put(
+                &format!("steps/{step}/layers/comp_+_top/components"),
+                comp_data.top_components,
+            );
+        }
+        if !comp_data.bot_components.is_empty() {
+            any_bot_comp = true;
+            put(
+                &format!("steps/{step}/layers/comp_+_bot/components"),
+                comp_data.bot_components,
+            );
+        }
+
+        put(&format!("steps/{step}/stephdr"), render_unit_stephdr());
+        put(
+            &format!("steps/{step}/profile"),
+            render_unit_profile(project)?,
+        );
+        put(&format!("steps/{step}/eda/data"), comp_data.eda_data);
+    }
+
+    if any_pth {
+        ensure_layer(MatrixLayerSpec::drill(
+            "drill_pth",
+            &first_copper,
+            &last_copper,
+        ));
+    }
+    if any_npth {
+        ensure_layer(MatrixLayerSpec::drill(
+            "drill_npth",
+            &first_copper,
+            &last_copper,
+        ));
+    }
+    let has_vscore = !resolved.vscores.is_empty();
+    if has_vscore {
+        ensure_layer(MatrixLayerSpec::board("ROUT", "vscore", "POSITIVE"));
+    }
+    let has_rout = !resolved.routed_slots.is_empty();
+    if has_rout {
+        ensure_layer(MatrixLayerSpec::board("ROUT", "rout", "POSITIVE"));
+    }
+    if any_top_comp {
+        ensure_layer(MatrixLayerSpec::board(
+            "COMPONENT",
+            "comp_+_top",
+            "POSITIVE",
+        ));
+    }
+    if any_bot_comp {
+        ensure_layer(MatrixLayerSpec::board(
+            "COMPONENT",
+            "comp_+_bot",
+            "POSITIVE",
+        ));
+    }
+
+    // Emit the `panel` step referencing each distinct board step via STEP-REPEAT!
+    step_names.push("panel".to_owned());
+    let mut stephdr = render_unit_stephdr();
+    for slot in &resolved.slots {
+        let cw_angle = (360 - (slot.rotation_deg % 360)) % 360;
+        let _ = writeln!(stephdr, "\nSTEP-REPEAT {{");
+        let _ = writeln!(stephdr, "    NAME={}", slot.step_name);
+        let _ = writeln!(stephdr, "    X={}", fmt_mm(slot.transform.translate[0]));
+        let _ = writeln!(stephdr, "    Y={}", fmt_mm(slot.transform.translate[1]));
+        let _ = writeln!(stephdr, "    DX=0.000000");
+        let _ = writeln!(stephdr, "    DY=0.000000");
+        let _ = writeln!(stephdr, "    NX=1");
+        let _ = writeln!(stephdr, "    NY=1");
+        let _ = writeln!(stephdr, "    ANGLE={}", fmt_mm(f64::from(cw_angle)));
+        let _ = writeln!(stephdr, "    MIRROR=NO");
+        let _ = writeln!(stephdr, "}}");
+    }
+    put("steps/panel/stephdr", stephdr);
+
+    // Panel perimeter profile
+    let b = resolved.panel_bounds;
+    let mut prof = String::from("UNITS=MM\nS P 0\n");
+    let _ = writeln!(prof, "OB {} {} I", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
+    prof.push_str("OE\nSE\n");
+    put("steps/panel/profile", prof);
+
+    if !resolved.tooling_holes.is_empty() || !resolved.mouse_bite_holes.is_empty() {
+        let mut panel_npth = Vec::new();
+        panel_npth.extend(resolved.tooling_holes.iter().cloned());
+        panel_npth.extend(resolved.mouse_bite_holes.iter().cloned());
+        let tbl = drill::table(&panel_npth);
+        put(
+            "steps/panel/layers/drill_npth/features",
+            render_drill_layer(ref_project, &panel_npth, false)?,
+        );
+        put(
+            "steps/panel/layers/drill_npth/tools",
+            render_drill_tools(ref_project, &tbl, false),
+        );
+        put(
+            "steps/panel/layers/drill_npth/attrlist",
+            layer_attrlist("NonPlated,NPTH,Panel"),
+        );
+    }
+
+    if has_vscore {
+        let mut w = FeatureWriter::new();
+        let sym = w.round_sym(panel::VSCORE_PEN_MM);
+        for line in &resolved.vscores {
+            w.line(line.from, line.to, sym, &[]);
+        }
+        put("steps/panel/layers/vscore/features", w.finish());
+        put(
+            "steps/panel/layers/vscore/attrlist",
+            layer_attrlist("VScore"),
+        );
+    }
+
+    if has_rout {
+        let mut w = FeatureWriter::new();
+        for slot in &resolved.routed_slots {
+            let sym = w.round_sym(slot.width_mm.max(0.1));
+            w.line(slot.from, slot.to, sym, &[]);
+        }
+        put("steps/panel/layers/rout/features", w.finish());
+        put(
+            "steps/panel/layers/rout/attrlist",
+            layer_attrlist("Routing"),
+        );
+    }
+
+    let top_fids: Vec<_> = resolved
+        .fiducials
+        .iter()
+        .filter(|f| f.side == Layer::Top)
+        .copied()
+        .collect();
+    let bot_fids: Vec<_> = resolved
+        .fiducials
+        .iter()
+        .filter(|f| f.side == Layer::Bottom)
+        .copied()
+        .collect();
+    if !top_fids.is_empty() {
+        put(
+            &format!("steps/panel/layers/{first_copper}/features"),
+            render_fiducial_copper(&top_fids),
+        );
+        if ref_project.stackup.mask_top {
+            put(
+                "steps/panel/layers/smt/features",
+                render_fiducial_mask(&top_fids),
+            );
+        }
+    }
+    if !bot_fids.is_empty() {
+        put(
+            &format!("steps/panel/layers/{last_copper}/features"),
+            render_fiducial_copper(&bot_fids),
+        );
+        if ref_project.stackup.mask_bottom {
+            put(
+                "steps/panel/layers/smb/features",
+                render_fiducial_mask(&bot_fids),
+            );
+        }
+    }
+
+    let step_refs: Vec<&str> = step_names.iter().map(String::as_str).collect();
+    put("matrix/matrix", render_matrix(&step_refs, &matrix_layers));
+
+    Ok(OdbTree { root, files })
+}
+
 // ---------------------------------------------------------------------------
 // Formatting & metadata helpers
 // ---------------------------------------------------------------------------
