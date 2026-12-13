@@ -97,11 +97,19 @@ impl Package<'_> {
 
     /// Sign the programs inside the app, then the app; check the result.
     fn sign_app(&self, app: &Path) -> Result<()> {
-        let programs = app.join("Contents/MacOS");
-        for (_, binary) in super::PROGRAMS {
-            sign(&self.signing, &programs.join(binary), true)?;
+        if self.signing.rcodesign_args(true).is_some() {
+            // `rcodesign sign --for-notarization` signs the bundle and every
+            // nested Mach-O binary in `Contents/MacOS/` recursively with the
+            // hardened runtime, Apple's RFC 3161 timestamp, and the Apple CA
+            // intermediate chain.
+            sign(&self.signing, app, true)?;
+        } else {
+            let programs = app.join("Contents/MacOS");
+            for (_, binary) in super::PROGRAMS {
+                sign(&self.signing, &programs.join(binary), true)?;
+            }
+            sign(&self.signing, app, true)?;
         }
-        sign(&self.signing, app, true)?;
         output(
             Command::new("codesign")
                 .args(["--verify", "--deep", "--strict", "--verbose=2"])
@@ -111,8 +119,12 @@ impl Package<'_> {
     }
 }
 
-/// `codesign` `path` as `signing` says (`runtime`: a program or the app).
+/// Sign `path` as `signing` says (`runtime`: a program or the app).
 fn sign(signing: &Signing, path: &Path, runtime: bool) -> Result<()> {
+    if let Some((bin, args)) = signing.rcodesign_args(runtime) {
+        output(Command::new(bin).args(args).arg(path))?;
+        return Ok(());
+    }
     output(
         Command::new("codesign")
             .args(signing.codesign_args(runtime))

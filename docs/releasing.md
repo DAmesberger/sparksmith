@@ -46,13 +46,12 @@ Builds made before the key was set keep updating with the SHA-256 check alone. I
 
 ## macOS: Developer ID and notarization
 
-The macOS package is signed with a Developer ID and notarized by Apple, so it opens without a warning and Gatekeeper accepts it offline ([packages](packages.md)). The packages workflow does this on the self-hosted Mac (`mac-build`) when its **signed** choice is ticked. It reads six repository secrets, makes a keychain of the job's own from them, and deletes that keychain at the end of the job, however the job ended. When signing is asked for and any secret is missing, the job fails and names the missing secrets.
+The macOS package is signed with a Developer ID and notarized by Apple, so it opens without a warning and Gatekeeper accepts it offline ([packages](packages.md)). The packages workflow does this on the self-hosted Mac (`mac-build`) when its **signed** choice is ticked. It reads five repository secrets, writes them into a job-scoped `0700` directory, signs headlessly with pinned `rcodesign` (`apple-codesign` 0.29.0) directly from the `.p12`, notarizes via `xcrun notarytool`, and deletes the directory at the end of the job, however the job ended. When signing is asked for and any secret is missing, the job fails and names the missing secrets.
 
 | Secret | What it holds |
 | --- | --- |
 | `MAC_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, as a `.p12`, base64-encoded |
 | `MAC_CERTIFICATE_PASSWORD` | The password the `.p12` was exported with |
-| `MAC_KEYCHAIN_PASSWORD` | Any long random text: it locks the job's own keychain |
 | `APPSTORE_API_KEY_P8` | The App Store Connect API key file (`AuthKey_<KEYID>.p8`), as it is |
 | `APPSTORE_API_KEY_ID` | That key's ID |
 | `APPSTORE_API_ISSUER_ID` | The issuer ID shown above the keys |
@@ -67,7 +66,6 @@ To set them up (owner, once; the certificate and the key never leave the owner's
    ```sh
    base64 -i DeveloperIDApplication.p12 | gh secret set MAC_CERTIFICATE_P12 -R DAmesberger/sparksmith
    gh secret set MAC_CERTIFICATE_PASSWORD -R DAmesberger/sparksmith
-   openssl rand -base64 32 | gh secret set MAC_KEYCHAIN_PASSWORD -R DAmesberger/sparksmith
    gh secret set APPSTORE_API_KEY_P8 -R DAmesberger/sparksmith < AuthKey_KEYID.p8
    gh secret set APPSTORE_API_KEY_ID -R DAmesberger/sparksmith
    gh secret set APPSTORE_API_ISSUER_ID -R DAmesberger/sparksmith
@@ -78,15 +76,8 @@ To set them up (owner, once; the certificate and the key never leave the owner's
 
 ### Self-hosted macOS runner (`mac-build` / `zeus`)
 
-`packaging/macos-keychain.sh` builds an ephemeral keychain in `~/Library/Keychains/`, imports the `.p12` and Apple's Developer ID G2 intermediate, unlocks it, runs a 2-second preflight `codesign` check before building, and restores the keychain search list and default keychain on exit.
+`packaging/macos-keychain.sh` stages the `.p12`, its password file, and `AuthKey.p8` in a job-scoped `0700` directory (`$RUNNER_TEMP/signing-<run>-<attempt>`), locates `rcodesign` in `PATH` or downloads the SHA-256-verified `apple-codesign` `0.29.0` release binary, runs a 2-second preflight sign + Apple RFC 3161 timestamp + native `codesign --verify` check before building, and deletes the directory on exit (`if: always()`).
 
-On macOS, `codesign` talks to `securityd` and `trustd` through the process's Mach security audit session. If the self-hosted GitHub Actions runner service runs without `<key>SessionCreate</key><true/>`, `security find-identity -v` reports `0 valid identities found` and `codesign` fails with `errSecInternalComponent` even though the certificate is valid. Ensure the runner's `launchd` service enables `SessionCreate`:
-
-- **nix-darwin:** set `serviceConfig.SessionCreate = true;` on the runner's `launchd` service and run `sudo darwin-rebuild switch`.
-- **LaunchAgent / LaunchDaemon plist:**
-  ```sh
-  sudo plutil -replace SessionCreate -bool true /Library/LaunchDaemons/org.nixos.github-runner-*.plist && sudo launchctl kickstart -k system/org.nixos.github-runner-*
-  ```
-  (Or for a user LaunchAgent under `~/Library/LaunchAgents/`: `plutil -replace SessionCreate -bool true ~/Library/LaunchAgents/actions.runner.*.plist && launchctl kickstart -k gui/$(id -u)/actions.runner.*`.)
+Because `rcodesign` signs directly from the `.p12` in memory (including automatically embedding Apple's Developer ID G2 intermediate chain) and `xcrun notarytool` authenticates with `AuthKey.p8`, CI never touches macOS Keychain or `securityd`: **no GUI login session, no `MAC_KEYCHAIN_PASSWORD`, and no `launchd` `SessionCreate` configuration are required** on a headless `nix-darwin` `LaunchDaemon` runner such as `zeus`. Local Mac builds with a Keychain identity (`SPARKSMITH_MAC_IDENTITY`, optionally `SPARKSMITH_MAC_KEYCHAIN`) and ad-hoc builds still use Apple's `codesign` directly.
 
 A Developer ID certificate is valid for five years. Before it expires, create a new one (steps 2, 3 and 5). Packages signed and stapled before it expired keep opening. If the `.p12` or the API key leaks, revoke it at once on developer.apple.com (certificate) or App Store Connect (key), create a new one and set its secrets again.

@@ -104,9 +104,9 @@ jobs:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
-      # A keychain of this job's own, made from the secrets and removed at the
-      # end however the job ends (the last step). Never the login keychain:
-      # the self-hosted runner has no login session.
+      # Ephemeral chmod-700 signing directory for headless `rcodesign` signing
+      # from the `.p12` (no Keychain, no `securityd`, no GUI login session),
+      # removed at the end however the job ends (the last step).
       - name: Make the signing keychain
         env:
           MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
@@ -149,8 +149,8 @@ jobs:
           name: notarization-log-macos
           path: packages/notarization-log.json
           if-no-files-found: ignore
-      # However the job ended: the keychain, the certificate and the API key
-      # leave the machine, and the keychain search list is as it was.
+      # However the job ended: the ephemeral signing directory, `.p12`,
+      # password file, and API key leave the machine.
       - name: Remove the signing keychain
         if: always()
         run: bash packaging/macos-keychain.sh cleanup

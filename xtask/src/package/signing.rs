@@ -1,6 +1,7 @@
 //! How the macOS package is signed, read from the environment: a Developer ID
-//! identity (the release workflow imports it into a keychain of its own) and
-//! App Store Connect API credentials for notarization. Without an identity
+//! identity (either a `.p12` certificate signed headlessly via `rcodesign` in
+//! CI, or an identity in a macOS Keychain for local builds) and App Store
+//! Connect API credentials for notarization. Without an identity
 //! the package is signed ad hoc, as every arm64 program must be, so a local
 //! build needs nothing. `SPARKSMITH_MAC_SIGNING=required` (the release
 //! workflow's setting) refuses a build that lacks any of them, naming what is
@@ -18,7 +19,8 @@
 //! checked on every machine, the commands run only on a Mac.
 use crate::Result;
 
-/// The identity `codesign` signs with: a Developer ID, or ad hoc.
+/// The identity we sign with: ad hoc, a macOS Keychain Developer ID, or a
+/// `.p12` file signed headlessly via `rcodesign` (no Keychain / `securityd`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Identity {
     AdHoc,
@@ -27,6 +29,12 @@ pub(super) enum Identity {
     DeveloperId {
         name: String,
         keychain: Option<String>,
+    },
+    /// A `.p12` certificate + password file signed directly with `rcodesign`.
+    P12File {
+        rcodesign: String,
+        p12_file: String,
+        password_file: String,
     },
 }
 
@@ -48,10 +56,15 @@ pub(super) struct Signing {
 
 pub(super) const IDENTITY: &str = "SPARKSMITH_MAC_IDENTITY";
 pub(super) const KEYCHAIN: &str = "SPARKSMITH_MAC_KEYCHAIN";
+pub(super) const P12_FILE: &str = "SPARKSMITH_MAC_P12";
+pub(super) const P12_PASSWORD_FILE: &str = "SPARKSMITH_MAC_P12_PASSWORD_FILE";
+pub(super) const RCODESIGN: &str = "SPARKSMITH_MAC_RCODESIGN";
 pub(super) const NOTARY_KEY: &str = "SPARKSMITH_NOTARY_KEY";
 pub(super) const NOTARY_KEY_ID: &str = "SPARKSMITH_NOTARY_KEY_ID";
 pub(super) const NOTARY_ISSUER: &str = "SPARKSMITH_NOTARY_ISSUER";
 pub(super) const REQUIRED: &str = "SPARKSMITH_MAC_SIGNING";
+
+const APPLE_TIMESTAMP_URL: &str = "http://timestamp.apple.com/ts01";
 
 impl Signing {
     /// The signing `var` (the environment) asks for. An empty value counts as
@@ -67,13 +80,40 @@ impl Signing {
                 );
             }
         };
+        let p12 = match (get(P12_FILE), get(P12_PASSWORD_FILE)) {
+            (Some(p12_file), Some(password_file)) => Some(Identity::P12File {
+                rcodesign: get(RCODESIGN).unwrap_or_else(|| "rcodesign".to_owned()),
+                p12_file,
+                password_file,
+            }),
+            (Some(_), None) => {
+                return Err(format!(
+                    "{P12_FILE} and {P12_PASSWORD_FILE} must be set together; \
+                     {P12_PASSWORD_FILE} is missing"
+                )
+                .into());
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{P12_FILE} and {P12_PASSWORD_FILE} must be set together; \
+                     {P12_FILE} is missing"
+                )
+                .into());
+            }
+            (None, None) => None,
+        };
+        let has_identity = p12.is_some() || get(IDENTITY).is_some();
         let notary_parts = [NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER].map(|name| (name, get(name)));
-        let missing: Vec<&str> = [(IDENTITY, get(IDENTITY))]
-            .iter()
-            .chain(notary_parts.iter())
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| *name)
-            .collect();
+        let mut missing: Vec<&str> = Vec::new();
+        if !has_identity {
+            missing.push(IDENTITY);
+        }
+        missing.extend(
+            notary_parts
+                .iter()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| *name),
+        );
         if required && !missing.is_empty() {
             return Err(format!(
                 "{REQUIRED}=required, but {} {} not set: the package would not be signed with \
@@ -91,33 +131,49 @@ impl Signing {
             }),
             [(_, None), (_, None), (_, None)] => None,
             _ => {
+                let missing_notary: Vec<&str> = notary_parts
+                    .iter()
+                    .filter(|(_, value)| value.is_none())
+                    .map(|(name, _)| *name)
+                    .collect();
                 return Err(format!(
                     "notarization needs {NOTARY_KEY}, {NOTARY_KEY_ID} and {NOTARY_ISSUER} \
                      together; {} {} missing",
-                    missing.join(", "),
-                    if missing.len() == 1 { "is" } else { "are" }
+                    missing_notary.join(", "),
+                    if missing_notary.len() == 1 {
+                        "is"
+                    } else {
+                        "are"
+                    }
                 )
                 .into());
             }
         };
-        let identity = match get(IDENTITY) {
-            Some(name) => Identity::DeveloperId {
-                name,
-                keychain: get(KEYCHAIN),
-            },
-            None if notary.is_some() => {
-                return Err(
-                    format!("notarization needs a Developer ID: {IDENTITY} is not set").into(),
-                );
+        let identity = if let Some(p12) = p12 {
+            p12
+        } else {
+            match get(IDENTITY) {
+                Some(name) => Identity::DeveloperId {
+                    name,
+                    keychain: get(KEYCHAIN),
+                },
+                None if notary.is_some() => {
+                    return Err(format!(
+                        "notarization needs a Developer ID: {IDENTITY} (or {P12_FILE} and \
+                         {P12_PASSWORD_FILE}) is not set"
+                    )
+                    .into());
+                }
+                None => Identity::AdHoc,
             }
-            None => Identity::AdHoc,
         };
         Ok(Self { identity, notary })
     }
 
     /// `codesign`'s arguments before the path: Developer ID with the hardened
     /// runtime and a secure timestamp (`runtime`: a program or the app; a disk
-    /// image has no runtime), or ad hoc.
+    /// image has no runtime), or ad hoc. Empty when signing uses `rcodesign`
+    /// ([`Self::rcodesign_args`]).
     pub(super) fn codesign_args(&self, runtime: bool) -> Vec<String> {
         let mut args = vec!["--force".to_owned()];
         match &self.identity {
@@ -132,13 +188,54 @@ impl Signing {
                 }
                 args.extend(["--sign".to_owned(), name.clone()]);
             }
+            Identity::P12File { .. } => return Vec::new(),
         }
         args
     }
 
+    /// `rcodesign` binary and arguments before the path when signing directly
+    /// from a `.p12` file without macOS Keychain / `securityd`.
+    ///
+    /// When `runtime` is true (a Mach-O program or `.app` bundle), enables the
+    /// hardened runtime on the target and all nested Mach-O binaries
+    /// (`--code-signature-flags runtime --for-notarization`) with Apple's
+    /// RFC 3161 timestamp server. When `runtime` is false (a `.dmg` disk
+    /// image), signs with the Developer ID certificate and Apple's timestamp
+    /// server without hardened runtime flags.
+    pub(super) fn rcodesign_args(&self, runtime: bool) -> Option<(String, Vec<String>)> {
+        let Identity::P12File {
+            rcodesign,
+            p12_file,
+            password_file,
+        } = &self.identity
+        else {
+            return None;
+        };
+        let mut args = vec![
+            "sign".to_owned(),
+            "--p12-file".to_owned(),
+            p12_file.clone(),
+            "--p12-password-file".to_owned(),
+            password_file.clone(),
+            "--timestamp-url".to_owned(),
+            APPLE_TIMESTAMP_URL.to_owned(),
+        ];
+        if runtime {
+            args.extend([
+                "--code-signature-flags".to_owned(),
+                "runtime".to_owned(),
+                "--for-notarization".to_owned(),
+            ]);
+        }
+        Some((rcodesign.clone(), args))
+    }
+
     /// Whether the package is signed with a Developer ID.
     pub(super) fn developer_id(&self) -> bool {
-        matches!(self.identity, Identity::DeveloperId { .. })
+        matches!(
+            self.identity,
+            Identity::DeveloperId { .. } | Identity::P12File { .. }
+        )
     }
 }
 
@@ -349,5 +446,127 @@ mod tests {
 
         let plain = diagnose_codesign_error("no identity found");
         assert_eq!(plain, "no identity found");
+    }
+
+    const ALL_P12: [(&str, &str); 6] = [
+        (P12_FILE, "/tmp/signing/certificate.p12"),
+        (P12_PASSWORD_FILE, "/tmp/signing/p12-password"),
+        (RCODESIGN, "/tmp/signing/bin/rcodesign"),
+        (NOTARY_KEY, "/tmp/signing/AuthKey.p8"),
+        (NOTARY_KEY_ID, "KEYID12345"),
+        (NOTARY_ISSUER, "00000000-0000-0000-0000-000000000000"),
+    ];
+
+    /// Headless `.p12` signing via `rcodesign`: custom binary path, hardened
+    /// runtime + `--for-notarization` for binaries/bundles, timestamp-only for
+    /// disk images, and notarization.
+    #[test]
+    fn p12_file_signs_with_rcodesign_and_notarizes() -> Result<()> {
+        let mut required = ALL_P12.to_vec();
+        required.push((REQUIRED, "required"));
+        let signing = Signing::from(env(&required))?;
+        assert!(signing.developer_id());
+        assert!(signing.notary.is_some());
+        assert_eq!(
+            signing.identity,
+            Identity::P12File {
+                rcodesign: "/tmp/signing/bin/rcodesign".to_owned(),
+                p12_file: "/tmp/signing/certificate.p12".to_owned(),
+                password_file: "/tmp/signing/p12-password".to_owned(),
+            }
+        );
+
+        let (bin, runtime_args) = signing.rcodesign_args(true).ok_or("rcodesign args")?;
+        assert_eq!(bin, "/tmp/signing/bin/rcodesign");
+        assert_eq!(
+            runtime_args,
+            [
+                "sign",
+                "--p12-file",
+                "/tmp/signing/certificate.p12",
+                "--p12-password-file",
+                "/tmp/signing/p12-password",
+                "--timestamp-url",
+                "http://timestamp.apple.com/ts01",
+                "--code-signature-flags",
+                "runtime",
+                "--for-notarization",
+            ]
+        );
+
+        let (bin, dmg_args) = signing.rcodesign_args(false).ok_or("rcodesign dmg args")?;
+        assert_eq!(bin, "/tmp/signing/bin/rcodesign");
+        assert_eq!(
+            dmg_args,
+            [
+                "sign",
+                "--p12-file",
+                "/tmp/signing/certificate.p12",
+                "--p12-password-file",
+                "/tmp/signing/p12-password",
+                "--timestamp-url",
+                "http://timestamp.apple.com/ts01",
+            ]
+        );
+        assert!(!dmg_args.contains(&"runtime".to_owned()));
+        assert!(!dmg_args.contains(&"--for-notarization".to_owned()));
+        Ok(())
+    }
+
+    /// Default `rcodesign` binary name when `SPARKSMITH_MAC_RCODESIGN` is unset,
+    /// and `rcodesign_args` returns `None` for AdHoc and Keychain DeveloperId.
+    #[test]
+    fn p12_file_defaults_rcodesign_binary_and_non_p12_returns_none() -> Result<()> {
+        let signing = Signing::from(env(&ALL_P12[..2]))?;
+        assert!(signing.developer_id());
+        assert_eq!(signing.notary, None);
+        let (bin, _) = signing.rcodesign_args(true).ok_or("rcodesign args")?;
+        assert_eq!(bin, "rcodesign");
+
+        assert_eq!(Signing::from(env(&[]))?.rcodesign_args(true), None);
+        assert_eq!(Signing::from(env(&ALL))?.rcodesign_args(true), None);
+        Ok(())
+    }
+
+    /// Setting only one of `SPARKSMITH_MAC_P12` or `SPARKSMITH_MAC_P12_PASSWORD_FILE`
+    /// is refused with an error naming both variables.
+    #[test]
+    fn half_p12_pair_is_refused() -> Result<()> {
+        let err_missing_pw = Signing::from(env(&[(P12_FILE, "/tmp/cert.p12")]))
+            .err()
+            .ok_or("refused")?
+            .to_string();
+        assert!(
+            err_missing_pw.contains(P12_FILE) && err_missing_pw.contains(P12_PASSWORD_FILE),
+            "{err_missing_pw}"
+        );
+
+        let err_missing_p12 = Signing::from(env(&[(P12_PASSWORD_FILE, "/tmp/pw")]))
+            .err()
+            .ok_or("refused")?
+            .to_string();
+        assert!(
+            err_missing_p12.contains(P12_FILE) && err_missing_p12.contains(P12_PASSWORD_FILE),
+            "{err_missing_p12}"
+        );
+        Ok(())
+    }
+
+    /// `SPARKSMITH_MAC_SIGNING=required` with `P12File` still enforces notary vars
+    /// and does not falsely complain about `SPARKSMITH_MAC_IDENTITY`.
+    #[test]
+    fn p12_required_still_enforces_notary() -> Result<()> {
+        let mut without_issuer = ALL_P12.to_vec();
+        without_issuer.retain(|(k, _)| *k != NOTARY_ISSUER);
+        without_issuer.push((REQUIRED, "required"));
+        let said = Signing::from(env(&without_issuer))
+            .err()
+            .ok_or("refused")?
+            .to_string();
+        assert!(
+            said.contains(NOTARY_ISSUER) && !said.contains(IDENTITY),
+            "{said}"
+        );
+        Ok(())
     }
 }
