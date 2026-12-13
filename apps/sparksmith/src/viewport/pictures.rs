@@ -229,9 +229,12 @@ impl Gpu {
                     continue;
                 }
                 "studio" => {
-                    if let Some(preset) = StudioPreset::from_slug(raw_value)
-                        .or_else(|| raw_value.parse::<u32>().ok().and_then(StudioPreset::from_id))
-                    {
+                    if let Some(preset) = StudioPreset::from_slug(raw_value).or_else(|| {
+                        raw_value
+                            .parse::<u32>()
+                            .ok()
+                            .and_then(StudioPreset::from_id)
+                    }) {
                         frame.product_look.studio = preset;
                     }
                     continue;

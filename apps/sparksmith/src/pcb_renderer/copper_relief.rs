@@ -419,8 +419,10 @@ mod tests {
         assert!(map.width <= MAX_RELIEF_DIM && map.height <= MAX_RELIEF_DIM);
 
         let sample = |x_mm: f32, y_mm: f32| -> (u8, u8) {
-            let u = ((x_mm - map.bounds_mm[0]) / (map.bounds_mm[2] - map.bounds_mm[0])).clamp(0.0, 1.0);
-            let v = ((y_mm - map.bounds_mm[1]) / (map.bounds_mm[3] - map.bounds_mm[1])).clamp(0.0, 1.0);
+            let u =
+                ((x_mm - map.bounds_mm[0]) / (map.bounds_mm[2] - map.bounds_mm[0])).clamp(0.0, 1.0);
+            let v =
+                ((y_mm - map.bounds_mm[1]) / (map.bounds_mm[3] - map.bounds_mm[1])).clamp(0.0, 1.0);
             let ix = ((u * (map.width - 1) as f32).round() as usize).min(map.width as usize - 1);
             let iy = ((v * (map.height - 1) as f32).round() as usize).min(map.height as usize - 1);
             let idx = (iy * map.width as usize + ix) * 2;
@@ -429,7 +431,10 @@ mod tests {
 
         // Inside top trace: high R, zero G.
         let (r_in, g_in) = sample(10.0, 10.0);
-        assert!(r_in > 240 && g_in == 0, "inside top trace: r={r_in}, g={g_in}");
+        assert!(
+            r_in > 240 && g_in == 0,
+            "inside top trace: r={r_in}, g={g_in}"
+        );
 
         // Far outside both traces: zero R and G.
         let (r_out, g_out) = sample(18.0, 18.0);
@@ -444,7 +449,10 @@ mod tests {
 
         // Inside bottom trace: zero R, high G.
         let (r_bot, g_bot) = sample(4.0, 4.0);
-        assert!(r_bot == 0 && g_bot > 240, "inside bottom trace: r={r_bot}, g={g_bot}");
+        assert!(
+            r_bot == 0 && g_bot > 240,
+            "inside bottom trace: r={r_bot}, g={g_bot}"
+        );
         Ok(())
     }
 }

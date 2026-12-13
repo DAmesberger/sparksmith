@@ -811,8 +811,12 @@ fn make_surface_maps_gpu(
         &disabled_hm.uniform_bytes(),
         wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     );
-    let (heatmap_texture, heatmap_view) =
-        make_2d_texture(device, "pcb_pdn_heatmap", [1, 1], wgpu::TextureFormat::Rgba8Unorm);
+    let (heatmap_texture, heatmap_view) = make_2d_texture(
+        device,
+        "pcb_pdn_heatmap",
+        [1, 1],
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &heatmap_texture,
@@ -1863,7 +1867,9 @@ impl PcbRenderer {
                     }
                     uploaded_placements += m.instances.len() as u64;
                     let shadow_instances = (m.look == InstanceLook::Opaque)
-                        .then(|| upload_verts(device, "pcb_shadow_inst", &m.instances, INSTANCE_SIZE))
+                        .then(|| {
+                            upload_verts(device, "pcb_shadow_inst", &m.instances, INSTANCE_SIZE)
+                        })
                         .flatten();
                     InstancedGpu {
                         mesh_key: m.key,
@@ -2215,12 +2221,8 @@ impl PcbRenderer {
         queue.write_buffer(&self.highlight.uniform, 0, &u_bytes);
         queue.write_buffer(&self.preview.uniform, 0, &u_bytes);
 
-        let post_bytes = build_post_uniform_bytes(
-            self.linear_target,
-            pf.tonemap,
-            pf.backdrop,
-            ss_px,
-        );
+        let post_bytes =
+            build_post_uniform_bytes(self.linear_target, pf.tonemap, pf.backdrop, ss_px);
         queue.write_buffer(&self.post_uniform, 0, &post_bytes);
 
         self.ensure_studio_bind(device, pf.product_look.sanitized().studio);
@@ -2884,8 +2886,16 @@ fn build_shadow_vp(bounds: &Aabb3, key_dir: [f32; 3], shadow_size: u32) -> ([[f3
     let center = [c.x, c.y, c.z];
     let diag = bounds.diagonal().max(4.0);
     let margin = (diag * 0.16).clamp(3.0, 24.0);
-    let lo = [bounds.min.x - margin, bounds.min.y - margin, bounds.min.z - 2.0];
-    let hi = [bounds.max.x + margin, bounds.max.y + margin, bounds.max.z + 2.0];
+    let lo = [
+        bounds.min.x - margin,
+        bounds.min.y - margin,
+        bounds.min.z - 2.0,
+    ];
+    let hi = [
+        bounds.max.x + margin,
+        bounds.max.y + margin,
+        bounds.max.z + 2.0,
+    ];
 
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -2930,9 +2940,24 @@ fn build_shadow_vp(bounds: &Aabb3, key_dir: [f32; 3], shadow_size: u32) -> ([[f3
 
     // Column-major 4x4 matrix.
     let vp = [
-        [(right[0] * sx) as f32, (up[0] * sy) as f32, (forward[0] * sz) as f32, 0.0],
-        [(right[1] * sx) as f32, (up[1] * sy) as f32, (forward[1] * sz) as f32, 0.0],
-        [(right[2] * sx) as f32, (up[2] * sy) as f32, (forward[2] * sz) as f32, 0.0],
+        [
+            (right[0] * sx) as f32,
+            (up[0] * sy) as f32,
+            (forward[0] * sz) as f32,
+            0.0,
+        ],
+        [
+            (right[1] * sx) as f32,
+            (up[1] * sy) as f32,
+            (forward[1] * sz) as f32,
+            0.0,
+        ],
+        [
+            (right[2] * sx) as f32,
+            (up[2] * sy) as f32,
+            (forward[2] * sz) as f32,
+            0.0,
+        ],
         [tx as f32, ty as f32, tz as f32, 1.0],
     ];
     let texel_mm = ((2.0 * half) / f64::from(shadow_size.max(1))) as f32;
@@ -3121,14 +3146,14 @@ fn build_uniform_bytes(
         shadow_light_size,
     ]);
     push4(look);
-    push4([
-        units_per_mm,
-        pf.backdrop.id() as f32,
-        floor_z,
-        board_diag,
-    ]);
+    push4([units_per_mm, pf.backdrop.id() as f32, floor_z, board_diag]);
     push4([room[0], room[1], room[2], room[3]]);
-    push4([board_half[0], board_half[1], board_center[0], board_center[1]]);
+    push4([
+        board_half[0],
+        board_half[1],
+        board_center[0],
+        board_center[1],
+    ]);
     push4([
         pf.shadow_key_dir[0],
         pf.shadow_key_dir[1],
@@ -3190,9 +3215,8 @@ mod tests {
                 if (k & 4) == 0 { -0.1 } else { 5.0 },
                 1.0_f32,
             ];
-            let clip: [f32; 4] = std::array::from_fn(|row| {
-                (0..4).map(|col| vp[col][row] * p[col]).sum()
-            });
+            let clip: [f32; 4] =
+                std::array::from_fn(|row| (0..4).map(|col| vp[col][row] * p[col]).sum());
             assert!(
                 (-1.0..=1.0).contains(&clip[0])
                     && (-1.0..=1.0).contains(&clip[1])

@@ -249,9 +249,15 @@ impl Viewport {
         // Bodies come meshed (no GPU plan evaluation); GPU errors no scope
         // catches are logged by the viewport.
         solidcraft_viewport_egui::install(rs, scene, window, false, false, |_| {});
-        rs.renderer.write().callback_resources.insert(
-            PcbRenderer::new_for_adapter(&rs.adapter, &rs.device, &rs.queue, rs.target_format),
-        );
+        rs.renderer
+            .write()
+            .callback_resources
+            .insert(PcbRenderer::new_for_adapter(
+                &rs.adapter,
+                &rs.device,
+                &rs.queue,
+                rs.target_format,
+            ));
         let prefs = load_viewport_3d_prefs();
         Self::bake_studio(rs, ctx, prefs.studio_preset);
         let mut viewport = Self::detached();
@@ -1457,7 +1463,10 @@ fn load_viewport_3d_prefs_at(path: &std::path::Path) -> Viewport3dPrefs {
     }
 }
 
-fn save_viewport_3d_prefs_at(path: &std::path::Path, prefs: Viewport3dPrefs) -> std::io::Result<()> {
+fn save_viewport_3d_prefs_at(
+    path: &std::path::Path,
+    prefs: Viewport3dPrefs,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -2933,11 +2942,10 @@ mod top_view_tests {
     }
 
     #[test]
-    fn studio_prefs_roundtrip_and_invalid_json_falls_back_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "sparksmith-vp3d-prefs-{}",
-            std::process::id()
-        ));
+    fn studio_prefs_roundtrip_and_invalid_json_falls_back_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("sparksmith-vp3d-prefs-{}", std::process::id()));
         let path = dir.join("viewport-3d.json");
         let _ = std::fs::remove_dir_all(&dir);
 

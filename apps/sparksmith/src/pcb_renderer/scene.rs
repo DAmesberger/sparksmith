@@ -62,10 +62,7 @@ impl PcbMaterial {
         let [r, g, b] = mat.base_color;
         let is_metal = mat.metallic > 0.5;
         let is_gold = is_metal && r > 0.85 && g > 0.60 && b < 0.45;
-        let is_neutral_metal = is_metal
-            && (r - g).abs() < 0.14
-            && (g - b).abs() < 0.14
-            && r > 0.42;
+        let is_neutral_metal = is_metal && (r - g).abs() < 0.14 && (g - b).abs() < 0.14 && r > 0.42;
 
         match kind {
             BodyKind::MaskTop | BodyKind::MaskBottom | BodyKind::MaskCap => {

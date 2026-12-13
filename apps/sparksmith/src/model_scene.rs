@@ -1068,7 +1068,13 @@ fn ordered_with_mode(geometry: &[Geometry], slabs_instanced: bool) -> Vec<(ViewL
     // A stable sort keeps model order inside each `(ViewLayer, is_mask_cap, ChunkKey)`.
     // Ordering `MaskCap` after flat `MaskTop`/`MaskBottom` matches the `pcb_stream` -> `pcb_inst`
     // draw order when via tent domes are drawn instanced.
-    out.sort_by_key(|(layer, g)| (*layer, g.kind == BodyKind::MaskCap, ChunkKey::of_geometry(g)));
+    out.sort_by_key(|(layer, g)| {
+        (
+            *layer,
+            g.kind == BodyKind::MaskCap,
+            ChunkKey::of_geometry(g),
+        )
+    });
     out
 }
 

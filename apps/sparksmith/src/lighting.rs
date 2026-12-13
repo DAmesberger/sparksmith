@@ -81,7 +81,10 @@ impl StudioBackdrop {
 
     /// Whether the 3D shadow-receiving infinite studio floor plane is drawn.
     pub fn has_studio_floor(self) -> bool {
-        matches!(self, StudioBackdrop::StudioLight | StudioBackdrop::StudioDark)
+        matches!(
+            self,
+            StudioBackdrop::StudioLight | StudioBackdrop::StudioDark
+        )
     }
 }
 

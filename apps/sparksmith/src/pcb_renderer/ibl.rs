@@ -941,7 +941,13 @@ mod tests {
         assert_eq!(env.base_size(), 256);
         assert_eq!(env.mip_count(), 7);
         assert!(env.irradiance[0].iter().all(|v| v.is_finite() && *v > 0.0));
-        assert_eq!(StudioPreset::from_id(StudioPreset::MacroTent.id()), Some(StudioPreset::MacroTent));
-        assert_eq!(StudioPreset::from_slug("macro_tent"), Some(StudioPreset::MacroTent));
+        assert_eq!(
+            StudioPreset::from_id(StudioPreset::MacroTent.id()),
+            Some(StudioPreset::MacroTent)
+        );
+        assert_eq!(
+            StudioPreset::from_slug("macro_tent"),
+            Some(StudioPreset::MacroTent)
+        );
     }
 }
