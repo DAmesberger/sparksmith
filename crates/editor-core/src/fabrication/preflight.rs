@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Waive or restore pre-flight findings. Each is one undo step; a command
 /// that changes nothing is not.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum FabricationCommand {

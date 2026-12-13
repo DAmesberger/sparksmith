@@ -188,11 +188,40 @@ pub fn check_panel(input: &PanelCheckInput) -> PanelCheckReport {
     let mut findings = Vec::new();
     check_panel_dimensions(input, &mut findings);
     check_slot_overlaps(input, &mut findings);
+    check_vscore_board_intersections(input, &mut findings);
     check_vscore_copper_clearance(input, &mut findings);
     check_tab_web_integrity(input, &mut findings);
     check_tooling_fiducial_clearance(input, &mut findings);
     check_overhang_collisions(input, &mut findings);
     PanelCheckReport { findings }
+}
+
+/// Verify no V-score cut line passes through the interior of any unit board
+/// slot (crucial for staggered / heterogeneous mixed-board panels).
+pub fn check_vscore_board_intersections(input: &PanelCheckInput, out: &mut Vec<PanelFinding>) {
+    const INTERIOR_EPS_MM: f64 = 0.05;
+    for vs in &input.vscores {
+        for slot in &input.slots {
+            let b = slot.outline;
+            if b.width() <= 2.0 * INTERIOR_EPS_MM || b.height() <= 2.0 * INTERIOR_EPS_MM {
+                continue;
+            }
+            let shrunk = Box2 {
+                min: [b.min[0] + INTERIOR_EPS_MM, b.min[1] + INTERIOR_EPS_MM],
+                max: [b.max[0] - INTERIOR_EPS_MM, b.max[1] - INTERIOR_EPS_MM],
+            };
+            if segment_intersects_box(vs.from, vs.to, shrunk) {
+                out.push(PanelFinding {
+                    code: "panel.vscore_cuts_board",
+                    message: format!(
+                        "V-score line ({:.2}, {:.2})–({:.2}, {:.2}) mm cuts through unit board {}",
+                        vs.from[0], vs.from[1], vs.to[0], vs.to[1], slot.label
+                    ),
+                    at: Some([(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5]),
+                });
+            }
+        }
+    }
 }
 
 fn check_panel_dimensions(input: &PanelCheckInput, out: &mut Vec<PanelFinding>) {
@@ -554,4 +583,58 @@ fn segment_intersects_box(a: Point, b: Point, box2: Box2) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscore_cutting_staggered_mixed_board_interior_is_flagged() {
+        let input = PanelCheckInput {
+            panel_bounds: Box2 {
+                min: [0.0, 0.0],
+                max: [100.0, 80.0],
+            },
+            rails_mm: [5.0, 5.0, 0.0, 0.0],
+            slots: vec![
+                PanelSlotBox {
+                    slot_index: 0,
+                    label: "MAIN".into(),
+                    outline: Box2 {
+                        min: [0.0, 5.0],
+                        max: [60.0, 45.0],
+                    },
+                },
+                PanelSlotBox {
+                    slot_index: 1,
+                    label: "UI".into(),
+                    outline: Box2 {
+                        min: [0.0, 47.0],
+                        max: [40.0, 75.0],
+                    },
+                },
+            ],
+            copper_boxes: Vec::new(),
+            // Vertical V-score at x=40 mm cuts straight through MAIN (0..60)!
+            vscores: vec![VScoreSegment {
+                from: [40.0, 0.0],
+                to: [40.0, 80.0],
+            }],
+            mouse_bite: None,
+            tooling_holes: Vec::new(),
+            fiducials: Vec::new(),
+            overhangs: Vec::new(),
+            config: PanelRuleConfig::default(),
+        };
+        let report = check_panel(&input);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "panel.vscore_cuts_board" && f.message.contains("MAIN")),
+            "expected panel.vscore_cuts_board on MAIN, got {:?}",
+            report.findings
+        );
+    }
 }

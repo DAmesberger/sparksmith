@@ -332,33 +332,58 @@ impl ResolvedPanel {
             PanelLayout::Mixed { slots: spec_slots } => {
                 let mut lo = [f64::INFINITY, f64::INFINITY];
                 let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY];
-                for (idx, s) in spec_slots.iter().enumerate() {
-                    let origin = s.origin.to_mm_f64();
+                let mut idx = 0usize;
+                for s in spec_slots {
+                    let base_origin = s.origin.to_mm_f64();
                     let rot = s.rotation_deg % 360;
                     let (sw, sh) = if rot == 90 || rot == 270 {
                         (unit_h, unit_w)
                     } else {
                         (unit_w, unit_h)
                     };
-                    let transform = slot_transform(unit_bounds, origin, rot);
-                    let b = Box2 {
-                        min: origin,
-                        max: [origin[0] + sw, origin[1] + sh],
+                    let (cols, rows, px, py) = match s.array {
+                        Some(a) => (
+                            a.cols,
+                            a.rows,
+                            a.pitch_x_nm.to_mm_f64(),
+                            a.pitch_y_nm.to_mm_f64(),
+                        ),
+                        None => (1, 1, 0.0, 0.0),
                     };
-                    lo[0] = lo[0].min(b.min[0]);
-                    lo[1] = lo[1].min(b.min[1]);
-                    hi[0] = hi[0].max(b.max[0]);
-                    hi[1] = hi[1].max(b.max[1]);
-                    slots.push(ResolvedSlot {
-                        index: idx,
-                        col: None,
-                        row: None,
-                        label: s.label.clone().unwrap_or_else(|| format!("U{}", idx + 1)),
-                        origin_mm: origin,
-                        rotation_deg: rot,
-                        transform,
-                        box_mm: b,
-                    });
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let origin = [
+                                base_origin[0] + f64::from(c) * px,
+                                base_origin[1] + f64::from(r) * py,
+                            ];
+                            let transform = slot_transform(unit_bounds, origin, rot);
+                            let b = Box2 {
+                                min: origin,
+                                max: [origin[0] + sw, origin[1] + sh],
+                            };
+                            lo[0] = lo[0].min(b.min[0]);
+                            lo[1] = lo[1].min(b.min[1]);
+                            hi[0] = hi[0].max(b.max[0]);
+                            hi[1] = hi[1].max(b.max[1]);
+                            let label = match (&s.label, s.array) {
+                                (Some(base), Some(_)) => format!("{base}_C{}R{}", c + 1, r + 1),
+                                (Some(base), None) => base.clone(),
+                                (None, Some(_)) => format!("U{}_C{}R{}", idx + 1, c + 1, r + 1),
+                                (None, None) => format!("U{}", idx + 1),
+                            };
+                            slots.push(ResolvedSlot {
+                                index: idx,
+                                col: s.array.map(|_| c),
+                                row: s.array.map(|_| r),
+                                label,
+                                origin_mm: origin,
+                                rotation_deg: rot,
+                                transform,
+                                box_mm: b,
+                            });
+                            idx += 1;
+                        }
+                    }
                 }
                 Box2 {
                     min: [lo[0] - rail_l, lo[1] - rail_b],
@@ -761,7 +786,7 @@ pub fn check_resolved(
     fc_panel::check_panel(&input)
 }
 
-fn collect_unit_copper_boxes(project: &Project) -> Vec<Bounds> {
+pub(super) fn collect_unit_copper_boxes(project: &Project) -> Vec<Bounds> {
     let mut out = Vec::new();
     for t in &project.tracks {
         let r = t.width * 0.5;

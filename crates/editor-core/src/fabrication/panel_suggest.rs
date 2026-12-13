@@ -403,7 +403,7 @@ pub(crate) fn outline_is_axis_aligned_rectangle(
     true
 }
 
-fn analyze_edges(
+pub(super) fn analyze_edges(
     project: &Project,
     unit_bounds: Bounds,
     overhangs: &[UnitOverhang],
@@ -900,6 +900,7 @@ fn build_candidate_spec(
         hybrid_mouse_bite: hybrid_mb,
         hybrid_vscore_horizontal: hybrid_h,
         hybrid_vscore_vertical: hybrid_v,
+        boards: Vec::new(),
         rationale: Some(PanelRationale {
             summary,
             reasons,
@@ -909,7 +910,7 @@ fn build_candidate_spec(
     })
 }
 
-fn place_rail_features(
+pub(super) fn place_rail_features(
     panel_w_nm: i64,
     panel_h_nm: i64,
     rails: PerimeterRails,

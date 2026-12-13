@@ -7993,6 +7993,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-assembly"
+version = "0.1.0-beta.2"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "sparksmith-core",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sparksmith-assist"
 version = "0.1.0-beta.2"
 dependencies = [
@@ -8061,6 +8073,7 @@ name = "sparksmith-cli"
 version = "0.1.0-beta.2"
 dependencies = [
  "serde_json",
+ "sparksmith-assembly",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",
