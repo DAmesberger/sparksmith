@@ -9,7 +9,7 @@ use super::route_tests::{Canvas, TestResult, close, edits};
 use super::*;
 use sparksmith_core::layout::RouteEditSet;
 
-const R5_1: Point = [24.0, 10.85];
+const R5_1: Point = [24.0, 10.775];
 const B5: Point = [21.75, 7.355];
 
 /// The turn at each corner of `points`, degrees.
