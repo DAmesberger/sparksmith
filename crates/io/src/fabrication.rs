@@ -56,6 +56,34 @@ pub struct WrittenFile {
     pub bytes: usize,
 }
 
+/// Summary of one assembly variant packaged in [`VariantsExportReport`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct VariantExportEntry {
+    pub slug: String,
+    pub name: String,
+    pub is_default: bool,
+    pub fitted_count: usize,
+    pub dnp_count: usize,
+    pub substituted_count: usize,
+    pub delta_count: usize,
+    pub files: Vec<WrittenFile>,
+}
+
+/// What a multi-variant production archive export wrote.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct VariantsExportReport {
+    pub preflight: PreflightReport,
+    /// The folder or ZIP written.
+    pub output: String,
+    /// Shared bare-board files written under `fab/`.
+    pub bare_board_files: Vec<WrittenFile>,
+    /// Per-variant assembly packages written under `variants/<slug>/`.
+    pub variants: Vec<VariantExportEntry>,
+    /// Every file in the archive, in order, with its relative path and size.
+    pub files: Vec<WrittenFile>,
+    pub timings: Vec<Timing>,
+}
+
 /// Export progress: `step` of `total` named steps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
@@ -176,6 +204,214 @@ pub fn export(
         output: request.output.display().to_string(),
         files: set
             .files
+            .iter()
+            .map(|f| WrittenFile {
+                name: f.name.clone(),
+                group: f.group,
+                description: f.description.clone(),
+                bytes: f.bytes.len(),
+            })
+            .collect(),
+        timings,
+    })
+}
+
+/// Check, generate, read back, and atomically write a multi-variant production
+/// archive (folder or single `.zip`):
+///
+/// - `fab/`: shared bare-board fabrication files generated ONCE (Gerber X2,
+///   Excellon drills, `.gbrjob`, order notes, optional ODB++ v8.1 and IPC-2581,
+///   and fabrication PDF drawing).
+/// - `variants/<slug>/`: per-variant assembly BOM, pick-and-place CPL,
+///   assembly PDF drawing, and `manifest.json` with fitted/DNP/substituted
+///   deltas relative to Default (`default` plus every named assembly variant).
+/// - `manifest.json`: root manifest indexing `fab/` and all variants.
+pub fn export_all_variants_archive(
+    project: &Project,
+    drafts: &Drafts,
+    request: &ExportRequest,
+    checks: &sparksmith_core::layout::CheckSettings,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+) -> Result<VariantsExportReport> {
+    let mut timings = Vec::new();
+    let mut timed = |step: &str, start: Instant| {
+        timings.push(Timing {
+            step: step.into(),
+            ms: start.elapsed().as_secs_f64() * 1000.0,
+        });
+    };
+    let mut step = |step: usize, label: &'static str| -> Result<()> {
+        let total = STEPS;
+        match progress(Progress { step, total, label }) {
+            ControlFlow::Continue(()) if !sparksmith_generators::cancel::requested() => Ok(()),
+            _ => Err(Error::Document(readback::stopped())),
+        }
+    };
+
+    check_output(&request.output, request.zip)?;
+    step(1, "Checking the design")?;
+    let start = Instant::now();
+    let snapshot = ProductionSnapshot::resolve(project, request.profile.as_ref())?;
+    let report = preflight::check(&snapshot, drafts, checks)?;
+    timed("preflight", start);
+    if !report.ready() {
+        return Err(Error::Document(sparksmith_core::Error::Conflict(format!(
+            "fabrication.blocked: {} unwaived error{} in the production check; fix or waive {} before export",
+            report.blocking,
+            if report.blocking == 1 { "" } else { "s" },
+            if report.blocking == 1 { "it" } else { "them" },
+        ))));
+    }
+
+    let stem = fabrication::base_name(snapshot.project(), &request.options)?;
+
+    // 1. Bare-board fabrication set (shared once under `fab/`).
+    step(2, "Making shared bare-board fabrication files")?;
+    let start = Instant::now();
+    let bare_options = FabricationOptions {
+        outputs: fabrication::Outputs {
+            assembly: false,
+            drawings: false,
+            ..request.options.outputs
+        },
+        ..request.options.clone()
+    };
+    let bare_set = fabrication::generate(&snapshot, &bare_options, checks)?;
+    timed("bare_board", start);
+
+    // 2. Mandatory read-back verification of the bare-board fabrication files.
+    const READING: &str = "Reading bare-board files back";
+    step(3, READING)?;
+    let start = Instant::now();
+    let bare_pairs: Vec<(String, Vec<u8>)> = bare_set
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
+    let found = readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &bare_options,
+            identity: &bare_set.identity,
+            drawing: None,
+        },
+        &bare_pairs,
+        &mut |_| step(3, READING).is_ok(),
+    )?;
+    timed("read back", start);
+    if !found.is_empty() {
+        return Err(Error::Document(readback::refusal(&found)));
+    }
+
+    // 3. Assemble `fab/` files (including bare-board fabrication PDF when requested).
+    step(4, "Building per-variant assembly packages")?;
+    let start = Instant::now();
+    let mut all_files: Vec<FabFile> = Vec::new();
+    let mut fab_names: Vec<String> = Vec::new();
+    let mut bare_written: Vec<WrittenFile> = Vec::new();
+
+    for mut f in bare_set.files {
+        f.name = format!("fab/{}", f.name);
+        fab_names.push(f.name.clone());
+        bare_written.push(WrittenFile {
+            name: f.name.clone(),
+            group: f.group,
+            description: f.description.clone(),
+            bytes: f.bytes.len(),
+        });
+        all_files.push(f);
+    }
+    if request.options.outputs.drawings {
+        let fab_drawing_data = fabrication::drawing::data(&snapshot, &bare_set.identity, checks)?;
+        let pdf_bytes = crate::fab_drawings::fabrication_pdf(&fab_drawing_data)?;
+        let fab_pdf = FabFile {
+            name: format!("fab/{stem}-fabrication.pdf"),
+            group: FileGroup::Drawing,
+            description: "Fabrication drawing (board outline, drills, stackup)".into(),
+            bytes: pdf_bytes,
+        };
+        fab_names.push(fab_pdf.name.clone());
+        bare_written.push(WrittenFile {
+            name: fab_pdf.name.clone(),
+            group: fab_pdf.group,
+            description: fab_pdf.description.clone(),
+            bytes: fab_pdf.bytes.len(),
+        });
+        all_files.push(fab_pdf);
+    }
+
+    // 4. Per-variant assembly packages under `variants/<slug>/`.
+    let packages = fabrication::variants_archive::build_variant_packages(
+        &snapshot,
+        &bare_set.identity,
+        &request.options,
+        checks,
+        &stem,
+    )?;
+    let mut variant_summaries = Vec::with_capacity(packages.len());
+    let mut variant_entries = Vec::with_capacity(packages.len());
+
+    for pkg in packages {
+        let mut var_written = Vec::new();
+        for f in pkg.files {
+            var_written.push(WrittenFile {
+                name: f.name.clone(),
+                group: f.group,
+                description: f.description.clone(),
+                bytes: f.bytes.len(),
+            });
+            all_files.push(f);
+        }
+        if let Some(drawing_data) = &pkg.drawing {
+            let pdf_bytes = crate::fab_drawings::assembly_pdf(drawing_data)?;
+            let asm_pdf = FabFile {
+                name: format!("variants/{}/{stem}-assembly.pdf", pkg.summary.slug),
+                group: FileGroup::Drawing,
+                description: format!("Assembly drawing ({})", pkg.summary.name),
+                bytes: pdf_bytes,
+            };
+            var_written.push(WrittenFile {
+                name: asm_pdf.name.clone(),
+                group: asm_pdf.group,
+                description: asm_pdf.description.clone(),
+                bytes: asm_pdf.bytes.len(),
+            });
+            all_files.push(asm_pdf);
+        }
+        variant_entries.push(VariantExportEntry {
+            slug: pkg.summary.slug.clone(),
+            name: pkg.summary.name.clone(),
+            is_default: pkg.summary.is_default,
+            fitted_count: pkg.summary.fitted_count,
+            dnp_count: pkg.summary.dnp_count,
+            substituted_count: pkg.summary.substituted_count,
+            delta_count: pkg.summary.deltas.len(),
+            files: var_written,
+        });
+        variant_summaries.push(pkg.summary);
+    }
+
+    let (_, root_manifest) = fabrication::variants_archive::root_manifest_file(
+        &bare_set.identity,
+        fab_names,
+        variant_summaries,
+    )?;
+    all_files.push(root_manifest);
+    timed("variants", start);
+
+    // 5. Stage and atomically release as folder or single ZIP.
+    step(STEPS, "Saving")?;
+    let start = Instant::now();
+    let staged = Staged::of(&request.output, request.zip, &all_files)?;
+    staged.release(&request.output)?;
+    timed("write", start);
+
+    Ok(VariantsExportReport {
+        preflight: report,
+        output: request.output.display().to_string(),
+        bare_board_files: bare_written,
+        variants: variant_entries,
+        files: all_files
             .iter()
             .map(|f| WrittenFile {
                 name: f.name.clone(),
@@ -353,7 +589,21 @@ fn stage_folder(output: &Path, files: &[FabFile]) -> Result<Staged> {
         _ => e.into(),
     })?;
     for file in files {
-        let path = staging.path().join(&file.name);
+        let rel = Path::new(&file.name);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Error::Invalid(format!(
+                "fabrication.output: invalid file path '{}'",
+                file.name
+            )));
+        }
+        let path = staging.path().join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let mut f = std::fs::File::create(&path)?;
         f.write_all(&file.bytes)?;
         f.sync_all()?;
@@ -870,6 +1120,7 @@ mod tests {
             assembly,
             drawings,
             odb: false,
+            ipc2581: false,
         };
         for (k, outputs) in [
             outputs(true, true, true, true),

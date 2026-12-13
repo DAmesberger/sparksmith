@@ -498,6 +498,8 @@ pub enum AppCommand {
     ProjectSync,
     /// Open the Desktop 4-Way Visual Hardware Diff panel (`project.compare`).
     CompareProjects,
+    /// Open the Multi-Board Assembly Inspector (`project.assembly`).
+    MultiBoardAssembly,
     /// Open the opt-in anonymized stuck-route reproducer modal (`pcb.report-stuck-route`).
     ReportStuckRoute,
     /// Check every placed body and every footprint's package leads against
@@ -711,6 +713,7 @@ impl Command {
                 A::ImportKicad => "workflow/kicad-import",
                 A::Save | A::SaveAs | A::SaveAsFolder | A::ShareZip => "entry/project.save",
                 A::ProjectSync | A::CompareProjects => "guide/project-sync",
+                A::MultiBoardAssembly => "entry/project.export_fabrication",
                 A::ReportStuckRoute => "entry/layout.autoroute",
                 A::CheckBodies => "panel/issues",
                 A::Export => "entry/project.export_native",
@@ -1481,6 +1484,13 @@ fn defaults() -> Vec<Command> {
         )
         .icon("display")
         .keywords("compare diff schematic placement copper bom revision changes"),
+        app(
+            "project.assembly",
+            "Multi-Board Assembly…",
+            A::MultiBoardAssembly,
+        )
+        .icon("component")
+        .keywords("assembly multi-board mate ffc fpc ribbon harness erc 3d clearance panel bom"),
         app(
             "pcb.report-stuck-route",
             "Report Stuck Route…",

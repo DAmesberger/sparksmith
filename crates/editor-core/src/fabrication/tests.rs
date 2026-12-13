@@ -15,6 +15,7 @@ mod compare;
 mod expected;
 mod identity;
 mod inventory;
+mod ipc2581;
 mod layers;
 mod mixed_panel;
 mod odb_panel;
@@ -27,6 +28,7 @@ mod second;
 mod suggest;
 mod ties;
 mod units;
+mod variants_archive;
 mod waivers;
 
 use super::readback::oracle;

@@ -4174,7 +4174,7 @@
       "module": "fab",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "b33637b98fd3ebd5",
+      "schema_digest": "affc62fb58c374f8",
       "examples": []
     }
   },
@@ -4189,6 +4189,20 @@
       "class": "ask",
       "entry_kind": "action",
       "schema_digest": "3c4118edd2eac5dd",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/project.export_variants_archive",
+    "title": "Export multi-variant production archive",
+    "summary": "Export shared bare-board fab files once plus per-variant BOM, CPL, drawings and delta manifests.",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "fab",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "affc62fb58c374f8",
       "examples": []
     }
   },

@@ -98,6 +98,11 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             required(&mut r, "revision", id);
             r
         }
+        ExportVariantsArchive => {
+            let mut r = cx.typed::<sparksmith_io::fabrication::VariantsExportReport>();
+            required(&mut r, "revision", id);
+            r
+        }
         Sources | SourceRemove | SourceEnable | Rescan => object(&[("sources", sources(cx))], &[]),
         SourceAdd | SourceCreate | SourcePersonal => {
             let key = if key == SourceAdd { "added" } else { "created" };

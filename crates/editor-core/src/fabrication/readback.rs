@@ -28,6 +28,7 @@ pub(crate) mod oracle;
 mod drawings;
 mod drills;
 mod image;
+mod ipc2581;
 mod layers;
 mod odb;
 mod tables;
@@ -175,6 +176,9 @@ fn read(set: &Set<'_>, reading: &mut Reading<'_, '_>) -> Fallible<()> {
     }
     if outputs.odb {
         odb::check(reading)?;
+    }
+    if outputs.ipc2581 {
+        ipc2581::check(reading)?;
     }
     if let Some(drawing) = set.drawing {
         drawings::check(reading, drawing)?;

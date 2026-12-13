@@ -153,7 +153,7 @@ pub struct App {
     /// library sources, project sync, part publish preview, Updates,
     /// Hardware Diff, Stuck-Route Reproducer, Firmware Export, and Publish Part to Hub
     /// open last frame (`system_windows`).
-    system_windows: [bool; 12],
+    system_windows: [bool; 13],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -241,6 +241,7 @@ pub struct App {
     project_sync: project_sync::ProjectSyncWindow,
     part_publish: part_publish_modal::PartPublishModal,
     hardware_diff: hub2_windows::HardwareDiffHost,
+    assembly: crate::assembly_ui::AssemblyInspectorState,
     reproducer: hub2_windows::ReproducerHost,
     firmware_export: firmware_export::FirmwareExportWindow,
     hub_part_publish: part_publish::HubPartPublishWindow,
@@ -512,7 +513,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 12],
+            system_windows: [false; 13],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -552,6 +553,7 @@ impl App {
             project_sync: Default::default(),
             part_publish: Default::default(),
             hardware_diff: Default::default(),
+            assembly: Default::default(),
             reproducer: Default::default(),
             firmware_export: Default::default(),
             hub_part_publish: Default::default(),
@@ -2111,6 +2113,7 @@ impl App {
             project_sync: _,
             part_publish,
             hardware_diff: _,
+            assembly: _,
             reproducer: _,
             firmware_export,
             hub_part_publish,
@@ -3049,6 +3052,7 @@ impl eframe::App for App {
         self.project_sync_window(&ctx);
         self.part_publish_window(&ctx);
         self.hardware_diff_window(&ctx);
+        crate::assembly_ui::assembly_window_ui(&ctx, &mut self.assembly);
         self.reproducer_window(&ctx);
         self.firmware_export_window(&ctx);
         self.hub_part_publish_window(&ctx);

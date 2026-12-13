@@ -19,7 +19,7 @@
     {"module": "plan", "major": 4, "minor": 0},
     {"module": "layout", "major": 7, "minor": 1},
     {"module": "checks", "major": 5, "minor": 0},
-    {"module": "fab", "major": 6, "minor": 0},
+    {"module": "fab", "major": 7, "minor": 0},
     {"module": "assist", "major": 2, "minor": 6},
     {"module": "view", "major": 3, "minor": 2}
   ],

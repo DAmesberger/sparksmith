@@ -732,7 +732,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 12] {
+    pub(super) fn open_system_windows(&self) -> [bool; 13] {
         [
             self.messages_open,
             self.help.open,
@@ -743,6 +743,7 @@ impl super::App {
             self.part_publish.is_open(),
             self.updater.is_open(),
             self.hardware_diff.is_open(),
+            self.assembly.is_open(),
             self.reproducer.is_open(),
             self.firmware_export.is_open(),
             self.hub_part_publish.is_open(),
@@ -769,6 +770,7 @@ impl super::App {
             part_publish,
             updates,
             hardware_diff,
+            assembly,
             reproducer,
             firmware_export,
             hub_part_publish,
@@ -799,6 +801,9 @@ impl super::App {
         if !hardware_diff {
             self.hardware_diff.close();
         }
+        if !assembly {
+            self.assembly.close();
+        }
         if !reproducer {
             self.reproducer.close();
         }
@@ -818,6 +823,7 @@ impl super::App {
             part_publish,
             updates,
             hardware_diff,
+            assembly,
             reproducer,
             firmware_export,
             hub_part_publish,
