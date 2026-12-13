@@ -20,6 +20,7 @@ pub mod csv;
 pub mod drills;
 pub mod excellon;
 pub mod gerber;
+pub mod ipc2581;
 pub mod odb;
 pub mod outline;
 pub mod panel;

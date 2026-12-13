@@ -431,6 +431,12 @@ pub enum Request {
     /// Excellon, job file, pick-and-place, BOM, PDF drawings).
     #[serde(rename = "project.export_fabrication")]
     ExportFabrication(FabricationParams),
+    /// Check the design and write a multi-variant production archive:
+    /// shared bare-board fabrication files once under `fab/`, plus one
+    /// assembly subfolder per variant under `variants/<slug>/` and a
+    /// root `manifest.json`.
+    #[serde(rename = "project.export_variants_archive")]
+    ExportVariantsArchive(FabricationParams),
     /// List the configured library sources with their state.
     #[serde(rename = "library.sources")]
     Sources(NoParams),
@@ -754,6 +760,7 @@ declare_requests! {
     ReplaceComponent "project.replace_component" Edit "Replace a part's component" [in library, review, since(3, 8), returns(none)],
     ExportNative "project.export_native" Ask "Export the 3D model" [in model3d, long, needs(Solidcraft)],
     ExportFabrication "project.export_fabrication" Ask "Export fabrication files" [in fab, long, link],
+    ExportVariantsArchive "project.export_variants_archive" Ask "Export multi-variant production archive" [in fab, long, link, since(7, 0)],
     Sources "library.sources" Read "List library folders" [in library, link, reach(Settings)],
     SourceAdd "library.source.add" Ask "Add a library folder" [in library, reach(Settings)],
     SourceCreate "library.source.create" Ask "Create a library folder" [in library, reach(Settings)],
@@ -1057,7 +1064,12 @@ impl Request {
             entry!(
                 ExportFabrication,
                 "Check the board for production, then write Gerber, drill, pick-and-place, BOM and drawing files.",
-                "Run fabrication.preflight under the chosen fab profile, then write the production files to a new or empty folder or one new .zip: Gerber X2 copper, mask, paste, legend and profile layers with file, aperture and object attributes; plated and non-plated Excellon drills with routed slots, drill map and table; a Gerber job file; pick-and-place and BOM CSVs; fabrication and assembly drawings (PDF). Refused, writing nothing, while unwaived errors remain (waive with project.apply fabrication.waive). Returns the preflight report, files with sizes and step timings. Not a document change.",
+                "Run fabrication.preflight under the chosen fab profile, then write the production files to a new or empty folder or one new .zip: Gerber X2 copper, mask, paste, legend and profile layers with file, aperture and object attributes; plated and non-plated Excellon drills with routed slots, drill map and table; a Gerber job file; pick-and-place and BOM CSVs; fabrication and assembly drawings (PDF); optional ODB++ v8.1 and IPC-2581 Rev B packages. Refused, writing nothing, while unwaived errors remain (waive with project.apply fabrication.waive). Returns the preflight report, files with sizes and step timings. Not a document change.",
+            ),
+            entry!(
+                ExportVariantsArchive,
+                "Export shared bare-board fab files once plus per-variant BOM, CPL, drawings and delta manifests.",
+                "Run fabrication.preflight under the chosen fab profile, verify bare-board files via read-back, then write shared bare-board fabrication files once under fab/ (Gerbers, drills, job, optional ODB++ and IPC-2581, fabrication drawing) and one subfolder per assembly variant under variants/<slug>/ (variant BOM, CPL, assembly drawing, and manifest.json summarizing fitted/DNP/substitution deltas) into a new folder or one .zip. Not a document change.",
             ),
             entry!(
                 Sources,
@@ -2284,6 +2296,28 @@ impl Session {
                     .map(sparksmith_io::fabrication::resolve_profile)
                     .transpose()?;
                 let report = sparksmith_io::fabrication::export(
+                    self.engine.project(),
+                    self.engine.drafts(),
+                    &sparksmith_io::fabrication::ExportRequest {
+                        output: PathBuf::from(&params.output),
+                        zip: params.zip,
+                        profile,
+                        options: params.options,
+                    },
+                    self.engine.check_settings(),
+                    &mut |_| std::ops::ControlFlow::Continue(()),
+                )?;
+                let mut value = serde_json::to_value(report)?;
+                value["revision"] = json!(self.engine.revision());
+                return Ok(value);
+            }
+            Request::ExportVariantsArchive(params) => {
+                let profile = params
+                    .profile
+                    .as_deref()
+                    .map(sparksmith_io::fabrication::resolve_profile)
+                    .transpose()?;
+                let report = sparksmith_io::fabrication::export_all_variants_archive(
                     self.engine.project(),
                     self.engine.drafts(),
                     &sparksmith_io::fabrication::ExportRequest {

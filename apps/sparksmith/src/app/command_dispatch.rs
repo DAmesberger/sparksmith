@@ -368,6 +368,7 @@ impl App {
             AppCommand::ShareZip => self.files.request(file_ui::Action::ShareZip),
             AppCommand::ProjectSync => self.open_project_sync(ctx),
             AppCommand::CompareProjects => self.open_hardware_diff(),
+            AppCommand::MultiBoardAssembly => self.assembly.open = true,
             AppCommand::ReportStuckRoute => self.open_stuck_route_reproducer(),
             AppCommand::Export => self.files.request(file_ui::Action::Export),
             AppCommand::ExportSchematicPdf => {

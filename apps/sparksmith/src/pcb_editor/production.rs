@@ -30,6 +30,9 @@ use crate::kit::{
 };
 use crate::refusal::{self, Origin};
 use egui::Ui;
+use sparksmith_core::fabrication::mixed_panel::{
+    self, MixedBoardInput, MixedPanelSuggestRequest, MixedPanelSuggestion,
+};
 use sparksmith_core::fabrication::panel_suggest::{self, DepanelPreference, PanelSuggestRequest};
 use sparksmith_core::fabrication::{
     self, BottomRotation, FabricationCommand, FabricationOptions, PlacementOrigin, PreflightItem,
@@ -114,13 +117,153 @@ enum ExportMessage {
     Done(Result<ExportReport, String>),
 }
 
-/// Breakaway style choice in the Panelization section.
+/// Breakaway style choice in the Panelization section (single-board grid).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PanelDepanelChoice {
     #[default]
     VScore,
     MouseBite,
     Hybrid,
+}
+
+/// Panelization workflow mode: uniform single-board grid or mixed multi-board panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PanelMode {
+    #[default]
+    Grid,
+    Mixed,
+}
+
+/// Breakaway style preference for mixed-board panelization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MixedDepanelChoice {
+    #[default]
+    Auto,
+    VScore,
+    MouseBite,
+    Hybrid,
+}
+
+impl MixedDepanelChoice {
+    fn preference(self) -> DepanelPreference {
+        match self {
+            Self::Auto => DepanelPreference::Auto,
+            Self::VScore => DepanelPreference::VScore,
+            Self::MouseBite => DepanelPreference::MouseBite,
+            Self::Hybrid => DepanelPreference::Hybrid,
+        }
+    }
+}
+
+/// One external `.sparksmith` board added to the mixed-board panel draft.
+#[derive(Clone, Debug)]
+pub(super) struct MixedBoardEntry {
+    pub(super) id: String,
+    pub(super) prefix: String,
+    pub(super) path: PathBuf,
+    pub(super) title: String,
+    pub(super) count: String,
+    pub(super) project: sparksmith_core::Project,
+}
+
+/// Editable mixed-board panelization state inside [`PanelDraft`].
+#[derive(Default)]
+pub(super) struct MixedPanelDraft {
+    pub(super) this_board_prefix: String,
+    pub(super) this_board_count: String,
+    pub(super) extra_boards: Vec<MixedBoardEntry>,
+    pub(super) add_path_input: String,
+    pub(super) prefer: MixedDepanelChoice,
+    pub(super) max_x_mm: String,
+    pub(super) max_y_mm: String,
+    pub(super) suggestion: Option<MixedPanelSuggestion>,
+    picking_board: Option<Receiver<Option<PathBuf>>>,
+}
+
+impl MixedPanelDraft {
+    fn new() -> Self {
+        Self {
+            this_board_prefix: "B1".into(),
+            this_board_count: "1".into(),
+            extra_boards: Vec::new(),
+            add_path_input: String::new(),
+            prefer: MixedDepanelChoice::Auto,
+            max_x_mm: "250.0".into(),
+            max_y_mm: "250.0".into(),
+            suggestion: None,
+            picking_board: None,
+        }
+    }
+
+    /// Load and append an additional `.sparksmith` board project to the mixed panel.
+    pub(super) fn add_board_from_path(&mut self, path: PathBuf) -> Result<(), String> {
+        let editor_file = sparksmith_io::persistence::read_project(&path)
+            .map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
+        let next_n = self.extra_boards.len() + 2;
+        let id = format!("B{next_n}");
+        let title = if !editor_file.project.name.trim().is_empty()
+            && editor_file.project.name != sparksmith_core::UNTITLED
+        {
+            editor_file.project.name.clone()
+        } else {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| id.clone())
+        };
+        self.extra_boards.push(MixedBoardEntry {
+            id: id.clone(),
+            prefix: id,
+            path,
+            title,
+            count: "1".into(),
+            project: editor_file.project,
+        });
+        self.suggestion = None;
+        Ok(())
+    }
+
+    fn poll_board_picker(&mut self, error: &mut Option<String>) {
+        let Some(rx) = &self.picking_board else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.picking_board = None;
+                self.add_path_input = path.display().to_string();
+                if let Err(e) = self.add_board_from_path(path) {
+                    *error = Some(e);
+                } else {
+                    *error = None;
+                }
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => {
+                self.picking_board = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_pick_board(&mut self, ctx: &egui::Context) {
+        if self.picking_board.is_some() {
+            return;
+        }
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Add .sparksmith board to mixed panel")
+            .add_filter("Sparksmith project", &["sparksmith"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        if std::thread::Builder::new()
+            .name("sparksmith-mixed-panel-pick".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let picked = pollster::block_on(dialog.pick_file()).map(|f| f.path().to_path_buf());
+                let _ = tx.send(picked);
+                repaint.request_repaint();
+            }))
+            .is_ok()
+        {
+            self.picking_board = Some(rx);
+        }
+    }
 }
 
 impl PanelDepanelChoice {
@@ -142,12 +285,13 @@ impl PanelDepanelChoice {
 }
 
 /// Editable panelization draft state inside [`ProductionDialog`].
-#[derive(Clone, Debug)]
 pub(super) struct PanelDraft {
+    pub(super) mode: PanelMode,
     pub(super) cols: String,
     pub(super) rows: String,
     pub(super) depanel: PanelDepanelChoice,
     pub(super) rail_mm: String,
+    pub(super) mixed: MixedPanelDraft,
     synced: Option<PanelSpec>,
     pub(super) error: Option<String>,
 }
@@ -155,10 +299,12 @@ pub(super) struct PanelDraft {
 impl Default for PanelDraft {
     fn default() -> Self {
         Self {
+            mode: PanelMode::Grid,
             cols: "2".into(),
             rows: "2".into(),
             depanel: PanelDepanelChoice::VScore,
             rail_mm: "5.0".into(),
+            mixed: MixedPanelDraft::new(),
             synced: None,
             error: None,
         }
@@ -791,6 +937,118 @@ impl ProductionDialog {
         }
     }
 
+    /// The folder or ZIP the multi-variant archive export writes.
+    pub(super) fn all_variants_output(&self, stem: &str) -> Option<PathBuf> {
+        let location = self.location.as_ref()?;
+        Some(match self.format {
+            Format::Folder => location.join(format!("{stem}-all-variants")),
+            Format::Zip if location.is_dir() => location.join(format!("{stem}-all-variants.zip")),
+            Format::Zip => {
+                let name = location
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| stem.to_owned());
+                location.with_file_name(format!("{name}-all-variants.zip"))
+            }
+        })
+    }
+
+    /// The folder where a mixed-board panel export writes.
+    pub(super) fn mixed_panel_output(&self, stem: &str) -> Option<PathBuf> {
+        let location = self.location.as_ref()?;
+        let base = if location.is_dir() {
+            location.clone()
+        } else {
+            location
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| location.clone())
+        };
+        Some(base.join(format!("{stem}-mixed-panel")))
+    }
+
+    /// Write a multi-variant production archive (`fab/` once + `variants/<slug>/`
+    /// per variant) off the UI thread.
+    pub(super) fn start_export_all_variants(
+        &mut self,
+        ctx: &egui::Context,
+        document: Document,
+        checks: sparksmith_core::layout::CheckSettings,
+        output: PathBuf,
+        stem: String,
+    ) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let checked = self.profile();
+        self.reload_profiles();
+        let Ok(profile) = self.profile() else {
+            self.refusal = None;
+            return;
+        };
+        if checked.as_ref() != Ok(&profile) {
+            self.refusal = Some(
+                "The fab profile's file changed since the check; check the new rules, then export"
+                    .into(),
+            );
+            return;
+        }
+        let request = ExportRequest {
+            output,
+            zip: self.format == Format::Zip,
+            profile,
+            options: FabricationOptions {
+                base_name: Some(stem),
+                creation_date: self.options.creation_date.clone().or_else(export_date),
+                ..self.options.clone()
+            },
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-variants-archive".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let mut shown = 0;
+                let mut progress = |p: Progress| {
+                    if stop.load(Ordering::Relaxed) {
+                        return ControlFlow::Break(());
+                    }
+                    if p.step != shown {
+                        shown = p.step;
+                        let _ = sender.send(ExportMessage::Progress(p));
+                        repaint.request_repaint();
+                    }
+                    ControlFlow::Continue(())
+                };
+                let result = sparksmith_io::fabrication::export_all_variants_archive(
+                    &document.project,
+                    &document.drafts,
+                    &request,
+                    &checks,
+                    &mut progress,
+                )
+                .map(|v| ExportReport {
+                    preflight: v.preflight,
+                    output: v.output,
+                    files: v.files,
+                    timings: v.timings,
+                })
+                .map_err(|e| export_error(&e));
+                let _ = sender.send(ExportMessage::Done(result));
+                repaint.request_repaint();
+            }));
+        match spawned {
+            Ok(_) => {
+                self.exporting = Some(receiver);
+                self.written = None;
+                self.refusal = None;
+            }
+            Err(error) => self.refusal = Some(format!("The export could not start: {error}")),
+        }
+    }
+
     /// Stop the running export: it ends at its next step, or within the
     /// read-back, and writes nothing.
     pub(super) fn stop(&self) {
@@ -1109,7 +1367,7 @@ impl PcbEditor {
         let refusal_text = dialog.profile().err().or_else(|| dialog.refusal.clone());
         let panel = DialogPanel {
             kind: "Output",
-            body_rows: 24.0,
+            body_rows: 28.0,
             primary_disabled: blocked.as_deref(),
             refusal: refusal_text.as_deref(),
             reset_scroll: dialog.opening,
@@ -1308,7 +1566,58 @@ fn body(
         kit::check_row(ui, "Placement and BOM", &mut o.assembly);
         kit::check_row(ui, "PDF drawings", &mut o.drawings);
         kit::check_row(ui, "ODB++ v8.1 archive", &mut o.odb);
+        kit::check_row(ui, "IPC-2581 Rev B XML", &mut o.ipc2581);
     });
+    let has_variants = !engine.project().variants.list.is_empty();
+    kit::section(
+        ui,
+        "pcb-production-variants",
+        "Assembly variants",
+        has_variants,
+        None,
+        |ui| {
+            let extra = engine.project().variants.list.len();
+            let active_label = engine
+                .project()
+                .variants
+                .active()
+                .map_or("Default", |v| v.name.as_str());
+            kit::value_row(ui, "Active variant", active_label);
+            let count_label = if extra == 0 {
+                "Default (1 build)".to_owned()
+            } else {
+                format!(
+                    "Default + {extra} variant{}",
+                    if extra == 1 { "" } else { "s" }
+                )
+            };
+            kit::value_row(ui, "Package", &count_label);
+            let all_out = stem.and_then(|s| dialog.all_variants_output(s));
+            let can_export_all = blocked.is_none()
+                && !dialog.busy()
+                && matches!(report, Some(Ok(r)) if r.blocking == 0)
+                && all_out.is_some();
+            kit::actions(ui, |ui| {
+                ui.add_enabled_ui(can_export_all, |ui| {
+                    if ui_kit::button(ui, "Export All Variants…", Button::Normal)
+                        .on_hover_text(
+                            "Export shared bare-board fab/ files once plus per-variant BOM, CPL, drawings, and delta manifests",
+                        )
+                        .clicked()
+                        && let (Some(out), Some(s)) = (all_out.clone(), stem)
+                    {
+                        dialog.start_export_all_variants(
+                            ui.ctx(),
+                            engine.document().clone(),
+                            *engine.check_settings(),
+                            out,
+                            s.to_owned(),
+                        );
+                    }
+                });
+            });
+        },
+    );
     kit::section(
         ui,
         "pcb-production-placement",
@@ -1347,7 +1656,7 @@ fn body(
             kit::hint(ui, "Angles turn counter-clockwise from 0° as drawn", "");
         },
     );
-    if let Some(panel_op) = panelization_section(dialog, ui, engine) {
+    if let Some(panel_op) = panelization_section(dialog, ui, engine, stem) {
         op = Some(panel_op);
     }
     kit::section(
@@ -1402,10 +1711,15 @@ fn panelization_section(
     dialog: &mut ProductionDialog,
     ui: &mut Ui,
     engine: &Engine,
+    stem: Option<&str>,
 ) -> Option<Operation> {
     let project = engine.project();
     let current_panel = project.production.panel.as_ref();
     dialog.panel.sync_from(current_panel);
+    dialog
+        .panel
+        .mixed
+        .poll_board_picker(&mut dialog.panel.error);
     let mut op = None;
     kit::section(
         ui,
@@ -1414,77 +1728,412 @@ fn panelization_section(
         true,
         None,
         |ui| {
-            kit::value_row(ui, "Panel", &panel_summary(current_panel));
-            kit::text_row(ui, "Columns", &mut dialog.panel.cols);
-            kit::text_row(ui, "Rows", &mut dialog.panel.rows);
-            let styles = [
-                (PanelDepanelChoice::VScore, "V-score".to_owned()),
-                (PanelDepanelChoice::MouseBite, "Mouse-bite tabs".to_owned()),
-                (
-                    PanelDepanelChoice::Hybrid,
-                    "Hybrid (V-score + tabs)".to_owned(),
-                ),
+            let modes = [
+                (PanelMode::Grid, "Single-board grid".to_owned()),
+                (PanelMode::Mixed, "Mixed-board panel".to_owned()),
             ];
-            kit::choice_row(ui, "Breakaway style", &mut dialog.panel.depanel, &styles);
-            kit::text_row(ui, "Rail width (mm)", &mut dialog.panel.rail_mm);
-            if let Some(error) = &dialog.panel.error {
-                kit::refusal_wrapped(ui, error);
+            kit::choice_row(ui, "Mode", &mut dialog.panel.mode, &modes);
+            match dialog.panel.mode {
+                PanelMode::Grid => {
+                    kit::value_row(ui, "Panel", &panel_summary(current_panel));
+                    kit::text_row(ui, "Columns", &mut dialog.panel.cols);
+                    kit::text_row(ui, "Rows", &mut dialog.panel.rows);
+                    let styles = [
+                        (PanelDepanelChoice::VScore, "V-score".to_owned()),
+                        (PanelDepanelChoice::MouseBite, "Mouse-bite tabs".to_owned()),
+                        (
+                            PanelDepanelChoice::Hybrid,
+                            "Hybrid (V-score + tabs)".to_owned(),
+                        ),
+                    ];
+                    kit::choice_row(ui, "Breakaway style", &mut dialog.panel.depanel, &styles);
+                    kit::text_row(ui, "Rail width (mm)", &mut dialog.panel.rail_mm);
+                    if let Some(error) = &dialog.panel.error {
+                        kit::refusal_wrapped(ui, error);
+                    }
+                    let has_panel = current_panel.is_some();
+                    kit::actions(ui, |ui| {
+                        if ui_kit::button(ui, "Suggest panel", Button::Normal)
+                            .on_hover_text(
+                                "Automatically suggest a manufacturable panel for this board",
+                            )
+                            .clicked()
+                        {
+                            match panel_suggest::suggest(project, &PanelSuggestRequest::default()) {
+                                Ok(suggestion) => {
+                                    dialog.panel.error = None;
+                                    dialog.panel.sync_from(Some(&suggestion.spec));
+                                    op = Some(Operation::Fabrication(
+                                        FabricationCommand::PanelSet {
+                                            panel: suggestion.spec,
+                                        },
+                                    ));
+                                }
+                                Err(err) => {
+                                    dialog.panel.error = Some(refusal::shown_error(&err));
+                                }
+                            }
+                        }
+                        if kit::primary(ui, "Apply panel", true)
+                            .on_hover_text("Apply the panel grid, breakaway style, and rail width")
+                            .clicked()
+                        {
+                            match build_panel_spec(
+                                project,
+                                &dialog.panel.cols,
+                                &dialog.panel.rows,
+                                dialog.panel.depanel,
+                                &dialog.panel.rail_mm,
+                            ) {
+                                Ok(spec) => {
+                                    dialog.panel.error = None;
+                                    dialog.panel.sync_from(Some(&spec));
+                                    op = Some(Operation::Fabrication(
+                                        FabricationCommand::PanelSet { panel: spec },
+                                    ));
+                                }
+                                Err(err) => {
+                                    dialog.panel.error = Some(err);
+                                }
+                            }
+                        }
+                        ui.add_enabled_ui(has_panel, |ui| {
+                            if ui_kit::button(ui, "Clear panel", Button::Normal)
+                                .on_hover_text("Return to single-board fabrication output")
+                                .clicked()
+                            {
+                                dialog.panel.error = None;
+                                op =
+                                    Some(Operation::Fabrication(FabricationCommand::PanelClear {}));
+                            }
+                        });
+                    });
+                }
+                PanelMode::Mixed => {
+                    mixed_panel_body(dialog, ui, project, stem);
+                }
             }
-            let has_panel = current_panel.is_some();
-            kit::actions(ui, |ui| {
-                if ui_kit::button(ui, "Suggest panel", Button::Normal)
-                    .on_hover_text("Automatically suggest a manufacturable panel for this board")
-                    .clicked()
-                {
-                    match panel_suggest::suggest(project, &PanelSuggestRequest::default()) {
-                        Ok(suggestion) => {
-                            dialog.panel.error = None;
-                            dialog.panel.sync_from(Some(&suggestion.spec));
-                            op = Some(Operation::Fabrication(FabricationCommand::PanelSet {
-                                panel: suggestion.spec,
-                            }));
-                        }
-                        Err(err) => {
-                            dialog.panel.error = Some(refusal::shown_error(&err));
-                        }
-                    }
-                }
-                if kit::primary(ui, "Apply panel", true)
-                    .on_hover_text("Apply the panel grid, breakaway style, and rail width")
-                    .clicked()
-                {
-                    match build_panel_spec(
-                        project,
-                        &dialog.panel.cols,
-                        &dialog.panel.rows,
-                        dialog.panel.depanel,
-                        &dialog.panel.rail_mm,
-                    ) {
-                        Ok(spec) => {
-                            dialog.panel.error = None;
-                            dialog.panel.sync_from(Some(&spec));
-                            op = Some(Operation::Fabrication(FabricationCommand::PanelSet {
-                                panel: spec,
-                            }));
-                        }
-                        Err(err) => {
-                            dialog.panel.error = Some(err);
-                        }
-                    }
-                }
-                ui.add_enabled_ui(has_panel, |ui| {
-                    if ui_kit::button(ui, "Clear panel", Button::Normal)
-                        .on_hover_text("Return to single-board fabrication output")
-                        .clicked()
-                    {
-                        dialog.panel.error = None;
-                        op = Some(Operation::Fabrication(FabricationCommand::PanelClear {}));
-                    }
-                });
-            });
         },
     );
     op
+}
+
+/// Mixed-board panelization controls, live suggestion preview, and merged export.
+fn mixed_panel_body(
+    dialog: &mut ProductionDialog,
+    ui: &mut Ui,
+    current_project: &sparksmith_core::Project,
+    stem: Option<&str>,
+) {
+    let board_name = if current_project.name.trim().is_empty() {
+        "Current board"
+    } else {
+        current_project.name.as_str()
+    };
+    kit::value_row(
+        ui,
+        "Board 1",
+        &format!("{} · {board_name}", dialog.panel.mixed.this_board_prefix),
+    );
+    kit::text_row(
+        ui,
+        "Board 1 count",
+        &mut dialog.panel.mixed.this_board_count,
+    );
+
+    let mut remove_idx: Option<usize> = None;
+    for (idx, entry) in dialog.panel.mixed.extra_boards.iter_mut().enumerate() {
+        let label = format!("Board {}", idx + 2);
+        kit::row(ui, &label, |ui| {
+            if kit::summary_row(
+                ui,
+                &format!("{} · {}", entry.prefix, entry.title),
+                Some("Remove"),
+            ) {
+                remove_idx = Some(idx);
+            }
+        });
+        kit::text_row(ui, &format!("{} count", entry.prefix), &mut entry.count);
+    }
+    if let Some(idx) = remove_idx {
+        dialog.panel.mixed.extra_boards.remove(idx);
+        dialog.panel.mixed.suggestion = None;
+    }
+
+    kit::row(ui, "Add board", |ui| {
+        kit::text_field(
+            ui,
+            "mixed-panel-add-path",
+            &mut dialog.panel.mixed.add_path_input,
+            "Path to .sparksmith board",
+            false,
+        );
+    });
+    kit::actions(ui, |ui| {
+        if ui_kit::button(ui, "Add path", Button::Normal).clicked() {
+            let trimmed = dialog.panel.mixed.add_path_input.trim().to_owned();
+            if trimmed.is_empty() {
+                dialog.panel.error = Some("Enter a .sparksmith file path or browse to add".into());
+            } else {
+                match dialog
+                    .panel
+                    .mixed
+                    .add_board_from_path(PathBuf::from(&trimmed))
+                {
+                    Ok(()) => {
+                        dialog.panel.error = None;
+                        dialog.panel.mixed.add_path_input.clear();
+                    }
+                    Err(e) => dialog.panel.error = Some(e),
+                }
+            }
+        }
+        if ui_kit::button(ui, "Browse .sparksmith…", Button::Normal).clicked() {
+            dialog.panel.mixed.start_pick_board(ui.ctx());
+        }
+    });
+
+    let prefs = [
+        (MixedDepanelChoice::Auto, "Auto".to_owned()),
+        (MixedDepanelChoice::VScore, "V-Score".to_owned()),
+        (MixedDepanelChoice::MouseBite, "Mouse-Bite".to_owned()),
+        (MixedDepanelChoice::Hybrid, "Hybrid".to_owned()),
+    ];
+    kit::choice_row(ui, "Depanelization", &mut dialog.panel.mixed.prefer, &prefs);
+    kit::text_row(ui, "Rail width (mm)", &mut dialog.panel.rail_mm);
+    kit::text_row(ui, "Max panel X (mm)", &mut dialog.panel.mixed.max_x_mm);
+    kit::text_row(ui, "Max panel Y (mm)", &mut dialog.panel.mixed.max_y_mm);
+
+    if let Some(error) = &dialog.panel.error {
+        kit::refusal_wrapped(ui, error);
+    }
+
+    if let Some(s) = &dialog.panel.mixed.suggestion {
+        let util_pct = f64::from(s.utilization_ppm) / 10_000.0;
+        kit::value_row(
+            ui,
+            "Panel size",
+            &format!(
+                "{:.1} × {:.1} mm ({:.1}% util)",
+                s.panel_width_nm.to_mm_f64(),
+                s.panel_height_nm.to_mm_f64(),
+                util_pct,
+            ),
+        );
+        kit::value_row(
+            ui,
+            "Boards",
+            &format!("{} distinct · {} slots", s.distinct_boards, s.unit_count),
+        );
+        kit::value_row(
+            ui,
+            "Depanel summary",
+            &format!(
+                "{} V-score · {} routed slots · {} mouse-bites",
+                s.resolved.vscores.len(),
+                s.resolved.routed_slots.len(),
+                s.resolved.mouse_bite_holes.len(),
+            ),
+        );
+        kit::value_row(
+            ui,
+            "Rails & fiducials",
+            &format!(
+                "{} tooling · {} fiducials · {} checks",
+                s.resolved.tooling_holes.len(),
+                s.resolved.fiducials.len(),
+                s.check_findings.len(),
+            ),
+        );
+        kit::list_frame(ui, s.resolved.slots.len(), 6, |ui, index| {
+            if let Some(slot) = s.resolved.slots.get(index) {
+                kit::summary_row(
+                    ui,
+                    &format!(
+                        "{} ({}) @ ({:.1}, {:.1}) mm · {}°",
+                        slot.label,
+                        slot.board_id,
+                        slot.origin_mm[0],
+                        slot.origin_mm[1],
+                        slot.rotation_deg,
+                    ),
+                    None,
+                );
+            }
+        });
+    }
+
+    let can_export_mixed = dialog.panel.mixed.suggestion.is_some()
+        && stem.and_then(|s| dialog.mixed_panel_output(s)).is_some();
+    kit::actions(ui, |ui| {
+        if ui_kit::button(ui, "Suggest mixed panel", Button::Primary)
+            .on_hover_text("Pack all listed boards onto one shared fabrication panel")
+            .clicked()
+        {
+            match run_mixed_panel_suggest(dialog, current_project) {
+                Ok(suggestion) => {
+                    dialog.panel.error = None;
+                    dialog.panel.mixed.suggestion = Some(suggestion);
+                }
+                Err(err) => {
+                    dialog.panel.error = Some(err);
+                }
+            }
+        }
+        ui.add_enabled_ui(can_export_mixed, |ui| {
+            if ui_kit::button(ui, "Export mixed panel", Button::Normal)
+                .on_hover_text(
+                    "Export merged Gerber X2, Excellon, ODB++ STEP-REPEAT, and unified CPL/BOM",
+                )
+                .clicked()
+                && let Some(s) = stem
+                && let Some(out_dir) = dialog.mixed_panel_output(s)
+            {
+                match export_mixed_panel_to_dir(dialog, current_project, &out_dir, s) {
+                    Ok(report) => {
+                        dialog.panel.error = None;
+                        toast::post(
+                            ui.ctx(),
+                            Level::Ok,
+                            format!("Wrote {} mixed-panel files", report.files.len()),
+                            Vec::new(),
+                        );
+                        dialog.written = Some(report);
+                    }
+                    Err(err) => {
+                        dialog.panel.error = Some(err);
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Run [`mixed_panel::suggest_mixed`] from the current dialog draft.
+pub(super) fn run_mixed_panel_suggest(
+    dialog: &ProductionDialog,
+    current_project: &sparksmith_core::Project,
+) -> Result<MixedPanelSuggestion, String> {
+    let parse_count = |raw: &str, label: &str| -> Result<u32, String> {
+        let n: u32 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("{label} count must be a positive integer"))?;
+        if n == 0 || n > 64 {
+            return Err(format!("{label} count must be between 1 and 64"));
+        }
+        Ok(n)
+    };
+    let parse_mm = |raw: &str, label: &str, allow_zero: bool| -> Result<Nm, String> {
+        let v: f64 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("{label} must be a finite number in mm"))?;
+        let min = if allow_zero { 0.0 } else { 1.0 };
+        if !v.is_finite() || v < min || v > 1000.0 {
+            return Err(format!("{label} must be between {min} and 1000 mm"));
+        }
+        Nm::from_mm_f64_rounded(v).map_err(|e| refusal::shown_error(&e))
+    };
+
+    let rail_nm = parse_mm(&dialog.panel.rail_mm, "Rail width", true)?;
+    let max_x_nm = parse_mm(&dialog.panel.mixed.max_x_mm, "Max panel X", false)?;
+    let max_y_nm = parse_mm(&dialog.panel.mixed.max_y_mm, "Max panel Y", false)?;
+
+    let b1_count = parse_count(&dialog.panel.mixed.this_board_count, "Board 1")?;
+    let mut inputs: Vec<MixedBoardInput<'_>> = vec![MixedBoardInput {
+        id: dialog.panel.mixed.this_board_prefix.as_str(),
+        prefix: dialog.panel.mixed.this_board_prefix.as_str(),
+        title: Some(current_project.name.as_str()),
+        project_path: None,
+        project: current_project,
+        count: b1_count,
+    }];
+    let mut extra_counts = Vec::with_capacity(dialog.panel.mixed.extra_boards.len());
+    for entry in &dialog.panel.mixed.extra_boards {
+        extra_counts.push(parse_count(&entry.count, &entry.prefix)?);
+    }
+    for (entry, count) in dialog.panel.mixed.extra_boards.iter().zip(extra_counts) {
+        inputs.push(MixedBoardInput {
+            id: entry.id.as_str(),
+            prefix: entry.prefix.as_str(),
+            title: Some(entry.title.as_str()),
+            project_path: entry.path.to_str(),
+            project: &entry.project,
+            count,
+        });
+    }
+
+    let request = MixedPanelSuggestRequest {
+        max_panel_x_nm: Some(max_x_nm),
+        max_panel_y_nm: Some(max_y_nm),
+        rail_width_nm: Some(rail_nm),
+        prefer_method: dialog.panel.mixed.prefer.preference(),
+        ..Default::default()
+    };
+    mixed_panel::suggest_mixed(&inputs, &request).map_err(|e| refusal::shown_error(&e))
+}
+
+/// Export the previewed mixed-board panel (merged Gerber X2 + Excellon +
+/// optional ODB++ `STEP-REPEAT` + unified CPL/BOM + panel spec JSON) into `out_dir`.
+pub(super) fn export_mixed_panel_to_dir(
+    dialog: &ProductionDialog,
+    current_project: &sparksmith_core::Project,
+    out_dir: &std::path::Path,
+    stem: &str,
+) -> Result<ExportReport, String> {
+    let suggestion = dialog
+        .panel
+        .mixed
+        .suggestion
+        .as_ref()
+        .ok_or_else(|| "Run Suggest mixed panel first".to_owned())?;
+    let mut project_refs: std::collections::BTreeMap<String, &sparksmith_core::Project> =
+        std::collections::BTreeMap::new();
+    project_refs.insert(
+        dialog.panel.mixed.this_board_prefix.clone(),
+        current_project,
+    );
+    for entry in &dialog.panel.mixed.extra_boards {
+        project_refs.insert(entry.id.clone(), &entry.project);
+    }
+    let opts = FabricationOptions {
+        base_name: Some(stem.to_owned()),
+        creation_date: dialog.options.creation_date.clone().or_else(export_date),
+        ..dialog.options.clone()
+    };
+    let files = mixed_panel::generate_mixed_panel(&project_refs, &suggestion.resolved, &opts, stem)
+        .map_err(|e| refusal::shown_error(&e))?;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Could not create '{}': {e}", out_dir.display()))?;
+    let mut written = Vec::with_capacity(files.len() + 1);
+    for f in &files {
+        std::fs::write(out_dir.join(&f.name), &f.bytes)
+            .map_err(|e| format!("Could not write '{}': {e}", f.name))?;
+        written.push(sparksmith_io::fabrication::WrittenFile {
+            name: f.name.clone(),
+            group: f.group,
+            description: f.description.clone(),
+            bytes: f.bytes.len(),
+        });
+    }
+    let spec_name = format!("{stem}-panel-spec.json");
+    let spec_bytes = serde_json::to_vec_pretty(&suggestion.spec)
+        .map_err(|e| format!("Could not serialize panel spec: {e}"))?;
+    std::fs::write(out_dir.join(&spec_name), &spec_bytes)
+        .map_err(|e| format!("Could not write '{spec_name}': {e}"))?;
+    written.push(sparksmith_io::fabrication::WrittenFile {
+        name: spec_name,
+        group: sparksmith_core::fabrication::FileGroup::Job,
+        description: "Mixed-board panel specification".into(),
+        bytes: spec_bytes.len(),
+    });
+    Ok(ExportReport {
+        preflight: PreflightReport::default(),
+        output: out_dir.display().to_string(),
+        files: written,
+        timings: Vec::new(),
+    })
 }
 
 /// Where the reason form opens: under a finding's row (its key) or a

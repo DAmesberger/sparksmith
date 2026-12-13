@@ -97,6 +97,7 @@ fn drawings_only() -> Outputs {
         assembly: false,
         drawings: true,
         odb: false,
+        ipc2581: false,
     }
 }
 

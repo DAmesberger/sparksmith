@@ -21,6 +21,7 @@ pub mod drawing;
 pub mod drill;
 pub mod excellon;
 pub mod gerber;
+pub mod ipc2581;
 pub mod job;
 pub mod mixed_panel;
 pub mod odb;
@@ -33,6 +34,7 @@ pub mod snapshot;
 pub mod suggest;
 #[cfg(test)]
 mod tests;
+pub mod variants_archive;
 
 pub use assembly::{BottomRotation, PlacementConvention, PlacementOrigin, RotationOffset};
 pub use drawing::DrawingData;
@@ -96,6 +98,10 @@ pub struct Outputs {
     /// so legacy fabrication sets remain byte-identical).
     #[serde(default)]
     pub odb: bool,
+    /// IPC-2581 Rev B deterministic XML manufacturing & assembly package
+    /// (off by default so legacy fabrication sets remain byte-identical).
+    #[serde(default)]
+    pub ipc2581: bool,
 }
 
 fn yes() -> bool {
@@ -110,6 +116,7 @@ impl Default for Outputs {
             assembly: true,
             drawings: true,
             odb: false,
+            ipc2581: false,
         }
     }
 }
@@ -125,6 +132,7 @@ pub enum FileGroup {
     Drawing,
     Order,
     Odb,
+    Ipc2581,
 }
 
 /// One generated file: its name inside the output folder (or ZIP), its
@@ -456,6 +464,9 @@ fn fabrication_files(
     }
     if options.outputs.odb {
         files.push(odb::archive_file(project, identity, options, stem)?);
+    }
+    if options.outputs.ipc2581 {
+        files.push(ipc2581::file(project, identity, options, stem)?);
     }
     Ok(files)
 }

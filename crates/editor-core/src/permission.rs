@@ -70,7 +70,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "fab",
-        (6, 3),
+        (7, 0),
         "Fabrication",
         "Fabrication output, the schematic PDF and firmware pin configuration.",
     ),

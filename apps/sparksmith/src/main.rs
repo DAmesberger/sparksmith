@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod about;
 mod app;
+mod assembly_ui;
 mod assistant;
 mod autoroute_worker;
 mod block_blueprint_ui;

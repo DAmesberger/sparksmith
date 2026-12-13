@@ -7960,6 +7960,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
+ "sparksmith-assembly",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",

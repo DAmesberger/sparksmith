@@ -4076,6 +4076,32 @@
     ]
   },
   {
+    "id": "command/project.assembly",
+    "title": "Multi-Board Assembly…",
+    "summary": "Check the board for production, then write Gerber, drill, pick-and-place, BOM and drawing files.",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/project.export_fabrication"
+    },
+    "keywords": [
+      "assembly",
+      "multi-board",
+      "mate",
+      "ffc",
+      "fpc",
+      "ribbon",
+      "harness",
+      "erc",
+      "3d",
+      "clearance",
+      "panel",
+      "bom"
+    ]
+  },
+  {
     "id": "command/project.check-bodies",
     "title": "Check bodies",
     "summary": "Check bodies from any workspace.",

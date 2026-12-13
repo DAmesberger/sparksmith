@@ -1797,3 +1797,73 @@ fn gui19_saved_project_defaults_production_folder_and_surfaces_picker_fallback()
     );
     Ok(())
 }
+
+#[test]
+fn mixed_board_panelization_suggests_and_exports_merged_gerber_odb_and_cpl() -> TestResult {
+    let engine = Engine::demo()?;
+    let tmp = tempfile::tempdir()?;
+    let extra_path = tmp.path().join("daughter.sparksmith");
+    let mut daughter = Engine::demo()?.project().clone();
+    daughter.name = "Daughter".into();
+    daughter.board_size = [30.0, 20.0];
+    sparksmith_io::persistence::write_project(
+        &extra_path,
+        &sparksmith_core::format::EditorFile {
+            version: sparksmith_core::format::FILE_VERSION,
+            project: daughter,
+            drafts: Default::default(),
+        },
+    )?;
+
+    let mut d = ProductionDialog::new(None, Some(tmp.path().to_path_buf()));
+    d.panel.mode = PanelMode::Mixed;
+    d.panel.mixed.add_board_from_path(extra_path)?;
+    d.panel.mixed.extra_boards[0].count = "2".into();
+    d.panel.mixed.prefer = MixedDepanelChoice::Auto;
+    d.options.outputs.odb = true;
+
+    let suggestion = run_mixed_panel_suggest(&d, engine.project())?;
+    assert_eq!(suggestion.distinct_boards, 2);
+    assert_eq!(suggestion.unit_count, 3);
+    d.panel.mixed.suggestion = Some(suggestion);
+
+    let out_dir = d
+        .mixed_panel_output("duo")
+        .ok_or("missing mixed panel output")?;
+    let report = export_mixed_panel_to_dir(&d, engine.project(), &out_dir, "duo")?;
+    assert!(report.files.iter().any(|f| f.name == "duo-odb.tgz"));
+    assert!(report.files.iter().any(|f| f.name == "duo-bom.csv"));
+    assert!(report.files.iter().any(|f| f.name == "duo-panel-spec.json"));
+    assert!(out_dir.join("duo-odb.tgz").is_file());
+    Ok(())
+}
+
+#[test]
+fn export_all_variants_writes_shared_fab_and_per_variant_subfolders() -> TestResult {
+    let engine = Engine::showcase()?;
+    let ctx = context();
+    let tmp = tempfile::tempdir()?;
+    let mut editor = PcbEditor::default();
+    editor.open_production_in(None);
+    let d = dialog(&mut editor)?;
+    d.location = Some(tmp.path().to_path_buf());
+    d.options.outputs.ipc2581 = true;
+    d.wait_check(&ctx, &engine);
+    let out = d
+        .all_variants_output("board")
+        .ok_or("missing all_variants_output")?;
+    d.start_export_all_variants(
+        &ctx,
+        engine.document().clone(),
+        *engine.check_settings(),
+        out.clone(),
+        "board".into(),
+    );
+    d.wait(&ctx);
+    assert!(d.refusal.is_none(), "unexpected refusal: {:?}", d.refusal);
+    assert!(d.written.is_some());
+    assert!(out.join("manifest.json").is_file());
+    assert!(out.join("fab/board-ipc2581.xml").is_file());
+    assert!(out.join("variants/default/board-bom.csv").is_file());
+    Ok(())
+}

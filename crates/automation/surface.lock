@@ -332,13 +332,14 @@
   {"name":"fabrication.waive","class":"ask","schema":"ece1ad06b6f29ca1","reply":"9d7ee710625d36df","fields":[["keys","1e052309e6b92305"],["profile","9ad1192bcf21f1a8"],["reason","12a58c6f6b36f1bf"]],"required":["keys"]},
   {"name":"project.issues","class":"read","schema":"c8b7fbd7ea9a1af3","reply":"f36f318a3311c749","fields":[["scope","ae92058bd73629c7"]],"required":["scope"]}
  ]},
- {"id": "fab", "version": "6.3", "digest": "sha256:5053b4c750cbd9924a1e43563e34be6eb904309eafbfd5506f817e4e3efeb0fd", "entries": [
+ {"id": "fab", "version": "7.0", "digest": "sha256:df1adbd6361568f3538c7e49fe93d5bf13bc0a8de88b2f2ea29ba2345a5f0e84", "entries": [
   {"name":"fab.panel_clear","class":"edit","schema":"2c692f52f8c0092b","reply":"9d7ee710625d36df","fields":[],"required":[]},
   {"name":"fab.panel_set","class":"edit","schema":"a3e44e29a444ea71","reply":"9d7ee710625d36df","fields":[["panel","c88516b467252f10"]],"required":["panel"]},
   {"name":"fab.panel_suggest","class":"read","schema":"9b6bb4142e81ecdc","reply":"a7e8c08fe24881a9","fields":[["cols","178b2cc08ce4e9d4"],["max_panel_x_nm","93842f9bcc1ca197"],["max_panel_y_nm","93842f9bcc1ca197"],["prefer_method","f999fff585e2fad3"],["profile","9ad1192bcf21f1a8"],["rail_width_nm","93842f9bcc1ca197"],["rows","178b2cc08ce4e9d4"]],"required":[]},
   {"name":"firmware.export","class":"ask","schema":"8a29636aea0666cc","reply":"2573acdb468756c4","fields":[["emitter","61edca8568a11177"],["instance","9295ea67127970c6"],["path","40bd5b57f4261fe2"],["template_file","40bd5b57f4261fe2"]],"required":["emitter","instance"]},
   {"name":"firmware.export_preview","class":"read","schema":"8a29636aea0666cc","reply":"72fe1173c7959a2c","fields":[["emitter","61edca8568a11177"],["instance","9295ea67127970c6"],["path","40bd5b57f4261fe2"],["template_file","40bd5b57f4261fe2"]],"required":["emitter","instance"]},
-  {"name":"project.export_fabrication","class":"ask","schema":"b33637b98fd3ebd5","reply":"568eb13a48487236","fields":[["options","d0f74a94d3e9e18f"],["output","f186891b5656c9ae"],["profile","40bd5b57f4261fe2"],["zip","e3ce44acd037492c"]],"required":["output"]},
+  {"name":"project.export_fabrication","class":"ask","schema":"affc62fb58c374f8","reply":"00cecd23b53bd1f9","fields":[["options","4b32bfdba6af0942"],["output","f186891b5656c9ae"],["profile","40bd5b57f4261fe2"],["zip","e3ce44acd037492c"]],"required":["output"]},
+  {"name":"project.export_variants_archive","class":"ask","schema":"affc62fb58c374f8","reply":"63af6d51f1c1d1f3","fields":[["options","4b32bfdba6af0942"],["output","f186891b5656c9ae"],["profile","40bd5b57f4261fe2"],["zip","e3ce44acd037492c"]],"required":["output"]},
   {"name":"project.pin_config","class":"read","schema":"d0db1335626b7e65","reply":"59ecd3abe3a710d3","fields":[["instance","9295ea67127970c6"]],"required":["instance"]},
   {"name":"schematic.export_pdf","class":"ask","schema":"ada7bcf37d13b5f1","reply":"7946d4f3dadce356","fields":[["path","f186891b5656c9ae"],["replace_write_protected","90c3f0cfcf6ff8f0"],["sheets","43c73dc4f3bbbf88"]],"required":["path"]}
  ]},

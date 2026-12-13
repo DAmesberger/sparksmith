@@ -1,5 +1,6 @@
-//! `fab FILE.sparksmith OUT [--zip] [--odb] [--profile ID] [--date ISO|none]`: write
-//! the production files through the `project.export_fabrication` request.
+//! `fab FILE.sparksmith OUT [--zip] [--odb] [--ipc2581] [--all-variants] [--profile ID] [--date ISO|none]`: write
+//! the production files through `project.export_fabrication` (or
+//! `project.export_variants_archive` with `--all-variants`).
 //! A blocked export lists the findings that block it.
 use super::{Result, execute, interrupt, open, print};
 use serde_json::{Value, json};
@@ -10,10 +11,13 @@ use sparksmith_core::product::SHORT_NAME as CLI;
 
 /// The usage line(s).
 pub const USAGE: &str =
-    "fab FILE.sparksmith OUT_DIR|OUT.zip [--zip] [--odb] [--profile ID] [--date ISO|none]
+    "fab FILE.sparksmith OUT_DIR|OUT.zip [--zip] [--odb] [--ipc2581] [--all-variants] [--profile ID] [--date ISO|none]
                                    check the design and write Gerber X2, Excellon, job,
                                    pick-and-place, BOM, PDF drawings and (with --odb)
-                                   an ODB++ v8.1 .tgz archive; --date defaults to
+                                   an ODB++ v8.1 .tgz archive or (with --ipc2581) an
+                                   IPC-2581 Rev B XML package; --all-variants writes
+                                   shared bare-board fab/ once plus per-variant assembly
+                                   packages under variants/<slug>/; --date defaults to
                                    SOURCE_DATE_EPOCH or now (none: no date, for
                                    byte-identical output); a blocked export
                                    lists the errors that block it";
@@ -37,6 +41,8 @@ fn run(args: &[String]) -> Result<()> {
     };
     let mut zip = output.ends_with(".zip");
     let mut odb = false;
+    let mut ipc2581 = false;
+    let mut all_variants = false;
     let mut profile = None;
     let mut date = Some(now()?);
     let mut flags = rest.iter();
@@ -44,6 +50,8 @@ fn run(args: &[String]) -> Result<()> {
         match flag.as_str() {
             "--zip" => zip = true,
             "--odb" => odb = true,
+            "--ipc2581" => ipc2581 = true,
+            "--all-variants" => all_variants = true,
             "--profile" => match flags.next() {
                 Some(id) if !id.starts_with("--") => profile = Some(id.clone()),
                 _ => return Err("--profile needs a profile id or file".into()),
@@ -85,10 +93,22 @@ fn run(args: &[String]) -> Result<()> {
     if let Some(date) = date {
         options["creation_date"] = json!(date);
     }
-    if odb {
-        options["outputs"] = json!({ "odb": true });
+    if odb || ipc2581 {
+        let mut outs = serde_json::Map::new();
+        if odb {
+            outs.insert("odb".into(), json!(true));
+        }
+        if ipc2581 {
+            outs.insert("ipc2581".into(), json!(true));
+        }
+        options["outputs"] = Value::Object(outs);
     }
-    let reply = session.dispatch(json!({"command": "project.export_fabrication", "params": {
+    let command = if all_variants {
+        "project.export_variants_archive"
+    } else {
+        "project.export_fabrication"
+    };
+    let reply = session.dispatch(json!({"command": command, "params": {
         "output": output,
         "zip": zip,
         "profile": profile,
@@ -421,6 +441,137 @@ mod tests {
             "two consecutive fab --odb runs must have identical SHA-256"
         );
         assert_eq!(a, b);
+        Ok(())
+    }
+
+    #[test]
+    fn fab_ipc2581_two_consecutive_runs_produce_byte_identical_xml() -> super::Result<()> {
+        let shipped = sparksmith_io::standards::shipped_context()?;
+        let _context = shipped.enter();
+        sparksmith_io::new_project::shipped()?;
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        let dir = tempfile::tempdir()?;
+        let out1 = dir.path().join("fab-ipc-1");
+        let out2 = dir.path().join("fab-ipc-2");
+        let arg = |p: &std::path::Path| p.display().to_string();
+        for out in [&out1, &out2] {
+            run(&[
+                arg(&example),
+                arg(out),
+                "--ipc2581".into(),
+                "--date".into(),
+                "none".into(),
+            ])?;
+        }
+        let a = std::fs::read(out1.join("esp32-s31-devboard-ipc2581.xml"))?;
+        let b = std::fs::read(out2.join("esp32-s31-devboard-ipc2581.xml"))?;
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+        let text = std::str::from_utf8(&a)?;
+        assert!(text.contains("<IPC-2581 revision=\"B\""));
+        assert!(text.contains("<Stackup "));
+        assert!(text.contains("<LogicalNet "));
+        Ok(())
+    }
+
+    #[test]
+    fn fab_all_variants_exports_shared_fab_and_variant_subfolders_and_zip() -> super::Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("board.sparksmith");
+        let arg = |p: &std::path::Path| p.display().to_string();
+        let mut session =
+            sparksmith_automation::session::Session::new(sparksmith_automation::session::showcase(
+                sparksmith_core::library::standards::Context::fixture()?,
+                &sparksmith_core::StackupPresets::fixture()?,
+                sparksmith_core::rules::fixtures::prototype()?,
+            )?);
+        let r1 = session
+            .engine()
+            .project()
+            .instances
+            .first()
+            .ok_or("instance")?
+            .id;
+        // Add a "Lite" variant that leaves R1 unpopulated.
+        let rev = session.engine().revision();
+        super::execute(
+            &mut session,
+            json!({"command": "project.apply", "params": {
+                "expected_revision": rev,
+                "operation": {"editor": "Variant", "operation": {
+                    "command": "variant.add", "params": {"name": "Lite"}}},
+            }}),
+        )?;
+        let lite_id = session
+            .engine()
+            .project()
+            .variants
+            .by_name("Lite")
+            .ok_or("variant Lite")?
+            .id;
+        let rev = session.engine().revision();
+        super::execute(
+            &mut session,
+            json!({"command": "project.apply", "params": {
+                "expected_revision": rev,
+                "operation": {"editor": "Variant", "operation": {
+                    "command": "variant.set_population", "params": {
+                        "instances": [r1],
+                        "variant": lite_id,
+                        "population": "not_populated"
+                    }}},
+            }}),
+        )?;
+        super::execute(
+            &mut session,
+            json!({"command": "project.save", "params": {"path": arg(&project)}}),
+        )?;
+
+        let out_dir = dir.path().join("all-variants");
+        run(&[
+            arg(&project),
+            arg(&out_dir),
+            "--all-variants".into(),
+            "--ipc2581".into(),
+            "--date".into(),
+            "none".into(),
+        ])?;
+        assert!(out_dir.join("manifest.json").is_file());
+        assert!(out_dir.join("fab/board.gbrjob").is_file());
+        assert!(out_dir.join("fab/board-ipc2581.xml").is_file());
+        assert!(out_dir.join("fab/board-fabrication.pdf").is_file());
+        assert!(out_dir.join("variants/default/board-bom.csv").is_file());
+        assert!(
+            out_dir
+                .join("variants/default/board-assembly.pdf")
+                .is_file()
+        );
+        assert!(out_dir.join("variants/default/manifest.json").is_file());
+        assert!(out_dir.join("variants/lite/board-bom.csv").is_file());
+        assert!(out_dir.join("variants/lite/board-assembly.pdf").is_file());
+        assert!(out_dir.join("variants/lite/manifest.json").is_file());
+
+        let lite_manifest: Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("variants/lite/manifest.json"))?)?;
+        assert_eq!(lite_manifest["slug"], "lite");
+        assert_eq!(
+            lite_manifest["deltas"].as_array().map(Vec::len),
+            Some(1),
+            "Lite variant must record 1 DNP delta"
+        );
+
+        let out_zip = dir.path().join("all-variants.zip");
+        run(&[
+            arg(&project),
+            arg(&out_zip),
+            "--all-variants".into(),
+            "--zip".into(),
+            "--date".into(),
+            "none".into(),
+        ])?;
+        assert!(out_zip.is_file());
         Ok(())
     }
 }

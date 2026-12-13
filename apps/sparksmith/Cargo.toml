@@ -34,6 +34,7 @@ sparksmith-io.workspace = true
 sparksmith-update.workspace = true
 sparksmith-solidcraft.workspace = true
 sparksmith-automation.workspace = true
+sparksmith-assembly.workspace = true
 sparksmith-assist.workspace = true
 sparksmith-firmware.workspace = true
 sparksmith-hub-contract.workspace = true
