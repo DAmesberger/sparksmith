@@ -1,5 +1,6 @@
 //! Command-line access to Sparksmith's command engine (`sparksmith`). Every subcommand is a
 //! thin transport over `sparksmith_automation::Session`.
+mod assembly;
 mod check_bodies;
 mod design_body;
 mod fab;
@@ -7,6 +8,7 @@ mod fab_profile;
 mod firmware;
 mod interrupt;
 mod models;
+mod panel;
 mod part;
 mod pinout;
 mod plugin;
@@ -99,6 +101,8 @@ fn usage() -> String {
         models::USAGE,
         design_body::USAGE,
         fab::USAGE,
+        panel::USAGE,
+        assembly::USAGE,
         review_diff::USAGE,
         part::USAGE,
         plugin::USAGE,
@@ -469,6 +473,8 @@ fn run() -> Result<()> {
             print(&check_bodies::report(session.engine().project(), all))
         }
         [command, rest @ ..] if command == "fab" => fab::command(rest),
+        [command, rest @ ..] if command == "panel" => panel::run(rest),
+        [command, rest @ ..] if command == "assembly" => assembly::run(rest),
         [command, rest @ ..] if command == "pinout" => pinout::run(rest),
         [command, rest @ ..] if command == "firmware" => firmware::run(rest),
         [command, rest @ ..] if command == "fab-profile" => fab_profile::run(rest),

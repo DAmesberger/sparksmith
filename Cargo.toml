@@ -8,6 +8,7 @@ members = [
     "crates/io",
     "crates/solidcraft-integration",
     "crates/automation",
+    "crates/assembly",
     "crates/firmware",
     "crates/assist",
     "crates/generator-abi",
@@ -72,6 +73,7 @@ sparksmith-hub-contract = { path = "crates/hub-contract" }
 sparksmith-io = { path = "crates/io" }
 sparksmith-solidcraft = { path = "crates/solidcraft-integration" }
 sparksmith-automation = { path = "crates/automation" }
+sparksmith-assembly = { path = "crates/assembly" }
 sparksmith-firmware = { path = "crates/firmware" }
 sparksmith-assist = { path = "crates/assist" }
 sparksmith-generator-abi = { path = "crates/generator-abi" }

@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 sparksmith-core.workspace = true
+sparksmith-assembly.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-io.workspace = true
 sparksmith-solidcraft.workspace = true
