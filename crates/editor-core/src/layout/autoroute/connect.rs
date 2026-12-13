@@ -2292,10 +2292,11 @@ fn bus_geometry_cost(
         let smin_y = seg.start[1].min(seg.end[1]) - BUS_BAND_MM;
         let smax_y = seg.start[1].max(seg.end[1]) + BUS_BAND_MM;
 
-        for t in &project.tracks {
-            if t.layer != layer || t.net == net {
-                continue;
-            }
+        for t in project
+            .tracks
+            .iter()
+            .filter(|t| t.layer == layer && t.net != net)
+        {
             if t.start[0].max(t.end[0]) < smin_x
                 || t.start[0].min(t.end[0]) > smax_x
                 || t.start[1].max(t.end[1]) < smin_y
@@ -5401,6 +5402,41 @@ fn symmetric_wide_pad_fan(
     Some((polys, tips, leg_len))
 }
 
+/// Whether component instance `inst` carries duplicate pads for either half of
+/// differential pair `nets` (e.g. a USB-C receptacle's A6/B6 & A7/B7).
+fn instance_has_duplicate_pair_pads(all_pads: &[WorldPad], inst: Id, nets: [Id; 2]) -> bool {
+    let p_cnt = all_pads
+        .iter()
+        .filter(|p| p.instance == inst && p.net == nets[0])
+        .count();
+    let n_cnt = all_pads
+        .iter()
+        .filter(|p| p.instance == inst && p.net == nets[1])
+        .count();
+    p_cnt >= 2 || n_cnt >= 2
+}
+
+/// Whether segment `start -> end` is axis-aligned (horizontal or vertical) and
+/// at least `min_len_mm` long.
+fn is_axis_aligned_long_exit(start: Point, end: Point, min_len_mm: f64) -> bool {
+    let dx = (end[0] - start[0]).abs();
+    let dy = (end[1] - start[1]).abs();
+    (dx < 1e-3 || dy < 1e-3) && dx.max(dy) >= min_len_mm
+}
+
+/// Whether both pads of a duplicate-pin endpoint exit along straight
+/// axis-aligned tracks of at least `1.1 mm`, keeping the duplicate U-bridge
+/// zone unobstructed.
+fn duplicate_pair_exit_is_clear(cand_proj: &Project, pads: &[WorldPad; 2]) -> bool {
+    pads.iter().all(|pad| {
+        cand_proj.tracks.iter().any(|t| {
+            t.net == pad.net
+                && (euclid(t.start, pad.position) <= 0.25 || euclid(t.end, pad.position) <= 0.25)
+                && is_axis_aligned_long_exit(t.start, t.end, 1.1)
+        })
+    })
+}
+
 /// Route a differential-pair link whose start and/or end pads sit wider than
 /// the coupled pair pitch (e.g. ESD diodes, series resistors, wide headers) by
 /// placing exact mirror-symmetric 45° fans at the wide end(s) first and joining
@@ -5454,33 +5490,8 @@ fn try_pair_symmetric_wide_pad_route(
     // pair straight for >= 1.1 mm out of such a pad row leaves the duplicate
     // U-bridge zone unobstructed so no via bridge is ever forced.
     let all_pads = layout::pads(work);
-    let has_dup_pads = |inst: Id| -> bool {
-        let p_cnt = all_pads
-            .iter()
-            .filter(|p| p.instance == inst && p.net == nets[0])
-            .count();
-        let n_cnt = all_pads
-            .iter()
-            .filter(|p| p.instance == inst && p.net == nets[1])
-            .count();
-        p_cnt >= 2 || n_cnt >= 2
-    };
-    let start_has_dup = has_dup_pads(start_pads[0].instance);
-    let end_has_dup = has_dup_pads(end_pads[0].instance);
-    let dup_exit_clear = |cand_proj: &Project, pads: &[WorldPad; 2]| -> bool {
-        pads.iter().all(|pad| {
-            cand_proj.tracks.iter().any(|t| {
-                t.net == pad.net
-                    && (euclid(t.start, pad.position) <= 0.25
-                        || euclid(t.end, pad.position) <= 0.25)
-                    && {
-                        let dx = (t.end[0] - t.start[0]).abs();
-                        let dy = (t.end[1] - t.start[1]).abs();
-                        (dx < 1e-3 || dy < 1e-3) && dx.max(dy) >= 1.1
-                    }
-            })
-        })
-    };
+    let start_has_dup = instance_has_duplicate_pair_pads(&all_pads, start_pads[0].instance, nets);
+    let end_has_dup = instance_has_duplicate_pair_pads(&all_pads, end_pads[0].instance, nets);
     struct SymBest {
         out_delta: f64,
         dup_clear: bool,
@@ -5668,8 +5679,9 @@ fn try_pair_symmetric_wide_pad_route(
                                 (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
                                     - before_outside)
                                     .max(0.0);
-                            let dup_clear = (!start_has_dup || dup_exit_clear(&cand, start_pads))
-                                && (!end_has_dup || dup_exit_clear(&cand, end_pads));
+                            let dup_clear = (!start_has_dup
+                                || duplicate_pair_exit_is_clear(&cand, start_pads))
+                                && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
                             let c = layout::length::coupling(&cand, pair);
                             let uncoupled = c.uncoupled[0] + c.uncoupled[1];
                             let edge_skew = (lp - ln).abs();
@@ -5741,8 +5753,9 @@ fn try_pair_symmetric_wide_pad_route(
                     let out_delta = (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
                         - before_outside)
                         .max(0.0);
-                    let dup_clear = (!start_has_dup || dup_exit_clear(&cand, start_pads))
-                        && (!end_has_dup || dup_exit_clear(&cand, end_pads));
+                    let dup_clear = (!start_has_dup
+                        || duplicate_pair_exit_is_clear(&cand, start_pads))
+                        && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
                     let c = layout::length::coupling(&cand, pair);
                     let uncoupled = c.uncoupled[0] + c.uncoupled[1];
                     let tot_len = fan_len + len;

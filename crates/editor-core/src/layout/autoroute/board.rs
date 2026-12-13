@@ -3569,6 +3569,11 @@ fn plane_fallback_cuts_under_critical(
     false
 }
 
+/// Whether `pt` lies inside the flattened mechanical board outline.
+fn board_outline_contains(board_ring: &[Point], pt: Point) -> bool {
+    crate::geometry::polygon_contains(board_ring, pt)
+}
+
 /// Stage 5c: Automatic DRC-checked GND return-path stitching via insertion
 /// within `<= 2.0 mm` of any Stage 3 critical layer-change via whose primary
 /// adjacent reference plane changed between two GND planes.
@@ -3662,7 +3667,7 @@ pub(crate) fn insert_stage3_return_stitching_vias(
             for k in 0..ANGLES {
                 let theta = (k as f64) * std::f64::consts::TAU / (ANGLES as f64);
                 let cand = [via_pos[0] + r * theta.cos(), via_pos[1] + r * theta.sin()];
-                if !crate::geometry::polygon_contains(&board_ring, cand) {
+                if !board_outline_contains(&board_ring, cand) {
                     continue;
                 }
                 if ref_index.net_at_layer(fl, cand) != Some(Some(gnd_net))
@@ -4122,13 +4127,9 @@ fn via_hops(project: &Project, net: Id) -> Vec<(Point, Point, CopperLayer)> {
     hops
 }
 
-/// Stage 4d candidates, worst first, at most [`MAX_RIPUP_IMPROVEMENTS`].
-fn ripup_improvement_candidates(
-    project: &Project,
-    graph: &CopperGraph,
-    eligible: &dyn Fn(Id) -> bool,
-) -> Vec<ImprovementCandidate> {
-    let open_nets: BTreeSet<Id> = graph.airwires().iter().map(|(a, _)| a.net).collect();
+/// Deduplicated pad positions per net from `graph`, used for Euclidean MST
+/// length estimation in Stage 4d improvement selection.
+fn unique_pad_positions_by_net(graph: &CopperGraph) -> BTreeMap<Id, Vec<Point>> {
     let mut pads_by_net: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
     for p in graph.pads() {
         let list = pads_by_net.entry(p.net).or_default();
@@ -4139,6 +4140,27 @@ fn ripup_improvement_candidates(
             list.push(p.position);
         }
     }
+    pads_by_net
+}
+
+/// Widest track width currently routed on `net`, or `0.0` when `net` has none.
+fn net_max_track_width(project: &Project, net: Id) -> f64 {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.net == net)
+        .map(|t| t.width)
+        .fold(0.0, f64::max)
+}
+
+/// Stage 4d candidates, worst first, at most [`MAX_RIPUP_IMPROVEMENTS`].
+fn ripup_improvement_candidates(
+    project: &Project,
+    graph: &CopperGraph,
+    eligible: &dyn Fn(Id) -> bool,
+) -> Vec<ImprovementCandidate> {
+    let open_nets: BTreeSet<Id> = graph.airwires().iter().map(|(a, _)| a.net).collect();
+    let pads_by_net = unique_pad_positions_by_net(graph);
     let mut out = Vec::new();
     for (net, pads) in pads_by_net {
         if pads.len() < 2
@@ -4173,14 +4195,7 @@ fn ripup_improvement_candidates(
         }
         let mut blockers: BTreeSet<Id> = BTreeSet::new();
         for &(a, b, hop_layer) in &hops {
-            let reach = 0.5
-                * project
-                    .tracks
-                    .iter()
-                    .filter(|t| t.net == net)
-                    .map(|t| t.width)
-                    .fold(0.0, f64::max)
-                + HOP_BLOCKER_REACH_MM;
+            let reach = 0.5 * net_max_track_width(project, net) + HOP_BLOCKER_REACH_MM;
             for t in &project.tracks {
                 if t.net != net
                     && t.layer != hop_layer

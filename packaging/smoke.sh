@@ -26,8 +26,19 @@ case "$archive" in
         ditto "$mount" "$work/sparksmith-macos"
         hdiutil detach "$mount" > /dev/null
         rmdir "$mount" ;;
-    *) if command -v ditto >/dev/null 2>&1; then ditto -x -k "$archive" "$work"
-       else unzip -q "$archive" -d "$work"; fi ;;
+    *) if command -v ditto >/dev/null 2>&1; then
+           ditto -x -k "$archive" "$work"
+       elif command -v unzip >/dev/null 2>&1; then
+           unzip -q "$archive" -d "$work"
+       else
+           win_archive=$archive
+           win_work=$work
+           if command -v cygpath >/dev/null 2>&1; then
+               win_archive=$(cygpath -w "$archive")
+               win_work=$(cygpath -w "$work")
+           fi
+           powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$win_archive' -DestinationPath '$win_work' -Force"
+       fi ;;
 esac
 package=$(echo "$work"/sparksmith-*)
 case "$(uname -s)" in
