@@ -280,6 +280,15 @@ pub struct PdnPopoverControls<'a> {
     pub rails: &'a [(sparksmith_core::Id, String)],
 }
 
+/// Interactive 3D Studio backdrop & lighting controls embedded inside the 3D
+/// Layers & View popover (`Dark CAD` | `Studio Light` | `Studio Dark` and
+/// `Macro Tent` | `Contrast` | `Product` | `Soft`).
+pub struct StudioPopoverControls<'a> {
+    pub realistic: bool,
+    pub backdrop: &'a mut crate::lighting::StudioBackdrop,
+    pub studio_preset: &'a mut crate::pcb_renderer::StudioPreset,
+}
+
 /// The navigation bar's layer button and its popover of toggles for a
 /// board of `stack` and the Board interface entry `interface`, with
 /// the follow-the-net toggle `follow` (labelled
@@ -300,6 +309,7 @@ pub fn button(
     follow_label: &str,
     explode: &mut f32,
     mut pdn: Option<PdnPopoverControls<'_>>,
+    mut studio: Option<StudioPopoverControls<'_>>,
     canvas: egui::Rect,
 ) -> bool {
     let t = Tokens::get();
@@ -339,6 +349,9 @@ pub fn button(
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
                         explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
+                        if let Some(studio_controls) = studio.as_mut() {
+                            studio_rows(ui, studio_controls);
+                        }
                         if let Some(pdn_controls) = pdn.as_mut() {
                             pdn_heatmap_rows(ui, pdn_controls);
                         }
@@ -438,6 +451,62 @@ fn popover_pill(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
         color,
     );
     response
+}
+
+/// The popover's Studio caption, switchable studio floor/backdrop pills
+/// (`Dark CAD` | `Studio Light` | `Studio Dark`), and 256³ Studio IBL preset
+/// pills (`Macro Tent` | `Contrast` | `Product` | `Soft`).
+fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
+    use crate::lighting::StudioBackdrop;
+    use crate::pcb_renderer::StudioPreset;
+    let t = Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + t.space_4, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Studio",
+        FontId::proportional(t.font_caption),
+        t.text_dim,
+    );
+    ui.label(
+        egui::RichText::new("Backdrop")
+            .font(FontId::proportional(t.font_small))
+            .color(t.text_dim),
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        for mode in StudioBackdrop::ALL {
+            if popover_pill(ui, *studio.backdrop == mode, mode.label()).clicked()
+                && *studio.backdrop != mode
+            {
+                *studio.backdrop = mode;
+                *studio.studio_preset = mode.default_studio();
+            }
+        }
+    });
+    if studio.realistic {
+        ui.add_space(t.space_4);
+        ui.label(
+            egui::RichText::new("Lighting")
+                .font(FontId::proportional(t.font_small))
+                .color(t.text_dim),
+        );
+        for chunk in StudioPreset::ALL.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+                for &preset in chunk {
+                    if popover_pill(ui, *studio.studio_preset == preset, preset.label()).clicked() {
+                        *studio.studio_preset = preset;
+                    }
+                }
+            });
+        }
+    }
+    crate::kit::hint(
+        ui,
+        "Tack-sharp studio shadows, GTAO and softbox lighting",
+        "",
+    );
 }
 
 /// The popover's PDN Heatmap caption, inline mode selector, and inline
@@ -1028,6 +1097,7 @@ mod tests {
                     &mut follow,
                     "Follow",
                     &mut 0.0,
+                    None,
                     None,
                     canvas,
                 );

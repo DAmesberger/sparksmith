@@ -276,6 +276,67 @@ const TOP_SCRIM: RigLight = RigLight {
     grade: 0.7,
 };
 
+/// High-key studio product light-tent (`MacroTent`): sculpted warm-neutral
+/// key softbox (creating a soft lacquer sheen across the solder mask), broad
+/// cool fill panel, soft overhead scrim, and rear rim softbox over a bright
+/// seamless cyclorama floor for natural upward bounce onto stainless steel,
+/// gold pins, and curved solder fillets.
+pub(crate) const MACRO_TENT: Rig = Rig {
+    lights: &[
+        // Sculpted warm-neutral key softbox (upper left-rear) casting a lush
+        // studio sheen across the PCB solder mask & curved metallic bevels.
+        RigLight {
+            centre: [-1.25, -0.85, 1.45],
+            width_axis: [-0.562310291408, 0.826926899129, 0.0],
+            height_axis: [0.572434971110, 0.389255780355, 0.721661860662],
+            half_width: 0.48,
+            half_height: 0.62,
+            radiance: tint(WARM, 280.0),
+            grade: 0.55,
+        },
+        // Broad cool-white fill panel (right-front).
+        RigLight {
+            centre: [1.45, -0.60, 0.90],
+            width_axis: [-0.382351971515, -0.924016758440, 0.0],
+            height_axis: [-0.459708602660, 0.190224249377, 0.867456896150],
+            half_width: 0.78,
+            half_height: 0.68,
+            radiance: tint(COOL, 78.0),
+            grade: 0.55,
+        },
+        // Soft overhead studio lightbox scrim (keeps flat gold bright from above
+        // while preserving specular sheen contrast across the solder mask).
+        RigLight {
+            centre: [0.0, 0.0, 1.80],
+            width_axis: [1.0, 0.0, 0.0],
+            height_axis: [0.0, -1.0, 0.0],
+            half_width: 1.45,
+            half_height: 1.45,
+            radiance: grey(22.0),
+            grade: 0.70,
+        },
+        // Rear grazing rim softbox reaching down to the tabletop so both
+        // dark IC/header silhouettes and low-angle solder-mask views pick up
+        // a broad, softly feathered studio sheen.
+        RigLight {
+            centre: [0.55, 1.45, 0.55],
+            width_axis: [0.934997526318, -0.354654234121, 0.0],
+            height_axis: [-0.118545099628, -0.312527989928, 0.942482527618],
+            half_width: 0.52,
+            half_height: 0.62,
+            radiance: tint(COOL, 260.0),
+            grade: 0.62,
+        },
+    ],
+    cyclorama: Cyclorama {
+        floor: tint(WARM, 1.35),
+        wall: grey(1.15),
+        band: grey(0.50),
+        ceiling: tint(COOL, 0.85),
+        spill: 0.22,
+    },
+};
+
 impl Rig {
     pub(crate) fn key_white(&self) -> f64 {
         let Some(key) = self.lights.first() else {
