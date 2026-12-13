@@ -883,6 +883,59 @@ pub(crate) fn fanout_specific_pads_to_plane(
     )
 }
 
+fn has_forbid_corridors(project: &Project) -> bool {
+    project.floorplan.layers.iter().any(|l| {
+        l.corridors
+            .iter()
+            .any(|c| c.crossing == crate::model::floorplan::CrossingPolicy::Forbid)
+    })
+}
+
+/// True if segment `a -> b` on `layer` for `net` violates a `Forbid` corridor,
+/// allowing only a short (`<= 1.5 mm`) pad-escape stub directly off an endpoint
+/// pad that is itself physically located inside the `Forbid` corridor.
+fn segment_violates_forbid_with_escapes(
+    guard: &FloorplanGuidance,
+    net: Id,
+    layer: CopperLayer,
+    a: Point,
+    b: Point,
+    in_corridor_pads: &[Point],
+) -> bool {
+    if !guard.segment_violates_forbid_corridor(net, layer, a, b) {
+        return false;
+    }
+    let is_short_pad_escape = in_corridor_pads
+        .iter()
+        .any(|&pp| euclid(a, pp) <= 1.5 && euclid(b, pp) <= 1.5);
+    !is_short_pad_escape
+}
+
+fn new_tracks_violate_forbid(
+    before_next_id: Id,
+    cand: &Project,
+    guard: Option<&FloorplanGuidance>,
+    pad_positions: &[Point],
+) -> bool {
+    let Some(g) = guard else {
+        return false;
+    };
+    cand.tracks.iter().any(|t| {
+        if t.id < before_next_id {
+            return false;
+        }
+        if !g.segment_violates_forbid_corridor(t.net, t.layer, t.start, t.end) {
+            return false;
+        }
+        let is_short_pad_escape = pad_positions.iter().any(|&pp| {
+            g.segment_violates_forbid_corridor(t.net, t.layer, pp, pp)
+                && euclid(t.start, pp) <= 1.5
+                && euclid(t.end, pp) <= 1.5
+        });
+        !is_short_pad_escape
+    })
+}
+
 /// Like [`fanout_specific_pads_to_plane`] with an explicit via-sharing radius
 /// (e.g. wider in post-route Stage 5b stranded-pad stitching once all signals
 /// are already routed, while staying strictly below the 3.5 mm short-stitch
@@ -1027,6 +1080,11 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
                         if plan.reached
                             && !plan.edits.add.is_empty()
                             && edits_length(&plan.edits, net) <= max_share_len
+                            && !plan.edits.add.iter().any(|r| {
+                                fp_guidance.segment_violates_forbid_corridor(
+                                    r.net, r.layer, r.start, r.end,
+                                )
+                            })
                         {
                             let len = edits_length(&plan.edits, net);
                             let mut probe = work.clone();
@@ -1114,6 +1172,17 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
             });
         }
 
+        let pad_in_forbid = fp_guidance.segment_violates_forbid_corridor(
+            net,
+            pad_layer,
+            pad.position,
+            pad.position,
+        );
+        let escape_pads: &[Point] = if pad_in_forbid {
+            std::slice::from_ref(&pad.position)
+        } else {
+            &[]
+        };
         let index = RouteIndex::of(work);
         let fan_widths: &[f64] = if min_width + 1e-6 < fan_w {
             &[fan_w, min_width]
@@ -1133,8 +1202,14 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
                 if via_hits_open_paste_pad(work, cand, drill, diameter, ViaFill::None) {
                     continue;
                 }
-                if fp_guidance.segment_violates_forbid_corridor(net, pad_layer, pad.position, cand)
-                {
+                if segment_violates_forbid_with_escapes(
+                    &fp_guidance,
+                    net,
+                    pad_layer,
+                    pad.position,
+                    cand,
+                    escape_pads,
+                ) {
                     continue;
                 }
                 let via_req = ViaRequest {
@@ -1161,7 +1236,19 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
                     max_detour: Some(2.5),
                 };
                 let plan = router::plan(work, &index, &step_req);
-                if plan.reached && plan.via_placed {
+                if plan.reached
+                    && plan.via_placed
+                    && !plan.edits.add.iter().any(|r| {
+                        segment_violates_forbid_with_escapes(
+                            &fp_guidance,
+                            r.net,
+                            r.layer,
+                            r.start,
+                            r.end,
+                            escape_pads,
+                        )
+                    })
+                {
                     let mut probe = work.clone();
                     if apply_routes(&mut probe, plan.edits).is_ok()
                         && !adds_drc_defect(&before_drc, &probe)
@@ -1462,6 +1549,14 @@ pub(crate) fn connect_pad_pair_cached(
         );
     }
 
+    let fp_guard = if !work.floorplan.is_empty()
+        && (!pricing.forbidden_portals.is_empty() || has_forbid_corridors(work))
+    {
+        Some(FloorplanGuidance::from_project(work, space, profile))
+    } else {
+        None
+    };
+
     // Attempt 0: if caller provided a global negotiated path (PathFinder v2),
     // verify its vias/portals are still unblocked in the patched `RouteSpace`
     // before spending detailed push-and-shove work on it.
@@ -1521,7 +1616,14 @@ pub(crate) fn connect_pad_pair_cached(
                 straight_mm,
                 &before_drc,
             ) {
-                Ok((cand, len, shoved, layers)) => {
+                Ok((cand, len, shoved, layers))
+                    if !new_tracks_violate_forbid(
+                        work.next_id,
+                        &cand,
+                        fp_guard.as_ref(),
+                        &[pad_a.position, pad_b.position],
+                    ) =>
+                {
                     *work = cand;
                     return (
                         SingleOutcome::Routed {
@@ -1533,6 +1635,14 @@ pub(crate) fn connect_pad_pair_cached(
                         failed_portals,
                         failed_vias,
                     );
+                }
+                Ok(_) => {
+                    for leg in &gpath.legs {
+                        if let Some(&mid_p) = leg.portals.get(leg.portals.len() / 2) {
+                            failed_portals.push((leg.layer, mid_p));
+                            params.banned_portals.insert((leg.layer, mid_p));
+                        }
+                    }
                 }
                 Err((_, blocker, failed_via, _)) => {
                     if let Some(vid) = failed_via {
@@ -1624,7 +1734,14 @@ pub(crate) fn connect_pad_pair_cached(
                     straight_mm,
                     &before_drc,
                 ) {
-                    Ok((cand, len, shoved, layers)) => {
+                    Ok((cand, len, shoved, layers))
+                        if !new_tracks_violate_forbid(
+                            work.next_id,
+                            &cand,
+                            fp_guard.as_ref(),
+                            &[pad_a.position, pad_b.position],
+                        ) =>
+                    {
                         *work = cand;
                         return (
                             SingleOutcome::Routed {
@@ -1636,6 +1753,18 @@ pub(crate) fn connect_pad_pair_cached(
                             failed_portals,
                             failed_vias,
                         );
+                    }
+                    Ok(_) => {
+                        if let Some(mid_portal) = tpath
+                            .legs
+                            .first()
+                            .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
+                        {
+                            failed_portals.push(mid_portal);
+                            params.banned_portals.insert(mid_portal);
+                        } else {
+                            break;
+                        }
                     }
                     Err((reason, blocker, failed_via, bnet)) => {
                         last_reason = reason;
@@ -1725,11 +1854,6 @@ pub(crate) fn connect_pad_pair_cached(
         .filter(|l| end_layers.contains(l))
         .collect();
     if !shared.is_empty() {
-        let fp_guard = if !pricing.forbidden_portals.is_empty() && !work.floorplan.is_empty() {
-            Some(FloorplanGuidance::from_project(work, space, profile))
-        } else {
-            None
-        };
         let base_index = RouteIndex::of(work);
         let mut try_widths = vec![width];
         if straight_mm <= topo::DEFAULT_NECK_RADIUS_MM * 2.0
@@ -1759,9 +1883,15 @@ pub(crate) fn connect_pad_pair_cached(
                         let plan = router::plan(work, &base_index, &req);
                         if plan.reached {
                             let violates_forbid = fp_guard.as_ref().is_some_and(|g| {
+                                let esc: Vec<Point> = [pad_a.position, pad_b.position]
+                                    .into_iter()
+                                    .filter(|&pp| {
+                                        g.segment_violates_forbid_corridor(net, layer, pp, pp)
+                                    })
+                                    .collect();
                                 plan.edits.add.iter().any(|r| {
-                                    g.segment_violates_forbid_corridor(
-                                        r.net, r.layer, r.start, r.end,
+                                    segment_violates_forbid_with_escapes(
+                                        g, r.net, r.layer, r.start, r.end, &esc,
                                     )
                                 })
                             });
@@ -1894,7 +2024,9 @@ fn try_direct_octilinear_fast_path(
         .filter(|gp| gp.vias.is_empty() && gp.legs.len() == 1)
         .map(|gp| gp.legs[0].layer);
 
-    let fp_guard = if !pricing.forbidden_portals.is_empty() && !work.floorplan.is_empty() {
+    let fp_guard = if !work.floorplan.is_empty()
+        && (!pricing.forbidden_portals.is_empty() || has_forbid_corridors(work))
+    {
         Some(FloorplanGuidance::from_project(work, space, profile))
     } else {
         None
@@ -2028,10 +2160,13 @@ fn try_direct_octilinear_fast_path(
                 continue;
             }
             if fp_guard.as_ref().is_some_and(|g| {
-                edits
-                    .add
-                    .iter()
-                    .any(|r| g.segment_violates_forbid_corridor(r.net, r.layer, r.start, r.end))
+                let esc: Vec<Point> = [pad_a.position, pad_b.position]
+                    .into_iter()
+                    .filter(|&pp| g.segment_violates_forbid_corridor(net, layer, pp, pp))
+                    .collect();
+                edits.add.iter().any(|r| {
+                    segment_violates_forbid_with_escapes(g, r.net, r.layer, r.start, r.end, &esc)
+                })
             }) {
                 continue;
             }

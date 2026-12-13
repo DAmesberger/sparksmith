@@ -149,6 +149,22 @@ impl GeneratorsParams {
 /// its values, citation and note. The presets' values and notes would
 /// outgrow a model's reply budget.
 fn compact_presets(description: &mut Value, full: Option<&str>) {
+    // Strip desktop-form widget hints from compact parameter listings so
+    // parameter-rich generators stay well within the model reply budget;
+    // `{detail: true}` returns the full descriptor including UI hints.
+    if let Some(params) = description.get_mut("params").and_then(Value::as_array_mut) {
+        for param in params.iter_mut() {
+            if let Some(obj) = param.as_object_mut() {
+                obj.remove("tier");
+                obj.remove("visible_when");
+                obj.remove("derived_from");
+                obj.remove("quick_values");
+                if let Some(ty) = obj.get_mut("type").and_then(Value::as_object_mut) {
+                    ty.remove("step");
+                }
+            }
+        }
+    }
     let Some(presets) = description.get_mut("presets").and_then(Value::as_array_mut) else {
         return;
     };

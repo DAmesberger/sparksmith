@@ -155,13 +155,14 @@ fn instantiate_from_library_loads_saved_block_project_in_one_undo_step() -> Test
     let dir = tempfile::tempdir()?;
     let block_file = dir.path().join("ref-stage.sparksmith");
 
-    // Author and save a reference-layout block project.
+    // Author and save a reference-layout block project using parts not already
+    // assigned to an existing block on the example board (R2 is in Power LED).
     let mut author = open()?;
-    let (r1, r2) = (id(&author, "R1")?, id(&author, "R2")?);
+    let (r1, r3) = (id(&author, "R1")?, id(&author, "R3")?);
     let made = block_op(
         &mut author,
         "block.add",
-        json!({"parts": [r1, r2], "name": "PowerStageRef"}),
+        json!({"parts": [r1, r3], "name": "PowerStageRef"}),
     );
     assert_eq!(made["ok"], true, "{made}");
     let src_block_id = made["result"]["outcome"]["block"].clone();

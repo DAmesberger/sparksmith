@@ -21,13 +21,10 @@ const MAX_PATH: usize = 4096;
 pub struct FirmwareParams {
     pub instance: Id,
     pub emitter: Emitter,
-    /// The output file for `firmware.export`; ignored by the preview. It
-    /// must not exist yet.
+    /// Output file for `firmware.export` (must not exist); ignored by preview.
     #[serde(default)]
     pub path: Option<sparksmith_core::permission::FilePath>,
-    /// C4: the user template's file (a Rhai script, at most 256 KiB) for
-    /// the `user` emitter. Its SHA-256 must equal the emitter's
-    /// `template` hash.
+    /// Rhai template file (<=256 KiB) for `user` emitter; SHA-256 must match `template`.
     #[serde(default)]
     pub template_file: Option<sparksmith_core::permission::FilePath>,
 }

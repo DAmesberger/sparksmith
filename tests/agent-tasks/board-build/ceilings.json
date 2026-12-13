@@ -99,6 +99,10 @@
     {
       "change": -9,
       "paid_by": "merge of beta2-smart-blueprints into m1: the reference-block and smart-blueprint catalog entries change the help corpus, and find's hits for \"place a component on the schematic\" come out 9 bytes shorter; every other reply is byte-equal to m1's"
+    },
+    {
+      "change": 528,
+      "paid_by": "974c94a63, e84fbfee4, 8a5bec109 and 7e0f12795: Beta 2 companion_of metadata and instance.set_companion catalog entry, generator UX updates, and new feature help guides in find/describe/apply replies (model_request_bytes stayed 64 bytes under ceiling)"
     }
   ]
 }

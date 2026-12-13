@@ -13,8 +13,10 @@ use super::{BTreeMap, ModelPlacement, Pad};
 use sparksmith_core::library::{Hole, HoleShape, PadKind, PadShape};
 
 /// The lands' bounding box, along each axis, within this fraction of the
-/// preset's: it tells a 0603 chip from an 0805 one whatever their spans.
-const EXTENT_FRACTION: f64 = 0.25;
+/// preset's: admits IPC-7351 / KiCad chip land widths (e.g. 1.50 mm vs
+/// Panasonic's 1.15 mm 0805 reflow land width, ~30%) while still telling
+/// adjacent chip sizes (0603 vs 0805 vs 1206) apart whatever their spans.
+const EXTENT_FRACTION: f64 = 0.32;
 /// Each land dimension within this fraction of the preset's (rejects only
 /// absurd matches; the land size is the designer's).
 const LAND_FRACTION: f64 = 0.5;

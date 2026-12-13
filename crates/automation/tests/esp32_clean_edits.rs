@@ -170,11 +170,23 @@ fn the_board_widened_and_back_stays_clean() -> Fallible {
         );
         Ok([now[0] - was[0], now[1] - was[1]])
     };
-    for part in ["J1", "U3", "U1", "J2", "J3", "SW2"] {
+    // Center-held parts (J1, U3, U1) move +5.0 mm (width/2), left-edge-held
+    // parts (J2, SW1) stay fixed at their left-edge inset (0.0 mm), and
+    // right-edge-held parts (J3, J4, SW2) follow the right edge (+10.0 mm).
+    for (part, expected_dx) in [
+        ("J1", 5.0),
+        ("U3", 5.0),
+        ("U1", 5.0),
+        ("J2", 0.0),
+        ("SW1", 0.0),
+        ("J3", 10.0),
+        ("J4", 10.0),
+        ("SW2", 10.0),
+    ] {
         let by = moved(part)?;
         assert!(
-            (by[0] - 5.0).abs() < 1e-6 && by[1].abs() < 1e-6,
-            "{part} moved {by:?}"
+            (by[0] - expected_dx).abs() < 1e-6 && by[1].abs() < 1e-6,
+            "{part} moved {by:?}, expected [{expected_dx}, 0.0]"
         );
     }
     let wide = clean_edit(

@@ -393,7 +393,7 @@ fn a_rejected_combination_is_explained_inline_and_never_applied() -> TestResult 
     let first = preview.lines.first().ok_or("no line")?;
     assert_eq!(first.level, Level::Error);
     assert_eq!(first.terminals, [T1, T2]);
-    assert!(!first.text.is_empty() && first.text.chars().count() <= 80);
+    assert!(!first.text.is_empty() && first.text.chars().count() <= model::MAX_LINE_TEXT);
     assert_eq!(
         preview.gate(),
         Some("Resolve the rejected combination above to apply")

@@ -2293,6 +2293,20 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                             }
                             let cur_vias = net_via_count(&trial, &[net]);
                             let rem_budget = try_budget.saturating_sub(cur_vias);
+                            let fp_pricing = if use_floorplan || has_blueprints {
+                                let sp = RouteSpace::of(&trial);
+                                let mut g = if use_floorplan {
+                                    FloorplanGuidance::from_project(&trial, &sp, profile)
+                                } else {
+                                    FloorplanGuidance::default()
+                                };
+                                if has_blueprints {
+                                    g.merge_blueprint(&sp, &bp_guides, &bp_plan.barriers);
+                                }
+                                g.portal_pricing_for(&[net])
+                            } else {
+                                PortalPricing::default()
+                            };
                             match connect_pad_pair(
                                 &mut trial,
                                 net,
@@ -2305,7 +2319,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                 rem_budget as u32,
                                 try_detour,
                                 brief.mode,
-                                &PortalPricing::default(),
+                                &fp_pricing,
                                 None,
                             ) {
                                 SingleOutcome::Routed { .. } => {
@@ -2544,6 +2558,20 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         let mut routed_direct = false;
                         let mut last_blocked: Option<(String, Option<ObjectRef>, Vec<CutReport>)> =
                             None;
+                        let fp_pricing = if use_floorplan || has_blueprints {
+                            let sp = RouteSpace::of(&work);
+                            let mut g = if use_floorplan {
+                                FloorplanGuidance::from_project(&work, &sp, profile)
+                            } else {
+                                FloorplanGuidance::default()
+                            };
+                            if has_blueprints {
+                                g.merge_blueprint(&sp, &bp_guides, &bp_plan.barriers);
+                            }
+                            g.portal_pricing_for(&[net])
+                        } else {
+                            PortalPricing::default()
+                        };
                         for &try_w in &try_widths {
                             match connect_pad_pair(
                                 &mut work,
@@ -2557,7 +2585,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                 via_budget,
                                 brief.max_detour,
                                 brief.mode,
-                                &PortalPricing::default(),
+                                &fp_pricing,
                                 None,
                             ) {
                                 SingleOutcome::Routed { .. } => {
@@ -2620,6 +2648,20 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                         ..Default::default()
                                     },
                                 );
+                                let fp_pricing_rip = if use_floorplan || has_blueprints {
+                                    let sp = RouteSpace::of(&trial);
+                                    let mut g = if use_floorplan {
+                                        FloorplanGuidance::from_project(&trial, &sp, profile)
+                                    } else {
+                                        FloorplanGuidance::default()
+                                    };
+                                    if has_blueprints {
+                                        g.merge_blueprint(&sp, &bp_guides, &bp_plan.barriers);
+                                    }
+                                    g.portal_pricing_for(&[net])
+                                } else {
+                                    PortalPricing::default()
+                                };
                                 let bridged = try_widths.iter().any(|&try_w| {
                                     matches!(
                                         connect_pad_pair(
@@ -2634,7 +2676,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                             via_budget,
                                             brief.max_detour,
                                             brief.mode,
-                                            &PortalPricing::default(),
+                                            &fp_pricing_rip,
                                             None,
                                         ),
                                         SingleOutcome::Routed { .. }

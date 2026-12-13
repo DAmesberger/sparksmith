@@ -83,7 +83,7 @@ def build(s, L, S, PCB):
     R.path("VBUS", [pad("C1", "1"), (5.6, 9.35), (5.6, 7.03), pad("J2", "1")], PWR, note="to J2.1")
     R.path("GND", [pad("U2", "2"), (10.0, 13.0)], 0.3, note="LDO GND")
     R.via("GND", (10.0, 13.0))
-    R.drop("GND", pad("C1", "2"), (7.0, 13.15), 0.4)
+    R.drop("GND", pad("C1", "2"), (5.85, 13.0), 0.4)
     R.drop("GND", pad("C2", "2"), (8.0, 16.6), 0.4)
     R.path("+3V3", [pad("U2", "5"), pad("C2", "1")], PWR, note="LDO OUT to C2")
     R.drop("+3V3", pad("U2", "5"), (8.6, 15.5), 0.4)

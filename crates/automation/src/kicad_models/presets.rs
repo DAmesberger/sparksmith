@@ -1384,14 +1384,14 @@ fn by_evidence(
                 }))
     };
     // Variants of one another: one generator's presets of one kind of
-    // part (the component's prefix: a chip resistor is no variant of a
-    // chip capacitor).
+    // part (the component's prefix) with the same lead positions (a
+    // socket and a male header share leads; an 0603 and an 0805 do not).
     let kind = |index: usize| {
         let c = &candidates[index];
-        let prefix = c.shape.prefix.as_deref();
-        (c.generator.as_str(), prefix.unwrap_or_default())
+        let prefix = c.shape.prefix.as_deref().unwrap_or_default();
+        (c.generator.as_str(), prefix, lead_footprint(c))
     };
-    let kinds: std::collections::BTreeSet<(&str, &str)> =
+    let kinds: std::collections::BTreeSet<(&str, &str, LeadFootprint)> =
         pool.iter().map(|(i, _)| kind(*i)).collect();
     let mut kept = Vec::with_capacity(pool.len());
     let mut dropped = Vec::new();
@@ -1437,28 +1437,31 @@ fn by_evidence(
     kept
 }
 
+type LeadFootprint = Vec<(String, [i64; 2])>;
+
+fn lead_footprint(c: &Candidate) -> LeadFootprint {
+    let mut leads: Vec<(String, [i64; 2])> = c
+        .shape
+        .leads
+        .iter()
+        .map(|(key, contact)| (key.clone(), [contact[0], contact[1]]))
+        .collect();
+    leads.sort();
+    leads
+}
+
 /// The preset of `index`'s generator and kind that keeps its generator's
 /// defaults and has the same leads at the same places and the same lands
 /// in the same order (a male pin header of a socket's pins and pitch).
 fn twin(candidates: &[Candidate], index: usize) -> Option<usize> {
     let of = &candidates[index];
     let prefix = |c: &Candidate| c.shape.prefix.clone();
-    let leads = |c: &Candidate| {
-        let mut leads: Vec<(String, [i64; 2])> = c
-            .shape
-            .leads
-            .iter()
-            .map(|(key, contact)| (key.clone(), [contact[0], contact[1]]))
-            .collect();
-        leads.sort();
-        leads
-    };
     let pads = |c: &Candidate| c.shape.terminals.clone();
     candidates.iter().position(|c| {
         c.departures.is_empty()
             && c.generator == of.generator
             && prefix(c) == prefix(of)
-            && leads(c) == leads(of)
+            && lead_footprint(c) == lead_footprint(of)
             && pads(c) == pads(of)
     })
 }
@@ -1781,7 +1784,7 @@ mod tests {
             presets.identify(&engine, &r0603, "?", &Facts::default(), None, None)?,
             Err(Miss::PrefixMismatch { .. })
         ));
-        let mut crystal = chip(2.4, [1.0, 3.0])?;
+        let mut crystal = chip(2.45, [1.0, 3.0])?;
         for pad in &mut crystal {
             let [x, y] = pad.position.to_mm_f64();
             pad.position = PointNm::from_mm_f64_rounded([y, x])?;

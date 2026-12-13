@@ -651,8 +651,36 @@ fn a_new_qfn_places_on_a_routed_imported_sheet() -> Fallible<()> {
             },
         )))
     };
-    // A pin on the SIG wire, which runs from R1 pin 2 at (20, −23.81)
-    // to (25, −23.81) on our sheet: refused, naming its net and the pin.
+    // Clear of the wires it places; no routed net changes.
+    let before = engine.project().nets.clone();
+    engine.apply(engine.revision(), place([100.0, -100.0])?)?;
+    for net in &before {
+        let after = engine.project().net(net.id).ok_or("a net went")?;
+        assert_eq!(after.terminals, net.terminals, "{}", net.name);
+    }
+    // Once placed on the board, moving a pin onto the routed SIG wire (which
+    // runs from R1 pin 2 at (20, −23.81) to (25, −23.81) on our sheet) is
+    // refused, naming its net and the pin.
+    let u1 = engine
+        .project()
+        .instance_by_designator("U1")
+        .ok_or("U1")?
+        .id;
+    let occ = engine
+        .project()
+        .occurrences_of(u1)
+        .next()
+        .ok_or("U1 occurrence")?
+        .id;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(sparksmith_core::layout::LayoutCommand::Place {
+            instance: u1,
+            position: [15.0, 5.0],
+            rotation_deg: 0.0,
+            layer: sparksmith_core::Layer::Top,
+        }),
+    )?;
     let pin = engine
         .project()
         .library
@@ -666,7 +694,13 @@ fn a_new_qfn_places_on_a_routed_imported_sheet() -> Fallible<()> {
     let sig = engine.project().net_name(sig).to_owned();
     let revision = engine.revision();
     let refused = engine
-        .apply(revision, place([22.0 - pin[0], -23.81 - pin[1]])?)
+        .apply(
+            revision,
+            Operation::Schematic(sparksmith_core::schematic::SchematicCommand::MoveUnit {
+                occurrence: occ,
+                position: PointNm::from_mm_f64_rounded([22.0 - pin[0], -23.81 - pin[1]])?,
+            }),
+        )
         .err()
         .ok_or("a pin on the routed wire joins SIG")?
         .to_string();
@@ -676,13 +710,6 @@ fn a_new_qfn_places_on_a_routed_imported_sheet() -> Fallible<()> {
         "{refused}"
     );
     assert_eq!(engine.revision(), revision);
-    // Clear of the wires it places; no routed net changes.
-    let before = engine.project().nets.clone();
-    engine.apply(engine.revision(), place([100.0, -100.0])?)?;
-    for net in &before {
-        let after = engine.project().net(net.id).ok_or("a net went")?;
-        assert_eq!(after.terminals, net.terminals, "{}", net.name);
-    }
     Ok(())
 }
 
