@@ -15,11 +15,95 @@
 //! workspace `preview()` does (MIT, revision 4f3ac07; see ATTRIBUTION.md):
 //! `[x, y, z, kind, r, g, b, outer, axis xyz, inner, ref_dist², min_dist, …]`
 //! with kind 0 directional (xyz toward the light), 1 point, 4 ambient.
-use crate::pcb_renderer::{ProductLook, StudioPreset};
+use crate::pcb_renderer::{ProductLook, StudioPreset, StudioRoom};
 use sparksmith_solidcraft::{
-    geom::{Aabb3, Vec3},
+    geom::{Aabb3, Vec3, prelude::*},
     viewport::Camera,
 };
+
+/// Switchable 3D viewport studio floor / backdrop mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StudioBackdrop {
+    /// Classic dark CAD sweep with subtle contact shadows.
+    DarkCad,
+    /// High-key seamless light studio cyclorama (`#E3E5E9`) with directional
+    /// soft shadow catcher and `MacroTent` softbox IBL.
+    #[default]
+    StudioLight,
+    /// Dramatic dark slate studio floor (`#1E2127`) with directional soft
+    /// shadow catcher and crisp rim/key separation.
+    StudioDark,
+}
+
+impl StudioBackdrop {
+    pub const ALL: [StudioBackdrop; 3] = [
+        StudioBackdrop::DarkCad,
+        StudioBackdrop::StudioLight,
+        StudioBackdrop::StudioDark,
+    ];
+
+    pub fn id(self) -> u32 {
+        match self {
+            StudioBackdrop::DarkCad => 0,
+            StudioBackdrop::StudioLight => 1,
+            StudioBackdrop::StudioDark => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StudioBackdrop::DarkCad => "Dark CAD",
+            StudioBackdrop::StudioLight => "Studio Light",
+            StudioBackdrop::StudioDark => "Studio Dark",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            StudioBackdrop::DarkCad => "dark_cad",
+            StudioBackdrop::StudioLight => "studio_light",
+            StudioBackdrop::StudioDark => "studio_dark",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.slug() == s)
+    }
+
+    /// Recommended IBL preset paired with this backdrop mode.
+    pub fn default_studio(self) -> StudioPreset {
+        match self {
+            StudioBackdrop::StudioLight => StudioPreset::MacroTent,
+            StudioBackdrop::StudioDark => StudioPreset::Contrast,
+            StudioBackdrop::DarkCad => StudioPreset::MacroTent,
+        }
+    }
+
+    /// Whether the 3D shadow-receiving infinite studio floor plane is drawn.
+    pub fn has_studio_floor(self) -> bool {
+        matches!(self, StudioBackdrop::StudioLight | StudioBackdrop::StudioDark)
+    }
+}
+
+/// Filmic HDR tone mapper used by the fullscreen post-processing pass.
+/// Strictly tack-sharp edge-to-edge (no shallow depth-of-field blur).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToneMapMode {
+    /// AgX Studio filmic curve with clean specular desaturation toward white.
+    #[default]
+    AgXStudio,
+    /// Khronos PBR Neutral curve (legacy / colorimetric reference).
+    PbrNeutral,
+}
+
+impl ToneMapMode {
+    pub fn id(self) -> u32 {
+        match self {
+            ToneMapMode::AgXStudio => 0,
+            ToneMapMode::PbrNeutral => 1,
+        }
+    }
+}
 
 /// Most lights the viewport shader reads.
 pub const MAX_LIGHTS: usize = 21;
@@ -42,6 +126,7 @@ pub const STUDIO_INTENSITY: f32 = 1.0;
 /// Seen low, that sheen was a hard-edged white shaft across the board; the
 /// gloss mask's coat roughness (`material::mask_coat_roughness`) now keeps
 /// its edges soft.
+#[cfg(test)]
 pub const STUDIO: StudioPreset = StudioPreset::Contrast;
 const STUDIO_TURN_DEG: f32 = 285.0;
 /// Scale of the direct lights' records.
@@ -155,9 +240,135 @@ pub fn studio(camera: &Camera, bounds: &Aabb3) -> Vec<[f32; 16]> {
     rig
 }
 
+/// World-space directional key light for `StudioLight` / `StudioDark` modes
+/// (upper left-rear, casting crisp-to-soft studio shadows forward-right across
+/// the PCB and onto the studio floor).
+const STUDIO_KEY_AZIMUTH_DEG: f64 = -128.0;
+const STUDIO_KEY_ELEVATION_DEG: f64 = 52.0;
+
+/// Unit vector pointing **toward** the primary shadow-casting key light for
+/// `camera` and `backdrop`.
+pub fn shadow_key_direction(camera: &Camera, backdrop: StudioBackdrop) -> Vec3 {
+    let dir = match backdrop {
+        StudioBackdrop::StudioLight | StudioBackdrop::StudioDark => {
+            fixed(camera, STUDIO_KEY_AZIMUTH_DEG, STUDIO_KEY_ELEVATION_DEG)
+        }
+        StudioBackdrop::DarkCad => around(camera, KEY.0, KEY.1),
+    };
+    dir.normalized().unwrap_or(Vec3::Z)
+}
+
+/// The direct lights for `camera` looking at a model within `bounds` under the
+/// selected [`StudioBackdrop`]. Light 0 always aligns with
+/// [`shadow_key_direction`] so the `2048²` directional shadow map matches the
+/// primary key light.
+pub fn studio_for(camera: &Camera, bounds: &Aabb3, backdrop: StudioBackdrop) -> Vec<[f32; 16]> {
+    if backdrop == StudioBackdrop::DarkCad {
+        return studio(camera, bounds);
+    }
+    let below = camera.pitch < 0.0;
+    let direct = if below { DIRECT * BELOW_DIRECT } else { DIRECT };
+    let mut rig = Vec::with_capacity(6);
+    // Light 0: world-aligned directional key light paired with the 2048² shadow map.
+    let key_dir = shadow_key_direction(camera, backdrop);
+    let key_intensity = match backdrop {
+        StudioBackdrop::StudioLight => 1.05,
+        StudioBackdrop::StudioDark => 1.15,
+        StudioBackdrop::DarkCad => KEY.2,
+    };
+    rig.push(record(
+        key_dir,
+        0.0,
+        [1.0, 0.985, 0.955],
+        key_intensity * direct,
+        1.0,
+    ));
+    // Light 1: gentle cool opposite fill so shadow sides stay rich without washing out AO.
+    let fill_intensity = match backdrop {
+        StudioBackdrop::StudioLight => 0.16,
+        StudioBackdrop::StudioDark => 0.12,
+        StudioBackdrop::DarkCad => FILL.2,
+    };
+    rig.push(record(
+        around(camera, 58.0, 28.0),
+        0.0,
+        [0.95, 0.98, 1.0],
+        fill_intensity * direct,
+        1.0,
+    ));
+    // Light 2: crisp grazing rim outlining component & connector silhouettes.
+    let rim_intensity = match backdrop {
+        StudioBackdrop::StudioLight => 0.14,
+        StudioBackdrop::StudioDark => 0.24,
+        StudioBackdrop::DarkCad => RIM.2,
+    };
+    rig.push(record(
+        around(camera, 165.0, 16.0),
+        0.0,
+        [0.93, 0.96, 1.0],
+        rim_intensity * direct,
+        1.0,
+    ));
+    // Subtle upward floor bounce for vertical metal faces.
+    let bounce = if backdrop == StudioBackdrop::StudioLight {
+        0.12
+    } else {
+        0.08
+    };
+    for az in [45.0, 225.0] {
+        rig.push(record(
+            fixed(camera, az, -22.0),
+            0.0,
+            [1.0, 0.99, 0.97],
+            bounce * direct,
+            1.0,
+        ));
+    }
+    if below {
+        rig.push(record(Vec3::ZERO, 4.0, [1.0; 3], BELOW_AMBIENT, 1.0));
+    }
+    rig.truncate(MAX_LIGHTS);
+    rig
+}
+
+/// Product look configured for `preset` and optional `bounds`, enabling
+/// [`StudioRoom`] box-projected studio reflections when `bounds` is non-empty.
+pub fn look_for(preset: StudioPreset, bounds: Option<&Aabb3>) -> ProductLook {
+    let rotation_deg = match preset {
+        StudioPreset::MacroTent => 25.0_f32,
+        StudioPreset::Contrast => STUDIO_TURN_DEG,
+        StudioPreset::Product => 35.0_f32,
+        StudioPreset::Soft => 20.0_f32,
+    };
+    let intensity = match preset {
+        StudioPreset::MacroTent => 1.05,
+        _ => STUDIO_INTENSITY,
+    };
+    let room = bounds.filter(|b| !b.is_empty()).map(|b| {
+        let c = b.center();
+        let dx = (b.max.x - b.min.x).max(1.0);
+        let dy = (b.max.y - b.min.y).max(1.0);
+        let dz = (b.max.z - b.min.z).max(1.0);
+        let extent = dx.max(dy).max(dz * 2.0).max(12.0) as f32;
+        StudioRoom {
+            origin: [c.x as f32, c.y as f32, b.min.z as f32],
+            extent,
+            footprint: [(dx * 0.5) as f32, (dy * 0.5) as f32],
+        }
+    });
+    ProductLook {
+        exposure: EXPOSURE,
+        studio: preset,
+        rotation: rotation_deg.to_radians(),
+        intensity,
+        room,
+    }
+}
+
 /// The product look: the studio fixed in the world (it does not turn with
 /// the camera). Patterns are in millimetres (the frame's `units_per_mm`) at
 /// glass style 7628 (the look graphs' pitch). The same for every view and model.
+#[cfg(test)]
 pub fn look() -> ProductLook {
     ProductLook {
         exposure: EXPOSURE,
@@ -177,7 +388,6 @@ pub fn ao_radius(bounds: &Aabb3) -> f32 {
 pub(crate) mod tests {
     use super::*;
     use sparksmith_core::Fabrication;
-    use sparksmith_solidcraft::geom::prelude::*;
     use sparksmith_solidcraft::material::{BodyKind, material};
     use sparksmith_solidcraft::viewport::surface::OpaqueSurface;
 
@@ -341,5 +551,30 @@ pub(crate) mod tests {
         };
         assert!((ao_radius(&part) - 0.15).abs() < 1e-6);
         assert!(ao_radius(&Aabb3::EMPTY).is_finite());
+    }
+
+    #[test]
+    fn studio_modes_and_box_projected_room_are_valid() -> Result<(), Box<dyn std::error::Error>> {
+        let b = board();
+        let cam = camera(35.0, 40.0);
+        for backdrop in StudioBackdrop::ALL {
+            assert_eq!(StudioBackdrop::from_slug(backdrop.slug()), Some(backdrop));
+            let key = shadow_key_direction(&cam, backdrop);
+            assert!((key.len() - 1.0).abs() < 1e-5, "{backdrop:?}");
+            assert!(
+                key.z > 0.2,
+                "{backdrop:?} key points up when looking from above"
+            );
+            let rig = studio_for(&cam, &b, backdrop);
+            assert!(!rig.is_empty());
+            assert!(rig.iter().all(|l| l.iter().all(|x| x.is_finite())));
+        }
+        let look = look_for(StudioPreset::MacroTent, Some(&b));
+        assert_eq!(look.sanitized(), look);
+        assert_eq!(look.studio, StudioPreset::MacroTent);
+        let room = look.room.ok_or("room enabled for non-empty bounds")?;
+        assert!(room.extent >= 60.0);
+        assert!(room.footprint[0] > 0.0 && room.footprint[1] > 0.0);
+        Ok(())
     }
 }

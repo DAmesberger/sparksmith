@@ -1,18 +1,26 @@
-//! Sparksmith's self-contained PCB studio renderer: studio IBL, SSAO, Khronos
-//! PBR Neutral tone mapping, and the 5 static procedural PCB surface patterns
-//! (`Solid`, `Weave`, `MaskPeel`, `MaskPeelOverWeave`, `Silkscreen`).
+//! Sparksmith's self-contained studio-grade PCB photorealistic renderer:
+//! `2048²` directional PCSS shadow map + switchable studio floor, dual-radius
+//! horizon GTAO with bilateral blur, `256³` studio IBL (`MacroTent`,
+//! `Contrast`, `Product`, `Soft`), blurred `2048²` copper-height normal relief
+//! under solder mask, `Rgba16Float` HDR + `4×` MSAA (with automatic `1×`
+//! fallback), fullscreen AgX Studio tone mapping (tack-sharp edge-to-edge,
+//! zero shallow DoF blur), and calibrated procedural PCB surface patterns
+//! (`Solid`, `Weave`, `MaskPeel`, `MaskPeelOverWeave`, `Silkscreen`,
+//! `BrushedMetal`, `EdmMicroGrain`).
 //!
 //! Keeps Sparksmith permanently independent of any Solidcraft fork while
 //! sharing vanilla upstream `solidcraft_viewport_gpu::view` geometry types
 //! (`GpuScene`, `InstancedMesh`, `SharedTris`, `SceneBlock`).
 
+pub mod copper_relief;
 pub mod heatmap;
 pub mod ibl;
 mod renderer;
 pub mod scene;
 
+pub use copper_relief::CopperReliefMap;
 #[allow(unused_imports)]
 pub use heatmap::{PdnHeatmapMode, PdnHeatmapOverlay, encode_pdn_heatmap_rgba};
-pub use ibl::{ProductLook, StudioEnvironment, StudioPreset};
+pub use ibl::{ProductLook, StudioEnvironment, StudioPreset, StudioRoom};
 pub use renderer::{PcbFrame, PcbRenderer, PcbViewportCallback};
 pub use scene::{PcbScene, PcbSlot, PdnHeatmapSlot};

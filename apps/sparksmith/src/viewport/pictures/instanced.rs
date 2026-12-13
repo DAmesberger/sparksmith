@@ -241,7 +241,11 @@ fn a_layer_toggle_uploads_no_instanced_via_mesh() -> Result<(), Box<dyn std::err
         sparksmith_solidcraft::project::build(&crate::model_scene::tests::via_project(64)?)?;
     let mut v = shown(crate::model_scene::build(model.geometry, &model.stack)?);
     gpu.draw(&mut v, 200, 150, 1.0).ok_or("no picture")?;
-    let uploads = |gpu: &Gpu| gpu.resources.get::<Renderer>().map(|r| r.uploads());
+    let uploads = |gpu: &Gpu| {
+        gpu.resources
+            .get::<PcbRenderer>()
+            .map(PcbRenderer::last_model_uploads)
+    };
     let first = uploads(&gpu).ok_or("no renderer")?;
     let stream = |v: &Viewport| {
         v.slot
@@ -255,18 +259,13 @@ fn a_layer_toggle_uploads_no_instanced_via_mesh() -> Result<(), Box<dyn std::err
             .lock()
             .ok()
             .and_then(|s| {
-                // Each level of detail gets its own buffer of the placements.
-                s.as_ref().map(|s| {
-                    s.instanced
-                        .iter()
-                        .map(|m| (m.instances.len() * (1 + m.levels.len())) as u64)
-                        .sum()
-                })
+                s.as_ref()
+                    .map(|s| s.instanced.iter().map(|m| m.instances.len() as u64).sum())
             })
             .unwrap_or(0)
     };
-    assert!(first.geometry > stream(&v), "the via meshes went up once");
-    assert!(first.placements > 0);
+    assert!(first.0 > stream(&v), "the via meshes went up once");
+    assert!(first.1 > 0);
     v.set_laminate(false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while v.receive_repack() {
@@ -278,8 +277,8 @@ fn a_layer_toggle_uploads_no_instanced_via_mesh() -> Result<(), Box<dyn std::err
     let (shown, placed) = (stream(&v), placements(&v));
     gpu.draw(&mut v, 200, 150, 1.0).ok_or("no picture")?;
     let again = uploads(&gpu).ok_or("no renderer")?;
-    assert_eq!(again.geometry, shown, "only the stream is uploaded again");
-    assert_eq!(again.placements, placed);
+    assert_eq!(again.0, shown, "only the stream is uploaded again");
+    assert_eq!(again.1, placed);
     assert!(placed > 0);
     Ok(())
 }

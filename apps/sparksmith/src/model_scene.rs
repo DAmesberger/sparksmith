@@ -35,7 +35,7 @@
 //! upstream revision 4f3ac07, unchanged in the pinned fork; see
 //! ATTRIBUTION.md), adapted to a Z-up board.
 use crate::layer_view::{LayerView, ViewLayer};
-use crate::pcb_renderer::PcbScene;
+use crate::pcb_renderer::{CopperReliefMap, PcbScene};
 use solidcraft_viewport_gpu::view::{
     BlockBuilder, GpuScene, InstanceLook, InstancedMesh, LOD_PX, PaletteIndex, SceneBlock,
     SharedTris, TRI_SIZE, TriClass,
@@ -150,7 +150,7 @@ struct CachedIndexed {
 }
 
 type VertexPair = ([f32; 3], [f32; 3]);
-type GraphBatch = (LookKey, Arc<LoweredLook>, Vec<VertexPair>);
+type GraphBatch = (BodyKind, LookKey, Arc<LoweredLook>, Vec<VertexPair>);
 type InstanceEntry = (Option<u64>, [[f32; 4]; 3], u32);
 type InstanceSlot = (Option<u64>, [[u32; 4]; 3], u32);
 
@@ -164,6 +164,7 @@ struct CachedChunk {
 
 #[derive(Clone)]
 struct CachedPlacedGraph {
+    kind: BodyKind,
     look_key: LookKey,
     look: Arc<LoweredLook>,
     verts: Vec<VertexPair>,
@@ -189,8 +190,8 @@ pub struct PackedMeshCache {
     indexed: HashMap<u64, CachedIndexed>,
     /// Lowered material looks kept across builds.
     looks: HashMap<LookKey, Arc<LoweredLook>>,
-    /// Incremental streamed-body chunks by `(ViewLayer, ChunkKey)`.
-    chunks: HashMap<(ViewLayer, ChunkKey), CachedChunk>,
+    /// Incremental streamed-body chunks by `(ViewLayer, is_mask_cap, ChunkKey)`.
+    chunks: HashMap<(ViewLayer, bool, ChunkKey), CachedChunk>,
     /// Cached uncovered material-stream vertices for `stream_shaded` instanced
     /// bodies (e.g. tiled laminate/mask slabs) by `(content_key, place_bits, cover_bits)`.
     placed_graphs: HashMap<u64, CachedPlacedGraph>,
@@ -443,6 +444,9 @@ pub struct ModelScene {
     /// Shaded PCB material stream and material table for the realistic studio
     /// renderer (`crate::pcb_renderer::PcbRenderer`).
     pub pcb: PcbScene,
+    /// Blurred `2048²` top/bottom copper-height normal relief map reused across
+    /// layer-view repacks without re-rasterization.
+    pub copper_relief: Arc<CopperReliefMap>,
     /// Each view layer's run of `stream.tris` bytes, in buffer order.
     pub runs: Runs,
     pub shadows: Shadows,
@@ -466,6 +470,8 @@ pub struct ModelScene {
 /// layer and material.
 pub struct Instanced {
     pub layer: ViewLayer,
+    /// Representative body kind for studio PBR calibration & anisotropy.
+    pub kind: BodyKind,
     /// The look's plain colour.
     pub colour: [u8; 4],
     /// A placement each, in `bodies` order.
@@ -488,7 +494,7 @@ impl Instanced {
     /// Register this group's PCB material for `mesh.key` in `pcb`.
     pub fn shade(&self, pcb: &mut PcbScene, mesh: &InstancedMesh) {
         if let Some(look) = &self.look {
-            let idx = pcb.material(self.look_key, look);
+            let idx = pcb.material_for(Some(self.kind), self.look_key, look);
             pcb.instanced_materials.insert(mesh.key, idx);
         }
     }
@@ -623,9 +629,13 @@ pub fn streamed(g: &Geometry) -> bool {
 }
 
 /// When a dense board's tiled board slabs would push the vertex stream past
-/// [`MAX_PBR_BYTES`], promote unplaced board-level slab tiles (`Substrate`,
-/// `MaskTop`, `MaskBottom`, `OpenLaminate`) into indexed [`Instanced`] meshes
-/// so each 12 mm tile gets its own stable content-derived GPU buffer key.
+/// `16 MiB` (e.g. thousands of via holes in 12 mm tiles), promote unplaced
+/// board-level slab tiles (`Substrate`, `MaskTop`, `MaskBottom`, `OpenLaminate`)
+/// into indexed [`Instanced`] meshes (~5× smaller than unindexed vertices) so
+/// each tile gets a stable content-derived GPU buffer key and shades directly
+/// via `pcb_inst` without bloating `PcbScene::vertices`.
+const DENSE_SLAB_PROMOTE_BYTES: usize = 16 << 20;
+
 fn promote_slabs_to_instanced(geometry: &[Geometry]) -> bool {
     let mut bytes = 0usize;
     let mut distinct_slabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -635,7 +645,7 @@ fn promote_slabs_to_instanced(geometry: &[Geometry]) -> bool {
             distinct_slabs.insert(Arc::as_ptr(&g.mesh) as usize);
         }
     }
-    bytes > MAX_PBR_BYTES && distinct_slabs.len() >= 16
+    bytes > DENSE_SLAB_PROMOTE_BYTES && distinct_slabs.len() >= 16
 }
 
 fn is_board_slab(g: &Geometry) -> bool {
@@ -652,10 +662,17 @@ fn streamed_body(g: &Geometry, slabs_instanced: bool) -> bool {
 
 /// Whether the material stream shades a body drawn instanced: a body a film
 /// lies on ([`Stack::buried`]), whose covered faces the stream leaves out.
-/// Other instanced bodies are shaded from their shared triangles, after
-/// the stream.
+/// Promoted dense board slabs strip covered faces directly in their indexed
+/// `SharedTris` and shade via `pcb_inst` so 10k-via boards stay compact.
 fn stream_shaded(g: &Geometry, stack: &Stack) -> bool {
     stack.buried(g.kind, g.layer)
+}
+
+fn stream_shaded_with(g: &Geometry, stack: &Stack, slabs_instanced: bool) -> bool {
+    if slabs_instanced && is_board_slab(g) {
+        return false;
+    }
+    stream_shaded(g, stack)
 }
 
 /// The placed and the large bodies of `geometry` grouped by definition
@@ -685,16 +702,39 @@ fn instance_with(
 ) -> Result<Vec<Instanced>, String> {
     let slabs_instanced = promote_slabs_to_instanced(geometry);
     let mut palette = palette_of(geometry);
-    let mut by: HashMap<(usize, LookKey, ViewLayer), usize> = HashMap::new();
-    let uses = {
-        let mut uses: HashMap<usize, usize> = HashMap::new();
-        for g in geometry.iter().filter(|g| g.place.is_some()) {
-            *uses.entry(Arc::as_ptr(&g.mesh) as usize).or_default() += 1;
+    // Deduplicate instanced groups by content hash + look + layer + body kind + shading mode
+    // so identical via barrels, annular rings, drill bores, and mask domes always share ONE
+    // GPU mesh and ONE draw call even across distinct `Arc<Mesh>` allocations.
+    let mut by: HashMap<(u64, LookKey, ViewLayer, u8, bool), usize> = HashMap::new();
+    let mut content_keys: Vec<Option<(u64, bool)>> = vec![None; geometry.len()];
+    let mut uses_by_content: HashMap<u64, usize> = HashMap::new();
+    for (idx, g) in geometry.iter().enumerate() {
+        if streamed_body(g, slabs_instanced) {
+            continue;
         }
-        uses
-    };
+        let strip_covered = (g.place.is_none() && g.kind.slot(g.layer).overlays())
+            || (slabs_instanced && is_board_slab(g));
+        let film_tag = if strip_covered {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            1u8.hash(&mut h);
+            std::mem::discriminant(&g.kind).hash(&mut h);
+            g.layer.hash(&mut h);
+            stack.mask(sparksmith_core::Layer::Top).hash(&mut h);
+            stack.mask(sparksmith_core::Layer::Bottom).hash(&mut h);
+            stack.has(Slot::Substrate).hash(&mut h);
+            h.finish()
+        } else {
+            0
+        };
+        let content_key = cache.mesh_content_key(&g.mesh, film_tag);
+        content_keys[idx] = Some((content_key, strip_covered));
+        if g.place.is_some() {
+            *uses_by_content.entry(content_key).or_default() += 1;
+        }
+    }
     struct PendingGroup {
         layer: ViewLayer,
+        kind: BodyKind,
         colour: [u8; 4],
         mesh_key: u64,
         tris: Arc<SharedTris>,
@@ -707,40 +747,28 @@ fn instance_with(
     let mut pending: Vec<PendingGroup> = Vec::new();
     let mut seen_group_keys: HashMap<(u64, LookKey, ViewLayer), u32> = HashMap::new();
     let mut used_indexed: HashMap<u64, CachedIndexed> = HashMap::new();
+    let mut counted_shared: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut bytes = 0usize;
 
     for (index, g) in geometry.iter().enumerate() {
-        if streamed_body(g, slabs_instanced) {
+        let Some((content_key, strip_covered)) = content_keys[index] else {
             continue;
-        }
+        };
         let place = g.place.unwrap_or(Place::IDENTITY);
         let layer = ViewLayer::of_body(g);
-        let address = Arc::as_ptr(&g.mesh) as usize;
         let colour = plain_colour(g.surface);
         let look_key = look_graph::look_key(g.surface, g.detail);
-        let look = if stream_shaded(g, stack) {
+        let shaded_by_stream = stream_shaded_with(g, stack, slabs_instanced);
+        let look = if shaded_by_stream {
             None
         } else {
             Some(cache.lower_look(g)?)
         };
-        let at = if let Some(&at) = by.get(&(address, look_key, layer)) {
+        let group_key = (content_key, look_key, layer, g.kind as u8, shaded_by_stream);
+        let at = if let Some(&at) = by.get(&group_key) {
             at
         } else {
-            let film = g.place.is_none() && g.kind.slot(g.layer).overlays();
-            let film_tag = if film {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                1u8.hash(&mut h);
-                std::mem::discriminant(&g.kind).hash(&mut h);
-                g.layer.hash(&mut h);
-                stack.mask(sparksmith_core::Layer::Top).hash(&mut h);
-                stack.mask(sparksmith_core::Layer::Bottom).hash(&mut h);
-                stack.has(Slot::Substrate).hash(&mut h);
-                h.finish()
-            } else {
-                0
-            };
-            let content_key = cache.mesh_content_key(&g.mesh, film_tag);
-            let several = uses.get(&address).is_some_and(|n| *n > 1);
+            let several = uses_by_content.get(&content_key).is_some_and(|n| *n > 1);
             let cached_entry = if let Some(entry) = used_indexed.get_mut(&content_key) {
                 if several && !entry.levels_computed {
                     entry.levels = levels(&g.mesh);
@@ -759,7 +787,9 @@ fn instance_with(
                 entry
             } else {
                 let view = LayerView::default();
-                let shared = Arc::new(indexed(&g.mesh, |n| !(film && covered(g, n, stack, &view))));
+                let shared = Arc::new(indexed(&g.mesh, |n| {
+                    !(strip_covered && covered(g, n, stack, &view))
+                }));
                 let lods = if several { levels(&g.mesh) } else { Vec::new() };
                 let entry = CachedIndexed {
                     tris: shared,
@@ -781,15 +811,15 @@ fn instance_with(
             } else {
                 Vec::new()
             };
-            bytes = bytes.saturating_add(
-                std::iter::once(&cached_entry.tris)
-                    .chain(lods.iter().map(|(t, _)| t))
-                    .map(|t| gpu_bytes(t))
-                    .sum(),
-            );
+            for t in std::iter::once(&cached_entry.tris).chain(lods.iter().map(|(t, _)| t)) {
+                if counted_shared.insert(Arc::as_ptr(t) as usize) {
+                    bytes = bytes.saturating_add(gpu_bytes(t));
+                }
+            }
             let idx = pending.len();
             pending.push(PendingGroup {
                 layer,
+                kind: g.kind,
                 colour,
                 mesh_key,
                 tris: cached_entry.tris,
@@ -799,7 +829,7 @@ fn instance_with(
                 bodies: Vec::new(),
                 entries: Vec::new(),
             });
-            by.insert((address, look_key, layer), idx);
+            by.insert(group_key, idx);
             idx
         };
         if let Some(group) = pending.get_mut(at) {
@@ -828,6 +858,7 @@ fn instance_with(
         next_buffers.insert(group.mesh_key, cached_buf);
         out.push(Instanced {
             layer: group.layer,
+            kind: group.kind,
             colour: group.colour,
             mesh: InstancedMesh {
                 key: group.mesh_key,
@@ -1034,8 +1065,10 @@ fn ordered_with_mode(geometry: &[Geometry], slabs_instanced: bool) -> Vec<(ViewL
         .filter(|g| streamed_body(g, slabs_instanced))
         .map(|g| (ViewLayer::of_body(g), g))
         .collect();
-    // A stable sort keeps model order inside each (ViewLayer, ChunkKey).
-    out.sort_by_key(|(layer, g)| (*layer, ChunkKey::of_geometry(g)));
+    // A stable sort keeps model order inside each `(ViewLayer, is_mask_cap, ChunkKey)`.
+    // Ordering `MaskCap` after flat `MaskTop`/`MaskBottom` matches the `pcb_stream` -> `pcb_inst`
+    // draw order when via tent domes are drawn instanced.
+    out.sort_by_key(|(layer, g)| (*layer, g.kind == BodyKind::MaskCap, ChunkKey::of_geometry(g)));
     out
 }
 
@@ -1248,15 +1281,17 @@ fn pack_faded_with(
     if fade.is_none()
         && let Some(cache) = cache.as_deref_mut()
     {
-        let mut next_chunks: HashMap<(ViewLayer, ChunkKey), CachedChunk> = HashMap::new();
+        let mut next_chunks: HashMap<(ViewLayer, bool, ChunkKey), CachedChunk> = HashMap::new();
         let mut i = 0usize;
         while i < bodies.len() {
             let layer = bodies[i].0;
+            let is_cap = bodies[i].1.kind == BodyKind::MaskCap;
             let chunk_key = ChunkKey::of_geometry(bodies[i].1);
             let start_i = i;
             i += 1;
             while i < bodies.len()
                 && bodies[i].0 == layer
+                && (bodies[i].1.kind == BodyKind::MaskCap) == is_cap
                 && ChunkKey::of_geometry(bodies[i].1) == chunk_key
             {
                 i += 1;
@@ -1264,6 +1299,7 @@ fn pack_faded_with(
             let slice = &bodies[start_i..i];
             let mut ch = std::collections::hash_map::DefaultHasher::new();
             layer.hash(&mut ch);
+            is_cap.hash(&mut ch);
             chunk_key.hash(&mut ch);
             cover_key.hash(&mut ch);
             (slice.len() as u64).hash(&mut ch);
@@ -1281,17 +1317,17 @@ fn pack_faded_with(
             let run_start = scene.tris.len();
             if let Some(cached) = cache
                 .chunks
-                .get(&(layer, chunk_key))
+                .get(&(layer, is_cap, chunk_key))
                 .filter(|c| c.content_hash == content_hash)
             {
                 scene.tris.extend_from_slice(&cached.tris_bytes);
-                for (look_key, look, verts) in &cached.graph_batches {
-                    let material = pcb.material(*look_key, look);
+                for (kind, look_key, look, verts) in &cached.graph_batches {
+                    let material = pcb.material_for(Some(*kind), *look_key, look);
                     for &(p, n) in verts {
                         pcb.vertex(material, p, n);
                     }
                 }
-                next_chunks.insert((layer, chunk_key), cached.clone());
+                next_chunks.insert((layer, is_cap, chunk_key), cached.clone());
                 stats.chunks_reused += 1;
             } else {
                 let mut graph_batches: Vec<GraphBatch> = Vec::new();
@@ -1299,14 +1335,18 @@ fn pack_faded_with(
                     let colour = scene.color(plain_colour(g.surface));
                     let look_key = look_graph::look_key(g.surface, g.detail);
                     let look = cache.lower_look(g)?;
-                    let material = pcb.material(look_key, &look);
+                    let material = pcb.material_for(Some(g.kind), look_key, &look);
                     let batch = match graph_batches.last_mut() {
-                        Some((last_key, _, verts)) if *last_key == look_key => verts,
+                        Some((last_kind, last_key, _, verts))
+                            if *last_kind == g.kind && *last_key == look_key =>
+                        {
+                            verts
+                        }
                         _ => {
-                            graph_batches.push((look_key, Arc::clone(&look), Vec::new()));
+                            graph_batches.push((g.kind, look_key, Arc::clone(&look), Vec::new()));
                             // Newly pushed element exists immediately.
                             let last = graph_batches.len() - 1;
-                            &mut graph_batches[last].2
+                            &mut graph_batches[last].3
                         }
                     };
                     for indices in &g.mesh.triangles {
@@ -1331,10 +1371,10 @@ fn pack_faded_with(
                         }
                     }
                 }
-                graph_batches.retain(|(_, _, v)| !v.is_empty());
+                graph_batches.retain(|(_, _, _, v)| !v.is_empty());
                 let tris_bytes = scene.tris[run_start..].to_vec();
                 next_chunks.insert(
-                    (layer, chunk_key),
+                    (layer, is_cap, chunk_key),
                     CachedChunk {
                         content_hash,
                         tris_bytes,
@@ -1362,7 +1402,7 @@ fn pack_faded_with(
             let colour = scene.color(plain_colour(g.surface));
             let look_key = look_graph::look_key(g.surface, g.detail);
             let look = looks.get(g)?;
-            let material = pcb.material(look_key, &look);
+            let material = pcb.material_for(Some(g.kind), look_key, &look);
             for indices in &g.mesh.triangles {
                 let Some(p) = g.mesh.tri(indices) else {
                     continue;
@@ -1454,7 +1494,7 @@ fn pack_placed_with(
         .chain(decals)
         .filter(|g| {
             !streamed_body(g, slabs_instanced)
-                && stream_shaded(g, stack)
+                && stream_shaded_with(g, stack, slabs_instanced)
                 && view.draws(ViewLayer::of_body(g))
                 && fade.is_none_or(|f| f.keeps(g))
         })
@@ -1497,7 +1537,7 @@ fn pack_placed_with(
                 .or_else(|| next_placed.get(&key))
                 .cloned()
             {
-                let material = pcb.material(cached.look_key, &cached.look);
+                let material = pcb.material_for(Some(cached.kind), cached.look_key, &cached.look);
                 for &(at, n) in &cached.verts {
                     pcb.vertex(material, at, n);
                 }
@@ -1505,7 +1545,7 @@ fn pack_placed_with(
                 continue;
             }
             let look = cache.lower_look(g)?;
-            let material = pcb.material(look_key, &look);
+            let material = pcb.material_for(Some(g.kind), look_key, &look);
             let mut verts = Vec::new();
             for indices in &g.mesh.triangles {
                 let Some(p) = g.mesh.tri(indices) else {
@@ -1539,6 +1579,7 @@ fn pack_placed_with(
             next_placed.insert(
                 key,
                 CachedPlacedGraph {
+                    kind: g.kind,
                     look_key,
                     look,
                     verts,
@@ -1555,7 +1596,7 @@ fn pack_placed_with(
         }
         let look_key = look_graph::look_key(g.surface, g.detail);
         let look = looks.get(g)?;
-        let material = pcb.material(look_key, &look);
+        let material = pcb.material_for(Some(g.kind), look_key, &look);
         let place = g.place.unwrap_or(Place::IDENTITY);
         for indices in &g.mesh.triangles {
             let Some(p) = g.mesh.tri(indices) else {
@@ -1622,7 +1663,7 @@ pub fn build_with(
     cache: &mut PackedMeshCache,
 ) -> Result<ModelScene, String> {
     let mut stats = BuildStats::default();
-    let (stream, pcb, runs) = pack_faded_with(
+    let (stream, mut pcb, runs) = pack_faded_with(
         &geometry,
         &[],
         &LayerView::default(),
@@ -1631,6 +1672,8 @@ pub fn build_with(
         Some(cache),
         &mut stats,
     )?;
+    let copper_relief = Arc::new(CopperReliefMap::build(&geometry));
+    pcb.copper_relief = Some(Arc::clone(&copper_relief));
     let mut bounds = Aabb3::EMPTY;
     let mut flat_groups: Vec<(u64, ViewLayer, Vec<usize>)> = Vec::new();
     let mut index: HashMap<(u64, ViewLayer), usize> = HashMap::new();
@@ -1712,6 +1755,7 @@ pub fn build_with(
         geometry,
         stream,
         pcb,
+        copper_relief,
         runs,
         shadows,
         highlight,
@@ -2055,13 +2099,13 @@ pub(crate) mod tests {
                 seen_keys.insert(group.mesh.key),
                 "each instanced group should have a unique mesh key"
             );
-            let group_ptr = group
+            let group_hash = group
                 .bodies
                 .first()
-                .map(|at| Arc::as_ptr(&scene.geometry[*at].mesh) as usize);
+                .map(|at| hash_mesh_content(&scene.geometry[*at].mesh, 0));
             for (k, at) in group.bodies.iter().enumerate() {
                 let g = &scene.geometry[*at];
-                assert_eq!(Some(Arc::as_ptr(&g.mesh) as usize), group_ptr);
+                assert_eq!(Some(hash_mesh_content(&g.mesh, 0)), group_hash);
                 assert_eq!(ViewLayer::of_body(g), group.layer);
                 let rows = g.place.unwrap_or(Place::IDENTITY).rows_f32();
                 let bytes: Vec<u8> = rows
@@ -2507,22 +2551,19 @@ pub(crate) mod tests {
             };
             let mat_idx = u32::from_le_bytes(vertex[24..28].try_into()?) as usize;
             let mat = pcb.materials.get(mat_idx).ok_or("missing material")?;
+            let expected = crate::pcb_renderer::scene::PcbMaterial::calibrated(Some(g.kind), &look);
             let packed = mat.uniform_f32();
-            let base = g.surface.base_color();
-            assert!((f64::from(packed[0]) - base.x).abs() < 1e-3, "{:?}", g.kind);
             assert_eq!(packed[3], g.surface.metallic() as f32, "{:?}", g.kind);
-            assert_eq!(packed[4], g.surface.roughness() as f32, "{:?}", g.kind);
             match g.surface.clear_coat() {
-                Some(coat) => {
+                Some(_) => {
                     assert_eq!(packed[6], 1.0, "{:?}", g.kind);
-                    assert_eq!(packed[7], coat.roughness() as f32, "{:?}", g.kind);
                     assert!((packed[8] - 1.52).abs() < 1e-3, "{:?}", g.kind);
                     assert_eq!(packed[5], 1.0, "the body under the coat has IOR 1");
                 }
                 None => assert_eq!(packed[6], 0.0, "{:?}", g.kind),
             }
-            assert_eq!(mat.pattern, look.pattern, "{:?}", g.kind);
-            assert_eq!(mat.uniform_f32(), look.uniform_f32(), "{:?}", g.kind);
+            assert_eq!(mat.pattern_id, expected.pattern_id, "{:?}", g.kind);
+            assert_eq!(packed, expected.uniform_f32(), "{:?}", g.kind);
             seen.insert((g.kind, g.detail.pattern));
         }
         use sparksmith_solidcraft::material::Pattern;
@@ -3063,6 +3104,123 @@ pub(crate) mod tests {
         eprintln!(
             "10k-via ModelScene: cold {cold_ms:.2} ms | 1-via edit {edit_ms:.2} ms (reused {} instances, patched {})",
             scene_b.stats.instances_reused, scene_b.stats.instances_patched
+        );
+        Ok(())
+    }
+
+    /// 10,000+ mixed open & tented vias (barrels, annular rings, drill bores,
+    /// solder-mask domes) deduplicated by content key even across separate
+    /// `Arc<Mesh>` allocations stay comfortably far below `MAX_INSTANCED_BYTES`,
+    /// keep `PcbScene` shading intact, and remain accurately pickable via `pick_grid`.
+    #[test]
+    fn ten_thousand_mixed_vias_stay_well_below_instanced_budget_and_pick()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let model = sparksmith_solidcraft::project::build(&via_project(4)?)?;
+        let mut geometry = model.geometry;
+        let sample_vias: Vec<u64> = geometry
+            .iter()
+            .filter(|g| is_via(g.kind))
+            .filter_map(|g| g.item)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(2)
+            .collect();
+        assert_eq!(sample_vias.len(), 2, "open + tented via templates");
+        let templates: Vec<Vec<Geometry>> = sample_vias
+            .iter()
+            .map(|&id| {
+                geometry
+                    .iter()
+                    .filter(|g| g.item == Some(id) && g.place.is_some())
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        geometry.retain(|g| !is_via(g.kind) && g.item.is_none_or(|id| !sample_vias.contains(&id)));
+
+        let vias = 10_240usize;
+        for k in 0..vias {
+            let tpl = &templates[k % templates.len()];
+            let dx = (k % 128) as f64 * 1.0;
+            let dy = (k / 128) as f64 * 1.0;
+            let shift = Place([
+                [1.0, 0.0, 0.0, dx],
+                [0.0, 1.0, 0.0, dy],
+                [0.0, 0.0, 1.0, 0.0],
+            ]);
+            for b in tpl {
+                let place = b.place.ok_or("unplaced via template")?;
+                // Deliberately clone the underlying `Mesh` into a fresh `Arc` every
+                // 1000 vias to prove content-key deduplication avoids duplicate GPU meshes.
+                let mesh = if k % 1000 == 0 {
+                    Arc::new((*b.mesh).clone())
+                } else {
+                    Arc::clone(&b.mesh)
+                };
+                geometry.push(Geometry {
+                    item: Some(2_000_000 + k as u64),
+                    mesh,
+                    place: Some(shift.then(&place)),
+                    min: [b.min[0] + dx, b.min[1] + dy, b.min[2]],
+                    max: [b.max[0] + dx, b.max[1] + dy, b.max[2]],
+                    ..b.clone()
+                });
+            }
+        }
+
+        let scene = build(geometry, &crate::test_stack()?)?;
+        let mut unique_shared = std::collections::HashSet::new();
+        let mut mesh_bytes = 0usize;
+        let mut placement_bytes = 0usize;
+        for inst in &scene.instanced {
+            placement_bytes += inst.mesh.instances.len();
+            for t in std::iter::once(&inst.mesh.tris).chain(inst.mesh.levels.iter().map(|(t, _)| t))
+            {
+                if unique_shared.insert(Arc::as_ptr(t) as usize) {
+                    mesh_bytes += gpu_bytes(t);
+                }
+            }
+        }
+        let total_instanced = mesh_bytes + placement_bytes;
+        eprintln!(
+            "10,240 mixed vias: {} instanced groups | meshes {:.2} MiB + placements {:.2} MiB = {:.2} MiB (budget {:.0} MiB) | pcb stream {:.2} MiB",
+            scene.instanced.len(),
+            mesh_bytes as f64 / (1024.0 * 1024.0),
+            placement_bytes as f64 / (1024.0 * 1024.0),
+            total_instanced as f64 / (1024.0 * 1024.0),
+            MAX_INSTANCED_BYTES as f64 / (1024.0 * 1024.0),
+            scene.pcb.stream_bytes() as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            total_instanced < MAX_INSTANCED_BYTES / 16,
+            "10k+ vias should sit far below MAX_INSTANCED_BYTES: {total_instanced} B vs {MAX_INSTANCED_BYTES} B"
+        );
+        assert!(
+            mesh_bytes < 2 << 20,
+            "content-deduplicated via meshes should be < 2 MiB, got {mesh_bytes} B"
+        );
+        assert!(
+            scene.copper_relief.is_enabled(),
+            "10k-via board generates blurred copper-height relief map"
+        );
+        // Verify pick_grid locates a specific via (#7777) in O(1) candidates.
+        let target_id = 2_000_000 + 7777u64;
+        let target_geom = scene
+            .geometry
+            .iter()
+            .find(|g| g.item == Some(target_id))
+            .ok_or("target via missing")?;
+        let query = Bounds {
+            min: [target_geom.min[0], target_geom.min[1]],
+            max: [target_geom.max[0], target_geom.max[1]],
+        };
+        let mut hits = Vec::new();
+        scene.pick_grid.near(&query, 0.05, &mut hits);
+        assert!(
+            hits.iter()
+                .any(|&idx| scene.geometry.get(idx).and_then(|g| g.item) == Some(target_id)),
+            "pick_grid must locate via {target_id}"
         );
         Ok(())
     }

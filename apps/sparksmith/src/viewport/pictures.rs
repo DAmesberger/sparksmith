@@ -127,7 +127,7 @@ pub fn capture_snapshot_png_with_overlay(
     let mut gpu = Gpu::new()
         .ok_or_else(|| "no GPU adapter available for offscreen snapshot capture".to_owned())?;
     let rgba = gpu
-        .draw(&mut viewport, w, h, 1.0)
+        .draw(&mut viewport, w, h, 2.0)
         .ok_or_else(|| "offscreen snapshot render produced no image".to_owned())?;
     sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
         .ok_or_else(|| "PNG encoding failed for offscreen snapshot".to_owned())
@@ -184,17 +184,13 @@ impl Gpu {
             ..window
         };
         let renderer = Renderer::with_window_target(&device, scene, window, None);
-        let mut pcb_renderer = PcbRenderer::new(&device, &queue, FORMAT);
-        #[cfg(test)]
-        let presets = StudioPreset::ALL;
-        #[cfg(not(test))]
-        let presets = [
-            StudioPreset::Product,
-            StudioPreset::Soft,
-            StudioPreset::Contrast,
-        ];
-        for preset in presets {
-            pcb_renderer.set_studio_environment(&device, &queue, &StudioEnvironment::bake(preset));
+        let mut pcb_renderer = PcbRenderer::new_for_adapter(&adapter, &device, &queue, FORMAT);
+        for preset in StudioPreset::ALL {
+            pcb_renderer.set_studio_environment(
+                &device,
+                &queue,
+                &StudioEnvironment::cached(preset),
+            );
         }
         let mut resources = egui_wgpu::CallbackResources::default();
         resources.insert(renderer);
@@ -214,10 +210,35 @@ impl Gpu {
             return;
         };
         for item in spec.split(',') {
-            let Some((key, value)) = item.split_once('=') else {
+            let Some((key, raw_value)) = item.split_once('=') else {
                 continue;
             };
-            let Ok(value) = value.parse::<f32>() else {
+            match key {
+                "backdrop" => {
+                    if let Some(mode) = lighting::StudioBackdrop::from_slug(raw_value) {
+                        frame.backdrop = mode;
+                    }
+                    continue;
+                }
+                "tonemap" => {
+                    match raw_value {
+                        "agx" => frame.tonemap = lighting::ToneMapMode::AgXStudio,
+                        "pbr_neutral" => frame.tonemap = lighting::ToneMapMode::PbrNeutral,
+                        _ => {}
+                    }
+                    continue;
+                }
+                "studio" => {
+                    if let Some(preset) = StudioPreset::from_slug(raw_value)
+                        .or_else(|| raw_value.parse::<u32>().ok().and_then(StudioPreset::from_id))
+                    {
+                        frame.product_look.studio = preset;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let Ok(value) = raw_value.parse::<f32>() else {
                 continue;
             };
             match key {
@@ -225,20 +246,6 @@ impl Gpu {
                 "exposure" => frame.product_look.exposure = value,
                 "intensity" => frame.product_look.intensity = value,
                 "rotation" => frame.product_look.rotation = value.to_radians(),
-                "studio" => {
-                    #[cfg(test)]
-                    let preset = StudioPreset::from_id(value as u32);
-                    #[cfg(not(test))]
-                    let preset = match value as u32 {
-                        0 => Some(StudioPreset::Product),
-                        1 => Some(StudioPreset::Soft),
-                        2 => Some(StudioPreset::Contrast),
-                        _ => None,
-                    };
-                    if let Some(preset) = preset {
-                        frame.product_look.studio = preset;
-                    }
-                }
                 "lights" => {
                     for light in frame.frame.product_lights.iter_mut().flatten() {
                         for c in &mut light[4..7] {
@@ -325,6 +332,28 @@ impl Gpu {
         } else {
             Vec::new()
         };
+        let clear_color = if realistic {
+            let effective_backdrop = pcb_cb
+                .as_ref()
+                .map_or(viewport.backdrop(), |cb| cb.0.backdrop);
+            match effective_backdrop {
+                lighting::StudioBackdrop::StudioLight => wgpu::Color {
+                    r: 0.87,
+                    g: 0.88,
+                    b: 0.90,
+                    a: 1.0,
+                },
+                lighting::StudioBackdrop::StudioDark => wgpu::Color {
+                    r: 0.11,
+                    g: 0.125,
+                    b: 0.15,
+                    a: 1.0,
+                },
+                lighting::StudioBackdrop::DarkCad => BACKGROUND,
+            }
+        } else {
+            BACKGROUND
+        };
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -334,7 +363,7 @@ impl Gpu {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(BACKGROUND),
+                            load: wgpu::LoadOp::Clear(clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2001,5 +2030,126 @@ fn wave_b_connector_renders() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(dir.join(format!("{preset}-{suffix}.png")), png)?;
         }
     }
+    Ok(())
+}
+
+/// Verify the Tier-1 Studio 3D pipeline (`2048²` shadow map, dual-radius GTAO,
+/// `256³` `MacroTent` IBL, blurred copper-height normal relief, HDR `Rgba16Float`
+/// with `4×`/`1×` MSAA resolve, and AgX Studio post-process) renders cleanly across
+/// all three backdrop modes (`DarkCad`, `StudioLight`, `StudioDark`).
+#[cfg(test)]
+#[test]
+fn studio_pipeline_renders_all_backdrops_and_presets_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let Some(mut gpu) = Gpu::new() else {
+        if std::env::var_os("SPARKSMITH_REQUIRE_GPU").is_some() {
+            return Err("SPARKSMITH_REQUIRE_GPU is set but no GPU adapter was found".into());
+        }
+        return Ok(());
+    };
+    let pcb_r = gpu
+        .resources
+        .get::<PcbRenderer>()
+        .ok_or("missing PcbRenderer")?;
+    assert!(pcb_r.shadow_map_size() >= 256);
+    assert!(pcb_r.msaa_samples() == 1 || pcb_r.msaa_samples() == 4);
+
+    let mut v = viewport(&showcase_project()?)?;
+    v.set_realistic(true);
+    let mut pictures = Vec::new();
+    for backdrop in lighting::StudioBackdrop::ALL {
+        v.set_backdrop(backdrop);
+        v.set_studio_preset(backdrop.default_studio());
+        let rgba = gpu.draw(&mut v, 256, 192, 1.0).ok_or("no render")?;
+        assert_eq!(rgba.len(), 256 * 192 * 4);
+        let mean_luma: f64 = rgba
+            .chunks_exact(4)
+            .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+            .sum::<f64>()
+            / f64::from(256 * 192);
+        assert!(
+            mean_luma > 5.0 && mean_luma < 250.0,
+            "{backdrop:?} mean luma out of range: {mean_luma:.2}"
+        );
+        pictures.push((backdrop, mean_luma));
+    }
+    // StudioLight backdrop must be noticeably brighter overall than StudioDark.
+    let light_luma = pictures
+        .iter()
+        .find(|(b, _)| *b == lighting::StudioBackdrop::StudioLight)
+        .map_or(0.0, |(_, l)| *l);
+    let dark_luma = pictures
+        .iter()
+        .find(|(b, _)| *b == lighting::StudioBackdrop::StudioDark)
+        .map_or(255.0, |(_, l)| *l);
+    assert!(
+        light_luma > dark_luma + 40.0,
+        "StudioLight ({light_luma:.1}) should be distinctly brighter than StudioDark ({dark_luma:.1})"
+    );
+    Ok(())
+}
+
+/// Render visual proof PNGs of `examples/esp32-s31-devboard` across Studio Light,
+/// Studio Dark, Dark CAD, and a macro close-up to `SPARKSMITH_PICTURES`.
+#[cfg(test)]
+#[test]
+#[ignore = "writes studio preview PNGs"]
+fn write_beta3_studio_previews() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("SPARKSMITH_PICTURES")
+            .unwrap_or_else(|| "/tmp/beta3-3d-preview/after".into()),
+    );
+    std::fs::create_dir_all(&dir)?;
+    let Some(mut gpu) = Gpu::new() else {
+        return Err("no GPU adapter".into());
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let _context =
+        sparksmith_io::standards::context(&sparksmith_io::shipped::ShippedLibrary::at(&root)?)?
+            .enter();
+    let board_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let file = sparksmith_io::read_project(&board_path)?;
+    let mut engine = sparksmith_core::Engine::default();
+    engine.replace_document(file)?;
+    let project = engine.project().clone();
+    let model = sparksmith_solidcraft::project::build_flat(
+        &project,
+        &sparksmith_solidcraft::models::imported::SourceCache::default(),
+        None,
+        sparksmith_solidcraft::project::Flat::Meshed,
+    )?;
+    let mut v = Viewport::detached();
+    v.set_model(crate::model_scene::build(model.geometry, &model.stack)?);
+    v.set_realistic(true);
+    v.fit_to(4.0 / 3.0);
+    let overview_cam = v.camera;
+    let (w, h) = (1280, 960);
+
+    for backdrop in lighting::StudioBackdrop::ALL {
+        v.camera = overview_cam;
+        v.set_backdrop(backdrop);
+        v.set_studio_preset(backdrop.default_studio());
+        let rgba = gpu.draw(&mut v, w, h, 2.0).ok_or("no overview render")?;
+        let png = sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
+            .ok_or("png encode failed")?;
+        std::fs::write(dir.join(format!("esp32-{}.png", backdrop.slug())), png)?;
+    }
+
+    // Macro close-up over USB-C, passives, traces & gold pins in Studio Light.
+    v.set_backdrop(lighting::StudioBackdrop::StudioLight);
+    v.set_studio_preset(StudioPreset::MacroTent);
+    let b = v.bounds;
+    let target = Vec3::new(
+        b.min.x + (b.max.x - b.min.x) * 0.36,
+        b.min.y + (b.max.y - b.min.y) * 0.50,
+        b.min.z + 2.0,
+    );
+    aim(&mut v, target, 38.0, -35.0, 32.0);
+    let rgba = gpu.draw(&mut v, w, h, 2.0).ok_or("no closeup render")?;
+    let png = sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
+        .ok_or("png encode failed")?;
+    std::fs::write(dir.join("esp32-studio-light-closeup.png"), png)?;
     Ok(())
 }

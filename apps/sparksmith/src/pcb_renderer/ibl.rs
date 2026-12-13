@@ -7,15 +7,16 @@ mod rig;
 
 use egui_wgpu::wgpu;
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
-/// Side of the prefiltered cube map's sharpest level, in texels.
-const ENV_SIZE: u32 = 128;
+/// Side of the prefiltered cube map's sharpest level, in texels (`256³`).
+pub const ENV_SIZE: u32 = 256;
 /// Levels of the prefiltered cube map: level `m` holds perceptual roughness `m / (ENV_MIPS - 1)`.
-const ENV_MIPS: u32 = 6;
+pub const ENV_MIPS: u32 = 7;
 /// GGX samples per texel of each rough level.
-const SPECULAR_SAMPLES: u32 = 64;
-/// Irradiance projection mip level (32 x 32 texels a face).
-const SH_LEVEL: usize = 2;
+const SPECULAR_SAMPLES: u32 = 96;
+/// Irradiance projection mip level (`256 >> 3 = 32` texels a face).
+const SH_LEVEL: usize = 3;
 /// Environment uniform byte size.
 const ENV_UNIFORM_SIZE: usize = (11 + 4 * rig::MAX_LIGHTS) * 16;
 
@@ -29,32 +30,55 @@ pub enum StudioPreset {
     #[default]
     Product,
     /// `STU-004`, two broad side panels over a bright cyclorama.
-    #[allow(dead_code)]
     Soft,
     /// `STU-005`, two tall strips, a low front fill and a soft overhead scrim.
     Contrast,
+    /// High-key studio macro light-tent: broad overhead diffuser, warm key
+    /// softbox, cool fill panel, rear rim, and bright cyclorama bounce.
+    MacroTent,
 }
 
 impl StudioPreset {
-    #[cfg(test)]
-    pub const ALL: [StudioPreset; 3] = [
+    pub const ALL: [StudioPreset; 4] = [
+        StudioPreset::MacroTent,
+        StudioPreset::Contrast,
         StudioPreset::Product,
         StudioPreset::Soft,
-        StudioPreset::Contrast,
     ];
 
-    #[cfg(test)]
     pub fn id(self) -> u32 {
         match self {
             StudioPreset::Product => 0,
             StudioPreset::Soft => 1,
             StudioPreset::Contrast => 2,
+            StudioPreset::MacroTent => 3,
         }
     }
 
-    #[cfg(test)]
     pub fn from_id(id: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StudioPreset::MacroTent => "Macro Tent",
+            StudioPreset::Contrast => "Contrast",
+            StudioPreset::Product => "Product",
+            StudioPreset::Soft => "Soft",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            StudioPreset::MacroTent => "macro_tent",
+            StudioPreset::Contrast => "contrast",
+            StudioPreset::Product => "product",
+            StudioPreset::Soft => "soft",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.slug() == s)
     }
 }
 
@@ -197,6 +221,7 @@ fn studio(preset: StudioPreset) -> &'static rig::Rig {
         StudioPreset::Product => &rig::PRODUCT,
         StudioPreset::Soft => &rig::SOFT,
         StudioPreset::Contrast => &rig::CONTRAST,
+        StudioPreset::MacroTent => &rig::MACRO_TENT,
     }
 }
 
@@ -376,34 +401,57 @@ fn prefilter(
 }
 
 impl StudioEnvironment {
-    /// Bake `preset` on the CPU (pure CPU, no GPU or I/O).
+    /// Return a process-cached baked [`StudioEnvironment`] for `preset`,
+    /// baking on the CPU on first access.
+    pub fn cached(preset: StudioPreset) -> Arc<Self> {
+        static PRODUCT: OnceLock<Arc<StudioEnvironment>> = OnceLock::new();
+        static SOFT: OnceLock<Arc<StudioEnvironment>> = OnceLock::new();
+        static CONTRAST: OnceLock<Arc<StudioEnvironment>> = OnceLock::new();
+        static MACRO_TENT: OnceLock<Arc<StudioEnvironment>> = OnceLock::new();
+        let slot = match preset {
+            StudioPreset::Product => &PRODUCT,
+            StudioPreset::Soft => &SOFT,
+            StudioPreset::Contrast => &CONTRAST,
+            StudioPreset::MacroTent => &MACRO_TENT,
+        };
+        Arc::clone(slot.get_or_init(|| Arc::new(Self::bake(preset))))
+    }
+
+    /// Bake `preset` on the CPU (pure CPU, no GPU or I/O), parallelized
+    /// across the 6 cubemap faces.
     pub fn bake(preset: StudioPreset) -> Self {
         let rig = studio(preset);
         let calibration = rig.calibration();
         let white = rig.key_white();
         let size = ENV_SIZE as usize;
         let n = size as f64;
-        let mut sharp = Vec::with_capacity(6 * size * size);
-        for face in 0..6 {
-            for y in 0..size {
-                for x in 0..size {
-                    let mut c = [0.0; 3];
-                    for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
-                        let d = face_direction(
-                            face,
-                            2.0 * (x as f64 + ox) / n - 1.0,
-                            2.0 * (y as f64 + oy) / n - 1.0,
-                        );
-                        add(
-                            &mut c,
-                            rig.radiance_in(d, white).map(|v| v * calibration),
-                            0.25,
-                        );
+        let face_len = size * size;
+        let mut sharp = vec![[0.0_f32; 3]; 6 * face_len];
+        std::thread::scope(|scope| {
+            for (face, chunk) in sharp.chunks_exact_mut(face_len).enumerate() {
+                scope.spawn(move || {
+                    for y in 0..size {
+                        for x in 0..size {
+                            let mut c = [0.0; 3];
+                            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+                            {
+                                let d = face_direction(
+                                    face,
+                                    2.0 * (x as f64 + ox) / n - 1.0,
+                                    2.0 * (y as f64 + oy) / n - 1.0,
+                                );
+                                add(
+                                    &mut c,
+                                    rig.radiance_in(d, white).map(|v| v * calibration),
+                                    0.25,
+                                );
+                            }
+                            chunk[y * size + x] = c.map(|v| v as f32);
+                        }
                     }
-                    sharp.push(c.map(|v| v as f32));
-                }
+                });
             }
-        }
+        });
         let mut source = vec![Level {
             size,
             texels: sharp,
@@ -440,17 +488,25 @@ impl StudioEnvironment {
         if let Some(first) = source.first() {
             levels.push(first.clone());
         }
+        let source_ref = &source;
         for (m, src) in source.iter().enumerate().skip(1) {
             let samples = specular_samples(m);
+            let samples_ref = &samples;
             let s = src.size;
-            let mut texels = Vec::with_capacity(6 * s * s);
-            for face in 0..6 {
-                for y in 0..s {
-                    for x in 0..s {
-                        texels.push(prefilter(&source, &samples, face, x, y, s));
-                    }
+            let f_len = s * s;
+            let mut texels = vec![[0.0_f32; 3]; 6 * f_len];
+            std::thread::scope(|scope| {
+                for (face, chunk) in texels.chunks_exact_mut(f_len).enumerate() {
+                    scope.spawn(move || {
+                        for y in 0..s {
+                            for x in 0..s {
+                                chunk[y * s + x] =
+                                    prefilter(source_ref, samples_ref, face, x, y, s);
+                            }
+                        }
+                    });
                 }
-            }
+            });
             levels.push(Level { size: s, texels });
         }
         StudioEnvironment {
@@ -464,6 +520,16 @@ impl StudioEnvironment {
 
     pub fn preset(&self) -> StudioPreset {
         self.preset
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_size(&self) -> usize {
+        self.levels.first().map_or(0, |l| l.size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mip_count(&self) -> usize {
+        self.levels.len()
     }
 
     fn project(level: &Level) -> [Rgb; 9] {
@@ -832,5 +898,50 @@ impl Studios {
                 },
             ],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_studio_rigs_have_valid_inward_orthonormal_lights() {
+        for preset in StudioPreset::ALL {
+            let rig = studio(preset);
+            assert!(!rig.lights.is_empty(), "{preset:?} has lights");
+            assert!(rig.lights.len() <= rig::MAX_LIGHTS, "{preset:?} light cap");
+            for (idx, light) in rig.lights.iter().enumerate() {
+                let lw = dot(light.width_axis, light.width_axis).sqrt();
+                let lh = dot(light.height_axis, light.height_axis).sqrt();
+                assert!(
+                    (lw - 1.0).abs() < 1e-4 && (lh - 1.0).abs() < 1e-4,
+                    "{preset:?} light {idx} axes not unit: {lw}, {lh}"
+                );
+                assert!(
+                    dot(light.width_axis, light.height_axis).abs() < 1e-4,
+                    "{preset:?} light {idx} axes not orthogonal"
+                );
+                let n = light.normal();
+                assert!(
+                    dot(light.centre, n) < -0.1,
+                    "{preset:?} light {idx} must face origin: dot={}",
+                    dot(light.centre, n)
+                );
+            }
+            assert!(rig.key_white() > 0.0, "{preset:?} key_white");
+            assert!(rig.calibration() > 0.0 && rig.calibration().is_finite());
+        }
+    }
+
+    #[test]
+    fn macro_tent_bakes_256_cubemap_with_7_mips() {
+        let env = StudioEnvironment::cached(StudioPreset::MacroTent);
+        assert_eq!(env.preset(), StudioPreset::MacroTent);
+        assert_eq!(env.base_size(), 256);
+        assert_eq!(env.mip_count(), 7);
+        assert!(env.irradiance[0].iter().all(|v| v.is_finite() && *v > 0.0));
+        assert_eq!(StudioPreset::from_id(StudioPreset::MacroTent.id()), Some(StudioPreset::MacroTent));
+        assert_eq!(StudioPreset::from_slug("macro_tent"), Some(StudioPreset::MacroTent));
     }
 }

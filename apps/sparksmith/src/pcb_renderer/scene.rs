@@ -1,11 +1,15 @@
 //! CPU-side PCB material shading scene published alongside `GpuScene`.
 //!
-//! Keeps all 5 fixed PCB material patterns (`None`/`Solid`, `Weave`,
-//! `MaskPeel`, `MaskPeelOverWeave`, `Silkscreen`) in a flat, typed material
-//! table (48 bytes per material) so the GPU shader evaluates them directly
-//! without runtime node-graph lowering or dynamic shader compilation.
+//! Keeps all fixed PCB material patterns (`None`/`Solid`, `Weave`, `MaskPeel`,
+//! `MaskPeelOverWeave`, `Silkscreen`, `BrushedMetal`, `EdmMicroGrain`) in a
+//! flat, typed material table (48 bytes per material, including anisotropic
+//! GGX strength in word 11) alongside the blurred `2048²` copper-height normal
+//! relief map so the GPU shader evaluates them directly without runtime
+//! node-graph lowering or dynamic shader compilation.
 
+use super::copper_relief::CopperReliefMap;
 use sparksmith_solidcraft::look_graph::{LookKey, LoweredLook};
+use sparksmith_solidcraft::material::BodyKind;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -16,32 +20,205 @@ pub const PCB_VERTEX_SIZE: usize = 28;
 /// Maximum distinct PCB materials in one 16 KiB uniform page (`1024 / 3`).
 pub const MAX_PCB_MATERIALS: usize = 341;
 
+/// Numeric pattern IDs matching `pcb.wgsl`.
+pub const PATTERN_WEAVE: u8 = 1;
+pub const PATTERN_BRUSHED_METAL: u8 = 5;
+pub const PATTERN_EDM_MICRO_GRAIN: u8 = 6;
+
+/// Calibrated GPU material entry (48 bytes = 3 × `vec4<f32>`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PcbMaterial {
+    pub base_color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub ior: f32,
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+    pub coat_ior: f32,
+    pub strength: f32,
+    pub pattern_id: u8,
+    /// Anisotropic GGX strength (`0.0..=0.95`), packed into `m2.w`.
+    pub anisotropy: f32,
+}
+
+impl PcbMaterial {
+    /// Lower and studio-calibrate `look` for `kind` into a GPU material entry.
+    pub fn calibrated(kind: Option<BodyKind>, look: &LoweredLook) -> Self {
+        let mut mat = Self {
+            base_color: look.base_color,
+            metallic: look.metallic,
+            roughness: look.roughness,
+            ior: look.ior,
+            coat_weight: look.coat_weight,
+            coat_roughness: look.coat_roughness,
+            coat_ior: look.coat_ior,
+            strength: look.strength,
+            pattern_id: look.pattern_id(),
+            anisotropy: 0.0,
+        };
+        let Some(kind) = kind else {
+            return mat;
+        };
+        let [r, g, b] = mat.base_color;
+        let is_metal = mat.metallic > 0.5;
+        let is_gold = is_metal && r > 0.85 && g > 0.60 && b < 0.45;
+        let is_neutral_metal = is_metal
+            && (r - g).abs() < 0.14
+            && (g - b).abs() < 0.14
+            && r > 0.42;
+
+        match kind {
+            BodyKind::MaskTop | BodyKind::MaskBottom | BodyKind::MaskCap => {
+                // Calibrate default green LPI mask from oversaturated emerald
+                // toward authentic satin sage-forest green while preserving
+                // copper-over-mask contrast and leaving other colors untouched.
+                if !is_metal && mat.coat_weight > 0.5 && g > 2.0 * r && g > 2.0 * b {
+                    mat.base_color = [
+                        (r * 1.45 + 0.011).clamp(0.0, 1.0),
+                        (g * 0.90 + 0.008).clamp(0.0, 1.0),
+                        (b * 1.25 + 0.008).clamp(0.0, 1.0),
+                    ];
+                    if mat.coat_roughness < 0.19 {
+                        mat.coat_roughness = 0.18;
+                    }
+                }
+            }
+            BodyKind::Solder => {
+                if is_metal {
+                    mat.roughness = 0.17;
+                    if is_neutral_metal {
+                        mat.base_color = [0.86, 0.86, 0.88];
+                    }
+                }
+            }
+            BodyKind::PadFinish => {
+                if is_gold || is_neutral_metal {
+                    // Keep exact ENIG gold (and neutral metallic reference) F0
+                    // chromaticity; calibrate roughness to 0.20 uniformly.
+                    mat.roughness = 0.20;
+                }
+            }
+            BodyKind::Termination => {
+                if is_metal {
+                    mat.roughness = mat.roughness.min(0.24);
+                    if is_neutral_metal {
+                        mat.base_color = [
+                            (r * 1.06).min(0.86),
+                            (g * 1.06).min(0.86),
+                            (b * 1.06).min(0.88),
+                        ];
+                    }
+                }
+            }
+            BodyKind::PackageBody | BodyKind::ModelBody | BodyKind::ModelLead => {
+                if is_gold {
+                    // Drawn gold header pins / connector contacts: metallic gold
+                    // with silky anisotropic highlight and subtle drawn micro-grain.
+                    mat.roughness = 0.20;
+                    mat.pattern_id = PATTERN_BRUSHED_METAL;
+                    mat.anisotropy = 0.32;
+                    mat.strength = 0.14;
+                } else if is_neutral_metal {
+                    // Stainless steel USB-C shells, nickel-silver RF shield cans,
+                    // drawn aluminium cans: directional brushed metallic anisotropy.
+                    mat.roughness = mat.roughness.clamp(0.18, 0.27);
+                    mat.pattern_id = PATTERN_BRUSHED_METAL;
+                    mat.anisotropy = 0.58;
+                    mat.strength = 0.75;
+                } else if !is_metal && r < 0.04 && g < 0.04 && b < 0.04 {
+                    // Matte black IC epoxy mould compound: lift slightly out of
+                    // crushed black and switch to dedicated EDM micro-grain.
+                    mat.base_color = [0.030, 0.031, 0.035];
+                    mat.roughness = 0.46;
+                    mat.pattern_id = PATTERN_EDM_MICRO_GRAIN;
+                    mat.strength = 0.85;
+                }
+            }
+            BodyKind::Marking => {
+                // Laser-etched IC markings: crisp matte ablated silica contrast.
+                if !is_metal && (0.16..=0.35).contains(&r) && (r - b).abs() < 0.05 {
+                    mat.base_color = [r * 0.86, g * 0.86, b * 0.86];
+                    mat.roughness = 0.82;
+                }
+            }
+            BodyKind::EdgeDielectric
+                // Warmer fibrous golden-olive routed FR-4 cross-section.
+                if !is_metal
+                    && mat.pattern_id == PATTERN_WEAVE
+                    && r > 0.28
+                    && g > 0.24
+                    && b < 0.24 =>
+            {
+                mat.base_color = [0.39, 0.33, 0.19];
+                mat.roughness = 0.55;
+            }
+            _ => {}
+        }
+        mat
+    }
+
+    /// Pack into 3 `vec4<f32>`s (48 bytes) matching `pcb.wgsl`:
+    /// - `[0]`: `(base.r, base.g, base.b, metallic)`
+    /// - `[1]`: `(roughness, ior, coat_weight, coat_roughness)`
+    /// - `[2]`: `(coat_ior, strength, pattern_id as f32, anisotropy)`
+    pub fn uniform_f32(&self) -> [f32; 12] {
+        [
+            self.base_color[0],
+            self.base_color[1],
+            self.base_color[2],
+            self.metallic,
+            self.roughness,
+            self.ior,
+            self.coat_weight,
+            self.coat_roughness,
+            self.coat_ior,
+            self.strength,
+            f32::from(self.pattern_id),
+            self.anisotropy.clamp(0.0, 0.95),
+        ]
+    }
+}
+
 /// PCB material overlay data published in lockstep with a model `GpuScene`.
 #[derive(Clone, Default)]
 pub struct PcbScene {
-    /// Distinct lowered materials for this scene (indexed by `mat_idx`).
-    pub materials: Vec<LoweredLook>,
-    /// Interning map `(LookKey -> mat_idx)` so identical looks share one slot.
-    index: HashMap<LookKey, u32>,
+    /// Distinct calibrated materials for this scene (indexed by `mat_idx`).
+    pub materials: Vec<PcbMaterial>,
+    /// Interning map `((Option<BodyKind>, LookKey) -> mat_idx)` so identical looks share one slot.
+    index: HashMap<(Option<u8>, LookKey), u32>,
     /// World-space shaded vertices (`PCB_VERTEX_SIZE` bytes each).
     pub vertices: Vec<u8>,
     /// Material index per non-faded `InstancedMesh::key`.
     pub instanced_materials: HashMap<u64, u32>,
+    /// Optional blurred `2048²` top/bottom copper-height normal relief texture.
+    pub copper_relief: Option<Arc<CopperReliefMap>>,
 }
 
 impl PcbScene {
-    /// Intern `look` under `key`, returning its material index (clamped to the
-    /// uniform page capacity).
+    /// Intern `look` under `key` (uncalibrated fallback).
+    #[allow(dead_code)]
     pub fn material(&mut self, key: LookKey, look: &LoweredLook) -> u32 {
-        if let Some(&idx) = self.index.get(&key) {
+        self.material_for(None, key, look)
+    }
+
+    /// Intern `look` calibrated for `kind` under `(kind, key)`, returning its
+    /// material index (clamped to the uniform page capacity).
+    pub fn material_for(
+        &mut self,
+        kind: Option<BodyKind>,
+        key: LookKey,
+        look: &LoweredLook,
+    ) -> u32 {
+        let kind_tag = kind.map(|k| k as u8);
+        if let Some(&idx) = self.index.get(&(kind_tag, key)) {
             return idx;
         }
         if self.materials.len() >= MAX_PCB_MATERIALS {
             return 0;
         }
         let idx = self.materials.len() as u32;
-        self.materials.push(look.clone());
-        self.index.insert(key, idx);
+        self.materials.push(PcbMaterial::calibrated(kind, look));
+        self.index.insert((kind_tag, key), idx);
         idx
     }
 
@@ -89,3 +266,53 @@ pub type PcbSlot = Arc<Mutex<Option<PcbScene>>>;
 /// Slot carrying the latest published [`super::heatmap::PdnHeatmapOverlay`]
 /// from the UI thread to [`super::PcbRenderer`] without rebuilding geometry.
 pub type PdnHeatmapSlot = Arc<Mutex<Option<super::heatmap::PdnHeatmapOverlay>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_solidcraft::geom::Vec3;
+    use sparksmith_solidcraft::look_graph::lower_look;
+    use sparksmith_solidcraft::material::{Detail, Pattern};
+    use sparksmith_solidcraft::viewport::surface::OpaqueSurface;
+
+    #[test]
+    fn calibrated_materials_enable_anisotropy_and_glossy_solder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let steel = lower_look(
+            OpaqueSurface::new(Vec3::new(0.70, 0.68, 0.65), 1.0, 0.30, 1.5)?,
+            Detail::NONE,
+        )?;
+        let cal_steel = PcbMaterial::calibrated(Some(BodyKind::ModelBody), &steel);
+        assert_eq!(cal_steel.pattern_id, PATTERN_BRUSHED_METAL);
+        assert!(cal_steel.anisotropy >= 0.5);
+
+        let gold_pin = lower_look(
+            OpaqueSurface::new(Vec3::new(1.0, 0.782, 0.344), 1.0, 0.30, 1.5)?,
+            Detail::NONE,
+        )?;
+        let cal_pin = PcbMaterial::calibrated(Some(BodyKind::ModelLead), &gold_pin);
+        assert_eq!(cal_pin.pattern_id, PATTERN_BRUSHED_METAL);
+        assert!((cal_pin.roughness - 0.20).abs() < 1e-4);
+        assert!(cal_pin.anisotropy > 0.3);
+
+        let solder = lower_look(
+            OpaqueSurface::new(Vec3::new(0.78, 0.78, 0.80), 1.0, 0.38, 1.5)?,
+            Detail::NONE,
+        )?;
+        let cal_solder = PcbMaterial::calibrated(Some(BodyKind::Solder), &solder);
+        assert!((cal_solder.roughness - 0.17).abs() < 1e-4);
+        assert!(cal_solder.base_color[0] >= 0.85);
+
+        let epoxy = lower_look(
+            OpaqueSurface::new(Vec3::new(0.022, 0.022, 0.024), 0.0, 0.45, 1.55)?,
+            Detail {
+                pattern: Pattern::Silkscreen,
+                strength: 1.0,
+            },
+        )?;
+        let cal_epoxy = PcbMaterial::calibrated(Some(BodyKind::PackageBody), &epoxy);
+        assert_eq!(cal_epoxy.pattern_id, PATTERN_EDM_MICRO_GRAIN);
+        assert!(cal_epoxy.base_color[0] >= 0.029);
+        Ok(())
+    }
+}

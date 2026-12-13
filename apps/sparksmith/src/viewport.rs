@@ -23,11 +23,11 @@
 //! supersampling follows Solidcraft's viewport `supersampling` and
 //! `view_settled` (MIT, revision 4f3ac07; see ATTRIBUTION.md).
 use crate::layer_view::{LayerView, ViewLayer};
-use crate::lighting;
+use crate::lighting::{self, StudioBackdrop, ToneMapMode};
 use crate::model_scene::{self, ModelScene, ShadowVertex, next_key};
 use crate::pcb_renderer::{
     PcbFrame, PcbRenderer, PcbScene, PcbSlot, PcbViewportCallback, PdnHeatmapOverlay,
-    PdnHeatmapSlot, StudioEnvironment,
+    PdnHeatmapSlot, StudioEnvironment, StudioPreset,
 };
 use solidcraft_viewport_egui::ViewportCallback;
 use solidcraft_viewport_gpu::view::{self as gpu, Frame, GpuScene, GpuTarget, Palette, SceneSlot};
@@ -208,6 +208,14 @@ pub struct Viewport {
     /// materials' graphs), else Solidcraft's Standard modelling look. A view
     /// preference, on by default.
     realistic: bool,
+    /// Switchable 3D studio floor / backdrop mode (`Dark CAD`, `Studio Light`,
+    /// `Studio Dark`).
+    backdrop: StudioBackdrop,
+    /// Active 256³ studio IBL lighting preset (`MacroTent`, `Contrast`,
+    /// `Product`, `Soft`).
+    studio_preset: StudioPreset,
+    /// Active fullscreen HDR tone mapper (AgX Studio default; strictly no DoF blur).
+    tonemap: ToneMapMode,
     /// What a tool highlights under the pointer, with its block of the
     /// selection layer ([`surface`]).
     hovered: Option<(surface::Hovered, gpu::SceneBlock)>,
@@ -241,30 +249,41 @@ impl Viewport {
         // Bodies come meshed (no GPU plan evaluation); GPU errors no scope
         // catches are logged by the viewport.
         solidcraft_viewport_egui::install(rs, scene, window, false, false, |_| {});
-        rs.renderer
-            .write()
-            .callback_resources
-            .insert(PcbRenderer::new(&rs.device, &rs.queue, rs.target_format));
-        Self::bake_studio(rs, ctx);
-        Self::detached()
+        rs.renderer.write().callback_resources.insert(
+            PcbRenderer::new_for_adapter(&rs.adapter, &rs.device, &rs.queue, rs.target_format),
+        );
+        let prefs = load_viewport_3d_prefs();
+        Self::bake_studio(rs, ctx, prefs.studio_preset);
+        let mut viewport = Self::detached();
+        viewport.backdrop = prefs.backdrop;
+        viewport.studio_preset = prefs.studio_preset;
+        viewport
     }
 
-    /// Bake the product look's studio on a worker thread (tens of
-    /// milliseconds) and install it into the PCB renderer; until then the look
-    /// draws with the direct lights only.
-    fn bake_studio(rs: &egui_wgpu::RenderState, ctx: &egui::Context) {
+    /// Bake all studio IBL presets on a worker thread (`initial` first so the
+    /// active studio lands in ~40 ms, followed by the other presets so live
+    /// preset switching is instantaneous).
+    fn bake_studio(rs: &egui_wgpu::RenderState, ctx: &egui::Context, initial: StudioPreset) {
         let (rs, ctx) = (rs.clone(), ctx.clone());
-        let preset = lighting::STUDIO;
         let spawned = std::thread::Builder::new()
             .name("pcb-3d-studio".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
-                let env = StudioEnvironment::bake(preset);
-                let mut renderer = rs.renderer.write();
-                if let Some(r) = renderer.callback_resources.get_mut::<PcbRenderer>() {
-                    r.set_studio_environment(&rs.device, &rs.queue, &env);
+                let mut order = Vec::with_capacity(StudioPreset::ALL.len());
+                order.push(initial);
+                for preset in StudioPreset::ALL {
+                    if preset != initial {
+                        order.push(preset);
+                    }
                 }
-                drop(renderer);
-                ctx.request_repaint();
+                for preset in order {
+                    let env = StudioEnvironment::cached(preset);
+                    let mut renderer = rs.renderer.write();
+                    if let Some(r) = renderer.callback_resources.get_mut::<PcbRenderer>() {
+                        r.set_studio_environment(&rs.device, &rs.queue, &env);
+                    }
+                    drop(renderer);
+                    ctx.request_repaint();
+                }
             }));
         if let Err(error) = spawned {
             eprintln!("sparksmith: the 3D studio was not baked: {error}");
@@ -274,6 +293,48 @@ impl Viewport {
     /// Whether the view draws the Realistic look.
     pub fn realistic(&self) -> bool {
         self.realistic
+    }
+
+    /// Active 3D studio floor / backdrop mode.
+    pub fn backdrop(&self) -> StudioBackdrop {
+        self.backdrop
+    }
+
+    /// Switch the 3D studio floor / backdrop mode (display-only; never rebuilds
+    /// board geometry).
+    pub fn set_backdrop(&mut self, mode: StudioBackdrop) {
+        if self.backdrop == mode {
+            return;
+        }
+        self.backdrop = mode;
+        self.shadow_view = None;
+        self.publish_shadows();
+    }
+
+    /// Active 256³ studio IBL lighting preset.
+    pub fn studio_preset(&self) -> StudioPreset {
+        self.studio_preset
+    }
+
+    /// Switch the active studio IBL preset (display-only; never rebuilds
+    /// board geometry).
+    pub fn set_studio_preset(&mut self, preset: StudioPreset) {
+        self.studio_preset = preset;
+    }
+
+    /// Persist the current `(backdrop, studio_preset)` preference to the user's
+    /// config directory (`viewport-3d.json`).
+    pub fn save_studio_prefs(&self) {
+        save_viewport_3d_prefs(Viewport3dPrefs {
+            backdrop: self.backdrop,
+            studio_preset: self.studio_preset,
+        });
+    }
+
+    /// Set the HDR tone mapper (defaults to [`ToneMapMode::AgXStudio`]).
+    #[allow(dead_code)]
+    pub fn set_tonemap(&mut self, mode: ToneMapMode) {
+        self.tonemap = mode;
     }
 
     /// Draw the Realistic look or Solidcraft's Standard one. The frame's
@@ -345,6 +406,9 @@ impl Viewport {
             cube_press: None,
             cube: false,
             realistic: true,
+            backdrop: StudioBackdrop::StudioLight,
+            studio_preset: StudioBackdrop::StudioLight.default_studio(),
+            tonemap: ToneMapMode::AgXStudio,
             hovered: None,
             clicked_at: None,
             follow: false,
@@ -666,6 +730,9 @@ impl Viewport {
 
     fn publish_stream(&mut self, mut stream: GpuScene, mut pcb: PcbScene) {
         stream.instanced = self.instanced(&mut stream, &mut pcb);
+        if pcb.copper_relief.is_none() {
+            pcb.copper_relief = self.model.as_ref().map(|m| Arc::clone(&m.copper_relief));
+        }
         if !self.realistic {
             pcb = PcbScene::default();
         }
@@ -1102,9 +1169,33 @@ impl Viewport {
         }
     }
 
-    /// A neutral studio sweep behind the model, following the theme.
-    fn background(ui: &egui::Ui, rect: egui::Rect) {
-        let (top, bottom) = if theme::is_dark() {
+    /// Studio sweep behind the model matching the active [`StudioBackdrop`].
+    fn background(ui: &egui::Ui, rect: egui::Rect, backdrop: StudioBackdrop, realistic: bool) {
+        let (top, bottom) = if realistic {
+            match backdrop {
+                StudioBackdrop::StudioLight => (
+                    egui::Color32::from_rgb(0xeb, 0xed, 0xf0),
+                    egui::Color32::from_rgb(0xd4, 0xd8, 0xde),
+                ),
+                StudioBackdrop::StudioDark => (
+                    egui::Color32::from_rgb(0x25, 0x28, 0x30),
+                    egui::Color32::from_rgb(0x13, 0x15, 0x1a),
+                ),
+                StudioBackdrop::DarkCad => {
+                    if theme::is_dark() {
+                        (
+                            egui::Color32::from_rgb(0x2c, 0x2f, 0x34),
+                            egui::Color32::from_rgb(0x17, 0x19, 0x1c),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(0xe9, 0xeb, 0xee),
+                            egui::Color32::from_rgb(0xc8, 0xcc, 0xd1),
+                        )
+                    }
+                }
+            }
+        } else if theme::is_dark() {
             (
                 egui::Color32::from_rgb(0x2c, 0x2f, 0x34),
                 egui::Color32::from_rgb(0x17, 0x19, 0x1c),
@@ -1140,7 +1231,7 @@ impl Viewport {
             // Without them they take the modelling light the Standard look
             // has, and the solid bodies keep the studio.
             product_lights: (self.realistic && self.fade.is_none())
-                .then(|| lighting::studio(&self.camera, &self.bounds)),
+                .then(|| lighting::studio_for(&self.camera, &self.bounds, self.backdrop)),
             moving: None,
             edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
             occlusion: false,
@@ -1234,8 +1325,12 @@ impl Viewport {
             pcb_slot: self.pcb_slot.clone(),
             pdn_heatmap_key: self.pdn_heatmap_key,
             pdn_heatmap_slot: self.pdn_heatmap_slot.clone(),
-            product_look: lighting::look(),
+            product_look: lighting::look_for(self.studio_preset, Some(&self.bounds)),
             units_per_mm: 1.0,
+            backdrop: self.backdrop,
+            tonemap: self.tonemap,
+            bounds: self.bounds,
+            shadow_key_dir: lighting::shadow_key_direction(&self.camera, self.backdrop).to_f32(),
         }
     }
 
@@ -1270,7 +1365,7 @@ impl Viewport {
         if self.shadow_view != Some(self.current_shadow_view()) {
             self.publish_shadows();
         }
-        Self::background(ui, rect);
+        Self::background(ui, rect, self.backdrop, self.realistic);
         let pp = ui.ctx().pixels_per_point();
         let size_px = [rect.width() * pp, rect.height() * pp];
         let view_proj = self
@@ -1314,6 +1409,74 @@ impl Viewport {
     /// Where the click [`Self::show`] last reported landed.
     pub fn clicked_at(&self) -> Option<egui::Pos2> {
         self.clicked_at
+    }
+}
+
+/// Persisted 3D studio viewport display preferences (`<config>/viewport-3d.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewport3dPrefs {
+    backdrop: StudioBackdrop,
+    studio_preset: StudioPreset,
+}
+
+impl Default for Viewport3dPrefs {
+    fn default() -> Self {
+        let backdrop = StudioBackdrop::StudioLight;
+        Self {
+            backdrop,
+            studio_preset: backdrop.default_studio(),
+        }
+    }
+}
+
+fn viewport_3d_prefs_path() -> Option<std::path::PathBuf> {
+    let dirs = sparksmith_io::settings::UserDirs::from_env().ok()?;
+    Some(dirs.settings_path().parent()?.join("viewport-3d.json"))
+}
+
+fn load_viewport_3d_prefs_at(path: &std::path::Path) -> Viewport3dPrefs {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Viewport3dPrefs::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Viewport3dPrefs::default();
+    };
+    let backdrop = value
+        .get("backdrop")
+        .and_then(|v| v.as_str())
+        .and_then(StudioBackdrop::from_slug)
+        .unwrap_or_default();
+    let studio_preset = value
+        .get("studio_preset")
+        .and_then(|v| v.as_str())
+        .and_then(StudioPreset::from_slug)
+        .unwrap_or_else(|| backdrop.default_studio());
+    Viewport3dPrefs {
+        backdrop,
+        studio_preset,
+    }
+}
+
+fn save_viewport_3d_prefs_at(path: &std::path::Path, prefs: Viewport3dPrefs) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::json!({
+        "backdrop": prefs.backdrop.slug(),
+        "studio_preset": prefs.studio_preset.slug(),
+    });
+    std::fs::write(path, format!("{body}\n"))
+}
+
+fn load_viewport_3d_prefs() -> Viewport3dPrefs {
+    viewport_3d_prefs_path()
+        .map(|p| load_viewport_3d_prefs_at(&p))
+        .unwrap_or_default()
+}
+
+fn save_viewport_3d_prefs(prefs: Viewport3dPrefs) {
+    if let Some(path) = viewport_3d_prefs_path() {
+        let _ = save_viewport_3d_prefs_at(&path, prefs);
     }
 }
 
@@ -2767,5 +2930,36 @@ mod top_view_tests {
             gap(right, Vec3::X) < 1e-9,
             "board x to the right: {right:?}"
         );
+    }
+
+    #[test]
+    fn studio_prefs_roundtrip_and_invalid_json_falls_back_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "sparksmith-vp3d-prefs-{}",
+            std::process::id()
+        ));
+        let path = dir.join("viewport-3d.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing file -> default StudioLight + MacroTent.
+        assert_eq!(load_viewport_3d_prefs_at(&path), Viewport3dPrefs::default());
+
+        for backdrop in StudioBackdrop::ALL {
+            for preset in StudioPreset::ALL {
+                let want = Viewport3dPrefs {
+                    backdrop,
+                    studio_preset: preset,
+                };
+                save_viewport_3d_prefs_at(&path, want)?;
+                assert_eq!(load_viewport_3d_prefs_at(&path), want);
+            }
+        }
+
+        // Corrupted file -> graceful default fallback.
+        std::fs::write(&path, "not valid json")?;
+        assert_eq!(load_viewport_3d_prefs_at(&path), Viewport3dPrefs::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -1126,6 +1126,10 @@ impl App {
             let mut pdn_mode = self.pdn_heatmap.mode();
             let mut pdn_rail = self.pdn_heatmap.selected_rail();
             let mut explode = self.scene.viewport.explode();
+            let prev_backdrop = self.scene.viewport.backdrop();
+            let prev_studio = self.scene.viewport.studio_preset();
+            let mut backdrop = prev_backdrop;
+            let mut studio_preset = prev_studio;
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
@@ -1140,10 +1144,20 @@ impl App {
                     selected_rail: &mut pdn_rail,
                     rails: &pdn_rails,
                 }),
+                Some(crate::layer_view::StudioPopoverControls {
+                    realistic: self.scene.viewport.realistic(),
+                    backdrop: &mut backdrop,
+                    studio_preset: &mut studio_preset,
+                }),
                 canvas,
             ) {
                 self.scene.viewport.set_layers(view.clone());
                 self.pcb.set_layer_view(view);
+            }
+            if backdrop != prev_backdrop || studio_preset != prev_studio {
+                self.scene.viewport.set_backdrop(backdrop);
+                self.scene.viewport.set_studio_preset(studio_preset);
+                self.scene.viewport.save_studio_prefs();
             }
             self.scene.viewport.set_explode(explode);
             self.pdn_heatmap.set_mode(pdn_mode);
