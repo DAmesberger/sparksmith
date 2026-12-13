@@ -760,7 +760,7 @@ declare_requests! {
     ReplaceComponent "project.replace_component" Edit "Replace a part's component" [in library, review, since(3, 8), returns(none)],
     ExportNative "project.export_native" Ask "Export the 3D model" [in model3d, long, needs(Solidcraft)],
     ExportFabrication "project.export_fabrication" Ask "Export fabrication files" [in fab, long, link],
-    ExportVariantsArchive "project.export_variants_archive" Ask "Export multi-variant production archive" [in fab, long, link, since(7, 0)],
+    ExportVariantsArchive "project.export_variants_archive" Ask "Export multi-variant production archive" [in fab, long, link, since(7, 1)],
     Sources "library.sources" Read "List library folders" [in library, link, reach(Settings)],
     SourceAdd "library.source.add" Ask "Add a library folder" [in library, reach(Settings)],
     SourceCreate "library.source.create" Ask "Create a library folder" [in library, reach(Settings)],
