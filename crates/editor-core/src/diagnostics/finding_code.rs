@@ -135,6 +135,8 @@ declare_findings! {
     BoardViaFillTold => ("board.via_fill_told", Warning, None, "Filled and open vias of one size"),
     BoardViaHoleSpacing => ("board.via_hole_spacing", Error, None, "Via drills too close together"),
     BoardViaInPadOpen => ("board.via_in_pad_open", Warning, None, "Open vias under solder paste"),
+    BoardViaSpan => ("board.via_span", Error, None, "Invalid or disallowed via spans"),
+    BoardMicroviaStack => ("board.microvia_stack", Error, None, "Stacked microvias exceed limit"),
     ComponentDesignatorPrefix => ("component.designator_prefix", Error, Some(Stage::Publish), "Designator prefix"),
     ComponentDuplicateBindingLineage => ("component.duplicate_binding_lineage", Error, Some(Stage::Publish), "Duplicate binding lineage"),
     ComponentDuplicateFieldLineage => ("component.duplicate_field_lineage", Error, Some(Stage::Publish), "Duplicate field lineage"),

@@ -408,7 +408,8 @@ impl<'a> PadHoleCx<'a> {
         } else {
             Vec::new()
         };
-        let shapes = super::via::drilled_copper(copper);
+        let layers = project.stackup.layers();
+        let shapes = super::via::drilled_copper(copper, &layers);
         let mut cx = Self {
             project,
             part,

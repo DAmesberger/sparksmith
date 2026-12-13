@@ -1141,3 +1141,470 @@ fn route_layer_change_enforces_max_vias_and_board_bounds() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn via_span_serde_backwards_compatibility_and_hdi_variants() -> Result<()> {
+    // 1. Legacy JSON without `span` deserializes to `ViaSpan::Through`.
+    let legacy_no_span = r#"{
+        "id": 7,
+        "net": 1,
+        "position": [10.0, 20.0],
+        "drill": 0.3,
+        "diameter": 0.6,
+        "tented": true,
+        "locked": false
+    }"#;
+    let v: Via = serde_json::from_str(legacy_no_span).map_err(|e| Error::Invalid(e.to_string()))?;
+    assert_eq!(v.span, ViaSpan::Through);
+
+    // 2. Legacy JSON with `"span": "through"` stays byte-compatible on round-trip.
+    let legacy_through = r#"{
+        "id": 7,
+        "net": 1,
+        "position": [10.0, 20.0],
+        "drill": 0.3,
+        "diameter": 0.6,
+        "span": "through",
+        "tented": true,
+        "locked": false
+    }"#;
+    let v2: Via =
+        serde_json::from_str(legacy_through).map_err(|e| Error::Invalid(e.to_string()))?;
+    assert_eq!(v2, v);
+
+    // 3. All HDI variants round-trip cleanly.
+    for span in [
+        ViaSpan::Through,
+        ViaSpan::Blind {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(2),
+        },
+        ViaSpan::Buried {
+            start_layer: CopperLayer::Inner(1),
+            end_layer: CopperLayer::Inner(4),
+        },
+        ViaSpan::Microvia {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(1),
+        },
+        ViaSpan::Between {
+            from: CopperLayer::Top,
+            to: CopperLayer::Inner(1),
+        },
+    ] {
+        let mut via = v.clone();
+        via.span = span;
+        let json = serde_json::to_string(&via).map_err(|e| Error::Invalid(e.to_string()))?;
+        let back: Via = serde_json::from_str(&json).map_err(|e| Error::Invalid(e.to_string()))?;
+        assert_eq!(back.span, span);
+    }
+
+    // 4. DesignRules without `hdi` deserializes to unset defaults and omits `hdi` when serialized.
+    let default_rules = crate::rules::DesignRules::default();
+    assert!(default_rules.hdi.is_unset());
+    assert_eq!(default_rules.hdi.max_stacked_levels(), 2);
+    let val = serde_json::to_value(&default_rules).map_err(|e| Error::Invalid(e.to_string()))?;
+    assert!(
+        val.get("hdi").is_none(),
+        "unset HDI rules must be omitted to keep legacy JSON unchanged: {val}"
+    );
+    Ok(())
+}
+
+#[test]
+fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
+    let mut engine = Engine::demo()?;
+    layout(&mut engine, LayoutCommand::SetStackup(Stackup::preset(6)?))?;
+    // Enable HDI rules on the 6-layer board.
+    let mut rules = engine.project().rules.clone();
+    rules.overrides.push(crate::rules::RuleOverride {
+        key: RuleKey::AllowMicrovias,
+        value: crate::rules::RuleValue::Flag(true),
+    });
+    rules.overrides.push(crate::rules::RuleOverride {
+        key: RuleKey::AllowBlindBuriedVias,
+        value: crate::rules::RuleValue::Flag(true),
+    });
+    rules.overrides.push(crate::rules::RuleOverride {
+        key: RuleKey::MicroviaDrillMin,
+        value: crate::rules::RuleValue::Length(0.10),
+    });
+    rules.overrides.push(crate::rules::RuleOverride {
+        key: RuleKey::MicroviaDiameterMin,
+        value: crate::rules::RuleValue::Length(0.20),
+    });
+    let mut file = engine.to_file();
+    file.project.rules = rules;
+    file.project.tracks.clear();
+    file.project.vias.clear();
+    let mut engine = Engine::from_file(file)?;
+    let net_a = engine.project().nets[0].id;
+    let net_b = engine.project().nets[1].id;
+
+    // 1. Place a Top->Inner(1) blind microvia on net_a at (25, 25).
+    layout(
+        &mut engine,
+        LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: net_a,
+                position: [25.0, 25.0],
+                drill: 0.10,
+                diameter: 0.22,
+                span: ViaSpan::Microvia {
+                    start_layer: CopperLayer::Top,
+                    end_layer: CopperLayer::Inner(1),
+                },
+                tented: true,
+                fill: ViaFill::None,
+            },
+        },
+    )?;
+
+    // 2. Place a track on Inner(3) (NOT spanned by the Top->Inner(1) microvia)
+    //    on net_b directly underneath (25, 25) -> MUST have ZERO clearance/overlap/drill errors!
+    layout(
+        &mut engine,
+        LayoutCommand::Route {
+            request: RouteRequest {
+                net: net_b,
+                start: [20.0, 25.0],
+                end: [30.0, 25.0],
+                width: 0.25,
+                layer: CopperLayer::Inner(3),
+            },
+        },
+    )?;
+    // 3. Place a disjoint-span microvia Inner(4)->Bottom on net_b at the EXACT SAME (25, 25)!
+    layout(
+        &mut engine,
+        LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: net_b,
+                position: [25.0, 25.0],
+                drill: 0.10,
+                diameter: 0.22,
+                span: ViaSpan::Microvia {
+                    start_layer: CopperLayer::Inner(4),
+                    end_layer: CopperLayer::Bottom,
+                },
+                tented: true,
+                fill: ViaFill::None,
+            },
+        },
+    )?;
+    let drc_codes: Vec<_> = crate::layout::checks(engine.project(), &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code,
+                FindingCode::BoardClearance
+                    | FindingCode::BoardOverlap
+                    | FindingCode::BoardViaDrillClearance
+                    | FindingCode::BoardViaHoleSpacing
+                    | FindingCode::BoardViaSpan
+                    | FindingCode::BoardMicroviaStack
+                    | FindingCode::BoardViaDrillSize
+                    | FindingCode::BoardViaAnnularRing
+            )
+        })
+        .collect();
+    assert!(
+        drc_codes.is_empty(),
+        "non-overlapping HDI spans must not trigger clearance/hole errors: {drc_codes:?}"
+    );
+
+    // 4. Stack a second coaxial microvia Inner(1)->Inner(2) on net_a at (25, 25) -> depth 2 <= 2 OK!
+    layout(
+        &mut engine,
+        LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: net_a,
+                position: [25.0, 25.0],
+                drill: 0.10,
+                diameter: 0.22,
+                span: ViaSpan::Microvia {
+                    start_layer: CopperLayer::Inner(1),
+                    end_layer: CopperLayer::Inner(2),
+                },
+                tented: true,
+                fill: ViaFill::None,
+            },
+        },
+    )?;
+    let stack2: Vec<_> = crate::layout::checks(engine.project(), &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code,
+                FindingCode::BoardMicroviaStack | FindingCode::BoardViaHoleSpacing
+            )
+        })
+        .collect();
+    assert!(
+        stack2.is_empty(),
+        "2-level coaxial microvia stack must pass default limit 2: {stack2:?}"
+    );
+
+    // 5. Reject microvia spanning > 1 dielectric gap (Top -> Inner(2)).
+    let multi_gap = layout(
+        &mut engine,
+        LayoutCommand::AddVia {
+            via: ViaRequest {
+                net: net_a,
+                position: [32.0, 25.0],
+                drill: 0.10,
+                diameter: 0.22,
+                span: ViaSpan::Microvia {
+                    start_layer: CopperLayer::Top,
+                    end_layer: CopperLayer::Inner(2),
+                },
+                tented: true,
+                fill: ViaFill::None,
+            },
+        },
+    );
+    assert!(
+        multi_gap.is_err(),
+        "microvia spanning > 1 dielectric gap must be rejected"
+    );
+
+    // 6. Stack a 3rd coaxial microvia Inner(2)->Inner(3) on net_a at (35, 25) -> exceeds default limit 2!
+    for (s, e) in [
+        (CopperLayer::Top, CopperLayer::Inner(1)),
+        (CopperLayer::Inner(1), CopperLayer::Inner(2)),
+        (CopperLayer::Inner(2), CopperLayer::Inner(3)),
+    ] {
+        layout(
+            &mut engine,
+            LayoutCommand::AddVia {
+                via: ViaRequest {
+                    net: net_a,
+                    position: [35.0, 25.0],
+                    drill: 0.10,
+                    diameter: 0.22,
+                    span: ViaSpan::Microvia {
+                        start_layer: s,
+                        end_layer: e,
+                    },
+                    tented: true,
+                    fill: ViaFill::None,
+                },
+            },
+        )?;
+    }
+    let stack3: Vec<_> = crate::layout::checks(engine.project(), &Default::default())
+        .into_iter()
+        .filter(|f| f.code == FindingCode::BoardMicroviaStack)
+        .collect();
+    assert_eq!(
+        stack3.len(),
+        1,
+        "3-level coaxial microvia stack must report BoardMicroviaStack: {stack3:?}"
+    );
+
+    // 7. Aspect ratio limit on HDI via (`via_max_aspect_ratio = 0.5` on 0.2mm dielectric / 0.1mm drill = 2:1).
+    let mut proj = engine.project().clone();
+    proj.rules.overrides.push(crate::rules::RuleOverride {
+        key: RuleKey::ViaMaxAspectRatio,
+        value: crate::rules::RuleValue::Ratio(Some(0.5)),
+    });
+    let aspect_findings: Vec<_> = crate::layout::checks(&proj, &Default::default())
+        .into_iter()
+        .filter(|f| f.code == FindingCode::BoardViaAspectRatio)
+        .collect();
+    assert!(
+        !aspect_findings.is_empty(),
+        "excessive HDI via aspect ratio must report BoardViaAspectRatio"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
+    let mut engine = Engine::demo()?;
+    layout(&mut engine, LayoutCommand::SetStackup(Stackup::preset(6)?))?;
+    let mut file = engine.to_file();
+    file.project
+        .rules
+        .overrides
+        .push(crate::rules::RuleOverride {
+            key: RuleKey::AllowMicrovias,
+            value: crate::rules::RuleValue::Flag(true),
+        });
+    file.project
+        .rules
+        .overrides
+        .push(crate::rules::RuleOverride {
+            key: RuleKey::AllowBlindBuriedVias,
+            value: crate::rules::RuleValue::Flag(true),
+        });
+    file.project
+        .rules
+        .overrides
+        .push(crate::rules::RuleOverride {
+            key: RuleKey::MicroviaDrillMin,
+            value: crate::rules::RuleValue::Length(0.10),
+        });
+    file.project
+        .rules
+        .overrides
+        .push(crate::rules::RuleOverride {
+            key: RuleKey::MicroviaDiameterMin,
+            value: crate::rules::RuleValue::Length(0.20),
+        });
+    let mut engine = Engine::from_file(file)?;
+    let net = engine.project().nets[0].id;
+
+    // Add through via + Top->Inner(1) microvia + Inner(1)->Inner(2) microvia + Inner(2)->Inner(4) buried via.
+    for req in [
+        ViaRequest {
+            net,
+            position: [15.0, 15.0],
+            drill: 0.30,
+            diameter: 0.60,
+            span: ViaSpan::Through,
+            tented: true,
+            fill: ViaFill::None,
+        },
+        ViaRequest {
+            net,
+            position: [20.0, 15.0],
+            drill: 0.10,
+            diameter: 0.22,
+            span: ViaSpan::Microvia {
+                start_layer: CopperLayer::Top,
+                end_layer: CopperLayer::Inner(1),
+            },
+            tented: true,
+            fill: ViaFill::None,
+        },
+        ViaRequest {
+            net,
+            position: [22.0, 15.0],
+            drill: 0.10,
+            diameter: 0.22,
+            span: ViaSpan::Microvia {
+                start_layer: CopperLayer::Inner(1),
+                end_layer: CopperLayer::Inner(2),
+            },
+            tented: true,
+            fill: ViaFill::None,
+        },
+        ViaRequest {
+            net,
+            position: [25.0, 15.0],
+            drill: 0.20,
+            diameter: 0.45,
+            span: ViaSpan::Buried {
+                start_layer: CopperLayer::Inner(2),
+                end_layer: CopperLayer::Inner(4),
+            },
+            tented: true,
+            fill: ViaFill::None,
+        },
+    ] {
+        layout(&mut engine, LayoutCommand::AddVia { via: req })?;
+    }
+
+    let snapshot = crate::fabrication::ProductionSnapshot::resolve(engine.project(), None)?;
+    let mut opts = crate::fabrication::FabricationOptions::default();
+    opts.outputs.odb = true;
+    opts.outputs.drawings = false;
+    let set = crate::fabrication::generate(&snapshot, &opts, &Default::default())?;
+    let names: Vec<&str> = set.files.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.iter().any(|n| n.ends_with("-PTH.drl")),
+        "expected -PTH.drl: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.ends_with("-L1-L2-microvia.drl")),
+        "expected -L1-L2-microvia.drl: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.ends_with("-L2-L3-microvia.drl")),
+        "expected -L2-L3-microvia.drl: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.ends_with("-L3-L5-buried.drl")),
+        "expected -L3-L5-buried.drl: {names:?}"
+    );
+
+    // Verify X2 FileFunction headers in each per-span Excellon file.
+    let find_text = |suffix: &str| -> Result<String> {
+        let bytes = &set
+            .files
+            .iter()
+            .find(|f| f.name.ends_with(suffix))
+            .ok_or_else(|| Error::Invalid(format!("missing {suffix}")))?
+            .bytes;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    };
+    assert!(find_text("-PTH.drl")?.contains("TF.FileFunction,Plated,1,6,PTH"));
+    assert!(find_text("-L1-L2-microvia.drl")?.contains("TF.FileFunction,Plated,1,2,Blind"));
+    assert!(find_text("-L2-L3-microvia.drl")?.contains("TF.FileFunction,Plated,2,3,Buried"));
+    assert!(find_text("-L3-L5-buried.drl")?.contains("TF.FileFunction,Plated,3,5,Buried"));
+
+    // Verify ODB++ matrix START_NAME / END_NAME metadata for each drill layer.
+    let odb_bytes = &set
+        .files
+        .iter()
+        .find(|f| f.name.ends_with("-odb.tgz"))
+        .ok_or_else(|| Error::Invalid("missing odb.tgz".into()))?
+        .bytes;
+    let archive = sparksmith_fabcheck::odb::parse_tgz(odb_bytes)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let matrix_layer = |name: &str| {
+        archive
+            .matrix
+            .layers
+            .iter()
+            .find(|l| l.name == name)
+            .cloned()
+    };
+    let l_pth =
+        matrix_layer("drill_pth").ok_or_else(|| Error::Invalid("missing drill_pth".into()))?;
+    assert_eq!(
+        (l_pth.start_name.as_str(), l_pth.end_name.as_str()),
+        ("l1_top", "l6_bottom")
+    );
+    let l_m1 = matrix_layer("drill_l1_l2_microvia")
+        .ok_or_else(|| Error::Invalid("missing drill_l1_l2_microvia".into()))?;
+    assert_eq!(
+        (l_m1.start_name.as_str(), l_m1.end_name.as_str()),
+        ("l1_top", "l2_inner1")
+    );
+    let l_m2 = matrix_layer("drill_l2_l3_microvia")
+        .ok_or_else(|| Error::Invalid("missing drill_l2_l3_microvia".into()))?;
+    assert_eq!(
+        (l_m2.start_name.as_str(), l_m2.end_name.as_str()),
+        ("l2_inner1", "l3_inner2")
+    );
+    let l_bur = matrix_layer("drill_l3_l5_buried")
+        .ok_or_else(|| Error::Invalid("missing drill_l3_l5_buried".into()))?;
+    assert_eq!(
+        (l_bur.start_name.as_str(), l_bur.end_name.as_str()),
+        ("l3_inner2", "l5_inner4")
+    );
+
+    // Mandatory full readback verification passes with 0 mismatches!
+    let pairs: Vec<(String, Vec<u8>)> = set
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
+    let mismatches = crate::fabrication::readback::check(
+        &crate::fabrication::readback::Set {
+            snapshot: &snapshot,
+            options: &opts,
+            identity: &set.identity,
+            drawing: None,
+        },
+        &pairs,
+        &mut |_| true,
+    )?;
+    assert!(
+        mismatches.is_empty(),
+        "HDI multi-span readback must pass cleanly: {mismatches:?}"
+    );
+    Ok(())
+}

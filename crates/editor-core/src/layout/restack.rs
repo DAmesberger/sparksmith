@@ -14,7 +14,7 @@
 use super::{Error, Result};
 use crate::model::fill::KeepoutLayers;
 use crate::model::{
-    CopperLayer, DielectricKind, MAX_COPPER_LAYERS, Project, Stackup, StackupPresets, ViaSpan,
+    CopperLayer, DielectricKind, MAX_COPPER_LAYERS, Project, Stackup, StackupPresets,
 };
 use crate::rules::ClassLayer;
 use schemars::JsonSchema;
@@ -104,7 +104,7 @@ pub(super) fn apply(project: &mut Project, edit: StackupEdit) -> Result<()> {
         }
     }
     for via in &mut project.vias {
-        if let ViaSpan::Between { from, to: end } = &mut via.span {
+        if let Some([from, end]) = via.span.endpoints_mut() {
             for layer in [from, end] {
                 match to(*layer) {
                     Ok(moved) => *layer = moved,

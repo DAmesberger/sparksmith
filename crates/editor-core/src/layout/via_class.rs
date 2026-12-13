@@ -51,6 +51,9 @@ fn format_spans(spans: &[ClassSpan]) -> String {
         .iter()
         .map(|s| match s {
             ClassSpan::Through => "through",
+            ClassSpan::Blind => "blind",
+            ClassSpan::Buried => "buried",
+            ClassSpan::Microvia => "microvia",
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -60,15 +63,38 @@ fn via_span_name(span: ViaSpan) -> String {
     match span {
         ViaSpan::Through => "through".to_owned(),
         ViaSpan::Between { from, to } => format!("{}–{}", from.name(), to.name()),
+        ViaSpan::Blind {
+            start_layer,
+            end_layer,
+        } => format!("blind {}–{}", start_layer.name(), end_layer.name()),
+        ViaSpan::Buried {
+            start_layer,
+            end_layer,
+        } => format!("buried {}–{}", start_layer.name(), end_layer.name()),
+        ViaSpan::Microvia {
+            start_layer,
+            end_layer,
+        } => format!("microvia {}–{}", start_layer.name(), end_layer.name()),
     }
 }
 
-fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>) -> bool {
+fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>, layers: &[CopperLayer]) -> bool {
     match spans {
         None => true,
         Some(allowed) => match span {
             ViaSpan::Through => allowed.contains(&ClassSpan::Through),
-            ViaSpan::Between { .. } => false,
+            ViaSpan::Microvia { .. } => allowed.contains(&ClassSpan::Microvia),
+            ViaSpan::Blind { .. } => allowed.contains(&ClassSpan::Blind),
+            ViaSpan::Buried { .. } => allowed.contains(&ClassSpan::Buried),
+            ViaSpan::Between { .. } => {
+                if span.is_blind(layers) {
+                    allowed.contains(&ClassSpan::Blind)
+                } else if span.is_buried(layers) {
+                    allowed.contains(&ClassSpan::Buried)
+                } else {
+                    allowed.contains(&ClassSpan::Through)
+                }
+            }
         },
     }
 }
@@ -113,11 +139,12 @@ pub(super) fn check_vias(project: &Project, net: Id, before: usize) -> Result<()
     let Some((class, rule)) = class(project, net).and_then(|c| Some((c, c.vias.as_ref()?))) else {
         return Ok(());
     };
+    let layers = project.stackup.layers();
     if let Some(bad) = project
         .vias
         .iter()
         .filter(|v| v.net == net)
-        .find(|v| !span_allowed(v.span, rule.spans.as_deref()))
+        .find(|v| !span_allowed(v.span, rule.spans.as_deref(), &layers))
     {
         return Err(refused_span(project, net, class, bad.span));
     }
@@ -155,7 +182,19 @@ pub fn check_change(project: &Project, net: Id, layer: CopperLayer, via: bool) -
     let Some((class, rule)) = class(project, net).and_then(|c| Some((c, c.vias.as_ref()?))) else {
         return Ok(());
     };
-    if !span_allowed(ViaSpan::Through, rule.spans.as_deref()) {
+    let layers = project.stackup.layers();
+    let any_span_ok = span_allowed(ViaSpan::Through, rule.spans.as_deref(), &layers)
+        || (project.rules.effective().hdi.allow_microvias
+            && rule
+                .spans
+                .as_deref()
+                .is_some_and(|s| s.contains(&ClassSpan::Microvia)))
+        || (project.rules.effective().hdi.allow_blind_buried_vias
+            && rule
+                .spans
+                .as_deref()
+                .is_some_and(|s| s.contains(&ClassSpan::Blind) || s.contains(&ClassSpan::Buried)));
+    if !any_span_ok {
         return Err(refused_span(project, net, class, ViaSpan::Through));
     }
     let Some(max) = rule.max else {
@@ -185,6 +224,7 @@ pub fn findings(project: &Project) -> Vec<Finding> {
     }
     let mut seen: BTreeMap<Id, usize> = BTreeMap::new();
     let mut classes: BTreeMap<Id, Option<&NetClass>> = BTreeMap::new();
+    let layers = project.stackup.layers();
     for via in &project.vias {
         let found = *classes
             .entry(via.net)
@@ -195,7 +235,7 @@ pub fn findings(project: &Project) -> Vec<Finding> {
         let n = seen.entry(via.net).or_default();
         *n += 1;
         let net_name = project.net_name(via.net);
-        if !span_allowed(via.span, rule.spans.as_deref()) {
+        if !span_allowed(via.span, rule.spans.as_deref(), &layers) {
             let allowed_spans = rule.spans.as_deref().map(format_spans).unwrap_or_default();
             out.push(
                 Finding::new(

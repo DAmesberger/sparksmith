@@ -40,6 +40,7 @@ pub struct ViaRequest {
     pub position: Point,
     pub drill: f64,
     pub diameter: f64,
+    #[serde(default)]
     pub span: ViaSpan,
     pub tented: bool,
     /// What closes its hole.
@@ -94,11 +95,129 @@ pub(super) fn add(project: &mut Project, request: ViaRequest) -> Result<Id> {
     let before = project.vias.iter().filter(|v| v.net == request.net).count();
     let id = insert(project, request)?;
     if let Some(via) = project.via(id) {
+        check_span(project, via)?;
         check_inside(project, via)?;
     }
     super::via_class::check_vias(project, request.net, before)?;
     check_clearance(project, id)?;
     Ok(id)
+}
+
+/// Validates a via's [`ViaSpan`] against the project's stackup and HDI rules.
+pub(super) fn check_span(project: &Project, via: &Via) -> Result<()> {
+    if let Some(problem) = span_problem(project, via.span) {
+        return Err(problem.error());
+    }
+    Ok(())
+}
+
+enum SpanProblem {
+    Unsupported(String),
+    Invalid(String),
+}
+
+impl SpanProblem {
+    fn error(self) -> Error {
+        match self {
+            Self::Unsupported(msg) => Error::Unsupported(msg),
+            Self::Invalid(msg) => Error::Invalid(msg),
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Unsupported(msg) | Self::Invalid(msg) => msg,
+        }
+    }
+}
+
+/// Returns a structured problem when `span` is invalid for `project.stackup`
+/// or disallowed by `project.rules.effective().hdi`.
+fn span_problem(project: &Project, span: ViaSpan) -> Option<SpanProblem> {
+    if span.is_through() {
+        return None;
+    }
+    let layers = project.stackup.layers();
+    let n = layers.len();
+    let hdi = project.rules.effective().hdi;
+    let (start, end) = span.endpoints()?;
+    if start == end {
+        return Some(SpanProblem::Invalid(
+            "via span start and end layers must be different".into(),
+        ));
+    }
+    let (Some(ia), Some(ib)) = (
+        layers.iter().position(|l| *l == start),
+        layers.iter().position(|l| *l == end),
+    ) else {
+        return Some(SpanProblem::Invalid(format!(
+            "via span {} references a copper layer not present in the {n}-layer stackup",
+            span.label()
+        )));
+    };
+    let (lo, hi) = (ia.min(ib), ia.max(ib));
+    let last = n.saturating_sub(1);
+    match span {
+        ViaSpan::Through => None,
+        ViaSpan::Microvia { .. } => {
+            if !hdi.allow_microvias {
+                return Some(SpanProblem::Unsupported(
+                    "microvias are disabled in the board's HDI design rules (set allow_microvias)"
+                        .into(),
+                ));
+            }
+            if hi - lo != 1 {
+                return Some(SpanProblem::Invalid(format!(
+                    "microvia {} spans {} dielectric gaps; a microvia must span exactly one adjacent layer pair",
+                    span.label(),
+                    hi - lo
+                )));
+            }
+            None
+        }
+        ViaSpan::Blind { .. } => {
+            if !hdi.allow_blind_buried_vias {
+                return Some(SpanProblem::Unsupported(
+                    "blind vias are disabled in the board's HDI design rules (set allow_blind_buried_vias)".into(),
+                ));
+            }
+            let touches_outer = (lo == 0) ^ (hi == last);
+            if !touches_outer {
+                return Some(SpanProblem::Invalid(format!(
+                    "blind via {} must join one outer surface layer to one inner layer",
+                    span.label()
+                )));
+            }
+            None
+        }
+        ViaSpan::Buried { .. } => {
+            if !hdi.allow_blind_buried_vias {
+                return Some(SpanProblem::Unsupported(
+                    "buried vias are disabled in the board's HDI design rules (set allow_blind_buried_vias)".into(),
+                ));
+            }
+            if lo == 0 || hi == last {
+                return Some(SpanProblem::Invalid(format!(
+                    "buried via {} must join two strictly inner copper layers",
+                    span.label()
+                )));
+            }
+            None
+        }
+        ViaSpan::Between { .. } => {
+            if !hdi.allow_blind_buried_vias {
+                return Some(SpanProblem::Unsupported(
+                    "blind and buried vias are disabled in the board's HDI design rules (set allow_blind_buried_vias)".into(),
+                ));
+            }
+            if lo == 0 && hi == last {
+                return Some(SpanProblem::Invalid(
+                    "use ViaSpan::Through for a via spanning all copper layers".into(),
+                ));
+            }
+            None
+        }
+    }
 }
 
 pub(super) fn insert(project: &mut Project, request: ViaRequest) -> Result<Id> {
@@ -406,6 +525,9 @@ pub(super) struct Drilled<'a> {
     pub object: ObjectRef,
     pub kind: CopperObject,
     pub net: Option<Id>,
+    /// Bitmask of copper layers (in stackup order `0..64`) occupied by this
+    /// copper shape.
+    pub layers_mask: u64,
     /// A land's name ("J1 pad 3"); tracks and vias are named by net.
     pub name: Option<&'a str>,
     /// The mounting hole whose washer this is.
@@ -427,7 +549,22 @@ impl Drilled<'_> {
 
 /// Every copper shape a drilled hole is checked against, in the order
 /// findings name them (lands, vias, tracks).
-pub(super) fn drilled_copper(copper: &BoardCopper) -> Vec<Drilled<'_>> {
+pub(super) fn drilled_copper<'a>(
+    copper: &'a BoardCopper,
+    layers: &[CopperLayer],
+) -> Vec<Drilled<'a>> {
+    let all_mask = if layers.len() >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << layers.len()).saturating_sub(1)
+    };
+    let layer_bit = |layer: CopperLayer| -> u64 {
+        layers
+            .iter()
+            .position(|l| *l == layer)
+            .filter(|&i| i < 64)
+            .map_or(0, |i| 1u64 << i)
+    };
     let mut shapes = Vec::new();
     for land in copper.lands() {
         shapes.push(Drilled {
@@ -435,6 +572,11 @@ pub(super) fn drilled_copper(copper: &BoardCopper) -> Vec<Drilled<'_>> {
             object: land.object(),
             kind: CopperObject::Pad,
             net: land.net(),
+            layers_mask: if land.through {
+                all_mask
+            } else {
+                layer_bit(land.layer.into())
+            },
             name: Some(land.name.as_str()),
             washer: match land.owner {
                 LandOwner::Washer { hole } => Some(hole),
@@ -449,6 +591,7 @@ pub(super) fn drilled_copper(copper: &BoardCopper) -> Vec<Drilled<'_>> {
                 object: ObjectRef::Via { id: via.id },
                 kind: CopperObject::Via,
                 net: Some(via.net),
+                layers_mask: via.span.copper_mask(layers),
                 name: None,
                 washer: None,
             });
@@ -460,6 +603,7 @@ pub(super) fn drilled_copper(copper: &BoardCopper) -> Vec<Drilled<'_>> {
             object: ObjectRef::Track { id: track.id },
             kind: CopperObject::Track,
             net: Some(track.net),
+            layers_mask: layer_bit(track.layer),
             name: None,
             washer: None,
         });
@@ -570,7 +714,10 @@ struct ViaCx<'a> {
     project: &'a Project,
     limits: BoardRules<'a>,
     edges: BoardEdges,
+    layers: Vec<CopperLayer>,
     vias: &'a [Via],
+    via_layer_masks: Vec<u64>,
+    via_dielectric_masks: Vec<u64>,
     drills: Vec<&'a CopperRing>,
     drill_bounds: Vec<Option<Bounds>>,
     shapes: Vec<Drilled<'a>>,
@@ -586,15 +733,24 @@ struct ViaCx<'a> {
 impl<'a> ViaCx<'a> {
     fn new(copper: &'a BoardCopper, project: &'a Project) -> Self {
         let limits = BoardRules::of(project);
+        let layers = project.stackup.layers();
         let vias = copper.vias();
+        let via_layer_masks = vias.iter().map(|v| v.span.copper_mask(&layers)).collect();
+        let via_dielectric_masks = vias
+            .iter()
+            .map(|v| v.span.dielectric_mask(&layers))
+            .collect();
         let drills: Vec<&CopperRing> = (0..vias.len())
             .filter_map(|k| copper.drill_ring(k))
             .collect();
-        let shapes = drilled_copper(copper);
+        let shapes = drilled_copper(copper, &layers);
         Self {
             project,
             edges: BoardEdges::of(project),
+            layers,
             vias,
+            via_layer_masks,
+            via_dielectric_masks,
             drill_bounds: drills.iter().map(|d| d.bounds).collect(),
             drills,
             shape_bounds: shapes.iter().map(|s| s.ring.bounds).collect(),
@@ -664,9 +820,25 @@ impl<'a> ViaCx<'a> {
             return Ok(0);
         };
         let (project, limits) = (self.project, &self.limits);
+        let hdi = limits.rules().hdi;
         let ring_min = limits.need(RuleKey::ViaAnnularRingMin);
-        let aspect_max = limits.rules().holes.aspect_ratio_max;
-        let thickness = project.stackup.thickness_mm();
+        let (aspect_max, aspect_key) = if via.span.is_through() {
+            match limits.rules().holes.aspect_ratio_max {
+                Some(max) => (Some(max), RuleKey::AspectRatioMax),
+                None => (hdi.via_max_aspect_ratio, RuleKey::ViaMaxAspectRatio),
+            }
+        } else if let Some(max) = hdi.via_max_aspect_ratio {
+            (Some(max), RuleKey::ViaMaxAspectRatio)
+        } else {
+            (
+                limits.rules().holes.aspect_ratio_max,
+                RuleKey::AspectRatioMax,
+            )
+        };
+        let thickness = project
+            .stackup
+            .span_thickness_mm(via.span)
+            .unwrap_or_else(|| project.stackup.thickness_mm());
         // Via drills keep the via hole rules; a mounting hole its own
         // kind's (plated or not, `CopperObject::hole`).
         let hole = CopperObject::ViaHole;
@@ -679,7 +851,82 @@ impl<'a> ViaCx<'a> {
         };
         let me = ObjectRef::Via { id: via.id };
         let name = project.net_name(via.net);
-        if via.annular_ring() < ring_min.mm - EPS {
+        if let Some(problem) = span_problem(project, via.span) {
+            issues.push(Finding::new(
+                FindingCode::BoardViaSpan,
+                format!("A via on {name}: {}", problem.message()),
+                vec![me],
+            ));
+        }
+        // Microvia minimum pad diameter and effective annular ring check.
+        if via.span.is_microvia() {
+            if let Some(min_diam) = hdi.microvia_diameter_min
+                && min_diam > 0.0
+                && via.diameter < min_diam - EPS
+            {
+                let need = limits.need(RuleKey::MicroviaDiameterMin);
+                issues.push(
+                    Finding::new(
+                        FindingCode::BoardViaAnnularRing,
+                        format!(
+                            "A microvia on {name}: pad diameter {:.3} mm is under the minimum; {}",
+                            via.diameter,
+                            need.text()
+                        ),
+                        vec![me],
+                    )
+                    .requiring(need.at_most(via.diameter))
+                    .measuring([need.measured(via.diameter)]),
+                );
+            }
+            let effective_ring_min = match (hdi.microvia_diameter_min, hdi.microvia_drill_min) {
+                (Some(d_min), Some(h_min)) if d_min > h_min => {
+                    ((d_min - h_min) / 2.0).min(ring_min.mm)
+                }
+                _ => ring_min.mm,
+            };
+            if via.annular_ring() < effective_ring_min - EPS {
+                issues.push(
+                    Finding::new(
+                        FindingCode::BoardViaAnnularRing,
+                        format!(
+                            "A microvia on {name}: annular ring {:.3} mm is under the minimum {:.3} mm",
+                            via.annular_ring(),
+                            effective_ring_min
+                        ),
+                        vec![me],
+                    )
+                    .measuring([Measured::at_least(
+                        via.annular_ring(),
+                        effective_ring_min,
+                        Unit::Mm,
+                        EPS,
+                    )]),
+                );
+            }
+            // Check coaxial stacked microvia depth against `microvia_max_stacked_levels`.
+            let max_stack = hdi.max_stacked_levels() as usize;
+            let (stack_depth, is_lowest_in_stack) = self.microvia_stack_depth(i, near_holes);
+            if is_lowest_in_stack && stack_depth > max_stack {
+                issues.push(
+                    Finding::new(
+                        FindingCode::BoardMicroviaStack,
+                        format!(
+                            "Stacked microvias on {name} at ({}, {}) mm: {stack_depth} stacked levels exceed the maximum of {max_stack}",
+                            mm(via.position[0]),
+                            mm(via.position[1]),
+                        ),
+                        vec![me],
+                    )
+                    .measuring([Measured::at_most(
+                        stack_depth as f64,
+                        max_stack as f64,
+                        Unit::Count,
+                        1e-9,
+                    )]),
+                );
+            }
+        } else if via.annular_ring() < ring_min.mm - EPS {
             issues.push(
                 Finding::new(
                     FindingCode::BoardViaAnnularRing,
@@ -701,18 +948,19 @@ impl<'a> ViaCx<'a> {
             issues.push(Finding::new(
                 FindingCode::BoardViaAspectRatio,
                 format!(
-                    "A via on {name}: aspect ratio {:.1}:1 ({} mm board, {} mm drill) is over the maximum; needs at most {}:1 ({})",
+                    "A via on {name}: aspect ratio {:.1}:1 ({} mm {}, {} mm drill) is over the maximum; needs at most {}:1 ({})",
                     thickness / via.drill,
                     mm(thickness),
+                    if via.span.is_through() { "board" } else { "span" },
                     mm(via.drill),
                     mm(max),
-                    super::limits::cite(limits.project(), RuleKey::AspectRatioMax)
+                    super::limits::cite(limits.project(), aspect_key)
                 ),
                 vec![me],
             )
             .requiring(super::limits::at_least(
                 limits.project(),
-                RuleKey::AspectRatioMax,
+                aspect_key,
                 thickness / via.drill,
             ))
             .measuring([Measured::at_most(
@@ -742,10 +990,12 @@ impl<'a> ViaCx<'a> {
         if drill.bounds.is_none() {
             return Ok(0);
         }
+        let my_layer_mask = self.via_layer_masks.get(i).copied().unwrap_or(0);
+        let my_diel_mask = self.via_dielectric_masks.get(i).copied().unwrap_or(0);
         for shape in near_shapes
             .iter()
             .filter_map(|k| self.shapes.get(*k))
-            .filter(|s| s.net != Some(via.net))
+            .filter(|s| s.net != Some(via.net) && (my_layer_mask & s.layers_mask) != 0)
         {
             over()?;
             let need = limits.clearance(hole, Some(via.net), shape.kind, shape.net);
@@ -771,6 +1021,10 @@ impl<'a> ViaCx<'a> {
         for (other, other_drill) in near_holes
             .iter()
             .filter(|j| **j > i)
+            .filter(|j| {
+                let other_diel = self.via_dielectric_masks.get(**j).copied().unwrap_or(0);
+                (my_diel_mask & other_diel) != 0
+            })
             .filter_map(|j| Some((self.vias.get(*j)?, self.drills.get(*j)?)))
         {
             over()?;
@@ -794,6 +1048,59 @@ impl<'a> ViaCx<'a> {
             }
         }
         Ok(pairs)
+    }
+
+    /// Computes the contiguous coaxial stacked microvia depth containing via
+    /// `i`, and whether `i` is the canonical representative (smallest index)
+    /// of its stack so each offending stack emits exactly one finding.
+    fn microvia_stack_depth(&self, i: usize, near_holes: &[usize]) -> (usize, bool) {
+        let Some(via) = self.vias.get(i) else {
+            return (1, true);
+        };
+        let Some((lo, hi)) = via.span.layer_indices(&self.layers) else {
+            return (1, true);
+        };
+        if hi != lo + 1 {
+            return (1, true);
+        }
+        let mut coaxial: Vec<(usize, usize)> = vec![(lo, i)];
+        for &j in near_holes {
+            if j == i {
+                continue;
+            }
+            let Some(other) = self.vias.get(j) else {
+                continue;
+            };
+            if other.net != via.net || !other.span.is_microvia() {
+                continue;
+            }
+            let tol = via.diameter.min(other.diameter) * 0.5 + EPS;
+            if distance(via.position, other.position) > tol {
+                continue;
+            }
+            if let Some((olo, ohi)) = other.span.layer_indices(&self.layers)
+                && ohi == olo + 1
+            {
+                coaxial.push((olo, j));
+            }
+        }
+        let gaps: BTreeSet<usize> = coaxial.iter().map(|(g, _)| *g).collect();
+        let mut run_lo = lo;
+        while run_lo > 0 && gaps.contains(&(run_lo - 1)) {
+            run_lo -= 1;
+        }
+        let mut run_hi = lo;
+        while gaps.contains(&(run_hi + 1)) {
+            run_hi += 1;
+        }
+        let depth = run_hi - run_lo + 1;
+        let canonical = coaxial
+            .iter()
+            .filter(|(g, _)| (run_lo..=run_hi).contains(g))
+            .map(|(_, idx)| *idx)
+            .min()
+            .unwrap_or(i);
+        (depth, canonical == i)
     }
 
     // The board's holes have no net: every copper object, via drill and
@@ -1057,7 +1364,7 @@ pub(super) fn check_inside(project: &Project, via: &Via) -> Result<()> {
 }
 
 /// What every stored via keeps: a net of the board, a ring round its drill,
-/// its place in the working area and a through span.
+/// its place in the working area and distinct span endpoints.
 fn check_shape(via: &Via, nets: &BTreeSet<Id>) -> Result<()> {
     if !nets.contains(&via.net) {
         return invalid("via references an unknown net");
@@ -1076,10 +1383,10 @@ fn check_shape(via: &Via, nets: &BTreeSet<Id>) -> Result<()> {
     if !super::in_working_area(via.position) {
         return invalid("via copper must lie inside the working area");
     }
-    if let ViaSpan::Between { .. } = via.span {
-        return Err(Error::Unsupported(
-            "blind and buried vias are not supported yet; use a through via".into(),
-        ));
+    if let Some((a, b)) = via.span.endpoints()
+        && a == b
+    {
+        return invalid("via span start and end layers must be different");
     }
     Ok(())
 }

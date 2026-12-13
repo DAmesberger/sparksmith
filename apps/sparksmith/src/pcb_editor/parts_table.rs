@@ -25,7 +25,7 @@ use crate::kit::list::{
     view as list_view,
 };
 use egui::Ui;
-use sparksmith_core::{CopperLayer, Engine, Id, Layer, Point, Project, ViaSpan};
+use sparksmith_core::{CopperLayer, Engine, Id, Layer, Point, Project};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
@@ -233,11 +233,9 @@ impl Model {
             .iter()
             .map(|v| {
                 let (order, net) = rank.get(&v.net).copied().unwrap_or((usize::MAX, ""));
-                let (layer, span) = match v.span {
-                    ViaSpan::Through => (CopperLayer::Top, "Through".to_owned()),
-                    ViaSpan::Between { from, to } => {
-                        (from, format!("{} \u{2013} {}", from.name(), to.name()))
-                    }
+                let (layer, span) = match v.span.endpoints() {
+                    None => (CopperLayer::Top, "Through".to_owned()),
+                    Some((from, _)) => (from, v.span.label()),
                 };
                 let fill = fill_name(v.fill);
                 let search = format!("{net} {span} {fill}");

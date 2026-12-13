@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/layout.add_via": "2e922e92b9ef7774"
+    "entry/layout.add_via": "480b8f40d2d607e4"
   },
   "id": "guide/via-types",
   "keywords": [
@@ -27,7 +27,7 @@
 }
 ---
 
-A via is a plated hole that joins layers. All vias go through the whole board today.
+A via is a plated hole that joins copper layers — through the whole board by default, or across a blind, buried, or microvia span when HDI rules are enabled.
 
 - Before routing, set Via fill on the Route card. For a via that exists, select it and set Fill in Properties.
 - Open is the ordinary via. Tented covers it with solder mask.

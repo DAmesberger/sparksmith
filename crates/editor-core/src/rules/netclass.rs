@@ -30,6 +30,12 @@ pub(super) fn first_id() -> u32 {
 pub enum ClassSpan {
     /// Through the whole board.
     Through,
+    /// Blind via (outer layer to inner layer).
+    Blind,
+    /// Buried via (inner layer to inner layer).
+    Buried,
+    /// Laser-drilled microvia (single adjacent dielectric gap).
+    Microvia,
 }
 
 /// The vias a class allows its nets.

@@ -614,7 +614,17 @@ fn drill_min(project: &Project) -> super::limits::Need {
 /// The finding of a hole drilled smaller than the minimum drill.
 fn drill_size(project: &Project, drill_min: &super::limits::Need, hole: &Hole) -> Option<Finding> {
     let size = hole.feature.diameter();
-    if size >= drill_min.mm - super::EPS {
+    let effective_min = match hole.owner {
+        HoleOwner::Via(id)
+            if project.via(id).is_some_and(|v| v.span.is_microvia())
+                && project.rules.effective().hdi.microvia_drill_min.is_some() =>
+        {
+            let rules = &project.rules;
+            super::limits::need(rules, &rules.effective(), RuleKey::MicroviaDrillMin)
+        }
+        _ => drill_min.clone(),
+    };
+    if size >= effective_min.mm - super::EPS {
         return None;
     }
     let (code, text) = match hole.owner {
@@ -624,7 +634,7 @@ fn drill_size(project: &Project, drill_min: &super::limits::Need, hole: &Hole) -
                 "A via on {}: drill {} mm is under the minimum; {}",
                 hole.net.map_or("no net", |n| project.net_name(n)),
                 mm(size),
-                drill_min.text()
+                effective_min.text()
             ),
         ),
         _ => (
@@ -637,14 +647,14 @@ fn drill_size(project: &Project, drill_min: &super::limits::Need, hole: &Hole) -
                     what => what,
                 },
                 mm(size),
-                drill_min.text()
+                effective_min.text()
             ),
         ),
     };
     Some(
         Finding::new(code, text, vec![hole.object()])
-            .requiring(drill_min.at_most(size))
-            .measuring([drill_min.measured(size)]),
+            .requiring(effective_min.at_most(size))
+            .measuring([effective_min.measured(size)]),
     )
 }
 

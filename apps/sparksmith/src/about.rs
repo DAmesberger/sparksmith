@@ -9,9 +9,7 @@
 use crate::kit::hover_card::{self, Content, Over};
 use egui::{Pos2, Rect, Ui};
 use sparksmith_core::instances::{self, variants};
-use sparksmith_core::{
-    ComponentInstance, Endpoint, Id, Layer, PadId, Project, TerminalId, ViaSpan,
-};
+use sparksmith_core::{ComponentInstance, Endpoint, Id, Layer, PadId, Project, TerminalId};
 
 /// What a card is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,10 +66,7 @@ pub fn about(project: &Project, subject: Subject) -> Option<Content> {
         }
         Subject::Via(id) => {
             let via = project.via(id)?;
-            let span = match via.span {
-                ViaSpan::Through => "Through".to_owned(),
-                ViaSpan::Between { from, to } => format!("{} to {}", from.name(), to.name()),
-            };
+            let span = via.span.label();
             let mut rows = vec![
                 ("Span", span),
                 ("Drill", mm(via.drill)),

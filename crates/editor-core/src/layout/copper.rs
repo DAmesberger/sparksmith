@@ -291,8 +291,9 @@ fn rings_of<T: PartialEq>(
 struct Copper<'a> {
     kind: CopperObject,
     conductor: Conductor,
-    layer: CopperLayer,
-    through: bool,
+    /// Bitmask of copper layers (in stackup order `0..64`) on which this shape
+    /// has physical copper.
+    layers_mask: u64,
     ring: &'a CopperRing,
     object: ObjectRef,
     /// A land's name; tracks and vias are named by their net.
@@ -388,17 +389,32 @@ impl BoardCopper {
         &self.lands
     }
 
-    fn shapes(&self) -> Vec<Copper<'_>> {
+    fn shapes(&self, layers: &[CopperLayer]) -> Vec<Copper<'_>> {
+        let all_mask = if layers.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << layers.len()).saturating_sub(1)
+        };
+        let layer_bit = |layer: CopperLayer| -> u64 {
+            layers
+                .iter()
+                .position(|l| *l == layer)
+                .filter(|&i| i < 64)
+                .map_or(0, |i| 1u64 << i)
+        };
         let lands = self.lands.iter().map(|land| Copper {
             kind: CopperObject::Pad,
             conductor: land.conductor,
-            layer: land.layer.into(),
-            through: land.through,
+            layers_mask: if land.through {
+                all_mask
+            } else {
+                layer_bit(land.layer.into())
+            },
             ring: &land.ring,
             object: land.object(),
             name: Some(land.name.as_str()),
         });
-        // A through via has copper on every layer, as a plated barrel pad.
+        // A via has copper only on the layers spanned by its `ViaSpan`.
         let vias = self
             .vias
             .iter()
@@ -406,8 +422,7 @@ impl BoardCopper {
             .map(|(v, ring)| Copper {
                 kind: CopperObject::Via,
                 conductor: Conductor::Net(v.net),
-                layer: CopperLayer::Top,
-                through: true,
+                layers_mask: v.span.copper_mask(layers),
                 ring,
                 object: ObjectRef::Via { id: v.id },
                 name: None,
@@ -419,8 +434,7 @@ impl BoardCopper {
             .map(|(t, ring)| Copper {
                 kind: CopperObject::Track,
                 conductor: Conductor::Net(t.net),
-                layer: t.layer,
-                through: false,
+                layers_mask: layer_bit(t.layer),
                 ring,
                 object: ObjectRef::Track { id: t.id },
                 name: None,
@@ -803,9 +817,10 @@ struct ClearanceCx<'a> {
 impl<'a> ClearanceCx<'a> {
     fn new(copper: &'a BoardCopper, project: &'a Project) -> Self {
         let limits = BoardRules::of(project);
+        let layers = project.stackup.layers();
         Self {
             project,
-            shapes: copper.shapes(),
+            shapes: copper.shapes(&layers),
             reach: check_reach(&limits),
             limits,
             edges: BoardEdges::of(project),
@@ -861,7 +876,7 @@ impl<'a> ClearanceCx<'a> {
             if pairs > budget {
                 return Err(());
             }
-            if a.layer != b.layer && !a.through && !b.through {
+            if (a.layers_mask & b.layers_mask) == 0 {
                 continue;
             }
             if a.conductor.same(b.conductor) {

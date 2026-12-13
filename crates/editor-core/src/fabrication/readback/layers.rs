@@ -140,7 +140,8 @@ fn objects(r: &mut Reading<'_, '_>, name: &str, file: &GerberFile, layer: Copper
     for t in project.tracks.iter().filter(|t| t.layer == layer) {
         count(track(t.start, t.end, t.width, project.net_name(t.net)), 1);
     }
-    for v in &project.vias {
+    let stack = project.stackup.layers();
+    for v in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         count(
             round("via", v.position, v.diameter, project.net_name(v.net)),
             1,

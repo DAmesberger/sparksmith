@@ -235,6 +235,7 @@ fn in_pad(project: &Project, out: &mut Vec<Finding>) {
         }),
         0.0,
     );
+    let layers = project.stackup.layers();
     let mut labels = None;
     let mut near = Vec::new();
     for pad in super::placed_pads(project) {
@@ -281,6 +282,9 @@ fn in_pad(project: &Project, out: &mut Vec<Finding>) {
                 .collect(),
         };
         for via in near.iter().filter_map(|k| open.get(*k)) {
+            if !via.on(crate::model::CopperLayer::from(pad.layer), &layers) {
+                continue;
+            }
             if !openings
                 .iter()
                 .any(|s| s.distance(via.position, true) < reach(via) - EPS)

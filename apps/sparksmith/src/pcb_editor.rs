@@ -2168,7 +2168,7 @@ impl PcbEditor {
             return CardResponse::output(Some(operation));
         }
         // A publish's record or a linked design's read, the frame it arrives.
-        if let Some(operation) = self.interface_poll(ui.ctx()) {
+        if let Some(operation) = self.interface_poll(ui.ctx(), engine) {
             return CardResponse::output(Some(operation));
         }
         match self.subject() {

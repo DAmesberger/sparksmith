@@ -114,3 +114,225 @@ pub fn copy(path: &Path) -> Result<LinkedDesignCopy> {
         dir,
     })
 }
+
+/// Lightweight metadata fingerprint (mtime + byte length) for change detection
+/// of a linked `.solidcraft` design on disk without reading the file body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: std::time::SystemTime,
+    pub len: u64,
+}
+
+impl FileStamp {
+    /// Sample the current file metadata stamp at `path`; `None` if missing or
+    /// unreadable.
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+}
+
+/// Result of one poll step on [`LinkedDesignWatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// No change detected (or watcher is paused / within poll cadence).
+    Idle,
+    /// A metadata change was observed and is waiting for the quiet debounce
+    /// window so an in-progress save can finish flushing.
+    Debouncing,
+    /// A metadata change remained stable across the debounce window; caller
+    /// should reload the linked design off the UI thread.
+    Changed(FileStamp),
+}
+
+/// Lightweight, debounced mtime/size watcher for a linked `.solidcraft` design.
+///
+/// Uses standard `std::fs::metadata` polling at a gentle ~1 Hz cadence with a
+/// short debounce window (default 350 ms) so partial writes never trigger
+/// premature reloads and zero extra OS-watcher dependencies are needed.
+#[derive(Clone, Debug)]
+pub struct LinkedDesignWatch {
+    poll_interval: std::time::Duration,
+    debounce: std::time::Duration,
+    paused: bool,
+    watched_path: Option<PathBuf>,
+    last_poll: Option<std::time::Instant>,
+    applied_stamp: Option<FileStamp>,
+    pending: Option<(FileStamp, std::time::Instant)>,
+}
+
+impl Default for LinkedDesignWatch {
+    fn default() -> Self {
+        Self::new(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(350),
+        )
+    }
+}
+
+impl LinkedDesignWatch {
+    /// Create a watcher with explicit poll interval and debounce duration.
+    pub fn new(poll_interval: std::time::Duration, debounce: std::time::Duration) -> Self {
+        Self {
+            poll_interval,
+            debounce,
+            paused: false,
+            watched_path: None,
+            last_poll: None,
+            applied_stamp: None,
+            pending: None,
+        }
+    }
+
+    /// Whether auto-reload watching is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pause or resume watching. Resuming resets the baseline stamp to the
+    /// current on-disk file only if no file was previously tracked; if the file
+    /// changed while paused, the next poll detects it cleanly.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.pending = None;
+        }
+    }
+
+    /// Reset all tracked state (e.g. when unlinked).
+    pub fn clear(&mut self) {
+        self.watched_path = None;
+        self.last_poll = None;
+        self.applied_stamp = None;
+        self.pending = None;
+    }
+
+    /// Record the current on-disk stamp of `path` as already synced so a manual
+    /// link or update does not immediately trigger a redundant auto-reload.
+    pub fn mark_synced(&mut self, path: &Path) {
+        self.watched_path = Some(path.to_path_buf());
+        self.applied_stamp = FileStamp::of(path);
+        self.pending = None;
+    }
+
+    /// Poll `path` at monotonic instant `now`.
+    pub fn poll_at(&mut self, path: &Path, now: std::time::Instant) -> WatchEvent {
+        if self.paused {
+            return WatchEvent::Idle;
+        }
+        if self.watched_path.as_deref() != Some(path) {
+            self.watched_path = Some(path.to_path_buf());
+            self.applied_stamp = FileStamp::of(path);
+            self.pending = None;
+            self.last_poll = Some(now);
+            return WatchEvent::Idle;
+        }
+        if self.pending.is_none()
+            && self
+                .last_poll
+                .is_some_and(|last| now.saturating_duration_since(last) < self.poll_interval)
+        {
+            return WatchEvent::Idle;
+        }
+        self.last_poll = Some(now);
+        let Some(current) = FileStamp::of(path) else {
+            self.pending = None;
+            return WatchEvent::Idle;
+        };
+        if self.applied_stamp == Some(current) {
+            self.pending = None;
+            return WatchEvent::Idle;
+        }
+        match self.pending {
+            Some((stamp, first_seen)) if stamp == current => {
+                if now.saturating_duration_since(first_seen) >= self.debounce {
+                    self.applied_stamp = Some(current);
+                    self.pending = None;
+                    WatchEvent::Changed(current)
+                } else {
+                    WatchEvent::Debouncing
+                }
+            }
+            _ => {
+                self.pending = Some((current, now));
+                if self.debounce.is_zero() {
+                    self.applied_stamp = Some(current);
+                    self.pending = None;
+                    WatchEvent::Changed(current)
+                } else {
+                    WatchEvent::Debouncing
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn debounces_and_detects_linked_design_changes_on_disk() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked.solidcraft");
+        std::fs::write(&path, b"v1")?;
+
+        let t0 = Instant::now();
+        let mut watch = LinkedDesignWatch::new(Duration::from_secs(1), Duration::from_millis(300));
+
+        // Initial poll records baseline without firing a spurious reload.
+        assert_eq!(watch.poll_at(&path, t0), WatchEvent::Idle);
+
+        // Modify file on disk (different length guarantees distinct FileStamp even on coarse fs).
+        std::fs::write(&path, b"v2-updated-body")?;
+
+        // Within poll interval -> still idle.
+        assert_eq!(
+            watch.poll_at(&path, t0 + Duration::from_millis(200)),
+            WatchEvent::Idle
+        );
+
+        // After poll interval -> enters Debouncing window.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(watch.poll_at(&path, t1), WatchEvent::Debouncing);
+
+        // Mid-debounce -> still Debouncing.
+        assert_eq!(
+            watch.poll_at(&path, t1 + Duration::from_millis(150)),
+            WatchEvent::Debouncing
+        );
+
+        // After debounce window with stable metadata -> emits Changed once!
+        let ev = watch.poll_at(&path, t1 + Duration::from_millis(350));
+        assert!(matches!(ev, WatchEvent::Changed(_)), "got {ev:?}");
+
+        // Subsequent poll without further edits -> Idle.
+        assert_eq!(
+            watch.poll_at(&path, t1 + Duration::from_secs(2)),
+            WatchEvent::Idle
+        );
+
+        // Pausing suppresses detection until resumed.
+        watch.set_paused(true);
+        std::fs::write(&path, b"v3-while-paused-longer")?;
+        assert_eq!(
+            watch.poll_at(&path, t1 + Duration::from_secs(4)),
+            WatchEvent::Idle
+        );
+        watch.set_paused(false);
+        let t2 = t1 + Duration::from_secs(5);
+        assert_eq!(watch.poll_at(&path, t2), WatchEvent::Debouncing);
+        assert!(matches!(
+            watch.poll_at(&path, t2 + Duration::from_millis(350)),
+            WatchEvent::Changed(_)
+        ));
+        Ok(())
+    }
+}

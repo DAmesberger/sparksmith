@@ -429,6 +429,55 @@ impl AssemblyRules {
     }
 }
 
+/// High-density interconnect (HDI) via rules: blind, buried, and laser-drilled
+/// microvias. Optional in a profile and unset by default so legacy profiles and
+/// projects serialize identically.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HdiRules {
+    /// Permit blind and buried via spans (`ViaSpan::Blind`, `ViaSpan::Buried`,
+    /// `ViaSpan::Between`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_blind_buried_vias: bool,
+    /// Permit laser-drilled microvias (`ViaSpan::Microvia`, single adjacent
+    /// dielectric gap).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_microvias: bool,
+    /// Smallest finished laser-drilled microvia hole, mm (`None`: falls back to
+    /// `holes.drill_min`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microvia_drill_min: Option<f64>,
+    /// Smallest microvia capture/target pad diameter, mm (`None`: falls back to
+    /// `microvia_drill_min + 2 * holes.via_annular_ring_min`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microvia_diameter_min: Option<f64>,
+    /// Maximum consecutive stacked coaxial microvia levels (default 2 when
+    /// unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microvia_max_stacked_levels: Option<u32>,
+    /// Maximum drill aspect ratio (depth / drill diameter) for blind, buried,
+    /// and microvias (`None`: falls back to `holes.aspect_ratio_max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_max_aspect_ratio: Option<f64>,
+}
+
+impl HdiRules {
+    /// Default maximum stacked coaxial microvia levels when unset.
+    pub const DEFAULT_MAX_STACKED_LEVELS: u32 = 2;
+
+    /// Neither HDI capability nor any HDI limit is configured (the default,
+    /// omitted from saved rules).
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Effective stacked coaxial microvia depth limit (defaults to 2).
+    pub fn max_stacked_levels(&self) -> u32 {
+        self.microvia_max_stacked_levels
+            .unwrap_or(Self::DEFAULT_MAX_STACKED_LEVELS)
+    }
+}
+
 /// Land-pattern estimator margins (original rules of thumb, not a
 /// land-pattern standard), which the generators read as project settings
 /// (`project.land.*`).
@@ -470,6 +519,8 @@ pub struct DesignRules {
     pub board: BoardRules,
     #[serde(default, skip_serializing_if = "AssemblyRules::is_unset")]
     pub assembly: AssemblyRules,
+    #[serde(default, skip_serializing_if = "HdiRules::is_unset")]
+    pub hdi: HdiRules,
 }
 
 /// The board shape's rules.
@@ -547,6 +598,7 @@ impl DesignRules {
             etch: EtchRules::default(),
             board: BoardRules { outline_fit: 0.0 },
             assembly: AssemblyRules::default(),
+            hdi: HdiRules::default(),
         }
     }
 }
@@ -618,6 +670,7 @@ impl Default for DesignRules {
             etch: EtchRules::default(),
             board: BoardRules { outline_fit: 0.01 },
             assembly: AssemblyRules::default(),
+            hdi: HdiRules::default(),
         }
     }
 }
@@ -694,6 +747,12 @@ pub enum RuleKey {
     FiducialsAsymmetric,
     CappedDrillMin,
     CappedDrillMax,
+    AllowBlindBuriedVias,
+    AllowMicrovias,
+    MicroviaDrillMin,
+    MicroviaDiameterMin,
+    MicroviaMaxStackedLevels,
+    ViaMaxAspectRatio,
 }
 
 /// A rule's value.
@@ -767,6 +826,12 @@ impl RuleKey {
             Self::FiducialsAsymmetric,
             Self::CappedDrillMin,
             Self::CappedDrillMax,
+            Self::AllowBlindBuriedVias,
+            Self::AllowMicrovias,
+            Self::MicroviaDrillMin,
+            Self::MicroviaDiameterMin,
+            Self::MicroviaMaxStackedLevels,
+            Self::ViaMaxAspectRatio,
         ]);
         keys
     }
@@ -792,7 +857,26 @@ impl RuleKey {
 
     /// Whether the rule is a most; every other limit is a least.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::AspectRatioMax | Self::CappedDrillMax)
+        matches!(
+            self,
+            Self::AspectRatioMax
+                | Self::CappedDrillMax
+                | Self::MicroviaMaxStackedLevels
+                | Self::ViaMaxAspectRatio
+        )
+    }
+
+    /// Whether this key belongs to the optional HDI via rule set.
+    pub fn is_hdi(self) -> bool {
+        matches!(
+            self,
+            Self::AllowBlindBuriedVias
+                | Self::AllowMicrovias
+                | Self::MicroviaDrillMin
+                | Self::MicroviaDiameterMin
+                | Self::MicroviaMaxStackedLevels
+                | Self::ViaMaxAspectRatio
+        )
     }
 
     /// Whether a profile may leave this key out. [`Self::ThermalAngleRound`]
@@ -800,7 +884,8 @@ impl RuleKey {
     /// every other pad does, as profiles written before it was added say.
     /// So may the assembly rules ([`AssemblyRules`]): a fabricator that
     /// does not assemble boards publishes none, and they are not checked.
-    /// So may the hole sizes of filled and capped vias.
+    /// So may the hole sizes of filled and capped vias and the HDI rules
+    /// ([`HdiRules`]).
     pub fn optional(self) -> bool {
         matches!(
             self,
@@ -809,7 +894,7 @@ impl RuleKey {
                 | Self::FiducialsAsymmetric
                 | Self::CappedDrillMin
                 | Self::CappedDrillMax
-        )
+        ) || self.is_hdi()
     }
 
     /// Whether `rules` sets this key: every key but an optional one left
@@ -821,6 +906,12 @@ impl RuleKey {
             Self::FiducialsAsymmetric => rules.assembly.fiducials_asymmetric.is_some(),
             Self::CappedDrillMin => rules.holes.capped_drill_min.is_some(),
             Self::CappedDrillMax => rules.holes.capped_drill_max.is_some(),
+            Self::AllowBlindBuriedVias => rules.hdi.allow_blind_buried_vias,
+            Self::AllowMicrovias => rules.hdi.allow_microvias,
+            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min.is_some(),
+            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min.is_some(),
+            Self::MicroviaMaxStackedLevels => rules.hdi.microvia_max_stacked_levels.is_some(),
+            Self::ViaMaxAspectRatio => rules.hdi.via_max_aspect_ratio.is_some(),
             _ => true,
         }
     }
@@ -859,7 +950,13 @@ impl RuleKey {
             | Self::ViaDrillDefault
             | Self::ViaDiameterDefault
             | Self::CappedDrillMin
-            | Self::CappedDrillMax => RuleGroup::HolesAndVias,
+            | Self::CappedDrillMax
+            | Self::AllowBlindBuriedVias
+            | Self::AllowMicrovias
+            | Self::MicroviaDrillMin
+            | Self::MicroviaDiameterMin
+            | Self::MicroviaMaxStackedLevels
+            | Self::ViaMaxAspectRatio => RuleGroup::HolesAndVias,
             Self::MaskExpansion | Self::MaskWebMin | Self::TentVias => RuleGroup::Mask,
             Self::SilkLineWidthMin
             | Self::SilkTextHeightMin
@@ -907,6 +1004,12 @@ impl RuleKey {
                 Self::ViaDiameterDefault => "default via diameter",
                 Self::CappedDrillMin => "min filled via hole",
                 Self::CappedDrillMax => "max filled via hole",
+                Self::AllowBlindBuriedVias => "allow blind and buried vias",
+                Self::AllowMicrovias => "allow microvias",
+                Self::MicroviaDrillMin => "min microvia drill",
+                Self::MicroviaDiameterMin => "min microvia diameter",
+                Self::MicroviaMaxStackedLevels => "max stacked microvia levels",
+                Self::ViaMaxAspectRatio => "max HDI via aspect ratio",
                 Self::MaskExpansion => "mask expansion",
                 Self::MaskWebMin => "min mask web",
                 Self::TentVias => "tent vias",
@@ -1000,6 +1103,12 @@ impl RuleKey {
             Self::FiducialsAsymmetric => Flag(rules.assembly.fiducials_asymmetric.unwrap_or(false)),
             Self::CappedDrillMin => Length(rules.holes.capped_drill_min.unwrap_or(0.0)),
             Self::CappedDrillMax => Length(rules.holes.capped_drill_max.unwrap_or(0.0)),
+            Self::AllowBlindBuriedVias => Flag(rules.hdi.allow_blind_buried_vias),
+            Self::AllowMicrovias => Flag(rules.hdi.allow_microvias),
+            Self::MicroviaDrillMin => Length(rules.hdi.microvia_drill_min.unwrap_or(0.0)),
+            Self::MicroviaDiameterMin => Length(rules.hdi.microvia_diameter_min.unwrap_or(0.0)),
+            Self::MicroviaMaxStackedLevels => Count(rules.hdi.max_stacked_levels()),
+            Self::ViaMaxAspectRatio => Ratio(rules.hdi.via_max_aspect_ratio),
         }
     }
 
@@ -1116,6 +1225,28 @@ impl RuleKey {
             }
             Self::CappedDrillMin => rules.holes.capped_drill_min.insert(0.0),
             Self::CappedDrillMax => rules.holes.capped_drill_max.insert(0.0),
+            Self::AllowBlindBuriedVias => {
+                let Flag(f) = value else { return wrong() };
+                rules.hdi.allow_blind_buried_vias = f;
+                return Ok(());
+            }
+            Self::AllowMicrovias => {
+                let Flag(f) = value else { return wrong() };
+                rules.hdi.allow_microvias = f;
+                return Ok(());
+            }
+            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min.insert(0.0),
+            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min.insert(0.0),
+            Self::MicroviaMaxStackedLevels => {
+                let Count(n) = value else { return wrong() };
+                rules.hdi.microvia_max_stacked_levels = Some(n);
+                return Ok(());
+            }
+            Self::ViaMaxAspectRatio => {
+                let Ratio(r) = value else { return wrong() };
+                rules.hdi.via_max_aspect_ratio = r;
+                return Ok(());
+            }
         };
         let Some(mm) = length(value) else {
             return wrong();
@@ -1157,8 +1288,14 @@ impl DesignRules {
                     d.is_finite() && (0.0..=180.0).contains(&d)
                 }
                 RuleValue::Angle(d) => d.is_finite() && (-360.0..=360.0).contains(&d),
+                RuleValue::Ratio(r) if key == RuleKey::ViaMaxAspectRatio => {
+                    r.is_none_or(|r| r.is_finite() && (0.25..=50.0).contains(&r))
+                }
                 RuleValue::Ratio(r) => r.is_none_or(|r| r.is_finite() && (1.0..=50.0).contains(&r)),
                 RuleValue::Count(n) if key == RuleKey::FiducialCountMin => n <= MAX_FIDUCIAL_COUNT,
+                RuleValue::Count(n) if key == RuleKey::MicroviaMaxStackedLevels => {
+                    (1..=8).contains(&n)
+                }
                 RuleValue::Count(n) => key != RuleKey::ThermalSpokeCount || (1..=8).contains(&n),
                 RuleValue::Flag(_) | RuleValue::Connection(_) => true,
             };

@@ -29,6 +29,18 @@ use sparksmith_io::assembly_link::{LinkedDesignCopy, copy};
 use sparksmith_solidcraft::linked_design::{BoardLink, LinkedDesign, Use};
 use std::path::{Path, PathBuf};
 
+/// Outcome of an automatic background reload of a linked design.
+#[derive(Clone, Debug)]
+pub enum AutoReloadResult {
+    /// File bytes hash matched the already-loaded link; nothing changed.
+    Unchanged,
+    /// Safe to apply immediately as one undo step (refreshes the clearance
+    /// hull, followed faces, and parameter bindings with zero conflicts).
+    Apply(Box<AssemblyCommand>),
+    /// Conflicts or a refusal require manual review via `Update…`.
+    NeedsReview(String),
+}
+
 /// A linked design read from a scratch copy.
 struct Opened {
     copy: LinkedDesignCopy,
@@ -352,6 +364,35 @@ impl Session {
             read,
             resolve: params.resolve.clone(),
         })
+    }
+
+    /// Automatic live reload of the currently linked design at `path`: reads a
+    /// scratch copy off the UI thread, refreshes the clearance envelope and
+    /// followed references, and returns [`AutoReloadResult::Apply`] when there
+    /// are no two-way conflicts (never overwriting conflicting board edits).
+    pub fn assembly_auto_reload(&self, path: &str, design: &str) -> Result<AutoReloadResult> {
+        let link = self.linked()?;
+        let read = self.update_read(path, design)?;
+        if read.file_sha256 == link.file_sha256 {
+            return Ok(AutoReloadResult::Unchanged);
+        }
+        let preview = self.engine.assembly_preview(read.clone(), super::hosted());
+        if let Some(why) = preview.refused {
+            return Ok(AutoReloadResult::NeedsReview(why));
+        }
+        if !preview.conflicts.is_empty() {
+            let n = preview.conflicts.len();
+            return Ok(AutoReloadResult::NeedsReview(format!(
+                "{n} item{} changed on both sides — open Update… to choose which wins",
+                if n == 1 { "" } else { "s" }
+            )));
+        }
+        Ok(AutoReloadResult::Apply(Box::new(
+            AssemblyCommand::RecordUpdate {
+                read,
+                resolve: Vec::new(),
+            },
+        )))
     }
 
     /// The dry run of a publish on the linked design at `linked_design`: the

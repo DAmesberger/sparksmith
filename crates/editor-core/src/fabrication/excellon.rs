@@ -17,13 +17,14 @@
 //! at finished size plus the fabricator's plating allowance; a comment
 //! line says which.
 use super::artwork;
-use super::drill::{self, DrillHole, DrillTable, HoleFeature};
+use super::drill::{self, DrillHole, DrillSpanPair, DrillTable, HoleFeature};
 use super::gerber::{Aperture, Seg, Writer};
 use super::snapshot::Identity;
 use super::{FabFile, FabricationOptions, FileGroup, MAX_FILE_BYTES};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::Point;
 use crate::model::Project;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// The drill map's symbol for a tool, by its position in the table.
@@ -59,6 +60,12 @@ fn fixed(v: f64) -> String {
 }
 
 /// The drill files, drill map and table of `project`.
+///
+/// Pure through-hole boards emit `{stem}-plated.drl` and `{stem}-non-plated.drl`
+/// byte-for-byte unchanged. Boards containing blind, buried, or microvia spans
+/// emit per-drill-pair files (`{stem}-PTH.drl`, `{stem}-NPTH.drl`,
+/// `{stem}-L1-L2-microvia.drl`, `{stem}-L2-L3-buried.drl`, …) with exact X2
+/// `TF.FileFunction,Plated,<start>,<end>,Blind|Buried|PTH` headers.
 pub fn files(
     project: &Project,
     identity: &Identity,
@@ -70,21 +77,117 @@ pub fn files(
     let table = drill::table(&holes);
     let layers = project.stackup.copper.len();
     let mut out = Vec::new();
-    for plated in [true, false] {
-        if !holes.iter().any(|h| h.plated == plated) {
-            continue;
+    if !drill::has_non_through_vias(project) {
+        for plated in [true, false] {
+            if !holes.iter().any(|h| h.plated == plated) {
+                continue;
+            }
+            let (name, description) = if plated {
+                ("plated", "Plated drill (PTH, vias, plated slots)")
+            } else {
+                ("non-plated", "Non-plated drill (NPTH)")
+            };
+            out.push(FabFile {
+                name: format!("{stem}-{name}.drl"),
+                group: FileGroup::Drill,
+                description: description.into(),
+                bytes: excellon(project, identity, options, &holes, &table, plated, layers)?,
+            });
         }
-        let (name, description) = if plated {
-            ("plated", "Plated drill (PTH, vias, plated slots)")
-        } else {
-            ("non-plated", "Non-plated drill (NPTH)")
-        };
-        out.push(FabFile {
-            name: format!("{stem}-{name}.drl"),
-            group: FileGroup::Drill,
-            description: description.into(),
-            bytes: excellon(project, identity, options, &holes, &table, plated, layers)?,
-        });
+    } else {
+        let stack = project.stackup.layers();
+        let spanned = drill::span_holes(project);
+        let mut through_plated = Vec::new();
+        let mut through_npth = Vec::new();
+        let mut by_pair: BTreeMap<DrillSpanPair, Vec<DrillHole>> = BTreeMap::new();
+        for item in spanned {
+            if !item.hole.plated {
+                through_npth.push(item.hole);
+                continue;
+            }
+            let pair = DrillSpanPair::of(item.span, &stack).unwrap_or(DrillSpanPair {
+                lo: 0,
+                hi: layers.saturating_sub(1),
+                microvia: false,
+            });
+            if pair.is_through(layers) {
+                through_plated.push(item.hole);
+            } else {
+                by_pair.entry(pair).or_default().push(item.hole);
+            }
+        }
+        if !through_plated.is_empty() {
+            let sub_table = drill::table(&through_plated);
+            let pair = DrillSpanPair {
+                lo: 0,
+                hi: layers.saturating_sub(1),
+                microvia: false,
+            };
+            out.push(FabFile {
+                name: format!("{stem}-PTH.drl"),
+                group: FileGroup::Drill,
+                description: "Plated through-hole drill (PTH, through vias, plated slots)".into(),
+                bytes: excellon_span(
+                    project,
+                    identity,
+                    options,
+                    &through_plated,
+                    &sub_table,
+                    true,
+                    pair,
+                    layers,
+                )?,
+            });
+        }
+        if !through_npth.is_empty() {
+            let sub_table = drill::table(&through_npth);
+            let pair = DrillSpanPair {
+                lo: 0,
+                hi: layers.saturating_sub(1),
+                microvia: false,
+            };
+            out.push(FabFile {
+                name: format!("{stem}-NPTH.drl"),
+                group: FileGroup::Drill,
+                description: "Non-plated through-hole drill (NPTH)".into(),
+                bytes: excellon_span(
+                    project,
+                    identity,
+                    options,
+                    &through_npth,
+                    &sub_table,
+                    false,
+                    pair,
+                    layers,
+                )?,
+            });
+        }
+        for (pair, pair_holes) in by_pair {
+            let sub_table = drill::table(&pair_holes);
+            let suffix = pair.excellon_suffix(layers);
+            let kind_desc = if pair.microvia {
+                "Laser microvia drill"
+            } else if pair.is_blind(layers) {
+                "Blind via drill"
+            } else {
+                "Buried via drill"
+            };
+            out.push(FabFile {
+                name: format!("{stem}-{suffix}.drl"),
+                group: FileGroup::Drill,
+                description: format!("{kind_desc} ({})", pair.label()),
+                bytes: excellon_span(
+                    project,
+                    identity,
+                    options,
+                    &pair_holes,
+                    &sub_table,
+                    true,
+                    pair,
+                    layers,
+                )?,
+            });
+        }
     }
     if !holes.is_empty() {
         out.push(FabFile {
@@ -344,6 +447,97 @@ pub fn excellon(
         "; #@! TF.FileFunction,{},1,{layers},{}",
         if plated { "Plated" } else { "NonPlated" },
         if plated { "PTH" } else { "NPTH" }
+    );
+    s.push_str("; #@! TF.FilePolarity,Positive\n");
+    s.push_str("FMAT,2\nMETRIC\n");
+    let drill_files = project.rules.profile.as_ref().map(|p| &p.drill_files);
+    let file_size = |d: f64| drill_files.map_or(d, |f| f.file_size(d, plated));
+    let _ = writeln!(
+        s,
+        "; {}",
+        drill_files.map_or_else(
+            || "Hole sizes are finished sizes.".to_string(),
+            |f| f.note()
+        )
+    );
+    let tools: Vec<_> = table.tools.iter().filter(|t| t.plated == plated).collect();
+    for tool in &tools {
+        let fill = tool
+            .fill
+            .ipc_4761()
+            .map_or_else(String::new, |t| format!(",{t}"));
+        let _ = writeln!(
+            s,
+            "; #@! TA.AperFunction,{}{fill}",
+            tool.function.aper_function()
+        );
+        let _ = writeln!(s, "T{}C{}", tool.number, fixed(file_size(tool.diameter)));
+    }
+    s.push_str("%\nG90\nG05\n");
+    for tool in &tools {
+        let _ = writeln!(s, "T{}", tool.number);
+        for hole in holes
+            .iter()
+            .filter(|h| table.tool_of(h).is_some_and(|t| std::ptr::eq(t, *tool)))
+        {
+            match hole.feature {
+                HoleFeature::Round { at, .. } => {
+                    let _ = writeln!(s, "{}", xy(at)?);
+                }
+                HoleFeature::Slot { from, to, .. } => {
+                    let _ = writeln!(s, "{}G85{}", xy(from)?, xy(to)?);
+                }
+            }
+            if s.len() > MAX_FILE_BYTES {
+                return Err(Error::Limit(
+                    "fabrication.too_large: a drill file exceeds the file bound".into(),
+                ));
+            }
+        }
+    }
+    s.push_str("T0\nM30\n");
+    Ok(s.into_bytes())
+}
+
+/// One Excellon file for a specific drill pair (`PTH`, `NPTH`, blind, buried,
+/// or laser microvia), emitting exact X2 `TF.FileFunction` span attributes.
+#[allow(clippy::too_many_arguments)]
+pub fn excellon_span(
+    project: &Project,
+    identity: &Identity,
+    options: &FabricationOptions,
+    holes: &[DrillHole],
+    table: &DrillTable,
+    plated: bool,
+    pair: DrillSpanPair,
+    layers: usize,
+) -> Result<Vec<u8>> {
+    let mut s = String::new();
+    s.push_str("M48\n");
+    let kind_label = if !plated {
+        "non-plated".to_owned()
+    } else if pair.is_through(layers) {
+        "plated (PTH)".to_owned()
+    } else {
+        format!("plated ({})", pair.excellon_suffix(layers))
+    };
+    let _ = writeln!(
+        s,
+        "; {} {} drill file: {kind_label}",
+        crate::product::NAME,
+        env!("CARGO_PKG_VERSION"),
+    );
+    for (name, value) in artwork::common_attributes(identity, options) {
+        if value.is_empty() {
+            let _ = writeln!(s, "; #@! TF.{name}");
+        } else {
+            let _ = writeln!(s, "; #@! TF.{name},{value}");
+        }
+    }
+    let _ = writeln!(
+        s,
+        "; #@! TF.FileFunction,{}",
+        pair.x2_function(plated, layers)
     );
     s.push_str("; #@! TF.FilePolarity,Positive\n");
     s.push_str("FMAT,2\nMETRIC\n");

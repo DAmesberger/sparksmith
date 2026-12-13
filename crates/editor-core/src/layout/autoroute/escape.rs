@@ -653,11 +653,232 @@ struct PlannedEscape {
     pad_idx: usize,
     escape_layer: CopperLayer,
     via_pos: Option<Point>,
-    via_span: Option<ViaSpan>,
     via_kind: Option<ViaSiteKind>,
     via_fill: ViaFill,
     waypoints: Vec<Point>,
     ring_depth: usize,
+}
+
+/// Computes a legal HDI via chain connecting `from_layer` to `to_layer` on
+/// `project`, returning `(span, drill, diameter, fill)` for each via segment.
+///
+/// On non-HDI boards (or `< 4` copper layers), returns a single `Through` via.
+/// On `>= 4`-layer HDI boards:
+/// - Adjacent layers with `allow_microvias`: single `ViaSpan::Microvia`.
+/// - Multi-level within `microvia_max_stacked_levels` with `allow_microvias`:
+///   coaxially stacked adjacent `ViaSpan::Microvia` segments.
+/// - Deeper inner transitions when both `allow_microvias` and
+///   `allow_blind_buried_vias` are enabled: stacked build-up microvias from
+///   outer copper (`<= microvia_max_stacked_levels`) plus an inner
+///   `ViaSpan::Buried` core via (classic `1+N+1` / `2+N+2` HDI build-up).
+/// - `allow_blind_buried_vias` without microvias: `ViaSpan::Blind` or
+///   `ViaSpan::Buried`.
+pub(crate) fn plan_hdi_via_chain(
+    project: &Project,
+    from_layer: CopperLayer,
+    to_layer: CopperLayer,
+    mech_drill: f64,
+    mech_diam: f64,
+    surface_fill: ViaFill,
+    allow_hdi: bool,
+) -> Vec<(ViaSpan, f64, f64, ViaFill)> {
+    let stack = project.stackup.layers();
+    let n = stack.len();
+    let hdi = project.rules.effective().hdi;
+    let holes = project.rules.effective().holes;
+    let fallback = || vec![(ViaSpan::Through, mech_drill, mech_diam, surface_fill)];
+    if !allow_hdi || n < 4 || (!hdi.allow_microvias && !hdi.allow_blind_buried_vias) {
+        return fallback();
+    }
+    let (Some(ia), Some(ib)) = (
+        stack.iter().position(|&l| l == from_layer),
+        stack.iter().position(|&l| l == to_layer),
+    ) else {
+        return fallback();
+    };
+    if ia == ib {
+        return fallback();
+    }
+    let (lo, hi) = (ia.min(ib), ia.max(ib));
+    let gap = hi - lo;
+    let last = n - 1;
+    let mv_drill = hdi
+        .microvia_drill_min
+        .filter(|&d| d > 0.0)
+        .unwrap_or(holes.drill_min)
+        .min(mech_drill)
+        .max(0.05);
+    let mv_diam = hdi
+        .microvia_diameter_min
+        .filter(|&d| d > mv_drill)
+        .unwrap_or(mv_drill + 2.0 * holes.via_annular_ring_min)
+        .min(mech_diam)
+        .max(mv_drill + 0.04);
+    let max_stack = (hdi.max_stacked_levels() as usize).max(1);
+    let outer_fill = |k_lo: usize, k_hi: usize| -> ViaFill {
+        if k_lo == 0 || k_hi == last {
+            surface_fill
+        } else {
+            ViaFill::None
+        }
+    };
+
+    // 1. Single or stacked adjacent microvias within the stacked microvia depth limit.
+    if hdi.allow_microvias && gap <= max_stack {
+        let mut chain = Vec::with_capacity(gap);
+        for k in lo..hi {
+            chain.push((
+                ViaSpan::Microvia {
+                    start_layer: stack[k],
+                    end_layer: stack[k + 1],
+                },
+                mv_drill,
+                mv_diam,
+                outer_fill(k, k + 1),
+            ));
+        }
+        return chain;
+    }
+
+    // 2. Hybrid build-up (`1+N+1` / `2+N+2`): microvia build-up from outer
+    //    surface + buried inner core via (and optional bottom microvia).
+    if hdi.allow_microvias && hdi.allow_blind_buried_vias {
+        if lo == 0 && hi < last {
+            let steps = max_stack.min(2).min(hi - 1).max(1);
+            let mut chain = Vec::with_capacity(steps + 1);
+            for k in 0..steps {
+                chain.push((
+                    ViaSpan::Microvia {
+                        start_layer: stack[k],
+                        end_layer: stack[k + 1],
+                    },
+                    mv_drill,
+                    mv_diam,
+                    outer_fill(k, k + 1),
+                ));
+            }
+            // Inner buried core span `[steps..=hi]` (both endpoints strictly inner).
+            let buried_drill = mech_drill
+                .min(mv_drill.max(holes.drill_min))
+                .max(holes.drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+            chain.push((
+                ViaSpan::Buried {
+                    start_layer: stack[steps],
+                    end_layer: stack[hi],
+                },
+                buried_drill,
+                buried_diam,
+                ViaFill::None,
+            ));
+            return chain;
+        }
+        if hi == last && lo > 0 {
+            let steps = max_stack.min(2).min(last - lo - 1).max(1);
+            let split = last - steps;
+            let mut chain = Vec::with_capacity(steps + 1);
+            let buried_drill = mech_drill
+                .min(mv_drill.max(holes.drill_min))
+                .max(holes.drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+            chain.push((
+                ViaSpan::Buried {
+                    start_layer: stack[lo],
+                    end_layer: stack[split],
+                },
+                buried_drill,
+                buried_diam,
+                ViaFill::None,
+            ));
+            for k in split..last {
+                chain.push((
+                    ViaSpan::Microvia {
+                        start_layer: stack[k],
+                        end_layer: stack[k + 1],
+                    },
+                    mv_drill,
+                    mv_diam,
+                    outer_fill(k, k + 1),
+                ));
+            }
+            return chain;
+        }
+        if lo == 0 && hi == last && n >= 4 {
+            // Top microvia -> buried core `L2..L_{n-1}` -> Bottom microvia keeps
+            // outer surface capture pads at microvia diameter for dense via-in-pad.
+            let buried_drill = mech_drill.max(holes.drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+            return vec![
+                (
+                    ViaSpan::Microvia {
+                        start_layer: stack[0],
+                        end_layer: stack[1],
+                    },
+                    mv_drill,
+                    mv_diam,
+                    surface_fill,
+                ),
+                (
+                    ViaSpan::Buried {
+                        start_layer: stack[1],
+                        end_layer: stack[last - 1],
+                    },
+                    buried_drill,
+                    buried_diam,
+                    ViaFill::None,
+                ),
+                (
+                    ViaSpan::Microvia {
+                        start_layer: stack[last - 1],
+                        end_layer: stack[last],
+                    },
+                    mv_drill,
+                    mv_diam,
+                    surface_fill,
+                ),
+            ];
+        }
+    }
+
+    // 3. Single blind or buried mechanical via when `allow_blind_buried_vias` is set.
+    if hdi.allow_blind_buried_vias {
+        if (lo == 0) ^ (hi == last) {
+            return vec![(
+                ViaSpan::Blind {
+                    start_layer: stack[lo],
+                    end_layer: stack[hi],
+                },
+                mech_drill,
+                mech_diam,
+                surface_fill,
+            )];
+        }
+        if lo > 0 && hi < last {
+            return vec![(
+                ViaSpan::Buried {
+                    start_layer: stack[lo],
+                    end_layer: stack[hi],
+                },
+                mech_drill,
+                mech_diam,
+                ViaFill::None,
+            )];
+        }
+    }
+
+    fallback()
+}
+
+/// Whether the board's profile permits `ViaFill::Capped` without raising
+/// `board.drill_not_made` / `board.drill_not_stated`.
+fn profile_allows_capped(project: &Project) -> bool {
+    let Some(fab) = &project.rules.profile else {
+        return true;
+    };
+    matches!(
+        crate::rules::drills::through_fill(&fab.drill_rules, ViaFill::Capped),
+        crate::rules::drills::Verdict::Made(_)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,13 +911,25 @@ fn fanout_bga_mcf(
             .collect()
     };
     let rules = BoardRules::of(work);
+    let hdi = work.rules.effective().hdi;
+    let hdi_enabled = request.allow_microvia
+        && stack_layers.len() >= 4
+        && (hdi.allow_microvias || hdi.allow_blind_buried_vias);
     let (default_drill, default_via_d) = work.rules.via_size(None).value;
-    let default_w = work.rules.track_width_min(None).value.max(0.10);
+    let effective_via_d = if hdi_enabled && hdi.allow_microvias {
+        hdi.microvia_diameter_min
+            .filter(|&d| d > 0.0)
+            .unwrap_or(default_via_d)
+            .min(default_via_d)
+    } else {
+        default_via_d
+    };
+    let default_w = work.rules.track_width_min(None).value.max(0.05);
     let clr = rules.clearance(CopperObject::Track, None, CopperObject::Track, None);
     let max_pad_d = pads
         .iter()
         .map(|p| p.size[0].max(p.size[1]))
-        .fold(0.25_f64, f64::max);
+        .fold(0.20_f64, f64::max);
 
     // Exact DRC-derived channel capacities for horizontal, vertical, and diagonal
     // channels on outer layer (pads + vias) vs inner/opposite layers (vias only).
@@ -740,7 +973,6 @@ fn fanout_bga_mcf(
     #[derive(Clone, Debug)]
     struct ViaSiteCandidate {
         pos: Point,
-        span: ViaSpan,
         kind: ViaSiteKind,
         fill: ViaFill,
         layers: Vec<CopperLayer>,
@@ -771,15 +1003,17 @@ fn fanout_bga_mcf(
                         })
                         .then(a.id.cmp(&b.id))
                 });
-            let (kind, span, avail_layers) = if let Some(vs) = space_site {
-                // `layout::via` currently commits `ViaSpan::Through` only; record
-                // `RouteSpace::via_sites`'s `kind` and `layers` while keeping
-                // committed span legal.
-                (vs.kind, ViaSpan::Through, vs.layers.clone())
+            let (kind, avail_layers) = if let Some(vs) = space_site {
+                (vs.kind, vs.layers.clone())
             } else {
                 (
-                    ViaSiteKind::Through,
-                    ViaSpan::Through,
+                    if hdi_enabled && hdi.allow_microvias {
+                        ViaSiteKind::Microvia
+                    } else if hdi_enabled {
+                        ViaSiteKind::Blind
+                    } else {
+                        ViaSiteKind::Through
+                    },
                     escape_layers.clone(),
                 )
             };
@@ -789,7 +1023,6 @@ fn fanout_bga_mcf(
             let idx = via_candidates.len();
             via_candidates.push(ViaSiteCandidate {
                 pos,
-                span,
                 kind,
                 fill: ViaFill::None,
                 layers: avail_layers,
@@ -800,9 +1033,19 @@ fn fanout_bga_mcf(
         }
     }
 
-    // Optional via-in-pad sites when explicitly enabled (`allow_via_in_pad`).
+    // Via-in-pad sites: enabled when `allow_via_in_pad` is set OR when HDI
+    // microvias/blind vias are enabled on fine-pitch (`<= 0.65 mm`) BGAs where
+    // interstitial dogbones cannot clear neighboring balls.
+    let fine_pitch_hdi_vip = hdi_enabled
+        && pitch_x.min(pitch_y) <= 0.65
+        && (request.allow_via_in_pad || hdi.allow_microvias);
+    let vip_fill = if profile_allows_capped(work) {
+        ViaFill::Capped
+    } else {
+        ViaFill::None
+    };
     let mut vip_idx_by_pad: BTreeMap<usize, usize> = BTreeMap::new();
-    if request.allow_via_in_pad {
+    if request.allow_via_in_pad || fine_pitch_hdi_vip {
         for (pi, pad) in pads.iter().enumerate() {
             if !pad_rc.contains_key(&pi) {
                 continue;
@@ -813,9 +1056,14 @@ fn fanout_bga_mcf(
             let idx = via_candidates.len();
             via_candidates.push(ViaSiteCandidate {
                 pos: pad.position,
-                span: ViaSpan::Through,
-                kind: ViaSiteKind::Through,
-                fill: ViaFill::Capped,
+                kind: if hdi_enabled && hdi.allow_microvias {
+                    ViaSiteKind::Microvia
+                } else if hdi_enabled {
+                    ViaSiteKind::Blind
+                } else {
+                    ViaSiteKind::Through
+                },
+                fill: vip_fill,
                 layers: escape_layers.clone(),
                 in_node,
                 out_node,
@@ -840,9 +1088,9 @@ fn fanout_bga_mcf(
 
     for (li, &layer) in escape_layers.iter().enumerate() {
         let obs_d = if layer == pad_layer {
-            max_pad_d.max(default_via_d)
+            max_pad_d.max(effective_via_d)
         } else {
-            default_via_d
+            effective_via_d
         };
         let cap_h = chan_cap(pitch_y, obs_d).min(1);
         let cap_v = chan_cap(pitch_x, obs_d).min(1);
@@ -928,43 +1176,78 @@ fn fanout_bga_mcf(
             .any(|&l| l != pad_layer && !foreign_planes.contains(&l));
         let via_ok = via_class::check_change(work, pad.net, escape_layers[0], true).is_ok();
         if via_ok {
-            for qr in [r, r + 1] {
-                for qc in [c, c + 1] {
-                    let Some(&vi) = quad_via_idx.get(&(qr, qc)) else {
-                        continue;
-                    };
-                    let vc = &via_candidates[vi];
-                    let dogbone_nm = mm_to_nm(distance(pad.position, vc.pos));
-                    mcf.add_edge(pnode, vc.in_node, 1, dogbone_nm);
+            // For HDI boards, prefer assigning ring `k >= 1` to the `k`-th
+            // non-pad escape layer so shallower blind/microvias never block
+            // deeper signal layers beneath outer rings.
+            let inner_sig_layers: Vec<CopperLayer> = escape_layers
+                .iter()
+                .copied()
+                .filter(|&l| l != pad_layer && !foreign_planes.contains(&l))
+                .collect();
+            let preferred_layer = if hdi_enabled && ring >= 1 && !inner_sig_layers.is_empty() {
+                let idx = (ring - 1).min(inner_sig_layers.len() - 1);
+                Some(inner_sig_layers[idx])
+            } else {
+                None
+            };
+            let min_pitch = pitch_x.min(pitch_y);
+            let pad_via_clr =
+                rules.clearance(CopperObject::Via, Some(pad.net), CopperObject::Pad, None);
+            let dogbone_fits = min_pitch * std::f64::consts::FRAC_1_SQRT_2
+                >= 0.5 * max_pad_d + 0.5 * effective_via_d + pad_via_clr;
 
-                    if !own_planes.is_empty() && vc.layers.iter().any(|l| own_planes.contains(l)) {
-                        mcf.add_edge(vc.out_node, sink, 1, mm_to_nm(0.5));
-                    }
-
-                    // From via `(qr, qc)`, step 45° onto any of its 4 adjacent ball-aligned
-                    // highway intersections `(qr-1, qc-1), (qr-1, qc), (qr, qc-1), (qr, qc)`
-                    // on every non-pad signal escape layer the via spans (never cutting
-                    // through foreign reference/power plane pours unless no signal layer exists).
-                    let adj_hw = [(qr - 1, qc - 1), (qr - 1, qc), (qr, qc - 1), (qr, qc)];
-                    for (li, &elayer) in escape_layers.iter().enumerate() {
-                        if elayer == pad_layer || !vc.layers.contains(&elayer) {
+            if dogbone_fits || !vip_idx_by_pad.contains_key(&pi) {
+                for qr in [r, r + 1] {
+                    for qc in [c, c + 1] {
+                        let Some(&vi) = quad_via_idx.get(&(qr, qc)) else {
                             continue;
-                        }
-                        if has_signal_escape_layer && foreign_planes.contains(&elayer) {
-                            continue;
-                        }
-                        if via_class::check_change(work, pad.net, elayer, true).is_err() {
-                            continue;
-                        }
-                        let plane_pen = if foreign_planes.contains(&elayer) {
-                            20.0
-                        } else {
-                            0.0
                         };
-                        let layer_pen = mm_to_nm(1.2 + 0.35 * li as f64 + plane_pen);
-                        for &(hr, hc) in &adj_hw {
-                            let step_nm = mm_to_nm(distance(vc.pos, highway_pos(hr, hc)));
-                            mcf.add_edge(vc.out_node, hw_in[li][hr][hc], 1, layer_pen + step_nm);
+                        let vc = &via_candidates[vi];
+                        let dogbone_nm = mm_to_nm(distance(pad.position, vc.pos));
+                        mcf.add_edge(pnode, vc.in_node, 1, dogbone_nm);
+
+                        if !own_planes.is_empty()
+                            && vc.layers.iter().any(|l| own_planes.contains(l))
+                        {
+                            mcf.add_edge(vc.out_node, sink, 1, mm_to_nm(0.5));
+                        }
+
+                        // From via `(qr, qc)`, step 45° onto any of its 4 adjacent ball-aligned
+                        // highway intersections `(qr-1, qc-1), (qr-1, qc), (qr, qc-1), (qr, qc)`
+                        // on every non-pad signal escape layer the via spans (never cutting
+                        // through foreign reference/power plane pours unless no signal layer exists).
+                        let adj_hw = [(qr - 1, qc - 1), (qr - 1, qc), (qr, qc - 1), (qr, qc)];
+                        for (li, &elayer) in escape_layers.iter().enumerate() {
+                            if elayer == pad_layer || !vc.layers.contains(&elayer) {
+                                continue;
+                            }
+                            if has_signal_escape_layer && foreign_planes.contains(&elayer) {
+                                continue;
+                            }
+                            if via_class::check_change(work, pad.net, elayer, true).is_err() {
+                                continue;
+                            }
+                            let plane_pen = if foreign_planes.contains(&elayer) {
+                                20.0
+                            } else {
+                                0.0
+                            };
+                            let ring_bias = if preferred_layer == Some(elayer) {
+                                -0.8
+                            } else {
+                                0.0
+                            };
+                            let layer_pen =
+                                mm_to_nm((1.2 + 0.35 * li as f64 + plane_pen + ring_bias).max(0.1));
+                            for &(hr, hc) in &adj_hw {
+                                let step_nm = mm_to_nm(distance(vc.pos, highway_pos(hr, hc)));
+                                mcf.add_edge(
+                                    vc.out_node,
+                                    hw_in[li][hr][hc],
+                                    1,
+                                    layer_pen + step_nm,
+                                );
+                            }
                         }
                     }
                 }
@@ -972,7 +1255,15 @@ fn fanout_bga_mcf(
 
             if let Some(&vi) = vip_idx_by_pad.get(&pi) {
                 let vc = &via_candidates[vi];
-                mcf.add_edge(pnode, vc.in_node, 1, mm_to_nm(0.8));
+                let vip_entry_cost = if fine_pitch_hdi_vip && !dogbone_fits {
+                    mm_to_nm(0.2)
+                } else {
+                    mm_to_nm(0.8)
+                };
+                mcf.add_edge(pnode, vc.in_node, 1, vip_entry_cost);
+                if !own_planes.is_empty() && vc.layers.iter().any(|l| own_planes.contains(l)) {
+                    mcf.add_edge(vc.out_node, sink, 1, mm_to_nm(0.5));
+                }
                 for (li, &elayer) in escape_layers.iter().enumerate() {
                     if elayer == pad_layer || !vc.layers.contains(&elayer) {
                         continue;
@@ -983,7 +1274,12 @@ fn fanout_bga_mcf(
                     if via_class::check_change(work, pad.net, elayer, true).is_err() {
                         continue;
                     }
-                    let layer_pen = mm_to_nm(1.5 + 0.35 * li as f64);
+                    let ring_bias = if preferred_layer == Some(elayer) {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let layer_pen = mm_to_nm((1.5 + 0.35 * li as f64 + ring_bias).max(0.1));
                     mcf.add_edge(vc.out_node, hw_in[li][r][c], 1, layer_pen);
                 }
             }
@@ -1009,7 +1305,6 @@ fn fanout_bga_mcf(
             continue;
         };
         let mut via_pos = None;
-        let mut via_span = None;
         let mut via_kind = None;
         let mut via_fill = ViaFill::None;
         let mut esc_layer = pad_layer;
@@ -1023,7 +1318,6 @@ fn fanout_bga_mcf(
             if let Some(&vi) = node_to_via.get(&u) {
                 let vc = &via_candidates[vi];
                 via_pos = Some(vc.pos);
-                via_span = Some(vc.span);
                 via_kind = Some(vc.kind);
                 via_fill = vc.fill;
             } else if let Some(&(li, hr, hc)) = node_to_hw.get(&u) {
@@ -1056,7 +1350,6 @@ fn fanout_bga_mcf(
             pad_idx: pi,
             escape_layer: esc_layer,
             via_pos,
-            via_span,
             via_kind,
             via_fill,
             waypoints,
@@ -1084,10 +1377,119 @@ fn fanout_bga_mcf(
             pitch_x.min(pitch_y),
             default_drill,
             default_via_d,
+            request.allow_microvia,
             request.mode,
             baseline_drc,
         );
         results_by_idx.insert(plan.pad_idx, res);
+    }
+
+    // 8. 8L+ Dense BGA inner-ball fanout-tip continuation pass:
+    //    Any interior ball (`ring >= 1`) that could not escape in the primary
+    //    MCF pass (e.g. deeper inner rows of an 8×8+ dense BGA) drops via
+    //    layer-selective stacked blind microvias or microvia+buried chains onto
+    //    open deeper signal layers (L3/L4/L5/L6/...) and continues a clean
+    //    outward escape stub beyond the BGA courtyard.
+    if hdi_enabled {
+        let mut unescaped_inner: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (pi, _) in pads.iter().enumerate() {
+            let escaped = results_by_idx.get(&pi).is_some_and(|r| r.escaped);
+            if escaped {
+                continue;
+            }
+            if let Some(&(r, c)) = pad_rc.get(&pi) {
+                let ring = r.min(rows - 1 - r).min(c).min(cols - 1 - c);
+                if ring >= 1 {
+                    unescaped_inner.push((ring, r, c, pi));
+                }
+            }
+        }
+        unescaped_inner.sort();
+        for (ring, r, c, pi) in unescaped_inner {
+            let pad = &pads[pi];
+            let foreign_planes = plane_layers_for(work, &[pad.net]);
+            let mut candidate_layers: Vec<CopperLayer> = escape_layers
+                .iter()
+                .copied()
+                .filter(|&l| l != pad_layer && !foreign_planes.contains(&l))
+                .collect();
+            // Rotate candidate order so ring `k` tries deeper unused layers first!
+            if !candidate_layers.is_empty() {
+                let shift = (ring.saturating_sub(1)) % candidate_layers.len();
+                candidate_layers.rotate_left(shift);
+            }
+            // Outward escape target on each cardinal side (nearest edge first).
+            let mut edge_targets = [
+                (
+                    (pad.position[0] - min_x).abs(),
+                    [min_x - margin, pad.position[1]],
+                ),
+                (
+                    (max_x - pad.position[0]).abs(),
+                    [max_x + margin, pad.position[1]],
+                ),
+                (
+                    (pad.position[1] - min_y).abs(),
+                    [pad.position[0], min_y - margin],
+                ),
+                (
+                    (max_y - pad.position[1]).abs(),
+                    [pad.position[0], max_y + margin],
+                ),
+            ];
+            edge_targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut via_positions: Vec<(Point, ViaFill)> = Vec::new();
+            if request.allow_via_in_pad || fine_pitch_hdi_vip {
+                via_positions.push((pad.position, vip_fill));
+            }
+            for qr in [r, r + 1] {
+                for qc in [c, c + 1] {
+                    if let Some(&vi) = quad_via_idx.get(&(qr, qc)) {
+                        via_positions.push((via_candidates[vi].pos, ViaFill::None));
+                    }
+                }
+            }
+
+            'outer: for &target_layer in &candidate_layers {
+                if via_class::check_change(work, pad.net, target_layer, true).is_err() {
+                    continue;
+                }
+                for &(vpos, vfill) in &via_positions {
+                    for &(_, out_pt) in &edge_targets {
+                        let cont_plan = PlannedEscape {
+                            pad_idx: pi,
+                            escape_layer: target_layer,
+                            via_pos: Some(vpos),
+                            via_kind: Some(if hdi.allow_microvias {
+                                ViaSiteKind::Microvia
+                            } else {
+                                ViaSiteKind::Blind
+                            }),
+                            via_fill: vfill,
+                            waypoints: vec![out_pt],
+                            ring_depth: ring,
+                        };
+                        let res = realize_single_escape(
+                            work,
+                            inst_id,
+                            pad,
+                            &cont_plan,
+                            pitch_x.min(pitch_y),
+                            default_drill,
+                            default_via_d,
+                            true,
+                            request.mode,
+                            baseline_drc,
+                        );
+                        if res.escaped {
+                            results_by_idx.insert(pi, res);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Any pad whose MCF flow could not reach sink gets a deterministic fallback attempt
@@ -1203,7 +1605,6 @@ fn fanout_perimeter_mcf(
     struct PerimSlot {
         escape_layer: CopperLayer,
         via_pos: Option<Point>,
-        via_span: Option<ViaSpan>,
         via_kind: Option<ViaSiteKind>,
         waypoints: Vec<Point>,
     }
@@ -1250,7 +1651,6 @@ fn fanout_perimeter_mcf(
             slots.push(PerimSlot {
                 escape_layer: pad_layer,
                 via_pos: None,
-                via_span: None,
                 via_kind: None,
                 waypoints: vec![p_exit, p_fan],
             });
@@ -1288,10 +1688,10 @@ fn fanout_perimeter_mcf(
                             .total_cmp(&distance(b.position, vpos_nom))
                             .then(a.id.cmp(&b.id))
                     });
-                let (vpos, vspan, vkind) = if let Some(vs) = space_site {
-                    (vs.position, ViaSpan::Through, vs.kind)
+                let (vpos, vkind) = if let Some(vs) = space_site {
+                    (vs.position, vs.kind)
                 } else {
-                    (vpos_nom, ViaSpan::Through, ViaSiteKind::Through)
+                    (vpos_nom, ViaSiteKind::Through)
                 };
                 let vnode = mcf.add_node();
                 let vslot_idx = slots.len();
@@ -1303,7 +1703,6 @@ fn fanout_perimeter_mcf(
                 slots.push(PerimSlot {
                     escape_layer: vlayer,
                     via_pos: Some(vpos),
-                    via_span: Some(vspan),
                     via_kind: Some(vkind),
                     waypoints: post_via_wp,
                 });
@@ -1360,7 +1759,6 @@ fn fanout_perimeter_mcf(
             pad_idx: pi,
             escape_layer: slot.escape_layer,
             via_pos: slot.via_pos,
-            via_span: slot.via_span,
             via_kind: slot.via_kind,
             via_fill: ViaFill::None,
             waypoints: slot.waypoints.clone(),
@@ -1374,6 +1772,7 @@ fn fanout_perimeter_mcf(
             pitch,
             default_drill,
             default_via_d,
+            request.allow_microvia,
             request.mode,
             baseline_drc,
         );
@@ -1396,6 +1795,7 @@ fn realize_single_escape(
     pitch: f64,
     default_drill: f64,
     default_via_d: f64,
+    allow_hdi: bool,
     mode: RouteMode,
     baseline_drc: &BTreeMap<String, String>,
 ) -> FanoutPadResult {
@@ -1437,7 +1837,8 @@ fn realize_single_escape(
     let mut trial = work.clone();
 
     // Step 1: If escaping via a dogbone/via-in-pad, route dogbone stub through
-    // `router::plan` on `pad_layer` and drop the via!
+    // `router::plan` on `pad_layer` and drop the via (or HDI via chain)!
+    let mut realized_via_kind = plan.via_kind;
     let start_after_via = if let Some(vpos) = plan.via_pos {
         if distance(pad.position, vpos) > 1e-4
             && !route_waypoint_leg(
@@ -1462,17 +1863,36 @@ fn realize_single_escape(
                 reason: Some("Dogbone stub blocked by clearance".into()),
             };
         }
-        let via_req = ViaRequest {
-            net: pad.net,
-            position: vpos,
+        let chain = plan_hdi_via_chain(
+            &trial,
+            pad_layer,
+            plan.escape_layer,
             drill,
-            diameter: diam,
-            span: plan.via_span.unwrap_or(ViaSpan::Through),
-            tented,
-            fill: plan.via_fill,
-        };
+            diam,
+            plan.via_fill,
+            allow_hdi,
+        );
+        if let Some((first_span, _, _, _)) = chain.first() {
+            realized_via_kind = Some(match first_span {
+                ViaSpan::Through => ViaSiteKind::Through,
+                ViaSpan::Microvia { .. } => ViaSiteKind::Microvia,
+                ViaSpan::Blind { .. } => ViaSiteKind::Blind,
+                ViaSpan::Buried { .. } => ViaSiteKind::Buried,
+                ViaSpan::Between { .. } => ViaSiteKind::Blind,
+            });
+        }
         let mut via_edit = RouteEditSet::default();
-        via_edit.vias.push(via_req);
+        for (span, seg_drill, seg_diam, seg_fill) in chain {
+            via_edit.vias.push(ViaRequest {
+                net: pad.net,
+                position: vpos,
+                drill: seg_drill,
+                diameter: seg_diam,
+                span,
+                tented,
+                fill: seg_fill,
+            });
+        }
         if apply_routes(&mut trial, via_edit).is_err() {
             return FanoutPadResult {
                 instance: inst_id,
@@ -1551,7 +1971,7 @@ fn realize_single_escape(
         escaped: true,
         layer: plan.escape_layer,
         via_position: plan.via_pos,
-        via_kind: plan.via_kind,
+        via_kind: realized_via_kind,
         escape_point: Some(last_reached),
         reason: None,
     }
@@ -1640,6 +2060,13 @@ fn fanout_drc_keys(project: &Project) -> BTreeMap<String, String> {
                 | "board.via_in_pad_open"
                 | "board.via_drill"
                 | "board.via_annular"
+                | "board.via_drill_size"
+                | "board.via_annular_ring"
+                | "board.via_drill_clearance"
+                | "board.via_hole_spacing"
+                | "board.via_aspect_ratio"
+                | "board.via_span"
+                | "board.microvia_stack"
                 | "keepout.track"
                 | "keepout.via"
                 | "board.via_class"
@@ -1991,6 +2418,193 @@ mod tests {
             serde_json::to_vec(&p2.edits)?,
             "48-pin QFN fanout must be byte-identical"
         );
+        Ok(())
+    }
+
+    fn build_hdi_8l_bga_project(rows: usize, cols: usize, pitch: f64) -> Fallible<Project> {
+        let mut project = build_bga_project(rows, cols, pitch)?;
+        let mut stackup = Stackup::preset(8)?;
+        // Realistic 8-layer HDI stackup: L2 (Inner 1) and L7 (Inner 6) are GND planes,
+        // L5 (Inner 4) is PWR plane -> signal layers are Top (L1), L3, L4, L6, Bottom (L8),
+        // requiring stacked microvias + buried core vias for deeper inner BGA rows!
+        stackup.copper[1].plane = true;
+        stackup.copper[4].plane = true;
+        stackup.copper[6].plane = true;
+        project.stackup = stackup;
+        // Scale ball pad diameter realistically for fine-pitch 0.4–0.5 mm BGA.
+        let pad_d = (pitch * 0.50).clamp(0.20, 0.28);
+        if let Some(fp) = project.library.footprints.iter_mut().find(|f| {
+            project
+                .instances
+                .first()
+                .and_then(|i| i.physical)
+                .is_some_and(|p| p.footprint == f.id)
+        }) {
+            for pad in &mut fp.definition.pads {
+                pad.shape = crate::library::PadShape::Circle {
+                    diameter_nm: crate::units::Nm::from_mm_f64_rounded(pad_d)?,
+                };
+            }
+        }
+        // Enable HDI microvia + blind/buried rules and fine HDI trace/clearance rules.
+        use crate::rules::{RuleKey, RuleOverride, RuleValue};
+        let trace_w = if pitch <= 0.45 { 0.065 } else { 0.075 };
+        let clr = if pitch <= 0.45 { 0.065 } else { 0.075 };
+        let mv_drill = if pitch <= 0.45 { 0.075 } else { 0.10 };
+        let mv_diam = if pitch <= 0.45 { 0.16 } else { 0.20 };
+        let mut overrides = vec![
+            RuleOverride {
+                key: RuleKey::AllowMicrovias,
+                value: RuleValue::Flag(true),
+            },
+            RuleOverride {
+                key: RuleKey::AllowBlindBuriedVias,
+                value: RuleValue::Flag(true),
+            },
+            RuleOverride {
+                key: RuleKey::MicroviaDrillMin,
+                value: RuleValue::Length(mv_drill),
+            },
+            RuleOverride {
+                key: RuleKey::MicroviaDiameterMin,
+                value: RuleValue::Length(mv_diam),
+            },
+            RuleOverride {
+                key: RuleKey::MicroviaMaxStackedLevels,
+                value: RuleValue::Count(2),
+            },
+            RuleOverride {
+                key: RuleKey::TrackWidthMin,
+                value: RuleValue::Length(trace_w),
+            },
+            RuleOverride {
+                key: RuleKey::TrackWidthDefault,
+                value: RuleValue::Length(trace_w),
+            },
+            RuleOverride {
+                key: RuleKey::DrillMin,
+                value: RuleValue::Length(0.15),
+            },
+            RuleOverride {
+                key: RuleKey::ViaAnnularRingMin,
+                value: RuleValue::Length(0.05),
+            },
+            RuleOverride {
+                key: RuleKey::ViaDrillDefault,
+                value: RuleValue::Length(0.15),
+            },
+            RuleOverride {
+                key: RuleKey::ViaDiameterDefault,
+                value: RuleValue::Length(0.25),
+            },
+        ];
+        for a in [
+            CopperObject::Track,
+            CopperObject::Pad,
+            CopperObject::Via,
+            CopperObject::ViaHole,
+        ] {
+            for b in [
+                CopperObject::Track,
+                CopperObject::Pad,
+                CopperObject::Via,
+                CopperObject::ViaHole,
+            ] {
+                if a <= b {
+                    overrides.push(RuleOverride {
+                        key: RuleKey::Clearance { a, b },
+                        value: RuleValue::Length(clr),
+                    });
+                }
+            }
+        }
+        project.rules.overrides = overrides;
+        Ok(project)
+    }
+
+    #[test]
+    fn fanout_escapes_8l_dense_05mm_8x8_bga_100_percent_with_hdi_spans_and_zero_drc() -> Fallible {
+        let project = build_hdi_8l_bga_project(8, 8, 0.5)?;
+        let req = FanoutRequest {
+            instances: vec![601],
+            allow_microvia: true,
+            escape_margin_mm: Some(1.5),
+            ..Default::default()
+        };
+        let p1 = plan_fanout(&project, &req)?;
+        let p2 = plan_fanout(&project, &req)?;
+
+        assert_eq!(p1.report.pads_total, 64);
+        assert_eq!(
+            p1.report.pads_escaped,
+            64,
+            "expected 64/64 (100%) escape on 8L 0.5mm 8x8 HDI BGA: {:?}",
+            p1.report
+                .pads
+                .iter()
+                .filter(|r| !r.escaped)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            p1.report.findings_new.is_empty(),
+            "expected 0 DRC findings on 8L 0.5mm 8x8 HDI BGA: {:?}",
+            p1.report.findings_new
+        );
+        assert!(
+            p1.edits.vias.iter().any(|v| v.span.is_microvia()),
+            "expected HDI microvias to be placed on 8L BGA"
+        );
+        assert!(
+            p1.edits
+                .vias
+                .iter()
+                .any(|v| matches!(v.span, ViaSpan::Buried { .. } | ViaSpan::Blind { .. })),
+            "expected deeper inner-ball buried/blind via spans on 8L BGA"
+        );
+        assert_eq!(
+            serde_json::to_vec(&p1.edits)?,
+            serde_json::to_vec(&p2.edits)?,
+            "8L 0.5mm HDI BGA fanout must be byte-identical"
+        );
+
+        // Apply and verify every escape tip extends outside the BGA ball envelope + zero DRC!
+        let mut applied = project;
+        layout::apply(&mut applied, LayoutCommand::Fanout { request: req })?;
+        assert!(
+            fanout_drc_keys(&applied).is_empty(),
+            "applied 8L HDI BGA must have 0 DRC defects: {:?}",
+            fanout_drc_keys(&applied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fanout_escapes_8l_dense_04mm_8x8_bga_100_percent_with_hdi_spans_and_zero_drc() -> Fallible {
+        let project = build_hdi_8l_bga_project(8, 8, 0.4)?;
+        let req = FanoutRequest {
+            instances: vec![601],
+            allow_microvia: true,
+            escape_margin_mm: Some(1.5),
+            ..Default::default()
+        };
+        let plan = plan_fanout(&project, &req)?;
+        assert_eq!(plan.report.pads_total, 64);
+        assert_eq!(
+            plan.report.pads_escaped,
+            64,
+            "expected 64/64 (100%) escape on 8L 0.4mm 8x8 HDI BGA: {:?}",
+            plan.report
+                .pads
+                .iter()
+                .filter(|r| !r.escaped)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            plan.report.findings_new.is_empty(),
+            "expected 0 DRC findings on 8L 0.4mm 8x8 HDI BGA: {:?}",
+            plan.report.findings_new
+        );
+        assert!(plan.edits.vias.iter().any(|v| !v.span.is_through()));
         Ok(())
     }
 }

@@ -925,20 +925,7 @@ fn pad_entry_trims(track: &Track, pads: &[&WorldPad], vias: &[(Point, f64)]) -> 
 }
 
 fn span_connects(span: ViaSpan, layer: CopperLayer, stack: &[CopperLayer]) -> bool {
-    match span {
-        ViaSpan::Through => stack.contains(&layer),
-        ViaSpan::Between { from, to } => {
-            let (Some(a), Some(b), Some(at)) = (
-                stack.iter().position(|l| *l == from),
-                stack.iter().position(|l| *l == to),
-                stack.iter().position(|l| *l == layer),
-            ) else {
-                return false;
-            };
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            (lo..=hi).contains(&at)
-        }
-    }
+    span.includes(layer, stack)
 }
 
 /// Check whether a layer-change via at `via_pos` transitioning `from_layer ->

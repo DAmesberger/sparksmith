@@ -1811,19 +1811,7 @@ fn via_span_includes(
     layer: CopperLayer,
     layers: &[CopperLayer],
 ) -> bool {
-    match span {
-        crate::model::ViaSpan::Through => layers.contains(&layer),
-        crate::model::ViaSpan::Between { from, to } => {
-            let (Some(a), Some(b), Some(at)) = (
-                layers.iter().position(|l| *l == from),
-                layers.iter().position(|l| *l == to),
-                layers.iter().position(|l| *l == layer),
-            ) else {
-                return false;
-            };
-            (a.min(b)..=a.max(b)).contains(&at)
-        }
-    }
+    span.includes(layer, layers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2115,14 +2103,32 @@ fn compute_via_sites(
                 let from = stack[lo];
                 let to = stack[hi];
                 let touches_outer = lo == 0 || hi == n_layers - 1;
-                let kind = if touches_outer && hi - lo == 1 {
-                    ViaSiteKind::Microvia
+                let (kind, span) = if touches_outer && hi - lo == 1 {
+                    (
+                        ViaSiteKind::Microvia,
+                        crate::model::ViaSpan::Microvia {
+                            start_layer: from,
+                            end_layer: to,
+                        },
+                    )
                 } else if touches_outer {
-                    ViaSiteKind::Blind
+                    (
+                        ViaSiteKind::Blind,
+                        crate::model::ViaSpan::Blind {
+                            start_layer: from,
+                            end_layer: to,
+                        },
+                    )
                 } else {
-                    ViaSiteKind::Buried
+                    (
+                        ViaSiteKind::Buried,
+                        crate::model::ViaSpan::Buried {
+                            start_layer: from,
+                            end_layer: to,
+                        },
+                    )
                 };
-                (lo, hi, kind, crate::model::ViaSpan::Between { from, to })
+                (lo, hi, kind, span)
             })
         } else {
             None

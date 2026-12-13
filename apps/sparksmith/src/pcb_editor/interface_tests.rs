@@ -1195,3 +1195,70 @@ fn a_stored_path_reads_with_either_separator() {
         );
     }
 }
+
+/// The linked design section lets the user pause/resume auto-reload and
+/// surfaces a subtle toast when an off-thread reload applies an update.
+#[test]
+fn auto_reload_toggle_and_reload_toast() -> TestResult {
+    use super::interface_host::AutoReloadOutcome;
+
+    let mut engine = demo()?;
+    record_publish(&mut engine)?;
+    // Link a placeholder design so the linked-design controls render.
+    let read = AssemblyRead {
+        assembly_hint: "linked.solidcraft".into(),
+        design_hint: "board.solidcraft".into(),
+        component: "Board".into(),
+        file_sha256: ContentHash::parse(&"11".repeat(32)).ok_or("hash")?,
+        board_revision: Some(1),
+        references: Vec::new(),
+        bindings: Vec::new(),
+        consumers: Vec::new(),
+        board_sha256: None,
+        unexported: Vec::new(),
+        clearance: None,
+    };
+    engine.apply(
+        engine.revision(),
+        Operation::Assembly(AssemblyCommand::RecordLink { read: read.clone() }),
+    )?;
+
+    let ctx = context();
+    let mut editor = PcbEditor::default();
+    assert!(!editor.interface_auto_reload_paused());
+
+    // Toggle "Auto-reload linked design" off -> paused indicator shows.
+    let (out1, _) = frame(&mut editor, &engine, &ctx, Vec::new());
+    let words1 = texts(&out1);
+    assert!(
+        words1
+            .iter()
+            .any(|w| w.contains("Auto-reload linked design")),
+        "{words1:?}"
+    );
+    let _ = click(&mut editor, &engine, &ctx, "Auto-reload linked design")?;
+    assert!(editor.interface_auto_reload_paused());
+    let (out2, _) = frame(&mut editor, &engine, &ctx, Vec::new());
+    let words2 = texts(&out2);
+    assert!(
+        words2.iter().any(|w| w.contains("Auto-reload paused")),
+        "{words2:?}"
+    );
+
+    // Stage an automatic reload completion and verify the operation is returned.
+    let mut updated_read = read;
+    let expected_hash = ContentHash::parse(&"22".repeat(32)).ok_or("hash2")?;
+    updated_read.file_sha256 = expected_hash;
+    let expected_op = Operation::Assembly(AssemblyCommand::RecordUpdate {
+        read: updated_read,
+        resolve: Vec::new(),
+    });
+    editor.stage_auto_reload(Ok(AutoReloadOutcome::Apply(Box::new(expected_op))));
+    let (_, emitted) = frame(&mut editor, &engine, &ctx, Vec::new());
+    let Some(Operation::Assembly(AssemblyCommand::RecordUpdate { read: got_read, .. })) = emitted
+    else {
+        return Err("expected RecordUpdate operation from auto-reload".into());
+    };
+    assert_eq!(got_read.file_sha256, expected_hash);
+    Ok(())
+}

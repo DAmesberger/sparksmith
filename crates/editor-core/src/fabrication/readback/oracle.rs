@@ -764,7 +764,8 @@ pub(crate) fn copper_but_fills(project: &Project, layer: CopperLayer) -> Vec<Pri
             "a track",
         ));
     }
-    for v in &project.vias {
+    let stack = project.stackup.layers();
+    for v in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         out.push(Prim::new(
             Area::disc([0.0; 2], v.diameter / 2.0),
             Frame::still(v.position),
@@ -1070,7 +1071,12 @@ pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
             out.push(Prim::new(land(&pad.pad.shape), pad.frame, by, &pad.name));
         }
     }
-    for v in project.vias.iter().filter(|v| !v.tented) {
+    let stack = project.stackup.layers();
+    for v in project
+        .vias
+        .iter()
+        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+    {
         out.push(Prim::new(
             Area::disc([0.0; 2], v.diameter / 2.0),
             Frame::still(v.position),
@@ -1145,6 +1151,7 @@ pub(crate) struct DesignHole {
     pub capped: bool,
     /// A component's lead goes through it, or it is a via of its pad.
     pub lead: bool,
+    pub span: crate::model::ViaSpan,
     pub what: String,
 }
 
@@ -1209,6 +1216,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
             via: true,
             capped: v.fill == crate::model::ViaFill::Capped,
             lead: false,
+            span: v.span,
             what: "a via".into(),
         });
     }
@@ -1235,6 +1243,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
                 via: false,
                 capped: false,
                 lead: hole.plated,
+                span: crate::model::ViaSpan::Through,
                 what: format!("the hole of {}", pad.name),
             });
         }
@@ -1248,6 +1257,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
                 via: false,
                 capped: false,
                 lead: true,
+                span: crate::model::ViaSpan::Through,
                 what: format!("a via of {}", pad.name),
             });
         }
@@ -1262,6 +1272,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
             via: false,
             capped: false,
             lead: false,
+            span: crate::model::ViaSpan::Through,
             what: "a mounting hole".into(),
         });
     }
@@ -1276,6 +1287,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
                 via: false,
                 capped: false,
                 lead: false,
+                span: crate::model::ViaSpan::Through,
                 what: "a plated board slot".into(),
             });
         }
