@@ -998,3 +998,122 @@ fn a_preview_without_a_path_publishes_nowhere() -> TestResult {
     assert!(!elsewhere.exists(), "nothing written there");
     Ok(())
 }
+
+/// Live auto-reload of a linked SolidCraft mechanical design: when the linked
+/// `.solidcraft` file changes on disk, the debounced `LinkedDesignWatch` fires
+/// once after settling, `Session::assembly_auto_reload` reloads the updated
+/// mechanical clearance hull off the UI thread, and board clearance/collision
+/// ceiling values reflect the updated on-disk geometry automatically.
+#[test]
+fn live_auto_reload_detects_disk_update_and_refreshes_clearance_hull() -> TestResult {
+    use super::AutoReloadResult;
+    use sparksmith_io::assembly_link::{LinkedDesignWatch, WatchEvent};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir()?;
+    let design = dir.path().join("board.solidcraft");
+    let linked_path = dir.path().join("linked-mechanical.solidcraft");
+    let mut session = open(dir.path())?;
+    let opening = format!("i{}.opening", instance(&session, "J1")?);
+    publish(&mut session, &design, "interface")?;
+
+    // Helper saving a linked design with an overhead solid lid starting at `lid_z_mm`.
+    let save_with_lid = |lid_z_mm: f64| -> TestResult {
+        let (mut doc, _) = linked_design(&design, &opening)?;
+        doc.solid_box("Top lid", [0.0, 0.0, lid_z_mm], [45.0, 65.0, 2.0])?;
+        let _ = std::fs::remove_file(&linked_path);
+        doc.save(crate::native_files::new_file(
+            &linked_path.display().to_string(),
+        ))?;
+        Ok(())
+    };
+
+    // 1. Initial link: lid high at z = 14 mm -> plenty of headroom.
+    save_with_lid(14.0)?;
+    link(&mut session, &linked_path, &design)?;
+
+    let board_top_z = session
+        .engine()
+        .project()
+        .stackup
+        .copper_span(sparksmith_core::CopperLayer::Top)
+        .map(|(_, hi)| hi)
+        .unwrap_or(1.6);
+    let initial_clearance = session
+        .engine()
+        .project()
+        .assembly_link
+        .as_deref()
+        .and_then(|l| l.clearance.as_ref())
+        .ok_or("initial clearance envelope")?
+        .grid
+        .min_clearance_in_rect_nm(
+            sparksmith_core::model::Layer::Top,
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 30.0])?,
+        )
+        .ok_or("initial top clearance")?
+        .to_mm_f64();
+    assert!(
+        initial_clearance > 10.0,
+        "initial lid at 14 mm should give >10 mm headroom above top ({board_top_z} mm), got {initial_clearance}"
+    );
+
+    // 2. Initialize debounced watcher -> baseline poll is Idle; unchanged reload is Unchanged.
+    let t0 = Instant::now();
+    let mut watch = LinkedDesignWatch::new(Duration::from_secs(1), Duration::from_millis(300));
+    assert_eq!(watch.poll_at(&linked_path, t0), WatchEvent::Idle);
+    assert!(matches!(
+        session.assembly_auto_reload(
+            &linked_path.display().to_string(),
+            &design.display().to_string()
+        )?,
+        AutoReloadResult::Unchanged
+    ));
+
+    // 3. Simulate external SolidCraft edit lowering the lid from 14 mm down to 4.5 mm.
+    std::thread::sleep(Duration::from_millis(20));
+    save_with_lid(4.5)?;
+
+    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(watch.poll_at(&linked_path, t1), WatchEvent::Debouncing);
+    let ev = watch.poll_at(&linked_path, t1 + Duration::from_millis(350));
+    assert!(
+        matches!(ev, WatchEvent::Changed(_)),
+        "expected Changed, got {ev:?}"
+    );
+
+    // 4. Reload off-thread command & apply to the engine (just as the desktop host does).
+    let outcome = session.assembly_auto_reload(
+        &linked_path.display().to_string(),
+        &design.display().to_string(),
+    )?;
+    let AutoReloadResult::Apply(cmd) = outcome else {
+        return Err(format!("expected AutoReloadResult::Apply, got {outcome:?}").into());
+    };
+    let rev = session.engine().revision();
+    session.apply(rev, Operation::Assembly(*cmd))?;
+
+    // 5. Verify the clearance hull updated automatically to reflect the lowered 4.5 mm lid!
+    let updated_clearance = session
+        .engine()
+        .project()
+        .assembly_link
+        .as_deref()
+        .and_then(|l| l.clearance.as_ref())
+        .ok_or("updated clearance envelope")?
+        .grid
+        .min_clearance_in_rect_nm(
+            sparksmith_core::model::Layer::Top,
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 30.0])?,
+        )
+        .ok_or("updated top clearance")?
+        .to_mm_f64();
+    assert!(
+        updated_clearance < 4.0 && updated_clearance > 1.5,
+        "lowered 4.5 mm lid should yield ~{:.2} mm clearance above top ({board_top_z} mm), got {updated_clearance}",
+        4.5 - board_top_z
+    );
+    Ok(())
+}

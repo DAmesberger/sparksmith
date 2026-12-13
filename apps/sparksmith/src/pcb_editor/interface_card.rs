@@ -29,7 +29,7 @@
 //! Every list is bounded; every message names objects, never ids or codes.
 use super::PcbEditor;
 use super::datum_paint::{self, Look};
-use super::interface_host::{self, Done, Job, Running};
+use super::interface_host::{self, AutoReloadOutcome, Done, Job, Running};
 use crate::kit::{
     self,
     card::CardResponse,
@@ -175,6 +175,10 @@ pub(super) struct InterfaceUi {
     picking: Option<(Pick, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// Linking a linked design, which needs no preview.
     linking: Option<Running>,
+    /// Automatic background reload of the linked design after an on-disk edit.
+    reloading: Option<Running>,
+    /// Debounced file-mtime watcher for live auto-reload of the linked design.
+    watch: sparksmith_io::assembly_link::LinkedDesignWatch,
     /// A design file was just chosen: preview against it next frame.
     pending_preview: bool,
     /// A linked design file was just chosen: link it next frame.
@@ -749,15 +753,56 @@ impl PcbEditor {
     }
 
     /// Take what the interface's requests gave back: an operation to apply
-    /// now (a publish's record, a linked design's read), once per result.
-    pub(super) fn interface_poll(&mut self, ctx: &egui::Context) -> Option<Operation> {
+    /// now (a publish's record, a linked design's read or auto-reload), once
+    /// per result.
+    pub(super) fn interface_poll(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+    ) -> Option<Operation> {
         self.poll_picker();
+        if let Some(running) = &mut self.interface.reloading
+            && let Some(done) = running.poll()
+        {
+            self.interface.reloading = None;
+            if let Done::AssemblyAutoReload(result) = done {
+                match result {
+                    Ok(AutoReloadOutcome::Apply(operation)) => {
+                        if let Some(path) = self.linked_design_path(engine.project()) {
+                            self.interface.watch.mark_synced(&path);
+                        }
+                        toast::post(ctx, Level::Ok, "Linked design reloaded", Vec::new());
+                        return Some(*operation);
+                    }
+                    Ok(AutoReloadOutcome::NeedsReview(why)) => {
+                        toast::post(
+                            ctx,
+                            Level::Warning,
+                            format!("Linked design changed: {why}"),
+                            Vec::new(),
+                        );
+                    }
+                    Ok(AutoReloadOutcome::Unchanged) => {}
+                    Err(why) => {
+                        toast::post(
+                            ctx,
+                            Level::Warning,
+                            format!("Could not reload linked design: {why}"),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(running) = &mut self.interface.linking
             && let Some(done) = running.poll()
         {
             self.interface.linking = None;
             match done {
                 Done::AssemblyRead(Ok(operation)) => {
+                    if let Some(path) = self.linked_design_path(engine.project()) {
+                        self.interface.watch.mark_synced(&path);
+                    }
                     toast::post(ctx, Level::Ok, "Linked the design", Vec::new());
                     return Some(operation);
                 }
@@ -773,6 +818,45 @@ impl PcbEditor {
                     );
                 }
                 _ => {}
+            }
+        }
+        // Poll the linked design file on disk when auto-reload is enabled and
+        // no interactive link/review job is already running.
+        if self.interface.review.is_none()
+            && self.interface.linking.is_none()
+            && self.interface.reloading.is_none()
+        {
+            if let Some(link) = engine.project().assembly_link.as_deref() {
+                if !self.interface.watch.is_paused() {
+                    let file = self.project_path.as_deref();
+                    let linked_path = resolved(file, &link.assembly_hint);
+                    let design_path = resolved(file, &link.design_hint);
+                    match self
+                        .interface
+                        .watch
+                        .poll_at(&linked_path, std::time::Instant::now())
+                    {
+                        sparksmith_io::assembly_link::WatchEvent::Changed(_) => {
+                            self.interface.reloading = interface_host::start(
+                                ctx,
+                                engine,
+                                self.project_path.clone(),
+                                Job::AssemblyAutoReload {
+                                    path: linked_path.to_string_lossy().into_owned(),
+                                    design: design_path.to_string_lossy().into_owned(),
+                                },
+                            );
+                        }
+                        sparksmith_io::assembly_link::WatchEvent::Debouncing => {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                        sparksmith_io::assembly_link::WatchEvent::Idle => {
+                            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                        }
+                    }
+                }
+            } else {
+                self.interface.watch.clear();
             }
         }
         let review = self.interface.review.as_mut()?;
@@ -834,6 +918,7 @@ impl PcbEditor {
                 match result {
                     Ok(operation) => {
                         self.interface.review = None;
+                        self.interface.watch.clear();
                         toast::post(ctx, Level::Ok, "Updated from the linked design", Vec::new());
                         return Some(operation);
                     }
@@ -873,6 +958,20 @@ impl PcbEditor {
         let (sender, running) = Running::pending();
         let _ = sender.send(Done::AssemblyRead(Ok(operation)));
         self.interface.linking = Some(running);
+    }
+
+    /// Stage an automatic background reload result (tests).
+    #[cfg(test)]
+    pub(super) fn stage_auto_reload(&mut self, outcome: Result<AutoReloadOutcome, String>) {
+        let (sender, running) = Running::pending();
+        let _ = sender.send(Done::AssemblyAutoReload(outcome));
+        self.interface.reloading = Some(running);
+    }
+
+    /// Whether live auto-reload of the linked design is paused (tests).
+    #[cfg(test)]
+    pub(super) fn interface_auto_reload_paused(&self) -> bool {
+        self.interface.watch.is_paused()
     }
 
     /// Let the open review wait on `running` (tests).
@@ -1144,11 +1243,14 @@ impl PcbEditor {
             kit::row(ui, "Linked design", |ui| {
                 match project.assembly_link.as_deref() {
                     Some(l) => {
-                        let summary = format!(
-                            "{} · {}",
-                            file_name(&l.assembly_hint),
-                            shown.assembly_link.words
-                        );
+                        let status_tail = if self.interface.reloading.is_some() {
+                            "Reloading…"
+                        } else if self.interface.watch.is_paused() {
+                            "Auto-reload paused"
+                        } else {
+                            shown.assembly_link.words.as_str()
+                        };
+                        let summary = format!("{} · {}", file_name(&l.assembly_hint), status_tail);
                         update = kit::summary_row(ui, &summary, Some("Update…"));
                     }
                     None if linking => {
@@ -1160,6 +1262,12 @@ impl PcbEditor {
                     None => link = kit::summary_row(ui, "No linked design", Some("Link…")),
                 }
             });
+            if project.assembly_link.is_some() {
+                let mut auto_reload = !self.interface.watch.is_paused();
+                if kit::check_row(ui, "Auto-reload linked design", &mut auto_reload) {
+                    self.interface.watch.set_paused(!auto_reload);
+                }
+            }
             operation = self.datum_list(ui, project, &shown);
             kit::section(ui, "pcb-interface-auto", "Automatic", false, None, |ui| {
                 for rule in shown.list.rules {

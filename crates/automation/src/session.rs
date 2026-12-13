@@ -3064,6 +3064,7 @@ pub fn schemas() -> Value {
 }
 
 mod assembly_link;
+pub use assembly_link::AutoReloadResult;
 pub mod assist;
 pub mod autoroute;
 pub mod body;

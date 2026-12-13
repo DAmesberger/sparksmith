@@ -9,6 +9,7 @@
 //! request would have applied (`interface.record_publish`,
 //! `assembly.record_link` or `assembly.record_update`), and the window
 //! applies it on its own engine as one undo step.
+use sparksmith_automation::session::AutoReloadResult;
 use sparksmith_automation::{Request, Session};
 use sparksmith_core::interface::PublishPreview;
 use sparksmith_core::interface::assembly_link::{AssemblyPreview, PreviewParams, UpdateParams};
@@ -24,6 +25,15 @@ pub(super) enum Job {
     Publish(PublishParams),
     AssemblyPreview(PreviewParams),
     AssemblyUpdate(UpdateParams),
+    AssemblyAutoReload { path: String, design: String },
+}
+
+/// Outcome of an automatic background reload of a linked design.
+#[derive(Debug)]
+pub(super) enum AutoReloadOutcome {
+    Unchanged,
+    Apply(Box<Operation>),
+    NeedsReview(String),
 }
 
 /// What a job gave back, in the words the window shows on failure.
@@ -38,6 +48,8 @@ pub(super) enum Done {
     AssemblyPreview(Result<AssemblyPreview, String>),
     /// `assembly.record_link` or `assembly.record_update` to apply.
     AssemblyRead(Result<Operation, String>),
+    /// Result of an automatic background reload of the linked design.
+    AssemblyAutoReload(Result<AutoReloadOutcome, String>),
 }
 
 /// One job in flight.
@@ -127,6 +139,18 @@ pub(super) fn run(session: &mut Session, job: Job) -> Done {
             session
                 .assembly_update_command(&params)
                 .map(Operation::Assembly)
+                .map_err(|e| crate::refusal::automation_error(&e)),
+        ),
+        Job::AssemblyAutoReload { path, design } => Done::AssemblyAutoReload(
+            session
+                .assembly_auto_reload(&path, &design)
+                .map(|res| match res {
+                    AutoReloadResult::Unchanged => AutoReloadOutcome::Unchanged,
+                    AutoReloadResult::Apply(cmd) => {
+                        AutoReloadOutcome::Apply(Box::new(Operation::Assembly(*cmd)))
+                    }
+                    AutoReloadResult::NeedsReview(why) => AutoReloadOutcome::NeedsReview(why),
+                })
                 .map_err(|e| crate::refusal::automation_error(&e)),
         ),
     }
