@@ -72,6 +72,12 @@ pub struct RunFacts {
     pub output_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
+    /// Rolling / cumulative KV-cache summary captured during the run, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache: Option<crate::kv_cache::KvCacheSummary>,
+    /// Per-tier & per-phase hybrid escalation accounting, when escalation tracking ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_accounting: Option<crate::escalation::TierUsageAccounting>,
     /// Of the output, what was reasoning and what the answer: reasoning
     /// tokens when the server reports them, and the characters of each
     /// always.

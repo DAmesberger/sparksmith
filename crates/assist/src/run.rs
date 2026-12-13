@@ -174,6 +174,8 @@ pub struct RunConfig {
     pub hub_project: Option<String>,
     /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
     pub harness: crate::model::HarnessHeaders,
+    /// Optional phase-aware hybrid escalation policy (overrides harness default).
+    pub escalation: Option<crate::escalation::EscalationPolicy>,
     /// Optional parallel subagent runtime (`spawn_agents` + `apply_candidate`).
     pub subagents: Option<Arc<crate::subagent::SubagentRuntime>>,
 }
@@ -206,6 +208,7 @@ impl RunConfig {
             ai_mode: None,
             hub_project: None,
             harness: crate::model::HarnessHeaders::default(),
+            escalation: None,
             subagents: None,
         })
     }
@@ -600,6 +603,9 @@ pub(crate) struct Conversation<'a> {
     pub(crate) reasoning: Option<crate::model::reasoning::Reasoning>,
     /// Active workflow design phase (`X-Sparksmith-Phase`), when known.
     pub(crate) phase: Option<crate::model::DesignPhase>,
+    /// Optional granular workflow step/phase key (e.g. `"schematic_and_erc"`)
+    /// used by phase-aware escalation thresholds (`frontier_after_phase_turns`).
+    pub(crate) phase_label: Option<&'a str>,
 }
 
 /// What drives conversations, shared by a workflow's model steps: the
@@ -648,6 +654,7 @@ pub(crate) fn converse_controlled(
         mut retry_refused_answer,
         reasoning,
         phase,
+        phase_label,
     } = conversation;
     let reasoning = reasoning.or(harness.reasoning);
     let mut request_budget = Budget {
@@ -660,7 +667,16 @@ pub(crate) fn converse_controlled(
     let events = &mut *driver.events;
     let backend = &mut *driver.backend;
     let mut finished: Option<Finished> = None;
-    let mut limit = profile.output.per_request;
+    let effective_tb = harness
+        .thinking_budget
+        .map_or(profile.thinking_budget, |hb| {
+            hb.merge_with(profile.thinking_budget)
+        });
+    let apply_sovereign_cap = profile.provider == crate::model::Provider::OpenAiCompatible
+        || config.ai_mode == Some(crate::model::AiPrivacyMode::EuSovereign);
+    let base_output_limit =
+        effective_tb.effective_max_output(profile.output.per_request, apply_sovereign_cap);
+    let mut limit = base_output_limit;
     let mut context_tokens = profile.capabilities.context_tokens;
     let mut nudges = 0;
     let mut cuts = 0;
@@ -668,6 +684,25 @@ pub(crate) fn converse_controlled(
     let mut appended = 0u64;
     let mut first = true;
     let fixed_chars = (system.len() + serde_json::to_string(specs).map_or(0, |t| t.len())) as u64;
+    let mut kv_tracker = crate::kv_cache::KvCacheTracker::default();
+    let mut prefix_guard = crate::kv_cache::PrefixStabilityGuard::default();
+    let effective_phase_key = phase_label
+        .or_else(|| phase.map(crate::model::DesignPhase::as_header))
+        .unwrap_or("general_edit");
+    let effective_escalation = config
+        .escalation
+        .clone()
+        .or_else(|| harness.escalation.clone());
+    let mut escalation_tracker = effective_escalation.map(|policy| {
+        let mode = config
+            .ai_mode
+            .unwrap_or(crate::model::AiPrivacyMode::EuHybrid);
+        let mut tracker = crate::escalation::PhaseEscalationTracker::new(mode, policy);
+        tracker.enter_phase(effective_phase_key);
+        tracker
+    });
+    let mut last_escalation_reason: Option<String> = None;
+    let mut phase_turn: u32 = 0;
     // Refused calls by tool and exact input since the last call that
     // succeeded, to notice a model repeating one.
     let mut refused: HashMap<(String, String), u32> = HashMap::new();
@@ -797,9 +832,31 @@ pub(crate) fn converse_controlled(
             }
         }
         step_turn = step_turn.saturating_add(1);
+        phase_turn = phase_turn.saturating_add(1);
+        let tier_label = escalation_tracker
+            .as_ref()
+            .map_or("default", |t| t.active_tier().as_str());
+        if let Some(drift) = prefix_guard.check(
+            profile.provider.label(),
+            tier_label,
+            step_turn,
+            system,
+            specs,
+        ) {
+            events(Event::Warning(drift.message.clone()));
+            facts.warnings.push(drift.message);
+        }
         let mut step_harness = config.harness.clone();
         step_harness.run_id = Some(effective_run_id.clone());
         step_harness.turn = Some(step_turn);
+        step_harness.phase_turn = Some(phase_turn);
+        if let Some(ref tracker) = escalation_tracker
+            && tracker.active_tier() == crate::escalation::Tier::Frontier
+            && tracker.mode() == crate::model::AiPrivacyMode::EuHybrid
+        {
+            step_harness.escalate_tier = Some("frontier".to_owned());
+            step_harness.escalate_reason = last_escalation_reason.clone();
+        }
         backend.set_harness_headers(step_harness);
         let mut request = ModelRequest {
             system,
@@ -881,12 +938,28 @@ pub(crate) fn converse_controlled(
         };
         let stop_label = reply.stop.label();
         let was_cut = reply.stop == StopReason::CutOff;
+        if let Some(diag) = kv_tracker.record_turn(
+            profile.provider.label(),
+            tier_label,
+            n,
+            &reply.usage,
+            reply.usage_estimated,
+        ) && (profile.capabilities.caching
+            || diag.anomaly != crate::kv_cache::KvCacheAnomaly::ZeroCacheHitsStreak)
+        {
+            events(Event::Warning(diag.message.clone()));
+            facts.warnings.push(diag.message);
+        }
+        let reply_usage = reply.usage;
         // One retry with room to finish after a cut-off, then back to the
         // normal limit.
         limit = if was_cut {
-            profile.output.after_cut.max(profile.output.per_request)
+            effective_tb.effective_max_output(
+                profile.output.after_cut.max(profile.output.per_request),
+                apply_sovereign_cap,
+            )
         } else {
-            profile.output.per_request
+            base_output_limit
         };
         facts.request_log.push(RequestFacts {
             n,
@@ -950,6 +1023,24 @@ pub(crate) fn converse_controlled(
             ));
         }
         if calls.is_empty() {
+            if let Some(ref mut tracker) = escalation_tracker
+                && let Some(ev) = tracker.record_turn(&crate::escalation::TurnObservation {
+                    usage: reply_usage,
+                    seconds,
+                    was_cut_off: was_cut,
+                    had_tool_calls: false,
+                    had_tool_error: false,
+                })
+            {
+                last_escalation_reason = Some(ev.reason.code().to_owned());
+                let msg = format!(
+                    "Hybrid escalation -> frontier ({}): {}",
+                    ev.phase,
+                    ev.reason.describe()
+                );
+                events(Event::Warning(msg.clone()));
+                facts.warnings.push(msg);
+            }
             // A step whose only call is its answer, answered in text (the
             // answer written out instead of called): one more request, told
             // to make the call.
@@ -976,6 +1067,7 @@ pub(crate) fn converse_controlled(
             break Stop::Ended;
         }
         let mut results = Vec::new();
+        let mut turn_had_tool_error = false;
         let mut left = calls.len();
         for (call, (id, name, mut input, malformed)) in (0u32..).zip(calls) {
             left -= 1;
@@ -1147,6 +1239,9 @@ pub(crate) fn converse_controlled(
                     // call (a malformed one, an entry it may not call) is
                     // a botched answer too.
                     answer_refused |= answering || error;
+                    if error {
+                        turn_had_tool_error = true;
+                    }
                     if !error {
                         // Something may have changed (a preview refused, the
                         // document edited, the same preview fine): only
@@ -1185,6 +1280,24 @@ pub(crate) fn converse_controlled(
                 }
             }
         }
+        if let Some(ref mut tracker) = escalation_tracker
+            && let Some(ev) = tracker.record_turn(&crate::escalation::TurnObservation {
+                usage: reply_usage,
+                seconds,
+                was_cut_off: was_cut,
+                had_tool_calls: true,
+                had_tool_error: turn_had_tool_error,
+            })
+        {
+            last_escalation_reason = Some(ev.reason.code().to_owned());
+            let msg = format!(
+                "Hybrid escalation -> frontier ({}): {}",
+                ev.phase,
+                ev.reason.describe()
+            );
+            events(Event::Warning(msg.clone()));
+            facts.warnings.push(msg);
+        }
         appended = appended.saturating_add(appended_chars(&results));
         messages.push(Message {
             role: Role::User,
@@ -1197,6 +1310,48 @@ pub(crate) fn converse_controlled(
             break Stop::Repeated(why);
         }
     };
+    let kv_summary = kv_tracker.summary();
+    if kv_summary.total_prompt_tokens > 0 {
+        driver.facts.kv_cache = Some(kv_summary);
+    }
+    if let Some(tracker) = escalation_tracker {
+        let acc = tracker.accounting();
+        if acc.total_requests() > 0 {
+            match &mut driver.facts.tier_accounting {
+                Some(existing) => {
+                    existing.sovereign.requests = existing
+                        .sovereign
+                        .requests
+                        .saturating_add(acc.sovereign.requests);
+                    existing.sovereign.usage.add(&acc.sovereign.usage);
+                    existing.sovereign.seconds += acc.sovereign.seconds;
+                    existing.frontier.requests = existing
+                        .frontier
+                        .requests
+                        .saturating_add(acc.frontier.requests);
+                    existing.frontier.usage.add(&acc.frontier.usage);
+                    existing.frontier.seconds += acc.frontier.seconds;
+                    for (k, &v) in &acc.turns_by_phase {
+                        *existing.turns_by_phase.entry(k.clone()).or_insert(0) += v;
+                    }
+                    for (k, &v) in &acc.sovereign_turns_by_phase {
+                        *existing
+                            .sovereign_turns_by_phase
+                            .entry(k.clone())
+                            .or_insert(0) += v;
+                    }
+                    for (k, &v) in &acc.frontier_turns_by_phase {
+                        *existing
+                            .frontier_turns_by_phase
+                            .entry(k.clone())
+                            .or_insert(0) += v;
+                    }
+                    existing.escalations.extend(acc.escalations.iter().cloned());
+                }
+                None => driver.facts.tier_accounting = Some(acc.clone()),
+            }
+        }
+    }
     (stop, finished)
 }
 
@@ -1395,6 +1550,7 @@ mod control_tests {
             retry_refused_answer: 0,
             reasoning: None,
             phase: Some(crate::model::DesignPhase::Routing),
+            phase_label: Some("routing"),
         };
         let (stop, _) = converse(&mut driver, conv);
         assert!(
@@ -1410,6 +1566,183 @@ mod control_tests {
         assert_eq!(backend.seen_max_output.len(), 2);
         assert_eq!(backend.seen_max_output[0], 6_768);
         assert_eq!(backend.seen_max_output[1], 16_384);
+        Ok(())
+    }
+
+    #[test]
+    fn converse_tracks_phase_escalation_headers_and_kv_zero_cache_warnings()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::escalation::EscalationPolicy;
+        use crate::model::{AiPrivacyMode, HarnessHeaders, ModelReply};
+        use crate::usage::Usage;
+        use std::collections::VecDeque;
+
+        struct SpyBackend {
+            replies: VecDeque<ModelReply>,
+            seen_headers: Vec<HarnessHeaders>,
+            current: HarnessHeaders,
+        }
+        impl ModelBackend for SpyBackend {
+            fn label(&self) -> String {
+                "spy".into()
+            }
+            fn set_harness_headers(&mut self, headers: HarnessHeaders) {
+                self.current = headers;
+            }
+            fn send(&mut self, _: &ModelRequest<'_>) -> Result<ModelReply> {
+                self.seen_headers.push(self.current.clone());
+                self.replies
+                    .pop_front()
+                    .ok_or_else(|| Error::Protocol("no more replies".into()))
+            }
+            fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+
+        let shipped = crate::profile::AssistLibrary::load(
+            &sparksmith_io::shipped::ShippedLibrary::locate()?,
+        )?;
+        let profile = ModelProfile::sparksmith_account("");
+        let mut config = RunConfig::new(&shipped, profile, None, None)?;
+        config.ai_mode = Some(AiPrivacyMode::EuHybrid);
+        let mut policy = EscalationPolicy::default();
+        policy
+            .frontier_after_phase_turns
+            .insert("schematic_and_erc".into(), 4);
+        config.escalation = Some(policy);
+
+        let tool_reply = |id: &str| ModelReply {
+            model: "auto".into(),
+            content: vec![Part::ToolCall {
+                id: id.into(),
+                name: "query".into(),
+                input: json!({"name": "project.issues", "params": {"scope": {"kind": "all"}}}),
+                malformed: None,
+                replay: None,
+            }],
+            stop: StopReason::ToolCalls,
+            usage: Usage {
+                input_tokens: 2_000,
+                output_tokens: 60,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            usage_estimated: false,
+            relay_meta: None,
+        };
+        let end_reply = ModelReply {
+            model: "auto".into(),
+            content: vec![Part::text("Done.")],
+            stop: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 2_200,
+                output_tokens: 20,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            usage_estimated: false,
+            relay_meta: None,
+        };
+
+        let mut backend = SpyBackend {
+            replies: VecDeque::from([
+                tool_reply("c1"),
+                tool_reply("c2"),
+                tool_reply("c3"),
+                tool_reply("c4"),
+                end_reply,
+            ]),
+            seen_headers: Vec::new(),
+            current: HarnessHeaders::default(),
+        };
+        let harness = config.harness_for(None, None)?;
+        let system = system_prompt(&config)?;
+        let specs = tool_specs(&config.run_profile);
+        let mut session = sparksmith_automation::Session::default();
+        let mut context = ToolContext {
+            desk: &mut session,
+            grant: Grant::default(),
+            turn: None,
+            legacy: false,
+            facts: Vec::new(),
+            pages: None,
+        };
+        let mut tally = Tally::default();
+        let mut facts = run_facts(&config, &backend);
+        let cancel = AtomicBool::new(false);
+        let mut warnings = Vec::new();
+        let mut on_event = |ev: Event| {
+            if let Event::Warning(w) = ev {
+                warnings.push(w);
+            }
+        };
+        let mut driver = Driver {
+            config: &config,
+            backend: &mut backend,
+            context: &mut context,
+            tally: &mut tally,
+            facts: &mut facts,
+            started: Instant::now(),
+            events: &mut on_event,
+            cancel: &cancel,
+        };
+        let conv = Conversation {
+            harness: &harness,
+            system: &system,
+            specs: &specs,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![Part::text("Build schematic")],
+            }],
+            first_estimate: 2_000,
+            document_tokens: 0,
+            max_requests: Some(5),
+            retry_refused_answer: 0,
+            reasoning: None,
+            phase: Some(crate::model::DesignPhase::Schematic),
+            phase_label: Some("schematic_and_erc"),
+        };
+        let _ = converse(&mut driver, conv);
+
+        // Turns 1..=4 ran sovereign (turn 4 hits both 3rd consecutive multi-turn 0-cache warning
+        // AND the phase turn limit of 4); Turn 5 escalated to frontier!
+        assert_eq!(backend.seen_headers.len(), 5);
+        assert_eq!(backend.seen_headers[0].phase_turn, Some(1));
+        assert_eq!(backend.seen_headers[0].escalate_tier, None);
+        assert_eq!(backend.seen_headers[3].phase_turn, Some(4));
+        assert_eq!(backend.seen_headers[3].escalate_tier, None);
+        assert_eq!(backend.seen_headers[4].phase_turn, Some(5));
+        assert_eq!(
+            backend.seen_headers[4].escalate_tier.as_deref(),
+            Some("frontier")
+        );
+        assert_eq!(
+            backend.seen_headers[4].escalate_reason.as_deref(),
+            Some("phase_turn_limit")
+        );
+
+        let acc = facts
+            .tier_accounting
+            .as_ref()
+            .ok_or("expected tier_accounting")?;
+        assert_eq!(acc.sovereign.requests, 4);
+        assert_eq!(acc.frontier.requests, 1);
+        assert_eq!(acc.escalations.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("Hybrid escalation")),
+            "expected escalation warning: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("KV-cache warning")),
+            "expected zero-cache-hits KV warning on caching-enabled profile: {warnings:?}"
+        );
+        assert!(
+            facts.kv_cache.is_some(),
+            "expected kv_cache summary on RunFacts"
+        );
         Ok(())
     }
 }

@@ -176,7 +176,7 @@ impl Driver<'_> {
             messages: request.messages,
             max_output_tokens: request.max_output_tokens,
             timeout: allowance.duration,
-            reasoning: None,
+            reasoning: request.reasoning,
             phase: request.phase,
             ai_mode: request.ai_mode,
             hub_project: request.hub_project,

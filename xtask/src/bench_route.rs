@@ -30,6 +30,12 @@ struct BoardCase {
     project: Project,
 }
 
+/// Structural sanity guard preventing degenerate/empty boards from counting as
+/// a vacuous `clean_pass` in `route-bench`.
+fn is_non_degenerate_board(project: &Project) -> bool {
+    !project.placements.is_empty() && !project.nets.is_empty()
+}
+
 /// Entry point for `cargo xtask route-dataset`.
 pub fn run_dataset(args: &[String]) -> Result<()> {
     let mut boards: usize = 64;
@@ -533,7 +539,7 @@ fn eval_arm(
                         board_id: case.board_id.clone(),
                         stackup_layers: bare.stackup.layers().len(),
                         difficulty: case.difficulty.clone(),
-                        clean_pass: plan.report.clean_pass,
+                        clean_pass: plan.report.clean_pass && is_non_degenerate_board(&bare),
                         drc_new: plan.report.findings_new.len(),
                         open_connections: plan.report.open_connections,
                         vias: plan.report.total_vias,
@@ -724,7 +730,7 @@ fn eval_neuro_loop_arm(
                         board_id: case.board_id.clone(),
                         stackup_layers: bare.stackup.layers().len(),
                         difficulty: case.difficulty.clone(),
-                        clean_pass: final_rep.clean_pass,
+                        clean_pass: final_rep.clean_pass && is_non_degenerate_board(&bare),
                         drc_new: final_rep.findings_new.len(),
                         open_connections: final_rep.open_connections,
                         vias: final_rep.total_vias,

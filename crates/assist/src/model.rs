@@ -37,7 +37,9 @@ use std::time::Duration;
 
 pub use endpoint::Endpoint;
 pub use keys::{KeySource, Secret};
-pub use profile::{Budget, Capabilities, Connection, ModelProfile, OutputLimits, Provider};
+pub use profile::{
+    Budget, Capabilities, Connection, ModelProfile, OutputLimits, Provider, ThinkingBudget,
+};
 pub use stream::Delta;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +318,13 @@ pub struct HarnessHeaders {
     /// Optional stop reason sent when extended telemetry is opted in
     /// (`converged | user_stop | user_paused | timeout | max_steps | error`).
     pub stop_reason: Option<String>,
+    /// 1-based turn index within the current workflow phase (`X-Sparksmith-Phase-Turn`).
+    pub phase_turn: Option<u32>,
+    /// Requested tier escalation hint (`"frontier"`, `X-Sparksmith-Escalate-Tier`)
+    /// emitted when client-side phase escalation thresholds trip in `eu-hybrid`.
+    pub escalate_tier: Option<String>,
+    /// Machine-readable reason for tier escalation (`X-Sparksmith-Escalate-Reason`).
+    pub escalate_reason: Option<String>,
 }
 
 /// Generate a random RFC 4122 UUIDv4 string for `X-Sparksmith-Run-Id`.

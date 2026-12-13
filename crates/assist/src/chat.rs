@@ -158,6 +158,8 @@ pub struct ChatConfig {
     pub hub_project: Option<String>,
     /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
     pub harness: crate::model::HarnessHeaders,
+    /// Optional phase-aware hybrid escalation policy.
+    pub escalation: Option<crate::escalation::EscalationPolicy>,
     /// Optional parallel subagent runtime (`spawn_agents` + `apply_candidate`).
     pub subagents: Option<std::sync::Arc<crate::subagent::SubagentRuntime>>,
 }
@@ -194,6 +196,7 @@ impl ChatConfig {
             ai_mode: None,
             hub_project: None,
             harness: crate::model::HarnessHeaders::default(),
+            escalation: harness.escalation.clone(),
             subagents: None,
         })
     }
@@ -458,6 +461,17 @@ pub fn turn_controlled(
     // Increment X-Sparksmith-Turn on every inner tool-loop LLM round-trip.
     let mut step_turn = config.harness.turn.unwrap_or(0);
     let mut inspect_dedupe = InspectDedupe::default();
+    let mut kv_tracker = crate::kv_cache::KvCacheTracker::default();
+    let mut prefix_guard = crate::kv_cache::PrefixStabilityGuard::default();
+    let mut escalation_tracker = config.escalation.clone().map(|policy| {
+        let mode = config.ai_mode.unwrap_or(AiPrivacyMode::EuHybrid);
+        let mut tracker = crate::escalation::PhaseEscalationTracker::new(mode, policy);
+        tracker.enter_phase(active_phase.as_header());
+        tracker
+    });
+    let mut last_escalation_reason: Option<String> = None;
+    let mut phase_turn: u32 = 0;
+    let mut tracked_phase = active_phase;
     let end = loop {
         if let Some(ctrl) = control {
             if !ctrl.wait_if_paused(cancel) {
@@ -521,16 +535,50 @@ pub fn turn_controlled(
             }));
         }
         step_turn = step_turn.saturating_add(1);
+        if active_phase != tracked_phase {
+            tracked_phase = active_phase;
+            phase_turn = 0;
+            last_escalation_reason = None;
+            if let Some(ref mut tracker) = escalation_tracker {
+                tracker.enter_phase(active_phase.as_header());
+            }
+        }
+        phase_turn = phase_turn.saturating_add(1);
+        let tier_label = escalation_tracker
+            .as_ref()
+            .map_or("default", |t| t.active_tier().as_str());
+        if let Some(drift) = prefix_guard.check(
+            profile.provider.label(),
+            tier_label,
+            step_turn,
+            &config.system,
+            &config.tools,
+        ) {
+            events(Event::Warning(drift.message));
+        }
         let mut turn_harness = config.harness.clone();
         turn_harness.run_id = Some(effective_run_id.clone());
         turn_harness.turn = Some(step_turn);
+        turn_harness.phase_turn = Some(phase_turn);
+        if let Some(ref tracker) = escalation_tracker
+            && tracker.active_tier() == crate::escalation::Tier::Frontier
+            && tracker.mode() == AiPrivacyMode::EuHybrid
+        {
+            turn_harness.escalate_tier = Some("frontier".to_owned());
+            turn_harness.escalate_reason = last_escalation_reason.clone();
+        }
         backend.set_harness_headers(turn_harness);
         let prompt = estimate(history);
+        let apply_sovereign_cap = profile.provider == crate::model::Provider::OpenAiCompatible
+            || config.ai_mode == Some(AiPrivacyMode::EuSovereign);
+        let per_request_cap = profile
+            .thinking_budget
+            .effective_max_output(profile.output.per_request, apply_sovereign_cap);
         let request = ModelRequest {
             system: &config.system,
             tools: &config.tools,
             messages: history,
-            max_output_tokens: allowance.output_within(profile.output.per_request),
+            max_output_tokens: allowance.output_within(per_request_cap),
             timeout: allowance.duration,
             reasoning: None,
             phase: Some(active_phase.as_header()),
@@ -557,8 +605,21 @@ pub fn turn_controlled(
             break stop.into();
         }
         let n = received.n;
+        let seconds = received.seconds;
         let limit = received.output_limit;
         let reply = received.reply;
+        if let Some(diag) = kv_tracker.record_turn(
+            profile.provider.label(),
+            tier_label,
+            n,
+            &reply.usage,
+            reply.usage_estimated,
+        ) && (profile.capabilities.caching
+            || diag.anomaly != crate::kv_cache::KvCacheAnomaly::ZeroCacheHitsStreak)
+        {
+            events(Event::Warning(diag.message));
+        }
+        let reply_usage = reply.usage;
         if let Some(ctx) = reply
             .relay_meta
             .as_ref()
@@ -625,6 +686,7 @@ pub fn turn_controlled(
             };
         }
         let mut results: Vec<Part> = Vec::with_capacity(calls.len());
+        let mut turn_had_tool_error = false;
         let mut left = calls.len();
         for (call, (id, name, mut input, malformed)) in (0u32..).zip(calls) {
             left -= 1;
@@ -650,6 +712,7 @@ pub fn turn_controlled(
                 continue;
             }
             if let Some(why) = malformed {
+                turn_had_tool_error = true;
                 let text =
                     format!("This call was not run: {why}. Send it again with valid arguments.");
                 events(row(CallState::Refused {
@@ -707,6 +770,9 @@ pub fn turn_controlled(
                 (tools.call(&name, &input), false)
             };
             let ok = answer["ok"] == true;
+            if !ok {
+                turn_had_tool_error = true;
+            }
             if !deduped {
                 inspect_dedupe.observe(&name, &input, ok, &answer["result"], None, None);
             }
@@ -746,6 +812,22 @@ pub fn turn_controlled(
                 }
             }));
             results.push(result(id, text, !ok));
+        }
+        if let Some(ref mut tracker) = escalation_tracker
+            && let Some(ev) = tracker.record_turn(&crate::escalation::TurnObservation {
+                usage: reply_usage,
+                seconds,
+                was_cut_off: cut,
+                had_tool_calls: true,
+                had_tool_error: turn_had_tool_error,
+            })
+        {
+            last_escalation_reason = Some(ev.reason.code().to_owned());
+            events(Event::Warning(format!(
+                "Hybrid escalation -> frontier ({}): {}",
+                ev.phase,
+                ev.reason.describe()
+            )));
         }
         history.push(Message {
             role: Role::User,

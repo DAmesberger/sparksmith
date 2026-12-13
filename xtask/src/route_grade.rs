@@ -11,6 +11,7 @@
 //!     [--save-rerouted <path.sparksmith>]
 //!     [--profile <id>]
 //!     [--strict-exit]
+//!     [--allow-empty]
 //!     [--som]
 //!     [--highlight-net <NET_NAME>]
 //!     [--prior-model <none|auto|DIR>] [--prior-config <prior-tuning.json>]
@@ -78,9 +79,17 @@ struct CliOptions {
     save_rerouted: Option<PathBuf>,
     profile: Option<String>,
     strict_exit: bool,
+    allow_empty: bool,
     som: bool,
     highlight_nets: Vec<String>,
     prior: PriorCli,
+}
+
+/// Structural grading options for [`evaluate_board_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GradeOptions {
+    /// Bypass degenerate/empty-board hard-fail guards (unit fixtures only).
+    pub allow_empty: bool,
 }
 
 /// `--prior-*` flags.
@@ -101,6 +110,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
     let mut save_rerouted: Option<PathBuf> = None;
     let mut profile: Option<String> = None;
     let mut strict_exit = false;
+    let mut allow_empty = false;
     let mut som = false;
     let mut highlight_nets: Vec<String> = Vec::new();
     let mut prior = PriorCli::default();
@@ -184,6 +194,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
             "--strict-exit" => {
                 strict_exit = true;
             }
+            "--allow-empty" => {
+                allow_empty = true;
+            }
             "--som" => {
                 som = true;
             }
@@ -200,7 +213,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
                     "unknown route-grade flag '{other}'; usage: cargo xtask route-grade \
                      <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] \
                      [--reroute] [--save-import PATH] [--save-rerouted PATH] \
-                     [--profile ID] [--strict-exit] [--som] [--highlight-net NET] \
+                     [--profile ID] [--strict-exit] [--allow-empty] [--som] [--highlight-net NET] \
                      [--prior-model none|auto|DIR] [--prior-config PATH] \
                      [--prior-strength F] [--prior-waves 1|2]"
                 )
@@ -232,6 +245,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
         save_rerouted,
         profile,
         strict_exit,
+        allow_empty,
         som,
         highlight_nets,
         prior,
@@ -240,6 +254,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let opts = parse_args(args)?;
+    let grade_opts = GradeOptions {
+        allow_empty: opts.allow_empty,
+    };
     let board_name = opts
         .input
         .file_stem()
@@ -254,7 +271,7 @@ pub fn run(args: &[String]) -> Result<()> {
         save_project_file(save_path, &original_project)?;
     }
 
-    let original_eval = evaluate_board(&original_project, &board_name);
+    let original_eval = evaluate_board_with_options(&original_project, &board_name, grade_opts);
 
     if let Some(ref dir) = opts.out_dir {
         std::fs::create_dir_all(dir)?;
@@ -303,7 +320,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     let rerouted_name = format!("{board_name} [rerouted]");
-    let rerouted_eval = evaluate_board(&rerouted_project, &rerouted_name);
+    let rerouted_eval = evaluate_board_with_options(&rerouted_project, &rerouted_name, grade_opts);
 
     if let Some(ref dir) = opts.out_dir {
         let png_path = dir.join("rerouted-forensic-6panel.png");
@@ -629,7 +646,10 @@ pub struct RouteGradeReport {
     pub copper_layers: usize,
     pub board_width_mm: f64,
     pub board_height_mm: f64,
+    pub board_outline_area_mm2: f64,
     pub components: usize,
+    pub unplaced_instances: usize,
+    pub nets_total: usize,
     pub pads_total: usize,
 
     // Strict DRC & Connectivity
@@ -713,14 +733,39 @@ pub fn grade_project(project: &Project, board_name: &str) -> RouteGradeReport {
     evaluate_board(project, board_name).report
 }
 
+/// Public deterministic evaluator with explicit [`GradeOptions`] for unit tests.
+#[cfg(test)]
+pub fn grade_project_with_options(
+    project: &Project,
+    board_name: &str,
+    options: GradeOptions,
+) -> RouteGradeReport {
+    evaluate_board_with_options(project, board_name, options).report
+}
+
 type SnappedPt = (i64, i64);
 type LayerAdj = BTreeMap<(CopperLayer, SnappedPt), Vec<(SnappedPt, f64)>>;
 type TrackAdj = BTreeMap<SnappedPt, Vec<(SnappedPt, f64, f64)>>;
 
+#[cfg(test)]
 pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
+    evaluate_board_with_options(project, board_name, GradeOptions::default())
+}
+
+pub fn evaluate_board_with_options(
+    project: &Project,
+    board_name: &str,
+    options: GradeOptions,
+) -> EvaluatedBoard {
     let graph = CopperGraph::of(project);
     let pads = graph.pads();
     let layers = project.stackup.layers();
+    let outline_ring = project.board().outer.flatten(0.25);
+    let board_outline_area_mm2 = if outline_ring.len() >= 3 {
+        polygon_area(&outline_ring)
+    } else {
+        0.0
+    };
     let board_bounds = board_outer_bounds(project);
     let board_width_mm = (board_bounds.max[0] - board_bounds.min[0]).max(0.0);
     let board_height_mm = (board_bounds.max[1] - board_bounds.min[1]).max(0.0);
@@ -771,7 +816,7 @@ pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
     let total_multi_pad_nets = multi_pad_nets.len();
     let routed_nets = total_multi_pad_nets.saturating_sub(open_nets);
     let routed_net_pct = if total_multi_pad_nets == 0 {
-        100.0
+        if options.allow_empty { 100.0 } else { 0.0 }
     } else {
         100.0 * (routed_nets as f64) / (total_multi_pad_nets as f64)
     };
@@ -833,8 +878,50 @@ pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
         .collect();
     let weighted_return_path_penalty = round2(return_audit.weighted_return_path_penalty);
 
-    // 10. Hard-fail gate
+    // 10. Hard-fail gate (including structural sanity guards against vacuous PASS)
+    let components = project.placements.len();
+    let unplaced_instances = project
+        .instances
+        .iter()
+        .filter(|inst| project.placement_of(inst.id).is_none())
+        .count();
+    let nets_total = project.nets.len();
+    let computed_fills = project
+        .fills
+        .iter()
+        .filter(|f| f.computed.as_ref().is_some_and(|c| !c.regions.is_empty()))
+        .count();
+
     let mut fail_reasons = Vec::new();
+    if !options.allow_empty {
+        if components == 0 {
+            fail_reasons
+                .push("degenerate/empty board: components=0 (no placed components)".to_owned());
+        }
+        if unplaced_instances > 0 {
+            fail_reasons.push(format!(
+                "degenerate/empty board: unplaced_instances={unplaced_instances} (of {} schematic instances)",
+                project.instances.len()
+            ));
+        }
+        if nets_total == 0 {
+            fail_reasons.push("degenerate/empty board: nets=0".to_owned());
+        } else if total_multi_pad_nets == 0 {
+            fail_reasons.push("degenerate/empty board: multi_pad_nets=0".to_owned());
+        }
+        if !board_outline_area_mm2.is_finite() || board_outline_area_mm2 <= 0.0 {
+            fail_reasons.push("degenerate/empty board: outline_area_mm2=0".to_owned());
+        }
+        if pads.is_empty() {
+            fail_reasons.push("degenerate/empty board: pads_total=0".to_owned());
+        }
+        if segments_total == 0 && vias_total == 0 && computed_fills == 0 {
+            fail_reasons.push(
+                "degenerate/empty board: routed_copper=0 (0 segments, 0 vias, 0 computed fills)"
+                    .to_owned(),
+            );
+        }
+    }
     if drc_errors > 0 {
         fail_reasons.push(format!("drc_errors={drc_errors}"));
     }
@@ -875,7 +962,10 @@ pub fn evaluate_board(project: &Project, board_name: &str) -> EvaluatedBoard {
         copper_layers: layers.len(),
         board_width_mm: round2(board_width_mm),
         board_height_mm: round2(board_height_mm),
-        components: project.placements.len(),
+        board_outline_area_mm2: round2(board_outline_area_mm2),
+        components,
+        unplaced_instances,
+        nets_total,
         pads_total: pads.len(),
         drc_errors,
         drc_error_rows,
@@ -3943,12 +4033,15 @@ fn print_report(r: &RouteGradeReport, import_note: Option<&str>) {
         println!("  VERDICT: FAIL ({})", r.fail_reasons.join(", "));
     }
     println!(
-        "  Board: {:.1}x{:.1} mm | {}L | {} parts | {} pads | {} multi-pad nets",
+        "  Board: {:.1}x{:.1} mm ({:.1} mm²) | {}L | {} parts ({} unplaced) | {} pads | {} nets ({} multi-pad)",
         r.board_width_mm,
         r.board_height_mm,
+        r.board_outline_area_mm2,
         r.copper_layers,
         r.components,
+        r.unplaced_instances,
         r.pads_total,
+        r.nets_total,
         r.total_multi_pad_nets
     );
     println!(
@@ -4915,6 +5008,147 @@ mod tests {
         let spot_path = render_spotlight_nets(&project, &[target_net], dir.path())?;
         let spot_bytes = std::fs::read(&spot_path)?;
         assert_eq!(&spot_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_component_empty_board_fails_instead_of_vacuous_pass() -> Result<()> {
+        let defaults = sparksmith_io::new_project::shipped()?;
+        let empty = Project::new(&defaults.board);
+        let report = grade_project(&empty, "empty-board");
+        assert!(
+            !report.pass,
+            "0-component empty board must FAIL instead of vacuous PASS"
+        );
+        assert_eq!(report.verdict, "FAIL");
+        assert_eq!(report.components, 0);
+        assert_eq!(report.nets_total, 0);
+        assert_eq!(report.pads_total, 0);
+        assert_eq!(report.routed_net_pct, 0.0);
+        assert!(
+            report
+                .fail_reasons
+                .iter()
+                .any(|r| r.contains("degenerate/empty board") && r.contains("components=0")),
+            "expected explicit degenerate/empty board reason, got {:?}",
+            report.fail_reasons
+        );
+        assert!(
+            report.fail_reasons.iter().any(|r| r.contains("nets=0")),
+            "expected nets=0 reason, got {:?}",
+            report.fail_reasons
+        );
+
+        // Explicit --allow-empty override is honored only when explicitly requested.
+        let allowed =
+            grade_project_with_options(&empty, "empty-fixture", GradeOptions { allow_empty: true });
+        assert!(
+            allowed.pass,
+            "expected --allow-empty fixture override to pass when 0 DRC/0 opens: {:?}",
+            allowed.fail_reasons
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schematic_only_unplaced_and_zero_net_and_zero_area_boards_fail() -> Result<()> {
+        // 1. Schematic-only board (instances present, 0 placed components, 0 pads, 0 tracks).
+        let mut schematic_only = make_base_board(StackupKind::TwoLayer)?;
+        schematic_only.placements.clear();
+        schematic_only.tracks.clear();
+        schematic_only.vias.clear();
+        schematic_only.fills.clear();
+        let rep = grade_project(&schematic_only, "schematic-only");
+        assert!(!rep.pass);
+        assert_eq!(rep.components, 0);
+        assert!(rep.unplaced_instances > 0);
+        assert!(
+            rep.fail_reasons.iter().any(|r| r.contains("components=0")),
+            "{:?}",
+            rep.fail_reasons
+        );
+        assert!(
+            rep.fail_reasons
+                .iter()
+                .any(|r| r.contains("unplaced_instances=")),
+            "{:?}",
+            rep.fail_reasons
+        );
+
+        // 2. Zero-net board (placed components exist, but nets were cleared -> 0 nets).
+        let mut zero_net = make_base_board(StackupKind::TwoLayer)?;
+        zero_net.nets.clear();
+        zero_net.tracks.clear();
+        zero_net.vias.clear();
+        zero_net.fills.clear();
+        let rep_no_nets = grade_project(&zero_net, "zero-net");
+        assert!(!rep_no_nets.pass);
+        assert_eq!(rep_no_nets.nets_total, 0);
+        assert!(
+            rep_no_nets
+                .fail_reasons
+                .iter()
+                .any(|r| r.contains("nets=0")),
+            "{:?}",
+            rep_no_nets.fail_reasons
+        );
+
+        // 3. Degenerate zero-area board outline.
+        let mut zero_area = make_base_board(StackupKind::TwoLayer)?;
+        zero_area.board_shape = sparksmith_core::model::BoardShape::Rectangle;
+        zero_area.board_size = [0.0, 0.0];
+        let rep_area = grade_project(&zero_area, "zero-area");
+        assert!(!rep_area.pass);
+        assert_eq!(rep_area.board_outline_area_mm2, 0.0);
+        assert!(
+            rep_area
+                .fail_reasons
+                .iter()
+                .any(|r| r.contains("outline_area_mm2=0")),
+            "{:?}",
+            rep_area.fail_reasons
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn valid_routed_board_passes_with_structural_sanity_guards_enabled() -> Result<()> {
+        let fixture = root()?.join("tests/agent-tasks/two-header/start.sparksmith");
+        let (mut routed, _) = load_board(&fixture, None)?;
+        recompute_stale_fills(&mut routed);
+        let report = grade_project(&routed, "valid-routed-fixture");
+        assert!(report.components > 0);
+        assert_eq!(report.unplaced_instances, 0);
+        assert!(report.nets_total > 0);
+        assert!(report.pads_total > 0);
+        assert!(report.board_outline_area_mm2 > 0.0);
+        assert!(report.segments_total > 0);
+        assert!(
+            report
+                .fail_reasons
+                .iter()
+                .all(|r| !r.contains("degenerate/empty board")),
+            "valid routed board must never trip degenerate/empty guard: {:?}",
+            report.fail_reasons
+        );
+        assert!(
+            report.pass,
+            "expected cleanly routed fixture board to PASS: {:?}",
+            report.fail_reasons
+        );
+        assert_eq!(report.verdict, "PASS");
+        Ok(())
+    }
+
+    #[test]
+    fn allow_empty_cli_flag_parses() -> Result<()> {
+        let args: Vec<String> = ["board.sparksmith", "--allow-empty", "--strict-exit"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let parsed = parse_args(&args)?;
+        assert!(parsed.allow_empty);
+        assert!(parsed.strict_exit);
         Ok(())
     }
 }

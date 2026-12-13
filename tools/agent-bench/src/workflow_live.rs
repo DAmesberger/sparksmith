@@ -12,11 +12,13 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sparksmith_assist::chat::{self, ChatConfig, ChatLibrary, Tools};
 use sparksmith_assist::desk::{Called, Desk, Work};
+use sparksmith_assist::escalation::{EscalationPolicy, TierUsageAccounting};
 use sparksmith_assist::http::Silence;
+use sparksmith_assist::kv_cache::{KvCacheSummary, preflight_kv_cache};
 use sparksmith_assist::model::account::SPARKSMITH_AI_MODEL;
 use sparksmith_assist::model::{
     self, AgentRole, AiPrivacyMode, Budget, Endpoint, HarnessHeaders, KeySource, ModelProfile,
-    Part, new_harness_run_id,
+    Part, ThinkingBudget, new_harness_run_id,
 };
 use sparksmith_assist::profile::AssistLibrary;
 use sparksmith_assist::subagent::{
@@ -73,6 +75,10 @@ struct BoardScoreReport {
     subagent_count: u32,
     subagent_decision_chars: u32,
     sandbox_winner_applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_cache: Option<KvCacheSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier_accounting: Option<TierUsageAccounting>,
     saved_path: String,
 }
 
@@ -370,28 +376,72 @@ impl Desk for SharedSessionDesk {
     }
 }
 
-/// Run `sparksmith-agent-bench workflow-live <BRIEF_FILE> <OUT_DIR> <MODE> [MAX_REQUESTS]`.
+/// Run `sparksmith-agent-bench workflow-live <BRIEF_FILE> <OUT_DIR> <MODE> [MAX_REQUESTS] [FLAGS...]`.
+/// Optional flags:
+/// - `--sovereign-max-output-tokens N`
+/// - `--max-reasoning-tokens N`
+/// - `--frontier-after-phase-turns PHASE=N[,PHASE=N...]`
+/// - `--kv-preflight`
+///
 /// When `MAX_REQUESTS` is omitted or `0`/`unbounded`, runs with NO artificial request,
 /// token, or wall-clock limit (matching the Desktop app's default unbounded behavior).
 pub fn run_workflow_live(args: &[String]) -> Result<()> {
     let [brief_path, out_dir, mode_word, rest @ ..] = args else {
         return Err(
-            "usage: sparksmith-agent-bench workflow-live BRIEF_FILE OUT_DIR MODE [MAX_REQUESTS]"
+            "usage: sparksmith-agent-bench workflow-live BRIEF_FILE OUT_DIR MODE [MAX_REQUESTS] \
+             [--sovereign-max-output-tokens N] [--max-reasoning-tokens N] \
+             [--frontier-after-phase-turns PHASE=N,...] [--kv-preflight]"
                 .into(),
         );
     };
-    let max_requests: Option<u32> = match rest {
-        [] => None,
-        [word]
-            if word == "0"
-                || word.eq_ignore_ascii_case("unbounded")
-                || word.eq_ignore_ascii_case("none") =>
-        {
-            None
+    let mut max_requests: Option<u32> = None;
+    let mut cli_sovereign_max_output: Option<u32> = None;
+    let mut cli_max_reasoning: Option<u32> = None;
+    let mut cli_phase_turns: Option<String> = None;
+    let mut run_kv_preflight = false;
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        match rest[idx].as_str() {
+            "--sovereign-max-output-tokens" => {
+                idx += 1;
+                let v = rest
+                    .get(idx)
+                    .ok_or("--sovereign-max-output-tokens requires a number")?;
+                cli_sovereign_max_output = Some(v.parse()?);
+            }
+            "--max-reasoning-tokens" => {
+                idx += 1;
+                let v = rest
+                    .get(idx)
+                    .ok_or("--max-reasoning-tokens requires a number")?;
+                cli_max_reasoning = Some(v.parse()?);
+            }
+            "--frontier-after-phase-turns" => {
+                idx += 1;
+                let v = rest
+                    .get(idx)
+                    .ok_or("--frontier-after-phase-turns requires PHASE=N,...")?;
+                cli_phase_turns = Some(v.clone());
+            }
+            "--kv-preflight" => {
+                run_kv_preflight = true;
+            }
+            word if idx == 0
+                && (word == "0"
+                    || word.eq_ignore_ascii_case("unbounded")
+                    || word.eq_ignore_ascii_case("none")) =>
+            {
+                max_requests = None;
+            }
+            word if idx == 0 && !word.starts_with('-') => {
+                max_requests = Some(word.parse()?);
+            }
+            other => {
+                return Err(format!("unexpected workflow-live argument {other:?}").into());
+            }
         }
-        [n] => Some(n.parse()?),
-        _ => return Err("unexpected extra arguments to workflow-live".into()),
-    };
+        idx += 1;
+    }
     let ai_mode = parse_ai_mode(mode_word)?;
     let (ai_url, endpoint, token) = relay_env()?;
     let brief = fs::read_to_string(brief_path)?;
@@ -407,11 +457,31 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     let loaded = load_folder(&wf_dir, Source::Shipped)
         .map_err(|e| format!("failed to load build-board workflow: {e}"))?;
 
-    let profile = ModelProfile::sparksmith_account(SPARKSMITH_AI_MODEL);
+    let env_tb = ThinkingBudget::from_env()?;
+    let cli_tb = ThinkingBudget {
+        sovereign_max_output_tokens: cli_sovereign_max_output,
+        max_reasoning_tokens: cli_max_reasoning,
+    };
+    let mut profile = ModelProfile::sparksmith_account(SPARKSMITH_AI_MODEL);
+    profile.thinking_budget = profile
+        .thinking_budget
+        .merge_with(env_tb)
+        .merge_with(cli_tb);
     profile.check()?;
     let run_id = new_harness_run_id();
     let mut run_cfg = RunConfig::new(&assist_lib, profile.clone(), None, None)?;
     run_cfg.ai_mode = Some(ai_mode);
+    let mut escalation = EscalationPolicy::from_env()?;
+    if let Some(spec) = cli_phase_turns.as_deref() {
+        let parsed = EscalationPolicy::parse_phase_turns_spec(spec)?;
+        let mut pol = escalation.unwrap_or_else(EscalationPolicy::hybrid_default);
+        for (phase, limit) in parsed {
+            pol.frontier_after_phase_turns.insert(phase, limit);
+        }
+        pol.check()?;
+        escalation = Some(pol);
+    }
+    run_cfg.escalation = escalation;
     run_cfg.harness = HarnessHeaders {
         run_id: Some(run_id.clone()),
         parent_run_id: None,
@@ -422,6 +492,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
         autonomy: Some("autonomous".to_owned()),
         extended_telemetry: true,
         stop_reason: None,
+        ..HarnessHeaders::default()
     };
     run_cfg.budget = match max_requests {
         Some(n) => Budget {
@@ -432,6 +503,23 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     };
 
     let mut backend = model::connect_with_key(&profile, &endpoint, Some(token.clone()))?;
+    if run_kv_preflight {
+        let preflight = preflight_kv_cache(backend.as_mut())?;
+        append_jsonl(
+            &events_path,
+            &json!({"kind": "kv_preflight", "report": preflight}),
+        );
+        if let Some(ref w) = preflight.warning {
+            eprintln!("[workflow-live] {w}");
+        } else {
+            eprintln!(
+                "[workflow-live] kv-preflight healthy: {:.1}% ({}/{} cached)",
+                preflight.hit_rate_pct,
+                preflight.probe2_cached_tokens,
+                preflight.probe2_prompt_tokens
+            );
+        }
+    }
     let shared_session = Arc::new(Mutex::new(full_session()?));
     let grant = full_grant(&out);
 
@@ -553,6 +641,8 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
         subagent_count: metrics.subagent_count.unwrap_or(0),
         subagent_decision_chars: metrics.subagent_decision_chars.unwrap_or(0),
         sandbox_winner_applied: metrics.sandbox_winner_applied.unwrap_or(false),
+        kv_cache: outcome.facts.kv_cache.clone(),
+        tier_accounting: outcome.facts.tier_accounting.clone(),
         saved_path: saved_path.to_string_lossy().into_owned(),
     };
     let json_text = serde_json::to_string_pretty(&report)?;
@@ -687,6 +777,7 @@ pub fn run_subagent_live(args: &[String]) -> Result<()> {
         autonomy: Some("autonomous".to_owned()),
         extended_telemetry: true,
         stop_reason: None,
+        ..HarnessHeaders::default()
     };
 
     let mut backend = model::connect_with_key(&profile, &endpoint, Some(token.clone()))?;

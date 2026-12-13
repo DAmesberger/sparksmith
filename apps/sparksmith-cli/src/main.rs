@@ -481,6 +481,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "stackup" => stackup::run(rest),
         [command, rest @ ..] if command == "design-body" => design_body::run(rest),
         [command, rest @ ..] if command == "llm-key" => models::key(rest),
+        [command, rest @ ..] if command == "llm-preflight" => models::preflight(rest),
         [command, rest @ ..] if command == "llm-profile" => models::profile(rest),
         [command, rest @ ..] if command == "review-diff" => review_diff::run(rest),
         [command, rest @ ..] if command == "part" => part::run(rest),

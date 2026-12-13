@@ -246,6 +246,10 @@ pub struct EndpointSetting {
     /// at high effort, nothing to an OpenAI-compatible server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<crate::model::reasoning::ReasoningSetting>,
+    /// Optional per-request output & thinking/reasoning token cap for
+    /// sovereign or tier-1 endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<crate::model::ThinkingBudget>,
 }
 
 /// A connection's wait, as a request takes it.
@@ -290,6 +294,9 @@ impl EndpointSetting {
         profile.harness_profile.clone_from(&self.harness_profile);
         if let Some(reasoning) = &self.reasoning {
             profile.reasoning = reasoning.clone();
+        }
+        if let Some(budget) = self.thinking_budget {
+            profile.thinking_budget = budget;
         }
         if let Some(wait) = self.timeout_minutes {
             profile.silence = reply_silence(wait);
@@ -363,6 +370,11 @@ impl EndpointSetting {
                     self.name
                 ));
             }
+        }
+        if let Some(budget) = &self.thinking_budget {
+            budget
+                .check()
+                .map_err(|why| format!("endpoint {}: {why}", self.name))?;
         }
         let Some(c) = &self.capabilities else {
             return match self.provider {

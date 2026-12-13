@@ -443,6 +443,31 @@ fn main() -> Result<()> {
         [command, rest @ ..] if command == "subagent-live" => {
             return workflow_live::run_subagent_live(rest);
         }
+        [command, provider, base_url, model_id, key_var] if command == "kv-preflight" => {
+            let provider = sparksmith_assist::model::Provider::parse(provider)?;
+            let endpoint = sparksmith_assist::model::Endpoint::parse(base_url)?;
+            let key = if key_var == "none" {
+                None
+            } else {
+                sparksmith_assist::model::KeySource::Env(key_var.clone()).resolve(&endpoint)?
+            };
+            let profile = match provider {
+                sparksmith_assist::model::Provider::Anthropic => ModelProfile::anthropic(model_id),
+                sparksmith_assist::model::Provider::OpenAiCompatible => {
+                    ModelProfile::openai_compatible(model_id, 131_072)
+                }
+                sparksmith_assist::model::Provider::SparksmithAccount => {
+                    ModelProfile::sparksmith_account(model_id)
+                }
+            };
+            let mut backend = sparksmith_assist::model::connect_with_key(&profile, &endpoint, key)?;
+            let report = sparksmith_assist::kv_cache::preflight_kv_cache(backend.as_mut())?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if let Some(ref w) = report.warning {
+                eprintln!("{w}");
+            }
+            return Ok(());
+        }
         [command, rest @ ..] if command == "route-guided" => {
             return route_guided::run(rest);
         }

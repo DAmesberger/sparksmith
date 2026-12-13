@@ -104,9 +104,16 @@ impl Operator {
 /// and `AGENT_BENCH_EFFORT` sends that `reasoning_effort` word.
 pub fn openai_arm(base_url: &str, model: &str, key_var: &str, detail: SchemaDetail) -> Result<Arm> {
     let mut profile = ModelProfile::openai_compatible(model, OPENAI_CONTEXT);
+    profile.thinking_budget = sparksmith_assist::model::ThinkingBudget::from_env()?;
     if let Ok(word) = std::env::var("AGENT_BENCH_EFFORT") {
-        profile.reasoning =
-            serde_json::from_value(serde_json::json!({"control": "effort", "default": word}))?;
+        let control =
+            std::env::var("AGENT_BENCH_REASONING_CONTROL").unwrap_or_else(|_| "effort".to_owned());
+        profile.reasoning = match control.trim() {
+            "template-flag" | "template_flag" => serde_json::from_value(
+                serde_json::json!({"control": "template_flag", "default": word}),
+            )?,
+            _ => serde_json::from_value(serde_json::json!({"control": "effort", "default": word}))?,
+        };
         profile.reasoning.check()?;
     }
     profile.check()?;
