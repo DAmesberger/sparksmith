@@ -405,13 +405,15 @@ pub fn representable(project: &Project) -> Result<()> {
             )));
         }
     }
+    let layers = project.stackup.layers();
     if project
         .vias
         .iter()
-        .any(|v| v.span != crate::model::ViaSpan::Through)
+        .any(|v| v.span.layer_indices(&layers).is_none())
     {
         return Err(Error::Unsupported(
-            "fabrication.via_span: the drill files hold through vias only".into(),
+            "fabrication.via_span: a via span references layers not present in the board stackup"
+                .into(),
         ));
     }
     Ok(())

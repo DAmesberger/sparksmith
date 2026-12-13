@@ -13,7 +13,7 @@
 //! rail fiducials, tooling / mouse-bite NPTH drills and V-score lines.
 use super::artwork;
 use super::assembly::{self, PlacementConvention};
-use super::drill::{self, DrillHole, DrillTable, HoleFeature};
+use super::drill::{self, DrillHole, DrillSpanPair, DrillTable, HoleFeature};
 use super::gerber::Seg;
 use super::job;
 use super::panel::{self, ResolvedPanel};
@@ -219,26 +219,87 @@ pub fn build_tree(
         );
     }
 
-    // Plated drills
-    let has_pth = unit_holes.iter().any(|h| h.plated);
-    if has_pth {
-        matrix_layers.push(MatrixLayerSpec::drill(
-            "drill_pth",
-            &first_copper,
-            &last_copper,
-        ));
-        put(
-            "steps/pcb/layers/drill_pth/features",
-            render_drill_layer(project, &unit_holes, true)?,
-        );
-        put(
-            "steps/pcb/layers/drill_pth/tools",
-            render_drill_tools(project, &unit_drill_table, true),
-        );
-        put(
-            "steps/pcb/layers/drill_pth/attrlist",
-            layer_attrlist("Plated,PTH"),
-        );
+    // Plated drills (through-hole + optional per-span blind/buried/microvia layers)
+    if !drill::has_non_through_vias(project) {
+        let has_pth = unit_holes.iter().any(|h| h.plated);
+        if has_pth {
+            matrix_layers.push(MatrixLayerSpec::drill(
+                "drill_pth",
+                &first_copper,
+                &last_copper,
+            ));
+            put(
+                "steps/pcb/layers/drill_pth/features",
+                render_drill_layer(project, &unit_holes, true)?,
+            );
+            put(
+                "steps/pcb/layers/drill_pth/tools",
+                render_drill_tools(project, &unit_drill_table, true),
+            );
+            put(
+                "steps/pcb/layers/drill_pth/attrlist",
+                layer_attrlist("Plated,PTH"),
+            );
+        }
+    } else {
+        let layer_count = copper_layers.len();
+        let spanned = drill::span_holes(project);
+        let mut pth_holes = Vec::new();
+        let mut by_pair: BTreeMap<DrillSpanPair, Vec<DrillHole>> = BTreeMap::new();
+        for item in spanned {
+            if !item.hole.plated {
+                continue;
+            }
+            let pair = DrillSpanPair::of(item.span, &copper_layers).unwrap_or(DrillSpanPair {
+                lo: 0,
+                hi: layer_count.saturating_sub(1),
+                microvia: false,
+            });
+            if pair.is_through(layer_count) {
+                pth_holes.push(item.hole);
+            } else {
+                by_pair.entry(pair).or_default().push(item.hole);
+            }
+        }
+        if !pth_holes.is_empty() {
+            let pth_table = drill::table(&pth_holes);
+            matrix_layers.push(MatrixLayerSpec::drill(
+                "drill_pth",
+                &first_copper,
+                &last_copper,
+            ));
+            put(
+                "steps/pcb/layers/drill_pth/features",
+                render_drill_layer(project, &pth_holes, true)?,
+            );
+            put(
+                "steps/pcb/layers/drill_pth/tools",
+                render_drill_tools(project, &pth_table, true),
+            );
+            put(
+                "steps/pcb/layers/drill_pth/attrlist",
+                layer_attrlist("Plated,PTH"),
+            );
+        }
+        for (pair, pair_holes) in by_pair {
+            let lyr_name = pair.odb_layer_name(layer_count);
+            let start_name = copper_layer_name(project, copper_layers[pair.lo]);
+            let end_name = copper_layer_name(project, copper_layers[pair.hi]);
+            let pair_table = drill::table(&pair_holes);
+            matrix_layers.push(MatrixLayerSpec::drill(&lyr_name, &start_name, &end_name));
+            put(
+                &format!("steps/pcb/layers/{lyr_name}/features"),
+                render_drill_layer(project, &pair_holes, true)?,
+            );
+            put(
+                &format!("steps/pcb/layers/{lyr_name}/tools"),
+                render_drill_tools_for_pair(project, &pair_table, true, pair.microvia),
+            );
+            put(
+                &format!("steps/pcb/layers/{lyr_name}/attrlist"),
+                layer_attrlist(pair.odb_attr(layer_count)),
+            );
+        }
     }
 
     // Non-plated drills (unit or panel tooling/mouse-bite)
@@ -1349,7 +1410,8 @@ fn render_copper_layer(
     }
 
     // 4. Vias
-    for via in &project.vias {
+    let stack = project.stackup.layers();
+    for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         let sym = w.round_sym(via.diameter);
         let net_name = board.net(Some(via.net));
         let fid = w.pad(
@@ -1426,7 +1488,12 @@ fn render_mask_layer(board: &OdbBoard<'_>, side: Layer) -> Result<String> {
     let mut w = FeatureWriter::new();
     let e = board.mask_expansion;
 
-    for via in project.vias.iter().filter(|v| !v.tented) {
+    let stack = project.stackup.layers();
+    for via in project
+        .vias
+        .iter()
+        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+    {
         let sym = w.round_sym(via.mask_opening(e));
         w.pad(via.position, sym, 0, &[]);
     }
@@ -1718,8 +1785,18 @@ fn render_drill_layer(project: &Project, holes: &[DrillHole], plated: bool) -> R
 }
 
 fn render_drill_tools(project: &Project, table: &DrillTable, plated: bool) -> String {
+    render_drill_tools_for_pair(project, table, plated, false)
+}
+
+fn render_drill_tools_for_pair(
+    project: &Project,
+    table: &DrillTable,
+    plated: bool,
+    laser: bool,
+) -> String {
     let drill_files = project.rules.profile.as_ref().map(|p| &p.drill_files);
     let file_size = |d: f64| drill_files.map_or(d, |f| f.file_size(d, plated));
+    let type2 = if laser { "LASER" } else { "STANDARD" };
     let mut s = String::from("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n");
     for tool in table.tools.iter().filter(|t| t.plated == plated) {
         let finish_um = tool.diameter * 1000.0;
@@ -1735,7 +1812,7 @@ fn render_drill_tools(project: &Project, table: &DrillTable, plated: bool) -> St
         let _ = writeln!(s, "\nTOOLS {{");
         let _ = writeln!(s, "    NUM={}", tool.number);
         let _ = writeln!(s, "    TYPE={ttype}");
-        let _ = writeln!(s, "    TYPE2=STANDARD");
+        let _ = writeln!(s, "    TYPE2={type2}");
         let _ = writeln!(s, "    MIN_TOL=0");
         let _ = writeln!(s, "    MAX_TOL=0");
         let _ = writeln!(s, "    BIT=");

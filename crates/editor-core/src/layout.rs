@@ -1311,7 +1311,11 @@ pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result
         if !nets.contains(&request.net) {
             return Err(Error::NotFound("unknown electrical net".into()));
         }
-        added_vias.push(via::insert(project, request)?);
+        let id = via::insert(project, request)?;
+        if let Some(v) = project.via(id) {
+            via::check_span(project, v)?;
+        }
+        added_vias.push(id);
     }
     for (net, before) in vias_before {
         via_class::check_vias(project, net, before)?;

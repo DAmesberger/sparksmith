@@ -497,7 +497,8 @@ fn copper_mixed_panel(
             w.object(&[("N", board.net(Some(track.net)))]);
             w.stroke(d, st.apply(track.start), &[Seg::Line(st.apply(track.end))])?;
         }
-        for via in &project.vias {
+        let stack = project.stackup.layers();
+        for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
             let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
             w.object(&[("N", board.net(Some(via.net)))]);
             w.flash(d, st.apply(via.position))?;
@@ -574,7 +575,12 @@ fn mask_mixed_panel(
         let project = board.project;
         let e = board.mask_expansion;
         let st = &slot.transform;
-        for via in project.vias.iter().filter(|v| !v.tented) {
+        let stack = project.stackup.layers();
+        for via in project
+            .vias
+            .iter()
+            .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+        {
             let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
             w.flash(d, st.apply(via.position))?;
         }
@@ -832,7 +838,8 @@ fn copper_panel(
             w.object(&[("N", board.net(Some(track.net)))]);
             w.stroke(d, st.apply(track.start), &[Seg::Line(st.apply(track.end))])?;
         }
-        for via in &project.vias {
+        let stack = project.stackup.layers();
+        for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
             let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
             w.object(&[("N", board.net(Some(via.net)))]);
             w.flash(d, st.apply(via.position))?;
@@ -907,7 +914,12 @@ fn mask_panel(
     let e = board.mask_expansion;
     for slot in &resolved.slots {
         let st = &slot.transform;
-        for via in project.vias.iter().filter(|v| !v.tented) {
+        let stack = project.stackup.layers();
+        for via in project
+            .vias
+            .iter()
+            .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+        {
             let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
             w.flash(d, st.apply(via.position))?;
         }
@@ -1214,7 +1226,8 @@ fn copper(board: &Board<'_>, layer: CopperLayer, attributes: &[(&str, String)]) 
         w.object(&[("N", board.net(Some(track.net)))]);
         w.stroke(d, track.start, &[Seg::Line(track.end)])?;
     }
-    for via in &project.vias {
+    let stack = project.stackup.layers();
+    for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
         w.object(&[("N", board.net(Some(via.net)))]);
         w.flash(d, via.position)?;
@@ -1268,7 +1281,12 @@ fn mask(board: &Board<'_>, side: Layer, attributes: &[(&str, String)]) -> Result
     let project = board.project;
     let mut w = Writer::new(attributes);
     let e = board.mask_expansion;
-    for via in project.vias.iter().filter(|v| !v.tented) {
+    let stack = project.stackup.layers();
+    for via in project
+        .vias
+        .iter()
+        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+    {
         let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
         w.flash(d, via.position)?;
     }

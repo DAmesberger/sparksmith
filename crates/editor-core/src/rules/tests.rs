@@ -35,6 +35,14 @@ fn every_key_round_trips_through_get_set_and_its_name() -> Result<()> {
         key.set(&mut base, RuleValue::Length(mm))?;
         assert!(key.is_set(&base));
     }
+    // Optional HDI rules start unset and round-trip once set.
+    assert!(!RuleKey::MicroviaDrillMin.is_set(&base));
+    RuleKey::AllowBlindBuriedVias.set(&mut base, RuleValue::Flag(true))?;
+    RuleKey::AllowMicrovias.set(&mut base, RuleValue::Flag(true))?;
+    RuleKey::MicroviaDrillMin.set(&mut base, RuleValue::Length(0.1))?;
+    RuleKey::MicroviaDiameterMin.set(&mut base, RuleValue::Length(0.2))?;
+    RuleKey::MicroviaMaxStackedLevels.set(&mut base, RuleValue::Count(2))?;
+    RuleKey::ViaMaxAspectRatio.set(&mut base, RuleValue::Ratio(Some(1.0)))?;
     for key in RuleKey::all() {
         let mut rules = base.clone();
         key.set(&mut rules, key.get(&base))?;
@@ -45,11 +53,11 @@ fn every_key_round_trips_through_get_set_and_its_name() -> Result<()> {
     // appended silkscreen-edge and land keys, the 2 etch-hazard keys, the
     // board outline fit, the legend stroke share and the pair gap
     // tolerance's minimum and share, the NPTH pad annular ring and the
-    // round-pad spoke angle, the two fiducial rules and the two filled via
-    // hole sizes.
+    // round-pad spoke angle, the two fiducial rules, the two filled via
+    // hole sizes and the 6 HDI via rules.
     assert_eq!(
         RuleKey::all().len(),
-        2 + 36 + 25 + 5 + 2 + 1 + 3 + 1 + 1 + 2 + 2
+        2 + 36 + 25 + 5 + 2 + 1 + 3 + 1 + 1 + 2 + 2 + 6
     );
     let names: std::collections::BTreeSet<_> = RuleKey::all().iter().map(|k| k.name()).collect();
     assert_eq!(names.len(), RuleKey::all().len(), "names are unique");

@@ -36,18 +36,68 @@ pub(super) fn check(r: &mut Reading<'_, '_>) -> Fallible<()> {
     }
     let project = r.project;
     let holes = oracle::holes(project)?;
+    let stack = project.stackup.layers();
     let layers = project.stackup.copper.len();
     let allowance = project.rules.profile.as_ref().map(|p| &p.drill_files);
-    for (plated, suffix, function) in [
-        (true, "plated.drl", format!("Plated,1,{layers},PTH")),
-        (
+    let has_non_through = crate::fabrication::drill::has_non_through_vias(project);
+    let mut specs: Vec<(bool, String, String, Vec<&DesignHole>)> = Vec::new();
+    if !has_non_through {
+        specs.push((
+            true,
+            "plated.drl".into(),
+            format!("Plated,1,{layers},PTH"),
+            holes.iter().filter(|h| h.plated).collect(),
+        ));
+        specs.push((
             false,
-            "non-plated.drl",
+            "non-plated.drl".into(),
             format!("NonPlated,1,{layers},NPTH"),
-        ),
-    ] {
-        let name = r.name(suffix);
-        let design: Vec<&DesignHole> = holes.iter().filter(|h| h.plated == plated).collect();
+            holes.iter().filter(|h| !h.plated).collect(),
+        ));
+    } else {
+        use crate::fabrication::drill::DrillSpanPair;
+        let mut pth = Vec::new();
+        let mut npth = Vec::new();
+        let mut by_pair: BTreeMap<DrillSpanPair, Vec<&DesignHole>> = BTreeMap::new();
+        for h in &holes {
+            if !h.plated {
+                npth.push(h);
+                continue;
+            }
+            let pair = DrillSpanPair::of(h.span, &stack).unwrap_or(DrillSpanPair {
+                lo: 0,
+                hi: layers.saturating_sub(1),
+                microvia: false,
+            });
+            if pair.is_through(layers) {
+                pth.push(h);
+            } else {
+                by_pair.entry(pair).or_default().push(h);
+            }
+        }
+        specs.push((
+            true,
+            "PTH.drl".into(),
+            format!("Plated,1,{layers},PTH"),
+            pth,
+        ));
+        specs.push((
+            false,
+            "NPTH.drl".into(),
+            format!("NonPlated,1,{layers},NPTH"),
+            npth,
+        ));
+        for (pair, pair_holes) in by_pair {
+            specs.push((
+                true,
+                format!("{}.drl", pair.excellon_suffix(layers)),
+                pair.x2_function(true, layers),
+                pair_holes,
+            ));
+        }
+    }
+    for (plated, suffix, function, design) in specs {
+        let name = r.name(&suffix);
         if design.is_empty() && !r.files.contains_key(name.as_str()) {
             continue;
         }
@@ -326,6 +376,10 @@ fn table(r: &mut Reading<'_, '_>, holes: &[DesignHole]) -> BTreeMap<Tool, String
 
 /// The table's tool numbers are the drill files' own.
 fn tools(r: &mut Reading<'_, '_>, name: &str, numbers: &[(u32, Tool)]) {
+    if crate::fabrication::drill::has_non_through_vias(r.project) {
+        // Multi-span drill files number tools independently per drill pair.
+        return;
+    }
     let allowance = r
         .project
         .rules

@@ -765,6 +765,21 @@
     }
   },
   {
+    "id": "finding/board.microvia_stack",
+    "title": "Stacked microvias exceed limit",
+    "summary": "Stacked microvias exceed limit",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Stacked microvias exceed limit",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/board.npth_annular_ring",
     "title": "Thin copper round unplated holes",
     "summary": "Thin copper round unplated holes",
@@ -1269,6 +1284,21 @@
       "severity": "warning",
       "blocks": null,
       "group": "Open vias under solder paste",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/board.via_span",
+    "title": "Invalid or disallowed via spans",
+    "summary": "Invalid or disallowed via spans",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Invalid or disallowed via spans",
       "fix": "",
       "fixed_by": [],
       "checks": null

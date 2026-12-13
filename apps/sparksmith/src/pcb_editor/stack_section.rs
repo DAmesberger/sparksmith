@@ -5,7 +5,7 @@
 //! barrels.
 use crate::kit;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use sparksmith_core::{CopperLayer, DielectricKind, Project, Stackup, ViaFill, ViaSpan};
+use sparksmith_core::{CopperLayer, DielectricKind, Project, Stackup, ViaFill};
 use sparksmith_ui::theme::Tokens;
 
 /// What a band of the section is.
@@ -74,18 +74,13 @@ pub(super) fn bands(stackup: &Stackup) -> Vec<Band> {
 /// The board's vias as barrels: one for each span and fill in use.
 pub(super) fn barrels(project: &Project) -> Vec<Barrel> {
     let stackup = &project.stackup;
-    let last = stackup.copper.len().saturating_sub(1);
+    let layers = stackup.layers();
     let mut out: Vec<(Barrel, usize)> = Vec::new();
     for via in &project.vias {
-        let ends = match via.span {
-            ViaSpan::Through => Some((0, last)),
-            ViaSpan::Between { from, to } => stackup.index(from).zip(stackup.index(to)),
-        };
-        let Some((a, b)) = ends else {
+        let Some((first, end)) = via.span.layer_indices(&layers) else {
             continue;
         };
         let capped = via.fill == ViaFill::Capped;
-        let (first, end) = (a.min(b), a.max(b));
         match out
             .iter_mut()
             .find(|(d, _)| (d.first, d.last, d.capped) == (first, end, capped))

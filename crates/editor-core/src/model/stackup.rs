@@ -829,6 +829,33 @@ impl Stackup {
                 .sum::<f64>()
     }
 
+    /// Physical drilled depth in mm for `span`: the full finished board
+    /// thickness for through vias, the single dielectric thickness for
+    /// adjacent-layer laser microvias, and the outer-face span between the
+    /// endpoint foils for blind and buried vias.
+    pub fn span_thickness_mm(&self, span: super::ViaSpan) -> Option<f64> {
+        let layers = self.layers();
+        match span {
+            super::ViaSpan::Through => Some(self.thickness_mm()),
+            super::ViaSpan::Microvia { .. } => {
+                let (lo, hi) = span.layer_indices(&layers)?;
+                if hi == lo + 1 {
+                    self.dielectrics.get(lo).map(|d| d.thickness_mm)
+                } else {
+                    let (a_lo, a_hi) = self.copper_span(layers[lo])?;
+                    let (b_lo, b_hi) = self.copper_span(layers[hi])?;
+                    Some((a_hi.max(b_hi) - a_lo.min(b_lo)).max(0.0))
+                }
+            }
+            other => {
+                let (lo, hi) = other.layer_indices(&layers)?;
+                let (a_lo, a_hi) = self.copper_span(layers[lo])?;
+                let (b_lo, b_hi) = self.copper_span(layers[hi])?;
+                Some((a_hi.max(b_hi) - a_lo.min(b_lo)).max(0.0))
+            }
+        }
+    }
+
     /// The z of the bottom face of `dielectrics[index]`: every dielectric
     /// below it and every inner foil between them, with z = 0 at the bottom
     /// face of the lowest dielectric.

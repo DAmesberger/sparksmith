@@ -83,7 +83,7 @@ impl PcbEditor {
                     let layers = project.stackup.layers();
                     format!("Through, {} layers", layers.len())
                 }
-                ViaSpan::Between { from, to } => format!("{} to {}", from.name(), to.name()),
+                other => other.label(),
             };
             kit::value_row(ui, "Span", &span);
             let mut fill = via.fill;

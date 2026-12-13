@@ -1,8 +1,8 @@
 ---
 {
   "covers": {
-    "entry/layout.route_preview": "892f04d3b3e05b4d",
-    "entry/layout.route_step": "892f04d3b3e05b4d"
+    "entry/layout.route_preview": "aac1ef1806401fe7",
+    "entry/layout.route_step": "aac1ef1806401fe7"
   },
   "id": "guide/routing",
   "keywords": [

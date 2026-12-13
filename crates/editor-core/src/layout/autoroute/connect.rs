@@ -135,6 +135,85 @@ pub(crate) fn signal_routing_layers(
     if kept.is_empty() { layers } else { kept }
 }
 
+/// Choose the tightest legal single-via [`ViaSpan`] (and drill/pad size) for a
+/// layer transition between `from_layer` and `to_layer` on `project`.
+///
+/// On `< 4`-layer boards or boards with HDI rules disabled, returns
+/// `ViaSpan::Through` with `(drill, diameter)` unchanged. On `>= 4`-layer HDI
+/// boards, selects a single adjacent `Microvia` or a `Blind`/`Buried` span so
+/// non-spanned layers stay completely clear for other nets.
+fn select_hdi_via_span(
+    project: &Project,
+    from_layer: CopperLayer,
+    to_layer: CopperLayer,
+    drill: f64,
+    diameter: f64,
+) -> (ViaSpan, f64, f64) {
+    let stack = project.stackup.layers();
+    let n = stack.len();
+    let hdi = project.rules.effective().hdi;
+    if n < 4 || (!hdi.allow_microvias && !hdi.allow_blind_buried_vias) {
+        return (ViaSpan::Through, drill, diameter);
+    }
+    let (Some(ia), Some(ib)) = (
+        stack.iter().position(|&l| l == from_layer),
+        stack.iter().position(|&l| l == to_layer),
+    ) else {
+        return (ViaSpan::Through, drill, diameter);
+    };
+    if ia == ib {
+        return (ViaSpan::Through, drill, diameter);
+    }
+    let (lo, hi) = (ia.min(ib), ia.max(ib));
+    let last = n - 1;
+    if hdi.allow_microvias && hi == lo + 1 {
+        let holes = project.rules.effective().holes;
+        let mv_drill = hdi
+            .microvia_drill_min
+            .filter(|&d| d > 0.0)
+            .unwrap_or(holes.drill_min)
+            .min(drill)
+            .max(0.05);
+        let mv_diam = hdi
+            .microvia_diameter_min
+            .filter(|&d| d > mv_drill)
+            .unwrap_or(mv_drill + 2.0 * holes.via_annular_ring_min)
+            .min(diameter)
+            .max(mv_drill + 0.04);
+        return (
+            ViaSpan::Microvia {
+                start_layer: stack[lo],
+                end_layer: stack[hi],
+            },
+            mv_drill,
+            mv_diam,
+        );
+    }
+    if hdi.allow_blind_buried_vias {
+        if (lo == 0) ^ (hi == last) {
+            return (
+                ViaSpan::Blind {
+                    start_layer: stack[lo],
+                    end_layer: stack[hi],
+                },
+                drill,
+                diameter,
+            );
+        }
+        if lo > 0 && hi < last {
+            return (
+                ViaSpan::Buried {
+                    start_layer: stack[lo],
+                    end_layer: stack[hi],
+                },
+                drill,
+                diameter,
+            );
+        }
+    }
+    (ViaSpan::Through, drill, diameter)
+}
+
 /// Inner copper layers that act as reference planes for signals of
 /// `own_nets`: inner layers marked `plane` in the stackup, or carrying a plane
 /// fill of another net. Inner layers where one of `own_nets` owns a plane fill
@@ -1212,12 +1291,14 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
                 ) {
                     continue;
                 }
+                let (via_span, via_drill, via_diam) =
+                    select_hdi_via_span(work, pad_layer, target_plane, drill, diameter);
                 let via_req = ViaRequest {
                     net,
                     position: cand,
-                    drill,
-                    diameter,
-                    span: ViaSpan::Through,
+                    drill: via_drill,
+                    diameter: via_diam,
+                    span: via_span,
                     tented,
                     fill: ViaFill::None,
                 };
@@ -3502,13 +3583,15 @@ fn step_layer_change(
         &[mode]
     };
 
+    let (via_span, via_drill, via_diam) =
+        select_hdi_via_span(cand, from_layer, to_layer, drill, diameter);
     for &vpos in &viable {
         let via_req = ViaRequest {
             net,
             position: vpos,
-            drill,
-            diameter,
-            span: ViaSpan::Through,
+            drill: via_drill,
+            diameter: via_diam,
+            span: via_span,
             tented,
             fill: ViaFill::None,
         };
@@ -4350,12 +4433,14 @@ fn try_duplicate_pad_via_bridge(
                     if via_hits_open_paste_pad(&after_stub, v1, drill, diameter, ViaFill::None) {
                         continue;
                     }
+                    let (via1_span, via1_drill, via1_diam) =
+                        select_hdi_via_span(&after_stub, pad_layer, alt_layer, drill, diameter);
                     let via1_req = ViaRequest {
                         net,
                         position: v1,
-                        drill,
-                        diameter,
-                        span: ViaSpan::Through,
+                        drill: via1_drill,
+                        diameter: via1_diam,
+                        span: via1_span,
                         tented,
                         fill: ViaFill::None,
                     };
@@ -4421,12 +4506,14 @@ fn try_duplicate_pad_via_bridge(
                         {
                             continue;
                         }
+                        let (via2_span, via2_drill, via2_diam) =
+                            select_hdi_via_span(&after_v1, alt_layer, pad_layer, drill, diameter);
                         let via2_req = ViaRequest {
                             net,
                             position: v2,
-                            drill,
-                            diameter,
-                            span: ViaSpan::Through,
+                            drill: via2_drill,
+                            diameter: via2_diam,
+                            span: via2_span,
                             tented,
                             fill: ViaFill::None,
                         };
@@ -7644,15 +7731,6 @@ fn try_fine_pitch_escape(
             if max_vias > 0
                 && !via_hits_open_paste_pad(&trial, esc_pt, via_drill, via_diameter, ViaFill::None)
             {
-                let via_req = ViaRequest {
-                    net,
-                    position: esc_pt,
-                    drill: via_drill,
-                    diameter: via_diameter,
-                    span: ViaSpan::Through,
-                    tented,
-                    fill: ViaFill::None,
-                };
                 let mut alt_candidates: Vec<CopperLayer> = allowed_layers
                     .iter()
                     .copied()
@@ -7660,6 +7738,17 @@ fn try_fine_pitch_escape(
                     .collect();
                 alt_candidates.sort_by_key(|l| params.plane_layers.contains(l));
                 if let Some(&alt_layer) = alt_candidates.first() {
+                    let (vspan, vdrill, vdiam) =
+                        select_hdi_via_span(&trial, pad_layer, alt_layer, via_drill, via_diameter);
+                    let via_req = ViaRequest {
+                        net,
+                        position: esc_pt,
+                        drill: vdrill,
+                        diameter: vdiam,
+                        span: vspan,
+                        tented,
+                        fill: ViaFill::None,
+                    };
                     let mut with_via = trial.clone();
                     let via_edit = layout::RouteEditSet {
                         vias: vec![via_req],

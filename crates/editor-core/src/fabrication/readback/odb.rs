@@ -250,9 +250,50 @@ fn check_unit_mask_paste_silk(r: &mut Reading<'_, '_>, name: &str, pcb: &OdbStep
 fn check_unit_drills(r: &mut Reading<'_, '_>, name: &str, pcb: &OdbStep) -> Fallible<()> {
     let holes = oracle::holes(r.project)?;
     let allowance = r.project.rules.profile.as_ref().map(|p| &p.drill_files);
-    for (plated, lyr_name) in [(true, "drill_pth"), (false, "drill_npth")] {
+    let has_non_through = crate::fabrication::drill::has_non_through_vias(r.project);
+    let stack = r.project.stackup.layers();
+    let layer_count = stack.len();
+    let mut groups: Vec<(bool, String, Vec<&DesignHole>)> = Vec::new();
+    if !has_non_through {
+        groups.push((
+            true,
+            "drill_pth".into(),
+            holes.iter().filter(|h| h.plated).collect(),
+        ));
+        groups.push((
+            false,
+            "drill_npth".into(),
+            holes.iter().filter(|h| !h.plated).collect(),
+        ));
+    } else {
+        use crate::fabrication::drill::DrillSpanPair;
+        let mut pth = Vec::new();
+        let mut npth = Vec::new();
+        let mut by_pair: BTreeMap<DrillSpanPair, Vec<&DesignHole>> = BTreeMap::new();
+        for h in &holes {
+            if !h.plated {
+                npth.push(h);
+                continue;
+            }
+            let pair = DrillSpanPair::of(h.span, &stack).unwrap_or(DrillSpanPair {
+                lo: 0,
+                hi: layer_count.saturating_sub(1),
+                microvia: false,
+            });
+            if pair.is_through(layer_count) {
+                pth.push(h);
+            } else {
+                by_pair.entry(pair).or_default().push(h);
+            }
+        }
+        groups.push((true, "drill_pth".into(), pth));
+        groups.push((false, "drill_npth".into(), npth));
+        for (pair, pair_holes) in by_pair {
+            groups.push((true, pair.odb_layer_name(layer_count), pair_holes));
+        }
+    }
+    for (plated, lyr_name, design) in groups {
         let label = format!("{name}:{lyr_name}");
-        let design: Vec<&DesignHole> = holes.iter().filter(|h| h.plated == plated).collect();
         let wanted: Vec<DrillHit> = design
             .iter()
             .map(|h| DrillHit {
@@ -267,9 +308,9 @@ fn check_unit_drills(r: &mut Reading<'_, '_>, name: &str, pcb: &OdbStep) -> Fall
                 diameter: allowance.map_or(h.width, |a| a.file_size(h.width, plated)),
             })
             .collect();
-        let Some(odb_layer) = pcb.layers.get(lyr_name) else {
+        let Some(odb_layer) = pcb.layers.get(&lyr_name) else {
             if !wanted.is_empty() {
-                r.say(&label, None, "missing drill layer", lyr_name);
+                r.say(&label, None, "missing drill layer", &lyr_name);
             }
             continue;
         };

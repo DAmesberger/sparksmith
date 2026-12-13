@@ -1742,7 +1742,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2e922e92b9ef7774",
+      "schema_digest": "480b8f40d2d607e4",
       "examples": []
     }
   },
@@ -2050,7 +2050,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9cb1b6a3b2c2f966",
+      "schema_digest": "53573de6a3f690ad",
       "examples": []
     }
   },
@@ -2078,7 +2078,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "24a88de168420aef",
+      "schema_digest": "af9be24d9afed123",
       "examples": []
     }
   },
@@ -2106,7 +2106,7 @@
       "module": "layout",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "892f04d3b3e05b4d",
+      "schema_digest": "aac1ef1806401fe7",
       "examples": []
     }
   },
@@ -2148,7 +2148,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "892f04d3b3e05b4d",
+      "schema_digest": "aac1ef1806401fe7",
       "examples": []
     }
   },
@@ -3698,7 +3698,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4590977dabe85273",
+      "schema_digest": "8f8c0b79be3bddae",
       "examples": []
     }
   },
@@ -3740,7 +3740,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "aeccd43f99c0fbaf",
+      "schema_digest": "273c88f23bd72230",
       "examples": []
     }
   },
@@ -4118,7 +4118,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b8aff1e5b651cedb",
+      "schema_digest": "d59ebd492fe5ed19",
       "examples": []
     }
   },
@@ -4132,7 +4132,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dd5310b0346b11a8",
+      "schema_digest": "ff18c141db9b4081",
       "examples": []
     }
   },
@@ -4314,7 +4314,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "aac7152bce54c2b6",
+      "schema_digest": "f1732e6af9b5ee01",
       "examples": []
     }
   },
@@ -4454,7 +4454,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a91577665f80bd08",
+      "schema_digest": "29b47b3a7864dbbe",
       "examples": [
         {
           "entry": "entry/rules.clear_override",
@@ -4608,7 +4608,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a62bac88c8802ef7",
+      "schema_digest": "b41586869ff40a9e",
       "examples": [
         {
           "entry": "entry/rules.set_override",

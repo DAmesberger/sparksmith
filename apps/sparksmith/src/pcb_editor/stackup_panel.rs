@@ -556,7 +556,7 @@ fn carried_layers(project: &Project) -> Vec<CopperLayer> {
         }
     }
     for via in &project.vias {
-        if let sparksmith_core::ViaSpan::Between { from, to } = via.span {
+        if let Some((from, to)) = via.span.endpoints() {
             out.extend([from, to]);
         }
     }
