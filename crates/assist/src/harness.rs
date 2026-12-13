@@ -45,6 +45,12 @@ pub struct HarnessProfile {
     /// default. A plugin's policy method may name its own.
     #[serde(default)]
     pub reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// Optional per-request output & thinking-budget cap for sovereign / tier-1 models.
+    #[serde(default)]
+    pub thinking_budget: Option<crate::model::ThinkingBudget>,
+    /// Optional phase-aware hybrid escalation thresholds.
+    #[serde(default)]
+    pub escalation: Option<crate::escalation::EscalationPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -257,6 +263,12 @@ impl HarnessProfile {
             if !valid {
                 return Err(problem(&format!("{field}: invalid value")));
             }
+        }
+        if let Some(ref tb) = profile.thinking_budget {
+            tb.check().map_err(|why| problem(&why))?;
+        }
+        if let Some(ref esc) = profile.escalation {
+            esc.check().map_err(|why| problem(&why))?;
         }
         Ok(profile)
     }

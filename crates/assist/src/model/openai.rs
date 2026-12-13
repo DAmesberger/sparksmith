@@ -152,6 +152,33 @@ impl<W: Wire> OpenAiBackend<W> {
                 headers.push(("X-Sparksmith-Stop-Reason", stop_reason.to_owned()));
             }
         }
+        if let Some(phase_turn) = self.harness.phase_turn.filter(|&t| t > 0) {
+            headers.push(("X-Sparksmith-Phase-Turn", phase_turn.to_string()));
+        }
+        if let Some(tier) = self
+            .harness
+            .escalate_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Escalate-Tier", tier.to_owned()));
+        }
+        if let Some(reason) = self
+            .harness
+            .escalate_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Escalate-Reason", reason.to_owned()));
+        }
+        if let Some(cap) = self.profile.thinking_budget.sovereign_max_output_tokens {
+            headers.push(("X-Sparksmith-Sovereign-Max-Output-Tokens", cap.to_string()));
+        }
+        if let Some(cap) = self.profile.thinking_budget.max_reasoning_tokens {
+            headers.push(("X-Sparksmith-Max-Reasoning-Tokens", cap.to_string()));
+        }
         headers
     }
 
@@ -313,12 +340,20 @@ pub fn request_body(
     } else {
         "max_tokens"
     };
-    body[field] = json!(request.max_output_tokens);
+    let apply_sovereign_cap = profile.provider == super::Provider::OpenAiCompatible
+        || matches!(request.ai_mode, Some("eu-sovereign"));
+    let max_output = profile
+        .thinking_budget
+        .effective_max_output(request.max_output_tokens, apply_sovereign_cap);
+    body[field] = json!(max_output);
     // The level last, so a custom level's fields win.
     let level = profile.reasoning.level(request.reasoning);
-    profile
-        .reasoning
-        .apply(&mut body, level, profile.capabilities.adaptive_thinking);
+    profile.reasoning.apply_with_budget(
+        &mut body,
+        level,
+        profile.capabilities.adaptive_thinking,
+        profile.thinking_budget.max_reasoning_tokens,
+    );
     Ok(body)
 }
 
@@ -635,9 +670,7 @@ pub fn parse_reply(
     let prompt = usage["prompt_tokens"].as_u64();
     let output = usage["completion_tokens"].as_u64();
     let usage_estimated = prompt.is_none() || output.is_none();
-    let cached = usage["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap_or(0);
+    let cached = crate::kv_cache::parse_cached_tokens(response).tokens();
     let prompt = prompt.unwrap_or_else(|| estimated_tokens(prompt_chars).max(cached));
     let cached = cached.min(prompt);
     let usage = Usage {
@@ -1624,6 +1657,141 @@ mod tests {
                 .any(|(k, _)| k.to_ascii_lowercase().starts_with("x-sparksmith-")),
             "Anthropic BYOK must never receive X-Sparksmith-* headers: {anth_headers:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sovereign_max_output_and_reasoning_budget_map_cleanly_to_wire_payloads() -> Result<()> {
+        use super::super::ThinkingBudget;
+        use super::super::reasoning::{Budgets, Reasoning, ReasoningControl, ReasoningSetting};
+
+        // 1. Direct OpenAI-compatible sovereign endpoint with TemplateFlag caps both
+        //    max_tokens / max_completion_tokens AND chat_template_kwargs.thinking_budget.
+        let mut local = ModelProfile::openai_compatible("local-reasoner", 131_072)
+            .with_thinking_budget(ThinkingBudget {
+                sovereign_max_output_tokens: Some(4_096),
+                max_reasoning_tokens: Some(1_024),
+            });
+        local.reasoning = ReasoningSetting {
+            control: ReasoningControl::TemplateFlag {
+                budget_field: None,
+                budgets: Budgets::default(),
+            },
+            default: Some(Reasoning::Low),
+        };
+        let req = ModelRequest {
+            system: "S",
+            tools: &[],
+            messages: &[],
+            max_output_tokens: 32_000,
+            timeout: None,
+            reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
+        };
+        let body_max_tokens = request_body(&local, &req, false)?;
+        assert_eq!(body_max_tokens["max_tokens"], 4_096);
+        assert_eq!(
+            body_max_tokens["chat_template_kwargs"],
+            json!({"enable_thinking": true, "thinking_budget": 1_024})
+        );
+        let body_completion = request_body(&local, &req, true)?;
+        assert_eq!(body_completion["max_completion_tokens"], 4_096);
+        assert!(body_completion.get("max_tokens").is_none());
+
+        // Custom budget_field takes min(level_budget, max_reasoning_tokens).
+        local.reasoning = ReasoningSetting {
+            control: ReasoningControl::TemplateFlag {
+                budget_field: Some("reasoning_budget".into()),
+                budgets: Budgets {
+                    low: Some(2_048),
+                    medium: Some(512),
+                    high: Some(8_192),
+                },
+            },
+            default: Some(Reasoning::Low),
+        };
+        let capped = request_body(&local, &req, false)?;
+        assert_eq!(capped["chat_template_kwargs"]["reasoning_budget"], 1_024);
+        let mut med_req = req;
+        med_req.reasoning = Some(Reasoning::Medium);
+        let med_body = request_body(&local, &med_req, false)?;
+        assert_eq!(med_body["chat_template_kwargs"]["reasoning_budget"], 512);
+
+        // 2. SparksmithAccount relay caps body in eu-sovereign, keeps frontier uncapped,
+        //    and emits X-Sparksmith-* budget & escalation headers only for SparksmithAccount.
+        let relay = ModelProfile::sparksmith_account("").with_thinking_budget(ThinkingBudget {
+            sovereign_max_output_tokens: Some(3_072),
+            max_reasoning_tokens: Some(1_024),
+        });
+        let mut sov_req = req;
+        sov_req.ai_mode = Some("eu-sovereign");
+        let sov_body = request_body(&relay, &sov_req, false)?;
+        assert_eq!(sov_body["max_tokens"], 3_072);
+        assert_eq!(sov_body["reasoning_effort"], "low");
+
+        let mut front_req = req;
+        front_req.ai_mode = Some("frontier");
+        let front_body = request_body(&relay, &front_req, false)?;
+        assert_eq!(front_body["max_tokens"], 32_000);
+
+        let wire = ScriptedWire::new(vec![reply(json!({"content": "ok"}), "stop")]);
+        let mut backend = OpenAiBackend::new(relay, wire);
+        backend.set_harness_headers(super::super::HarnessHeaders {
+            phase_turn: Some(26),
+            escalate_tier: Some("frontier".into()),
+            escalate_reason: Some("phase_turn_limit".into()),
+            ..super::super::HarnessHeaders::default()
+        });
+        backend.send(&sov_req)?;
+        let (_, headers, _, _) = &backend.wire.posts[0];
+        assert!(headers.contains(&(
+            "X-Sparksmith-Sovereign-Max-Output-Tokens".into(),
+            "3072".into()
+        )));
+        assert!(headers.contains(&("X-Sparksmith-Max-Reasoning-Tokens".into(), "1024".into())));
+        assert!(headers.contains(&("X-Sparksmith-Phase-Turn".into(), "26".into())));
+        assert!(headers.contains(&("X-Sparksmith-Escalate-Tier".into(), "frontier".into())));
+        assert!(headers.contains(&(
+            "X-Sparksmith-Escalate-Reason".into(),
+            "phase_turn_limit".into()
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_reply_extracts_cached_tokens_across_openai_llamacpp_and_sglang_shapes() -> Result<()> {
+        // llama.cpp timings.cache_n
+        let llama = json!({
+            "model": "local-gguf",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 40},
+            "timings": {"cache_n": 4600}
+        });
+        let got = parse(&llama)?;
+        assert_eq!(got.usage.cache_read_tokens, 4600);
+        assert_eq!(got.usage.input_tokens, 400);
+
+        // SGLang / DeepSeek prompt_cache_hit_tokens
+        let sglang = json!({
+            "model": "local-sglang",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3000, "completion_tokens": 30, "prompt_cache_hit_tokens": 2700}
+        });
+        let got = parse(&sglang)?;
+        assert_eq!(got.usage.cache_read_tokens, 2700);
+        assert_eq!(got.usage.input_tokens, 300);
+
+        // Proxy forwarding Anthropic-style cache_read_input_tokens
+        let proxy = json!({
+            "model": "proxy",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2000, "completion_tokens": 20, "cache_read_input_tokens": 1500}
+        });
+        let got = parse(&proxy)?;
+        assert_eq!(got.usage.cache_read_tokens, 1500);
+        assert_eq!(got.usage.input_tokens, 500);
         Ok(())
     }
 }

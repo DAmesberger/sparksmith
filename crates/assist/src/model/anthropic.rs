@@ -159,9 +159,12 @@ pub fn request_body(profile: &ModelProfile, request: &ModelRequest<'_>) -> Value
     }
     // The level last, so a custom level's fields win.
     let level = profile.reasoning.level(request.reasoning);
-    profile
-        .reasoning
-        .apply(&mut body, level, caps.adaptive_thinking);
+    profile.reasoning.apply_with_budget(
+        &mut body,
+        level,
+        caps.adaptive_thinking,
+        profile.thinking_budget.max_reasoning_tokens,
+    );
     body
 }
 
@@ -886,5 +889,18 @@ mod tests {
         });
         assert_eq!(result["content"][1]["source"]["media_type"], "image/png");
         Ok(())
+    }
+
+    #[test]
+    fn non_adaptive_anthropic_applies_max_reasoning_tokens_budget() {
+        let mut p = ModelProfile::anthropic("claude-sonnet-4-5");
+        p.capabilities.adaptive_thinking = false;
+        p.thinking_budget.max_reasoning_tokens = Some(2_048);
+        let body = request_body(&p, &request());
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2_048})
+        );
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
     }
 }

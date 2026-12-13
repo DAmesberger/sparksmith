@@ -295,6 +295,7 @@ fn converse_on(
             retry_refused_answer: 0,
             reasoning: None,
             phase: None,
+            phase_label: None,
         },
     );
     facts.elapsed_seconds = started.elapsed().as_secs_f64();

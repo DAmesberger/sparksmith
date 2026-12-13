@@ -9,11 +9,13 @@
 //! never printed or written, and is refused over plain HTTP to another
 //! computer. `llm-key` stores one in the keychain for one endpoint.
 use super::Result;
+use sparksmith_assist::escalation::EscalationPolicy;
 use sparksmith_assist::http::Silence;
+use sparksmith_assist::kv_cache::preflight_kv_cache;
 use sparksmith_assist::model::profile::ANTHROPIC_BASE_URL;
 use sparksmith_assist::model::{
     self, Budget, Connection, Endpoint, KeySource, ModelBackend, ModelProfile, OutputLimits,
-    Provider, Secret, keys,
+    Provider, Secret, ThinkingBudget, keys,
 };
 use sparksmith_assist::profile as run_profile;
 use sparksmith_assist::settings as ai;
@@ -28,12 +30,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "model flags (design-body, plugin-bench):
-              [--provider anthropic|openai] [--base-url URL] [--model ID] [--key none|keychain|env:NAME]
-              [--context-tokens N] [--max-output-tokens N] [--vision yes|no]
-              [--tools yes|no] [--effort off|low|medium|high]
+              [--provider anthropic|openai|sparksmith] [--base-url URL] [--model ID] [--key none|keychain|env:NAME]
+              [--context-tokens N] [--max-output-tokens N] [--sovereign-max-output-tokens N]
+              [--max-reasoning-tokens N] [--frontier-after-phase-turns PHASE=N[,...]]
+              [--vision yes|no] [--tools yes|no] [--effort off|low|medium|high]
               [--reasoning-control none|effort|template-flag|anthropic] [--request-timeout SECONDS|none]
               [--max-requests N] [--max-tokens N] [--max-seconds N]
               [--profile NAME] [--record FILE.jsonl | --replay FILE.jsonl]
+  llm-preflight [model flags] [--strict]
+                                   run a two-probe KV-cache prefix-hit diagnostic against any endpoint
   llm-key set|delete|status --base-url URL
                                    keep a model API key (read from stdin) in the system keychain,
                                    for that endpoint only
@@ -48,6 +53,9 @@ struct Flags {
     key: Option<String>,
     context: Option<u64>,
     max_output: Option<u32>,
+    sovereign_max_output: Option<u32>,
+    max_reasoning: Option<u32>,
+    frontier_after_phase_turns: Option<String>,
     vision: Option<bool>,
     tools: Option<bool>,
     effort: Option<String>,
@@ -134,6 +142,15 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
             after_cut: after.max(n),
         };
     }
+    let env_tb = ThinkingBudget::from_env()?;
+    let cli_tb = ThinkingBudget {
+        sovereign_max_output_tokens: flags.sovereign_max_output,
+        max_reasoning_tokens: flags.max_reasoning,
+    };
+    profile.thinking_budget = profile
+        .thinking_budget
+        .merge_with(env_tb)
+        .merge_with(cli_tb);
     if let Some(v) = flags.vision {
         profile.capabilities.vision = v;
     }
@@ -199,12 +216,24 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
     let dirs = sparksmith_io::settings::UserDirs::from_env().ok();
     let network = ai::network(dirs.as_ref().map(|d| d.config.as_path()))?;
     profile.count_silence = ai::Network::silence(network.count);
-    let config = RunConfig::new(
+    let mut config = RunConfig::new(
         shipped,
         profile,
         flags.profile.as_deref(),
         user_profiles().as_deref(),
     )?;
+    let mut escalation = EscalationPolicy::from_env()?;
+    if let Some(spec) = flags.frontier_after_phase_turns.as_deref() {
+        let parsed = EscalationPolicy::parse_phase_turns_spec(spec)?;
+        let mut pol = escalation.unwrap_or_else(EscalationPolicy::hybrid_default);
+        for (phase, limit) in parsed {
+            pol.frontier_after_phase_turns.insert(phase, limit);
+        }
+        pol.check()
+            .map_err(|why| format!("--frontier-after-phase-turns: {why}"))?;
+        escalation = Some(pol);
+    }
+    config.escalation = escalation;
     let key = match flags.key {
         Some(text) => key_source(&text)?,
         None => key,
@@ -235,6 +264,9 @@ impl ModelFlags {
             "--key" => flags.key = Some(value),
             "--context-tokens" => flags.context = Some(count(f, &value)?),
             "--max-output-tokens" => flags.max_output = Some(count(f, &value)?),
+            "--sovereign-max-output-tokens" => flags.sovereign_max_output = Some(count(f, &value)?),
+            "--max-reasoning-tokens" => flags.max_reasoning = Some(count(f, &value)?),
+            "--frontier-after-phase-turns" => flags.frontier_after_phase_turns = Some(value),
             "--vision" => flags.vision = Some(yes_no(f, &value)?),
             "--tools" => flags.tools = Some(yes_no(f, &value)?),
             "--effort" => flags.effort = Some(value),
@@ -504,6 +536,37 @@ fn user_profiles() -> Option<PathBuf> {
         .map(|dirs| run_profile::user_folder(&dirs.config))
 }
 
+/// `llm-preflight [model flags] [--strict]`: two-probe KV-cache hit-rate check.
+pub fn preflight(args: &[String]) -> Result<()> {
+    let mut flags = ModelFlags::default();
+    let mut strict = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--strict" {
+            strict = true;
+            continue;
+        }
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("{arg} needs a value\nusage: {CLI} {USAGE}"))?
+            .clone();
+        if !flags.take(arg, value)? {
+            return Err(format!("unknown option {arg}\nusage: {CLI} {USAGE}").into());
+        }
+    }
+    let (config, connection) = flags.configure()?;
+    let (mut backend, _) = connect(&config, &connection)?;
+    let report = preflight_kv_cache(backend.as_mut())?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if let Some(ref warning) = report.warning {
+        eprintln!("{warning}");
+    }
+    if strict && !report.verdict.is_healthy() {
+        return Err(format!("kv-cache preflight failed: {}", report.verdict.label()).into());
+    }
+    Ok(())
+}
+
 /// `llm-profile list | copy NAME`.
 pub fn profile(args: &[String]) -> Result<()> {
     let folder = user_profiles().ok_or("no config folder: set SPARKSMITH_CONFIG_DIR or HOME")?;
@@ -701,8 +764,35 @@ mod tests {
             "--key secret",
             "--effort extreme",
             "--provider openai --base-url ftp://x --model m --context-tokens 1",
+            "--frontier-after-phase-turns schematic=0",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn sovereign_budget_and_phase_escalation_flags_configure_run_config() -> Result<()> {
+        let (config, _) = parse(
+            "--provider openai --base-url http://localhost:11434/v1 --model local-m \
+             --context-tokens 65536 --sovereign-max-output-tokens 4096 \
+             --max-reasoning-tokens 1024 \
+             --frontier-after-phase-turns schematic_and_erc=25,placement=20,routing=35",
+        )?;
+        assert_eq!(
+            config.profile.thinking_budget.sovereign_max_output_tokens,
+            Some(4096)
+        );
+        assert_eq!(
+            config.profile.thinking_budget.max_reasoning_tokens,
+            Some(1024)
+        );
+        let esc = config
+            .escalation
+            .as_ref()
+            .ok_or("expected escalation policy")?;
+        assert_eq!(esc.threshold_for_phase("schematic_and_erc"), Some(25));
+        assert_eq!(esc.threshold_for_phase("placement"), Some(20));
+        assert_eq!(esc.threshold_for_phase("routing"), Some(35));
+        Ok(())
     }
 }

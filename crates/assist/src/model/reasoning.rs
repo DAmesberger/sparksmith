@@ -167,6 +167,20 @@ impl ReasoningSetting {
     /// control sends it; `adaptive`: the model takes adaptive thinking. The
     /// fields set, for the record.
     pub fn apply(&self, body: &mut Value, level: Option<Reasoning>, adaptive: bool) -> Value {
+        self.apply_with_budget(body, level, adaptive, None)
+    }
+
+    /// Like [`Self::apply`], also applying an optional generic per-request
+    /// `max_reasoning_tokens` cap where the server's control supports a token
+    /// budget (`TemplateFlag` via `chat_template_kwargs`, non-adaptive
+    /// `Anthropic` via `thinking.budget_tokens`).
+    pub fn apply_with_budget(
+        &self,
+        body: &mut Value,
+        level: Option<Reasoning>,
+        adaptive: bool,
+        max_reasoning_tokens: Option<u32>,
+    ) -> Value {
         let Some(level) = level else {
             return Value::Object(Map::new());
         };
@@ -189,8 +203,21 @@ impl ReasoningSetting {
                     "enable_thinking".into(),
                     Value::from(level != Reasoning::Off),
                 );
-                if let (Some(field), Some(n)) = (budget_field, budgets.of(level)) {
-                    kwargs.insert(field.clone(), Value::from(n));
+                if level != Reasoning::Off {
+                    let level_budget = budgets.of(level);
+                    let effective_budget = match (level_budget, max_reasoning_tokens) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(n) = effective_budget {
+                        let field = budget_field
+                            .as_deref()
+                            .unwrap_or("thinking_budget")
+                            .to_owned();
+                        kwargs.insert(field, Value::from(n));
+                    }
                 }
                 sent.insert("chat_template_kwargs".into(), Value::Object(kwargs));
             }
@@ -198,6 +225,11 @@ impl ReasoningSetting {
                 if level != Reasoning::Off {
                     if adaptive {
                         sent.insert("thinking".into(), serde_json::json!({"type": "adaptive"}));
+                    } else if let Some(budget) = max_reasoning_tokens {
+                        sent.insert(
+                            "thinking".into(),
+                            serde_json::json!({"type": "enabled", "budget_tokens": budget}),
+                        );
                     }
                     sent.insert(
                         "output_config".into(),

@@ -18,6 +18,7 @@ fn local(name: &str) -> EndpointSetting {
             output_tokens: None,
         }),
         reasoning: None,
+        thinking_budget: None,
     }
 }
 

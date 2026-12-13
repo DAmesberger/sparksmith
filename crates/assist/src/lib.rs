@@ -36,6 +36,7 @@ pub mod desk;
 pub mod documents;
 pub mod e2ee;
 pub mod engine;
+pub mod escalation;
 pub mod feedback;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
@@ -44,6 +45,7 @@ pub mod harness;
 pub mod http;
 pub mod hub_org;
 pub mod hub_review;
+pub mod kv_cache;
 pub mod legacy;
 pub mod model;
 pub mod pins;

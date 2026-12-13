@@ -463,6 +463,7 @@ impl AppHost<'_> {
                         &self.bundle.loaded.workflow.id,
                         ask.prompt,
                     )),
+                    phase_label: Some(ask.prompt),
                 },
             );
             self.document_facts = std::mem::take(&mut context.facts);

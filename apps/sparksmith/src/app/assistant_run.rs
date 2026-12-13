@@ -273,6 +273,7 @@ impl App {
                     ),
                     extended_telemetry,
                     stop_reason: None,
+                    ..sparksmith_assist::model::HarnessHeaders::default()
                 };
                 Ok((grant, config, guided))
             })

@@ -5,10 +5,20 @@ use super::wire::AuthStyle;
 use super::{Endpoint, KeySource};
 use crate::http::Silence;
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Endpoint of the Messages API.
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+/// Sensible default per-request output cap for sovereign / tier-1 models when
+/// bounded thinking is enabled (large enough for multi-op tool batches while
+/// preventing multi-thousand-token chain-of-thought runaway).
+pub const DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS: u32 = 4_096;
+/// Environment variable overriding `ThinkingBudget::sovereign_max_output_tokens`.
+pub const SOVEREIGN_MAX_OUTPUT_TOKENS_ENV: &str = "SPARKSMITH_SOVEREIGN_MAX_OUTPUT_TOKENS";
+/// Environment variable overriding `ThinkingBudget::max_reasoning_tokens`.
+pub const MAX_REASONING_TOKENS_ENV: &str = "SPARKSMITH_MAX_REASONING_TOKENS";
 
 /// Which wire format an endpoint speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +103,113 @@ impl OutputLimits {
     }
 }
 
+/// Generic per-request output and thinking/reasoning token caps for sovereign
+/// or tier-1 endpoints. Prevents uncapped chain-of-thought runaway on
+/// reasoning-capable local/OpenAI-compatible models without hardcoding any
+/// host or model name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThinkingBudget {
+    /// Hard per-request output token ceiling applied on sovereign / tier-1
+    /// requests (`max_tokens` / `max_completion_tokens` on direct endpoints,
+    /// `X-Sparksmith-Sovereign-Max-Output-Tokens` on `SparksmithAccount`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sovereign_max_output_tokens: Option<u32>,
+    /// Maximum reasoning / thinking tokens per request (`chat_template_kwargs`
+    /// budget field for `TemplateFlag` servers, `thinking.budget_tokens` for
+    /// non-adaptive Anthropic, `X-Sparksmith-Max-Reasoning-Tokens` on relays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reasoning_tokens: Option<u32>,
+}
+
+impl ThinkingBudget {
+    /// Sensible default cap for sovereign / tier-1 models (`4096` output tokens).
+    pub const fn sovereign_default() -> Self {
+        Self {
+            sovereign_max_output_tokens: Some(DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS),
+            max_reasoning_tokens: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sovereign_max_output_tokens.is_none() && self.max_reasoning_tokens.is_none()
+    }
+
+    /// Read optional caps from `SPARKSMITH_SOVEREIGN_MAX_OUTPUT_TOKENS` and
+    /// `SPARKSMITH_MAX_REASONING_TOKENS`. Empty values are ignored; invalid or
+    /// out-of-range values fail loudly.
+    pub fn from_env() -> Result<Self> {
+        let parse_env = |name: &str| -> Result<Option<u32>> {
+            match std::env::var(name) {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Ok(None);
+                    }
+                    let value = trimmed.parse::<u32>().map_err(|_| {
+                        Error::Config(format!("{name}: expected a whole number, got {raw:?}"))
+                    })?;
+                    Ok(Some(value))
+                }
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    Err(Error::Config(format!("{name}: must be valid UTF-8")))
+                }
+            }
+        };
+        let budget = Self {
+            sovereign_max_output_tokens: parse_env(SOVEREIGN_MAX_OUTPUT_TOKENS_ENV)?,
+            max_reasoning_tokens: parse_env(MAX_REASONING_TOKENS_ENV)?,
+        };
+        budget.check().map_err(Error::Config)?;
+        Ok(budget)
+    }
+
+    /// Validate configured caps against safe bounds.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        if let Some(cap) = self.sovereign_max_output_tokens
+            && !crate::settings::OUTPUT_RANGE.contains(&cap)
+        {
+            return Err(format!(
+                "sovereign_max_output_tokens must be {} to {} tokens (got {cap})",
+                crate::settings::OUTPUT_RANGE.start(),
+                crate::settings::OUTPUT_RANGE.end(),
+            ));
+        }
+        if let Some(cap) = self.max_reasoning_tokens
+            && !(1..=*crate::settings::OUTPUT_RANGE.end()).contains(&cap)
+        {
+            return Err(format!(
+                "max_reasoning_tokens must be 1 to {} tokens (got {cap})",
+                crate::settings::OUTPUT_RANGE.end(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply `sovereign_max_output_tokens` to `requested` when `apply_sovereign_cap`
+    /// is true (e.g. OpenAI-compatible sovereign endpoints or `eu-sovereign` mode).
+    pub fn effective_max_output(&self, requested: u32, apply_sovereign_cap: bool) -> u32 {
+        if !apply_sovereign_cap {
+            return requested;
+        }
+        match self.sovereign_max_output_tokens {
+            Some(cap) if cap > 0 => requested.min(cap),
+            _ => requested,
+        }
+    }
+
+    /// Overlay `other` onto `self`; any `Some` field in `other` takes precedence.
+    pub fn merge_with(self, other: Self) -> Self {
+        Self {
+            sovereign_max_output_tokens: other
+                .sovereign_max_output_tokens
+                .or(self.sovereign_max_output_tokens),
+            max_reasoning_tokens: other.max_reasoning_tokens.or(self.max_reasoning_tokens),
+        }
+    }
+}
+
 /// A model as configured.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelProfile {
@@ -102,6 +219,8 @@ pub struct ModelProfile {
     pub model: String,
     pub capabilities: Capabilities,
     pub output: OutputLimits,
+    /// Optional per-request output & reasoning caps for sovereign / tier-1 models.
+    pub thinking_budget: ThinkingBudget,
     /// How this connection sends a request's reasoning level, and the
     /// level a request gets when the harness names none.
     pub reasoning: super::reasoning::ReasoningSetting,
@@ -137,6 +256,7 @@ impl ModelProfile {
                 per_request: 32_000,
                 after_cut: 64_000,
             },
+            thinking_budget: ThinkingBudget::default(),
             reasoning: super::reasoning::ReasoningSetting::anthropic(
                 super::reasoning::Reasoning::High,
             ),
@@ -163,6 +283,7 @@ impl ModelProfile {
                 context_tokens,
             },
             output: OutputLimits::for_context(context_tokens),
+            thinking_budget: ThinkingBudget::default(),
             reasoning: super::reasoning::ReasoningSetting::none(),
             silence: Silence::default(),
             count_silence: Silence::default(),
@@ -190,6 +311,7 @@ impl ModelProfile {
                 per_request: 16_384,
                 after_cut: 32_768,
             },
+            thinking_budget: ThinkingBudget::default(),
             reasoning: super::reasoning::ReasoningSetting {
                 control: super::reasoning::ReasoningControl::Effort {
                     off_word: "none".into(),
@@ -199,6 +321,12 @@ impl ModelProfile {
             silence: Silence::default(),
             count_silence: Silence::default(),
         }
+    }
+
+    /// Attach a [`ThinkingBudget`] to this profile.
+    pub fn with_thinking_budget(mut self, budget: ThinkingBudget) -> Self {
+        self.thinking_budget = budget;
+        self
     }
 
     /// Check the configuration before any request.
@@ -215,6 +343,7 @@ impl ModelProfile {
         if self.output.per_request == 0 {
             return Err(Error::Config("the output limit must be above 0".into()));
         }
+        self.thinking_budget.check().map_err(Error::Config)?;
         Ok(())
     }
 
@@ -322,5 +451,43 @@ mod tests {
             assert!(p.capabilities.caching);
             assert!(p.check().is_ok());
         }
+    }
+
+    #[test]
+    fn thinking_budget_validates_bounds_and_caps_sovereign_output() {
+        let def = ThinkingBudget::sovereign_default();
+        assert_eq!(
+            def.sovereign_max_output_tokens,
+            Some(DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(def.check(), Ok(()));
+        assert_eq!(
+            def.effective_max_output(32_000, true),
+            DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(def.effective_max_output(2_048, true), 2_048);
+        assert_eq!(def.effective_max_output(32_000, false), 32_000);
+
+        let too_small = ThinkingBudget {
+            sovereign_max_output_tokens: Some(10),
+            max_reasoning_tokens: None,
+        };
+        assert!(too_small.check().is_err());
+
+        let zero_reason = ThinkingBudget {
+            sovereign_max_output_tokens: None,
+            max_reasoning_tokens: Some(0),
+        };
+        assert!(zero_reason.check().is_err());
+
+        let merged = def.merge_with(ThinkingBudget {
+            sovereign_max_output_tokens: None,
+            max_reasoning_tokens: Some(1_024),
+        });
+        assert_eq!(
+            merged.sovereign_max_output_tokens,
+            Some(DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(merged.max_reasoning_tokens, Some(1_024));
     }
 }

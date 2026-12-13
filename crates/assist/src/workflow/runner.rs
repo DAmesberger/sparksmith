@@ -1066,6 +1066,7 @@ impl Runner<'_, '_> {
             retry_refused_answer: 0,
             reasoning: None,
             phase: Some(phase),
+            phase_label: Some(&step.id),
         };
         let loop_ctrl = person.loop_control();
         let mut events = |event: Event| person.model_event(&event);

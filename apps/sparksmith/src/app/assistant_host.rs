@@ -2029,6 +2029,7 @@ impl App {
             ),
             extended_telemetry,
             stop_reason: extended_telemetry.then_some(prev_stop_reason).flatten(),
+            ..sparksmith_assist::model::HarnessHeaders::default()
         };
         let mut open_turn = OpenTurn::new(turn, label, &self.engine).with_telemetry(
             Some(self.assistant.conversation.harness_run_id.clone()),

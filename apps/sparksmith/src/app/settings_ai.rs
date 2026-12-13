@@ -517,6 +517,7 @@ impl Quick {
                 timeout_minutes: None,
                 capabilities: None,
                 reasoning: None,
+                thinking_budget: None,
             });
         Self {
             choice,
@@ -2825,6 +2826,7 @@ mod track_d_keychain_tests {
                 timeout_minutes: None,
                 capabilities: None,
                 reasoning: None,
+                thinking_budget: None,
             }],
             connection: None,
             ..AssistSettings::default()
