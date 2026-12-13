@@ -24,6 +24,7 @@ pub const MAX_PCB_MATERIALS: usize = 341;
 pub const PATTERN_WEAVE: u8 = 1;
 pub const PATTERN_BRUSHED_METAL: u8 = 5;
 pub const PATTERN_EDM_MICRO_GRAIN: u8 = 6;
+pub const PATTERN_LASER_ETCH: u8 = 7;
 
 /// Calibrated GPU material entry (48 bytes = 3 × `vec4<f32>`).
 #[derive(Clone, Debug, PartialEq)]
@@ -118,10 +119,12 @@ impl PcbMaterial {
                 } else if is_neutral_metal {
                     // Stainless steel USB-C shells, nickel-silver RF shield cans,
                     // drawn aluminium cans: directional brushed metallic anisotropy.
-                    mat.roughness = mat.roughness.clamp(0.18, 0.27);
+                    // Keep base roughness high enough that flat top shield faces
+                    // retain legible brushed grain at steep macro angles under MacroTent.
+                    mat.roughness = mat.roughness.clamp(0.26, 0.34);
                     mat.pattern_id = PATTERN_BRUSHED_METAL;
-                    mat.anisotropy = 0.58;
-                    mat.strength = 0.75;
+                    mat.anisotropy = 0.56;
+                    mat.strength = 0.80;
                 } else if !is_metal && r < 0.04 && g < 0.04 && b < 0.04 {
                     // Matte black IC epoxy mould compound: lift slightly out of
                     // crushed black and switch to dedicated EDM micro-grain.
@@ -132,10 +135,14 @@ impl PcbMaterial {
                 }
             }
             BodyKind::Marking => {
-                // Laser-etched IC markings: crisp matte ablated silica contrast.
+                // Micro-recessed laser-etched IC markings: crisp low-contrast
+                // matte ablated silica filler (r ~ 0.82) with fine ablation
+                // micro-pitting and subtle recess edge contrast on charcoal epoxy.
                 if !is_metal && (0.16..=0.35).contains(&r) && (r - b).abs() < 0.05 {
-                    mat.base_color = [r * 0.86, g * 0.86, b * 0.86];
+                    mat.base_color = [0.19, 0.19, 0.20];
                     mat.roughness = 0.82;
+                    mat.pattern_id = PATTERN_LASER_ETCH;
+                    mat.strength = 0.90;
                 }
             }
             BodyKind::EdgeDielectric
@@ -282,6 +289,19 @@ mod tests {
         let cal_steel = PcbMaterial::calibrated(Some(BodyKind::ModelBody), &steel);
         assert_eq!(cal_steel.pattern_id, PATTERN_BRUSHED_METAL);
         assert!(cal_steel.anisotropy >= 0.5);
+        assert!(
+            cal_steel.roughness >= 0.26,
+            "brushed steel roughness avoids macro overhead specular blowout"
+        );
+
+        let laser_mark = lower_look(
+            OpaqueSurface::new(Vec3::new(0.24, 0.24, 0.25), 0.0, 0.75, 1.55)?,
+            Detail::NONE,
+        )?;
+        let cal_mark = PcbMaterial::calibrated(Some(BodyKind::Marking), &laser_mark);
+        assert_eq!(cal_mark.pattern_id, PATTERN_LASER_ETCH);
+        assert!((cal_mark.roughness - 0.82).abs() < 1e-4);
+        assert!(cal_mark.base_color[0] <= 0.20);
 
         let gold_pin = lower_look(
             OpaqueSurface::new(Vec3::new(1.0, 0.782, 0.344), 1.0, 0.30, 1.5)?,

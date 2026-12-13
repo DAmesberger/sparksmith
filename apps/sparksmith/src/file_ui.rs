@@ -84,6 +84,8 @@ enum Kind {
     ShareZip,
     Open,
     Export,
+    /// Export a high-resolution progressive Halton Studio Render PNG.
+    StudioRender,
     /// Print every schematic sheet to a PDF.
     SchematicPdf,
     Restore,
@@ -707,6 +709,7 @@ pub struct FileUi {
     /// Export to SolidCraft: its window and the export running on its own
     /// thread, which saving and recovery do not wait for.
     model_export: crate::model_export::ModelExport,
+    studio_render_export: crate::studio_render_export::StudioRenderExport,
     /// A New asked for a run (an import that makes a new project): the
     /// unsaved-changes question is open for it, then how it ended.
     run_new: RunNew,
@@ -793,6 +796,7 @@ impl FileUi {
             closed: false,
             not_saved: None,
             model_export: crate::model_export::ModelExport::new(ctx),
+            studio_render_export: crate::studio_render_export::StudioRenderExport::new(ctx),
         }
     }
     pub fn observe(&mut self, engine: &Engine, now: f64) {
@@ -999,6 +1003,7 @@ impl FileUi {
         self.document = engine.document().clone();
         self.saved_document = (!recovered).then(|| self.document.clone());
         self.model_export.document_opened();
+        self.studio_render_export.document_opened();
         self.changed_at = self.now;
         self.clear_recovery(false);
         Ok(())
@@ -1071,6 +1076,7 @@ impl FileUi {
         self.document = engine.document().clone();
         self.saved_document = (revision == engine.revision()).then(|| self.document.clone());
         self.model_export.document_opened();
+        self.studio_render_export.document_opened();
         self.changed_at = self.now;
         self.clear_recovery(false);
     }
@@ -1129,6 +1135,19 @@ impl FileUi {
             }
         }
     }
+    pub fn open_studio_render(
+        &mut self,
+        backdrop: crate::lighting::StudioBackdrop,
+        studio_preset: crate::pcb_renderer::StudioPreset,
+        camera: Option<sparksmith_solidcraft::viewport::Camera>,
+    ) {
+        if self.busy() || self.prompting() {
+            return;
+        }
+        self.studio_render_export
+            .open(backdrop, studio_preset, camera);
+    }
+
     pub fn request(&mut self, action: Action) {
         if matches!(action, Action::Close) && self.closed {
             return;
@@ -1368,6 +1387,11 @@ impl FileUi {
                 .set_title(format!("Export PCB as {}", format.label()))
                 .set_file_name(format!("board.{extension}"))
                 .add_filter(format!("{} model", format.label()), &[extension])
+        } else if kind == Kind::StudioRender {
+            dialog
+                .set_title("Export Studio Render (PNG)")
+                .set_file_name("studio-render.png")
+                .add_filter("PNG image", &["png"])
         } else if kind == Kind::SchematicPdf {
             dialog
                 .set_title("Export schematic PDF")
@@ -1585,6 +1609,11 @@ impl FileUi {
         if let Some(status) = self.model_export.take_status() {
             self.status = Some(status);
         }
+        self.studio_render_export
+            .poll(self.now, &self.document.project);
+        if let Some(status) = self.studio_render_export.take_status() {
+            self.status = Some(status);
+        }
         if self.close_pending && !self.busy() {
             self.close_pending = false;
             self.request(Action::Close);
@@ -1672,6 +1701,7 @@ impl FileUi {
                                 | Kind::SaveAsFolder
                                 | Kind::ShareZip
                                 | Kind::Export
+                                | Kind::StudioRender
                                 | Kind::SchematicPdf
                         ) =>
                     {
@@ -1721,6 +1751,12 @@ impl FileUi {
                         let _ = self.controller.take_flight(&ticket, Kind::Export);
                         if let Some(document) = self.captured.take() {
                             self.model_export.start(document.project, path);
+                        }
+                    }
+                    Kind::StudioRender if ticket.stamp == self.controller.current => {
+                        let _ = self.controller.take_flight(&ticket, Kind::StudioRender);
+                        if let Some(document) = self.captured.take() {
+                            self.studio_render_export.start(document.project, path);
                         }
                     }
                     Kind::SchematicPdf if ticket.stamp == self.controller.current => {
@@ -1972,6 +2008,7 @@ impl FileUi {
                         self.closed = true;
                         // An export still running writes nothing.
                         self.model_export.stop();
+                        self.studio_render_export.stop();
                         self.effects.push(Effect::Close);
                     } else if result.is_ok() {
                         self.controller.prompt = Some(Transition::Close);
@@ -2047,6 +2084,16 @@ impl FileUi {
                 ));
             } else if let Some(ticket) = self.begin(Kind::Export, None) {
                 self.pick(ticket, Kind::Export);
+            }
+        }
+        if self.studio_render_export.show(ctx) == Some(crate::studio_render_export::Answer::Pick) {
+            if self.busy() || self.prompting() {
+                self.status = Some((
+                    Level::Warning,
+                    "Another file operation is still running".into(),
+                ));
+            } else if let Some(ticket) = self.begin(Kind::StudioRender, None) {
+                self.pick(ticket, Kind::StudioRender);
             }
         }
         if let Some(refused) = self.not_saved.clone() {

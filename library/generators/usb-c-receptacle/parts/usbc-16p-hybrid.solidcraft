@@ -275,7 +275,7 @@
       "model": false
     },
     {
-      "name": "d20",
+      "name": "d29",
       "expr": "0.28 mm",
       "unit": "mm",
       "model": true
@@ -835,12 +835,81 @@
     },
     {
       "id": 7,
-      "name": "rear flap",
+      "name": "emi tab l",
       "suppressed": false,
       "param_names": [
         "d11",
         "d12",
         "d13"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "-2.25 mm",
+        "-depth / 2 + 1.66 mm",
+        "height - shell_t - 0.05 mm"
+      ],
+      "length": "(-1.45 mm) - (-2.25 mm)",
+      "width": "(-depth / 2 + 2.18 mm) - (-depth / 2 + 1.66 mm)",
+      "height": "(height - shell_t * 0.35) - (height - shell_t - 0.05 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 8,
+      "name": "emi tab r",
+      "suppressed": false,
+      "param_names": [
+        "d14",
+        "d15",
+        "d16"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "1.45 mm",
+        "-depth / 2 + 1.66 mm",
+        "height - shell_t - 0.05 mm"
+      ],
+      "length": "(2.25 mm) - (1.45 mm)",
+      "width": "(-depth / 2 + 2.18 mm) - (-depth / 2 + 1.66 mm)",
+      "height": "(height - shell_t * 0.35) - (height - shell_t - 0.05 mm)",
+      "operation": "join"
+    },
+    {
+      "id": 9,
+      "name": "shell top seam",
+      "suppressed": false,
+      "param_names": [
+        "d17",
+        "d18",
+        "d19"
+      ],
+      "participants": [
+        "shell"
+      ],
+      "type": "box",
+      "corner": [
+        "-0.07 mm",
+        "-depth / 2 + 2.6 mm",
+        "height - 0.09 mm"
+      ],
+      "length": "(0.07 mm) - (-0.07 mm)",
+      "width": "(depth / 2 - 0.5 mm) - (-depth / 2 + 2.6 mm)",
+      "height": "(height + 0.05 mm) - (height - 0.09 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 10,
+      "name": "rear flap",
+      "suppressed": false,
+      "param_names": [
+        "d20",
+        "d21",
+        "d22"
       ],
       "participants": [
         "shell"
@@ -857,11 +926,11 @@
       "operation": "join"
     },
     {
-      "id": 8,
+      "id": 11,
       "name": "Insulator profile",
       "suppressed": false,
       "param_names": [
-        "d14"
+        "d23"
       ],
       "type": "sketch",
       "plane": {
@@ -974,7 +1043,7 @@
       }
     },
     {
-      "id": 9,
+      "id": 12,
       "name": "Insulator",
       "suppressed": false,
       "body_names": [
@@ -984,10 +1053,10 @@
         "insulator"
       ],
       "param_names": [
-        "d15"
+        "d24"
       ],
       "type": "extrude",
-      "sketch": 8,
+      "sketch": 11,
       "profiles": {
         "type": "all"
       },
@@ -999,13 +1068,13 @@
       "operation": "new_body"
     },
     {
-      "id": 10,
+      "id": 13,
       "name": "insulator carrier",
       "suppressed": false,
       "param_names": [
-        "d16",
-        "d17",
-        "d18"
+        "d25",
+        "d26",
+        "d27"
       ],
       "participants": [
         "insulator"
@@ -1022,11 +1091,11 @@
       "operation": "join"
     },
     {
-      "id": 11,
+      "id": 14,
       "name": "Tongue profile",
       "suppressed": false,
       "param_names": [
-        "d19"
+        "d28"
       ],
       "type": "sketch",
       "plane": {
@@ -1247,7 +1316,7 @@
             "type": "radius",
             "c": 4,
             "value": 0.28,
-            "param": "d20"
+            "param": "d29"
           },
           {
             "id": "k10",
@@ -1332,7 +1401,7 @@
       }
     },
     {
-      "id": 12,
+      "id": 15,
       "name": "Tongue",
       "suppressed": false,
       "body_names": [
@@ -1342,10 +1411,10 @@
         "tongue"
       ],
       "param_names": [
-        "d21"
+        "d30"
       ],
       "type": "extrude",
-      "sketch": 11,
+      "sketch": 14,
       "profiles": {
         "type": "all"
       },
@@ -1357,7 +1426,7 @@
       "operation": "new_body"
     },
     {
-      "id": 13,
+      "id": 16,
       "name": "midplate l",
       "suppressed": false,
       "body_names": [
@@ -1367,9 +1436,9 @@
         "midplate l"
       ],
       "param_names": [
-        "d22",
-        "d23",
-        "d24"
+        "d31",
+        "d32",
+        "d33"
       ],
       "type": "box",
       "corner": [
@@ -1383,7 +1452,7 @@
       "operation": "new_body"
     },
     {
-      "id": 14,
+      "id": 17,
       "name": "midplate r",
       "suppressed": false,
       "body_names": [
@@ -1393,9 +1462,9 @@
         "midplate r"
       ],
       "param_names": [
-        "d25",
-        "d26",
-        "d27"
+        "d34",
+        "d35",
+        "d36"
       ],
       "type": "box",
       "corner": [
@@ -1409,7 +1478,7 @@
       "operation": "new_body"
     },
     {
-      "id": 15,
+      "id": 18,
       "name": "finger 1 1",
       "suppressed": false,
       "body_names": [
@@ -1419,9 +1488,9 @@
         "contacts top"
       ],
       "param_names": [
-        "d28",
-        "d29",
-        "d30"
+        "d37",
+        "d38",
+        "d39"
       ],
       "type": "box",
       "corner": [
@@ -1435,77 +1504,8 @@
       "operation": "new_body"
     },
     {
-      "id": 16,
-      "name": "finger 1 2",
-      "suppressed": false,
-      "param_names": [
-        "d31",
-        "d32",
-        "d33"
-      ],
-      "participants": [
-        "contacts top"
-      ],
-      "type": "box",
-      "corner": [
-        "(1 - 5.5) * 0.5 mm - 0.12 mm",
-        "-depth / 2 + tongue_recess + 0.32 mm",
-        "opening_z + tongue_t / 2"
-      ],
-      "length": "((1 - 5.5) * 0.5 mm + 0.12 mm) - ((1 - 5.5) * 0.5 mm - 0.12 mm)",
-      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
-      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
-      "operation": "join"
-    },
-    {
-      "id": 17,
-      "name": "finger 1 3",
-      "suppressed": false,
-      "param_names": [
-        "d34",
-        "d35",
-        "d36"
-      ],
-      "participants": [
-        "contacts top"
-      ],
-      "type": "box",
-      "corner": [
-        "(2 - 5.5) * 0.5 mm - 0.12 mm",
-        "-depth / 2 + tongue_recess + 0.32 mm",
-        "opening_z + tongue_t / 2"
-      ],
-      "length": "((2 - 5.5) * 0.5 mm + 0.12 mm) - ((2 - 5.5) * 0.5 mm - 0.12 mm)",
-      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
-      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
-      "operation": "join"
-    },
-    {
-      "id": 18,
-      "name": "finger 1 4",
-      "suppressed": false,
-      "param_names": [
-        "d37",
-        "d38",
-        "d39"
-      ],
-      "participants": [
-        "contacts top"
-      ],
-      "type": "box",
-      "corner": [
-        "(3 - 5.5) * 0.5 mm - 0.12 mm",
-        "-depth / 2 + tongue_recess + 0.32 mm",
-        "opening_z + tongue_t / 2"
-      ],
-      "length": "((3 - 5.5) * 0.5 mm + 0.12 mm) - ((3 - 5.5) * 0.5 mm - 0.12 mm)",
-      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
-      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
-      "operation": "join"
-    },
-    {
       "id": 19,
-      "name": "finger 1 5",
+      "name": "finger 1 2",
       "suppressed": false,
       "param_names": [
         "d40",
@@ -1517,6 +1517,75 @@
       ],
       "type": "box",
       "corner": [
+        "(1 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((1 - 5.5) * 0.5 mm + 0.12 mm) - ((1 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 20,
+      "name": "finger 1 3",
+      "suppressed": false,
+      "param_names": [
+        "d43",
+        "d44",
+        "d45"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(2 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((2 - 5.5) * 0.5 mm + 0.12 mm) - ((2 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 21,
+      "name": "finger 1 4",
+      "suppressed": false,
+      "param_names": [
+        "d46",
+        "d47",
+        "d48"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
+        "(3 - 5.5) * 0.5 mm - 0.12 mm",
+        "-depth / 2 + tongue_recess + 0.32 mm",
+        "opening_z + tongue_t / 2"
+      ],
+      "length": "((3 - 5.5) * 0.5 mm + 0.12 mm) - ((3 - 5.5) * 0.5 mm - 0.12 mm)",
+      "width": "(-depth / 2 + tongue_recess + 2.35 mm) - (-depth / 2 + tongue_recess + 0.32 mm)",
+      "height": "(opening_z + tongue_t / 2 + 0.035 mm) - (opening_z + tongue_t / 2)",
+      "operation": "join"
+    },
+    {
+      "id": 22,
+      "name": "finger 1 5",
+      "suppressed": false,
+      "param_names": [
+        "d49",
+        "d50",
+        "d51"
+      ],
+      "participants": [
+        "contacts top"
+      ],
+      "type": "box",
+      "corner": [
         "(4 - 5.5) * 0.5 mm - 0.12 mm",
         "-depth / 2 + tongue_recess + 0.32 mm",
         "opening_z + tongue_t / 2"
@@ -1527,13 +1596,13 @@
       "operation": "join"
     },
     {
-      "id": 20,
+      "id": 23,
       "name": "finger 1 6",
       "suppressed": false,
       "param_names": [
-        "d43",
-        "d44",
-        "d45"
+        "d52",
+        "d53",
+        "d54"
       ],
       "participants": [
         "contacts top"
@@ -1550,13 +1619,13 @@
       "operation": "join"
     },
     {
-      "id": 21,
+      "id": 24,
       "name": "finger 1 7",
       "suppressed": false,
       "param_names": [
-        "d46",
-        "d47",
-        "d48"
+        "d55",
+        "d56",
+        "d57"
       ],
       "participants": [
         "contacts top"
@@ -1573,13 +1642,13 @@
       "operation": "join"
     },
     {
-      "id": 22,
+      "id": 25,
       "name": "finger 1 8",
       "suppressed": false,
       "param_names": [
-        "d49",
-        "d50",
-        "d51"
+        "d58",
+        "d59",
+        "d60"
       ],
       "participants": [
         "contacts top"
@@ -1596,13 +1665,13 @@
       "operation": "join"
     },
     {
-      "id": 23,
+      "id": 26,
       "name": "finger 1 9",
       "suppressed": false,
       "param_names": [
-        "d52",
-        "d53",
-        "d54"
+        "d61",
+        "d62",
+        "d63"
       ],
       "participants": [
         "contacts top"
@@ -1619,13 +1688,13 @@
       "operation": "join"
     },
     {
-      "id": 24,
+      "id": 27,
       "name": "finger 1 10",
       "suppressed": false,
       "param_names": [
-        "d55",
-        "d56",
-        "d57"
+        "d64",
+        "d65",
+        "d66"
       ],
       "participants": [
         "contacts top"
@@ -1642,13 +1711,13 @@
       "operation": "join"
     },
     {
-      "id": 25,
+      "id": 28,
       "name": "finger 1 11",
       "suppressed": false,
       "param_names": [
-        "d58",
-        "d59",
-        "d60"
+        "d67",
+        "d68",
+        "d69"
       ],
       "participants": [
         "contacts top"
@@ -1665,13 +1734,13 @@
       "operation": "join"
     },
     {
-      "id": 26,
+      "id": 29,
       "name": "finger 1 12",
       "suppressed": false,
       "param_names": [
-        "d61",
-        "d62",
-        "d63"
+        "d70",
+        "d71",
+        "d72"
       ],
       "participants": [
         "contacts top"
@@ -1688,7 +1757,7 @@
       "operation": "join"
     },
     {
-      "id": 27,
+      "id": 30,
       "name": "finger 2 1",
       "suppressed": false,
       "body_names": [
@@ -1698,9 +1767,9 @@
         "contacts bottom"
       ],
       "param_names": [
-        "d64",
-        "d65",
-        "d66"
+        "d73",
+        "d74",
+        "d75"
       ],
       "type": "box",
       "corner": [
@@ -1714,13 +1783,13 @@
       "operation": "new_body"
     },
     {
-      "id": 28,
+      "id": 31,
       "name": "finger 2 2",
       "suppressed": false,
       "param_names": [
-        "d67",
-        "d68",
-        "d69"
+        "d76",
+        "d77",
+        "d78"
       ],
       "participants": [
         "contacts bottom"
@@ -1737,13 +1806,13 @@
       "operation": "join"
     },
     {
-      "id": 29,
+      "id": 32,
       "name": "finger 2 3",
       "suppressed": false,
       "param_names": [
-        "d70",
-        "d71",
-        "d72"
+        "d79",
+        "d80",
+        "d81"
       ],
       "participants": [
         "contacts bottom"
@@ -1760,13 +1829,13 @@
       "operation": "join"
     },
     {
-      "id": 30,
+      "id": 33,
       "name": "finger 2 4",
       "suppressed": false,
       "param_names": [
-        "d73",
-        "d74",
-        "d75"
+        "d82",
+        "d83",
+        "d84"
       ],
       "participants": [
         "contacts bottom"
@@ -1783,13 +1852,13 @@
       "operation": "join"
     },
     {
-      "id": 31,
+      "id": 34,
       "name": "finger 2 5",
       "suppressed": false,
       "param_names": [
-        "d76",
-        "d77",
-        "d78"
+        "d85",
+        "d86",
+        "d87"
       ],
       "participants": [
         "contacts bottom"
@@ -1806,13 +1875,13 @@
       "operation": "join"
     },
     {
-      "id": 32,
+      "id": 35,
       "name": "finger 2 6",
       "suppressed": false,
       "param_names": [
-        "d79",
-        "d80",
-        "d81"
+        "d88",
+        "d89",
+        "d90"
       ],
       "participants": [
         "contacts bottom"
@@ -1829,13 +1898,13 @@
       "operation": "join"
     },
     {
-      "id": 33,
+      "id": 36,
       "name": "finger 2 7",
       "suppressed": false,
       "param_names": [
-        "d82",
-        "d83",
-        "d84"
+        "d91",
+        "d92",
+        "d93"
       ],
       "participants": [
         "contacts bottom"
@@ -1852,13 +1921,13 @@
       "operation": "join"
     },
     {
-      "id": 34,
+      "id": 37,
       "name": "finger 2 8",
       "suppressed": false,
       "param_names": [
-        "d85",
-        "d86",
-        "d87"
+        "d94",
+        "d95",
+        "d96"
       ],
       "participants": [
         "contacts bottom"
@@ -1875,13 +1944,13 @@
       "operation": "join"
     },
     {
-      "id": 35,
+      "id": 38,
       "name": "finger 2 9",
       "suppressed": false,
       "param_names": [
-        "d88",
-        "d89",
-        "d90"
+        "d97",
+        "d98",
+        "d99"
       ],
       "participants": [
         "contacts bottom"
@@ -1898,13 +1967,13 @@
       "operation": "join"
     },
     {
-      "id": 36,
+      "id": 39,
       "name": "finger 2 10",
       "suppressed": false,
       "param_names": [
-        "d91",
-        "d92",
-        "d93"
+        "d100",
+        "d101",
+        "d102"
       ],
       "participants": [
         "contacts bottom"
@@ -1921,13 +1990,13 @@
       "operation": "join"
     },
     {
-      "id": 37,
+      "id": 40,
       "name": "finger 2 11",
       "suppressed": false,
       "param_names": [
-        "d94",
-        "d95",
-        "d96"
+        "d103",
+        "d104",
+        "d105"
       ],
       "participants": [
         "contacts bottom"
@@ -1944,13 +2013,13 @@
       "operation": "join"
     },
     {
-      "id": 38,
+      "id": 41,
       "name": "finger 2 12",
       "suppressed": false,
       "param_names": [
-        "d97",
-        "d98",
-        "d99"
+        "d106",
+        "d107",
+        "d108"
       ],
       "participants": [
         "contacts bottom"
@@ -1967,11 +2036,11 @@
       "operation": "join"
     },
     {
-      "id": 39,
+      "id": 42,
       "name": "opening",
       "suppressed": false,
       "param_names": [
-        "d100"
+        "d109"
       ],
       "type": "construction_plane",
       "plane": {
@@ -1990,7 +2059,7 @@
       }
     },
     {
-      "id": 40,
+      "id": 43,
       "name": "Tail 1",
       "suppressed": false,
       "body_names": [
@@ -2000,9 +2069,9 @@
         "tail 1"
       ],
       "param_names": [
-        "d101",
-        "d102",
-        "d103"
+        "d110",
+        "d111",
+        "d112"
       ],
       "type": "box",
       "corner": [
@@ -2016,13 +2085,13 @@
       "operation": "new_body"
     },
     {
-      "id": 41,
+      "id": 44,
       "name": "Tail 1 riser",
       "suppressed": false,
       "param_names": [
-        "d104",
-        "d105",
-        "d106"
+        "d113",
+        "d114",
+        "d115"
       ],
       "participants": [
         "tail 1"
@@ -2039,7 +2108,7 @@
       "operation": "join"
     },
     {
-      "id": 42,
+      "id": 45,
       "name": "Tail 2",
       "suppressed": false,
       "body_names": [
@@ -2049,9 +2118,9 @@
         "tail 2"
       ],
       "param_names": [
-        "d107",
-        "d108",
-        "d109"
+        "d116",
+        "d117",
+        "d118"
       ],
       "type": "box",
       "corner": [
@@ -2065,13 +2134,13 @@
       "operation": "new_body"
     },
     {
-      "id": 43,
+      "id": 46,
       "name": "Tail 2 riser",
       "suppressed": false,
       "param_names": [
-        "d110",
-        "d111",
-        "d112"
+        "d119",
+        "d120",
+        "d121"
       ],
       "participants": [
         "tail 2"
@@ -2088,7 +2157,7 @@
       "operation": "join"
     },
     {
-      "id": 44,
+      "id": 47,
       "name": "Tail 3",
       "suppressed": false,
       "body_names": [
@@ -2098,9 +2167,9 @@
         "tail 3"
       ],
       "param_names": [
-        "d113",
-        "d114",
-        "d115"
+        "d122",
+        "d123",
+        "d124"
       ],
       "type": "box",
       "corner": [
@@ -2114,13 +2183,13 @@
       "operation": "new_body"
     },
     {
-      "id": 45,
+      "id": 48,
       "name": "Tail 3 riser",
       "suppressed": false,
       "param_names": [
-        "d116",
-        "d117",
-        "d118"
+        "d125",
+        "d126",
+        "d127"
       ],
       "participants": [
         "tail 3"
@@ -2137,7 +2206,7 @@
       "operation": "join"
     },
     {
-      "id": 46,
+      "id": 49,
       "name": "Tail 4",
       "suppressed": false,
       "body_names": [
@@ -2147,9 +2216,9 @@
         "tail 4"
       ],
       "param_names": [
-        "d119",
-        "d120",
-        "d121"
+        "d128",
+        "d129",
+        "d130"
       ],
       "type": "box",
       "corner": [
@@ -2163,13 +2232,13 @@
       "operation": "new_body"
     },
     {
-      "id": 47,
+      "id": 50,
       "name": "Tail 4 riser",
       "suppressed": false,
       "param_names": [
-        "d122",
-        "d123",
-        "d124"
+        "d131",
+        "d132",
+        "d133"
       ],
       "participants": [
         "tail 4"
@@ -2186,7 +2255,7 @@
       "operation": "join"
     },
     {
-      "id": 48,
+      "id": 51,
       "name": "Tail 5",
       "suppressed": false,
       "body_names": [
@@ -2196,9 +2265,9 @@
         "tail 5"
       ],
       "param_names": [
-        "d125",
-        "d126",
-        "d127"
+        "d134",
+        "d135",
+        "d136"
       ],
       "type": "box",
       "corner": [
@@ -2212,13 +2281,13 @@
       "operation": "new_body"
     },
     {
-      "id": 49,
+      "id": 52,
       "name": "Tail 5 riser",
       "suppressed": false,
       "param_names": [
-        "d128",
-        "d129",
-        "d130"
+        "d137",
+        "d138",
+        "d139"
       ],
       "participants": [
         "tail 5"
@@ -2235,7 +2304,7 @@
       "operation": "join"
     },
     {
-      "id": 50,
+      "id": 53,
       "name": "Tail 6",
       "suppressed": false,
       "body_names": [
@@ -2245,9 +2314,9 @@
         "tail 6"
       ],
       "param_names": [
-        "d131",
-        "d132",
-        "d133"
+        "d140",
+        "d141",
+        "d142"
       ],
       "type": "box",
       "corner": [
@@ -2261,13 +2330,13 @@
       "operation": "new_body"
     },
     {
-      "id": 51,
+      "id": 54,
       "name": "Tail 6 riser",
       "suppressed": false,
       "param_names": [
-        "d134",
-        "d135",
-        "d136"
+        "d143",
+        "d144",
+        "d145"
       ],
       "participants": [
         "tail 6"
@@ -2284,7 +2353,7 @@
       "operation": "join"
     },
     {
-      "id": 52,
+      "id": 55,
       "name": "Tail 7",
       "suppressed": false,
       "body_names": [
@@ -2294,9 +2363,9 @@
         "tail 7"
       ],
       "param_names": [
-        "d137",
-        "d138",
-        "d139"
+        "d146",
+        "d147",
+        "d148"
       ],
       "type": "box",
       "corner": [
@@ -2310,13 +2379,13 @@
       "operation": "new_body"
     },
     {
-      "id": 53,
+      "id": 56,
       "name": "Tail 7 riser",
       "suppressed": false,
       "param_names": [
-        "d140",
-        "d141",
-        "d142"
+        "d149",
+        "d150",
+        "d151"
       ],
       "participants": [
         "tail 7"
@@ -2333,7 +2402,7 @@
       "operation": "join"
     },
     {
-      "id": 54,
+      "id": 57,
       "name": "Tail 8",
       "suppressed": false,
       "body_names": [
@@ -2343,9 +2412,9 @@
         "tail 8"
       ],
       "param_names": [
-        "d143",
-        "d144",
-        "d145"
+        "d152",
+        "d153",
+        "d154"
       ],
       "type": "box",
       "corner": [
@@ -2359,13 +2428,13 @@
       "operation": "new_body"
     },
     {
-      "id": 55,
+      "id": 58,
       "name": "Tail 8 riser",
       "suppressed": false,
       "param_names": [
-        "d146",
-        "d147",
-        "d148"
+        "d155",
+        "d156",
+        "d157"
       ],
       "participants": [
         "tail 8"
@@ -2382,7 +2451,7 @@
       "operation": "join"
     },
     {
-      "id": 56,
+      "id": 59,
       "name": "Tail 9",
       "suppressed": false,
       "body_names": [
@@ -2392,9 +2461,9 @@
         "tail 9"
       ],
       "param_names": [
-        "d149",
-        "d150",
-        "d151"
+        "d158",
+        "d159",
+        "d160"
       ],
       "type": "box",
       "corner": [
@@ -2408,13 +2477,13 @@
       "operation": "new_body"
     },
     {
-      "id": 57,
+      "id": 60,
       "name": "Tail 9 riser",
       "suppressed": false,
       "param_names": [
-        "d152",
-        "d153",
-        "d154"
+        "d161",
+        "d162",
+        "d163"
       ],
       "participants": [
         "tail 9"
@@ -2431,7 +2500,7 @@
       "operation": "join"
     },
     {
-      "id": 58,
+      "id": 61,
       "name": "Tail 10",
       "suppressed": false,
       "body_names": [
@@ -2441,9 +2510,9 @@
         "tail 10"
       ],
       "param_names": [
-        "d155",
-        "d156",
-        "d157"
+        "d164",
+        "d165",
+        "d166"
       ],
       "type": "box",
       "corner": [
@@ -2457,13 +2526,13 @@
       "operation": "new_body"
     },
     {
-      "id": 59,
+      "id": 62,
       "name": "Tail 10 riser",
       "suppressed": false,
       "param_names": [
-        "d158",
-        "d159",
-        "d160"
+        "d167",
+        "d168",
+        "d169"
       ],
       "participants": [
         "tail 10"
@@ -2480,7 +2549,7 @@
       "operation": "join"
     },
     {
-      "id": 60,
+      "id": 63,
       "name": "Tail 11",
       "suppressed": false,
       "body_names": [
@@ -2490,9 +2559,9 @@
         "tail 11"
       ],
       "param_names": [
-        "d161",
-        "d162",
-        "d163"
+        "d170",
+        "d171",
+        "d172"
       ],
       "type": "box",
       "corner": [
@@ -2506,13 +2575,13 @@
       "operation": "new_body"
     },
     {
-      "id": 61,
+      "id": 64,
       "name": "Tail 11 riser",
       "suppressed": false,
       "param_names": [
-        "d164",
-        "d165",
-        "d166"
+        "d173",
+        "d174",
+        "d175"
       ],
       "participants": [
         "tail 11"
@@ -2529,7 +2598,7 @@
       "operation": "join"
     },
     {
-      "id": 62,
+      "id": 65,
       "name": "Tail 12",
       "suppressed": false,
       "body_names": [
@@ -2539,9 +2608,9 @@
         "tail 12"
       ],
       "param_names": [
-        "d167",
-        "d168",
-        "d169"
+        "d176",
+        "d177",
+        "d178"
       ],
       "type": "box",
       "corner": [
@@ -2555,13 +2624,13 @@
       "operation": "new_body"
     },
     {
-      "id": 63,
+      "id": 66,
       "name": "Tail 12 riser",
       "suppressed": false,
       "param_names": [
-        "d170",
-        "d171",
-        "d172"
+        "d179",
+        "d180",
+        "d181"
       ],
       "participants": [
         "tail 12"
@@ -2578,11 +2647,11 @@
       "operation": "join"
     },
     {
-      "id": 64,
+      "id": 67,
       "name": "pin1 sketch",
       "suppressed": false,
       "param_names": [
-        "d173"
+        "d182"
       ],
       "type": "sketch",
       "plane": {
@@ -2616,7 +2685,7 @@
       }
     },
     {
-      "id": 65,
+      "id": 68,
       "name": "pin1",
       "suppressed": false,
       "type": "construction_point",
@@ -2624,13 +2693,13 @@
         "type": "at",
         "point": {
           "type": "sketch_point",
-          "sketch": 64,
+          "sketch": 67,
           "point": "p1"
         }
       }
     },
     {
-      "id": 66,
+      "id": 69,
       "name": "Stake 1",
       "suppressed": false,
       "body_names": [
@@ -2640,9 +2709,9 @@
         "stake 1"
       ],
       "param_names": [
-        "d174",
-        "d175",
-        "d176"
+        "d183",
+        "d184",
+        "d185"
       ],
       "type": "box",
       "corner": [
@@ -2656,7 +2725,7 @@
       "operation": "new_body"
     },
     {
-      "id": 67,
+      "id": 70,
       "name": "Stake 2",
       "suppressed": false,
       "body_names": [
@@ -2666,9 +2735,9 @@
         "stake 2"
       ],
       "param_names": [
-        "d177",
-        "d178",
-        "d179"
+        "d186",
+        "d187",
+        "d188"
       ],
       "type": "box",
       "corner": [
@@ -2682,7 +2751,7 @@
       "operation": "new_body"
     },
     {
-      "id": 68,
+      "id": 71,
       "name": "Stake 3",
       "suppressed": false,
       "body_names": [
@@ -2692,9 +2761,9 @@
         "stake 3"
       ],
       "param_names": [
-        "d180",
-        "d181",
-        "d182"
+        "d189",
+        "d190",
+        "d191"
       ],
       "type": "box",
       "corner": [
@@ -2708,7 +2777,7 @@
       "operation": "new_body"
     },
     {
-      "id": 69,
+      "id": 72,
       "name": "Stake 4",
       "suppressed": false,
       "body_names": [
@@ -2718,9 +2787,9 @@
         "stake 4"
       ],
       "param_names": [
-        "d183",
-        "d184",
-        "d185"
+        "d192",
+        "d193",
+        "d194"
       ],
       "type": "box",
       "corner": [
@@ -2734,7 +2803,7 @@
       "operation": "new_body"
     },
     {
-      "id": 70,
+      "id": 73,
       "name": "Peg 1",
       "suppressed": false,
       "body_names": [
@@ -2744,8 +2813,8 @@
         "peg 1"
       ],
       "param_names": [
-        "d186",
-        "d187"
+        "d195",
+        "d196"
       ],
       "type": "cylinder",
       "base": [
@@ -2759,7 +2828,7 @@
       "operation": "new_body"
     },
     {
-      "id": 71,
+      "id": 74,
       "name": "Peg 2",
       "suppressed": false,
       "body_names": [
@@ -2769,8 +2838,8 @@
         "peg 2"
       ],
       "param_names": [
-        "d188",
-        "d189"
+        "d197",
+        "d198"
       ],
       "type": "cylinder",
       "base": [
@@ -2784,11 +2853,11 @@
       "operation": "new_body"
     },
     {
-      "id": 72,
+      "id": 75,
       "name": "marking-top",
       "suppressed": false,
       "param_names": [
-        "d190"
+        "d199"
       ],
       "type": "construction_plane",
       "plane": {
@@ -2807,7 +2876,7 @@
       }
     }
   ],
-  "next_id": 73,
+  "next_id": 76,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {

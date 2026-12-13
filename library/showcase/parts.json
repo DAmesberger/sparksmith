@@ -4786,8 +4786,8 @@
         "name": "Straight pin header",
         "definition": {
           "asset": {
-            "hash": "24c5a7d604724a2ce1ccbf00bdb8cdaf31a6c469f564a585059a83a0bc9241bc",
-            "bytes": 81720,
+            "hash": "24430293695b4cb076710695f95264d46a8165779f3c701ff08089951c644634",
+            "bytes": 77558,
             "media_type": "application/x-solidcraft",
             "file_name": "pin-header.solidcraft"
           },

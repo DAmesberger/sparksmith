@@ -1130,6 +1130,7 @@ impl App {
             let prev_studio = self.scene.viewport.studio_preset();
             let mut backdrop = prev_backdrop;
             let mut studio_preset = prev_studio;
+            let mut export_studio_render = false;
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
@@ -1148,6 +1149,7 @@ impl App {
                     realistic: self.scene.viewport.realistic(),
                     backdrop: &mut backdrop,
                     studio_preset: &mut studio_preset,
+                    export_studio_render: &mut export_studio_render,
                 }),
                 canvas,
             ) {
@@ -1158,6 +1160,14 @@ impl App {
                 self.scene.viewport.set_backdrop(backdrop);
                 self.scene.viewport.set_studio_preset(studio_preset);
                 self.scene.viewport.save_studio_prefs();
+            }
+            if export_studio_render {
+                let cam = self
+                    .scene
+                    .viewport
+                    .has_model()
+                    .then(|| self.scene.viewport.camera());
+                self.files.open_studio_render(backdrop, studio_preset, cam);
             }
             self.scene.viewport.set_explode(explode);
             self.pdn_heatmap.set_mode(pdn_mode);

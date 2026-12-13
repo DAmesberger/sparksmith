@@ -857,7 +857,8 @@ fn add_usbc_shell_and_tongue(
         }),
     );
 
-    // 3. Stamped EMI retention windows in the shell's top plate.
+    // 3. Stamped EMI retention windows, spring-retention tabs, and center
+    //    dovetail seam groove in the shell's top plate.
     for (name, x0, x1) in [
         ("emi slot l", "-2.4 mm", "-1.3 mm"),
         ("emi slot r", "1.3 mm", "2.4 mm"),
@@ -872,6 +873,29 @@ fn add_usbc_shell_and_tongue(
             Some(("cut", "shell")),
         );
     }
+    for (name, x0, x1) in [
+        ("emi tab l", "-2.25 mm", "-1.45 mm"),
+        ("emi tab r", "1.45 mm", "2.25 mm"),
+    ] {
+        span_box(
+            s,
+            name,
+            [x0, x1],
+            ["-depth / 2 + 1.66 mm", "-depth / 2 + 2.18 mm"],
+            ["height - shell_t - 0.05 mm", "height - shell_t * 0.35"],
+            None,
+            Some(("join", "shell")),
+        );
+    }
+    span_box(
+        s,
+        "shell top seam",
+        ["-0.07 mm", "0.07 mm"],
+        ["-depth / 2 + 2.6 mm", "depth / 2 - 0.5 mm"],
+        ["height - 0.09 mm", "height + 0.05 mm"],
+        None,
+        Some(("cut", "shell")),
+    );
 
     // 4. Stamped rear shell closure flap covering the upper rear backplate.
     span_box(

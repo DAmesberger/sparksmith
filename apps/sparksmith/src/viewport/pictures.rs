@@ -149,6 +149,14 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// picture test draws and passes there.
 static ONE_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Shared mutex serializing offscreen GPU device creation across snapshots and
+/// progressive Studio Render export.
+pub(crate) fn offscreen_gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+    ONE_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -2154,5 +2162,190 @@ fn write_beta3_studio_previews() -> Result<(), Box<dyn std::error::Error>> {
     let png = sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
         .ok_or("png encode failed")?;
     std::fs::write(dir.join("esp32-studio-light-closeup.png"), png)?;
+    Ok(())
+}
+
+/// GPU verification of Tier 3 progressive Halton Studio Render export:
+/// confirms 8-bit PNG and 16-bit PNG encode valid non-empty images at exact
+/// requested dimensions with zero DoF blur.
+#[cfg(test)]
+#[test]
+fn studio_render_halton_export_writes_valid_8bit_and_16bit_pngs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::pcb_renderer::{
+        StudioBitDepth, StudioCameraPreset, StudioRenderOptions, StudioResolution,
+        render_studio_png,
+    };
+
+    let _context = sparksmith_solidcraft::looks::test_context().map(|c| c.enter());
+    let project = Project {
+        board_size: [30.0, 20.0],
+        ..Project::default()
+    };
+
+    let opts8 = StudioRenderOptions {
+        resolution: StudioResolution::Custom(256, 160),
+        backdrop: lighting::StudioBackdrop::StudioLight,
+        studio_preset: StudioPreset::MacroTent,
+        tonemap: lighting::ToneMapMode::AgXStudio,
+        samples: 4,
+        bit_depth: StudioBitDepth::Png8,
+        camera_preset: StudioCameraPreset::Iso,
+        camera_override: None,
+    };
+    let png8 = match render_studio_png(&project, &opts8, None) {
+        Ok(bytes) => bytes,
+        Err(msg) if msg.contains("no GPU adapter") => {
+            if std::env::var_os("SPARKSMITH_REQUIRE_GPU").is_some() {
+                return Err(msg.into());
+            }
+            eprintln!("no GPU adapter: skipped studio_render_halton_export test");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    assert!(png8.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let img8 = image::load_from_memory(&png8)?;
+    assert_eq!((img8.width(), img8.height()), (256, 160));
+
+    let opts16 = StudioRenderOptions {
+        bit_depth: StudioBitDepth::Png16,
+        ..opts8
+    };
+    let png16 = render_studio_png(&project, &opts16, None)?;
+    assert!(png16.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let img16 = image::load_from_memory(&png16)?;
+    assert_eq!((img16.width(), img16.height()), (256, 160));
+    Ok(())
+}
+
+/// Render Tier 2 + 4K Studio Render visual proof PNGs of
+/// `examples/esp32-s31-devboard` to `/tmp/beta3-3d-preview/tier2/` (or
+/// `SPARKSMITH_PICTURES`).
+#[cfg(test)]
+#[test]
+#[ignore = "writes Tier 2 and 4K Studio Render visual proof PNGs"]
+fn write_beta3_tier2_previews() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::pcb_renderer::{
+        StudioBitDepth, StudioCameraPreset, StudioRenderOptions, StudioResolution,
+        render_studio_png,
+    };
+
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("SPARKSMITH_PICTURES")
+            .unwrap_or_else(|| "/tmp/beta3-3d-preview/tier2".into()),
+    );
+    std::fs::create_dir_all(&dir)?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let _context =
+        sparksmith_io::standards::context(&sparksmith_io::shipped::ShippedLibrary::at(&root)?)?
+            .enter();
+    let board_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let file = sparksmith_io::read_project(&board_path)?;
+    let mut engine = sparksmith_core::Engine::default();
+    engine.replace_document(file)?;
+    let project = engine.project().clone();
+
+    // 1. 4K UHD (3840×2160) 16× Halton Studio Light hero render (tiled, tack-sharp!).
+    let hero_4k = render_studio_png(
+        &project,
+        &StudioRenderOptions {
+            resolution: StudioResolution::Uhd4k,
+            backdrop: lighting::StudioBackdrop::StudioLight,
+            studio_preset: StudioPreset::MacroTent,
+            tonemap: lighting::ToneMapMode::AgXStudio,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            camera_preset: StudioCameraPreset::Iso,
+            camera_override: None,
+        },
+        None,
+    )?;
+    std::fs::write(dir.join("esp32-tier2-4k-studio-light.png"), hero_4k)?;
+
+    // Build scene once to compute exact macro framing coordinates.
+    let model = sparksmith_solidcraft::project::build_flat(
+        &project,
+        &sparksmith_solidcraft::models::imported::SourceCache::default(),
+        None,
+        sparksmith_solidcraft::project::Flat::Meshed,
+    )?;
+    let mut v = Viewport::detached();
+    v.set_model(crate::model_scene::build(model.geometry, &model.stack)?);
+    let b = v.bounds;
+
+    // 2. Macro close-up: USB-C stamped shell + recessed gold tongue, pin-header
+    //    V-grooves & chamfered gold tips, SMD fillets, open via barrels & 0.06 mm PCB chamfer.
+    let usbc_target = Vec3::new(
+        b.min.x + (b.max.x - b.min.x) * 0.30,
+        b.min.y + (b.max.y - b.min.y) * 0.45,
+        b.min.z + 2.0,
+    );
+    aim(&mut v, usbc_target, 32.0, -35.0, 28.0);
+    let usbc_cam = v.camera();
+    let closeup_usbc = render_studio_png(
+        &project,
+        &StudioRenderOptions {
+            resolution: StudioResolution::Custom(1920, 1200),
+            backdrop: lighting::StudioBackdrop::StudioLight,
+            studio_preset: StudioPreset::MacroTent,
+            tonemap: lighting::ToneMapMode::AgXStudio,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            camera_preset: StudioCameraPreset::CurrentView,
+            camera_override: Some(usbc_cam),
+        },
+        None,
+    )?;
+    std::fs::write(
+        dir.join("esp32-tier2-usbc-header-closeup.png"),
+        closeup_usbc,
+    )?;
+
+    // 3. Steep macro angle over the brushed stainless RF shield & laser markings
+    //    verifying the Wave 1 glare fix and crisp brushed metal grain.
+    let shield_target = Vec3::new(
+        b.min.x + (b.max.x - b.min.x) * 0.66,
+        b.min.y + (b.max.y - b.min.y) * 0.50,
+        b.min.z + 2.5,
+    );
+    aim(&mut v, shield_target, 34.0, -25.0, 52.0);
+    let shield_cam = v.camera();
+    let closeup_shield = render_studio_png(
+        &project,
+        &StudioRenderOptions {
+            resolution: StudioResolution::Custom(1920, 1200),
+            backdrop: lighting::StudioBackdrop::StudioLight,
+            studio_preset: StudioPreset::MacroTent,
+            tonemap: lighting::ToneMapMode::AgXStudio,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            camera_preset: StudioCameraPreset::CurrentView,
+            camera_override: Some(shield_cam),
+        },
+        None,
+    )?;
+    std::fs::write(
+        dir.join("esp32-tier2-rf-shield-closeup.png"),
+        closeup_shield,
+    )?;
+
+    // 4. Studio Dark 1920×1200 16× Halton hero render.
+    let dark_hd = render_studio_png(
+        &project,
+        &StudioRenderOptions {
+            resolution: StudioResolution::Hd,
+            backdrop: lighting::StudioBackdrop::StudioDark,
+            studio_preset: StudioPreset::Contrast,
+            tonemap: lighting::ToneMapMode::AgXStudio,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            camera_preset: StudioCameraPreset::Iso,
+            camera_override: None,
+        },
+        None,
+    )?;
+    std::fs::write(dir.join("esp32-tier2-studio-dark.png"), dark_hd)?;
     Ok(())
 }

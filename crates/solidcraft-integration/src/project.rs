@@ -2391,7 +2391,13 @@ impl Drawn<'_> {
         layers.extend(films);
         layers.extend(open);
         layers.extend(legend);
-        layers.extend(crate::stackup_edge::bands(&self.project.stackup, display)?);
+        let mut edge_bands = crate::stackup_edge::bands(&self.project.stackup, display)?;
+        crate::stackup_edge::merge_perimeter_chamfers(
+            &self.project.stackup,
+            display,
+            &mut edge_bands,
+        )?;
+        layers.extend(edge_bands);
         Ok(layers)
     }
 }

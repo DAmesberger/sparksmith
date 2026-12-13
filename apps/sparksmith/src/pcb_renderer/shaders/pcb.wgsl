@@ -1091,13 +1091,20 @@ fn fs_pcb(i: PcbOut) -> @location(0) vec4<f32> {
         );
         let weave = eval_tri_weave(uv, true);
         let face = smoothstep(0.55, 0.75, abs(n_object.z));
-        // On vertical routed edges, emphasize horizontal fiberglass ply striations instead of suppressing weave.
+        // On vertical routed edges, emphasize horizontal fiberglass ply striations
+        // and subtly differentiate resin-rich prepreg vs. dense core plies (±8%).
         let ply = 0.5 + 0.5 * sin(p_object.z * 38.0 + weave.value * 4.5);
         let k = mix(0.65, 1.0, face) * strength;
         let swing = k * 0.22;
         let weave_val = mix(mix(weave.value, ply, 0.45), weave.value, face);
         let tint = mix(1.0 - swing, 1.0 + swing, clamp(weave_val, 0.0, 1.0));
-        base = base * tint;
+        let strata_shift = clamp((strength - 0.72) * 0.28, -0.08, 0.08);
+        let strata_tint = mix(
+            vec3<f32>(1.0 + strata_shift, 1.0 + strata_shift * 0.45, 1.0 - strata_shift * 0.6),
+            vec3<f32>(1.0),
+            face,
+        );
+        base = base * tint * strata_tint;
         n = sc_normal_from_height(n_geom, weave.grad * k, mix(0.009, 0.006, face));
     } else if (pattern == 2u) {
         // Pattern::MaskPeel (orange peel + fine micro-satin + curved copper-height normal relief)
@@ -1143,9 +1150,9 @@ fn fs_pcb(i: PcbOut) -> @location(0) vec4<f32> {
         );
         let brushed = eval_tri_brushed(uv, true);
         let delta = brushed.value - 0.5;
-        base = base * (1.0 + delta * 0.09 * strength);
-        parameters.y = clamp(parameters.y + delta * 0.10 * strength, 0.08, 0.90);
-        n = sc_normal_from_height(n_geom, brushed.grad * strength, 0.00075);
+        base = base * (1.0 + delta * 0.12 * strength);
+        parameters.y = clamp(parameters.y + delta * 0.12 * strength, 0.16, 0.90);
+        n = sc_normal_from_height(n_geom, brushed.grad * strength, 0.00085);
         aniso_t = sc_aniso_tangent(n, frame.to_world[0], 0.0);
         if (dot(aniso_t, aniso_t) < 0.25) {
             aniso_t = sc_aniso_tangent(n, frame.to_world[1], 0.0);
@@ -1162,6 +1169,21 @@ fn fs_pcb(i: PcbOut) -> @location(0) vec4<f32> {
         base = base * mix(0.92, 1.08, clamp(grain, 0.0, 1.0));
         parameters.y = clamp(parameters.y + (grain - 0.5) * 0.14 * strength, 0.34, 0.72);
         n = sc_normal_from_height(n_geom, (fine.grad * 0.65 + med.grad * 0.35) * strength, 0.00055);
+    } else if (pattern == 7u) {
+        // Pattern::LaserEtch (micro-recessed matte ablated silica markings on charcoal IC epoxy)
+        let uv = sc_tri_to_world(
+            sc_tc_triplanar(p_object, n_object, fp_world, vec3<f32>(0.0), vec3<f32>(1.0, 1.0, 1.0), 4.0),
+            frame,
+        );
+        let pit_fine = eval_tri_noise(uv, 0.028, 19u, true);
+        let pit_med = eval_tri_noise(uv, 0.075, 23u, true);
+        let ablation = 0.60 * pit_fine.value + 0.40 * pit_med.value;
+        // Grazing micro-recess shadowing makes laser-ablated marks read as etched into the epoxy.
+        let recess_grazing = mix(0.84, 1.0, smoothstep(0.18, 0.68, abs(dot(n_geom, f.v))));
+        base = base * mix(0.90, 1.06, clamp(ablation, 0.0, 1.0)) * recess_grazing;
+        parameters.y = clamp(parameters.y + (ablation - 0.5) * 0.10 * strength, 0.76, 0.90);
+        // Negated gradient models shallow concave laser-ablation micro-pits.
+        n = sc_normal_from_height(n_geom, -(pit_fine.grad * 0.65 + pit_med.grad * 0.35) * strength, 0.00075);
     }
 
     let shaded = pbr_shade_pcb(base, parameters, coat, n, coat_n, anisotropy, aniso_t, f);

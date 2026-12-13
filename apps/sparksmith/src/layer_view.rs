@@ -287,6 +287,7 @@ pub struct StudioPopoverControls<'a> {
     pub realistic: bool,
     pub backdrop: &'a mut crate::lighting::StudioBackdrop,
     pub studio_preset: &'a mut crate::pcb_renderer::StudioPreset,
+    pub export_studio_render: &'a mut bool,
 }
 
 /// The navigation bar's layer button and its popover of toggles for a
@@ -500,6 +501,17 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
                     }
                 }
             });
+        }
+        ui.add_space(t.space_4);
+        if sparksmith_ui::ui_kit::button(
+            ui,
+            "Export Studio Render…",
+            sparksmith_ui::ui_kit::Button::Normal,
+        )
+        .clicked()
+        {
+            *studio.export_studio_render = true;
+            ui.close();
         }
     }
     crate::kit::hint(

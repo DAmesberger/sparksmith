@@ -504,6 +504,8 @@ pub enum AppCommand {
     /// their pads, and report (`project.check-bodies`).
     CheckBodies,
     Export,
+    /// Open File › Export Studio Render… (4K/8K progressive Halton AA PNG).
+    ExportStudioRender,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
     /// Preview and export C / Rust / Zephyr firmware pin configuration.
@@ -714,6 +716,7 @@ impl Command {
                 A::ReportStuckRoute => "entry/layout.autoroute",
                 A::CheckBodies => "panel/issues",
                 A::Export => "entry/project.export_native",
+                A::ExportStudioRender => "panel/model-3d",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
                 A::ExportFirmware => "entry/firmware.export",
                 A::PublishPartHub => "entry/library.publish_to_registry",
@@ -1495,6 +1498,13 @@ fn defaults() -> Vec<Command> {
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")
             .keywords("solidcraft step stp glb gltf 3d model native parametric export"),
+        app(
+            "file.export-studio-render",
+            "Export Studio Render…",
+            A::ExportStudioRender,
+        )
+        .icon("export")
+        .keywords("studio render 4k 8k png photo photorealistic halton aa export image"),
         app(
             "file.export-schematic-pdf",
             "Export schematic PDF…",

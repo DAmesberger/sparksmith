@@ -490,6 +490,31 @@
     ]
   },
   {
+    "id": "command/file.export-studio-render",
+    "title": "Export Studio Render…",
+    "summary": "Export Studio Render from any workspace.",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "studio",
+      "render",
+      "4k",
+      "8k",
+      "png",
+      "photo",
+      "photorealistic",
+      "halton",
+      "aa",
+      "export",
+      "image"
+    ]
+  },
+  {
     "id": "command/file.import-kicad",
     "title": "Import KiCad project…",
     "summary": "Import KiCad project from any workspace.",
