@@ -25,8 +25,9 @@ pub use erc::{
 };
 pub use ffc::{FfcFoldTopology, FfcPinOrder, ResolvedFfc};
 pub use flex::{
-    build_flex_stiffener_meshes, fold_mesh_part_on_flex_board, fold_point_on_flex_board,
-    folded_board_aabb, validate_flex_board,
+    bend_region_from_bend_line, build_flex_stiffener_meshes, effective_bend_regions,
+    fold_mesh_part_on_flex_board, fold_point_on_flex_board, folded_board_aabb, validate_flex_board,
+    validate_flex_board_with_stackup,
 };
 pub use harness::{ResolvedHarness, ResolvedWire};
 pub use interconnect::{
@@ -39,9 +40,10 @@ pub use mesh::{
     build_wire_harness_meshes,
 };
 pub use model::{
-    ASSEMBLY_SCHEMA_VERSION, AssemblyPanelDefaults, AssemblySpec, BoardEntry, BoardPlacement,
-    BoardSubstrate, BoardToBoardLink, ConductorKind, ContactSide, FfcCableType, FfcRibbonLink,
-    FlexBendRegion, FlexStiffenerZone, FoldAxis, HarnessWire, Interconnect, LinkedMechanicalRef,
-    MateConstraint, PinMapMode, WireHarnessLink,
+    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblyPanelDefaults, AssemblySpec, BoardEntry,
+    BoardPlacement, BoardSourceRef, BoardSubstrate, BoardToBoardLink, ConductorKind, ContactSide,
+    FfcCableType, FfcRibbonLink, FlexBendRegion, FlexStiffenerZone, FoldAxis, HarnessWire,
+    Interconnect, LinkedMechanicalRef, MateConstraint, MechanicalSourceRef, PinMapMode,
+    WireHarnessLink,
 };
 pub use panel::{generate_assembly_panel, suggest_assembly_panel};

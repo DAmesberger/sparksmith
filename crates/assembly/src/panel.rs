@@ -44,7 +44,7 @@ pub fn suggest_assembly_panel(
             id: &b.id,
             prefix: b.effective_prefix(),
             title: b.title.as_deref(),
-            project_path: Some(&b.project_path),
+            project_path: b.project_path.as_deref(),
             project,
             count,
         });
