@@ -360,6 +360,14 @@
       "/v1/share/maker/blinky/project.sparksmith"
     ],
     [
+      "GET",
+      "/v1/share/maker/blinky/fab.zip"
+    ],
+    [
+      "GET",
+      "/v1/fab-providers.json"
+    ],
+    [
       "POST",
       "/v1/reports"
     ],
@@ -544,6 +552,10 @@
     [
       "DELETE",
       "/v1/share/maker/blinky"
+    ],
+    [
+      "POST",
+      "/v1/fab-providers.json"
     ]
   ],
   "manifest": "6e38796ecf300966746dd154e25b19a7df5762605b68fd92ac6fba83980000fd",

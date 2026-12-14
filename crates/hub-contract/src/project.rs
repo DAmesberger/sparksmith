@@ -8,19 +8,21 @@
 use crate::ai::AiPrivacyMode;
 use crate::assembly::{AssemblySummary, BoardSubstrateKind};
 use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy};
-use crate::hash::base64_decode;
+use crate::fab_order::{FabProviderId, PublicFabOrderLink};
+use crate::hash::{base64_decode, bytes_hash};
 use crate::ids::{BoardSlug, ContentHash};
 use crate::limits::{
     MAX_BOARD_ROLE, MAX_BOARDS_PER_PROJECT, MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES,
-    MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_LABEL, MAX_LIST_ROWS, MAX_MACHINE, MAX_MILESTONE_SIGNOFFS,
-    MAX_NAME, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_REASON, MAX_RENDER_BYTES,
-    MAX_SUMMARY, MAX_TITLE,
+    MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_FAB_ZIP_BYTES, MAX_LABEL, MAX_LIST_ROWS, MAX_MACHINE,
+    MAX_MILESTONE_SIGNOFFS, MAX_NAME, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_REASON,
+    MAX_RENDER_BYTES, MAX_SUMMARY, MAX_TITLE,
 };
 use crate::org::{MemberRow, OrgSlug};
 use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visibility};
 use crate::review::{ResearchDocSummary, WorkspaceReviewCounts, WorkspaceRole};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// The `format` of a [`Bom`].
 pub const BOM_FORMAT: u32 = 1;
@@ -375,6 +377,19 @@ pub struct ProjectUpload {
     /// E2EE encryption header when this revision upload carries ciphertext (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<Box<E2eeEnvelope>>,
+    /// Optional verified public fabrication ZIP (`fab.zip`), standard padded
+    /// base64, bounded to [`MAX_FAB_ZIP_BYTES`] (1.13). Allowed on public,
+    /// non-E2EE revisions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_zip: Option<String>,
+    /// Optional SHA-256 of the verified public fabrication ZIP (1.13). Allowed
+    /// on public, non-E2EE revisions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_fab_zip_sha256: Option<ContentHash>,
+    /// Optional list of fab providers whose manufacturing rules this board
+    /// passed locally (1.13, non-E2EE revisions only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_fab_providers: Vec<FabProviderId>,
 }
 
 /// Immutable engineering quality scorecard attached to a hardware ECO revision (1.9).
@@ -591,24 +606,23 @@ pub struct UploadBytes {
     pub model: Vec<u8>,
     pub top: Vec<u8>,
     pub bottom: Vec<u8>,
+    pub fab_zip: Option<Vec<u8>>,
+}
+
+fn decode_base64_bounded(text: &str, max: usize, what: &str) -> Result<Vec<u8>> {
+    if text.len() > max.div_ceil(3) * 4 {
+        return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
+    }
+    let data = base64_decode(text)
+        .ok_or_else(|| Error::Invalid(format!("{what} is not standard base64")))?;
+    if data.len() > max {
+        return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
+    }
+    Ok(data)
 }
 
 impl ProjectUpload {
-    /// Decode the file and previews, refusing text that is not canonical
-    /// base64 and anything over its bound; check the BOM. A plan's own
-    /// smaller bound is the server's to apply.
-    pub fn decode(&self) -> Result<UploadBytes> {
-        let bytes = |text: &str, max: usize, what: &str| {
-            if text.len() > max.div_ceil(3) * 4 {
-                return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
-            }
-            let data = base64_decode(text)
-                .ok_or_else(|| Error::Invalid(format!("{what} is not standard base64")))?;
-            if data.len() > max {
-                return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
-            }
-            Ok(data)
-        };
+    fn check_metadata(&self) -> Result<()> {
         self.previews.bom.check()?;
         if let Some(eco) = &self.eco {
             eco.check()?;
@@ -616,11 +630,73 @@ impl ProjectUpload {
         if let Some(e2ee) = &self.e2ee {
             e2ee.check()?;
         }
+        if self.fab_zip.is_some() || self.public_fab_zip_sha256.is_some() {
+            if self.e2ee.is_some() {
+                return Err(Error::Invalid(
+                    "public fabrication ZIP is forbidden on E2EE revisions".into(),
+                ));
+            }
+            if self.visibility != Visibility::Public {
+                return Err(Error::Invalid(
+                    "public fabrication ZIP is only allowed on public revisions".into(),
+                ));
+            }
+        }
+        if !self.compatible_fab_providers.is_empty() {
+            if self.e2ee.is_some() {
+                return Err(Error::Invalid(
+                    "compatible_fab_providers is forbidden on E2EE revisions".into(),
+                ));
+            }
+            check_unique_fab_providers(&self.compatible_fab_providers)?;
+        }
+        Ok(())
+    }
+
+    fn decode_fab_zip(&self) -> Result<Option<Vec<u8>>> {
+        let Some(fab_zip) = &self.fab_zip else {
+            return Ok(None);
+        };
+        let data = decode_base64_bounded(fab_zip, MAX_FAB_ZIP_BYTES, "the public fabrication ZIP")?;
+        if let Some(expected) = self.public_fab_zip_sha256
+            && bytes_hash(&data) != expected
+        {
+            return Err(Error::Invalid(
+                "public_fab_zip_sha256 does not match fab_zip bytes".into(),
+            ));
+        }
+        Ok(Some(data))
+    }
+
+    /// Validate BOM, optional ECO/E2EE headers, public-only fab ZIP privacy
+    /// boundary, and optional `fab_zip` encoding/hash/size bounds.
+    pub fn check(&self) -> Result<()> {
+        self.check_metadata()?;
+        let _ = self.decode_fab_zip()?;
+        Ok(())
+    }
+
+    /// Decode the file, previews, and optional public fabrication ZIP, refusing
+    /// text that is not canonical base64 and anything over its bound; check the
+    /// BOM, ECO, E2EE, and public-only fab ZIP invariants. A plan's own smaller
+    /// bound is the server's to apply.
+    pub fn decode(&self) -> Result<UploadBytes> {
+        self.check_metadata()?;
+        let fab_zip = self.decode_fab_zip()?;
         Ok(UploadBytes {
-            file: bytes(&self.file, MAX_PROJECT_BYTES, "the project file")?,
-            model: bytes(&self.previews.model, MAX_PREVIEW_MODEL_BYTES, "the model")?,
-            top: bytes(&self.previews.top, MAX_RENDER_BYTES, "the top render")?,
-            bottom: bytes(&self.previews.bottom, MAX_RENDER_BYTES, "the bottom render")?,
+            file: decode_base64_bounded(&self.file, MAX_PROJECT_BYTES, "the project file")?,
+            model: decode_base64_bounded(
+                &self.previews.model,
+                MAX_PREVIEW_MODEL_BYTES,
+                "the model",
+            )?,
+            top: decode_base64_bounded(&self.previews.top, MAX_RENDER_BYTES, "the top render")?,
+            bottom: decode_base64_bounded(
+                &self.previews.bottom,
+                MAX_RENDER_BYTES,
+                "the bottom render",
+            )?,
+            fab_zip,
         })
     }
 }
@@ -643,6 +719,29 @@ pub struct RevisionInfo {
     /// Optional E2EE envelope header when this revision is encrypted (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<Box<E2eeEnvelope>>,
+    /// Optional SHA-256 of the verified public fabrication ZIP (1.13, public
+    /// non-E2EE revisions only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_fab_zip_sha256: Option<ContentHash>,
+}
+
+impl RevisionInfo {
+    /// Validate optional ECO/E2EE metadata and enforce that
+    /// `public_fab_zip_sha256` is never attached to an E2EE revision.
+    pub fn check(&self) -> Result<()> {
+        if let Some(eco) = &self.eco {
+            eco.check()?;
+        }
+        if let Some(e2ee) = &self.e2ee {
+            e2ee.check()?;
+            if self.public_fab_zip_sha256.is_some() {
+                return Err(Error::Invalid(
+                    "public_fab_zip_sha256 is forbidden on E2EE revisions".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A revision as its owner sees it: the reply to an upload and a row of
@@ -873,6 +972,61 @@ pub struct SharePage {
     /// Optional E2EE policy metadata for opt-in `#fragment` browser decryption (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<ProjectE2eePolicy>,
+    /// Byte size of the verified public `fab.zip` when offered (1.13, public
+    /// non-E2EE boards only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_zip_bytes: Option<u64>,
+    /// Optional pre-built 1-click public fab order links (1.13, public
+    /// non-E2EE boards only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fab_order_links: Vec<PublicFabOrderLink>,
+    /// Optional list of fab providers whose manufacturing rules this board
+    /// passed locally (1.13, non-E2EE boards only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_fab_providers: Vec<FabProviderId>,
+}
+
+impl SharePage {
+    /// Validate share page invariants, including refusal of public fab ZIP
+    /// metadata, compatibility lists, or order links on E2EE share pages.
+    pub fn check(&self) -> Result<()> {
+        self.revision.check()?;
+        self.bom.check()?;
+        self.remixes.check()?;
+        if (self.e2ee.is_some() || self.revision.e2ee.is_some())
+            && (self.fab_zip_bytes.is_some()
+                || !self.fab_order_links.is_empty()
+                || !self.compatible_fab_providers.is_empty())
+        {
+            return Err(Error::Invalid(
+                "public fab ordering artifacts are forbidden on E2EE share pages".into(),
+            ));
+        }
+        check_unique_fab_providers(&self.compatible_fab_providers)?;
+        if let Some(bytes) = self.fab_zip_bytes
+            && bytes > MAX_FAB_ZIP_BYTES as u64
+        {
+            return Err(Error::TooLarge(format!(
+                "fab_zip_bytes exceeds {MAX_FAB_ZIP_BYTES} bytes"
+            )));
+        }
+        for link in &self.fab_order_links {
+            link.check().map_err(Error::Invalid)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_unique_fab_providers(providers: &[FabProviderId]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for &id in providers {
+        if !seen.insert(id) {
+            return Err(Error::Invalid(format!(
+                "duplicate fab provider '{id}' in compatible_fab_providers"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A file of a share page, of its shown revision; served as itself, not as
@@ -887,10 +1041,18 @@ pub enum ShareFile {
     Bottom,
     /// `project.sparksmith`, when the owner offers it.
     Project,
+    /// `fab.zip`, verified public fabrication archive for public non-E2EE boards (1.13).
+    FabZip,
 }
 
 impl ShareFile {
-    pub const ALL: [Self; 4] = [Self::Model, Self::Top, Self::Bottom, Self::Project];
+    pub const ALL: [Self; 5] = [
+        Self::Model,
+        Self::Top,
+        Self::Bottom,
+        Self::Project,
+        Self::FabZip,
+    ];
 
     /// Its last path segment.
     pub fn file_name(self) -> &'static str {
@@ -899,6 +1061,7 @@ impl ShareFile {
             Self::Top => "top.png",
             Self::Bottom => "bottom.png",
             Self::Project => "project.sparksmith",
+            Self::FabZip => "fab.zip",
         }
     }
 
@@ -912,6 +1075,7 @@ impl ShareFile {
             Self::Model => "model/gltf-binary",
             Self::Top | Self::Bottom => "image/png",
             Self::Project => "application/octet-stream",
+            Self::FabZip => "application/zip",
         }
     }
 
@@ -921,6 +1085,7 @@ impl ShareFile {
             Self::Model => MAX_PREVIEW_MODEL_BYTES,
             Self::Top | Self::Bottom => MAX_RENDER_BYTES,
             Self::Project => MAX_PROJECT_BYTES,
+            Self::FabZip => MAX_FAB_ZIP_BYTES,
         }
     }
 }

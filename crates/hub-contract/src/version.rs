@@ -78,7 +78,11 @@ pub const MAJOR: u32 = 1;
 /// Unified 2D/3D Review Notes & Discipline Sign-Offs` (`BoardSlug`, `assembly`
 /// module, `/boards/{board}/...`, `/assemblies/...`, `/bom`, project members,
 /// `OrgDetailReply.projects`, zero legacy `Program*` types or routes).
-pub const MINOR: u32 = 12;
+/// 13: 1-Click PCB fab ordering (`fab_order` module, `GET /v1/fab-providers.json`,
+/// `ShareFile::FabZip` (`fab.zip`), `MAX_FAB_ZIP_BYTES`, optional public-only
+/// `fab_zip` / `public_fab_zip_sha256` on `ProjectUpload` & `RevisionInfo`,
+/// and `fab_zip_bytes` / `fab_order_links` on `SharePage`).
+pub const MINOR: u32 = 13;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

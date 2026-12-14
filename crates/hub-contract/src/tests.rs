@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -922,7 +922,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1245,7 +1245,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1490,7 +1490,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1637,7 +1637,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     };
     use crate::route::{Auth, Caching, Method};
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
 
     // 1. BoardSlug validation & default `"main"`.
     assert_eq!(BoardSlug::default().as_str(), DEFAULT_BOARD_SLUG);
@@ -2048,6 +2048,399 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/assemblies/0").is_err());
     assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/assemblies/01").is_err());
     assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/boards/main/diff").is_err());
+
+    Ok(())
+}
+
+#[test]
+fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible {
+    use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy};
+    use crate::fab_order::{
+        FAB_PROVIDERS_MANIFEST_PATH, FAB_PROVIDERS_SCHEMA_VERSION, FabProviderConfig,
+        FabProviderId, FabProvidersManifest, PublicFabOrderLink, build_aisler_new_url,
+        build_aisler_revision_url, build_public_order_url, validate_provider_url,
+    };
+    use crate::hash::{base64_encode, bytes_hash};
+    use crate::limits::{MAX_FAB_PROVIDERS_BYTES, MAX_FAB_ZIP_BYTES};
+    use crate::project::{ProjectRef, ProjectUpload, RevisionInfo, ShareFile, SharePage};
+    use crate::publish::{EntryName, PublisherSlug, Visibility};
+    use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
+    use std::str::FromStr;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!(FAB_PROVIDERS_MANIFEST_PATH, "/v1/fab-providers.json");
+    assert_eq!(FAB_PROVIDERS_SCHEMA_VERSION, 1);
+    assert_eq!(MAX_FAB_ZIP_BYTES, 16 * 1024 * 1024);
+
+    // 1. FabProviderId wire spellings, Display, parse & FromStr.
+    let expected_ids = [
+        (FabProviderId::Aisler, "aisler"),
+        (FabProviderId::PcbWay, "pcbway"),
+        (FabProviderId::OshPark, "oshpark"),
+    ];
+    for (id, wire) in expected_ids {
+        assert_eq!(id.as_str(), wire);
+        assert_eq!(id.to_string(), wire);
+        assert_eq!(FabProviderId::parse(wire), Some(id));
+        assert_eq!(FabProviderId::from_str(wire), Ok(id));
+        assert_eq!(serde_json::to_string(&id)?, format!("\"{wire}\""));
+        let decoded: FabProviderId = serde_json::from_str(&format!("\"{wire}\""))?;
+        assert_eq!(decoded, id);
+    }
+    assert!(FabProviderId::from_str("jlcpcb").is_err());
+    assert!(FabProviderId::from_str("AISLER").is_err());
+    assert!(serde_json::from_str::<FabProviderId>("\"pcb_way\"").is_err());
+
+    // 2. Builtin defaults & committed vector round-trip.
+    round_trips::<FabProvidersManifest>(vectors::FAB_PROVIDERS)?;
+    let manifest: FabProvidersManifest = serde_json::from_slice(vectors::FAB_PROVIDERS)?;
+    assert_eq!(manifest, FabProvidersManifest::builtin_defaults());
+    manifest.check().map_err(Error::Invalid)?;
+    let aisler = manifest
+        .provider(FabProviderId::Aisler)
+        .ok_or("missing aisler")?;
+    let pcbway = manifest
+        .provider(FabProviderId::PcbWay)
+        .ok_or("missing pcbway")?;
+    let oshpark = manifest
+        .provider(FabProviderId::OshPark)
+        .ok_or("missing oshpark")?;
+    assert_eq!(aisler.fabricator_id, "aisler");
+    assert_eq!(pcbway.fabricator_id, "pcbway");
+    assert_eq!(oshpark.fabricator_id, "oshpark");
+    assert_eq!(aisler.region, "EU");
+    assert_eq!(pcbway.region, "Global");
+    assert_eq!(oshpark.region, "US");
+    assert!(aisler.supports_direct_upload && aisler.supports_public_url_import);
+    assert!(pcbway.supports_direct_upload && !pcbway.supports_public_url_import);
+    assert!(oshpark.supports_direct_upload && oshpark.supports_public_url_import);
+
+    // Unknown fields rejected (`deny_unknown_fields`).
+    assert!(
+        serde_json::from_str::<FabProvidersManifest>(
+            r#"{"schema_version":1,"providers":[],"extra":true}"#
+        )
+        .is_err()
+    );
+
+    // Manifest check rejects bad schema version, duplicate IDs, empty labels, bad ref_code.
+    let mut bad_schema = manifest.clone();
+    bad_schema.schema_version = 2;
+    assert!(bad_schema.check().is_err());
+
+    let mut dup_ids = manifest.clone();
+    dup_ids.providers.push(aisler.clone());
+    assert!(dup_ids.check().is_err());
+
+    let mut bad_ref = aisler.clone();
+    bad_ref.ref_code = Some("spark&evil=1".into());
+    assert!(bad_ref.check().is_err());
+
+    let mut empty_name = aisler.clone();
+    empty_name.name = "   ".into();
+    assert!(empty_name.check().is_err());
+
+    for bad_fab_id in ["", "Aisler", "aisler_eu", "-aisler", "aisler-", "a--b"] {
+        let mut bad_cfg = aisler.clone();
+        bad_cfg.fabricator_id = bad_fab_id.into();
+        assert!(
+            bad_cfg.check().is_err(),
+            "expected bad fabricator_id '{bad_fab_id}' to be rejected"
+        );
+    }
+    let mut dashed_fab = aisler.clone();
+    dashed_fab.fabricator_id = "aisler-eu-2".into();
+    assert!(dashed_fab.check().is_ok());
+
+    // 3. Pure URL builders.
+    assert_eq!(
+        build_aisler_new_url(aisler).map_err(Error::Invalid)?,
+        "https://aisler.net/p/new.json?ref=sparksmith"
+    );
+    let mut aisler_no_ref = aisler.clone();
+    aisler_no_ref.ref_code = None;
+    assert_eq!(
+        build_aisler_new_url(&aisler_no_ref).map_err(Error::Invalid)?,
+        "https://aisler.net/p/new.json"
+    );
+    assert!(build_aisler_new_url(pcbway).is_err());
+
+    assert_eq!(
+        build_aisler_revision_url(aisler, "ABCD1234").map_err(Error::Invalid)?,
+        "https://aisler.net/p/ABCD1234/uploads.json"
+    );
+    assert_eq!(
+        build_aisler_revision_url(aisler, "proj_01-ab").map_err(Error::Invalid)?,
+        "https://aisler.net/p/proj_01-ab/uploads.json"
+    );
+    for bad_project_id in [
+        "",
+        "abc",
+        "a_project_id_that_is_way_too_long_33c",
+        "../admin",
+        "ab/cd",
+        "abcd?x=1",
+        "abcd#frag",
+        "abcd efgh",
+    ] {
+        assert!(
+            build_aisler_revision_url(aisler, bad_project_id).is_err(),
+            "expected bad project_id '{bad_project_id}' to be rejected"
+        );
+    }
+
+    let zip_url = "https://hub.sparksmith.io/v1/share/maker/blinky/fab.zip";
+    assert_eq!(
+        build_public_order_url(aisler, zip_url).map_err(Error::Invalid)?,
+        "https://aisler.net/p/new?url=https%3A%2F%2Fhub.sparksmith.io%2Fv1%2Fshare%2Fmaker%2Fblinky%2Ffab.zip&ref=sparksmith"
+    );
+    assert_eq!(
+        build_public_order_url(&aisler_no_ref, zip_url).map_err(Error::Invalid)?,
+        "https://aisler.net/p/new?url=https%3A%2F%2Fhub.sparksmith.io%2Fv1%2Fshare%2Fmaker%2Fblinky%2Ffab.zip"
+    );
+    assert_eq!(
+        build_public_order_url(oshpark, zip_url).map_err(Error::Invalid)?,
+        "https://oshpark.com/import?url=https%3A%2F%2Fhub.sparksmith.io%2Fv1%2Fshare%2Fmaker%2Fblinky%2Ffab.zip"
+    );
+    assert!(build_public_order_url(pcbway, zip_url).is_err());
+
+    let links = manifest
+        .public_order_links(zip_url)
+        .map_err(Error::Invalid)?;
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].provider, FabProviderId::Aisler);
+    assert_eq!(links[1].provider, FabProviderId::OshPark);
+
+    for bad_zip_url in [
+        "http://hub.sparksmith.io/v1/share/maker/blinky/fab.zip",
+        "https://127.0.0.1/fab.zip",
+        "https://[::1]/fab.zip",
+        "https://localhost/fab.zip",
+        "https://user@hub.sparksmith.io/fab.zip",
+        "javascript:alert(1)",
+    ] {
+        assert!(
+            build_public_order_url(aisler, bad_zip_url).is_err(),
+            "expected bad public_zip_url '{bad_zip_url}' to be rejected"
+        );
+    }
+
+    // 4. Strict HTTPS domain allowlist security tests (manifest + dynamic redirects).
+    for (provider, good_url) in [
+        (FabProviderId::Aisler, "https://aisler.net/p/new.json"),
+        (
+            FabProviderId::Aisler,
+            "https://app.aisler.net/p/ABCD1234/status",
+        ),
+        (FabProviderId::Aisler, "https://aisler.net:443/p/ABCD1234"),
+        (
+            FabProviderId::PcbWay,
+            "https://www.pcbway.com/Common/KiCadUpFile/",
+        ),
+        (FabProviderId::PcbWay, "https://pcbway.com/quote/123"),
+        (FabProviderId::OshPark, "https://oshpark.com/import.json"),
+        (
+            FabProviderId::OshPark,
+            "https://uploads.oshpark.com/uploads/abc",
+        ),
+    ] {
+        assert!(
+            validate_provider_url(provider, good_url).is_ok(),
+            "expected '{good_url}' to be accepted for {provider}"
+        );
+    }
+
+    for (provider, evil_url) in [
+        (FabProviderId::Aisler, "http://aisler.net/p/new.json"),
+        (FabProviderId::Aisler, "HTTPS://aisler.net/p/new.json"),
+        (FabProviderId::Aisler, "https://evil.com/p/new.json"),
+        (
+            FabProviderId::Aisler,
+            "https://aisler.net@evil.com/p/new.json",
+        ),
+        (
+            FabProviderId::Aisler,
+            "https://aisler.net.evil.com/p/new.json",
+        ),
+        (FabProviderId::Aisler, "https://evilaisler.net/p/new.json"),
+        (
+            FabProviderId::Aisler,
+            r"https://aisler.net\@evil.com/p/new.json",
+        ),
+        (FabProviderId::Aisler, "https://127.0.0.1/p/new.json"),
+        (FabProviderId::Aisler, "https://[::1]/p/new.json"),
+        (FabProviderId::Aisler, "https://aisler.net:8443/p/new.json"),
+        (FabProviderId::Aisler, "https://aisler.net/p/new.json\r\n"),
+        (FabProviderId::Aisler, "https://aisler.net/p/new json"),
+        (FabProviderId::Aisler, "https://aisler.net/p/../admin"),
+        (
+            FabProviderId::Aisler,
+            "https://aisler.net/p/{project_id}/uploads.json",
+        ),
+        (FabProviderId::Aisler, "https://oshpark.com/import.json"),
+        (FabProviderId::PcbWay, "https://aisler.net/p/new.json"),
+        (
+            FabProviderId::OshPark,
+            "https://www.pcbway.com/Common/KiCadUpFile/",
+        ),
+    ] {
+        assert!(
+            validate_provider_url(provider, evil_url).is_err(),
+            "expected '{evil_url}' to be rejected for {provider}"
+        );
+    }
+
+    // Template with placeholder in host must be rejected.
+    let bad_host_template = FabProviderConfig {
+        revision_upload_url_template: Some("https://{project_id}.aisler.net/uploads.json".into()),
+        ..aisler.clone()
+    };
+    assert!(bad_host_template.check().is_err());
+
+    // 5. Route::FabProvidersManifest & ShareFile::FabZip.
+    let route = Route::FabProvidersManifest;
+    assert_eq!(route.method(), Method::Get);
+    assert_eq!(route.path(), FAB_PROVIDERS_MANIFEST_PATH);
+    assert_eq!(route.target(), FAB_PROVIDERS_MANIFEST_PATH);
+    assert_eq!(route.auth(), Auth::Public);
+    assert_eq!(route.caching(), Caching::ShortPublic);
+    assert_eq!(route.caching().header(), "public, max-age=300");
+    assert_eq!(route.max_reply(), MAX_FAB_PROVIDERS_BYTES);
+    assert_eq!(route.max_request(), 0);
+    assert_eq!(route.reply_media_type(), MEDIA_TYPE);
+    assert_eq!(
+        Route::parse("GET", "/v1/fab-providers.json").ok(),
+        Some(Route::FabProvidersManifest)
+    );
+    assert!(Route::parse("POST", "/v1/fab-providers.json").is_err());
+
+    assert_eq!(ShareFile::FabZip.file_name(), "fab.zip");
+    assert_eq!(ShareFile::FabZip.media_type(), "application/zip");
+    assert_eq!(ShareFile::FabZip.max_bytes(), MAX_FAB_ZIP_BYTES);
+    assert_eq!(ShareFile::parse("fab.zip"), Some(ShareFile::FabZip));
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("maker").ok_or("pub")?,
+        project: EntryName::parse("blinky").ok_or("proj")?,
+    };
+    let fab_route = Route::ShareFile(pref, ShareFile::FabZip);
+    assert_eq!(fab_route.target(), "/v1/share/maker/blinky/fab.zip");
+    assert_eq!(fab_route.reply_media_type(), "application/zip");
+    assert_eq!(fab_route.max_reply(), MAX_FAB_ZIP_BYTES as u64);
+    assert_eq!(
+        Route::parse("GET", "/v1/share/maker/blinky/fab.zip").ok(),
+        Some(fab_route)
+    );
+
+    // 6. ProjectUpload, RevisionInfo & SharePage public-only / zero-E2EE fab ZIP enforcement.
+    let zip_bytes = b"PK\x03\x04dummy-verified-fab-zip";
+    let zip_sha = bytes_hash(zip_bytes);
+    let e2ee_env: E2eeEnvelope = serde_json::from_slice(vectors::E2EE_ENVELOPE)?;
+    let e2ee_policy: ProjectE2eePolicy = serde_json::from_slice(vectors::PROJECT_E2EE_POLICY)?;
+
+    let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
+    assert_eq!(upload.visibility, Visibility::Public);
+    upload.fab_zip = Some(base64_encode(zip_bytes));
+    upload.public_fab_zip_sha256 = Some(zip_sha);
+    upload.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::OshPark];
+    upload.check()?;
+    let decoded = upload.decode()?;
+    assert_eq!(decoded.fab_zip.as_deref(), Some(zip_bytes.as_slice()));
+
+    // Duplicate compatible_fab_providers rejected.
+    let mut dup_compat = upload.clone();
+    dup_compat.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::Aisler];
+    assert!(matches!(dup_compat.check(), Err(Error::Invalid(_))));
+
+    // E2EE + compatible_fab_providers (even without fab_zip) MUST be refused!
+    let mut e2ee_compat_only = upload.clone();
+    e2ee_compat_only.fab_zip = None;
+    e2ee_compat_only.public_fab_zip_sha256 = None;
+    e2ee_compat_only.e2ee = Some(Box::new(e2ee_env.clone()));
+    assert!(matches!(e2ee_compat_only.check(), Err(Error::Invalid(_))));
+
+    // Mismatched hash rejected.
+    let mut bad_hash_upload = upload.clone();
+    bad_hash_upload.public_fab_zip_sha256 = Some(bytes_hash(b"different"));
+    assert!(matches!(bad_hash_upload.check(), Err(Error::Invalid(_))));
+    assert!(matches!(bad_hash_upload.decode(), Err(Error::Invalid(_))));
+
+    // Invalid base64 & oversized fab_zip rejected.
+    let mut bad_b64_upload = upload.clone();
+    bad_b64_upload.fab_zip = Some("not-base64!".into());
+    assert!(matches!(bad_b64_upload.check(), Err(Error::Invalid(_))));
+
+    let mut huge_zip_upload = upload.clone();
+    huge_zip_upload.fab_zip = Some("A".repeat(MAX_FAB_ZIP_BYTES.div_ceil(3) * 4 + 4));
+    assert!(matches!(huge_zip_upload.check(), Err(Error::TooLarge(_))));
+
+    // E2EE + fab_zip or public_fab_zip_sha256 MUST be refused!
+    let mut e2ee_with_zip = upload.clone();
+    e2ee_with_zip.e2ee = Some(Box::new(e2ee_env.clone()));
+    assert!(matches!(e2ee_with_zip.check(), Err(Error::Invalid(_))));
+    assert!(matches!(e2ee_with_zip.decode(), Err(Error::Invalid(_))));
+
+    let mut e2ee_with_sha_only = upload.clone();
+    e2ee_with_sha_only.fab_zip = None;
+    e2ee_with_sha_only.e2ee = Some(Box::new(e2ee_env.clone()));
+    assert!(matches!(e2ee_with_sha_only.check(), Err(Error::Invalid(_))));
+
+    // Private / Link visibility + fab_zip or public_fab_zip_sha256 MUST be refused!
+    for non_public in [Visibility::Private, Visibility::Link] {
+        let mut non_pub_upload = upload.clone();
+        non_pub_upload.visibility = non_public;
+        assert!(matches!(non_pub_upload.check(), Err(Error::Invalid(_))));
+    }
+
+    // RevisionInfo check refuses E2EE + public_fab_zip_sha256.
+    let mut rev_info = RevisionInfo {
+        sha256: bytes_hash(b"board"),
+        parent: None,
+        bytes: 128,
+        uploaded_at: 1_765_200_000,
+        eco: None,
+        e2ee: None,
+        public_fab_zip_sha256: Some(zip_sha),
+    };
+    rev_info.check()?;
+    rev_info.e2ee = Some(Box::new(e2ee_env));
+    assert!(matches!(rev_info.check(), Err(Error::Invalid(_))));
+
+    // SharePage check accepts public fab metadata and refuses E2EE + fab metadata or evil URLs.
+    let mut share: SharePage = serde_json::from_slice(vectors::SHARE)?;
+    share.fab_zip_bytes = Some(zip_bytes.len() as u64);
+    share.fab_order_links = links;
+    share.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::OshPark];
+    share.check()?;
+
+    let mut share_dup_compat = share.clone();
+    share_dup_compat.compatible_fab_providers =
+        vec![FabProviderId::OshPark, FabProviderId::OshPark];
+    assert!(matches!(share_dup_compat.check(), Err(Error::Invalid(_))));
+
+    let mut share_e2ee = share.clone();
+    share_e2ee.e2ee = Some(e2ee_policy.clone());
+    assert!(matches!(share_e2ee.check(), Err(Error::Invalid(_))));
+
+    let mut share_e2ee_compat_only = serde_json::from_slice::<SharePage>(vectors::SHARE)?;
+    share_e2ee_compat_only.e2ee = Some(e2ee_policy);
+    share_e2ee_compat_only.compatible_fab_providers = vec![FabProviderId::Aisler];
+    assert!(matches!(
+        share_e2ee_compat_only.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut share_huge = share.clone();
+    share_huge.fab_zip_bytes = Some(MAX_FAB_ZIP_BYTES as u64 + 1);
+    assert!(matches!(share_huge.check(), Err(Error::TooLarge(_))));
+
+    let mut share_evil_link = share;
+    share_evil_link.fab_order_links = vec![PublicFabOrderLink {
+        provider: FabProviderId::Aisler,
+        name: "AISLER".into(),
+        region: "EU".into(),
+        url: "https://evil.com/phish".into(),
+    }];
+    assert!(matches!(share_evil_link.check(), Err(Error::Invalid(_))));
 
     Ok(())
 }
