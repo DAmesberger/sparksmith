@@ -561,8 +561,8 @@ impl ExternalDriver {
                 } else {
                     saved_rev
                 };
-                (target_rev as i128 - engine_rev as i128)
-                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+                (target_rev as i128 - engine_rev as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64
             }
             _ => 0,
         };

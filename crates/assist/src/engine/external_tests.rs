@@ -846,7 +846,9 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
                         json!({"document": "exr6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3})
                     }
                     "package" => json!({"code": "SOT-23-6", "pitch": "0.95mm", "terminals": 6}),
-                    "package-values" => json!({"params": {}, "stated": {"count": 6, "pitch": {"value": "0.95"}}}),
+                    "package-values" => {
+                        json!({"params": {}, "stated": {"count": 6, "pitch": {"value": "0.95"}}})
+                    }
                     "pin-table" => json!({
                         "peripherals": [],
                         "pins": [
@@ -926,7 +928,10 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
     );
     match outcome {
         StepOutcome::Done { result, .. } => {
-            assert_eq!(result["pins"], "applied", "pins not applied: {result}\n{record}");
+            assert_eq!(
+                result["pins"], "applied",
+                "pins not applied: {result}\n{record}"
+            );
         }
         other => return Err(format!("expected Done, got {other:?}\n{record}").into()),
     }
