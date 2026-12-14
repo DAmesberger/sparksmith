@@ -907,7 +907,11 @@ id = "solidcraft-3d-export-and-assembly"
 title = "Native Parametric SolidCraft 3D Export & Linked Assemblies"
 workspace = "pcb-3d"
 unique_differentiator = true
-commands = ["file.export"]
+commands = [
+    "file.export",
+    "file.export-studio-render",
+    "project.assembly",
+]
 panels = []
 generators = []
 finding_domains = [
