@@ -25,7 +25,7 @@ impl Bench {
         let rect = Rect::from_min_size(Pos2::ZERO, SCREEN);
         let view = board_view(
             rect,
-            engine.project().board_size,
+            engine.project().board_size.to_mm_f64(),
             1.0,
             egui::Vec2::ZERO,
             false,
@@ -65,7 +65,7 @@ impl Bench {
         );
         *view = board_view(
             at,
-            engine.project().board_size,
+            engine.project().board_size.to_mm_f64(),
             editor.zoom,
             editor.pan,
             editor.from_bottom,
@@ -93,7 +93,7 @@ impl Bench {
     /// A via, where it is.
     fn via(&self) -> Result<(Id, Point), String> {
         let via = self.engine.project().vias.first().ok_or("no via")?;
-        Ok((via.id, via.position))
+        Ok((via.id, via.position_mm()))
     }
 }
 
@@ -106,14 +106,13 @@ fn the_card_is_what_a_click_would_pick() -> TestResult {
     let places: Vec<Point> = sparksmith_core::layout::placed_pads(&project)
         .iter()
         .map(|p| p.center())
-        .chain(project.placements.iter().map(|p| p.position))
-        .chain(project.vias.iter().map(|v| v.position))
-        .chain(
-            project
-                .tracks
-                .iter()
-                .map(|t| [(t.start[0] + t.end[0]) / 2.0, (t.start[1] + t.end[1]) / 2.0]),
-        )
+        .chain(project.placements.iter().map(|p| p.position_mm()))
+        .chain(project.vias.iter().map(|v| v.position_mm()))
+        .chain(project.tracks.iter().map(|t| {
+            let s = t.start_mm();
+            let e = t.end_mm();
+            [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0]
+        }))
         .collect();
     let mut kinds = std::collections::BTreeSet::new();
     for at in places {

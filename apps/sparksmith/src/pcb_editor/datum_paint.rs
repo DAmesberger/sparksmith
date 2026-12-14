@@ -81,13 +81,18 @@ fn cross(a: Vec3, b: Vec3) -> [f64; 3] {
 
 /// A loop's points in its own plane, arcs flattened.
 pub(super) fn loop_points(outline: &Outline) -> Vec<[f64; 2]> {
-    let mut points = vec![outline.start];
+    let mut points = vec![outline.start.to_mm_f64()];
     let mut at = outline.start;
     for segment in &outline.segments {
         match *segment {
-            Segment::Line { to } => points.push(to),
-            Segment::Arc { to, bulge } => {
-                points.extend(arc_points(at, to, bulge).into_iter().skip(1))
+            Segment::Line { to } => points.push(to.to_mm_f64()),
+            Segment::Arc(arc) => {
+                let bulge = arc.to_bulge(at);
+                points.extend(
+                    arc_points(at.to_mm_f64(), arc.end.to_mm_f64(), bulge)
+                        .into_iter()
+                        .skip(1),
+                )
             }
         }
         at = segment.to();
@@ -221,7 +226,7 @@ pub(super) fn geometry(
                     .segments
                     .iter()
                     .filter(|s| matches!(s, Segment::Line { .. }))
-                    .map(Segment::to)
+                    .map(|s| s.to().to_mm_f64())
                 {
                     segment(
                         painter,

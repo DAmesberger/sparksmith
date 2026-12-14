@@ -57,14 +57,13 @@ impl TrackDrag {
     /// have a direction.
     pub(super) fn of(project: &Project, track: Id, start: Point) -> Option<Self> {
         let t = project.tracks.iter().find(|t| t.id == track)?;
-        let length = distance(t.start, t.end);
+        let ts = t.start_mm();
+        let te = t.end_mm();
+        let length = distance(ts, te);
         (length > 1e-9).then(|| Self {
             track,
             start,
-            normal: [
-                -(t.end[1] - t.start[1]) / length,
-                (t.end[0] - t.start[0]) / length,
-            ],
+            normal: [-(te[1] - ts[1]) / length, (te[0] - ts[0]) / length],
             planned: None,
         })
     }
@@ -224,7 +223,10 @@ impl PcbEditor {
                 continue;
             }
             let selected = self.track == Some(track.id) || self.group.tracks.contains(&track.id);
-            for (end, pos) in [(TrackEnd::Start, track.start), (TrackEnd::End, track.end)] {
+            for (end, pos) in [
+                (TrackEnd::Start, track.start_mm()),
+                (TrackEnd::End, track.end_mm()),
+            ] {
                 let dist = view.screen(pos).distance(at);
                 if dist > CORNER_REACH_PX {
                     continue;

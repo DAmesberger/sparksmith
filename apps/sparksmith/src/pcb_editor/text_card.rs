@@ -44,7 +44,8 @@ impl PcbEditor {
             .get(&graphic)
             .copied()
             .unwrap_or_default();
-        let current_board = frame.board_position(stored.offset);
+        let stored_offset_mm = stored.offset.to_mm_f64();
+        let current_board = frame.board_position(stored_offset_mm);
         if self.sent.get(&Field::TextPosition) != Some(&self.text_position) {
             self.errors.0.remove(&Field::TextPosition);
         }
@@ -99,7 +100,7 @@ impl PcbEditor {
             if stored != TextPlacement::default() {
                 let state = if stored.hidden {
                     "Hidden on this part"
-                } else if differs(stored.offset, [0.0, 0.0]) {
+                } else if differs(stored_offset_mm, [0.0, 0.0]) {
                     "Moved on this part"
                 } else {
                     "Turned on this part"
@@ -110,7 +111,7 @@ impl PcbEditor {
         if self.card_escape {
             match focused.or(self.text_editing) {
                 Some(Field::TextPosition) => self.text_position = current_board,
-                Some(Field::TextOffset) => self.text_offset = stored.offset,
+                Some(Field::TextOffset) => self.text_offset = stored_offset_mm,
                 _ => {}
             }
         }
@@ -122,20 +123,22 @@ impl PcbEditor {
                 self.sent.insert(Field::TextPosition, self.text_position);
                 self.errors.0.remove(&Field::TextPosition);
                 origin_field = Field::TextPosition;
-                placement = Some(TextPlacement {
-                    offset: frame.offset_for_board(self.text_position),
-                    ..stored
-                });
-            } else if differs(self.text_offset, stored.offset)
+                if let Ok(offset) = sparksmith_core::units::PointNm::from_mm_f64_rounded(
+                    frame.offset_for_board(self.text_position),
+                ) {
+                    placement = Some(TextPlacement { offset, ..stored });
+                }
+            } else if differs(self.text_offset, stored_offset_mm)
                 && self.sent.get(&Field::TextOffset) != Some(&self.text_offset)
             {
                 self.sent.insert(Field::TextOffset, self.text_offset);
                 self.errors.0.remove(&Field::TextOffset);
                 origin_field = Field::TextOffset;
-                placement = Some(TextPlacement {
-                    offset: self.text_offset,
-                    ..stored
-                });
+                if let Ok(offset) =
+                    sparksmith_core::units::PointNm::from_mm_f64_rounded(self.text_offset)
+                {
+                    placement = Some(TextPlacement { offset, ..stored });
+                }
             }
         }
         if !reset && placement.is_none() {

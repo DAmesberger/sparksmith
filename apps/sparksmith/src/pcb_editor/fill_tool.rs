@@ -33,10 +33,30 @@ pub(super) struct FillDraw {
     pub priority: f64,
 }
 
+fn to_point_nm(p: Point) -> sparksmith_core::units::PointNm {
+    sparksmith_core::units::PointNm::from_mm_f64_rounded(p)
+        .unwrap_or(sparksmith_core::units::PointNm::ORIGIN)
+}
+
+fn segment_arc_or_line(from: Point, end: Point, through: Point) -> Segment {
+    if let Some(bulge) = fill_paint::bulge_through(from, end, through)
+        && let Ok(arc) = sparksmith_core::units::ArcNm::from_bulge_mm(from, end, bulge)
+    {
+        Segment::Arc(arc)
+    } else {
+        Segment::Line {
+            to: to_point_nm(end),
+        }
+    }
+}
+
 impl FillDraw {
     /// Where the outline has got to.
     pub fn last(&self) -> Option<Point> {
-        self.segments.last().map(Segment::to).or(self.start)
+        self.segments
+            .last()
+            .map(|s| s.to().to_mm_f64())
+            .or(self.start)
     }
 
     /// Drop the outline in progress (the tool's settings stay).
@@ -62,11 +82,7 @@ impl FillDraw {
                     return None;
                 }
                 Some(end) => {
-                    self.segments
-                        .push(match fill_paint::bulge_through(from, end, p) {
-                            Some(bulge) => Segment::Arc { to: end, bulge },
-                            None => Segment::Line { to: end },
-                        });
+                    self.segments.push(segment_arc_or_line(from, end, p));
                     let start = self.start?;
                     return (end == start && self.segments.len() >= 2)
                         .then(|| self.finish())
@@ -79,7 +95,9 @@ impl FillDraw {
         if to == from {
             return None;
         }
-        self.segments.push(Segment::Line { to });
+        self.segments.push(Segment::Line {
+            to: to_point_nm(to),
+        });
         (to == start).then(|| self.finish()).flatten()
     }
 
@@ -88,7 +106,9 @@ impl FillDraw {
         let start = self.start?;
         self.arc_end = None;
         if self.last() != Some(start) {
-            self.segments.push(Segment::Line { to: start });
+            self.segments.push(Segment::Line {
+                to: to_point_nm(start),
+            });
         }
         self.finish()
     }
@@ -104,13 +124,10 @@ impl FillDraw {
     /// one is an arc); the drawing is cleared either way once closed.
     fn finish(&mut self) -> Option<Outline> {
         let start = self.start?;
-        let arcs = self
-            .segments
-            .iter()
-            .any(|s| matches!(s, Segment::Arc { .. }));
+        let arcs = self.segments.iter().any(|s| matches!(s, Segment::Arc(..)));
         let enough = self.segments.len() >= 3 || (arcs && self.segments.len() >= 2);
         let outline = Outline {
-            start,
+            start: to_point_nm(start),
             segments: std::mem::take(&mut self.segments),
         };
         self.clear();
@@ -123,14 +140,16 @@ impl FillDraw {
         let from = self.last()?;
         let mut segments = self.segments.clone();
         match self.arc_end {
-            Some(end) => segments.push(match fill_paint::bulge_through(from, end, cursor) {
-                Some(bulge) => Segment::Arc { to: end, bulge },
-                None => Segment::Line { to: end },
+            Some(end) => segments.push(segment_arc_or_line(from, end, cursor)),
+            None if cursor != from => segments.push(Segment::Line {
+                to: to_point_nm(cursor),
             }),
-            None if cursor != from => segments.push(Segment::Line { to: cursor }),
             None => {}
         }
-        Some(Outline { start, segments })
+        Some(Outline {
+            start: to_point_nm(start),
+            segments,
+        })
     }
 }
 
@@ -166,15 +185,16 @@ impl HandleDrag {
 pub(super) fn edited(outline: &Outline, handle: Handle, to: Point) -> Option<Outline> {
     let mut out = outline.clone();
     let n = out.segments.len();
+    let to_nm = to_point_nm(to);
     match handle {
         Handle::Vertex(0) => {
-            out.start = to;
+            out.start = to_nm;
             let last = out.segments.last_mut()?;
-            set_end(last, to);
+            set_end(last, to_nm);
         }
         Handle::Vertex(i) => {
             let segment = out.segments.get_mut(i - 1).filter(|_| i < n)?;
-            set_end(segment, to);
+            set_end(segment, to_nm);
         }
         Handle::Mid(i) => {
             let from = fill_paint::vertices(outline).get(i).copied()?;
@@ -182,14 +202,11 @@ pub(super) fn edited(outline: &Outline, handle: Handle, to: Point) -> Option<Out
             let end = segment.to();
             match segment {
                 Segment::Line { .. } => {
-                    out.segments[i] = Segment::Line { to };
+                    out.segments[i] = Segment::Line { to: to_nm };
                     out.segments.insert(i + 1, Segment::Line { to: end });
                 }
-                Segment::Arc { .. } => {
-                    out.segments[i] = match fill_paint::bulge_through(from, end, to) {
-                        Some(bulge) => Segment::Arc { to: end, bulge },
-                        None => Segment::Line { to: end },
-                    };
+                Segment::Arc(..) => {
+                    out.segments[i] = segment_arc_or_line(from, end.to_mm_f64(), to);
                 }
             }
         }
@@ -197,9 +214,10 @@ pub(super) fn edited(outline: &Outline, handle: Handle, to: Point) -> Option<Out
     Some(out)
 }
 
-fn set_end(segment: &mut Segment, to: Point) {
+fn set_end(segment: &mut Segment, to: sparksmith_core::units::PointNm) {
     match segment {
-        Segment::Line { to: end } | Segment::Arc { to: end, .. } => *end = to,
+        Segment::Line { to: end } => *end = to,
+        Segment::Arc(arc) => arc.end = to,
     }
 }
 
@@ -350,7 +368,7 @@ impl PcbEditor {
         let at = cursor.map(snap);
         let outline = at.and_then(|c| self.fill_draw.preview(c)).or_else(|| {
             self.fill_draw.start.map(|start| Outline {
-                start,
+                start: to_point_nm(start),
                 segments: self.fill_draw.segments.clone(),
             })
         });
@@ -448,14 +466,21 @@ fn flat_open(outline: &Outline) -> Vec<Point> {
 mod tests {
     use super::*;
 
+    fn pt(p: Point) -> sparksmith_core::units::PointNm {
+        sparksmith_core::units::PointNm::new(
+            sparksmith_core::units::Nm::const_new((p[0] * 1_000_000.0).round() as i64),
+            sparksmith_core::units::Nm::const_new((p[1] * 1_000_000.0).round() as i64),
+        )
+    }
+
     fn square() -> Outline {
         Outline {
-            start: [0.0, 0.0],
+            start: pt([0.0, 0.0]),
             segments: vec![
-                Segment::Line { to: [4.0, 0.0] },
-                Segment::Line { to: [4.0, 4.0] },
-                Segment::Line { to: [0.0, 4.0] },
-                Segment::Line { to: [0.0, 0.0] },
+                Segment::Line { to: pt([4.0, 0.0]) },
+                Segment::Line { to: pt([4.0, 4.0]) },
+                Segment::Line { to: pt([0.0, 4.0]) },
+                Segment::Line { to: pt([0.0, 0.0]) },
             ],
         }
     }
@@ -475,10 +500,11 @@ mod tests {
         let outline = draw.click([0.1, 0.1], true).ok_or("the outline closes")?;
         assert!(outline.closed());
         assert_eq!(outline.segments.len(), 4);
-        let Segment::Arc { to, bulge } = outline.segments[1] else {
+        let Segment::Arc(arc) = outline.segments[1] else {
             return Err("an arc".into());
         };
-        assert_eq!(to, [4.0, 4.0]);
+        assert_eq!(arc.end.to_mm_f64(), [4.0, 4.0]);
+        let bulge = arc.to_bulge(outline.segments[0].to());
         // A semicircle: through (6, 2), the chord's far end of a 2 mm radius.
         assert!((bulge - 1.0).abs() < 1e-9, "{bulge}");
         assert!(draw.start.is_none() && draw.segments.is_empty());
@@ -511,26 +537,27 @@ mod tests {
     fn handles_move_vertices_split_lines_and_bend_arcs() -> Result<(), String> {
         let o = square();
         let moved = edited(&o, Handle::Vertex(0), [-1.0, -1.0]).ok_or("vertex 0")?;
-        assert_eq!(moved.start, [-1.0, -1.0]);
+        assert_eq!(moved.start.to_mm_f64(), [-1.0, -1.0]);
         assert!(moved.closed());
         let moved = edited(&o, Handle::Vertex(2), [5.0, 5.0]).ok_or("vertex 2")?;
-        assert_eq!(moved.segments[1].to(), [5.0, 5.0]);
+        assert_eq!(moved.segments[1].to_mm(), [5.0, 5.0]);
         assert!(edited(&o, Handle::Vertex(4), [5.0, 5.0]).is_none());
         let split = edited(&o, Handle::Mid(0), [2.0, -1.0]).ok_or("mid 0")?;
         assert_eq!(split.segments.len(), 5);
-        assert_eq!(split.segments[0].to(), [2.0, -1.0]);
-        assert_eq!(split.segments[1].to(), [4.0, 0.0]);
+        assert_eq!(split.segments[0].to_mm(), [2.0, -1.0]);
+        assert_eq!(split.segments[1].to_mm(), [4.0, 0.0]);
         // An arc's midpoint bends it: through (2, -2) on the bottom edge
         // makes a semicircle bulging out (counter-clockwise from (0,0)).
         let mut arced = o.clone();
-        arced.segments[0] = Segment::Arc {
-            to: [4.0, 0.0],
-            bulge: 0.2,
-        };
+        arced.segments[0] = Segment::Arc(
+            sparksmith_core::units::ArcNm::from_bulge_mm([0.0, 0.0], [4.0, 0.0], 0.2)
+                .map_err(|e| e.to_string())?,
+        );
         let bent = edited(&arced, Handle::Mid(0), [2.0, -2.0]).ok_or("arc mid")?;
-        let Segment::Arc { bulge, .. } = bent.segments[0] else {
+        let Segment::Arc(arc) = bent.segments[0] else {
             return Err("still an arc".into());
         };
+        let bulge = arc.to_bulge(bent.start);
         assert!((bulge - 1.0).abs() < 1e-9, "{bulge}");
         let mid = fill_paint::midpoints(&bent)[0];
         assert!((mid[0] - 2.0).abs() < 1e-9 && (mid[1] + 2.0).abs() < 1e-9);
@@ -540,12 +567,12 @@ mod tests {
     #[test]
     fn removing_a_vertex_keeps_the_outline_closed() -> Result<(), String> {
         let mut o = square();
-        o.segments.insert(1, Segment::Line { to: [4.0, 2.0] });
+        o.segments.insert(1, Segment::Line { to: pt([4.0, 2.0]) });
         let a = without_vertex(&o, 2).ok_or("vertex 2")?;
         assert_eq!(a.segments.len(), 4);
         assert!(a.closed());
         let b = without_vertex(&o, 0).ok_or("vertex 0")?;
-        assert_eq!(b.start, [4.0, 0.0]);
+        assert_eq!(b.start.to_mm_f64(), [4.0, 0.0]);
         assert!(b.closed());
         let triangle = without_vertex(&square(), 1).ok_or("square to triangle")?;
         assert_eq!(triangle.segments.len(), 3);

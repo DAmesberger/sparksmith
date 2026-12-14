@@ -406,7 +406,7 @@ impl PcbEditor {
                 .tracks
                 .iter()
                 .filter(|t| seen.copper_layer(t.layer) && !self.track_hidden(t.id))
-                .filter(|t| bx.takes(&[view.screen(t.start), view.screen(t.end)]))
+                .filter(|t| bx.takes(&[view.screen(t.start_mm()), view.screen(t.end_mm())]))
                 .map(|t| t.id)
                 .collect();
         }
@@ -515,11 +515,14 @@ impl PcbEditor {
         let moves = drag
             .parts
             .iter()
-            .map(|p| PartMove {
-                instance: p.instance,
-                position: [p.position[0] + drag.by[0], p.position[1] + drag.by[1]],
-                rotation_deg: p.rotation_deg,
-                layer: p.layer,
+            .map(|p| {
+                let pos = p.position_mm();
+                PartMove {
+                    instance: p.instance,
+                    position: [pos[0] + drag.by[0], pos[1] + drag.by[1]],
+                    rotation_deg: p.rotation_deg(),
+                    layer: p.layer,
+                }
             })
             .collect();
         // The selected tracks and vias come along; the engine carries those
@@ -549,7 +552,7 @@ impl PcbEditor {
             .filter_map(|id| project.placement_of(*id))
             .map(|p| PartMove {
                 instance: p.instance,
-                position: p.position,
+                position: p.position_mm(),
                 rotation_deg: self.flipped_rotation(project, p),
                 layer: opposite(p.layer),
             })

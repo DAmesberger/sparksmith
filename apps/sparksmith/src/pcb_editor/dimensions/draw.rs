@@ -140,19 +140,25 @@ pub(super) fn trace_reference(
     let to = |p: [f64; 2]| surface.to_screen([p[0], p[1], z]);
     let points: Vec<[f64; 2]> = match *g {
         FeatureGeometry::Point { at } => {
-            if let Some(p) = to(at) {
+            if let Some(p) = to(at.to_mm_f64()) {
                 painter.circle_filled(p, stroke.width + 1.0, stroke.color);
             }
             return;
         }
-        FeatureGeometry::Line { a, b } => vec![a, b],
-        FeatureGeometry::Arc { a, b, bulge } => arc_points(a, b, bulge),
-        FeatureGeometry::Circle { center, radius } => (0..=48)
-            .map(|i| {
-                let t = std::f64::consts::TAU * f64::from(i) / 48.0;
-                [center[0] + radius * t.cos(), center[1] + radius * t.sin()]
-            })
-            .collect(),
+        FeatureGeometry::Line { a, b } => vec![a.to_mm_f64(), b.to_mm_f64()],
+        FeatureGeometry::Arc { start, arc } => {
+            arc_points(start.to_mm_f64(), arc.end.to_mm_f64(), arc.to_bulge(start))
+        }
+        FeatureGeometry::Circle { center, radius_nm } => {
+            let c = center.to_mm_f64();
+            let radius = radius_nm.to_mm_f64();
+            (0..=48)
+                .map(|i| {
+                    let t = std::f64::consts::TAU * f64::from(i) / 48.0;
+                    [c[0] + radius * t.cos(), c[1] + radius * t.sin()]
+                })
+                .collect()
+        }
     };
     let points: Vec<Pos2> = points.into_iter().filter_map(to).collect();
     painter.add(Shape::line(points, stroke));
@@ -352,6 +358,7 @@ impl PcbEditor {
             for p in &self.dims.picks {
                 match p.geometry {
                     FeatureGeometry::Point { at } | FeatureGeometry::Circle { center: at, .. } => {
+                        let at = at.to_mm_f64();
                         if let Some(s) = surface.to_screen([at[0], at[1], p.z]) {
                             painter.circle_stroke(s, 5.0, Stroke::new(1.5, t.accent));
                         }
@@ -372,7 +379,7 @@ impl PcbEditor {
                 let away = match (&a.reference, &b.reference) {
                     (r @ BoardRef::Part(_), _) | (_, r @ BoardRef::Part(_)) => state::part_of(r)
                         .and_then(|id| project.placement_of(id))
-                        .map(|p| p.position),
+                        .map(|p| p.position_mm()),
                     _ => None,
                 }
                 .unwrap_or(shown.from);

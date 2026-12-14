@@ -222,21 +222,22 @@ fn ten_thousand_vias_build_only_a_screenful() -> Fallible {
     let engine = Engine::demo()?;
     let mut file = engine.to_file();
     let net = file.project.nets.first().ok_or("a net")?.id;
-    let [w, h] = file.project.board_size;
+    let [w, h] = file.project.board_size.to_mm_f64();
     for i in 0..10_000_u32 {
         let id = file.project.allocate()?;
         file.project.vias.push(Via {
             id,
             net,
-            position: [
+            position: sparksmith_core::units::PointNm::from_mm_f64_rounded([
                 1.0 + f64::from(i % 100) * (w - 2.0) / 100.0,
                 1.0 + f64::from(i / 100) * (h - 2.0) / 100.0,
-            ],
-            drill: 0.3,
-            diameter: 0.6,
+            ])?,
+            drill_nm: sparksmith_core::units::Nm::const_new(300_000),
+            diameter_nm: sparksmith_core::units::Nm::const_new(600_000),
             span: sparksmith_core::ViaSpan::Through,
-            tented: true,
+            tenting: sparksmith_core::model::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
     }
@@ -343,12 +344,12 @@ fn selection_and_hover_cross_the_band_and_canvas_without_a_rebuild() -> Fallible
     let canvas = Rect::from_min_size(Pos2::ZERO, vec2(frames.width, CANVAS_H));
     let view = crate::pcb_editor::board_view(
         canvas,
-        project.board_size,
+        project.board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
     );
-    let at = view.screen(project.placement_of(other).ok_or("placed")?.position);
+    let at = view.screen(project.placement_of(other).ok_or("placed")?.position_mm());
     frames.frame(&mut editor, &engine, vec![egui::Event::PointerMoved(at)]);
     assert!(
         matches!(

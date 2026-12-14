@@ -810,11 +810,14 @@ mod tests {
         let instance = engine.project().instances[0].id;
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position: [12.0, 12.0],
-                rotation_deg: 0.0,
-                layer: sparksmith_core::Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position: [12.0, 12.0],
+                    rotation_deg: 0.0,
+                    layer: sparksmith_core::Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
         assert_ne!(key, ModelKey::Project(Arc::clone(engine.project_arc())));
@@ -891,7 +894,10 @@ mod tests {
         let project = Engine::demo()?.project().clone();
         let mut edited = project.clone();
         let moved = edited.placements[0].instance;
-        edited.placements[0].position[0] += 2.0;
+        edited.placements[0].position.x_nm = edited.placements[0]
+            .position
+            .x_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(2.0)?)?;
         let wait = |ticket: u64| -> Result<Built, Box<dyn std::error::Error>> {
             loop {
                 let built = worker
@@ -949,7 +955,9 @@ mod tests {
         let project = Arc::new(Engine::showcase()?.project().clone());
         let mut edited = (*project).clone();
         let track = edited.tracks.first_mut().ok_or("a track")?;
-        track.width += 0.05;
+        track.width_nm = track
+            .width_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(0.05)?)?;
         let edited = Arc::new(edited);
         let flag = || Arc::new(AtomicBool::new(false));
         let mut kept = Kept::default();
@@ -1006,7 +1014,9 @@ mod tests {
         let project = Arc::new(Engine::showcase()?.project().clone());
         let mut edited = (*project).clone();
         let track = edited.tracks.first_mut().ok_or("a track")?;
-        track.width += 0.05;
+        track.width_nm = track
+            .width_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(0.05)?)?;
         let edited = Arc::new(edited);
         let flag = || Arc::new(AtomicBool::new(false));
         let mut kept = Kept::default();
@@ -1100,7 +1110,10 @@ mod tests {
         scene.worker = Worker { sender, receiver };
         let board = |dx: f64| -> Result<Arc<Project>, Box<dyn std::error::Error>> {
             let mut project = Engine::demo()?.project().clone();
-            project.placements[0].position[0] += dx;
+            project.placements[0].position.x_nm = project.placements[0]
+                .position
+                .x_nm
+                .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(dx)?)?;
             Ok(Arc::new(project))
         };
         let (edited, refilled) = (board(1.0)?, board(2.0)?);
@@ -1181,7 +1194,10 @@ mod tests {
         let mut board = Engine::demo()?.project().clone();
         let flag = || Arc::new(AtomicBool::new(false));
         for ticket in 1..=4u64 {
-            board.placements[0].position[0] += 1.0;
+            board.placements[0].position.x_nm = board.placements[0]
+                .position
+                .x_nm
+                .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(1.0)?)?;
             worker
                 .sender
                 .send(Job::Project(ticket, Arc::new(board.clone()), flag()))?;
@@ -1208,7 +1224,7 @@ mod tests {
         let worker = Worker::start(egui::Context::default());
         let project = Arc::new(Engine::demo()?.project().clone());
         let mut broken = (*project).clone();
-        broken.board_size[0] = 0.0;
+        broken.board_size.x_nm = sparksmith_core::units::Nm::ZERO;
         worker.sender.send(Job::Project(
             1,
             Arc::new(broken),
@@ -1288,7 +1304,10 @@ mod open_tests {
         assert_ne!(fitted, away, "the opened board was not framed");
         // An edit of the opened board keeps the camera as it is.
         let mut edited = opened.project().clone();
-        edited.placements[0].position[0] += 1.0;
+        edited.placements[0].position.x_nm = edited.placements[0]
+            .position
+            .x_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(1.0)?)?;
         let mut kept = fitted;
         kept.yaw += 0.3;
         scene.viewport.set_camera(kept);
@@ -1379,7 +1398,10 @@ mod open_tests {
         )?;
         // An edit of the previous project: its model is in the making.
         let mut edited = demo.project().clone();
-        edited.placements[0].position[0] += 1.0;
+        edited.placements[0].position.x_nm = edited.placements[0]
+            .position
+            .x_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(1.0)?)?;
         let edited = ModelKey::Project(Arc::new(edited));
         scene.request(edited.clone(), None, || Ok(None));
         assert_eq!(scene.display(&edited), Display::Stale);

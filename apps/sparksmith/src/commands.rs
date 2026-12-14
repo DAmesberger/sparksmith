@@ -1460,9 +1460,13 @@ fn defaults() -> Vec<Command> {
         app("file.open", "Open project…", A::Open)
             .chord(Chord::cmd(K::O))
             .icon("open"),
-        app("file.open-example", "Open example board", A::OpenExample)
-            .icon("open")
-            .keywords("example esp32 reference sample demo starter"),
+        app(
+            "file.open-example",
+            "Open featured example…",
+            A::OpenExample,
+        )
+        .icon("open")
+        .keywords("example reference sample demo starter hub"),
         app("file.import-kicad", "Import KiCad project…", A::ImportKicad)
             .icon("open")
             .keywords("kicad import kicad_pro kicad_pcb kicad_sch migrate convert"),

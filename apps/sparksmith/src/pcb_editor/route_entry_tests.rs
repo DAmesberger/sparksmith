@@ -33,10 +33,10 @@ fn polyline(project: &Project, net: Id, from: Point) -> Vec<Point> {
         let next = project.tracks.iter().enumerate().find_map(|(i, t)| {
             if used.get(i).copied().unwrap_or(true) || t.net != net {
                 None
-            } else if close(t.start, at) {
-                Some((i, t.end))
-            } else if close(t.end, at) {
-                Some((i, t.start))
+            } else if close(t.start_mm(), at) {
+                Some((i, t.end_mm()))
+            } else if close(t.end_mm(), at) {
+                Some((i, t.start_mm()))
             } else {
                 None
             }
@@ -129,7 +129,7 @@ fn a_route_into_a_usb_c_pin_past_its_column_enters_it_straight() -> TestResult {
         // The incoming track is shortened to the pin's column.
         let shortened: Vec<_> = step.replace.iter().filter(|t| t.net == net).collect();
         assert_eq!(shortened.len(), 1, "{step:?}");
-        assert!(close(shortened[0].end, [21.75, 10.5]), "{step:?}");
+        assert!(close(shortened[0].end_mm(), [21.75, 10.5]), "{step:?}");
         canvas.apply(&mut editor, &mut engine, last)?;
         assert_eq!(editor.route_start, None, "finished on the pin");
         let points = polyline(engine.project(), net, R5_1);
@@ -163,7 +163,7 @@ fn backspace_restores_a_moved_corner() -> TestResult {
     let second = canvas.click(&mut editor, &engine, [10.0, 10.0]);
     let step = edits(&second)?;
     assert_eq!(step.replace.len(), 1, "{step:?}");
-    assert!(close(step.replace[0].end, [10.0, 8.0]), "{step:?}");
+    assert!(close(step.replace[0].end_mm(), [10.0, 8.0]), "{step:?}");
     let legs: Vec<_> = step.add.iter().map(|r| (r.start, r.end)).collect();
     assert_eq!(legs.len(), 1, "{legs:?}");
     assert!(close(legs[0].0, [10.0, 8.0]) && close(legs[0].1, [10.0, 10.0]));

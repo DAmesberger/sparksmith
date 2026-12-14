@@ -86,8 +86,11 @@ fn held_board() -> Fallible<(Engine, Id, Id)> {
     dimension(&mut engine, bottom)?;
     hosted(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -166,7 +169,7 @@ fn screen_of(editor: &PcbEditor, engine: &Engine, instance: Id) -> Fallible<Pos2
         .project()
         .placement_of(instance)
         .ok_or("not placed")?;
-    Ok(view_of(editor, engine).screen(placement.position))
+    Ok(view_of(editor, engine).screen(placement.position_mm()))
 }
 
 /// Unselected, a held part shows the Dimension glyph with a dimension
@@ -283,13 +286,17 @@ fn dragging_a_fixed_part_is_refused_with_the_engines_reason() -> Fallible {
             .placement_of(part)
             .cloned()
             .ok_or("placed")?;
+        let pos = placement.position_mm();
         let refused = hosted(
             &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance: part,
-                position: [placement.position[0] + 2.0, placement.position[1]],
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: part,
+                    position: [pos[0] + 2.0, pos[1]],
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             }),
         )
         .err()
@@ -299,15 +306,22 @@ fn dragging_a_fixed_part_is_refused_with_the_engines_reason() -> Fallible {
     // Unlocked, R2 drags again.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: false,
         }),
     )?;
     let at = screen_of(&editor, &engine, r2)?;
     let op = drag(&mut editor, &engine, &ctx, at);
     assert!(
-        matches!(op, Some(Operation::Layout(LayoutCommand::Move { instance, .. })) if instance == r2),
+        matches!(
+            &op,
+            Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. }))
+                if moves.len() == 1 && moves[0].instance == r2
+        ),
         "{op:?}"
     );
     assert!(toast::take_posted(&ctx).is_empty());
@@ -326,7 +340,8 @@ fn dragging_slides_a_part_along_its_one_edge_dimension() -> Fallible {
         .map(|i| i.id)
         .ok_or("no R2")?;
     let before = engine.project().placement_of(r2).cloned().ok_or("placed")?;
-    let held = to_edge(&engine, r2, "right", 60.0 - before.position[0])?;
+    let before_pos = before.position_mm();
+    let held = to_edge(&engine, r2, "right", 60.0 - before_pos[0])?;
     dimension(&mut engine, held)?;
     let ctx = egui::Context::default();
     fonts::setup_bundled_fonts(&ctx);
@@ -334,22 +349,30 @@ fn dragging_slides_a_part_along_its_one_edge_dimension() -> Fallible {
     canvas_frame(&mut editor, &engine, &ctx, vec![]);
     let at = screen_of(&editor, &engine, r2)?;
     let op = drag(&mut editor, &engine, &ctx, at);
-    let Some(op @ Operation::Layout(LayoutCommand::Move { position, .. })) = op else {
-        return Err(format!("no layout.move: {op:?}").into());
+    let Some(op) = op else {
+        return Err("no layout.move_parts".into());
     };
+    let Operation::Layout(LayoutCommand::MoveParts { ref moves, .. }) = op else {
+        return Err(format!("no layout.move_parts: {op:?}").into());
+    };
+    let [moved] = moves.as_slice() else {
+        return Err(format!("expected one move: {moves:?}").into());
+    };
+    let position = moved.position;
     assert!(
-        (position[0] - before.position[0]).abs() < 1e-6,
+        (position[0] - before_pos[0]).abs() < 1e-6,
         "x is held: {position:?}"
     );
     assert!(
-        (position[1] - before.position[1]).abs() > 1.0,
+        (position[1] - before_pos[1]).abs() > 1.0,
         "y follows the pointer: {position:?}"
     );
     assert!(toast::take_posted(&ctx).is_empty());
     hosted(&mut engine, op)?;
     let placed = engine.project().placement_of(r2).ok_or("placed")?;
-    assert!((placed.position[0] - before.position[0]).abs() < 1e-6);
-    assert!((placed.position[1] - position[1]).abs() < 1e-6);
+    let placed_pos = placed.position_mm();
+    assert!((placed_pos[0] - before_pos[0]).abs() < 1e-6);
+    assert!((placed_pos[1] - position[1]).abs() < 1e-6);
     Ok(())
 }
 
@@ -516,8 +539,11 @@ fn the_placement_card_states_the_hold_at_once() -> Fallible {
     // nearest edge, in place, as one layout.dimension_add.
     hosted(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: false,
         }),
     )?;
@@ -678,7 +704,7 @@ fn a_refused_board_parameter_keeps_its_value_and_shows_the_whole_reason() -> Fal
         );
         (output, command, mark)
     };
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size.to_mm_f64()[0];
     // The list row shows the number and its unit in their own slots.
     let stored = kit::number_text(width);
     let (output, _, _) = frame(&mut editor, &engine, vec![]);
@@ -781,15 +807,19 @@ fn a_refused_board_parameter_keeps_its_value_and_shows_the_whole_reason() -> Fal
         "the field holds a valid value and is not marked"
     );
     // Another change to the document clears it.
+    let first_part = engine
+        .project()
+        .placements
+        .first()
+        .map(|p| p.instance)
+        .ok_or("a part")?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: engine
-                .project()
-                .placements
-                .first()
-                .map(|p| p.instance)
-                .ok_or("a part")?,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![first_part],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -828,7 +858,7 @@ fn a_valid_value_clears_a_board_parameter_error() -> Fallible {
         repeat: false,
         modifiers,
     };
-    let shown_width = kit::number_text(engine.project().board_size[0]);
+    let shown_width = kit::number_text(engine.project().board_size.to_mm_f64()[0]);
     let stored = format!("{shown_width} mm");
     let (output, _) = frame(&mut editor, vec![]);
     let field = visible_texts(&output)
@@ -997,13 +1027,13 @@ fn hold_pictures() -> Fallible {
     std::fs::create_dir_all(&dir)?;
     let (engine, r1, r2) = held_board()?;
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let around = |part: Id| -> Fallible<[Point; 2]> {
         let p = engine
             .project()
             .placement_of(part)
             .ok_or("placed")?
-            .position;
+            .position_mm();
         Ok([[p[0] - 4.0, p[1] - 3.0], [p[0] + 4.0, p[1] + 3.0]])
     };
     let shots = [
@@ -1026,8 +1056,11 @@ fn hold_pictures() -> Fallible {
     let (mut freed, _, _) = held_board()?;
     hosted(
         &mut freed,
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: false,
         }),
     )?;
@@ -1074,15 +1107,23 @@ fn aligning_a_held_or_locked_part_is_refused_and_names_it() -> Fallible {
     };
     // R1 is right of R2 and held 5 mm from the right edge: aligning left
     // edges would move R1 along x.
-    let x_of = |engine: &Engine, id| engine.project().placement_of(id).map(|p| p.position[0]);
+    let x_of = |engine: &Engine, id| {
+        engine
+            .project()
+            .placement_of(id)
+            .map(|p| p.position_mm()[0])
+    };
     let (r1_x, r2_x) = (
         x_of(&engine, r1).ok_or("R1")?,
         x_of(&engine, r2).ok_or("R2")?,
     );
     assert!(r1_x > r2_x, "{r1_x} {r2_x}");
     let lock = |locked| {
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked,
         })
     };
@@ -1103,16 +1144,19 @@ fn aligning_a_held_or_locked_part_is_refused_and_names_it() -> Fallible {
     dimension(&mut engine, right)?;
     hosted(
         &mut engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: r2,
-            position: [16.0, 14.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r2,
+                position: [16.0, 14.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let x = x_of(&engine, r1).ok_or("R1")?;
     hosted(&mut engine, align(AlignTo::Top))?;
-    let [a, b] = [r1, r2].map(|id| engine.project().placement_of(id).map(|p| p.position));
+    let [a, b] = [r1, r2].map(|id| engine.project().placement_of(id).map(|p| p.position_mm()));
     let (a, b) = (a.ok_or("R1")?, b.ok_or("R2")?);
     assert!(
         (a[1] - b[1]).abs() < 1e-9 && (a[1] - 14.0).abs() < 1e-9,
@@ -1143,20 +1187,19 @@ fn a_flip_keeps_an_edge_held_part_in_its_place() -> Fallible {
             .ok_or("part")?
             .id;
         let was = engine.project().placement_of(id).cloned().ok_or("placed")?;
-        let Some(Operation::Layout(LayoutCommand::Move {
-            position,
-            rotation_deg,
-            layer,
-            ..
-        })) = editor.menu_act(&engine, menu::Act::Flip(id))
+        let Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. })) =
+            editor.menu_act(&engine, menu::Act::Flip(id))
         else {
             return Err(format!("{name}: no flip").into());
         };
-        assert_eq!(position, was.position, "{name}");
-        assert_eq!(layer, opposite(was.layer), "{name}");
+        let [moved] = moves.as_slice() else {
+            return Err(format!("{name}: expected one move, got {moves:?}").into());
+        };
+        assert_eq!(moved.position, was.position_mm(), "{name}");
+        assert_eq!(moved.layer, opposite(was.layer), "{name}");
         assert_eq!(
-            rotation_deg,
-            (was.rotation_deg + turn).rem_euclid(360.0),
+            moved.rotation_deg,
+            (was.rotation_deg() + turn).rem_euclid(360.0),
             "{name}"
         );
     }

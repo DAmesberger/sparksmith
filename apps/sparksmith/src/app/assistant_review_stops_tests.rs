@@ -135,7 +135,7 @@ fn scripted_plan_schematic_and_routing_reviews_pause_then_resume_real_edits() ->
                     "layout.add_via",
                     json!({"via": {
                 "net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6,
-                "span": "through", "tented": true}}),
+                "span": "through", "tenting": "both"}}),
                 ),
                 review(
                     "board_review",

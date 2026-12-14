@@ -10,9 +10,22 @@ type Fallible = Result<(), Box<dyn std::error::Error>>;
 
 fn tent_first_via(engine: &mut Engine, tented: bool) -> Fallible {
     let via = engine.project().vias.first().ok_or("a via")?.id;
+    let tenting = if tented {
+        sparksmith_core::model::ViaTenting::Both
+    } else {
+        sparksmith_core::model::ViaTenting::None
+    };
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetViaTented { id: via, tented }),
+        Operation::Layout(LayoutCommand::ViaEdit {
+            ids: vec![via],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(tenting),
+            fill: None,
+            backdrill: None,
+        }),
     )?;
     Ok(())
 }
@@ -29,7 +42,13 @@ fn one_report_per_state_and_settings() -> Fallible {
     reports.latest(&engine);
     reports.latest(&engine);
     assert_eq!(reports.computed, 1);
-    let tented = engine.project().vias.first().ok_or("a via")?.tented;
+    let tented = !engine
+        .project()
+        .vias
+        .first()
+        .ok_or("a via")?
+        .tenting
+        .is_none();
     tent_first_via(&mut engine, !tented)?;
     reports.latest(&engine);
     assert_eq!(reports.computed, 2, "a new revision makes a new report");
@@ -68,7 +87,13 @@ fn the_worker_report_is_applied_only_to_its_own_state() -> Fallible {
     assert_eq!(first.report().map(|r| r.as_ref()), Some(&expected));
 
     // A new state: the last report is still shown while the next is made.
-    let tented = engine.project().vias.first().ok_or("a via")?.tented;
+    let tented = !engine
+        .project()
+        .vias
+        .first()
+        .ok_or("a via")?
+        .tenting
+        .is_none();
     tent_first_via(&mut engine, !tented)?;
     let shown = reports.latest(&engine).ok_or("the last report stays")?;
     assert!(matches!(
@@ -110,7 +135,13 @@ fn visible_counts_mark_the_previous_revision_until_its_replacement_arrives() -> 
     let (updates, done) = mpsc::channel();
     let (jobs, _requests) = mpsc::channel();
     reports.0.borrow_mut().worker = Some(Worker { jobs, done });
-    let tented = engine.project().vias.first().ok_or("a via")?.tented;
+    let tented = !engine
+        .project()
+        .vias
+        .first()
+        .ok_or("a via")?
+        .tenting
+        .is_none();
     tent_first_via(&mut engine, !tented)?;
     let pending = issues.summary(&engine, Workspace::Pcb);
     assert_eq!(pending.counts(), first.counts());
@@ -136,7 +167,13 @@ fn a_stale_result_is_dropped() -> Fallible {
         worker: Some(Worker { jobs, done }),
         ..Reports::default()
     };
-    let tented = engine.project().vias.first().ok_or("a via")?.tented;
+    let tented = !engine
+        .project()
+        .vias
+        .first()
+        .ok_or("a via")?
+        .tenting
+        .is_none();
     tent_first_via(&mut engine, !tented)?;
     outbox.send((
         old,
@@ -170,7 +207,13 @@ fn current_checks_the_current_state_at_once() -> Fallible {
     let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
     let mut engine = Engine::showcase()?;
     let mut reports = Reports::start(egui::Context::default());
-    let tented = engine.project().vias.first().ok_or("a via")?.tented;
+    let tented = !engine
+        .project()
+        .vias
+        .first()
+        .ok_or("a via")?
+        .tenting
+        .is_none();
     tent_first_via(&mut engine, !tented)?;
     let answer = reports.current(&engine);
     assert!(reports.is_current(&engine));

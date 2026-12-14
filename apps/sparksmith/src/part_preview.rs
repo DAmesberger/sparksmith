@@ -56,8 +56,14 @@ const SHOWN_FOR: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewKey {
     Record(ContentHash),
+    /// A project component revision at one document revision (and optional
+    /// explicit `(binding, footprint)` choice).
     Project {
         component: ComponentRef,
+        physical: Option<(
+            sparksmith_core::ids::DefinitionId,
+            sparksmith_core::ids::DefinitionId,
+        )>,
         revision: u64,
     },
     /// A component draft at a document revision (a plugin's preview).

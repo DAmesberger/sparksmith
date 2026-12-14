@@ -354,14 +354,14 @@ fn trim_retrace(
             && !t.locked
             && t.net == first.net
             && t.layer == first.layer
-            && (near(t.start, head) || near(t.end, head))
+            && (near(t.start_mm(), head) || near(t.end_mm(), head))
     }) else {
         return;
     };
-    let far = if near(track.start, head) {
-        track.end
+    let far = if near(track.start_mm(), head) {
+        track.end_mm()
     } else {
-        track.start
+        track.start_mm()
     };
     let back = [far[0] - head[0], far[1] - head[1]];
     let leg = [first.end[0] - head[0], first.end[1] - head[1]];
@@ -378,14 +378,16 @@ fn trim_retrace(
     if leg_len < back_len - EPS {
         // The new leg turns part-way back: the earlier leg ends there.
         let mut shortened = track.clone();
-        if near(shortened.start, head) {
-            shortened.start = first.end;
-        } else {
-            shortened.end = first.end;
+        if let Ok(end_nm) = sparksmith_core::units::PointNm::from_mm_f64_rounded(first.end) {
+            if near(shortened.start_mm(), head) {
+                shortened.start = end_nm;
+            } else {
+                shortened.end = end_nm;
+            }
+            edits.add.remove(0);
+            edits.replace.push(shortened);
+            unshove.replace.push(track.clone());
         }
-        edits.add.remove(0);
-        edits.replace.push(shortened);
-        unshove.replace.push(track.clone());
     } else {
         // The new leg covers the earlier one: it goes, and the new leg
         // (if longer) starts where the earlier one started.
@@ -428,7 +430,7 @@ impl PcbEditor {
             .tracks
             .iter()
             .filter(|t| t.net == net && t.layer == self.layer && !own(t.id))
-            .map(|t| nearest_on_segment(at, t.start, t.end))
+            .map(|t| nearest_on_segment(at, t.start_mm(), t.end_mm()))
             .map(|p| (p, sparksmith_core::geometry::distance(p, at)))
             .filter(|(_, d)| *d < reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -451,7 +453,7 @@ impl PcbEditor {
             return Some((net, pad.center(), self.layer));
         }
         if let Some(via) = self.pick_via(project, at, 0.0) {
-            return Some((via.net, via.position, self.layer));
+            return Some((via.net, via.position_mm(), self.layer));
         }
         let reach = f64::from(8.0 / scale);
         let seen = self.seen();
@@ -460,10 +462,12 @@ impl PcbEditor {
             .iter()
             .filter(|t| seen.copper_layer(t.layer))
             .map(|t| {
-                let end = [t.start, t.end]
+                let s = t.start_mm();
+                let e = t.end_mm();
+                let end = [s, e]
                     .into_iter()
-                    .find(|e| sparksmith_core::geometry::distance(*e, at) < reach);
-                let on = end.unwrap_or_else(|| nearest_on_segment(at, t.start, t.end));
+                    .find(|pt| sparksmith_core::geometry::distance(*pt, at) < reach);
+                let on = end.unwrap_or_else(|| nearest_on_segment(at, s, e));
                 (t, on, sparksmith_core::geometry::distance(on, at))
             })
             .filter(|(_, _, d)| *d < reach)
@@ -815,9 +819,20 @@ impl PcbEditor {
         }
         for track in &edits.replace {
             if own_as_new && own(track.net) {
-                new_leg(track.start, track.end, track.width, track.layer);
+                new_leg(
+                    track.start_mm(),
+                    track.end_mm(),
+                    track.width_mm(),
+                    track.layer,
+                );
             } else {
-                leg(track.start, track.end, track.width, track.layer, track.net);
+                leg(
+                    track.start_mm(),
+                    track.end_mm(),
+                    track.width_mm(),
+                    track.layer,
+                    track.net,
+                );
             }
         }
         let via_ring = |at: Point, diameter: f64, drill: f64, fill, outline| {
@@ -842,7 +857,13 @@ impl PcbEditor {
         for moved in &edits.move_vias {
             if let Some(via) = project.via(moved.id) {
                 let fill = ink.on_board(colors.copper_layer(current), 1.0);
-                via_ring(moved.position, via.diameter, via.drill, fill, t.accent);
+                via_ring(
+                    moved.position,
+                    via.diameter_mm(),
+                    via.drill_mm(),
+                    fill,
+                    t.accent,
+                );
             }
         }
         if reached {
@@ -869,7 +890,7 @@ impl PcbEditor {
     /// else the rules' `tent vias`.
     pub(super) fn via_tented(&self, project: &Project) -> bool {
         self.via_tented
-            .unwrap_or_else(|| project.rules.effective().mask.tent_vias)
+            .unwrap_or_else(|| !project.rules.effective().mask.via_tenting.is_none())
     }
 
     /// The via size a layer change places on the routed net: the size
@@ -899,8 +920,13 @@ impl PcbEditor {
                     ViaRequest {
                         drill,
                         diameter,
-                        tented: self.via_tented(project),
+                        tenting: if self.via_tented(project) {
+                            sparksmith_core::model::ViaTenting::Both
+                        } else {
+                            sparksmith_core::model::ViaTenting::None
+                        },
                         fill: self.via_fill,
+                        backdrill: None,
                         net,
                         position: at,
                         span: sparksmith_core::model::ViaSpan::Through,
@@ -1331,8 +1357,13 @@ mod tests {
         let mut scale = 0.0;
         let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-            let view =
-                super::super::board_view(rect, project.board_size, 1.0, egui::Vec2::ZERO, false);
+            let view = super::super::board_view(
+                rect,
+                project.board_size.to_mm_f64(),
+                1.0,
+                egui::Vec2::ZERO,
+                false,
+            );
             scale = view.view.scale;
             editor.paint_route_preview(ui.painter(), view, project, [10.0, 5.0]);
         });
@@ -1379,10 +1410,18 @@ mod tests {
         let shoved = |layer| sparksmith_core::Track {
             id: 900,
             net: 2,
-            start: [8.0, 2.0],
-            end: [8.0, 20.0],
-            width: 1.0,
+            start: sparksmith_core::units::PointNm::new(
+                sparksmith_core::units::Nm::const_new(8_000_000),
+                sparksmith_core::units::Nm::const_new(2_000_000),
+            ),
+            end: sparksmith_core::units::PointNm::new(
+                sparksmith_core::units::Nm::const_new(8_000_000),
+                sparksmith_core::units::Nm::const_new(20_000_000),
+            ),
+            width_nm: sparksmith_core::units::Nm::const_new(1_000_000),
             layer,
+            arc: None,
+            teardrop: None,
             locked: false,
         };
         let plan = |layer| RoutePlan {
@@ -1415,7 +1454,7 @@ mod tests {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
                 let view = super::super::board_view(
                     rect,
-                    project.board_size,
+                    project.board_size.to_mm_f64(),
                     1.0,
                     egui::Vec2::ZERO,
                     false,

@@ -89,11 +89,21 @@ impl PreviewSource {
         Self::of(library, &bundle.assets, component, binding)
     }
 
-    /// A component revision the project holds, with the project's packed
-    /// assets.
-    pub fn from_project(project: &Project, component: ComponentRef) -> Result<Self, String> {
+    /// A component revision the project holds, previewing an explicit
+    /// `physical` binding/footprint choice when provided.
+    pub fn from_project_physical(
+        project: &Project,
+        component: ComponentRef,
+        physical: Option<sparksmith_core::model::PhysicalChoice>,
+    ) -> Result<Self, String> {
         let library = &project.library;
-        Self::of(library, &library.assets, component, None)
+        let binding = physical.and_then(|choice| {
+            library
+                .component(component)
+                .and_then(|c| c.definition.implementation(choice.binding))
+        });
+        let footprint_id = physical.map(|choice| choice.footprint);
+        Self::of_choice(library, &library.assets, component, binding, footprint_id)
     }
 
     fn of(
@@ -101,6 +111,16 @@ impl PreviewSource {
         assets: &[PackedAsset],
         component: ComponentRef,
         binding: Option<BindingRef>,
+    ) -> Result<Self, String> {
+        Self::of_choice(library, assets, component, binding, None)
+    }
+
+    fn of_choice(
+        library: &Library,
+        assets: &[PackedAsset],
+        component: ComponentRef,
+        binding: Option<BindingRef>,
+        footprint_id: Option<sparksmith_core::ids::DefinitionId>,
     ) -> Result<Self, String> {
         let comp = library
             .component(component)
@@ -110,7 +130,11 @@ impl PreviewSource {
             .and_then(|b| library.binding(b));
         let package = binding.and_then(|b| library.package(b.definition.package));
         let footprint = binding
-            .and_then(|b| b.definition.footprints.first().copied())
+            .and_then(|b| {
+                footprint_id
+                    .and_then(|id| b.definition.footprints.iter().copied().find(|f| f.id == id))
+                    .or_else(|| b.definition.footprints.first().copied())
+            })
             .and_then(|f| library.footprint(f));
         let body = match package {
             Some(p) => body_of(library, assets, &p.definition),

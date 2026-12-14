@@ -173,7 +173,7 @@ fn esp32_track_width_edit_in_the_app() -> Fallible {
         .project()
         .tracks
         .iter()
-        .map(|t| (t.id, t.width))
+        .map(|t| (t.id, t.width_mm()))
         .collect();
     let mut edited = None;
     for (id, width) in tracks.into_iter().take(400) {
@@ -188,6 +188,7 @@ fn esp32_track_width_edit_in_the_app() -> Fallible {
                     id,
                     width: Some(width - 0.05),
                     layer: None,
+                    teardrop: None,
                 }),
             )
             .is_err()

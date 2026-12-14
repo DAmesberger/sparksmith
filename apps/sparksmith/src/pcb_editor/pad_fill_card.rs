@@ -171,37 +171,37 @@ impl PcbEditor {
             length(
                 ui,
                 "Spoke width",
-                &mut d.spoke_width,
-                under.spoke_width,
-                rules.thermal.spoke_width,
+                &mut d.spoke_width_nm,
+                under.spoke_width_nm,
+                rules.thermal.spoke_width_mm(),
                 SPOKE_RANGE,
             );
-            let under_angle = under.spoke_angle.map(Angle::to_degrees_f64);
-            let mut angle = d.spoke_angle.map(Angle::to_degrees_f64);
+            let under_angle = under.spoke_angle_mdeg.map(Angle::to_degrees_f64);
+            let mut angle = d.spoke_angle_mdeg.map(Angle::to_degrees_f64);
             optional_row(
                 ui,
                 "Spoke angle",
                 &mut angle,
-                under_angle.unwrap_or(rules.thermal.angle_deg),
+                under_angle.unwrap_or(rules.thermal.angle_deg()),
                 "°",
                 ANGLE_RANGE,
                 &follows(under_angle.map(|a| format!("{}°", kit::number_text(a)))),
             );
-            d.spoke_angle = angle.and_then(|a| Angle::from_degrees_f64_rounded(a).ok());
+            d.spoke_angle_mdeg = angle.and_then(|a| Angle::from_degrees_f64_rounded(a).ok());
             length(
                 ui,
                 "Relief gap",
-                &mut d.thermal_gap,
-                under.thermal_gap,
-                rules.thermal.gap,
+                &mut d.thermal_gap_nm,
+                under.thermal_gap_nm,
+                rules.thermal.gap_nm.to_mm_f64(),
                 MM_RANGE,
             );
             length(
                 ui,
                 "Clearance",
-                &mut d.clearance,
-                under.clearance,
-                rules.clearance,
+                &mut d.clearance_nm,
+                under.clearance_nm,
+                rules.clearance_nm.to_mm_f64(),
                 MM_RANGE,
             );
         });

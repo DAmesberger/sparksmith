@@ -126,10 +126,16 @@ pub enum PaletteAction {
     /// Place this revision now; keep the palette open with Shift+Enter.
     Place {
         component: ComponentRef,
+        /// Explicit package/footprint choice (required when the component
+        /// offers more than one implementation/footprint).
+        physical: Option<sparksmith_core::model::PhysicalChoice>,
         keep_open: bool,
     },
     /// Arm the Place tool with this revision; clicking the sheet places it.
-    Pick(ComponentRef),
+    Pick {
+        component: ComponentRef,
+        physical: Option<sparksmith_core::model::PhysicalChoice>,
+    },
     /// Assign mode: pin this Part on these instances.
     Assign { instances: Vec<Id>, part: PartRef },
     /// Assign mode: the Part is for a newer revision of the instances'
@@ -251,6 +257,10 @@ struct Results {
     ignored: Vec<String>,
     /// Place mode: typo-corrected query suggestion (`SearchReport::did_you_mean`).
     did_you_mean: Option<String>,
+    /// Assign mode: compatible Parts that require updating instances to a newer component revision.
+    assign_upgrades: Vec<(Hit, ComponentRef)>,
+    /// Assign mode: Parts of the same component lineage that do NOT fit (e.g. wrong package/binding or spec), with exact reason.
+    assign_mismatches: Vec<(Hit, String)>,
 }
 
 /// What one text finds: components, template rows and generic parts.
@@ -259,6 +269,8 @@ struct Lookup {
     templates: Found,
     generic: Vec<GeneratorCandidate>,
     builtins: Vec<&'static BuiltinPart>,
+    assign_upgrades: Vec<(Hit, ComponentRef)>,
+    assign_mismatches: Vec<(Hit, String)>,
 }
 
 impl Lookup {}
@@ -267,6 +279,8 @@ impl Lookup {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Hit(usize),
+    /// Assign mode: a compatible Part targeting a newer component revision (`Results::assign_upgrades`).
+    Upgrade(usize),
     Generic(usize),
     Template(usize),
     /// A shipped part file (`Results::builtins`).
@@ -558,6 +572,9 @@ pub struct PlacePalette {
     board: bool,
     /// Lazy offline sparse-hit semantic fallback index over `library/help/model/`.
     semantic: Option<SemanticFallback>,
+    /// Explicit package/footprint selection per published component revision
+    /// (required when a component offers multiple distinct bindings/footprints).
+    selected_physical: BTreeMap<ComponentRef, sparksmith_core::model::PhysicalChoice>,
 }
 
 /// Reads one library root's bundle (folder, shipped or registry); runs off
@@ -611,6 +628,7 @@ impl PlacePalette {
     /// their requirements) typed in.
     pub fn open_assign(&mut self, query: String, instances: Vec<Id>) {
         self.mode = Mode::Assign { instances };
+        self.results = None;
         self.reopen(query);
         self.reset = true;
         self.folded = false;
@@ -704,6 +722,43 @@ impl PlacePalette {
         }
     }
 
+    /// Record an explicit package/footprint selection for `component`.
+    pub fn set_selected_physical(
+        &mut self,
+        component: ComponentRef,
+        choice: sparksmith_core::model::PhysicalChoice,
+    ) {
+        self.selected_physical.insert(component, choice);
+        self.notice = None;
+    }
+
+    /// Resolve the physical choice to place for `component`:
+    /// - 0 or 1 offered choices: unambiguous, returns `Some(first_or_none)`.
+    /// - More than 1 offered choices: requires an explicit selection in
+    ///   `self.selected_physical`; if none is selected yet, sets an inline
+    ///   notice and returns `None`.
+    fn resolve_physical_for_place(
+        &mut self,
+        project: &sparksmith_core::Project,
+        component: ComponentRef,
+    ) -> Option<Option<sparksmith_core::model::PhysicalChoice>> {
+        let choices = physical_choices(project, component);
+        if choices.len() <= 1 {
+            return Some(choices.first().map(|(c, _)| *c));
+        }
+        if let Some(chosen) = self.selected_physical.get(&component).copied()
+            && choices.iter().any(|(c, _)| *c == chosen)
+        {
+            self.notice = None;
+            return Some(Some(chosen));
+        }
+        self.notice = Some(format!(
+            "Choose a package / footprint ({} options available) before placing.",
+            choices.len()
+        ));
+        None
+    }
+
     /// The highlighted row's preview key, asking the worker for it the
     /// first time: a project component at this document revision, or a
     /// folder's or the registry's root revision. Held generic rows reuse
@@ -712,12 +767,15 @@ impl PlacePalette {
         use crate::part_preview::{PreviewKey, PreviewSource, PreviewState};
         if let Some(candidate) = self.highlighted_generic() {
             let component = candidate.component()?;
+            let physical = self.selected_physical.get(&component).copied();
             let key = PreviewKey::Project {
                 component,
+                physical: physical.map(|p| (p.binding, p.footprint)),
                 revision: engine.revision(),
             };
             if self.previews.state(&key) == PreviewState::Unknown {
-                let source = PreviewSource::from_project(engine.project(), component);
+                let source =
+                    PreviewSource::from_project_physical(engine.project(), component, physical);
                 self.previews.request(key, move || source);
             }
             return Some(key);
@@ -726,12 +784,28 @@ impl PlacePalette {
         match entry.source {
             Source::Project => {
                 let component = entry.component().or(entry.implements)?;
+                let physical = if entry.kind == DefinitionKind::Part {
+                    part_of(&entry)
+                        .and_then(|p| engine.project().library.part(p))
+                        .and_then(|p| {
+                            let binding = engine.project().library.binding(p.definition.binding)?;
+                            let fp = binding.definition.footprints.first()?;
+                            Some(sparksmith_core::model::PhysicalChoice {
+                                binding: p.definition.binding.id,
+                                footprint: fp.id,
+                            })
+                        })
+                } else {
+                    self.selected_physical.get(&component).copied()
+                };
                 let key = PreviewKey::Project {
                     component,
+                    physical: physical.map(|p| (p.binding, p.footprint)),
                     revision: engine.revision(),
                 };
                 if self.previews.state(&key) == PreviewState::Unknown {
-                    let source = PreviewSource::from_project(engine.project(), component);
+                    let source =
+                        PreviewSource::from_project_physical(engine.project(), component, physical);
                     self.previews.request(key, move || source);
                 }
                 Some(key)
@@ -853,6 +927,10 @@ impl PlacePalette {
             .iter()
             .filter_map(|slot| match *slot {
                 Slot::Hit(i) => hits.get(i).map(|h| h.entry.name.clone()),
+                Slot::Upgrade(i) => results
+                    .assign_upgrades
+                    .get(i)
+                    .map(|(h, _)| h.entry.name.clone()),
                 Slot::Generic(i) => results.generic.get(i).map(|c| c.name.clone()),
                 Slot::Template(i) => results.templates.hits.get(i).map(|h| h.name.clone()),
                 Slot::Builtin(i) => results.builtins.get(i).map(|p| p.title.clone()),
@@ -987,6 +1065,8 @@ impl PlacePalette {
             mut templates,
             generic,
             mut builtins,
+            assign_upgrades,
+            assign_mismatches,
         } = found;
         let (mut ignored, did_you_mean) = match &report {
             Ok(r) => (r.ignored.clone(), r.did_you_mean.clone()),
@@ -1017,6 +1097,9 @@ impl PlacePalette {
             builtins.len(),
             &self.context,
         );
+        if matches!(self.mode, Mode::Assign { .. }) {
+            order.extend((0..assign_upgrades.len()).map(Slot::Upgrade));
+        }
         // The registry's rows last (part-search §1.2), each once: a lineage
         // a folder or the project already lists is not repeated.
         if matches!(self.mode, Mode::Place) {
@@ -1050,9 +1133,13 @@ impl PlacePalette {
         }
         if !new_text
             && let Some(key) = kept
-            && let Some(at) = order.iter().position(
-                |s| matches!(s, Slot::Hit(i) if hits.get(*i).is_some_and(|h| h.entry.key() == key)),
-            )
+            && let Some(at) = order.iter().position(|s| match *s {
+                Slot::Hit(i) => hits.get(i).is_some_and(|h| h.entry.key() == key),
+                Slot::Upgrade(i) => assign_upgrades
+                    .get(i)
+                    .is_some_and(|(h, _)| h.entry.key() == key),
+                _ => false,
+            })
         {
             self.highlighted = at;
         }
@@ -1067,6 +1154,8 @@ impl PlacePalette {
             order,
             ignored,
             did_you_mean,
+            assign_upgrades,
+            assign_mismatches,
         });
     }
 
@@ -1086,28 +1175,48 @@ impl PlacePalette {
             Ok(_) => Err("unexpected report".into()),
             Err(error) => Err(error.to_string()),
         };
+        let mut assign_upgrades: Vec<(Hit, ComponentRef)> = Vec::new();
+        let mut assign_mismatches: Vec<(Hit, String)> = Vec::new();
         let report = report.map(|mut report| {
             match &self.mode {
-                // Only Parts of the instances' component lineages can be
-                // assigned to them.
+                // Only Parts genuinely compatible with every target instance's
+                // component, binding/package, and requirements appear under
+                // "Fitting parts". Revision upgrades and incompatible packages
+                // are separated with explicit explanations.
                 Mode::Assign { instances } => {
+                    let project = engine.project();
                     let lineages: Vec<DefinitionId> = instances
                         .iter()
-                        .filter_map(|id| engine.project().instance(*id))
+                        .filter_map(|id| project.instance(*id))
                         .map(|i| i.component.id)
                         .collect();
-                    // Folder entries are catalog-local: a folder Part is
-                    // listed when it pins the generic part these instances
-                    // place (`fits`), and is imported when chosen.
-                    report.results.retain(|h| match h.entry.source {
-                        Source::Project => {
-                            h.entry.implements.is_some_and(|c| lineages.contains(&c.id))
+                    let raw = std::mem::take(&mut report.results);
+                    let mut fitting = Vec::new();
+                    for hit in raw {
+                        let same_lineage = match hit.entry.source {
+                            Source::Project => hit
+                                .entry
+                                .implements
+                                .is_some_and(|c| lineages.contains(&c.id)),
+                            _ => {
+                                hit.entry.kind == DefinitionKind::Part
+                                    && hit.entry.fits.iter().any(|c| lineages.contains(&c.id))
+                            }
+                        };
+                        if !same_lineage {
+                            continue;
                         }
-                        _ => {
-                            h.entry.kind == DefinitionKind::Part
-                                && h.entry.fits.iter().any(|c| lineages.contains(&c.id))
+                        match classify_assign_part(project, instances, &self.targets, &hit.entry) {
+                            AssignFit::ExactFit => fitting.push(hit),
+                            AssignFit::RevisionUpgrade { target } => {
+                                assign_upgrades.push((hit, target));
+                            }
+                            AssignFit::Mismatch(reason) => {
+                                assign_mismatches.push((hit, reason));
+                            }
                         }
-                    });
+                    }
+                    report.results = fitting;
                     report.total = report.results.len();
                 }
                 // The project's rows, then each folder's under its caption;
@@ -1159,6 +1268,8 @@ impl PlacePalette {
             templates,
             generic,
             builtins,
+            assign_upgrades,
+            assign_mismatches,
         }
     }
 
@@ -1227,6 +1338,12 @@ impl PlacePalette {
     fn highlighted_hit(&self) -> Option<&Hit> {
         match self.slot()? {
             Slot::Hit(i) => self.hits().get(i),
+            Slot::Upgrade(i) => self
+                .results
+                .as_ref()?
+                .assign_upgrades
+                .get(i)
+                .map(|(h, _)| h),
             Slot::Online(i) => self
                 .online
                 .rows(&self.results.as_ref()?.query)
@@ -1482,9 +1599,11 @@ impl PlacePalette {
             action = self.place_folder(keys.keep);
         } else if keys.enter
             && let Some(component) = self.choose(placeable)
+            && let Some(physical) = self.resolve_physical_for_place(engine.project(), component)
         {
             action = Some(PaletteAction::Place {
                 component,
+                physical,
                 keep_open: keys.keep,
             });
         }
@@ -1557,6 +1676,14 @@ impl PlacePalette {
         let mut manage = false;
         let mut apply_suggestion: Option<String> = None;
         let mut ai_search_clicked = false;
+        let mut picked_physical: Option<(ComponentRef, sparksmith_core::model::PhysicalChoice)> =
+            None;
+        let mut place_selected_now: Option<(ComponentRef, sparksmith_core::model::PhysicalChoice)> =
+            None;
+        let highlighted_multi_component = self.highlighted().and_then(|comp| {
+            let choices = physical_choices(engine.project(), comp);
+            (choices.len() > 1).then_some((comp, choices))
+        });
         // The pane's footer says where the part comes from; the row names it.
         let preview_source = self.highlighted_hit().map(|h| match h.entry.source {
             Source::Project => "In this project".to_owned(),
@@ -1660,7 +1787,7 @@ impl PlacePalette {
                                 for (at, slot) in order.iter().enumerate() {
                                     let lit = at == self.highlighted;
                                     let caption = match *slot {
-                                        Slot::Hit(i) => {
+                                        Slot::Hit(i) | Slot::Upgrade(i) => {
                                             report.results.get(i).map_or(Group::Entries(0), |h| {
                                                 Group::Entries(group(h))
                                             })
@@ -1737,6 +1864,7 @@ impl PlacePalette {
                                                 &self.rows,
                                             )
                                         }),
+                                        Slot::Upgrade(_) => None,
                                         Slot::Generic(i) => generic.get(i).map(|candidate| {
                                             generator_gallery::generic_row(
                                                 ui,
@@ -1792,6 +1920,43 @@ impl PlacePalette {
                     }
                 }
                 None => {}
+            }
+            if let Some((comp, choices)) = &highlighted_multi_component {
+                let current_choice = self.selected_physical.get(comp).copied();
+                kit::note(
+                    ui,
+                    if current_choice.is_some() {
+                        "Package / footprint:"
+                    } else {
+                        "Choose a package / footprint to place:"
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (choice, label) in choices {
+                        let style = if current_choice == Some(*choice) {
+                            Button::SmallSelected
+                        } else {
+                            Button::Small
+                        };
+                        if ui_kit::button(ui, label, style).clicked() {
+                            picked_physical = Some((*comp, *choice));
+                        }
+                    }
+                });
+                if let Some(chosen_phys) = current_choice
+                    && placeable(*comp)
+                {
+                    let label = choices
+                        .iter()
+                        .find(|(c, _)| *c == chosen_phys)
+                        .map(|(_, l)| format!("Place {l}"))
+                        .unwrap_or_else(|| "Place selected package".into());
+                    kit::actions(ui, |ui| {
+                        if ui_kit::button(ui, &label, Button::Primary).clicked() {
+                            place_selected_now = Some((*comp, chosen_phys));
+                        }
+                    });
+                }
             }
             kit::actions(ui, |ui| {
                 if ui_kit::button(ui, "Library sources…", Button::Ghost)
@@ -1863,6 +2028,17 @@ impl PlacePalette {
         if focused {
             self.focus = false;
         }
+        if let Some((comp, choice)) = picked_physical {
+            self.set_selected_physical(comp, choice);
+        }
+        if let Some((comp, choice)) = place_selected_now {
+            self.set_selected_physical(comp, choice);
+            action = Some(PaletteAction::Place {
+                component: comp,
+                physical: Some(choice),
+                keep_open: false,
+            });
+        }
         if let Some(i) = picked
             && self.choice.is_none()
         {
@@ -1875,8 +2051,13 @@ impl PlacePalette {
                 action = self.choose_template();
             } else if self.highlighted_folder().is_some() {
                 action = self.place_folder(false);
-            } else if let Some(component) = self.choose(placeable) {
-                action = Some(PaletteAction::Pick(component));
+            } else if let Some(component) = self.choose(placeable)
+                && let Some(physical) = self.resolve_physical_for_place(engine.project(), component)
+            {
+                action = Some(PaletteAction::Pick {
+                    component,
+                    physical,
+                });
             }
         }
         match chosen {
@@ -1907,7 +2088,7 @@ impl PlacePalette {
                 }
             }
             Some(
-                PaletteAction::Pick(_)
+                PaletteAction::Pick { .. }
                 | PaletteAction::Assign { .. }
                 | PaletteAction::UpdateAndAssign { .. },
             ) => {
@@ -1955,7 +2136,7 @@ impl PlacePalette {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             )
         });
-        let count = self.hits().len();
+        let count = self.row_count();
         if down && count > 0 {
             self.highlighted = (self.highlighted + 1).min(count - 1);
             self.folded = false;
@@ -1973,24 +2154,33 @@ impl PlacePalette {
             .collect();
         let who = crate::resolve_parts::designator_summary(&designators);
         let hits: Vec<Hit> = self.hits().to_vec();
-        let total = match self.results.as_ref().map(|r| &r.report) {
-            Some(Ok(report)) => report.total.max(hits.len()),
-            _ => hits.len(),
-        };
+        let upgrades: Vec<(Hit, ComponentRef)> = self
+            .results
+            .as_ref()
+            .map(|r| r.assign_upgrades.clone())
+            .unwrap_or_default();
+        let mismatches: Vec<(Hit, String)> = self
+            .results
+            .as_ref()
+            .map(|r| r.assign_mismatches.clone())
+            .unwrap_or_default();
+        let total = hits.len();
         let invalid = match self.results.as_ref().map(|r| &r.report) {
             Some(Err(error)) => Some(error.clone()),
             _ => None,
         };
         let highlighted = self.highlighted;
-        let hit = hits.get(highlighted);
+        let hit = self.highlighted_hit().cloned();
         let part = self.highlighted_part();
-        let newer = hit.and_then(|h| self.newer_target(&h.entry));
+        let newer = hit.as_ref().and_then(|h| self.newer_target(&h.entry));
         let primary = if newer.is_some() {
             "Review update…"
         } else {
             "Choose"
         };
-        let folder = hit.is_some_and(|h| h.entry.source != Source::Project);
+        let folder = hit
+            .as_ref()
+            .is_some_and(|h| h.entry.source != Source::Project);
         let disabled = match (part, count) {
             (Some(_), _) => None,
             (None, _) if folder => None,
@@ -2063,7 +2253,11 @@ impl PlacePalette {
                     if hits.is_empty() {
                         kit::status(
                             ui,
-                            "No part of this component meets these values yet",
+                            if !mismatches.is_empty() {
+                                "No part matches this package and rating yet"
+                            } else {
+                                "No part of this component meets these values yet"
+                            },
                             Tone::Dim,
                         );
                     }
@@ -2105,6 +2299,61 @@ impl PlacePalette {
                     }
                 },
             );
+            if !upgrades.is_empty() {
+                let base_idx = hits.len();
+                kit::section(
+                    ui,
+                    "choose-upgrades",
+                    "Revision upgrades",
+                    true,
+                    Some(upgrades.len()),
+                    |ui| {
+                        kit::list_frame(ui, upgrades.len(), max_rows, |ui, idx| {
+                            let Some((hit, target)) = upgrades.get(idx) else {
+                                return;
+                            };
+                            let slot_idx = base_idx + idx;
+                            let selected = slot_idx == highlighted;
+                            let open = selected && !folded;
+                            let secondary = format!("needs {}", target.revision);
+                            let response = kit::tree_row(
+                                ui,
+                                egui::Id::unique(("choose-upgrade-row", hit.entry.key())),
+                                &kit::Row {
+                                    fold: Some(open),
+                                    icon: "library",
+                                    label: &hit.entry.name,
+                                    secondary: &secondary,
+                                    selected,
+                                    ..Default::default()
+                                },
+                            );
+                            if response.fold || (response.clicked && selected) {
+                                toggled = Some(slot_idx);
+                            } else if response.clicked {
+                                picked = Some(slot_idx);
+                            }
+                            if open && let Some(part) = part_of(&hit.entry) {
+                                part_details(ui, engine, part);
+                            }
+                        });
+                    },
+                );
+            }
+            if !mismatches.is_empty() {
+                kit::section(
+                    ui,
+                    "choose-incompatible",
+                    "Other packages / incompatible",
+                    true,
+                    Some(mismatches.len()),
+                    |ui| {
+                        for (hit, reason) in &mismatches {
+                            kit::value_row(ui, &hit.entry.name, reason);
+                        }
+                    },
+                );
+            }
             kit::actions(ui, |ui| {
                 new_part = ui_kit::button(ui, "New Part for these values…", Button::Normal)
                     .on_hover_text(
@@ -2140,7 +2389,7 @@ impl PlacePalette {
                 Some(ChooseAction::Cancel)
             }
             Some(DialogAction::Primary) => {
-                let entry = self.hits().get(self.highlighted).map(|h| h.entry.clone());
+                let entry = self.highlighted_hit().map(|h| h.entry.clone());
                 let chosen = self.choose_part();
                 if let (Some(entry), Some(_)) = (&entry, &chosen) {
                     self.used_entry(entry);
@@ -2294,13 +2543,20 @@ impl PlacePalette {
         let Some((_, _, report)) = &self.preview else {
             return;
         };
+        let mut chosen_override: Option<sparksmith_core::model::PhysicalChoice> = None;
+        let current_physical = self.selected_physical.get(&component).copied();
         match report {
-            Ok(report) => component_section(ui, report),
+            Ok(report) => {
+                chosen_override = component_section(ui, report, current_physical);
+            }
             Err(error) => {
                 kit::section(ui, "palette-component", "Component", true, None, |ui| {
                     kit::refusal(ui, error);
                 });
             }
+        }
+        if let Some(choice) = chosen_override {
+            self.set_selected_physical(component, choice);
         }
         if let Some((update, name)) = update
             && let Some(pick) = library_row(ui, &update, &name)
@@ -2881,11 +3137,202 @@ fn library_row(ui: &mut Ui, update: &UpdateAvailable, name: &str) -> Option<Fold
     pick
 }
 
+/// Every distinct `(binding, footprint)` physical choice offered by `component`,
+/// with a human-readable package/footprint label.
+pub fn physical_choices(
+    project: &sparksmith_core::Project,
+    component: ComponentRef,
+) -> Vec<(sparksmith_core::model::PhysicalChoice, String)> {
+    let library = &project.library;
+    let Some(published) = library.component(component) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &b_ref in &published.definition.implementations {
+        let Some(binding) = library.binding(b_ref) else {
+            continue;
+        };
+        let pkg_name = library
+            .package(binding.definition.package)
+            .map(|p| p.meta.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| binding.meta.name.clone());
+        let multiple_fps = binding.definition.footprints.len() > 1;
+        for &fp_ref in &binding.definition.footprints {
+            let fp_name = library
+                .footprint(fp_ref)
+                .map(|f| f.meta.name.clone())
+                .unwrap_or_default();
+            let label = if multiple_fps && !fp_name.is_empty() && fp_name != pkg_name {
+                format!("{pkg_name} · {fp_name}")
+            } else if !pkg_name.is_empty() {
+                pkg_name.clone()
+            } else {
+                fp_name
+            };
+            out.push((
+                sparksmith_core::model::PhysicalChoice {
+                    binding: b_ref.id,
+                    footprint: fp_ref.id,
+                },
+                label,
+            ));
+        }
+    }
+    out
+}
+
+enum AssignFit {
+    ExactFit,
+    RevisionUpgrade { target: ComponentRef },
+    Mismatch(String),
+}
+
+/// Evaluate whether `entry` genuinely fits EVERY selected target instance using
+/// `sparksmith-core`'s real binding, revision, and specification checks.
+fn classify_assign_part(
+    project: &sparksmith_core::Project,
+    instances: &[Id],
+    targets: &[ComponentRef],
+    entry: &CatalogEntry,
+) -> AssignFit {
+    if entry.source != Source::Project {
+        // Folder/online Part: check package names against target instances' bound packages
+        // when both are known so mismatched packages aren't listed as fitting.
+        if !entry.packages.is_empty() {
+            for &id in instances {
+                let Some(inst) = project.instance(id) else {
+                    continue;
+                };
+                if let Some(bound_pkg) = instance_package_name(&project.library, inst)
+                    && !entry
+                        .packages
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&bound_pkg))
+                {
+                    return AssignFit::Mismatch(format!(
+                        "Package/binding mismatch: part uses {}, {} is bound to {bound_pkg}",
+                        entry.packages.join(", "),
+                        inst.designator,
+                    ));
+                }
+            }
+        }
+        return AssignFit::ExactFit;
+    }
+
+    let Some(part_ref) = part_of(entry) else {
+        return AssignFit::Mismatch("Not a manufacturer part".into());
+    };
+    let Some(published_part) = project.library.part(part_ref) else {
+        return AssignFit::Mismatch("Part revision is missing from the project library".into());
+    };
+    let part_def = &published_part.definition;
+
+    // Check revision-upgrade candidate first: every instance is on an older revision
+    // of the Part's component lineage. Still verify binding lineage + rated specs!
+    if let Some(target) = newer_than(entry, targets) {
+        let mut mismatch_reasons = Vec::new();
+        for &id in instances {
+            let Some(inst) = project.instance(id) else {
+                continue;
+            };
+            if let Some(phys) = inst.physical
+                && phys.binding != part_def.binding.id
+            {
+                let part_pkg =
+                    sparksmith_core::instances::binding_name(&project.library, part_def.binding);
+                let inst_pkg = instance_binding_label(&project.library, inst);
+                mismatch_reasons.push(format!(
+                    "Package/binding mismatch: part uses {part_pkg}, {} is bound to {inst_pkg}",
+                    inst.designator
+                ));
+                continue;
+            }
+            let mut probe = inst.clone();
+            probe.part = Some(part_ref);
+            let findings = sparksmith_core::instances::part_findings(&project.library, &probe);
+            for f in findings {
+                if f.code != "part.newer_component" {
+                    mismatch_reasons.push(f.message);
+                }
+            }
+        }
+        return if mismatch_reasons.is_empty() {
+            AssignFit::RevisionUpgrade { target }
+        } else {
+            AssignFit::Mismatch(mismatch_reasons.join(" "))
+        };
+    }
+
+    // Same-revision (or non-upgrade) check: run core's exact `part_findings` for each target.
+    let mut mismatch_reasons = Vec::new();
+    for &id in instances {
+        let Some(inst) = project.instance(id) else {
+            continue;
+        };
+        let mut probe = inst.clone();
+        probe.part = Some(part_ref);
+        let findings = sparksmith_core::instances::part_findings(&project.library, &probe);
+        for f in findings {
+            if f.code == "part.binding_mismatch" {
+                let part_pkg =
+                    sparksmith_core::instances::binding_name(&project.library, part_def.binding);
+                let inst_pkg = instance_binding_label(&project.library, inst);
+                mismatch_reasons.push(format!(
+                    "Package/binding mismatch: part uses {part_pkg}, {} is bound to {inst_pkg}",
+                    inst.designator
+                ));
+            } else {
+                mismatch_reasons.push(f.message);
+            }
+        }
+    }
+    if mismatch_reasons.is_empty() {
+        AssignFit::ExactFit
+    } else {
+        AssignFit::Mismatch(mismatch_reasons.join(" "))
+    }
+}
+
+fn instance_binding_label(
+    library: &sparksmith_core::library::Library,
+    inst: &sparksmith_core::model::ComponentInstance,
+) -> String {
+    let Some(phys) = inst.physical else {
+        return "no physical package".into();
+    };
+    if let Some(comp) = library.component(inst.component)
+        && let Some(b_ref) = comp.definition.implementation(phys.binding)
+    {
+        return sparksmith_core::instances::binding_name(library, b_ref);
+    }
+    format!("binding {}", phys.binding)
+}
+
+fn instance_package_name(
+    library: &sparksmith_core::library::Library,
+    inst: &sparksmith_core::model::ComponentInstance,
+) -> Option<String> {
+    let phys = inst.physical?;
+    let comp = library.component(inst.component)?;
+    let b_ref = comp.definition.implementation(phys.binding)?;
+    let binding = library.binding(b_ref)?;
+    let pkg = library.package(binding.definition.package)?;
+    Some(pkg.meta.name.clone())
+}
+
 /// The COMPONENT preview of one inspected revision: name and revision,
-/// key values, package and footprint, what it has, and an Info line for
-/// unpublished draft changes.
-fn component_section(ui: &mut Ui, report: &ItemReport) {
+/// key values, interactive package/footprint selector when multiple choices
+/// exist (or read-only rows for 0–1 choice), what it has, and an Info line
+/// for unpublished draft changes.
+fn component_section(
+    ui: &mut Ui,
+    report: &ItemReport,
+    selected_physical: Option<sparksmith_core::model::PhysicalChoice>,
+) -> Option<sparksmith_core::model::PhysicalChoice> {
     let entry = &report.entry;
+    let mut picked_physical = None;
     kit::section(ui, "palette-component", "Component", true, None, |ui| {
         let revision = entry.revision.map_or_else(
             || "draft".into(),
@@ -2902,33 +3349,66 @@ fn component_section(ui: &mut Ui, report: &ItemReport) {
         if !values.is_empty() {
             kit::value_row(ui, "Values", &values);
         }
+        let mut choices: Vec<(sparksmith_core::model::PhysicalChoice, String)> = Vec::new();
         for implementation in &report.implementations {
             let [l, w, h] = implementation.envelope;
-            kit::value_row(
-                ui,
-                "Package",
-                &format!(
-                    "{} · {} × {} × {} mm",
-                    implementation.package_name,
-                    kit::number_text(l),
-                    kit::number_text(w),
-                    kit::number_text(h)
-                ),
-            );
             for footprint in &implementation.footprints {
-                kit::value_row(
-                    ui,
-                    "Footprint",
-                    &format!(
-                        "{} · {}",
+                choices.push((
+                    sparksmith_core::model::PhysicalChoice {
+                        binding: implementation.binding.id,
+                        footprint: footprint.footprint.id,
+                    },
+                    format!(
+                        "{} · {} ({} × {} × {} mm · {})",
+                        implementation.package_name,
                         footprint.name,
-                        kit::counted(footprint.pads, "pad", "pads")
+                        kit::number_text(l),
+                        kit::number_text(w),
+                        kit::number_text(h),
+                        kit::counted(footprint.pads, "pad", "pads"),
                     ),
-                );
+                ));
             }
         }
-        if report.implementations.is_empty() {
-            kit::value_row(ui, "Package", "None · schematic only");
+        if choices.len() > 1 {
+            let mut current = selected_physical;
+            let mut options: Vec<(Option<sparksmith_core::model::PhysicalChoice>, String)> =
+                vec![(None, "Choose package / footprint…".to_owned())];
+            options.extend(choices.iter().map(|(c, label)| (Some(*c), label.clone())));
+            if kit::choice_row(ui, "Package", &mut current, &options)
+                && let Some(chosen) = current
+            {
+                picked_physical = Some(chosen);
+            }
+        } else {
+            for implementation in &report.implementations {
+                let [l, w, h] = implementation.envelope;
+                kit::value_row(
+                    ui,
+                    "Package",
+                    &format!(
+                        "{} · {} × {} × {} mm",
+                        implementation.package_name,
+                        kit::number_text(l),
+                        kit::number_text(w),
+                        kit::number_text(h)
+                    ),
+                );
+                for footprint in &implementation.footprints {
+                    kit::value_row(
+                        ui,
+                        "Footprint",
+                        &format!(
+                            "{} · {}",
+                            footprint.name,
+                            kit::counted(footprint.pads, "pad", "pads")
+                        ),
+                    );
+                }
+            }
+            if report.implementations.is_empty() {
+                kit::value_row(ui, "Package", "None · schematic only");
+            }
         }
         kit::value_row(ui, "Has", &has_line(&entry.badges));
         if entry.draft {
@@ -2940,6 +3420,7 @@ fn component_section(ui: &mut Ui, report: &ItemReport) {
         }
         description_hint(ui, &entry.description, &report.provenance);
     });
+    picked_physical
 }
 
 #[cfg(test)]
@@ -3080,6 +3561,8 @@ mod tests {
             order: (0..report.results.len()).map(Slot::Hit).collect(),
             ignored: Vec::new(),
             did_you_mean: None,
+            assign_upgrades: Vec::new(),
+            assign_mismatches: Vec::new(),
             report: Ok(report),
             templates: Found::default(),
         });
@@ -3307,6 +3790,8 @@ mod tests {
                 order: (0..report.results.len()).map(Slot::Hit).collect(),
                 ignored: Vec::new(),
                 did_you_mean: None,
+                assign_upgrades: Vec::new(),
+                assign_mismatches: Vec::new(),
                 report: Ok(report.clone()),
                 templates: Found::default(),
             });
@@ -3487,6 +3972,7 @@ mod tests {
                         _ => "folder",
                     }
                 }
+                Slot::Upgrade(_) => "upgrade",
                 Slot::Generic(_) => "generic",
                 Slot::Template(_) => "template",
                 Slot::Builtin(_) => "builtin",
@@ -4169,6 +4655,456 @@ mod tests {
                 "cached preview frame took {spent:?}"
             );
         }
+        Ok(())
+    }
+
+    /// Regression test for multi-package component placement & Resolve > Choose:
+    /// - A multi-package component (SOIC-8 + PDIP-8) requires explicit package
+    ///   selection in Place palette (never silently picking the first binding).
+    /// - Both packages can be explicitly placed (U1 = SOIC-8, U2 = PDIP-8) with
+    ///   distinct preview keys matching the chosen package/footprint.
+    /// - Resolve > Choose lists ONLY exact-compatible Parts under "Fitting parts"
+    ///   and separates incompatible packages with an explicit mismatch explanation.
+    /// - Both order codes assign cleanly and survive full `.sparksmith` save + reopen.
+    #[test]
+    fn multi_package_component_explicit_placement_choose_filter_and_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::ids::{BindingRef, FootprintRef, PackageRef, PartRef};
+        use sparksmith_core::instances::NewInstance;
+        use sparksmith_core::library::{DefinitionMeta, PartDefinition, Published};
+        use sparksmith_core::model::PhysicalChoice;
+        use sparksmith_core::{InstanceCommand, Operation};
+
+        let mut engine = Engine::demo()?;
+        let base_comp = engine
+            .project()
+            .library
+            .components
+            .iter()
+            .find(|c| {
+                !c.definition.implementations.is_empty() && !c.definition.representations.is_empty()
+            })
+            .cloned()
+            .ok_or("demo project needs a component with symbol and implementation")?;
+        let base_binding_ref = base_comp.definition.implementations[0];
+        let base_binding = engine
+            .project()
+            .library
+            .binding(base_binding_ref)
+            .cloned()
+            .ok_or("base binding")?;
+        let base_pkg = engine
+            .project()
+            .library
+            .package(base_binding.definition.package)
+            .cloned()
+            .ok_or("base package")?;
+        let base_sym = engine
+            .project()
+            .library
+            .symbol(base_comp.definition.representations[0])
+            .cloned()
+            .ok_or("base symbol")?;
+        let base_fp = engine
+            .project()
+            .library
+            .footprint(base_binding.definition.footprints[0])
+            .cloned()
+            .ok_or("base footprint")?;
+
+        // Build a cloned project containing a multi-package NE555 component with
+        // two distinct bindings/packages (SOIC-8 and PDIP-8) and two Parts
+        // (NE555DR for SOIC-8, NE555P for PDIP-8).
+        let mut proj = engine.project().clone();
+        let alloc = |p: &mut sparksmith_core::Project| {
+            let id = p.next_definition_id;
+            p.next_definition_id += 1;
+            sparksmith_core::ids::DefinitionId(id)
+        };
+
+        let comp_id = alloc(&mut proj);
+        let comp_ref = ComponentRef::new(comp_id, Revision::FIRST);
+
+        let sym_id = alloc(&mut proj);
+        let mut sym = base_sym;
+        sym.id = sym_id;
+        sym.revision = Revision::FIRST;
+        sym.meta.name = "NE555 symbol".into();
+        sym.definition.component = comp_id;
+        proj.library.symbols.push(sym);
+
+        let pkg_soic_id = alloc(&mut proj);
+        let mut pkg_soic = base_pkg.clone();
+        pkg_soic.id = pkg_soic_id;
+        pkg_soic.revision = Revision::FIRST;
+        pkg_soic.meta.name = "SOIC-8".into();
+        proj.library.packages.push(pkg_soic);
+
+        let pkg_pdip_id = alloc(&mut proj);
+        let mut pkg_pdip = base_pkg;
+        pkg_pdip.id = pkg_pdip_id;
+        pkg_pdip.revision = Revision::FIRST;
+        pkg_pdip.meta.name = "PDIP-8".into();
+        proj.library.packages.push(pkg_pdip);
+
+        let fp_soic_id = alloc(&mut proj);
+        let mut fp_soic = base_fp.clone();
+        fp_soic.id = fp_soic_id;
+        fp_soic.revision = Revision::FIRST;
+        fp_soic.meta.name = "SOIC-8_3.9x4.9mm".into();
+        fp_soic.definition.package = PackageRef::new(pkg_soic_id, Revision::FIRST);
+        proj.library.footprints.push(fp_soic);
+
+        let fp_pdip_id = alloc(&mut proj);
+        let mut fp_pdip = base_fp;
+        fp_pdip.id = fp_pdip_id;
+        fp_pdip.revision = Revision::FIRST;
+        fp_pdip.meta.name = "DIP-8_W7.62mm".into();
+        fp_pdip.definition.package = PackageRef::new(pkg_pdip_id, Revision::FIRST);
+        proj.library.footprints.push(fp_pdip);
+
+        let bind_soic_id = alloc(&mut proj);
+        let mut bind_soic = base_binding.clone();
+        bind_soic.id = bind_soic_id;
+        bind_soic.revision = Revision::FIRST;
+        bind_soic.meta.name = "SOIC-8".into();
+        bind_soic.definition.component = comp_id;
+        bind_soic.definition.package = PackageRef::new(pkg_soic_id, Revision::FIRST);
+        bind_soic.definition.footprints = vec![FootprintRef::new(fp_soic_id, Revision::FIRST)];
+        proj.library.bindings.push(bind_soic);
+
+        let bind_pdip_id = alloc(&mut proj);
+        let mut bind_pdip = base_binding;
+        bind_pdip.id = bind_pdip_id;
+        bind_pdip.revision = Revision::FIRST;
+        bind_pdip.meta.name = "PDIP-8".into();
+        bind_pdip.definition.component = comp_id;
+        bind_pdip.definition.package = PackageRef::new(pkg_pdip_id, Revision::FIRST);
+        bind_pdip.definition.footprints = vec![FootprintRef::new(fp_pdip_id, Revision::FIRST)];
+        proj.library.bindings.push(bind_pdip);
+
+        let mut comp = base_comp;
+        comp.id = comp_id;
+        comp.revision = Revision::FIRST;
+        comp.meta.name = "NE555 DualPkg".into();
+        comp.definition.representations = vec![sparksmith_core::ids::SymbolRef::new(
+            sym_id,
+            Revision::FIRST,
+        )];
+        comp.definition.implementations = vec![
+            BindingRef::new(bind_soic_id, Revision::FIRST),
+            BindingRef::new(bind_pdip_id, Revision::FIRST),
+        ];
+        comp.definition.fields.clear();
+        proj.library.components.push(comp);
+
+        let part_soic_id = alloc(&mut proj);
+        let part_soic_ref = PartRef::new(part_soic_id, Revision::FIRST);
+        proj.library.parts.push(Published {
+            id: part_soic_id,
+            revision: Revision::FIRST,
+            meta: DefinitionMeta {
+                name: "NE555DR".into(),
+                ..Default::default()
+            },
+            definition: PartDefinition {
+                component: comp_ref,
+                binding: BindingRef::new(bind_soic_id, Revision::FIRST),
+                manufacturer: "TI".into(),
+                mpn: "NE555DR".into(),
+                specs: Vec::new(),
+                references: Vec::new(),
+                offers: Vec::new(),
+                ..PartDefinition::default()
+            },
+        });
+
+        let part_pdip_id = alloc(&mut proj);
+        let part_pdip_ref = PartRef::new(part_pdip_id, Revision::FIRST);
+        proj.library.parts.push(Published {
+            id: part_pdip_id,
+            revision: Revision::FIRST,
+            meta: DefinitionMeta {
+                name: "NE555P".into(),
+                ..Default::default()
+            },
+            definition: PartDefinition {
+                component: comp_ref,
+                binding: BindingRef::new(bind_pdip_id, Revision::FIRST),
+                manufacturer: "TI".into(),
+                mpn: "NE555P".into(),
+                specs: Vec::new(),
+                references: Vec::new(),
+                offers: Vec::new(),
+                ..PartDefinition::default()
+            },
+        });
+
+        engine = Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: proj,
+            drafts: engine.drafts().clone(),
+        })?;
+        let choices = physical_choices(engine.project(), comp_ref);
+        assert_eq!(choices.len(), 2, "expected SOIC-8 and PDIP-8 choices");
+        let soic_choice = PhysicalChoice {
+            binding: bind_soic_id,
+            footprint: fp_soic_id,
+        };
+        let pdip_choice = PhysicalChoice {
+            binding: bind_pdip_id,
+            footprint: fp_pdip_id,
+        };
+
+        // 1. Place palette refuses silent first-choice placement when ambiguous,
+        //    then honors explicit SOIC-8 and PDIP-8 selections with distinct preview keys.
+        let ctx = egui::Context::default();
+        let mut palette = PlacePalette::default();
+        palette.open();
+        palette.query = "NE555 DualPkg".into();
+        palette.refresh(&engine);
+
+        let enter_event = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let mut action_ambiguous = None;
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: enter_event(),
+                ..Default::default()
+            },
+            |ui| {
+                action_ambiguous = palette.show(ui, ui.max_rect(), &engine, &|_| true);
+            },
+        );
+        assert!(
+            action_ambiguous.is_none(),
+            "ambiguous multi-package component must NOT silently place first binding: {action_ambiguous:?}"
+        );
+        assert!(
+            palette
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("package")),
+            "expected package-choice notice, got {:?}",
+            palette.notice
+        );
+
+        // Select SOIC-8 explicitly -> distinct preview key & places SOIC-8.
+        palette.set_selected_physical(comp_ref, soic_choice);
+        let key_soic = palette.preview_key(&engine);
+        let mut action_soic = None;
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: enter_event(),
+                ..Default::default()
+            },
+            |ui| {
+                action_soic = palette.show(ui, ui.max_rect(), &engine, &|_| true);
+            },
+        );
+        assert_eq!(
+            action_soic,
+            Some(PaletteAction::Place {
+                component: comp_ref,
+                physical: Some(soic_choice),
+                keep_open: false,
+            })
+        );
+
+        // Select PDIP-8 explicitly -> distinct preview key & places PDIP-8.
+        palette.open();
+        palette.query = "NE555 DualPkg".into();
+        palette.refresh(&engine);
+        palette.set_selected_physical(comp_ref, pdip_choice);
+        let key_pdip = palette.preview_key(&engine);
+        assert_ne!(
+            key_soic, key_pdip,
+            "preview keys must differ between SOIC-8 and PDIP-8 selections"
+        );
+        let mut action_pdip = None;
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: enter_event(),
+                ..Default::default()
+            },
+            |ui| {
+                action_pdip = palette.show(ui, ui.max_rect(), &engine, &|_| true);
+            },
+        );
+        assert_eq!(
+            action_pdip,
+            Some(PaletteAction::Place {
+                component: comp_ref,
+                physical: Some(pdip_choice),
+                keep_open: false,
+            })
+        );
+
+        // Place U1 (SOIC-8) and U2 (PDIP-8) into the Engine.
+        let before_ids: std::collections::BTreeSet<Id> =
+            engine.project().instances.iter().map(|i| i.id).collect();
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Instance(InstanceCommand::Place(NewInstance {
+                sheet: None,
+                component: comp_ref,
+                designator: Some("U1".into()),
+                properties: Vec::new(),
+                representation: None,
+                unit: None,
+                position: None,
+                physical: Some(soic_choice),
+            })),
+        )?;
+        let u1_id = engine
+            .project()
+            .instances
+            .iter()
+            .find(|i| !before_ids.contains(&i.id))
+            .ok_or("U1 placed")?
+            .id;
+
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Instance(InstanceCommand::Place(NewInstance {
+                sheet: None,
+                component: comp_ref,
+                designator: Some("U2".into()),
+                properties: Vec::new(),
+                representation: None,
+                unit: None,
+                position: None,
+                physical: Some(pdip_choice),
+            })),
+        )?;
+        let u2_id = engine
+            .project()
+            .instances
+            .iter()
+            .find(|i| !before_ids.contains(&i.id) && i.id != u1_id)
+            .ok_or("U2 placed")?
+            .id;
+
+        // 2. Resolve > Choose for U1 (SOIC-8): ONLY NE555DR in "Fitting parts";
+        //    NE555P is in assign_mismatches with a real package/binding mismatch reason!
+        palette.open_assign("kind:part".into(), vec![u1_id]);
+        palette.refresh(&engine);
+        let u1_fitting: Vec<String> = palette
+            .hits()
+            .iter()
+            .map(|h| h.entry.name.clone())
+            .collect();
+        assert_eq!(u1_fitting, vec!["NE555DR".to_owned()]);
+        let u1_mismatches = &palette.results.as_ref().ok_or("results")?.assign_mismatches;
+        assert_eq!(u1_mismatches.len(), 1);
+        assert_eq!(u1_mismatches[0].0.entry.name, "NE555P");
+        assert!(
+            u1_mismatches[0].1.contains("Package/binding mismatch"),
+            "expected mismatch explanation, got {}",
+            u1_mismatches[0].1
+        );
+        let (shown_u1, _) = run_dialog(&ctx, &mut palette, &engine, vec![]);
+        let u1_texts: Vec<&str> = shown_u1.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            u1_texts
+                .iter()
+                .any(|t| t.contains("Package/binding mismatch")),
+            "mismatch explanation must render in Choose dialog: {u1_texts:?}"
+        );
+
+        // 3. Resolve > Choose for U2 (PDIP-8): ONLY NE555P in "Fitting parts";
+        //    NE555DR is in assign_mismatches!
+        palette.open_assign("kind:part".into(), vec![u2_id]);
+        palette.refresh(&engine);
+        let u2_fitting: Vec<String> = palette
+            .hits()
+            .iter()
+            .map(|h| h.entry.name.clone())
+            .collect();
+        assert_eq!(u2_fitting, vec!["NE555P".to_owned()]);
+        let u2_mismatches = &palette.results.as_ref().ok_or("results")?.assign_mismatches;
+        assert_eq!(u2_mismatches.len(), 1);
+        assert_eq!(u2_mismatches[0].0.entry.name, "NE555DR");
+
+        // 4. Verify refusal wording preserves real mismatch reason if wrong part is ever sent.
+        let rev = engine.revision();
+        let wrong_err = engine
+            .apply(
+                rev,
+                crate::resolve_parts::assign(vec![u1_id], Some(part_pdip_ref)),
+            )
+            .err()
+            .ok_or("core must reject mismatched binding")?;
+        let shown_err = crate::refusal::shown_error(&wrong_err);
+        assert_ne!(shown_err, "No Part was assigned");
+        assert!(
+            shown_err.contains("NE555P") && shown_err.contains("SOIC-8"),
+            "refusal must surface the real mismatch reason: {shown_err}"
+        );
+
+        // 5. Assign both order codes cleanly and verify full `.sparksmith` save + reopen round-trip!
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            crate::resolve_parts::assign(vec![u1_id], Some(part_soic_ref)),
+        )?;
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            crate::resolve_parts::assign(vec![u2_id], Some(part_pdip_ref)),
+        )?;
+
+        let tmp = tempfile::tempdir()?;
+        let saved_path = tmp.path().join("dual-ne555.sparksmith");
+        sparksmith_io::persistence::write_project(
+            &saved_path,
+            &EditorFile {
+                version: FILE_VERSION,
+                project: engine.project().clone(),
+                drafts: engine.drafts().clone(),
+            },
+        )?;
+        let reopened = sparksmith_io::persistence::read_project(&saved_path)?;
+        let reopened_u1 = reopened
+            .project
+            .instances
+            .iter()
+            .find(|i| i.designator == "U1")
+            .ok_or("reopened U1")?;
+        let reopened_u2 = reopened
+            .project
+            .instances
+            .iter()
+            .find(|i| i.designator == "U2")
+            .ok_or("reopened U2")?;
+        assert_eq!(reopened_u1.physical, Some(soic_choice));
+        assert_eq!(reopened_u1.part, Some(part_soic_ref));
+        assert_eq!(reopened_u2.physical, Some(pdip_choice));
+        assert_eq!(reopened_u2.part, Some(part_pdip_ref));
         Ok(())
     }
 }

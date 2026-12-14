@@ -24,6 +24,7 @@ pub(crate) const EXPORT: &str = "Export…";
 pub(crate) const STOP: &str = "Stop";
 
 /// Outcome returned from the background Studio Render thread.
+#[derive(Debug)]
 struct RenderReport {
     width: u32,
     height: u32,
@@ -32,9 +33,21 @@ struct RenderReport {
     bytes: usize,
 }
 
+/// Definitive outcome returned from the background Studio Render thread.
+///
+/// The worker reports `Written` only after the staged PNG temp file has been
+/// atomically renamed into place, so a late Stop click can never contradict a
+/// file that was already committed to disk.
+#[derive(Debug)]
+enum RenderOutcome {
+    Written(RenderReport),
+    Cancelled,
+    Failed(String),
+}
+
 struct Running {
     watch: Arc<StudioRenderWatch>,
-    receiver: Receiver<Result<RenderReport, String>>,
+    receiver: Receiver<RenderOutcome>,
     path: PathBuf,
     resolution: StudioResolution,
     samples: StudioSamples,
@@ -168,28 +181,13 @@ impl StudioRenderExport {
         let spawned = std::thread::Builder::new()
             .name("sparksmith-studio-render".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
-                let result = render_studio_png(&thread_project, &opts, Some(&thread_watch))
-                    .and_then(|png_bytes| {
-                        if thread_watch.is_cancelled() {
-                            return Err("Studio render cancelled".to_owned());
-                        }
-                        if let Some(parent) = thread_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            std::fs::create_dir_all(parent)
-                                .map_err(|e| format!("Could not create export folder: {e}"))?;
-                        }
-                        std::fs::write(&thread_path, &png_bytes)
-                            .map_err(|e| format!("Could not write PNG: {e}"))?;
-                        let [width, height] = opts.resolution.dimensions();
-                        Ok(RenderReport {
-                            width,
-                            height,
-                            samples: opts.samples,
-                            bit_depth: opts.bit_depth,
-                            bytes: png_bytes.len(),
-                        })
-                    });
+                let result = match render_studio_png(&thread_project, &opts, Some(&thread_watch)) {
+                    Ok(png_bytes) => {
+                        stage_and_commit_png(&thread_path, &png_bytes, &opts, &thread_watch)
+                    }
+                    Err(_) if thread_watch.is_cancelled() => RenderOutcome::Cancelled,
+                    Err(err) => RenderOutcome::Failed(err),
+                };
                 let _ = sender.send(result);
                 repaint.request_repaint();
             }));
@@ -230,15 +228,14 @@ impl StudioRenderExport {
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                Err("Studio Render export stopped unexpectedly".into())
+                RenderOutcome::Failed("Studio Render export stopped unexpectedly".into())
             }
         };
         let Some(running) = self.running.take() else {
             return;
         };
-        let stopped = running.watch.is_cancelled();
         let changed = !Arc::ptr_eq(&running.project, current);
-        self.status = Some(outcome(&running, result, stopped, changed));
+        self.status = Some(outcome(&running, result, changed));
     }
 
     /// Draw either the Studio Render settings modal or the live progress modal.
@@ -352,20 +349,56 @@ impl StudioRenderExport {
     }
 }
 
-fn outcome(
-    running: &Running,
-    result: Result<RenderReport, String>,
-    stopped: bool,
-    changed: bool,
-) -> (Level, String) {
-    if stopped {
-        return (
+fn stage_and_commit_png(
+    dest: &std::path::Path,
+    png_bytes: &[u8],
+    opts: &StudioRenderOptions,
+    watch: &StudioRenderWatch,
+) -> RenderOutcome {
+    if watch.is_cancelled() {
+        return RenderOutcome::Cancelled;
+    }
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        return RenderOutcome::Failed(format!("Could not create export folder: {e}"));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".studio-render-{}-{nanos}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, png_bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return RenderOutcome::Failed(format!("Could not write PNG: {e}"));
+    }
+    // Final cancellation check immediately before atomic rename.
+    if watch.is_cancelled() {
+        let _ = std::fs::remove_file(&tmp);
+        return RenderOutcome::Cancelled;
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return RenderOutcome::Failed(format!("Could not finalize PNG: {e}"));
+    }
+    let [width, height] = opts.resolution.dimensions();
+    RenderOutcome::Written(RenderReport {
+        width,
+        height,
+        samples: opts.samples,
+        bit_depth: opts.bit_depth,
+        bytes: png_bytes.len(),
+    })
+}
+
+fn outcome(running: &Running, result: RenderOutcome, changed: bool) -> (Level, String) {
+    match result {
+        RenderOutcome::Cancelled => (
             Level::Warning,
             "Studio Render export stopped; nothing was written".into(),
-        );
-    }
-    match result {
-        Ok(report) => {
+        ),
+        RenderOutcome::Written(report) => {
             let file = running.path.display();
             let kib = (report.bytes as f64) / 1024.0;
             let depth = match report.bit_depth {
@@ -385,7 +418,7 @@ fn outcome(
                 ),
             )
         }
-        Err(error) => (
+        RenderOutcome::Failed(error) => (
             Level::Error,
             format!("Studio Render export failed: {error}"),
         ),
@@ -395,6 +428,91 @@ fn outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_cancel_never_contradicts_committed_render_file() {
+        let ctx = egui::Context::default();
+        let mut export = StudioRenderExport::new(&ctx);
+        let project = Arc::new(Project::default());
+        let watch = StudioRenderWatch::new();
+        let (tx, rx) = mpsc::channel();
+        // Worker finished atomic rename and sent Written, THEN user clicked Stop.
+        let report = RenderReport {
+            width: 3840,
+            height: 2160,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            bytes: 16_384,
+        };
+        assert!(tx.send(RenderOutcome::Written(report)).is_ok());
+        watch.cancel();
+
+        export.running = Some(Running {
+            watch,
+            receiver: rx,
+            path: PathBuf::from("/tmp/board-studio.png"),
+            resolution: StudioResolution::Uhd4k,
+            samples: StudioSamples::Standard16,
+            bit_depth: StudioBitDepth::Png8,
+            project: Arc::clone(&project),
+            started: 0.0,
+        });
+
+        export.poll(1.0, &project);
+        let status = export.take_status();
+        assert!(status.is_some(), "expected status after poll");
+        if let Some((level, msg)) = status {
+            assert_eq!(level, Level::Info);
+            assert!(
+                msg.contains("Exported Studio Render"),
+                "late cancel must not report 'nothing was written': {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_and_commit_png_is_atomic_and_respects_cancel() {
+        let dir =
+            std::env::temp_dir().join(format!("sparksmith-studio-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = StudioRenderOptions {
+            resolution: StudioResolution::Uhd4k,
+            backdrop: StudioBackdrop::StudioLight,
+            studio_preset: StudioPreset::MacroTent,
+            tonemap: ToneMapMode::AgXStudio,
+            samples: 16,
+            bit_depth: StudioBitDepth::Png8,
+            camera_preset: StudioCameraPreset::CurrentView,
+            camera_override: None,
+        };
+
+        // 1. Cancelled before rename leaves no destination or temp file.
+        let cancelled_dest = dir.join("cancelled.png");
+        let watch = StudioRenderWatch::new();
+        watch.cancel();
+        let out = stage_and_commit_png(&cancelled_dest, b"png-bytes", &opts, &watch);
+        assert!(matches!(out, RenderOutcome::Cancelled));
+        assert!(!cancelled_dest.exists());
+
+        // 2. Non-cancelled stages and atomically renames into place with no temp leftovers.
+        let ok_dest = dir.join("ok.png");
+        let watch_ok = StudioRenderWatch::new();
+        let out_ok = stage_and_commit_png(&ok_dest, b"png-bytes", &opts, &watch_ok);
+        assert!(matches!(out_ok, RenderOutcome::Written(r) if r.bytes == 9));
+        assert_eq!(
+            std::fs::read(&ok_dest).ok().as_deref(),
+            Some(&b"png-bytes"[..])
+        );
+        let leftover_temps = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn studio_render_modal_opens_updates_settings_and_requests_pick() {

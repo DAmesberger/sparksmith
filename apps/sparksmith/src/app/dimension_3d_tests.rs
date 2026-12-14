@@ -269,6 +269,7 @@ fn a_3d_pick_dimensions_j1_to_the_bottom_edge_in_one_undo_step() -> Fallible {
         .ok_or("J1 placed")?
         .clone();
     let to_board = sparksmith_core::layout::dimensions::view::part_transform(&placement);
+    let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
     let mid = to_board.apply([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
     let BoardShape::Sketch(_) = &engine.project().board_shape else {
         return Err("a sketched board".into());
@@ -403,10 +404,10 @@ fn a_3d_pick_dimensions_j1_to_the_bottom_edge_in_one_undo_step() -> Fallible {
     assert_eq!(added.value, Some(DimValue::Fixed(1.0)));
     let moved = project.placement_of(j1).ok_or("J1")?;
     assert!(
-        (moved.position[1] - placement.position[1] - 1.0).abs() < 1e-6,
+        (moved.position_mm()[1] - placement.position_mm()[1] - 1.0).abs() < 1e-6,
         "{} -> {}",
-        placement.position[1],
-        moved.position[1]
+        placement.position_mm()[1],
+        moved.position_mm()[1]
     );
     assert_eq!(h.app.pcb.selected_dimension(), Some(added.id));
     assert_eq!(h.app.pcb.selected_instance(), Some(j1));
@@ -456,21 +457,22 @@ fn overview_picks_land_on_edges_and_read_as_words() -> Fallible {
     };
     let placement = project.placement_of(j1).ok_or("J1 placed")?.clone();
     let to_board = sparksmith_core::layout::dimensions::view::part_transform(&placement);
+    let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
     let mid = to_board.apply([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
     let seat = project
         .stackup
         .copper_span(sparksmith_core::CopperLayer::Top)
         .map_or(0.0, |s| s.1);
     let board = project.board();
-    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start)
-        .chain(board.outer.segments.iter().map(|s| s.to()))
+    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()))
         .collect();
     let bottom = outline.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
     let tab_left = board
         .edges
         .iter()
         .find(|e| e.name.0 == "bottom")
-        .map(|e| e.a[0].min(e.b[0]))
+        .map(|e| e.a.to_mm_f64()[0].min(e.b.to_mm_f64()[0]))
         .ok_or("the bottom edge")?;
     let mut h = Harness::new(engine)?;
     h.until_shown()?;
@@ -567,14 +569,15 @@ fn board_edges_are_reached_like_part_edges_and_j1_wins_over_its_flush_edge() -> 
     };
     let placement = project.placement_of(j1).ok_or("J1 placed")?.clone();
     let to_board = sparksmith_core::layout::dimensions::view::part_transform(&placement);
+    let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
     let mid = to_board.apply([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
     let seat = project
         .stackup
         .copper_span(sparksmith_core::CopperLayer::Top)
         .map_or(0.0, |s| s.1);
     let board = project.board();
-    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start)
-        .chain(board.outer.segments.iter().map(|s| s.to()))
+    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()))
         .collect();
     let bottom = outline.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
     let left = outline.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
@@ -684,11 +687,14 @@ fn a_3d_click_with_select_selects_the_part() -> Fallible {
         &ctx,
         Origin::Command,
         Some(Operation::Layout(
-            sparksmith_core::layout::LayoutCommand::Move {
-                instance: j1,
-                position: [placement.position[0] + 1.0, placement.position[1]],
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            sparksmith_core::layout::LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: j1,
+                    position: [placement.position_mm()[0] + 1.0, placement.position_mm()[1]],
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             },
         )),
     );
@@ -988,15 +994,15 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_3d() -> Fallible {
         .copper_span(sparksmith_core::CopperLayer::Top)
         .map_or(0.0, |s| s.1);
     let board = project.board();
-    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start)
-        .chain(board.outer.segments.iter().map(|s| s.to()))
+    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()))
         .collect();
     let bottom = outline.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
     let left = outline.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
     // The face's trace on the board, with J1 where `at` puts it.
     let face_at = |at: &sparksmith_core::Placement| {
         let to_board = sparksmith_core::layout::dimensions::view::part_transform(at);
-        (to_board.apply(a), to_board.apply(b))
+        (to_board.apply(a.to_mm_f64()), to_board.apply(b.to_mm_f64()))
     };
     let (fa, fb) = face_at(&placement);
     let mid = [(fa[0] + fb[0]) / 2.0, (fa[1] + fb[1]) / 2.0];
@@ -1038,9 +1044,11 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_3d() -> Fallible {
         .find(|d| d.0 != face_dim)
         .ok_or("the origin dimension")?;
     assert!(origin.1.starts_with("fx: "), "{}", origin.1);
-    let at_origin = origin.3.iter().any(|e| {
-        (e[0] - placement.position[0]).abs() < 1e-6 && (e[1] - placement.position[1]).abs() < 1e-6
-    });
+    let ppos = placement.position_mm();
+    let at_origin = origin
+        .3
+        .iter()
+        .any(|e| (e[0] - ppos[0]).abs() < 1e-6 && (e[1] - ppos[1]).abs() < 1e-6);
     let on_left = origin.3.iter().any(|e| (e[0] - left).abs() < 1e-6);
     assert!(at_origin && on_left, "{:?}", origin.3);
     assert_eq!(h.app.scene.requests(), requests, "drawing built a model");
@@ -1065,10 +1073,10 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_3d() -> Fallible {
     h.frame(vec![]);
     let moved = h.app.engine.project().placement_of(j1).ok_or("J1")?.clone();
     assert!(
-        (moved.position[1] - placement.position[1] - 1.0).abs() < 1e-6,
+        (moved.position_mm()[1] - placement.position_mm()[1] - 1.0).abs() < 1e-6,
         "{} -> {}",
-        placement.position[1],
-        moved.position[1]
+        placement.position_mm()[1],
+        moved.position_mm()[1]
     );
     assert_eq!(h.app.pcb.dimension_in_place(), None, "committed and closed");
     // While the model updates, the dimension already reads 1 mm, from the

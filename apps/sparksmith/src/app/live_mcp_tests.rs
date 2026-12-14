@@ -162,7 +162,7 @@ impl Harness {
     fn add_via(&self, revision: u64) -> Value {
         let net = self.app.engine.project().nets.first().map_or(0, |n| n.id);
         json!({"entry": "layout.add_via", "expected_revision": revision, "params": {
-            "via": {"net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tented": true}
+            "via": {"net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tenting": "both"}
         }})
     }
 

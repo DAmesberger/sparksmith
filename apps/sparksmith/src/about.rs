@@ -56,7 +56,10 @@ pub fn about(project: &Project, subject: Subject) -> Option<Content> {
         )),
         Subject::Track(id) => {
             let track = project.tracks.iter().find(|t| t.id == id)?;
-            let mut rows = vec![("Layer", track.layer.name()), ("Width", mm(track.width))];
+            let mut rows = vec![
+                ("Layer", track.layer.name()),
+                ("Width", mm(track.width_mm())),
+            ];
             rows.extend(class(project, track.net));
             rows.extend(locked(track.locked));
             Some(Content::new(
@@ -69,8 +72,8 @@ pub fn about(project: &Project, subject: Subject) -> Option<Content> {
             let span = via.span.label();
             let mut rows = vec![
                 ("Span", span),
-                ("Drill", mm(via.drill)),
-                ("Pad", mm(via.diameter)),
+                ("Drill", mm(via.drill_mm())),
+                ("Pad", mm(via.diameter_mm())),
             ];
             if !via.fill.is_none() {
                 rows.push(("Fill", via.fill.label().to_owned()));

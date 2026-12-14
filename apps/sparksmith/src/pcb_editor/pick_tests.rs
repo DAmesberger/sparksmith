@@ -43,18 +43,16 @@ fn beside_a_usb_track(
         .iter()
         .filter(|t| t.net == net && t.layer == CopperLayer::Top)
     {
-        let (dx, dy) = (track.end[0] - track.start[0], track.end[1] - track.start[1]);
+        let (s, e) = (track.start_mm(), track.end_mm());
+        let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
         let length = dx.hypot(dy);
         if length * scale < 40.0 {
             continue;
         }
         let normal = [-dy / length, dx / length];
-        let mid = [
-            (track.start[0] + track.end[0]) / 2.0,
-            (track.start[1] + track.end[1]) / 2.0,
-        ];
+        let mid = [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0];
         for side in [1.0, -1.0] {
-            let off = track.width / 2.0 + px / scale;
+            let off = track.width_mm() / 2.0 + px / scale;
             let at = [
                 mid[0] + side * normal[0] * off,
                 mid[1] + side * normal[1] * off,
@@ -126,15 +124,14 @@ fn the_tune_readout_stays_inside_the_canvas() -> TestResult {
         .iter()
         .filter(|t| t.net == net && t.layer == CopperLayer::Top)
         .max_by(|a, b| {
-            let l =
-                |t: &sparksmith_core::Track| sparksmith_core::geometry::distance(t.start, t.end);
+            let l = |t: &sparksmith_core::Track| {
+                sparksmith_core::geometry::distance(t.start_mm(), t.end_mm())
+            };
             l(a).total_cmp(&l(b))
         })
         .ok_or("a USB_DN track")?;
-    let mid = [
-        (track.start[0] + track.end[0]) / 2.0,
-        (track.start[1] + track.end[1]) / 2.0,
-    ];
+    let (s, e) = (track.start_mm(), track.end_mm());
+    let mid = [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0];
     let mut editor = PcbEditor {
         tool: Tool::Tune,
         zoom: 4.0,
@@ -196,15 +193,14 @@ fn tuning_a_net_at_its_target_is_information() -> TestResult {
         .iter()
         .filter(|t| t.net == net && t.layer == CopperLayer::Top)
         .max_by(|a, b| {
-            let l =
-                |t: &sparksmith_core::Track| sparksmith_core::geometry::distance(t.start, t.end);
+            let l = |t: &sparksmith_core::Track| {
+                sparksmith_core::geometry::distance(t.start_mm(), t.end_mm())
+            };
             l(a).total_cmp(&l(b))
         })
         .ok_or("a USB_DN track")?;
-    let mid = [
-        (track.start[0] + track.end[0]) / 2.0,
-        (track.start[1] + track.end[1]) / 2.0,
-    ];
+    let (s, e) = (track.start_mm(), track.end_mm());
+    let mid = [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0];
     editor.tune.target = Some(layout::length::signal_length(project, net));
     frame(&mut editor, &engine, &ctx, vec![]);
     let point = Pos2::new(400.0, 300.0);

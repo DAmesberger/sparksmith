@@ -174,19 +174,18 @@ impl ProposalPreview {
                 ProposalOp::MovePart {
                     instance,
                     position,
-                    rotation,
+                    rotation_mdeg,
                     side,
                 } => {
-                    let from_mm =
-                        project
-                            .placement_of(*instance)
-                            .map(|p| p.position)
-                            .or_else(|| {
-                                fp.rough_positions
-                                    .iter()
-                                    .find(|r| r.instance == *instance)
-                                    .map(|r| r.position.to_mm_f64())
-                            });
+                    let from_mm = project
+                        .placement_of(*instance)
+                        .map(|p| p.position_mm())
+                        .or_else(|| {
+                            fp.rough_positions
+                                .iter()
+                                .find(|r| r.instance == *instance)
+                                .map(|r| r.position.to_mm_f64())
+                        });
                     if let Some(from_mm) = from_mm {
                         let designator = project
                             .instance(*instance)
@@ -196,7 +195,7 @@ impl ProposalPreview {
                             side: *side,
                             from_mm,
                             to_mm: position.to_mm_f64(),
-                            new_rotation_deg: f64::from(rotation.millidegrees()) / 1000.0,
+                            new_rotation_deg: f64::from(rotation_mdeg.millidegrees()) / 1000.0,
                             designator,
                         });
                     } else {
@@ -370,7 +369,8 @@ impl ProposalPreview {
                                 side: ar.side,
                                 from_mm: br.position.to_mm_f64(),
                                 to_mm: ar.position.to_mm_f64(),
-                                new_rotation_deg: f64::from(ar.rotation.millidegrees()) / 1000.0,
+                                new_rotation_deg: f64::from(ar.rotation_mdeg.millidegrees())
+                                    / 1000.0,
                                 designator,
                             });
                         }
@@ -705,8 +705,8 @@ pub fn paint_floorplan_layer_overlay(
     if ctx.peel_hatch
         && let Some(side) = layer.side()
         && let Some(clearance) = project
-            .assembly_link
-            .as_deref()
+            .assembly_links
+            .first()
             .and_then(|link| link.clearance.as_ref())
     {
         paint_clearance_hulls(ctx, side, clearance, &t, dark);
@@ -2307,7 +2307,7 @@ fn resolve_power_node(
 
 fn instance_board_pos(project: &Project, instance: Id) -> Option<[f64; 2]> {
     if let Some(p) = project.placement_of(instance) {
-        return Some(p.position);
+        return Some(p.position_mm());
     }
     project
         .floorplan
@@ -2425,7 +2425,7 @@ fn paint_rough_part_box(
 }
 
 fn rough_part_corners_mm(project: &Project, rp: &RoughPosition) -> [[f64; 2]; 4] {
-    let rotation_deg = f64::from(rp.rotation.millidegrees()) / 1000.0;
+    let rotation_deg = f64::from(rp.rotation_mdeg.millidegrees()) / 1000.0;
     part_box_corners_mm(project, rp.instance, rp.position.to_mm_f64(), rotation_deg)
 }
 
@@ -4005,13 +4005,13 @@ mod tests {
                     instance: 301,
                     side: Layer::Top,
                     position: pt(20.0, 20.0),
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: 302,
                     side: Layer::Top,
                     position: pt(45.0, 20.0),
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
             ],
             proposals: Vec::new(),
@@ -4115,8 +4115,8 @@ mod tests {
         // Once 301 is placed on the board, Decision 33 suppresses its rough outline.
         project.placements = Shared::new(vec![Placement {
             instance: 301,
-            position: [20.0, 20.0],
-            rotation_deg: 0.0,
+            position: pt(20.0, 20.0),
+            rotation_mdeg: Angle::ZERO,
             layer: Layer::Top,
             locked: false,
             fill_override: Default::default(),
@@ -4319,7 +4319,9 @@ mod tests {
         let without_clearance_3d = run_count(&project, true);
         let without_clearance_2d = run_count(&project, false);
 
-        project.assembly_link = Some(Box::new(AssemblyLink {
+        project.assembly_links = Shared::new(vec![AssemblyLink {
+            id: sparksmith_core::model::AssemblyLinkId(1),
+            label: String::new(),
             assembly_hint: "shroud.solidcraft".into(),
             design_hint: "board.solidcraft".into(),
             component: "Board".into(),
@@ -4334,7 +4336,7 @@ mod tests {
             agreed: Vec::new(),
             clearance: Some(env),
             next_ref: 1,
-        }));
+        }]);
 
         let with_clearance_3d = run_count(&project, true);
         let with_clearance_2d = run_count(&project, false);

@@ -113,7 +113,10 @@ pub fn whole_sentence(text: &str) -> Option<String> {
 fn first_sentence(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     let line = quoted(without_code(line));
-    let line = line.as_str();
+    let line = line
+        .strip_prefix("No Part was assigned. ")
+        .filter(|rest| !rest.trim().is_empty())
+        .unwrap_or(line.as_str());
     let sentence = match line.find(". ") {
         Some(end) => &line[..end],
         None => line,

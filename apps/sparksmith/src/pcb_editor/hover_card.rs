@@ -105,7 +105,7 @@ impl PcbEditor {
                     .collect();
                 points.extend(pads(id).flat_map(|p| corners(p.outline.bounds(0.0))));
                 if points.is_empty() {
-                    points.push(placement.position);
+                    points.push(placement.position_mm());
                 }
                 Place::Corners(points)
             }
@@ -120,7 +120,7 @@ impl PcbEditor {
             }
             Subject::Track(id) => {
                 let track = project.tracks.iter().find(|t| t.id == id)?;
-                Place::Path([track.start, track.end])
+                Place::Path([track.start_mm(), track.end_mm()])
             }
             Subject::Pin(_) | Subject::Wire { .. } | Subject::Dimension(_) => return None,
         })
@@ -259,10 +259,9 @@ impl PcbEditor {
                 Subject::Track(id) => {
                     let track = engine.project().tracks.iter().find(|t| t.id == id)?;
                     let z = (z0 + z1) / 2.0;
-                    Over::Path(vec![
-                        screen([track.start[0], track.start[1], z])?,
-                        screen([track.end[0], track.end[1], z])?,
-                    ])
+                    let s = track.start_mm();
+                    let e = track.end_mm();
+                    Over::Path(vec![screen([s[0], s[1], z])?, screen([e[0], e[1], z])?])
                 }
                 _ => Over::bounds(
                     [

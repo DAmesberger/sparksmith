@@ -465,7 +465,7 @@ fn hole_rows(ui: &mut Ui, pad: &mut Pad) {
     match pad.kind {
         PadKind::PlatedThrough | PadKind::NonPlatedHole => {}
         PadKind::Mechanical => choices.push((HoleChoice::None, "None".to_owned())),
-        PadKind::Smd | PadKind::Fiducial => return,
+        PadKind::Smd | PadKind::ExposedThermal | PadKind::Fiducial => return,
     }
     choices.push((HoleChoice::Round, "Round drill".to_owned()));
     choices.push((HoleChoice::Slot, "Slot".to_owned()));

@@ -643,8 +643,11 @@ fn a_double_click_ends_a_wire_with_a_free_end_that_survives_save_and_tidy() -> T
     assert_eq!(to, free(over)?);
     engine.apply(engine.revision(), operation.ok_or("nothing sent")?)?;
     assert_eq!(path_at(&engine, ep(r92, 2))?, vec![a, up, over]);
-    let bytes = sparksmith_core::format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(sparksmith_core::format::decode(&bytes)?)?;
+    let tree = sparksmith_core::format::encode_tree(&engine.to_file())?;
+    let opened = Engine::from_file(sparksmith_core::format::decode_tree(
+        &tree,
+        sparksmith_core::format::LoadMode::Full,
+    )?)?;
     assert_eq!(opened.project(), engine.project());
     let mut tidied = engine.project().clone();
     schematic::tidy(&mut tidied)?;

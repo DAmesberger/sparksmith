@@ -106,18 +106,22 @@ pub(super) fn dimensions_of(project: &Project, instance: Id) -> Vec<&PartDimensi
 /// Where `p` is relative to a straight `edge`: the distance from `a` along
 /// it and the distance off it along the inward normal.
 pub(super) fn along_offset(edge: &SolvedEdge, p: Point) -> Option<(f64, f64)> {
-    let d = [edge.b[0] - edge.a[0], edge.b[1] - edge.a[1]];
+    let a = edge.a.to_mm_f64();
+    let b = edge.b.to_mm_f64();
+    let d = [b[0] - a[0], b[1] - a[1]];
     let len = d[0].hypot(d[1]);
-    if !(len.is_finite() && len > 1e-9) || edge.bulge != 0.0 {
+    if !(len.is_finite() && len > 1e-9) || edge.bulge() != 0.0 {
         return None;
     }
     let u = [d[0] / len, d[1] / len];
-    let r = [p[0] - edge.a[0], p[1] - edge.a[1]];
+    let r = [p[0] - a[0], p[1] - a[1]];
     Some((r[0] * u[0] + r[1] * u[1], u[0] * r[1] - u[1] * r[0]))
 }
 
 fn edge_length(edge: &SolvedEdge) -> f64 {
-    (edge.b[0] - edge.a[0]).hypot(edge.b[1] - edge.a[1])
+    let a = edge.a.to_mm_f64();
+    let b = edge.b.to_mm_f64();
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 /// The straight named edge nearest `p`.
@@ -346,7 +350,7 @@ pub(super) fn name_parts(
                 )
             }
             BoardRef::Board(_) => "board point".into(),
-            BoardRef::FollowedFace(_) => "followed face".into(),
+            BoardRef::FollowedFace { .. } => "followed face".into(),
             BoardRef::Part(f) if f.target() != ConstraintTarget::Placement(instance) => {
                 match f.target() {
                     ConstraintTarget::Placement(id) => project

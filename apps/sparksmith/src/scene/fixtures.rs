@@ -62,7 +62,7 @@ pub(crate) fn wroom_board() -> Fallible<Engine> {
             "position": [60.0, 0.0],
             "physical": {"binding": binding, "footprint": footprint}}}}),
     )?;
-    let size = engine.project().board_size;
+    let size = engine.project().board_size.to_mm_f64();
     apply(
         &mut engine,
         json!({"editor": "Layout", "operation": {"command": "layout.place", "params": {

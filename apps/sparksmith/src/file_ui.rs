@@ -680,6 +680,10 @@ pub struct FileUi {
     older_recoveries: Vec<Snapshot>,
     /// The recovery the dialog would restore or discard.
     recovery_selected: usize,
+    /// Two-step inline confirmation pending for discarding the selected recovery.
+    confirm_discard_recovery: bool,
+    /// Two-step inline confirmation pending for discarding older unlisted recoveries.
+    confirm_discard_older: bool,
     /// A restored session file, removed once this session has saved its
     /// own recovery snapshot of the restored document (so the work is never
     /// in no file at all).
@@ -727,6 +731,7 @@ pub struct RecoverySummary {
     pub index: usize,
     pub project_name: String,
     pub age: String,
+    pub saved_timestamp: String,
     pub instances: usize,
     pub original_path: Option<PathBuf>,
     pub error: Option<String>,
@@ -794,6 +799,8 @@ impl FileUi {
             recoveries: vec![],
             older_recoveries: vec![],
             recovery_selected: 0,
+            confirm_discard_recovery: false,
+            confirm_discard_older: false,
             restored_source: None,
             restored_origin: None,
             recovery_choice_pending: false,
@@ -1014,6 +1021,7 @@ impl FileUi {
                 index,
                 project_name: entry.project_name.clone(),
                 age: recovery_age(entry.saved_unix_ms, now_ms),
+                saved_timestamp: format_utc_timestamp(entry.saved_unix_ms),
                 instances: entry.instances,
                 original_path: entry.original_path.clone(),
                 error: entry.error.clone(),
@@ -2257,6 +2265,8 @@ impl FileUi {
         let busy = self.busy();
         let mut choice = None;
         let mut discard_older = false;
+        let mut confirm_discard_older = self.confirm_discard_older;
+        let mut confirm_discard_recovery = self.confirm_discard_recovery;
         let mut selected = self.recovery_selected;
         let count = self.recoveries.len();
         let title = if count == 1 {
@@ -2280,8 +2290,20 @@ impl FileUi {
                         );
                         ui.add_enabled_ui(!busy, |ui| {
                             crate::kit::actions(ui, |ui| {
-                                if ui_kit::button(ui, DISCARD_OLDER, Button::Normal).clicked() {
-                                    discard_older = true;
+                                if confirm_discard_older {
+                                    if ui_kit::button(ui, "Confirm discard older", Button::Normal)
+                                        .clicked()
+                                    {
+                                        discard_older = true;
+                                        confirm_discard_older = false;
+                                    }
+                                    if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                                        confirm_discard_older = false;
+                                    }
+                                } else if ui_kit::button(ui, DISCARD_OLDER, Button::Normal)
+                                    .clicked()
+                                {
+                                    confirm_discard_older = true;
                                 }
                             });
                         });
@@ -2290,6 +2312,9 @@ impl FileUi {
                         let mut on = at == selected;
                         let label = recovery_label(candidate, now);
                         if crate::kit::check_row(ui, &label, &mut on) && on {
+                            if selected != at {
+                                confirm_discard_recovery = false;
+                            }
                             selected = at;
                         }
                     }
@@ -2308,19 +2333,32 @@ impl FileUi {
                     ui.add_enabled_ui(!busy, |ui| {
                         crate::kit::actions(ui, |ui| {
                             if crate::kit::primary(ui, "Restore", entry.error.is_none()).clicked() {
+                                confirm_discard_recovery = false;
                                 choice = Some(Choice::Save);
                             }
                             if ui_kit::button(ui, "Keep for later", Button::Normal).clicked() {
+                                confirm_discard_recovery = false;
+                                confirm_discard_older = false;
                                 choice = Some(Choice::Cancel);
                             }
-                            if ui_kit::button(ui, "Discard", Button::Normal).clicked() {
-                                choice = Some(Choice::Discard);
+                            if confirm_discard_recovery {
+                                if ui_kit::button(ui, "Confirm discard", Button::Normal).clicked() {
+                                    confirm_discard_recovery = false;
+                                    choice = Some(Choice::Discard);
+                                }
+                                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                                    confirm_discard_recovery = false;
+                                }
+                            } else if ui_kit::button(ui, "Discard", Button::Normal).clicked() {
+                                confirm_discard_recovery = true;
                             }
                         });
                     });
                 });
             });
         self.recovery_selected = selected;
+        self.confirm_discard_older = confirm_discard_older;
+        self.confirm_discard_recovery = confirm_discard_recovery;
         if discard_older {
             self.recovery_choice_pending = true;
             self.send(Job::DiscardOlder(self.older_recoveries.clone()));
@@ -2375,6 +2413,29 @@ fn older_sessions_note(count: usize) -> String {
 /// session is rejected, never migrated.
 const UNREADABLE_NOTE: &str =
     "Saved by another version or damaged, so this session cannot be restored.";
+
+fn format_utc_timestamp(unix_ms: u64) -> String {
+    if unix_ms == 0 {
+        return "unknown time".to_owned();
+    }
+    let total_secs = unix_ms / 1_000;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let days = i64::try_from(total_secs / 86_400).unwrap_or(0);
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
 
 fn recovery_age(saved_unix_ms: u64, now_ms: u64) -> String {
     let minutes = now_ms.saturating_sub(saved_unix_ms) / 60_000;
@@ -2662,10 +2723,11 @@ mod tests {
     #[test]
     fn stored_fill_copper_leaves_nothing_unsaved() -> Outcome<()> {
         let showcase = Engine::showcase().map_err(|e| e.to_string())?;
-        let opened = sparksmith_core::format::decode(
-            &sparksmith_core::format::encode(&showcase.to_file()).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let tree =
+            sparksmith_core::format::encode_tree(&showcase.to_file()).map_err(|e| e.to_string())?;
+        let opened =
+            sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)
+                .map_err(|e| e.to_string())?;
         let mut engine = Engine::from_file(opened).map_err(|e| e.to_string())?;
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let mut files = FileUi::with_directory(
@@ -2684,7 +2746,12 @@ mod tests {
             .apply(
                 engine.revision(),
                 sparksmith_core::Operation::Layout(
-                    sparksmith_core::layout::LayoutCommand::DeleteTrack { id: track },
+                    sparksmith_core::layout::LayoutCommand::DeleteObjects {
+                        objects: sparksmith_core::layout::several::Objects {
+                            tracks: vec![track],
+                            ..Default::default()
+                        },
+                    },
                 ),
             )
             .map_err(|e| e.to_string())?;

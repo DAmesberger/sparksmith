@@ -1451,9 +1451,14 @@ impl PartProps {
                         optional_row(ui, "Link", &mut reference.url, "https://…");
                         optional_row(ui, "Doc rev", &mut reference.document_revision, "Rev. A");
                         optional_row(ui, "Licence", &mut reference.licence, "None stated");
-                        let mut asset = reference.asset.clone().unwrap_or_default();
+                        let mut asset = reference
+                            .asset
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default();
                         let invalid = !asset.is_empty()
-                            && (asset.len() != 64 || !asset.bytes().all(|b| b.is_ascii_hexdigit()));
+                            && sparksmith_hub_contract::ids::ContentHash::parse(asset.trim())
+                                .is_none();
                         let copy = kit::checked_text_row(
                             ui,
                             "Copy",
@@ -1462,8 +1467,14 @@ impl PartProps {
                             invalid,
                         );
                         if copy.changed() {
-                            let asset = asset.trim().to_ascii_lowercase();
-                            reference.asset = (!asset.is_empty()).then_some(asset);
+                            let trimmed = asset.trim().to_ascii_lowercase();
+                            if trimmed.is_empty() {
+                                reference.asset = None;
+                            } else if let Some(parsed) =
+                                sparksmith_hub_contract::ids::ContentHash::parse(&trimmed)
+                            {
+                                reference.asset = Some(parsed);
+                            }
                         }
                         if invalid {
                             kit::field_error(

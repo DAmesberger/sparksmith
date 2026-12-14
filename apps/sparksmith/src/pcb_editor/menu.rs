@@ -220,7 +220,7 @@ impl PcbEditor {
                         Act::Constrain(instance),
                         held == 0
                             && free
-                            && nearest_edge(&project.board(), placement.position).is_some(),
+                            && nearest_edge(&project.board(), placement.position_mm()).is_some(),
                     ),
                 };
                 let block = sparksmith_core::layout::blocks::block_of(project, instance);
@@ -455,31 +455,42 @@ impl PcbEditor {
         match act {
             Act::Rotate(instance) => {
                 let p = placement(instance)?;
-                layout(LayoutCommand::Move {
-                    instance,
-                    position: p.position,
-                    rotation_deg: (p.rotation_deg + 90.0).rem_euclid(360.0),
-                    layer: p.layer,
+                layout(LayoutCommand::MoveParts {
+                    moves: vec![sparksmith_core::layout::arrange::PartMove {
+                        instance,
+                        position: p.position_mm(),
+                        rotation_deg: (p.rotation_deg() + 90.0).rem_euclid(360.0),
+                        layer: p.layer,
+                    }],
+                    copper: None,
                 })
             }
             Act::Flip(instance) => {
                 let p = placement(instance)?;
-                layout(LayoutCommand::Move {
-                    instance,
-                    position: p.position,
-                    rotation_deg: self.flipped_rotation(project, p),
-                    layer: opposite(p.layer),
+                layout(LayoutCommand::MoveParts {
+                    moves: vec![sparksmith_core::layout::arrange::PartMove {
+                        instance,
+                        position: p.position_mm(),
+                        rotation_deg: self.flipped_rotation(project, p),
+                        layer: opposite(p.layer),
+                    }],
+                    copper: None,
                 })
             }
-            Act::Lock(instance, locked) => {
-                layout(LayoutCommand::SetPlacementLock { instance, locked })
-            }
+            Act::Lock(instance, locked) => layout(LayoutCommand::LockObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    parts: vec![instance],
+                    ..Default::default()
+                },
+                locked,
+            }),
             Act::Constrain(instance) => {
                 let p = placement(instance)?;
                 let board = project.board();
-                let edge = nearest_edge(&board, p.position)?;
+                let pos = p.position_mm();
+                let edge = nearest_edge(&board, pos)?;
                 let sketch = dimensions::board_sketch(project, self.shape.evaluator?).ok()?;
-                let dimension = spec_at(&sketch, instance, edge, p.position)?;
+                let dimension = spec_at(&sketch, instance, edge, pos)?;
                 Some(Operation::Dimension(DimensionCommand::Add { dimension }))
             }
             Act::Free(instance) => match dimensions_of(project, instance).as_slice() {
@@ -499,8 +510,18 @@ impl PcbEditor {
                 self.cancel_drag();
                 None
             }
-            Act::DeleteTrack(id) => layout(LayoutCommand::DeleteTrack { id }),
-            Act::DeleteVia(id) => layout(LayoutCommand::DeleteVia { id }),
+            Act::DeleteTrack(id) => layout(LayoutCommand::DeleteObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    tracks: vec![id],
+                    ..Default::default()
+                },
+            }),
+            Act::DeleteVia(id) => layout(LayoutCommand::DeleteObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    vias: vec![id],
+                    ..Default::default()
+                },
+            }),
             Act::SelectNet(net) => {
                 self.set_selection(None, None, Some(net));
                 None

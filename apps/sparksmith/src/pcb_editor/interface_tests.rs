@@ -237,13 +237,17 @@ fn move_part(engine: &mut Engine, instance: Id, by: [f64; 2]) -> TestResult {
         .placement_of(instance)
         .ok_or("placement")?
         .clone();
+    let pos = p.position_mm();
     apply(
         engine,
-        Operation::Layout(sparksmith_core::layout::LayoutCommand::Move {
-            instance,
-            position: [p.position[0] + by[0], p.position[1] + by[1]],
-            rotation_deg: p.rotation_deg,
-            layer: p.layer,
+        Operation::Layout(sparksmith_core::layout::LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance,
+                position: [pos[0] + by[0], pos[1] + by[1]],
+                rotation_deg: p.rotation_deg(),
+                layer: p.layer,
+            }],
+            copper: None,
         }),
     )
 }
@@ -331,6 +335,7 @@ fn the_status_reads_published_then_stale_then_broken() -> TestResult {
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordLink {
             read: AssemblyRead {
+                label: String::new(),
                 assembly_hint: "assembly.solidcraft".into(),
                 design_hint: "board.solidcraft".into(),
                 component: "Board".into(),
@@ -692,6 +697,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
         &mut linked,
         Operation::Assembly(AssemblyCommand::RecordLink {
             read: AssemblyRead {
+                label: String::new(),
                 assembly_hint: "assembly.solidcraft".into(),
                 design_hint: "board.solidcraft".into(),
                 component: "Board".into(),
@@ -969,8 +975,11 @@ fn the_last_publish_path_is_the_default_after_a_restart() -> TestResult {
             record: published,
         }),
     )?;
-    let bytes = sparksmith_core::format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(sparksmith_core::format::decode(&bytes)?)?;
+    let tree = sparksmith_core::format::encode_tree(&engine.to_file())?;
+    let reopened = Engine::from_file(sparksmith_core::format::decode_tree(
+        &tree,
+        sparksmith_core::format::LoadMode::Full,
+    )?)?;
     assert_eq!(
         fresh(&reopened),
         Some(dir.path().join("shared").join("board-v2.solidcraft"))
@@ -1206,6 +1215,7 @@ fn auto_reload_toggle_and_reload_toast() -> TestResult {
     record_publish(&mut engine)?;
     // Link a placeholder design so the linked-design controls render.
     let read = AssemblyRead {
+        label: String::new(),
         assembly_hint: "linked.solidcraft".into(),
         design_hint: "board.solidcraft".into(),
         component: "Board".into(),
@@ -1249,7 +1259,9 @@ fn auto_reload_toggle_and_reload_toast() -> TestResult {
     let mut updated_read = read;
     let expected_hash = ContentHash::parse(&"22".repeat(32)).ok_or("hash2")?;
     updated_read.file_sha256 = expected_hash;
+    let link = engine.project().assembly_links.first().ok_or("link")?.id;
     let expected_op = Operation::Assembly(AssemblyCommand::RecordUpdate {
+        link,
         read: updated_read,
         resolve: Vec::new(),
     });

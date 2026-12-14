@@ -985,6 +985,9 @@ fn older_sessions_past_the_limit_are_named_and_discardable() -> Fallible {
     assert_eq!(h.files.older_recoveries.len(), 3);
     assert!(shows(&h.shown(), &older_sessions_note(3)));
     h.click(DISCARD_OLDER)?;
+    // Two-step confirmation: first click reveals Confirm discard older without deleting yet.
+    assert_eq!(h.files.older_recoveries.len(), 3);
+    h.click("Confirm discard older")?;
     h.until("the older sessions discarded", |h| {
         h.files.older_recoveries.is_empty() && !h.files.recovery_choice_pending
     })?;

@@ -15,11 +15,11 @@ fn track_project(count: usize) -> Result<sparksmith_core::Project, Box<dyn std::
         .ok_or("demo has no net")?;
     let columns = 64usize;
     let rows = count.div_ceil(columns);
-    let [width, depth] = project.board_size;
-    project.board_size = [
+    let [width, depth] = project.board_size.to_mm_f64();
+    project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
         width.max(columns as f64 * 1.0 + 6.0),
         depth + rows as f64 * 0.8 + 4.0,
-    ];
+    ])?;
     for k in 0..count {
         let id = project.allocate()?;
         let x = 3.0 + (k % columns) as f64 * 1.0;
@@ -27,10 +27,12 @@ fn track_project(count: usize) -> Result<sparksmith_core::Project, Box<dyn std::
         project.tracks.push(sparksmith_core::Track {
             id,
             net,
-            start: [x, y],
-            end: [x + 0.6, y],
-            width: 0.15,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([x, y])?,
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([x + 0.6, y])?,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.15)?,
             layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
             locked: false,
         });
     }

@@ -97,7 +97,7 @@ pub fn set_kind(pad: &mut Pad, kind: PadKind, fallback: Option<PackageTerminalId
         pad.fiducial_role = None;
     }
     match kind {
-        PadKind::Smd => {
+        PadKind::Smd | PadKind::ExposedThermal => {
             pad.hole = None;
             pad.terminal = pad.terminal.or(fallback);
         }
@@ -407,15 +407,22 @@ mod tests {
     fn an_exact_outline_flattens_its_bulge_arcs() {
         // A 2 × 1 box whose right edge is a half circle bulging outward.
         let outline = Outline {
-            start: [-1.0, -0.5],
+            start: pt([-1.0, -0.5]),
             segments: vec![
-                Segment::Line { to: [1.0, -0.5] },
-                Segment::Arc {
-                    to: [1.0, 0.5],
-                    bulge: 1.0,
+                Segment::Line {
+                    to: pt([1.0, -0.5]),
                 },
-                Segment::Line { to: [-1.0, 0.5] },
-                Segment::Line { to: [-1.0, -0.5] },
+                Segment::Arc(sparksmith_core::units::ArcNm {
+                    end: pt([1.0, 0.5]),
+                    centre: pt([1.0, 0.0]),
+                    direction: sparksmith_core::units::ArcDirection::CounterClockwise,
+                }),
+                Segment::Line {
+                    to: pt([-1.0, 0.5]),
+                },
+                Segment::Line {
+                    to: pt([-1.0, -0.5]),
+                },
             ],
         };
         let points = outline.flatten(CHORD);
@@ -424,10 +431,11 @@ mod tests {
         assert!(points.iter().all(|p| p[0] <= 1.5 + 1e-9));
         // A clockwise (negative) bulge cuts in instead.
         let mut inward = outline.clone();
-        inward.segments[1] = Segment::Arc {
-            to: [1.0, 0.5],
-            bulge: -1.0,
-        };
+        inward.segments[1] = Segment::Arc(sparksmith_core::units::ArcNm {
+            end: pt([1.0, 0.5]),
+            centre: pt([1.0, 0.0]),
+            direction: sparksmith_core::units::ArcDirection::Clockwise,
+        });
         let b = Bounds::of(inward.flatten(CHORD));
         assert!(b.is_some_and(|b| close(b.max, [1.0, 0.5])));
     }

@@ -81,8 +81,14 @@ impl LayoutCopper {
                     instance, group, ..
                 } => {
                     if let Some(ring) = outer_ring(body) {
+                        let outer_nm: Vec<sparksmith_core::units::PointNm> = ring
+                            .into_iter()
+                            .filter_map(|p| {
+                                sparksmith_core::units::PointNm::from_mm_f64_rounded(p).ok()
+                            })
+                            .collect();
                         let region = FilledRegion {
-                            outer: ring,
+                            outer: outer_nm,
                             holes: vec![],
                         };
                         let regions = std::slice::from_ref(&region);

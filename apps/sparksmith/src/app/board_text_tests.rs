@@ -74,7 +74,8 @@ fn board_text_is_placed_changed_and_deleted() -> Fallible {
         .rules
         .effective()
         .silkscreen
-        .text_height_min;
+        .text_height_min_nm
+        .to_mm_f64();
     assert!((text.height_nm.to_mm_f64() - min.max(0.1)).abs() < 1e-9);
     // Back to Select; a click on the text selects it, and its card moves
     // it to the bottom silkscreen.

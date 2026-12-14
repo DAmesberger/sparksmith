@@ -246,7 +246,7 @@ impl PcbEditor {
                 .tracks
                 .iter()
                 .find(|t| Some(t.id) == self.tune.hover)
-                .map_or(self.width, |t| t.width);
+                .map_or(self.width, |t| t.width_mm());
             let min = meander::min_spacing(project, width);
             let current = self
                 .tune
@@ -278,7 +278,7 @@ impl PcbEditor {
         else {
             return;
         };
-        let (a, b) = (view.screen(track.start), view.screen(track.end));
+        let (a, b) = (view.screen(track.start_mm()), view.screen(track.end_mm()));
         painter.line_segment([a, b], Stroke::new(2.0, t.body_selected));
         let Some((net, length_now, target)) = self.tune_net(project, revision) else {
             return;
@@ -304,7 +304,7 @@ impl PcbEditor {
             Some(Ok(preview)) => {
                 let color = BoardInk::get()
                     .on_board(crate::palette::board().copper_layer(track.layer), 0.8);
-                let width = (track.width as f32 * scale).max(1.0);
+                let width = (track.width_mm() as f32 * scale).max(1.0);
                 for w in preview.points.windows(2) {
                     let (p, q) = (view.screen(w[0]), view.screen(w[1]));
                     painter.add(Shape::convex_polygon(

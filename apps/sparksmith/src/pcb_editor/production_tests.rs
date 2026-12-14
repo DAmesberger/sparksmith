@@ -854,7 +854,10 @@ fn an_edited_profile_is_checked_again() -> TestResult {
     }
     profile.set(
         RuleKey::TrackWidthMin,
-        RuleEntry::value(RuleValue::Length(0.15), "Test fixture."),
+        RuleEntry::value(
+            RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(0.15)?),
+            "Test fixture.",
+        ),
     )?;
     let d = dialog(&mut editor)?;
     d.user_profiles = vec![profile];
@@ -957,11 +960,19 @@ fn ring_profile(
     p.fabricator = Some(fabricator.into());
     p.set(
         RuleKey::ViaDiameterDefault,
-        RuleEntry::value(RuleValue::Length(0.3 + 2.0 * ring + 0.1), "Invented"),
+        RuleEntry::value(
+            RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(
+                0.3 + 2.0 * ring + 0.1,
+            )?),
+            "Invented",
+        ),
     )?;
     p.set(
         RuleKey::ViaAnnularRingMin,
-        RuleEntry::value(RuleValue::Length(ring), "Invented row: via ring"),
+        RuleEntry::value(
+            RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(ring)?),
+            "Invented row: via ring",
+        ),
     )?;
     Ok(p)
 }
@@ -1800,12 +1811,22 @@ fn gui19_saved_project_defaults_production_folder_and_surfaces_picker_fallback()
 
 #[test]
 fn mixed_board_panelization_suggests_and_exports_merged_gerber_odb_and_cpl() -> TestResult {
-    let engine = Engine::demo()?;
+    let profile = sparksmith_core::rules::fixtures::prototype()?;
+    let mut main_proj = Engine::default().project().clone();
+    main_proj.name = "Main".into();
+    main_proj.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([50.0, 40.0])?;
+    main_proj.rules.profile = Some(profile.clone());
+    let engine = Engine::from_file(sparksmith_core::format::EditorFile {
+        version: sparksmith_core::format::FILE_VERSION,
+        project: main_proj,
+        drafts: Default::default(),
+    })?;
     let tmp = tempfile::tempdir()?;
     let extra_path = tmp.path().join("daughter.sparksmith");
-    let mut daughter = Engine::demo()?.project().clone();
+    let mut daughter = Engine::default().project().clone();
     daughter.name = "Daughter".into();
-    daughter.board_size = [30.0, 20.0];
+    daughter.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 20.0])?;
+    daughter.rules.profile = Some(profile);
     sparksmith_io::persistence::write_project(
         &extra_path,
         &sparksmith_core::format::EditorFile {
@@ -1822,19 +1843,72 @@ fn mixed_board_panelization_suggests_and_exports_merged_gerber_odb_and_cpl() -> 
     d.panel.mixed.prefer = MixedDepanelChoice::Auto;
     d.options.outputs.odb = true;
 
-    let suggestion = run_mixed_panel_suggest(&d, engine.project())?;
-    assert_eq!(suggestion.distinct_boards, 2);
-    assert_eq!(suggestion.unit_count, 3);
-    d.panel.mixed.suggestion = Some(suggestion);
+    let plan = run_mixed_panel_suggest(&d, engine.project(), &engine.document().drafts)?;
+    assert_eq!(plan.suggestion.distinct_boards, 2);
+    assert_eq!(plan.suggestion.unit_count, 3);
+    d.panel.mixed.plan = Some(plan);
+    assert!(!mixed_panel_plan_is_stale(
+        &d,
+        engine.project(),
+        &engine.document().drafts
+    ));
 
+    // Mutating count marks the plan stale and staged export refuses stale plans (M2).
+    d.panel.mixed.extra_boards[0].count = "3".into();
+    assert!(mixed_panel_plan_is_stale(
+        &d,
+        engine.project(),
+        &engine.document().drafts
+    ));
     let out_dir = d
         .mixed_panel_output("duo")
         .ok_or("missing mixed panel output")?;
-    let report = export_mixed_panel_to_dir(&d, engine.project(), &out_dir, "duo")?;
+    let stale_err = export_mixed_panel_to_dir(&d, &engine, &out_dir, "duo");
+    assert!(stale_err.is_err(), "stale plan must be refused");
+
+    // Restoring count matches the fingerprint again and stages atomically with real preflight.
+    d.panel.mixed.extra_boards[0].count = "2".into();
+    assert!(!mixed_panel_plan_is_stale(
+        &d,
+        engine.project(),
+        &engine.document().drafts
+    ));
+    let report = export_mixed_panel_to_dir(&d, &engine, &out_dir, "duo")?;
     assert!(report.files.iter().any(|f| f.name == "duo-odb.tgz"));
     assert!(report.files.iter().any(|f| f.name == "duo-bom.csv"));
     assert!(report.files.iter().any(|f| f.name == "duo-panel-spec.json"));
     assert!(out_dir.join("duo-odb.tgz").is_file());
+    Ok(())
+}
+
+#[test]
+fn order_pcb_dialog_renders_privacy_notice_compatibility_and_aisler_option() -> TestResult {
+    let engine = Engine::default();
+    let ctx = context();
+    let mut editor = PcbEditor::default();
+    editor.open_production_in(None);
+    {
+        let d = dialog(&mut editor)?;
+        d.open_order_pcb(&ctx, engine.project());
+        if let Some(order) = d.order_pcb.as_mut() {
+            order.saved_aisler_project_id = Some("AB12CD34".into());
+        }
+    }
+    let _ = frame(&mut editor, &engine, &ctx, vec![]);
+    let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
+    let shown = texts(&output).join(" | ");
+    assert!(
+        shown.contains("Sparksmith servers never see your design files"),
+        "expected privacy notice in Order PCB dialog: {shown}"
+    );
+    assert!(
+        shown.contains("Start new AISLER project"),
+        "expected AISLER new-project checkbox when saved ID exists: {shown}"
+    );
+    assert!(
+        shown.contains("AB12CD34"),
+        "expected saved AISLER project id in dialog: {shown}"
+    );
     Ok(())
 }
 

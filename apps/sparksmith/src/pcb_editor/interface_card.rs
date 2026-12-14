@@ -681,7 +681,7 @@ impl PcbEditor {
         {
             return Some(resolved(file, path));
         }
-        if let Some(link) = project.assembly_link.as_deref() {
+        if let Some(link) = project.assembly_links.first() {
             return Some(resolved(file, &link.design_hint));
         }
         let file = file?;
@@ -826,7 +826,7 @@ impl PcbEditor {
             && self.interface.linking.is_none()
             && self.interface.reloading.is_none()
         {
-            if let Some(link) = engine.project().assembly_link.as_deref() {
+            if let Some(link) = engine.project().assembly_links.first() {
                 if !self.interface.watch.is_paused() {
                     let file = self.project_path.as_deref();
                     let linked_path = resolved(file, &link.assembly_hint);
@@ -1145,19 +1145,20 @@ impl PcbEditor {
     /// The linked design file, resolved against the project's folder.
     fn linked_design_path(&self, project: &sparksmith_core::Project) -> Option<PathBuf> {
         project
-            .assembly_link
-            .as_deref()
+            .assembly_links
+            .first()
             .map(|l| resolved(self.project_path.as_deref(), &l.assembly_hint))
     }
 
     /// Open the linked design preview, and compute it.
     pub(super) fn open_assembly(&mut self, ctx: &egui::Context, engine: &Engine) {
         let project = engine.project();
-        let Some(link) = project.assembly_link.as_deref() else {
+        let Some(link) = project.assembly_links.first() else {
             return;
         };
         let file = self.project_path.as_deref();
         let params = PreviewParams {
+            link: Some(link.id),
             path: resolved(file, &link.assembly_hint)
                 .to_string_lossy()
                 .into_owned()
@@ -1193,6 +1194,8 @@ impl PcbEditor {
             return;
         };
         let params = UpdateParams {
+            link: None,
+            label: None,
             path: path.to_string_lossy().into_owned().into(),
             design: design.to_string_lossy().into_owned().into(),
             expect_hash: None,
@@ -1262,7 +1265,7 @@ impl PcbEditor {
                     publish = kit::summary_row(ui, &summary, Some("Publish…"));
                 });
                 kit::row(ui, "Linked design", |ui| {
-                    match project.assembly_link.as_deref() {
+                    match project.assembly_links.first() {
                         Some(l) => {
                             let status_tail = if self.interface.reloading.is_some() {
                                 "Reloading…"
@@ -1284,7 +1287,7 @@ impl PcbEditor {
                         None => link = kit::summary_row(ui, "No linked design", Some("Link…")),
                     }
                 });
-                if project.assembly_link.is_some() {
+                if !project.assembly_links.is_empty() {
                     let mut auto_reload = !self.interface.watch.is_paused();
                     if kit::check_row(ui, "Auto-reload linked design", &mut auto_reload) {
                         self.interface.watch.set_paused(!auto_reload);
@@ -1803,13 +1806,15 @@ impl PcbEditor {
                             |ui| conflict_choices(ui, &p.conflicts, choices),
                         );
                         if action == Some(ReviewAction::Apply)
-                            && let Some(link) = engine.project().assembly_link.as_deref()
+                            && let Some(link) = engine.project().assembly_links.first()
                         {
                             let resolve = resolutions(&p.conflicts, choices);
                             let file = self.project_path.as_deref();
                             *updating = true;
                             review.refusal = None;
                             start = Some(Job::AssemblyUpdate(UpdateParams {
+                                link: Some(link.id),
+                                label: None,
                                 path: resolved(file, &link.assembly_hint)
                                     .to_string_lossy()
                                     .into_owned()

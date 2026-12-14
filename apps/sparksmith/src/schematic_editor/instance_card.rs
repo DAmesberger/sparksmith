@@ -10,10 +10,11 @@ use crate::resolve_parts;
 use sparksmith_core::completeness::{PurchasingState, purchasing};
 use sparksmith_core::fields::{PropertyEdit, PropertyInput};
 use sparksmith_core::functions::{FunctionEdit, TerminalFunctions};
-use sparksmith_core::instances::{self, UnitState};
+use sparksmith_core::instances::UnitState;
 use sparksmith_core::library::{Rotation, Terminal};
+use sparksmith_core::model::CompanionTarget;
 use sparksmith_core::{
-    ComponentRef, Engine, InstanceCommand, Operation, Project, schematic::SchematicCommand,
+    ComponentRef, Engine, Id, InstanceCommand, Operation, Project, schematic::SchematicCommand,
     updates::Change,
 };
 use sparksmith_ui::ui_kit::{self, Button};
@@ -25,6 +26,76 @@ const ROTATIONS: [(Rotation, &str); 4] = [
     (Rotation::R180, "180°"),
     (Rotation::R270, "270°"),
 ];
+
+/// Format a typed [`CompanionTarget`] as `"U1"` or `"U1:VDD"` for the text row.
+pub(super) fn format_companion_target(
+    project: &Project,
+    target: Option<CompanionTarget>,
+) -> String {
+    let Some(target) = target else {
+        return String::new();
+    };
+    let Some(host) = project.instance(target.instance) else {
+        return String::new();
+    };
+    if let Some(tid) = target.terminal
+        && let Some(comp) = project.library.component(host.component)
+        && let Some(term) = comp.definition.terminal(tid)
+    {
+        return format!("{}:{}", host.designator, term.name);
+    }
+    host.designator.clone()
+}
+
+/// Parse `"U1"` or `"U1:VDD"` into a typed [`CompanionTarget`].
+fn parse_companion_target(
+    project: &Project,
+    self_id: Id,
+    self_des: &str,
+    raw: &str,
+) -> Result<Option<CompanionTarget>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let (des_part, term_part) = match trimmed.split_once(':') {
+        Some((d, t)) => (d.trim(), Some(t.trim())),
+        None => (trimmed, None),
+    };
+    if des_part.is_empty() {
+        return Err("Enter a designator such as U1 or U1:VDD".into());
+    }
+    let host = project
+        .instances
+        .iter()
+        .find(|i| i.designator.eq_ignore_ascii_case(des_part))
+        .ok_or_else(|| format!("No component named {des_part}"))?;
+    if host.id == self_id {
+        return Err(format!("{self_des} cannot be a companion of itself"));
+    }
+    let terminal = if let Some(term_name) = term_part {
+        if term_name.is_empty() {
+            return Err("Enter a pin name after ':'".into());
+        }
+        let comp = project
+            .library
+            .component(host.component)
+            .ok_or_else(|| format!("Component {} is missing from library", host.designator))?;
+        let found = comp
+            .definition
+            .terminals
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(term_name))
+            .ok_or_else(|| format!("{} has no pin named {term_name}", host.designator))?;
+        Some(found.id)
+    } else {
+        None
+    };
+    Ok(Some(CompanionTarget {
+        instance: host.id,
+        terminal,
+    }))
+}
 
 impl SchematicEditor {
     pub(super) fn instance_sections(
@@ -90,7 +161,7 @@ impl SchematicEditor {
                 update_clicked = Some((newer, offered.clone()));
             }
             output = output.take().or(self.placement_rows(ui, project));
-            output = output.take().or(self.companion_row(ui, instance));
+            output = output.take().or(self.companion_row(ui, project, instance));
             // Unit rows only when the component has several.
             if units.len() > 1 {
                 for (label, state) in &units {
@@ -212,21 +283,16 @@ impl SchematicEditor {
     fn companion_row(
         &mut self,
         ui: &mut egui::Ui,
+        project: &Project,
         instance: &sparksmith_core::ComponentInstance,
     ) -> Option<Operation> {
-        let initial_error = {
-            let trimmed = self.draft_companion.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                instances::normalize_companion_target(
-                    &instance.designator,
-                    Some(trimmed.to_owned()),
-                )
-                .err()
-                .map(|e| e.to_string())
-            }
-        };
+        let initial_error = parse_companion_target(
+            project,
+            instance.id,
+            &instance.designator,
+            &self.draft_companion,
+        )
+        .err();
         let response = kit::checked_text_row(
             ui,
             "Companion of",
@@ -235,27 +301,29 @@ impl SchematicEditor {
             initial_error.is_some(),
         );
         crate::app::help_sheet::region(ui, response.rect, "entry/instance.set_companion", 3);
-        let trimmed = self.draft_companion.trim().to_owned();
-        let error = if trimmed.is_empty() {
-            None
-        } else {
-            instances::normalize_companion_target(&instance.designator, Some(trimmed.clone()))
-                .err()
-                .map(|e| e.to_string())
-        };
-        let current = instance.companion_of.as_deref().unwrap_or("");
-        let changed = trimmed.as_str() != current;
+        let parsed = parse_companion_target(
+            project,
+            instance.id,
+            &instance.designator,
+            &self.draft_companion,
+        );
+        let error = parsed.as_ref().err().cloned();
+        let current = format_companion_target(project, instance.companion_of);
+        let changed = self.draft_companion.trim() != current.as_str();
         match live(ui, &response, &mut self.refused, changed, error.as_deref()) {
             Live::Commit => {
-                refusal::mark(ui.ctx(), Origin::Field(response.id));
-                let target = (!trimmed.is_empty()).then_some(trimmed);
-                Some(Operation::Instance(InstanceCommand::SetCompanion {
-                    instance: instance.id,
-                    target,
-                }))
+                if let Ok(target) = parsed {
+                    refusal::mark(ui.ctx(), Origin::Field(response.id));
+                    Some(Operation::Instance(InstanceCommand::SetCompanion {
+                        instance: instance.id,
+                        target,
+                    }))
+                } else {
+                    None
+                }
             }
             Live::Revert => {
-                self.draft_companion = instance.companion_of.clone().unwrap_or_default();
+                self.draft_companion = format_companion_target(project, instance.companion_of);
                 None
             }
             Live::Idle => None,
@@ -454,7 +522,7 @@ impl SchematicEditor {
         instance: &sparksmith_core::ComponentInstance,
     ) -> Option<Operation> {
         let project = engine.project();
-        let Ok(resolved) = instances::resolve(&project.library, instance) else {
+        let Ok(resolved) = sparksmith_core::instances::resolve(&project.library, instance) else {
             return None;
         };
         let terminals: Vec<(&Terminal, &TerminalFunctions)> = resolved

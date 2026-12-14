@@ -139,30 +139,33 @@ fn unprofiled() -> Result<Engine, Box<dyn std::error::Error>> {
 
 #[test]
 fn commits_set_clear_or_skip_an_override() -> TestResult {
+    use sparksmith_core::units::Nm;
     let mut rules = fixtures::rules()?;
     let key = RuleKey::MaskWebMin;
+    let l_01 = Nm::from_mm_f64_rounded(0.1)?;
+    let l_015 = Nm::from_mm_f64_rounded(0.15)?;
     assert!(
-        commit_for(&rules, key, RuleValue::Length(0.1)).is_none(),
+        commit_for(&rules, key, RuleValue::Length(l_01)).is_none(),
         "unchanged"
     );
-    let Some(set) = commit_for(&rules, key, RuleValue::Length(0.15)) else {
+    let Some(set) = commit_for(&rules, key, RuleValue::Length(l_015)) else {
         return Err("no override".into());
     };
     assert!(
         matches!(set, RulesCommand::SetOverride { key: k, value: RuleValue::Length(v) }
-        if k == key && (v - 0.15).abs() < 1e-12)
+        if k == key && (v.to_mm_f64() - 0.15).abs() < 1e-12)
     );
     rules::apply(&mut rules, set)?;
     // Back to the profile value removes the override instead of storing it.
     assert!(matches!(
-        commit_for(&rules, key, RuleValue::Length(0.1)),
+        commit_for(&rules, key, RuleValue::Length(l_01)),
         Some(RulesCommand::ClearOverride { .. })
     ));
-    assert!(commit_for(&rules, key, RuleValue::Length(0.15)).is_none());
+    assert!(commit_for(&rules, key, RuleValue::Length(l_015)).is_none());
     assert_eq!(rules_summary(&rules), "Test prototype · 1 override");
     assert_eq!(rules_summary(&ProjectRules::default()), "No fab profile");
     assert!(
-        commit_for(&ProjectRules::default(), key, RuleValue::Length(0.15)).is_none(),
+        commit_for(&ProjectRules::default(), key, RuleValue::Length(l_015)).is_none(),
         "no override without a profile"
     );
     Ok(())
@@ -170,26 +173,36 @@ fn commits_set_clear_or_skip_an_override() -> TestResult {
 
 #[test]
 fn values_and_sources_read_as_text() -> TestResult {
+    use sparksmith_core::units::{Angle, Nm};
     assert_eq!(value_text(RuleValue::Fraction(0.15)), "0.15");
-    assert_eq!(value_text(RuleValue::Length(0.2)), "0.2 mm");
-    assert_eq!(value_text(RuleValue::Angle(45.0)), "45°");
+    assert_eq!(
+        value_text(RuleValue::Length(Nm::from_mm_f64_rounded(0.2)?)),
+        "0.2 mm"
+    );
+    assert_eq!(
+        value_text(RuleValue::Angle(Angle::from_degrees_f64_rounded(45.0)?)),
+        "45°"
+    );
     assert_eq!(value_text(RuleValue::Ratio(None)), "Not checked");
     assert_eq!(value_text(RuleValue::Ratio(Some(10.0))), "10:1");
     // The etch checks are unset at 0, and say so.
     assert_eq!(
-        rule_text(RuleKey::CopperAngleMin, RuleValue::Angle(0.0)),
+        rule_text(RuleKey::CopperAngleMin, RuleValue::Angle(Angle::ZERO)),
         "Not checked"
     );
     assert_eq!(
-        rule_text(RuleKey::SliverWidthMin, RuleValue::Length(0.0)),
+        rule_text(RuleKey::SliverWidthMin, RuleValue::Length(Nm::ZERO)),
         "Not checked"
     );
     assert_eq!(
-        rule_text(RuleKey::CopperAngleMin, RuleValue::Angle(90.0)),
+        rule_text(
+            RuleKey::CopperAngleMin,
+            RuleValue::Angle(Angle::from_degrees_f64_rounded(90.0)?)
+        ),
         "90°"
     );
     assert_eq!(
-        rule_text(RuleKey::SilkEdgeClearance, RuleValue::Length(0.0)),
+        rule_text(RuleKey::SilkEdgeClearance, RuleValue::Length(Nm::ZERO)),
         "0 mm"
     );
     assert_eq!(
@@ -298,7 +311,7 @@ fn a_field_commits_one_override_and_reset_clears_it() -> TestResult {
     else {
         return Err(format!("unexpected {op:?}").into());
     };
-    assert!((width - 0.08).abs() < 1e-12);
+    assert!((width.to_mm_f64() - 0.08).abs() < 1e-12);
     assert_eq!(
         marked(&ctx),
         Some(Origin::Field(field_id(RuleKey::TrackWidthMin)))
@@ -434,8 +447,8 @@ fn a_fab_option_is_previewed_then_one_undo_step() -> TestResult {
             .rules
             .effective()
             .holes
-            .pth_annular_ring_min,
-        0.18
+            .pth_annular_ring_min_nm,
+        sparksmith_core::units::Nm::from_mm_f64_rounded(0.18)?
     );
     let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
     assert_eq!(editor.subject(), Subject::Dialog, "back to the table");
@@ -466,7 +479,7 @@ fn a_stale_preview_must_be_recomputed() -> TestResult {
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::MaskWebMin,
-            value: RuleValue::Length(0.2),
+            value: RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(0.2)?),
         }),
     )?;
     let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
@@ -496,7 +509,7 @@ fn save_as_profile_writes_the_library_and_switches_the_board() -> TestResult {
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::MaskWebMin,
-            value: RuleValue::Length(0.08),
+            value: RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(0.08)?),
         }),
     )?;
     let effective = engine.project().rules.effective();
@@ -609,7 +622,7 @@ fn impact_text_counts_changes_and_issues() -> TestResult {
         kept_choices: Vec::new(),
         reset_choices: Vec::new(),
         chosen_choices: Vec::new(),
-        outer_copper_um: None,
+        outer_copper_nm: None,
         refusal: None,
     };
     let summary = impact_summary("Fine 4/4", &impact);
@@ -648,7 +661,10 @@ fn impact_text_counts_changes_and_issues() -> TestResult {
         kept_choices: vec![note("Outer copper weight: 2 oz (70 µm)")],
         reset_choices: vec![note("Solder mask colour: Green")],
         chosen_choices: Vec::new(),
-        outer_copper_um: Some((35.0, 70.0)),
+        outer_copper_nm: Some((
+            sparksmith_core::units::Nm::from_um_f64_rounded(35.0)?,
+            sparksmith_core::units::Nm::from_um_f64_rounded(70.0)?,
+        )),
         ..impact
     };
     let groups = impact_groups(&switch);
@@ -759,8 +775,8 @@ fn the_via_tools_start_tented_as_the_profile_says() -> TestResult {
     engine.apply(
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
-            key: RuleKey::TentVias,
-            value: RuleValue::Flag(false),
+            key: RuleKey::ViaTenting,
+            value: RuleValue::ViaTenting(sparksmith_core::ViaTenting::None),
         }),
     )?;
     assert!(!editor.via_tented(engine.project()));
@@ -1065,7 +1081,7 @@ fn changing_and_clearing_allowed_rise_keep_the_designers_table() -> TestResult {
         source: "Test measurement".into(),
         rows: vec![CurrentPoint {
             rise_c: 4.0,
-            area_mm2: 0.16,
+            area_um2: 160_000,
             amperes: 1.2,
         }],
     };

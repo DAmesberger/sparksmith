@@ -228,7 +228,7 @@ fn click(
 fn on_screen(editor: &PcbEditor, engine: &Engine, board: sparksmith_core::Point) -> Pos2 {
     board_view(
         SCREEN,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         false,
@@ -256,7 +256,7 @@ fn the_part_menu_toggles_the_population() -> TestResult {
     let ctx = context();
     let mut editor = PcbEditor::default();
     canvas(&mut editor, &b.engine, &ctx, vec![]);
-    let at = on_screen(&editor, &b.engine, placed(&b.engine, b.r1)?.position);
+    let at = on_screen(&editor, &b.engine, placed(&b.engine, b.r1)?.position_mm());
     let (output, _) = click(&mut editor, &b.engine, &ctx, at, PointerButton::Secondary);
     let row = crate::kit::text::tests::painted(&output)
         .into_iter()

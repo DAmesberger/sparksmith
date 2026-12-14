@@ -343,14 +343,20 @@ impl App {
         self.window().show_workspace(workspace);
     }
 
-    pub(super) fn open_example_board(&mut self) {
+    pub(super) fn open_featured_example(&mut self, ctx: &egui::Context) {
         self.welcome = None;
-        match super::welcome::example_board_path() {
-            Some(path) => self.files.request(file_ui::Action::OpenCopy(path)),
-            None => self.say(
-                Level::Error,
-                "The bundled example board could not be found beside the shipped library.",
-            ),
+        self.enter_home();
+        if self.project_sync.featured_examples.is_empty() {
+            self.start_featured_examples_refresh(ctx);
+            self.say(
+                Level::Info,
+                "Choose a featured example on Home (fetching curated boards from Hub…)",
+            );
+        } else {
+            self.say(
+                Level::Info,
+                "Choose a featured example from the Home screen",
+            );
         }
     }
 
@@ -371,7 +377,7 @@ impl App {
             AppCommand::Home => self.enter_home(),
             AppCommand::New => self.files.request(file_ui::Action::New),
             AppCommand::Open => self.files.request(file_ui::Action::Open),
-            AppCommand::OpenExample => self.open_example_board(),
+            AppCommand::OpenExample => self.open_featured_example(ctx),
             AppCommand::ImportKicad => self.start_import_kicad(),
 
             AppCommand::Save => self.files.request(file_ui::Action::Save),

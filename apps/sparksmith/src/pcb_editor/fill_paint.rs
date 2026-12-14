@@ -77,8 +77,14 @@ impl FillMesh {
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
         let loops_of = |region: &FilledRegion| -> Vec<Vec<Point>> {
-            std::iter::once(region.outer.clone())
-                .chain(region.holes.iter().filter(|h| h.len() >= 3).cloned())
+            std::iter::once(region.outer.iter().map(|p| p.to_mm_f64()).collect())
+                .chain(
+                    region
+                        .holes
+                        .iter()
+                        .filter(|h| h.len() >= 3)
+                        .map(|h| h.iter().map(|p| p.to_mm_f64()).collect()),
+                )
                 .collect()
         };
         for region in tiles.iter().filter(|r| r.outer.len() >= 3) {
@@ -89,6 +95,7 @@ impl FillMesh {
         }
         for region in regions.iter().filter(|r| r.outer.len() >= 3) {
             for p in &region.outer {
+                let p = p.to_mm_f64();
                 lo = [lo[0].min(p[0]), lo[1].min(p[1])];
                 hi = [hi[0].max(p[0]), hi[1].max(p[1])];
             }
@@ -188,8 +195,8 @@ fn copper_hash(regions: &[FilledRegion]) -> u64 {
         for ring in std::iter::once(&r.outer).chain(&r.holes) {
             put(ring.len() as u64);
             for p in ring {
-                put(p[0].to_bits());
-                put(p[1].to_bits());
+                put(p.x_nm.get() as u64);
+                put(p.y_nm.get() as u64);
             }
         }
     }
@@ -288,13 +295,13 @@ pub(super) fn outline_ring(outline: &Outline) -> Vec<Point> {
 /// segment's midpoint (on the arc for an arc).
 pub(super) fn vertices(outline: &Outline) -> Vec<Point> {
     let n = outline.segments.len();
-    std::iter::once(outline.start)
+    std::iter::once(outline.start.to_mm_f64())
         .chain(
             outline
                 .segments
                 .iter()
                 .take(n.saturating_sub(1))
-                .map(Segment::to),
+                .map(|s| s.to().to_mm_f64()),
         )
         .collect()
 }
@@ -306,9 +313,13 @@ pub(super) fn midpoints(outline: &Outline) -> Vec<Point> {
         .iter()
         .map(|s| {
             let to = s.to();
+            let from_mm = from.to_mm_f64();
+            let to_mm = to.to_mm_f64();
             let mid = match *s {
-                Segment::Arc { bulge, .. } => arc_midpoint(from, to, bulge),
-                Segment::Line { .. } => [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0],
+                Segment::Arc(arc) => arc_midpoint(from_mm, to_mm, arc.to_bulge(from)),
+                Segment::Line { .. } => {
+                    [(from_mm[0] + to_mm[0]) / 2.0, (from_mm[1] + to_mm[1]) / 2.0]
+                }
             };
             from = to;
             mid

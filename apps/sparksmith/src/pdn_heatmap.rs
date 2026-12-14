@@ -537,8 +537,12 @@ fn solve_rail_overlay(
         {
             for r in &computed.regions {
                 let mut rings = Vec::with_capacity(1 + r.holes.len());
-                rings.push(r.outer.clone());
-                rings.extend(r.holes.iter().cloned());
+                rings.push(r.outer.iter().map(|p| p.to_mm_f64()).collect());
+                rings.extend(
+                    r.holes
+                        .iter()
+                        .map(|h| h.iter().map(|p| p.to_mm_f64()).collect()),
+                );
                 regions.push(rings);
             }
         }
@@ -805,7 +809,7 @@ fn placement_pos(project: &Project, instance: Id) -> Option<Point> {
         .placements
         .iter()
         .find(|p| p.instance == instance)
-        .map(|p| p.position)
+        .map(|p| p.position_mm())
 }
 
 fn regions_bounds(regions: &[Vec<Vec<Point>>]) -> (f64, f64, f64, f64) {

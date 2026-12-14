@@ -440,8 +440,14 @@ fn board_frame(
         |ui| {
             let area = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 800.0));
             operations.extend(editor.board_palette(ui, area, engine));
-            if let Some((component, created)) = editor.take_board_pick() {
-                operations.extend(pcb.place_board_part(ui.ctx(), engine, component, created));
+            if let Some((component, physical, created)) = editor.take_board_pick() {
+                operations.extend(pcb.place_board_part(
+                    ui.ctx(),
+                    engine,
+                    component,
+                    physical,
+                    created,
+                ));
             }
         },
     );
@@ -509,8 +515,8 @@ fn place_component_in_the_pcb_puts_a_fiducial_on_the_board() -> TestResult {
         .project()
         .placement_of(placed.id)
         .ok_or("not on the board")?;
-    let size = engine.project().board_size;
-    assert_eq!(placement.position, [size[0] / 2.0, size[1] / 2.0]);
+    let size = engine.project().board_size.to_mm_f64();
+    assert_eq!(placement.position_mm(), [size[0] / 2.0, size[1] / 2.0]);
     assert!(!editor.board_place_active(), "the palette is done");
     // One undo takes back the placement and the create.
     engine.undo()?;
@@ -528,7 +534,7 @@ fn place_component_in_the_pcb_puts_a_fiducial_on_the_board() -> TestResult {
         .ok_or("no component with pins")?;
     let mut sent = None;
     let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
-        sent = pcb.place_board_part(ui.ctx(), &pinned, component, false);
+        sent = pcb.place_board_part(ui.ctx(), &pinned, component, None, false);
     });
     assert!(sent.is_none(), "a part with pins goes on the schematic");
     Ok(())

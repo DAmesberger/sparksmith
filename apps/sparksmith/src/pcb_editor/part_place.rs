@@ -61,9 +61,9 @@ pub(super) fn place_operation(
     layer: Layer,
 ) -> Result<Operation, String> {
     let mut params = PlacePartFileParams::new(chooser_source(&pick.source), at, engine.revision());
-    params.values = pick.values.clone();
-    params.layer = Some(layer);
-    params.licence = pick.licence.clone();
+    params.source.values = pick.values.clone();
+    params.placement.layer = Some(layer);
+    params.source.licence = pick.licence.clone();
     parts::place_part_operation(engine, &params)
         .map(|(operation, _)| operation)
         .map_err(|e| crate::part_chooser::shown_message(&e.to_string()))
@@ -71,17 +71,34 @@ pub(super) fn place_operation(
 
 /// The symbol and footprint `component.place_board_only` takes for
 /// `component`, when it can go on the board alone: it has a footprint and
-/// no pins.
+/// no pins. Honors an explicit `physical` choice when provided.
 pub fn board_part(
     project: &Project,
     component: ComponentRef,
+    physical: Option<PhysicalChoice>,
 ) -> Option<(DefinitionId, PhysicalChoice)> {
     let published = project.library.component(component)?;
     if !published.definition.terminals.is_empty() {
         return None;
     }
     let first = sparksmith_core::instances::first_choices(project, component)?;
-    Some((first.representation, first.physical?))
+    let chosen = match physical {
+        Some(choice) => {
+            let b_ref = published.definition.implementation(choice.binding)?;
+            let binding = project.library.binding(b_ref)?;
+            if !binding
+                .definition
+                .footprints
+                .iter()
+                .any(|f| f.id == choice.footprint)
+            {
+                return None;
+            }
+            choice
+        }
+        None => first.physical?,
+    };
+    Some((first.representation, chosen))
 }
 
 impl PcbEditor {
@@ -105,10 +122,11 @@ impl PcbEditor {
         ctx: &egui::Context,
         engine: &Engine,
         component: ComponentRef,
+        physical: Option<PhysicalChoice>,
         created: bool,
     ) -> Option<Operation> {
         let project = engine.project();
-        let Some((representation, physical)) = board_part(project, component) else {
+        let Some((representation, physical)) = board_part(project, component, physical) else {
             let name = project
                 .library
                 .component(component)
@@ -127,9 +145,8 @@ impl PcbEditor {
             return None;
         };
         self.end_route();
-        let centre = self
-            .view_centre
-            .unwrap_or([project.board_size[0] / 2.0, project.board_size[1] / 2.0]);
+        let [bw, bh] = project.board_size_mm();
+        let centre = self.view_centre.unwrap_or([bw / 2.0, bh / 2.0]);
         let layer = if self.from_bottom {
             Layer::Bottom
         } else {
@@ -169,11 +186,14 @@ impl PcbEditor {
             sparksmith_core::layout::courtyard::CLEAR_SPOT_MAX_RINGS,
         )?;
         self.place_join = Some(engine.revision());
-        Some(Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: spot,
-            rotation_deg: placement.rotation_deg,
-            layer: placement.layer,
+        Some(Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance,
+                position: spot,
+                rotation_deg: placement.rotation_deg(),
+                layer: placement.layer,
+            }],
+            copper: None,
         }))
     }
 
@@ -220,9 +240,8 @@ impl PcbEditor {
         }
         let pick = self.part_chooser.show(ctx, engine)?;
         let project = engine.project();
-        let centre = self
-            .view_centre
-            .unwrap_or([project.board_size[0] / 2.0, project.board_size[1] / 2.0]);
+        let [bw, bh] = project.board_size_mm();
+        let centre = self.view_centre.unwrap_or([bw / 2.0, bh / 2.0]);
         let at = centre.map(|v| (v * 2.0).round() / 2.0);
         let layer = if self.from_bottom {
             Layer::Bottom

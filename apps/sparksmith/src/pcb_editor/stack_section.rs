@@ -41,7 +41,7 @@ pub(super) fn bands(stackup: &Stackup) -> Vec<Band> {
     let mask = |shown: bool| {
         shown.then(|| Band {
             kind: BandKind::Mask,
-            mm: stackup.mask_um / 1000.0,
+            mm: stackup.mask_nm.to_mm_f64(),
             label: "Mask".into(),
         })
     };
@@ -50,20 +50,24 @@ pub(super) fn bands(stackup: &Stackup) -> Vec<Band> {
     for (i, (layer, foil)) in layers.iter().zip(&stackup.copper).enumerate() {
         out.push(Band {
             kind: BandKind::Copper(*layer),
-            mm: foil.thickness_um / 1000.0,
+            mm: foil.thickness_um() / 1000.0,
             label: layer.name(),
         });
         if let Some(d) = stackup.dielectrics.get(i) {
             let (kind, name) = match d.kind {
                 DielectricKind::Core => (BandKind::Core, "Core"),
                 DielectricKind::Prepreg => (BandKind::Prepreg, "Prepreg"),
+                DielectricKind::FlexCore => (BandKind::Core, "Flex core"),
+                DielectricKind::Coverlay => (BandKind::Mask, "Coverlay"),
+                DielectricKind::Adhesive => (BandKind::Prepreg, "Adhesive"),
+                DielectricKind::Stiffener => (BandKind::Core, "Stiffener"),
             };
             let dk =
                 d.dk.map_or_else(String::new, |v| format!(" · {}", kit::number_text(v)));
             out.push(Band {
                 kind,
-                mm: d.thickness_mm,
-                label: format!("{name} {}{dk}", kit::number_text(d.thickness_mm)),
+                mm: d.thickness_mm(),
+                label: format!("{name} {}{dk}", kit::number_text(d.thickness_mm())),
             });
         }
     }
@@ -282,7 +286,7 @@ mod tests {
         let bands = bands(&stackup);
         assert_eq!(bands.len(), 9);
         let total: f64 = bands.iter().map(|b| b.mm).sum();
-        assert!((total - stackup.thickness_mm() - 2.0 * stackup.mask_um / 1000.0).abs() < 1e-9);
+        assert!((total - stackup.thickness_mm() - 2.0 * stackup.mask_nm.to_mm_f64()).abs() < 1e-9);
         let spans = spans(&bands, 200.0);
         assert_eq!(spans.first().map(|s| s.0), Some(0.0));
         assert!(spans.last().is_some_and(|s| (s.1 - 200.0).abs() < 1e-3));

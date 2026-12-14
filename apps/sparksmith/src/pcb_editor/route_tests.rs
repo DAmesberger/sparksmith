@@ -167,7 +167,7 @@ pub(super) fn screen(editor: &PcbEditor, engine: &Engine, p: Point) -> Pos2 {
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
     board_view(
         rect,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
@@ -420,8 +420,8 @@ fn a_layer_key_routes_through_a_via_of_the_chosen_size() -> TestResult {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                via_drill: Some(0.4),
-                via_diameter: Some(0.9),
+                via_drill_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?),
+                via_diameter_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.9)?),
                 ..Default::default()
             },
         }),
@@ -481,7 +481,7 @@ fn a_layer_key_routes_through_a_via_of_the_chosen_size() -> TestResult {
     );
     canvas.apply(&mut editor, &mut engine, step)?;
     let placed = engine.project().vias.first().cloned().ok_or("no via")?;
-    assert_eq!((placed.drill, placed.diameter), (0.4, 0.9));
+    assert_eq!((placed.drill_mm(), placed.diameter_mm()), (0.4, 0.9));
     assert_eq!(editor.route_start, Some([14.0, 11.0]));
     assert_eq!(editor.route.steps[0].vias, vec![placed.id]);
     // Backspace removes the via with its tracks and goes back to Top.
@@ -557,7 +557,7 @@ fn w_changes_the_width_from_the_next_step() -> TestResult {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.8),
+                track_width_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.8)?),
                 ..Default::default()
             },
         }),
@@ -599,7 +599,7 @@ fn w_changes_the_width_from_the_next_step() -> TestResult {
         .project()
         .tracks
         .iter()
-        .map(|t| (t.width * 10.0).round() as u64)
+        .map(|t| (t.width_mm() * 10.0).round() as u64)
         .collect();
     assert_eq!(widths, BTreeSet::from([3, 8]));
     assert_eq!(editor.route_start, Some(at), "the route goes on");
@@ -712,7 +712,7 @@ fn a_rebound_route_key_drives_the_tool() -> TestResult {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.8),
+                track_width_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.8)?),
                 ..Default::default()
             },
         }),
@@ -767,14 +767,26 @@ fn a_route_continues_through_fill_copper_stored_after_a_step() -> TestResult {
         .find(|n| n.id != net)
         .map(|n| n.id)
         .ok_or("another net")?;
-    let [w, h] = engine.project().board_size;
+    let size = engine.project().board_size;
     let outline = Outline {
-        start: [0.0, 0.0],
+        start: sparksmith_core::units::PointNm::ORIGIN,
         segments: vec![
-            Segment::Line { to: [w, 0.0] },
-            Segment::Line { to: [w, h] },
-            Segment::Line { to: [0.0, h] },
-            Segment::Line { to: [0.0, 0.0] },
+            Segment::Line {
+                to: sparksmith_core::units::PointNm::new(
+                    size.x_nm,
+                    sparksmith_core::units::Nm::ZERO,
+                ),
+            },
+            Segment::Line { to: size },
+            Segment::Line {
+                to: sparksmith_core::units::PointNm::new(
+                    sparksmith_core::units::Nm::ZERO,
+                    size.y_nm,
+                ),
+            },
+            Segment::Line {
+                to: sparksmith_core::units::PointNm::ORIGIN,
+            },
         ],
     };
     engine.apply(
@@ -1083,7 +1095,7 @@ fn the_track_card_ends_name_what_each_end_joins() -> TestResult {
         project
             .tracks
             .iter()
-            .find(|t| close(t.start, from))
+            .find(|t| close(t.start_mm(), from))
             .map(|t| editor.track_ends(project, t))
     };
     assert_eq!(ends(pad).as_deref(), Some("R1 pad 2 → track"));
@@ -1170,7 +1182,7 @@ fn command_r_rotates_the_selected_part() -> TestResult {
         .iter()
         .find(|p| p.instance == r1)
         .ok_or("R1 placement")?
-        .rotation_deg;
+        .rotation_deg();
     let mut canvas = Canvas::new();
     let mut editor = PcbEditor::default();
     canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
@@ -1182,16 +1194,14 @@ fn command_r_rotates_the_selected_part() -> TestResult {
         egui::Key::R,
         egui::Modifiers::COMMAND,
     );
-    let Some(Operation::Layout(LayoutCommand::Move {
-        instance,
-        rotation_deg,
-        ..
-    })) = sent
-    else {
+    let Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. })) = sent else {
         return Err(format!("⌘R sent {sent:?}").into());
     };
-    assert_eq!(instance, r1);
-    assert_eq!(rotation_deg, (before + 90.0).rem_euclid(360.0));
+    let [moved] = moves.as_slice() else {
+        return Err(format!("⌘R sent {moves:?}").into());
+    };
+    assert_eq!(moved.instance, r1);
+    assert_eq!(moved.rotation_deg, (before + 90.0).rem_euclid(360.0));
     assert!(editor.tool == Tool::Select, "⌘R does not arm Route");
     assert_eq!(
         crate::keys::shown(canvas.ctx(), "pcb.rotate"),
@@ -1233,7 +1243,7 @@ fn a_step_that_doubles_back_leaves_no_spur() -> TestResult {
     assert!(
         tracks
             .iter()
-            .all(|t| t.start != [11.0, 11.0] && t.end != [11.0, 11.0]),
+            .all(|t| t.start_mm() != [11.0, 11.0] && t.end_mm() != [11.0, 11.0]),
         "{tracks:?}"
     );
     assert_eq!(tracks.len(), 2, "{tracks:?}");

@@ -99,23 +99,34 @@ fn usb() -> Result<Usb, Box<dyn std::error::Error>> {
     }
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetBoardSize { size: [60.0, 40.0] }),
+        Operation::Board(
+            sparksmith_core::layout::outline::BoardCommand::SetRectangle { size: [60.0, 40.0] },
+        ),
     )?;
     apply(&mut engine, Operation::Layout(LayoutCommand::Sync))?;
     for (instance, x) in [(r3, 10.0), (r4, 40.0)] {
         apply(
             &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position: [x, 25.0],
-                rotation_deg: 90.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position: [x, 25.0],
+                    rotation_deg: 90.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(4)?)),
+        Operation::Layout(LayoutCommand::EditStackup(
+            sparksmith_core::layout::restack::StackupEdit {
+                stackup: Stackup::preset(4)?,
+                moves: Vec::new(),
+                removed: Vec::new(),
+            },
+        )),
     )?;
     let Outcome::NetClassAdded { class } = apply(
         &mut engine,
@@ -124,7 +135,7 @@ fn usb() -> Result<Usb, Box<dyn std::error::Error>> {
                 name: "USB".into(),
                 signal: SignalRules {
                     diff_impedance: Some(90.0),
-                    pair_max_skew: Some(0.1),
+                    pair_max_skew_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.1)?),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -429,8 +440,9 @@ fn the_tune_tool_meanders_to_the_partner_length() -> TestResult {
         .iter()
         .filter(|t| t.net == nets[1])
         .max_by(|a, b| {
-            let l =
-                |t: &sparksmith_core::Track| sparksmith_core::geometry::distance(t.start, t.end);
+            let l = |t: &sparksmith_core::Track| {
+                sparksmith_core::geometry::distance(t.start_mm(), t.end_mm())
+            };
             l(a).total_cmp(&l(b))
         })
         .map(|t| t.id)
@@ -454,16 +466,15 @@ fn the_tune_tool_meanders_to_the_partner_length() -> TestResult {
         .iter()
         .filter(|t| t.net == nets[0])
         .max_by(|a, b| {
-            let l =
-                |t: &sparksmith_core::Track| sparksmith_core::geometry::distance(t.start, t.end);
+            let l = |t: &sparksmith_core::Track| {
+                sparksmith_core::geometry::distance(t.start_mm(), t.end_mm())
+            };
             l(a).total_cmp(&l(b))
         })
         .cloned()
         .ok_or("track")?;
-    let middle = [
-        0.5 * (positive.start[0] + positive.end[0]),
-        0.5 * (positive.start[1] + positive.end[1]),
-    ];
+    let (ps, pe) = (positive.start_mm(), positive.end_mm());
+    let middle = [0.5 * (ps[0] + pe[0]), 0.5 * (ps[1] + pe[1])];
     let mut canvas = Canvas::new();
     let mut editor = PcbEditor::default();
     editor.on_tool("tune", &engine);
@@ -602,15 +613,14 @@ fn the_high_speed_card_lists_the_paths_and_not_the_copper_off_them() -> TestResu
         .iter()
         .filter(|t| t.net == nets[0])
         .max_by(|a, b| {
-            sparksmith_core::geometry::distance(a.start, a.end)
-                .total_cmp(&sparksmith_core::geometry::distance(b.start, b.end))
+            sparksmith_core::geometry::distance(a.start_mm(), a.end_mm()).total_cmp(
+                &sparksmith_core::geometry::distance(b.start_mm(), b.end_mm()),
+            )
         })
         .cloned()
         .ok_or("track")?;
-    let at = [
-        0.5 * (track.start[0] + track.end[0]),
-        0.5 * (track.start[1] + track.end[1]),
-    ];
+    let (ts, te) = (track.start_mm(), track.end_mm());
+    let at = [0.5 * (ts[0] + te[0]), 0.5 * (ts[1] + te[1])];
     let side = if at[1] > middle[1] { 3.0 } else { -3.0 };
     apply(
         &mut engine,
@@ -740,11 +750,14 @@ fn a_pair_without_a_partner_pad_on_the_layer_is_refused_in_words() -> TestResult
     };
     let (positive, negative) = (net(r1, 1)?, net(r2, 2)?);
     let place = |p: Point, instance, layer| {
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: p,
-            rotation_deg: 0.0,
-            layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance,
+                position: p,
+                rotation_deg: 0.0,
+                layer,
+            }],
+            copper: None,
         })
     };
     apply(&mut engine, place([10.0, 10.0], r1, Layer::Top))?;
@@ -909,7 +922,7 @@ fn a_pair_changes_layer_on_its_first_leg_and_at_a_corner() -> TestResult {
 #[test]
 fn a_refused_pair_layer_change_stays_on_its_layer() -> TestResult {
     use sparksmith_core::layout::fill::FillCommand;
-    use sparksmith_core::library::{Outline, Segment};
+    use sparksmith_core::library::Outline;
     use sparksmith_core::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
     let (mut engine, _, pads) = esp32()?;
     let mid = [
@@ -928,13 +941,7 @@ fn a_refused_pair_layer_change_stays_on_its_layer() -> TestResult {
         Operation::Fill(FillCommand::AddKeepout {
             keepout: Box::new(KeepoutSpec {
                 name: String::new(),
-                outline: Outline {
-                    start: corners[0],
-                    segments: [corners[1], corners[2], corners[3], corners[0]]
-                        .into_iter()
-                        .map(|to| Segment::Line { to })
-                        .collect(),
-                },
+                outline: Outline::from_polygon_mm(&corners)?,
                 layers: KeepoutLayers::All,
                 forbid: KeepoutRules {
                     fills: false,

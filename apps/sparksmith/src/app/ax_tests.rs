@@ -631,7 +631,9 @@ fn an_issue_is_waived_inline_with_a_reason_and_one_undo_restores_it() -> Fallibl
                 a: sparksmith_core::rules::CopperObject::Pad,
                 b: sparksmith_core::rules::CopperObject::Pad,
             },
-            value: sparksmith_core::rules::RuleValue::Length(0.3),
+            value: sparksmith_core::rules::RuleValue::Length(
+                sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+            ),
         }),
     )?;
     let placements = ax.app.engine.project().placements.clone();
@@ -641,11 +643,14 @@ fn an_issue_is_waived_inline_with_a_reason_and_one_undo_restores_it() -> Fallibl
     );
     ax.app.engine.apply(
         ax.app.engine.revision(),
-        sparksmith_core::Operation::Layout(sparksmith_core::layout::LayoutCommand::Move {
-            instance: second.instance,
-            position: [first.position[0], first.position[1] + 1.5],
-            rotation_deg: first.rotation_deg,
-            layer: first.layer,
+        sparksmith_core::Operation::Layout(sparksmith_core::layout::LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: second.instance,
+                position: [first.position_mm()[0], first.position_mm()[1] + 1.5],
+                rotation_deg: first.rotation_deg(),
+                layer: first.layer,
+            }],
+            copper: None,
         }),
     )?;
     until_checked(&mut ax, "the check of the overlapping parts")?;
@@ -723,7 +728,12 @@ fn the_production_waive_form_shows_beside_a_long_issues_list() -> Fallible {
         engine.apply(
             engine.revision(),
             sparksmith_core::Operation::Layout(
-                sparksmith_core::layout::LayoutCommand::DeleteTrack { id: *id },
+                sparksmith_core::layout::LayoutCommand::DeleteObjects {
+                    objects: sparksmith_core::layout::several::Objects {
+                        tracks: vec![*id],
+                        ..Default::default()
+                    },
+                },
             ),
         )?;
     }
@@ -874,7 +884,7 @@ fn a_position_typed_after_production_was_cancelled_is_kept_whole() -> Fallible {
             ax.key(Key::Enter);
             ax.settle();
             let at = ax.app.engine.project().placement_of(free);
-            let at = at.map(|p| p.position[0]).ok_or("placed")?;
+            let at = at.map(|p| p.position_mm()[0]).ok_or("placed")?;
             assert!(
                 (at - typed.parse::<f64>()?).abs() < 1e-9 || ax.texts.iter().any(|t| t == typed),
                 "{typed}: at {at}, {:?}",
@@ -947,11 +957,14 @@ fn issues_rows_show_in_the_pcb_workspace_at_a_small_window() -> Fallible {
             .id;
         engine.apply(
             engine.revision(),
-            Operation::Layout(sparksmith_core::layout::LayoutCommand::Move {
-                instance,
-                position: [x, 0.5],
-                rotation_deg: 0.0,
-                layer: sparksmith_core::Layer::Top,
+            Operation::Layout(sparksmith_core::layout::LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position: [x, 0.5],
+                    rotation_deg: 0.0,
+                    layer: sparksmith_core::Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }
@@ -1885,11 +1898,14 @@ fn a_part_placed_over_another_moves_clear_in_the_same_undo_step() -> Fallible {
     }
     ax.app.engine.apply_hosted(
         ax.app.engine.revision(),
-        Operation::Layout(LayoutCommand::Move {
-            instance: there.instance,
-            position: at,
-            rotation_deg: there.rotation_deg,
-            layer: there.layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: there.instance,
+                position: at,
+                rotation_deg: there.rotation_deg(),
+                layer: there.layer,
+            }],
+            copper: None,
         }),
         hosted(),
     )?;
@@ -1899,7 +1915,7 @@ fn a_part_placed_over_another_moves_clear_in_the_same_undo_step() -> Fallible {
     let place = ax
         .app
         .pcb
-        .place_board_part(&ctx, &ax.app.engine, component, false);
+        .place_board_part(&ctx, &ax.app.engine, component, None, false);
     assert!(place.is_some(), "a fiducial goes on the board alone");
     ax.app.apply(&ctx, crate::refusal::Origin::Canvas, place);
     ax.settle();
@@ -1908,7 +1924,11 @@ fn a_part_placed_over_another_moves_clear_in_the_same_undo_step() -> Fallible {
     assert_eq!(project.instances.len(), before + 1, "placed");
     let placed = project.instances.last().ok_or("the new part")?.id;
     let moved = project.placement_of(placed).ok_or("it is on the board")?;
-    assert_ne!(moved.position, at, "it moved off the part at the centre");
+    assert_ne!(
+        moved.position_mm(),
+        at,
+        "it moved off the part at the centre"
+    );
     let overlap = courtyard::findings(project).into_iter().find(|f| {
         f.code == courtyard::COURTYARD_OVERLAP
             && f.objects

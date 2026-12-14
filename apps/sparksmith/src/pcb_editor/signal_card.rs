@@ -304,8 +304,9 @@ fn body(
                             name: fresh_group(project),
                             nets,
                             pairs,
-                            target: None,
-                            tolerance: 0.5,
+                            target_nm: None,
+                            tolerance_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.5)
+                                .unwrap_or(sparksmith_core::units::Nm::ZERO),
                         },
                     }));
                 }
@@ -503,31 +504,41 @@ fn group_section(
         true,
         None,
         |ui| {
-            let mut matched = group.target.is_none();
+            let mut matched = group.target_nm.is_none();
             if kit::check_row(ui, "Match longest", &mut matched) {
                 let target = card
                     .report
                     .as_ref()
                     .and_then(|(_, r)| r.groups.iter().find(|g| g.group == group.id))
                     .map_or(0.0, |g| g.target);
+                let target_nm = (!matched)
+                    .then(|| sparksmith_core::units::Nm::from_mm_f64_rounded(target).ok())
+                    .flatten();
                 edited = Some(LengthGroup {
-                    target: (!matched).then_some(target),
+                    target_nm,
                     ..group.clone()
                 });
             }
-            if let Some(target) = group.target
-                && let Some(value) = committed_number(ui, card, "Target", target, 0.0..=10_000.0)
+            if let Some(target_nm) = group.target_nm
+                && let Some(value) =
+                    committed_number(ui, card, "Target", target_nm.to_mm_f64(), 0.0..=10_000.0)
+                && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(value)
             {
                 edited = Some(LengthGroup {
-                    target: Some(value),
+                    target_nm: Some(nm),
                     ..group.clone()
                 });
             }
-            if let Some(value) =
-                committed_number(ui, card, "Tolerance", group.tolerance, 0.0..=10_000.0)
+            if let Some(value) = committed_number(
+                ui,
+                card,
+                "Tolerance",
+                group.tolerance_nm.to_mm_f64(),
+                0.0..=10_000.0,
+            ) && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(value)
             {
                 edited = Some(LengthGroup {
-                    tolerance: value,
+                    tolerance_nm: nm,
                     ..group.clone()
                 });
             }

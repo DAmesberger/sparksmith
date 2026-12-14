@@ -352,11 +352,14 @@ fn delete_on_a_mixed_selection_names_the_kept_parts() -> Fallible {
         .id;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: [10.0, 10.0],
-            rotation_deg: 0.0,
-            layer: sparksmith_core::Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r1,
+                position: [10.0, 10.0],
+                rotation_deg: 0.0,
+                layer: sparksmith_core::Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let net = engine
@@ -431,17 +434,20 @@ fn undo_names_the_one_part_it_took_back() -> Fallible {
     let placed = project.placement_of(r1).ok_or("R1 placed")?.clone();
     h.app.engine.apply(
         h.app.engine.revision(),
-        Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: [placed.position[0] + 2.0, placed.position[1]],
-            rotation_deg: placed.rotation_deg,
-            layer: placed.layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r1,
+                position: [placed.position_mm()[0] + 2.0, placed.position_mm()[1]],
+                rotation_deg: placed.rotation_deg(),
+                layer: placed.layer,
+            }],
+            copper: None,
         }),
     )?;
     h.app.history(false);
-    assert_eq!(toasts(&h.app), ["Undid: Move R1 · PCB"]);
+    assert_eq!(toasts(&h.app), ["Undid: Move several parts together · PCB"]);
     h.app.history(true);
-    assert_eq!(toasts(&h.app), ["Redid: Move R1 · PCB"]);
+    assert_eq!(toasts(&h.app), ["Redid: Move several parts together · PCB"]);
     Ok(())
 }
 
@@ -698,11 +704,14 @@ fn a_refusal_toast_names_the_action_and_the_part() -> Fallible {
         .clone();
     let far = || {
         Some(Operation::Layout(
-            sparksmith_core::layout::LayoutCommand::Move {
-                instance: r1,
-                position: [5000.0, 9.0],
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            sparksmith_core::layout::LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: r1,
+                    position: [-1500.0, 9.0],
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             },
         ))
     };
@@ -720,7 +729,7 @@ fn a_refusal_toast_names_the_action_and_the_part() -> Fallible {
     let shown: Vec<_> = h.app.toasts.items().map(|t| t.text.clone()).collect();
     assert_eq!(
         shown,
-        ["Can't move a placed part: R1 must stay within -1000 to 2000 mm on each axis"]
+        ["Can't move several parts together: R1 must stay within -1000 to 2000 mm on each axis"]
     );
     Ok(())
 }
@@ -979,11 +988,14 @@ fn a_part_put_over_the_boards_edge_is_said_at_once() -> Fallible {
     let project = h.app.engine.project();
     let j1 = project.instance_by_designator("J1").ok_or("J1")?.id;
     let at = project.placement_of(j1).cloned().ok_or("placed")?;
-    let flip = Operation::Layout(LayoutCommand::Move {
-        instance: j1,
-        position: at.position,
-        rotation_deg: at.rotation_deg,
-        layer: sparksmith_core::model::Layer::Bottom,
+    let flip = Operation::Layout(LayoutCommand::MoveParts {
+        moves: vec![sparksmith_core::layout::arrange::PartMove {
+            instance: j1,
+            position: at.position_mm(),
+            rotation_deg: at.rotation_deg(),
+            layer: sparksmith_core::model::Layer::Bottom,
+        }],
+        copper: None,
     });
     h.app.apply(&h.ctx, Origin::Command, Some(flip));
     let shown: Vec<_> = h
@@ -1024,11 +1036,15 @@ fn deleting_a_keepout_says_so_with_undo() -> Fallible {
     use sparksmith_core::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
     let mut h = Harness::new()?;
     let outline = sparksmith_core::library::Outline {
-        start: [2.0, 2.0],
+        start: sparksmith_core::units::PointNm::from_mm_f64_rounded([2.0, 2.0])?,
         segments: [[6.0, 2.0], [6.0, 6.0], [2.0, 6.0], [2.0, 2.0]]
             .into_iter()
-            .map(|to| sparksmith_core::library::Segment::Line { to })
-            .collect(),
+            .map(|to| {
+                Ok::<_, sparksmith_core::Error>(sparksmith_core::library::Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded(to)?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
     };
     let sparksmith_core::Outcome::KeepoutAdded { keepout } = h.app.engine.apply(
         h.app.engine.revision(),
@@ -1090,11 +1106,14 @@ fn a_move_that_shorts_two_nets_says_so_at_once() -> Fallible {
     let (r2_2, r1_1) = (net(r2, 2)?, net(r1, 1)?);
     assert_ne!(r2_2, r1_1);
     let move_by = |dx: f64| {
-        Operation::Layout(LayoutCommand::Move {
-            instance: r2,
-            position: [placed.position[0] + dx, placed.position[1]],
-            rotation_deg: placed.rotation_deg,
-            layer: placed.layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r2,
+                position: [placed.position_mm()[0] + dx, placed.position_mm()[1]],
+                rotation_deg: placed.rotation_deg(),
+                layer: placed.layer,
+            }],
+            copper: None,
         })
     };
     // 1 mm to the left: clear of R1, nothing to say about shorts.
