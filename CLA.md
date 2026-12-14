@@ -1,6 +1,6 @@
 # Sparksmith Contributor License Agreement (Draft)
 
-> **DRAFT NOTICE:** This Contributor License Agreement ("CLA") is a draft prepared for the `v0.1.0-beta.2` license transition and is flagged for review and sign-off by IP counsel prior to accepting external pull requests.
+> **Notice:** This Contributor License Agreement ("CLA") applies to all external contributions to Sparksmith (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 Thank you for your interest in contributing to Sparksmith!
 

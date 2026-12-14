@@ -5,6 +5,9 @@ Parts, schematic, board layout, multi-board assemblies and photorealistic 3D in 
 
 Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a separate project.
 
+> **Open Source (`AGPL-3.0-only` + [Commercial License](COMMERCIAL-LICENSE.md)) — Your hardware is 100% yours.**
+> Everything you design in Sparksmith (schematics, PCBs, Gerbers, ODB++, IPC-2581, 3D models, BOMs, firmware pinmaps) belongs completely to you under whatever open or proprietary license you choose, with zero copyleft obligations. Shipped library footprints/symbols are `CC0-1.0`, and public plugin/Hub SDK crates are `MIT OR Apache-2.0`. See [Licence and attribution](#licence-and-attribution).
+
 <img src="docs/media/highlight.webp" width="960" alt="Highlights: a board designed from schematic to 3D, a board parameter changed with everything following, a part dimensioned in 3D, the realistic view, and a track dragged with push-and-shove">
 
 ## Why it's different
