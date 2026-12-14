@@ -24,7 +24,7 @@ const MAP: &[(&str, &[&str])] = &[
     ("fields", &["ids", "diagnostics", "quantity"]),
     ("functions", &["ids", "diagnostics"]),
     ("materials", &["diagnostics"]),
-    ("rules", &["ids", "diagnostics"]),
+    ("rules", &["ids", "diagnostics", "units"]),
     ("help", &["permission", "diagnostics", "rules"]),
     (
         "library",

@@ -257,7 +257,7 @@ fn rules(library: &ShippedLibrary) -> Result<Vec<HelpEntry>> {
                 RuleValue::Fraction(_) => "fraction",
                 RuleValue::Ratio(_) => "ratio",
                 RuleValue::Count(_) => "count",
-                RuleValue::Flag(_) | RuleValue::Connection(_) => "",
+                RuleValue::Flag(_) | RuleValue::Connection(_) | RuleValue::ViaTenting(_) => "",
             };
             let (_, source) = profile.active(key).ok_or("missing active profile rule")?;
             let row = if source.is_empty() {

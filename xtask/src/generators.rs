@@ -433,29 +433,32 @@ const COMPARE_BYTES: bool = !cfg!(windows);
 /// The bundle of `generator` as it ships (`library/generators/<name>/`):
 /// each file's path inside the bundle and bytes, the manifest
 /// (`generator.json`) last. The part files and their licence and
-/// provenance come from the crate's `parts/` (`<stem>.solidcraft` with its
-/// `<stem>.part.json` sidecar, the shipped part files' format), the module
-/// from `module`.
+/// provenance come from the crate's `parts/` (`<stem>.solidcraft` or
+/// `<stem>.sc` with its `<stem>.part.json` sidecar, the shipped part
+/// files' format), the module from `module`.
 fn bundle(generator: &Generator, module: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let source = root()?
         .join("generators")
         .join(&generator.name)
         .join("parts");
-    let mut stems = Vec::new();
+    let mut part_files = Vec::new();
     if source.is_dir() {
         for entry in std::fs::read_dir(&source)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".solidcraft") {
-                stems.push(stem.to_string());
+            if let Some(stem) = name
+                .strip_suffix(".solidcraft")
+                .or_else(|| name.strip_suffix(".sc"))
+            {
+                part_files.push((stem.to_string(), name));
             }
         }
     }
-    stems.sort();
+    part_files.sort();
     let module_file = format!("{}.wasm", generator.name);
     let mut files = vec![(module_file.clone(), module.to_vec())];
     let mut parts = Vec::new();
-    for stem in stems {
-        let bytes = std::fs::read(source.join(format!("{stem}.solidcraft")))?;
+    for (stem, filename) in part_files {
+        let bytes = std::fs::read(source.join(&filename))?;
         let sidecar_path = source.join(format!("{stem}.part.json"));
         let sidecar: Value =
             serde_json::from_slice(&std::fs::read(&sidecar_path).map_err(|e| {
@@ -471,7 +474,7 @@ fn bundle(generator: &Generator, module: &[u8]) -> Result<Vec<(String, Vec<u8>)>
                 .map(str::to_string)
                 .ok_or_else(|| format!("{}: no {key}", sidecar_path.display()).into())
         };
-        let file = format!("parts/{stem}.solidcraft");
+        let file = format!("parts/{filename}");
         parts.push(json!({
             "file": file,
             "sha256": hex(&Sha256::digest(&bytes)),

@@ -1,31 +1,19 @@
 //! `cargo xtask f64-lengths`: stored lengths are integer nanometres.
 //!
-//! The units migration moves every stored length from f64 millimetres to
-//! `units::Nm` (and rotations to `units::Angle`). This gate parses the
-//! document's data modules (`model`, `library`, and `geometry`, whose
-//! `Point` and `Shape` they store) and finds every serialized field whose
-//! type holds `f64`, `f32` or the f64 point aliases. Each must be in
-//! [`ALLOWED`], the fields a later slice converts, or in [`NOT_LENGTHS`],
-//! f64 values that are not lengths. An allow-list entry whose field is gone
-//! fails too, so the list only shrinks: each slice deletes its entries.
+//! Every stored length uses `units::Nm` (and rotations use `units::Angle`).
+//! This gate parses the document's data modules (`model`, `library`, `geometry`,
+//! and `rules`) and finds every serialized field whose type holds `f64`, `f32`,
+//! or the f64 point aliases. Each must be in [`NOT_LENGTHS`] (f64 values that
+//! are not stored lengths, permanently justified) or [`ALLOWED`] (which is now
+//! empty — zero remaining f64 length fields). An entry whose field is gone fails
+//! too, so lists stay tight.
 use crate::core_modules::{module_files, read};
 use crate::{Result, root};
 use std::collections::BTreeSet;
 use syn::visit::{self, Visit};
 
-/// The slice of the units migration that converts a field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Slice {
-    /// Schematic: occurrences, wires, labels, sheets and drawings.
-    U1,
-    /// Library geometry: shapes, symbols, footprints, packages, markings.
-    U2,
-    /// Board and copper: placements, tracks, vias, board, fills, stackup.
-    U3,
-}
-
 /// Modules whose serialized fields are checked.
-const MODULES: &[&str] = &["model", "library", "geometry"];
+const MODULES: &[&str] = &["model", "library", "geometry", "rules"];
 
 /// Type names that are f64 lengths or hold them.
 const F64_TYPES: &[&str] = &["f64", "f32", "Point", "Point3"];
@@ -163,7 +151,7 @@ fn scan() -> Result<BTreeSet<String>> {
 
 pub fn check() -> Result<()> {
     let found = scan()?;
-    let allowed: BTreeSet<&str> = ALLOWED.iter().map(|(f, _)| *f).collect();
+    let allowed: BTreeSet<&str> = ALLOWED.iter().copied().collect();
     let not_lengths: BTreeSet<&str> = NOT_LENGTHS.iter().map(|(f, _)| *f).collect();
     let mut violations = Vec::new();
     for field in &found {
@@ -182,13 +170,9 @@ pub fn check() -> Result<()> {
         }
     }
     if violations.is_empty() {
-        let count = |slice| ALLOWED.iter().filter(|(_, s)| *s == slice).count();
         println!(
-            "f64-lengths: {} f64 length fields left (U1 {}, U2 {}, U3 {}); {} f64 fields are exempt (not lengths, or Solidcraft parameters)",
+            "f64-lengths: {} f64 length fields left; {} f64 fields are exempt (not lengths, or Solidcraft parameters)",
             ALLOWED.len(),
-            count(Slice::U1),
-            count(Slice::U2),
-            count(Slice::U3),
             NOT_LENGTHS.len()
         );
         return Ok(());
@@ -421,131 +405,101 @@ const NOT_LENGTHS: &[(&str, &str)] = &[
         "library/pad_table.rs PadTableReport.envelope_moved_to",
         COMPUTED,
     ),
+    (
+        "model/stackup.rs Dielectric.df",
+        "a dissipation factor (loss tangent)",
+    ),
     ("model/stackup.rs Dielectric.dk", "a relative permittivity"),
     (
         "model/stackup.rs DielectricSheet.dk",
         "a relative permittivity",
     ),
+    (
+        "library/component.rs ThermalSpec.r_theta_ja_c_per_w",
+        "a thermal resistance (°C/W), not a length",
+    ),
+    (
+        "library/component.rs ThermalSpec.r_theta_jb_c_per_w",
+        "a thermal resistance (°C/W), not a length",
+    ),
+    (
+        "library/component.rs ThermalSpec.r_theta_jc_c_per_w",
+        "a thermal resistance (°C/W), not a length",
+    ),
+    (
+        "library/component.rs ThermalSpec.tj_max_c",
+        "a maximum junction temperature (°C), not a length",
+    ),
+    (
+        "rules.rs HdiRules.via_max_aspect_ratio",
+        "a dimensionless depth-to-drill aspect ratio, not a length",
+    ),
+    (
+        "rules.rs HoleRules.aspect_ratio_max",
+        "a dimensionless board-thickness-to-drill aspect ratio, not a length",
+    ),
+    (
+        "rules.rs PairRules.gap_tolerance_share",
+        "a dimensionless fraction of the pair gap, not a length",
+    ),
+    (
+        "rules.rs RuleValue::Fraction.0",
+        "a dimensionless fraction in [0, 1], not a length",
+    ),
+    (
+        "rules.rs RuleValue::Ratio.0",
+        "a dimensionless ratio, not a length",
+    ),
+    (
+        "rules.rs SilkscreenRules.text_stroke_share",
+        "a dimensionless ratio (stroke width as a share of text height), not a length",
+    ),
+    (
+        "rules/current.rs CurrentPoint.amperes",
+        "an electrical current in amperes, not a length",
+    ),
+    (
+        "rules/current.rs CurrentPoint.rise_c",
+        "a temperature rise in °C, not a length",
+    ),
+    (
+        "rules/current.rs CurrentRule.rise_c",
+        "an allowed temperature rise in °C, not a length",
+    ),
+    ("rules/netclass.rs NetClassRow.clearance", COMPUTED),
+    ("rules/netclass.rs NetClassRow.fill_clearance", COMPUTED),
+    ("rules/netclass.rs NetClassRow.track_width", COMPUTED),
+    ("rules/netclass.rs NetClassRow.track_width_min", COMPUTED),
+    ("rules/netclass.rs NetClassRow.via", COMPUTED),
+    (
+        "rules/signal.rs SignalRules.diff_impedance",
+        "a differential impedance target in ohms, not a length",
+    ),
+    (
+        "rules/signal.rs SignalRules.impedance",
+        "a single-ended impedance target in ohms, not a length",
+    ),
+    (
+        "rules/signal.rs SignalRules.impedance_tolerance",
+        "an impedance tolerance in percent, not a length",
+    ),
+    (
+        "rules/signal/suggestions.rs PairCatalogEntry.single_ended_ohms",
+        "a single-ended characteristic impedance target in ohms, not a length",
+    ),
+    (
+        "rules/signal/suggestions.rs PairTarget.ohms",
+        "a differential impedance target in ohms, not a length",
+    ),
+    (
+        "rules/signal/suggestions.rs PairTarget.tolerance_pct",
+        "an impedance tolerance in percent, not a length",
+    ),
 ];
 
-/// Serialized f64 length and rotation fields left for the units
-/// migration, by the slice that converts them (to `Nm`, `PointNm`, `Angle`
-/// or, for values that feed expressions, an exact decimal). Only shrinks.
-const ALLOWED: &[(&str, Slice)] = &[
-    // Shipped stackup presets (library/stackups), mm and µm until U3.
-    ("model/stackup.rs GlassStep.from_mm", Slice::U3),
-    ("model/stackup.rs PresetDielectric.thickness_mm", Slice::U3),
-    ("model/stackup.rs StackupPresets.copper_um", Slice::U3),
-    ("model/stackup.rs StackupPresets.board_mm", Slice::U3),
-    (
-        "model/stackup.rs StackupPresets.board_mm_per_layer_above",
-        Slice::U3,
-    ),
-    (
-        "model/stackup.rs StackupPresets.mask_laminate_um",
-        Slice::U3,
-    ),
-    ("model/stackup.rs StackupPresets.mask_um", Slice::U3),
-    ("model/stackup.rs StackupPresets.prepreg_mm", Slice::U3),
-    (
-        "model/stackup.rs StackupPresets.prepreg_mm_above",
-        Slice::U3,
-    ),
-    // Shipped symbol drawings (library/standards/symbols), mm until U2.
-    ("library/symbol_style.rs DrawOp::Arrow.from", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Arrow.tip", Slice::U2),
-    ("library/symbol_style.rs DrawOp::ArrowHead.from", Slice::U2),
-    ("library/symbol_style.rs DrawOp::ArrowHead.tip", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Contact.center", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Labels.bottom", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Labels.top", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Line.a", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Line.b", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Pin.at", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Pin.length", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Plate.a", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Plate.b", Slice::U2),
-    ("library/symbol_style.rs DrawOp::RailLabels.y", Slice::U2),
-    ("library/symbol_style.rs DrawOp::Shape.width", Slice::U2),
-    ("library/symbol_style.rs DrawOp::SideLabels.at", Slice::U2),
-    ("library/symbol_style.rs DrawOp::TwoPins.left", Slice::U2),
-    ("library/symbol_style.rs DrawOp::TwoPins.right", Slice::U2),
-    ("library/symbol_style.rs SymbolStyle.arrow_mm", Slice::U2),
-    (
-        "library/symbol_style.rs SymbolStyle.arrow_stroke_mm",
-        Slice::U2,
-    ),
-    (
-        "library/symbol_style.rs SymbolStyle.contact_radius_mm",
-        Slice::U2,
-    ),
-    (
-        "library/symbol_style.rs SymbolStyle.label_gap_mm",
-        Slice::U2,
-    ),
-    (
-        "library/symbol_style.rs SymbolStyle.plate_stroke_mm",
-        Slice::U2,
-    ),
-    (
-        "library/symbol_style.rs SymbolStyle.rail_designator_mm",
-        Slice::U2,
-    ),
-    (
-        "library/symbol_style.rs SymbolStyle.side_label_gap_mm",
-        Slice::U2,
-    ),
-    ("library/footprint.rs Outline.start", Slice::U3),
-    ("library/footprint.rs Segment::Arc.bulge", Slice::U3),
-    ("library/footprint.rs Segment::Arc.to", Slice::U3),
-    ("library/footprint.rs Segment::Line.to", Slice::U3),
-    ("model.rs Placement.position", Slice::U3),
-    ("model.rs Placement.rotation_deg", Slice::U3),
-    ("model.rs Project.board_size", Slice::U3),
-    ("model.rs TextPlacement.offset", Slice::U3),
-    ("model.rs Track.end", Slice::U3),
-    ("model.rs Track.start", Slice::U3),
-    ("model.rs Track.width", Slice::U3),
-    ("model/board.rs BoardSketch.outline_fit", Slice::U3),
-    ("model/board.rs ShapeFault.at", Slice::U3),
-    ("model/board.rs SolvedEdge.a", Slice::U3),
-    ("model/board.rs SolvedEdge.b", Slice::U3),
-    ("model/board.rs SolvedEdge.bulge", Slice::U3),
-    ("model/board.rs SolvedMountingHole.at", Slice::U3),
-    ("model/board.rs SolvedMountingHole.drill", Slice::U3),
-    ("model/board.rs SolvedMountingHole.pad_diameter", Slice::U3),
-    ("model/dimension.rs FeatureGeometry::Arc.a", Slice::U3),
-    ("model/dimension.rs FeatureGeometry::Arc.b", Slice::U3),
-    ("model/dimension.rs FeatureGeometry::Arc.bulge", Slice::U3),
-    (
-        "model/dimension.rs FeatureGeometry::Circle.center",
-        Slice::U3,
-    ),
-    (
-        "model/dimension.rs FeatureGeometry::Circle.radius",
-        Slice::U3,
-    ),
-    ("model/dimension.rs FeatureGeometry::Line.a", Slice::U3),
-    ("model/dimension.rs FeatureGeometry::Line.b", Slice::U3),
-    ("model/dimension.rs FeatureGeometry::Point.at", Slice::U3),
-    ("model/dimension.rs ModelEdgeRef.pick", Slice::U3),
-    ("model/dimension.rs ModelFaceRef.pick", Slice::U3),
-    ("model/dimension.rs PartRelation::PointAlong.at", Slice::U3),
-    ("model/fill.rs FillSettings.clearance", Slice::U3),
-    ("model/fill.rs FillSettings.width_min", Slice::U3),
-    ("model/fill.rs FilledRegion.holes", Slice::U3),
-    ("model/fill.rs FilledRegion.outer", Slice::U3),
-    ("model/fill.rs Hatch.angle_deg", Slice::U3),
-    ("model/fill.rs Hatch.gap", Slice::U3),
-    ("model/fill.rs Hatch.width", Slice::U3),
-    ("model/fill.rs IslandRemoval::BelowArea.0", Slice::U3),
-    ("model/stackup.rs CopperFoil.thickness_um", Slice::U3),
-    ("model/stackup.rs Dielectric.thickness_mm", Slice::U3),
-    ("model/stackup.rs Stackup.mask_um", Slice::U3),
-    ("model/via.rs Via.diameter", Slice::U3),
-    ("model/via.rs Via.drill", Slice::U3),
-    ("model/via.rs Via.position", Slice::U3),
-];
+/// Serialized f64 length and rotation fields left for the units migration.
+/// Emptied in v0.2: zero remaining f64 length fields.
+const ALLOWED: &[&str] = &[];
 
 #[cfg(test)]
 mod tests {

@@ -990,7 +990,7 @@ fn build_esp32_floorplan_fixture(src: &Path, dst: &Path) -> Result<()> {
     let _guard = context.enter();
     let mut engine = Engine::placeholder();
     engine.replace_document(sparksmith_io::read_project(src)?)?;
-    let [bw, bh] = engine.project().board_size;
+    let [bw, bh] = engine.project().board_size.to_mm_f64();
 
     // Only seed floorplan zones if the board doesn't already carry them.
     if engine

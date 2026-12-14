@@ -1087,12 +1087,14 @@ fn locate_objects(project: &Project, pads: &[WorldPad], objects: &[ObjectRef]) -
         match *obj {
             ObjectRef::Track { id } => {
                 if let Some(t) = project.tracks.iter().find(|t| t.id == id) {
-                    return Some([0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])]);
+                    let s = t.start_mm();
+                    let e = t.end_mm();
+                    return Some([0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])]);
                 }
             }
             ObjectRef::Via { id } => {
                 if let Some(v) = project.vias.iter().find(|v| v.id == id) {
-                    return Some(v.position);
+                    return Some(v.position_mm());
                 }
             }
             ObjectRef::Pad { instance, pad } => {
@@ -1102,7 +1104,7 @@ fn locate_objects(project: &Project, pads: &[WorldPad], objects: &[ObjectRef]) -
             }
             ObjectRef::Instance { id } => {
                 if let Some(pl) = project.placements.iter().find(|pl| pl.instance == id) {
-                    return Some(pl.position);
+                    return Some(pl.position.to_mm_f64());
                 }
             }
             _ => {}
@@ -1161,17 +1163,19 @@ fn compute_plane_signal_cuts(project: &Project, plane_fills: &[PlaneFillInfo]) -
         if !matches!(t.layer, CopperLayer::Inner(_)) {
             continue;
         }
-        let mid = [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])];
+        let s = t.start_mm();
+        let e = t.end_mm();
+        let mid = [0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])];
         let cuts_foreign_plane = inner_planes.iter().any(|pf| {
             pf.layer == t.layer
                 && pf.net != t.net
                 && (polygon_contains(&pf.ring, mid)
-                    || polygon_contains(&pf.ring, t.start)
-                    || polygon_contains(&pf.ring, t.end))
+                    || polygon_contains(&pf.ring, s)
+                    || polygon_contains(&pf.ring, e))
         });
         if cuts_foreign_plane {
             cut_segments += 1;
-            cut_mm += seg_len(t.start, t.end);
+            cut_mm += seg_len(s, e);
         }
     }
     (cut_segments, cut_mm)
@@ -1227,18 +1231,21 @@ fn compute_plane_short_stitch_pct(
             .iter()
             .copied()
             .filter(|v| {
+                let pos = v.position_mm();
                 net_fills
                     .iter()
-                    .any(|pf| v.on(pf.layer, layers) && polygon_contains(&pf.ring, v.position))
+                    .any(|pf| v.on(pf.layer, layers) && polygon_contains(&pf.ring, pos))
             })
             .collect();
 
         // Build adjacency on quantized endpoints per layer for this net.
         let mut adj: LayerAdj = BTreeMap::new();
         for t in net_tracks {
-            let a = snap_pt(t.start);
-            let b = snap_pt(t.end);
-            let l = seg_len(t.start, t.end);
+            let s = t.start_mm();
+            let e = t.end_mm();
+            let a = snap_pt(s);
+            let b = snap_pt(e);
+            let l = seg_len(s, e);
             adj.entry((t.layer, a)).or_default().push((b, l));
             adj.entry((t.layer, b)).or_default().push((a, l));
         }
@@ -1260,7 +1267,7 @@ fn compute_plane_short_stitch_pct(
             let pad_tol = (0.5 * pad.size[0].max(pad.size[1]) + 0.35).max(0.5);
             let immediate_via = plane_vias
                 .iter()
-                .any(|v| seg_len(v.position, pad.position) <= pad_tol);
+                .any(|v| seg_len(v.position_mm(), pad.position) <= pad_tol);
             if immediate_via {
                 short_stitched += 1;
                 continue;
@@ -1274,13 +1281,15 @@ fn compute_plane_short_stitch_pct(
                 if t.layer != pad_layer {
                     continue;
                 }
-                let ds = seg_len(t.start, pad.position);
+                let s = t.start_mm();
+                let e = t.end_mm();
+                let ds = seg_len(s, pad.position);
                 if ds <= pad_tol {
-                    seeds.push((snap_pt(t.start), 0.0));
+                    seeds.push((snap_pt(s), 0.0));
                 }
-                let de = seg_len(t.end, pad.position);
+                let de = seg_len(e, pad.position);
                 if de <= pad_tol {
-                    seeds.push((snap_pt(t.end), 0.0));
+                    seeds.push((snap_pt(e), 0.0));
                 }
             }
             if reachable_plane_within(
@@ -1329,7 +1338,7 @@ fn reachable_plane_within(
         // Check if this vertex reaches a plane via or a same-layer fill.
         if plane_vias
             .iter()
-            .any(|v| seg_len(v.position, world) <= (0.5 * v.diameter).max(0.25))
+            .any(|v| seg_len(v.position_mm(), world) <= (0.5 * v.diameter_mm()).max(0.25))
         {
             return true;
         }
@@ -1384,8 +1393,10 @@ fn compute_track_geometry_metrics(
     let mut non_45_segments = 0usize;
 
     for t in &project.tracks {
-        let dx = t.end[0] - t.start[0];
-        let dy = t.end[1] - t.start[1];
+        let s = t.start_mm();
+        let e = t.end_mm();
+        let dx = e[0] - s[0];
+        let dy = e[1] - s[1];
         let len = dx.hypot(dy);
         if len < 1e-6 {
             continue;
@@ -1393,16 +1404,16 @@ fn compute_track_geometry_metrics(
         let ux = dx / len;
         let uy = dy / len;
         vertex_dirs
-            .entry((t.net, t.layer, snap_pt(t.start)))
+            .entry((t.net, t.layer, snap_pt(s)))
             .or_default()
             .push([ux, uy]);
         vertex_dirs
-            .entry((t.net, t.layer, snap_pt(t.end)))
+            .entry((t.net, t.layer, snap_pt(e)))
             .or_default()
             .push([-ux, -uy]);
 
-        let start_at_pad = is_pad_entry(t.net, t.layer, t.start);
-        let end_at_pad = is_pad_entry(t.net, t.layer, t.end);
+        let start_at_pad = is_pad_entry(t.net, t.layer, s);
+        let end_at_pad = is_pad_entry(t.net, t.layer, e);
 
         // Micro-jog: segment < 0.8 mm that is NOT a pad-entry stub.
         if len < 0.8 && !start_at_pad && !end_at_pad {
@@ -1509,12 +1520,13 @@ fn compute_unnecessary_via_pairs(
         let mut via_active_layers: Vec<BTreeSet<CopperLayer>> =
             vec![BTreeSet::new(); net_vias.len()];
         for (vi, v) in net_vias.iter().enumerate() {
-            let vtol = (0.5 * v.diameter + 0.05).max(0.2);
+            let vpos = v.position_mm();
+            let vtol = (0.5 * v.diameter_mm() + 0.05).max(0.2);
             for t in net_tracks {
                 if !v.on(t.layer, layers) {
                     continue;
                 }
-                if seg_len(t.start, v.position) <= vtol || seg_len(t.end, v.position) <= vtol {
+                if seg_len(t.start_mm(), vpos) <= vtol || seg_len(t.end_mm(), vpos) <= vtol {
                     via_active_layers[vi].insert(t.layer);
                 }
             }
@@ -1537,11 +1549,14 @@ fn compute_unnecessary_via_pairs(
             // Build undirected adjacency among snapped points on `alt_layer`.
             let mut adj: TrackAdj = BTreeMap::new();
             for t in &layer_tracks {
-                let a = snap_pt(t.start);
-                let b = snap_pt(t.end);
-                let l = seg_len(t.start, t.end);
-                adj.entry(a).or_default().push((b, l, t.width));
-                adj.entry(b).or_default().push((a, l, t.width));
+                let s = t.start_mm();
+                let e = t.end_mm();
+                let a = snap_pt(s);
+                let b = snap_pt(e);
+                let l = seg_len(s, e);
+                let w = t.width_mm();
+                adj.entry(a).or_default().push((b, l, w));
+                adj.entry(b).or_default().push((a, l, w));
             }
 
             // Map each via touching `alt_layer` to its nearest snapped node.
@@ -1550,10 +1565,11 @@ fn compute_unnecessary_via_pairs(
                 if !via_active_layers[vi].contains(&alt_layer) {
                     continue;
                 }
-                let vtol = (0.5 * v.diameter + 0.05).max(0.2);
+                let vpos = v.position_mm();
+                let vtol = (0.5 * v.diameter_mm() + 0.05).max(0.2);
                 if let Some((&node, _)) = adj
                     .keys()
-                    .map(|k| (k, seg_len(unsnap_pt(*k), v.position)))
+                    .map(|k| (k, seg_len(unsnap_pt(*k), vpos)))
                     .filter(|(_, d)| *d <= vtol)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                 {
@@ -1630,8 +1646,8 @@ fn compute_unnecessary_via_pairs(
                     continue;
                 };
 
-                let p1 = net_vias[v1].position;
-                let p2 = net_vias[v2].position;
+                let p1 = net_vias[v1].position_mm();
+                let p2 = net_vias[v2].position_mm();
                 let clear_on_main =
                     !chord_blocked_on_layer(project, pads, net, main_layer, p1, p2, max_w + 0.15);
                 if clear_on_main || comp_len <= 2.0 {
@@ -1663,15 +1679,17 @@ fn chord_blocked_on_layer(
         if t.net == net || t.layer != layer {
             continue;
         }
-        if t.start[0].max(t.end[0]) < min_x
-            || t.start[0].min(t.end[0]) > max_x
-            || t.start[1].max(t.end[1]) < min_y
-            || t.start[1].min(t.end[1]) > max_y
+        let s = t.start_mm();
+        let e = t.end_mm();
+        if s[0].max(e[0]) < min_x
+            || s[0].min(e[0]) > max_x
+            || s[1].max(e[1]) < min_y
+            || s[1].min(e[1]) > max_y
         {
             continue;
         }
-        let d = seg_to_seg_dist(a, b, t.start, t.end);
-        if d < margin + 0.5 * t.width {
+        let d = seg_to_seg_dist(a, b, s, e);
+        if d < margin + 0.5 * t.width_mm() {
             return true;
         }
     }
@@ -1703,7 +1721,7 @@ fn compute_detour_metrics(
     let mut track_len_by_net: BTreeMap<Id, f64> = BTreeMap::new();
     let mut track_cnt_by_net: BTreeMap<Id, usize> = BTreeMap::new();
     for t in &project.tracks {
-        *track_len_by_net.entry(t.net).or_default() += seg_len(t.start, t.end);
+        *track_len_by_net.entry(t.net).or_default() += seg_len(t.start_mm(), t.end_mm());
         *track_cnt_by_net.entry(t.net).or_default() += 1;
     }
     let mut via_cnt_by_net: BTreeMap<Id, usize> = BTreeMap::new();
@@ -2127,8 +2145,9 @@ fn build_som_annotation(project: &Project, eval: &EvaluatedBoard) -> SomAnnotati
         }
         let net_tracks = tracks_by_net.get(&v.net).map(Vec::as_slice).unwrap_or(&[]);
         let (from_l, to_l) = som_via_incident_layers(v, net_tracks, &layers);
+        let vpos = v.position_mm();
         let stitched =
-            match check_via_return_stitching(project, &ref_index, v.position, from_l, to_l, 2.0) {
+            match check_via_return_stitching(project, &ref_index, vpos, from_l, to_l, 2.0) {
                 ViaReturnStatus::Unstitched { .. } => false,
                 ViaReturnStatus::SameReference | ViaReturnStatus::Stitched => true,
             };
@@ -2143,7 +2162,7 @@ fn build_som_annotation(project: &Project, eval: &EvaluatedBoard) -> SomAnnotati
             via_id: v.id,
             net_id: v.net,
             net_name: net_name_of(v.net),
-            pos_mm: v.position,
+            pos_mm: vpos,
             from_layer: from_l,
             to_layer: to_l,
             stitched,
@@ -2183,7 +2202,10 @@ fn build_som_annotation(project: &Project, eval: &EvaluatedBoard) -> SomAnnotati
             eval.diff_pair_net_ids.contains(&net_id) || sc == SignalClass::HighSpeedDiff;
         let is_critical = sc.is_critical() || is_diff_pair;
 
-        let routed_mm: f64 = net_tracks.iter().map(|t| seg_len(t.start, t.end)).sum();
+        let routed_mm: f64 = net_tracks
+            .iter()
+            .map(|t| seg_len(t.start_mm(), t.end_mm()))
+            .sum();
         let mst_mm = manhattan_mst_length(net_pads);
         let detour_ratio = if routed_mm > 1e-6 && mst_mm >= 0.5 {
             routed_mm / mst_mm
@@ -2197,7 +2219,7 @@ fn build_som_annotation(project: &Project, eval: &EvaluatedBoard) -> SomAnnotati
         let mut ref_gap_mm = 0.0_f64;
         for t in net_tracks {
             if let ReturnPathStatus::Gap { uncovered_mm, .. } =
-                ref_index.check_segment(t.layer, t.start, t.end, 0.35, 0.35, 0.60)
+                ref_index.check_segment(t.layer, t.start_mm(), t.end_mm(), 0.35, 0.35, 0.60)
             {
                 ref_gap_mm += uncovered_mm;
             }
@@ -2306,10 +2328,11 @@ fn som_via_incident_layers(
     net_tracks: &[&Track],
     stack: &[CopperLayer],
 ) -> (CopperLayer, CopperLayer) {
-    let reach = via.diameter * 0.5 + 0.15;
+    let vpos = via.position_mm();
+    let reach = via.diameter_mm() * 0.5 + 0.15;
     let mut found: Vec<CopperLayer> = Vec::new();
     for t in net_tracks {
-        if (seg_len(via.position, t.start) <= reach || seg_len(via.position, t.end) <= reach)
+        if (seg_len(vpos, t.start_mm()) <= reach || seg_len(vpos, t.end_mm()) <= reach)
             && !found.contains(&t.layer)
         {
             found.push(t.layer);
@@ -2335,22 +2358,25 @@ fn som_via_incident_layers(
 
 fn som_net_midpoint(tracks: &[&Track], pads: &[&WorldPad]) -> Point {
     if !tracks.is_empty() {
-        let total: f64 = tracks.iter().map(|t| seg_len(t.start, t.end)).sum();
+        let total: f64 = tracks
+            .iter()
+            .map(|t| seg_len(t.start_mm(), t.end_mm()))
+            .sum();
         let half = 0.5 * total;
         let mut acc = 0.0_f64;
         for t in tracks {
-            let l = seg_len(t.start, t.end);
+            let s = t.start_mm();
+            let e = t.end_mm();
+            let l = seg_len(s, e);
             if acc + l >= half && l > 1e-9 {
                 let frac = ((half - acc) / l).clamp(0.0, 1.0);
-                return [
-                    t.start[0] + (t.end[0] - t.start[0]) * frac,
-                    t.start[1] + (t.end[1] - t.start[1]) * frac,
-                ];
+                return [s[0] + (e[0] - s[0]) * frac, s[1] + (e[1] - s[1]) * frac];
             }
             acc += l;
         }
-        let t = tracks[0];
-        return [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])];
+        let s = tracks[0].start_mm();
+        let e = tracks[0].end_mm();
+        return [0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])];
     }
     if !pads.is_empty() {
         let mut sx = 0.0;
@@ -2468,7 +2494,7 @@ pub fn render_spotlight_nets(
     target_vias.sort_by_key(|v| v.id);
     let mut placed_pills = Vec::new();
     for (idx, v) in target_vias.iter().enumerate() {
-        let (vx, vy) = vp.pt(v.position);
+        let (vx, vy) = vp.pt(v.position_mm());
         let border = Color::from_rgba8(80, 235, 255, 255);
         stroke_circle(&mut body, vx, vy, 7.0, border, 2.0);
         draw_som_pill_skia(
@@ -2495,7 +2521,7 @@ pub fn render_spotlight_nets(
         .tracks
         .iter()
         .filter(|t| target_ids.contains(&t.net))
-        .map(|t| seg_len(t.start, t.end))
+        .map(|t| seg_len(t.start_mm(), t.end_mm()))
         .sum();
     let header = format!(
         "SPOTLIGHT: {} | {:.1}MM | {} VIAS | TOP=RED BOT=BLUE IN1=YELLOW IN2=GREEN",
@@ -2911,8 +2937,8 @@ fn render_panel(
             }
             // Ring every single via prominently so via-spam jumps out immediately!
             for v in &project.vias {
-                let (vx, vy) = vp.pt(v.position);
-                let r_pad = vp.px(0.5 * v.diameter).max(2.5);
+                let (vx, vy) = vp.pt(v.position_mm());
+                let r_pad = vp.px(0.5 * v.diameter_mm()).max(2.5);
                 let r_ring = (r_pad + 4.5).max(6.5);
                 fill_circle(
                     &mut pix,
@@ -2929,7 +2955,7 @@ fn render_panel(
                     Color::from_rgba8(255, 70, 210, 235),
                     1.8,
                 );
-                let r_drill = vp.px(0.5 * v.drill).max(1.4);
+                let r_drill = vp.px(0.5 * v.drill_mm()).max(1.4);
                 fill_circle(
                     &mut pix,
                     vx,
@@ -3251,7 +3277,9 @@ fn draw_fills_on_layer(
         }
         if let Some(ref computed) = fill.computed {
             for region in &computed.regions {
-                fill_polygon_with_holes(pix, vp, &region.outer, &region.holes, col);
+                let outer = region.outer_mm();
+                let holes = region.holes_mm();
+                fill_polygon_with_holes(pix, vp, &outer, &holes, col);
             }
         } else {
             // Uncomputed fill fallback: draw outline very softly.
@@ -3302,14 +3330,14 @@ fn draw_copper_on_layer(
         if t.layer != layer {
             continue;
         }
-        let (x0, y0) = vp.pt(t.start);
-        let (x1, y1) = vp.pt(t.end);
+        let (x0, y0) = vp.pt(t.start_mm());
+        let (x1, y1) = vp.pt(t.end_mm());
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
         pb.line_to(x1, y1);
         if let Some(path) = pb.finish() {
             let stroke = Stroke {
-                width: vp.px(t.width).max(1.2),
+                width: vp.px(t.width_mm()).max(1.2),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -3329,8 +3357,8 @@ fn draw_copper_on_layer(
         if !v.on(layer, &layers) {
             continue;
         }
-        let (vx, vy) = vp.pt(v.position);
-        let rad = vp.px(0.5 * v.diameter).max(1.6);
+        let (vx, vy) = vp.pt(v.position_mm());
+        let rad = vp.px(0.5 * v.diameter_mm()).max(1.6);
         fill_circle(pix, vx, vy, rad, via_col);
     }
 }
@@ -3352,14 +3380,15 @@ fn draw_highlighted_net(
         if t.net != net_id {
             continue;
         }
-        let (x0, y0) = vp.pt(t.start);
-        let (x1, y1) = vp.pt(t.end);
+        let (x0, y0) = vp.pt(t.start_mm());
+        let (x1, y1) = vp.pt(t.end_mm());
+        let width_px = vp.px(t.width_mm());
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
         pb.line_to(x1, y1);
         if let Some(path) = pb.finish() {
             let stroke = Stroke {
-                width: (vp.px(t.width) + 3.0).max(3.6),
+                width: (width_px + 3.0).max(3.6),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -3376,7 +3405,7 @@ fn draw_highlighted_net(
         pb2.line_to(x1, y1);
         if let Some(path2) = pb2.finish() {
             let stroke2 = Stroke {
-                width: vp.px(t.width).max(1.5),
+                width: width_px.max(1.5),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -3399,8 +3428,8 @@ fn draw_highlighted_net(
         if v.net != net_id {
             continue;
         }
-        let (vx, vy) = vp.pt(v.position);
-        let rad = (vp.px(0.5 * v.diameter) + 3.5).max(5.5);
+        let (vx, vy) = vp.pt(v.position_mm());
+        let rad = (vp.px(0.5 * v.diameter_mm()) + 3.5).max(5.5);
         stroke_circle(pix, vx, vy, rad, halo, 2.2);
     }
 }
@@ -3450,8 +3479,8 @@ fn draw_silkscreen(pix: &mut Pixmap, vp: &Viewport, graphics: &[PlacedGraphic], 
 fn draw_drills(pix: &mut Pixmap, vp: &Viewport, project: &Project, pads: &[PlacedPad]) {
     let drill_col = Color::from_rgba8(242, 242, 242, 255);
     for v in &project.vias {
-        let (vx, vy) = vp.pt(v.position);
-        let rad = vp.px(0.5 * v.drill).max(1.0);
+        let (vx, vy) = vp.pt(v.position_mm());
+        let rad = vp.px(0.5 * v.drill_mm()).max(1.0);
         fill_circle(pix, vx, vy, rad, drill_col);
     }
     for p in pads {
@@ -3463,8 +3492,8 @@ fn draw_drills(pix: &mut Pixmap, vp: &Viewport, project: &Project, pads: &[Place
         }
     }
     for mh in &project.board().holes {
-        let (hx, hy) = vp.pt(mh.at);
-        let rad = vp.px(0.5 * mh.drill).max(1.5);
+        let (hx, hy) = vp.pt(mh.at_mm());
+        let rad = vp.px(0.5 * mh.drill_mm()).max(1.5);
         fill_circle(pix, hx, hy, rad, drill_col);
     }
 }
@@ -3478,13 +3507,13 @@ fn choose_zoom1(
         let mut pts = Vec::new();
         for t in &project.tracks {
             if t.net == net_id {
-                pts.push(t.start);
-                pts.push(t.end);
+                pts.push(t.start_mm());
+                pts.push(t.end_mm());
             }
         }
         for v in &project.vias {
             if v.net == net_id {
-                pts.push(v.position);
+                pts.push(v.position_mm());
             }
         }
         if let Some(b) = bounds_of_points(&pts) {
@@ -3548,8 +3577,8 @@ fn choose_zoom2(
         let mut pts = Vec::new();
         for t in &project.tracks {
             if eval.diff_pair_net_ids.contains(&t.net) {
-                pts.push(t.start);
-                pts.push(t.end);
+                pts.push(t.start_mm());
+                pts.push(t.end_mm());
             }
         }
         if let Some(b) = bounds_of_points(&pts) {
@@ -3634,15 +3663,14 @@ fn densest_third_bounds(project: &Project, full: Bounds) -> Bounds {
         cells[gy][gx] = cells[gy][gx].saturating_add(w);
     };
     for t in &project.tracks {
-        bump(t.start, 1);
-        bump(t.end, 1);
-        bump(
-            [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])],
-            1,
-        );
+        let s = t.start_mm();
+        let e = t.end_mm();
+        bump(s, 1);
+        bump(e, 1);
+        bump([0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])], 1);
     }
     for v in &project.vias {
-        bump(v.position, 3);
+        bump(v.position_mm(), 3);
     }
     let win = GRID / 3;
     let mut best = (0usize, 0usize, 0u32);
@@ -4553,12 +4581,10 @@ fn print_comparison(c: &ComparisonReport) {
 
 fn board_outer_bounds(project: &Project) -> Bounds {
     let ring = project.board().outer.flatten(0.25);
+    let [bw, bh] = project.board_size.to_mm_f64();
     bounds_of_points(&ring).unwrap_or(Bounds {
         min: [0.0, 0.0],
-        max: [
-            project.board_size[0].max(1.0),
-            project.board_size[1].max(1.0),
-        ],
+        max: [bw.max(1.0), bh.max(1.0)],
     })
 }
 
@@ -4651,7 +4677,16 @@ mod tests {
     use sparksmith_core::layout::autoroute::synth::{
         DifficultyGrade, StackupKind, SynthBoardConfig, generate_synth_board,
     };
-    use sparksmith_core::model::{Track, Via, ViaFill, ViaSpan};
+    use sparksmith_core::model::{Track, Via, ViaFill, ViaSpan, ViaTenting};
+    use sparksmith_core::units::{Nm, PointNm};
+
+    fn pt_nm(p: Point) -> Result<PointNm> {
+        Ok(PointNm::from_mm_f64_rounded(p)?)
+    }
+
+    fn nm_mm(mm: f64) -> Result<Nm> {
+        Ok(Nm::from_mm_f64_rounded(mm)?)
+    }
 
     fn make_base_board(stackup: StackupKind) -> Result<Project> {
         let mut p = generate_synth_board(SynthBoardConfig {
@@ -4712,47 +4747,51 @@ mod tests {
             start: Point,
             end: Point,
             layer: CopperLayer,
-        ) {
+        ) -> Result<()> {
             let id = project.next_id;
             project.next_id += 1;
             project.tracks.push(Track {
                 id,
                 net,
-                start,
-                end,
-                width: 0.2,
+                start: pt_nm(start)?,
+                end: pt_nm(end)?,
+                width_nm: nm_mm(0.2)?,
                 layer,
+                teardrop: None,
                 locked: false,
             });
+            Ok(())
         }
-        fn push_via(project: &mut Project, net: Id, pos: Point) {
+        fn push_via(project: &mut Project, net: Id, pos: Point) -> Result<()> {
             let id = project.next_id;
             project.next_id += 1;
             project.vias.push(Via {
                 id,
                 net,
-                position: pos,
-                drill: 0.3,
-                diameter: 0.6,
+                position: pt_nm(pos)?,
+                drill_nm: nm_mm(0.3)?,
+                diameter_nm: nm_mm(0.6)?,
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: ViaFill::default(),
+                backdrill: None,
                 locked: false,
             });
+            Ok(())
         }
 
-        push_track(&mut project, sig_net, a, mid1, CopperLayer::Top);
-        push_track(&mut project, sig_net, mid1, mid2, CopperLayer::Top);
-        push_track(&mut project, sig_net, mid2, mid3, CopperLayer::Top);
+        push_track(&mut project, sig_net, a, mid1, CopperLayer::Top)?;
+        push_track(&mut project, sig_net, mid1, mid2, CopperLayer::Top)?;
+        push_track(&mut project, sig_net, mid2, mid3, CopperLayer::Top)?;
 
         // Add an unnecessary via-down -> 1.5 mm bottom hop -> via-up pair in open space.
         let v1 = [mid3[0], mid3[1] + 2.0];
         let v2 = [v1[0] + 1.5, v1[1]];
-        push_track(&mut project, sig_net, mid3, v1, CopperLayer::Top);
-        push_via(&mut project, sig_net, v1);
-        push_track(&mut project, sig_net, v1, v2, CopperLayer::Bottom);
-        push_via(&mut project, sig_net, v2);
-        push_track(&mut project, sig_net, v2, b, CopperLayer::Top);
+        push_track(&mut project, sig_net, mid3, v1, CopperLayer::Top)?;
+        push_via(&mut project, sig_net, v1)?;
+        push_track(&mut project, sig_net, v1, v2, CopperLayer::Bottom)?;
+        push_via(&mut project, sig_net, v2)?;
+        push_track(&mut project, sig_net, v2, b, CopperLayer::Top)?;
 
         // Also add a dangling stub hanging off mid1.
         push_track(
@@ -4761,7 +4800,7 @@ mod tests {
             mid1,
             [mid1[0], mid1[1] - 2.5],
             CopperLayer::Top,
-        );
+        )?;
 
         let report = grade_project(&project, "defective-synthetic");
         assert!(report.micro_jog_count >= 1, "expected micro-jog detection");
@@ -4793,10 +4832,11 @@ mod tests {
         project.tracks.push(Track {
             id,
             net: sig_net,
-            start: [10.0, 10.0],
-            end: [25.0, 10.0],
-            width: 0.2,
+            start: pt_nm([10.0, 10.0])?,
+            end: pt_nm([25.0, 10.0])?,
+            width_nm: nm_mm(0.2)?,
             layer: CopperLayer::Inner(1),
+            teardrop: None,
             locked: false,
         });
 
@@ -4866,52 +4906,57 @@ mod tests {
         proj.vias.push(Via {
             id: id0 + 3,
             net: gnd_id,
-            position: [5.0, 38.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm([5.0, 38.0])?,
+            drill_nm: nm_mm(0.3)?,
+            diameter_nm: nm_mm(0.6)?,
             span: sparksmith_core::model::ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         proj.vias.push(Via {
             id: id0 + 4,
             net: pwr_id,
-            position: [58.0, 38.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm([58.0, 38.0])?,
+            drill_nm: nm_mm(0.3)?,
+            diameter_nm: nm_mm(0.6)?,
             span: sparksmith_core::model::ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         proj.tracks.push(Track {
             id: id0,
             net: sig_net,
-            start: [10.0, 10.0],
-            end: [20.0, 10.0],
-            width: 0.2,
+            start: pt_nm([10.0, 10.0])?,
+            end: pt_nm([20.0, 10.0])?,
+            width_nm: nm_mm(0.2)?,
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         proj.tracks.push(Track {
             id: id0 + 1,
             net: sig_net,
-            start: [20.0, 10.0],
-            end: [30.0, 10.0],
-            width: 0.2,
+            start: pt_nm([20.0, 10.0])?,
+            end: pt_nm([30.0, 10.0])?,
+            width_nm: nm_mm(0.2)?,
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
         proj.vias.push(Via {
             id: id0 + 2,
             net: sig_net,
-            position: [20.0, 10.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm([20.0, 10.0])?,
+            drill_nm: nm_mm(0.3)?,
+            diameter_nm: nm_mm(0.6)?,
             span: sparksmith_core::model::ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         recompute_stale_fills(&mut proj);
@@ -5096,7 +5141,7 @@ mod tests {
         // 3. Degenerate zero-area board outline.
         let mut zero_area = make_base_board(StackupKind::TwoLayer)?;
         zero_area.board_shape = sparksmith_core::model::BoardShape::Rectangle;
-        zero_area.board_size = [0.0, 0.0];
+        zero_area.board_size = PointNm::ZERO;
         let rep_area = grade_project(&zero_area, "zero-area");
         assert!(!rep_area.pass);
         assert_eq!(rep_area.board_outline_area_mm2, 0.0);
