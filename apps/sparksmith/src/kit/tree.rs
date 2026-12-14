@@ -447,7 +447,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str) {
     );
     super::icon(ui.painter(), icon_center, t.form_icon_size, icon, 1.0);
     let mut name_right = rect.right() - t.space_12;
-    if !kind.is_empty() {
+    if !kind.is_empty() && !kind.eq_ignore_ascii_case(title.trim()) {
         let galley = ui.painter().layout_no_wrap(
             kind.to_owned(),
             type_face::semibold(t.font_small),
@@ -486,3 +486,37 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str) {
 #[cfg(test)]
 #[path = "tree_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod inspector_header_tests {
+    use super::*;
+    use crate::kit::rows::tests::Harness;
+
+    #[test]
+    fn hides_kind_chip_when_it_equals_the_title() {
+        let mut harness = Harness::new(360.0, 80.0);
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 44.0));
+        let mut draw_board = |ui: &mut Ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                inspector_header(ui, "board", "Board", "Board");
+            });
+        };
+        harness.frame(Vec::new(), &mut draw_board);
+        let painted = harness.frame(Vec::new(), &mut draw_board);
+        let board_labels = painted.iter().filter(|p| p.text == "Board").count();
+        assert_eq!(
+            board_labels, 1,
+            "redundant 'Board' kind chip should be hidden under 'Board' title: {painted:?}"
+        );
+
+        let mut draw_part = |ui: &mut Ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                inspector_header(ui, "component", "R1", "Placement");
+            });
+        };
+        harness.frame(Vec::new(), &mut draw_part);
+        let painted = harness.frame(Vec::new(), &mut draw_part);
+        assert!(painted.iter().any(|p| p.text == "R1"));
+        assert!(painted.iter().any(|p| p.text == "Placement"));
+    }
+}

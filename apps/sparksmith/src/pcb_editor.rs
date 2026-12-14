@@ -5409,7 +5409,7 @@ mod tests {
                 .any(|t| t == "Green · ENIG · White silk")
         );
         assert!(!painted(&output).texts.iter().any(|t| t == "Soldermask"));
-        assert!(click(&mut editor, &engine, &ctx, "Setup…")?.is_none());
+        assert!(click(&mut editor, &engine, &ctx, "Finish")?.is_none());
         assert_eq!(editor.subject(), Subject::Dialog);
         // Open the Soldermask dropdown, choose Blue: nothing is sent yet.
         assert!(click(&mut editor, &engine, &ctx, "Green")?.is_none());
@@ -5476,7 +5476,7 @@ mod tests {
                 .iter()
                 .any(|t| t == "2 layers · 1.6 mm")
         );
-        assert!(click(&mut editor, &engine, &ctx, "Stackup…")?.is_none());
+        assert!(click(&mut editor, &engine, &ctx, "Copper")?.is_none());
         assert_eq!(editor.subject(), Subject::Dialog);
         assert!(click(&mut editor, &engine, &ctx, "2 layers")?.is_none());
         assert!(click(&mut editor, &engine, &ctx, "6 layers")?.is_none());
@@ -5517,7 +5517,7 @@ mod tests {
                 },
             }),
         )?;
-        assert!(click(&mut editor, &engine, &ctx, "Stackup…")?.is_none());
+        assert!(click(&mut editor, &engine, &ctx, "Copper")?.is_none());
         // The ten-layer build is no preset any more.
         assert!(click(&mut editor, &engine, &ctx, "Custom")?.is_none());
         assert!(click(&mut editor, &engine, &ctx, "4 layers")?.is_none());
@@ -5544,7 +5544,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut editor = PcbEditor::default();
-        assert!(click(&mut editor, &engine, &ctx, "Stackup…")?.is_none());
+        assert!(click(&mut editor, &engine, &ctx, "Copper")?.is_none());
         assert!(click(&mut editor, &engine, &ctx, "Choose…")?.is_none());
         // Nothing is taken by looking: OK waits.
         assert!(click(&mut editor, &engine, &ctx, "OK")?.is_none());

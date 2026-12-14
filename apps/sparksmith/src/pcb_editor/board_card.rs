@@ -7,12 +7,13 @@ use crate::kit::{
     dialog::{DialogAction, DialogPanel},
 };
 use crate::refusal::{self, Origin};
-use egui::Ui;
+use egui::{FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
 use sparksmith_core::{
     Engine, Fabrication, MaskColour, MaskFinish, Operation, PadFinish, Project, SilkscreenColour,
     layout::LayoutCommand, schematic::SchematicCommand,
 };
 use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::type_face;
 
 /// The Board setup dialog's state: the fabrication choices being edited,
 /// and the revision its OK was sent at.
@@ -56,9 +57,10 @@ impl BoardSetup {
 }
 
 impl PcbEditor {
-    /// BOARD: size and copper layers, then the finish in one line with
-    /// Setup…, which opens the Board setup dialog, and the fab profile
-    /// with Rules…, which opens the Design rules panel.
+    /// BOARD: project name, size, uniform full-width clickable rows for Copper,
+    /// Finish and Rules (plus any configured optional rows), and a quiet
+    /// `NOT SET YET` strip of `+ Net classes` / `+ Diff pairs` / `+ Variants`
+    /// chips for unset optional sections.
     pub(super) fn board_section(&mut self, ui: &mut Ui, project: &Project) -> Option<Operation> {
         let mut renamed = None;
         let mut setup = false;
@@ -67,6 +69,11 @@ impl PcbEditor {
         let mut rules = false;
         let mut signals = false;
         let mut variants = false;
+        let has_classes = !project.rules.net_classes.is_empty();
+        let has_signals =
+            !project.rules.diff_pairs.is_empty() || !project.rules.length_groups.is_empty();
+        let has_variants = !project.variants.list.is_empty();
+
         kit::section(ui, "pcb-board", "Board", true, None, |ui| {
             renamed = self.project_name_row(ui, project);
             kit::value_row(
@@ -78,55 +85,84 @@ impl PcbEditor {
                     kit::number_text(project.board_size[1])
                 ),
             );
-            kit::row(ui, "Copper", |ui| {
-                stackup = kit::summary_row(
-                    ui,
-                    &super::stackup_panel::stackup_summary(&project.stackup),
-                    Some("Stackup…"),
-                );
-            });
-            kit::row(ui, "Finish", |ui| {
-                setup = kit::summary_row(ui, &finish_summary(&project.fabrication), Some("Setup…"));
-            });
-            kit::row(ui, "Rules", |ui| {
-                rules = kit::summary_row(
-                    ui,
-                    &super::rules_panel::rules_summary(&project.rules),
-                    Some("Rules…"),
-                );
-            });
-            kit::row(ui, "Net classes", |ui| {
+            stackup = board_action_row(
+                ui,
+                "Copper",
+                &super::stackup_panel::stackup_summary(&project.stackup),
+                "Edit copper stackup",
+            );
+            setup = board_action_row(
+                ui,
+                "Finish",
+                &finish_summary(&project.fabrication),
+                "Edit soldermask, pad finish and silkscreen",
+            );
+            rules = board_action_row(
+                ui,
+                "Rules",
+                &super::rules_panel::rules_summary(&project.rules),
+                "Edit design rules",
+            );
+            if has_classes {
                 let count = project.rules.net_classes.len();
                 let summary = match count {
-                    0 => "None".to_owned(),
                     1 => "1 class".to_owned(),
                     n => format!("{n} classes"),
                 };
-                classes = kit::summary_row(ui, &summary, Some("Edit…"));
-            });
-            kit::row(ui, "High speed", |ui| {
-                let rules = &project.rules;
-                let summary = match (rules.diff_pairs.len(), rules.length_groups.len()) {
-                    (0, 0) => "No pairs or groups".to_owned(),
-                    (p, g) => format!(
-                        "{p} pair{} · {g} group{}",
-                        if p == 1 { "" } else { "s" },
-                        if g == 1 { "" } else { "s" }
-                    ),
-                };
-                signals = kit::summary_row(ui, &summary, Some("Edit…"));
-            });
-            kit::row(ui, "Variants", |ui| {
-                let summary = match (project.variants.list.len(), project.variants.active()) {
-                    (0, _) => "Default only".to_owned(),
-                    (n, active) => format!(
-                        "{n} variant{} · {} active",
-                        if n == 1 { "" } else { "s" },
-                        active.map_or("Default", |v| v.name.as_str())
-                    ),
-                };
-                variants = kit::summary_row(ui, &summary, Some("Edit…"));
-            });
+                classes = board_action_row(ui, "Net classes", &summary, "Edit net classes");
+            }
+            if has_signals {
+                let r = &project.rules;
+                let p = r.diff_pairs.len();
+                let g = r.length_groups.len();
+                let summary = format!(
+                    "{p} pair{} · {g} group{}",
+                    if p == 1 { "" } else { "s" },
+                    if g == 1 { "" } else { "s" }
+                );
+                signals = board_action_row(
+                    ui,
+                    "High speed",
+                    &summary,
+                    "Edit differential pairs and length groups",
+                );
+            }
+            if has_variants {
+                let n = project.variants.list.len();
+                let active = project.variants.active();
+                let summary = format!(
+                    "{n} variant{} · {} active",
+                    if n == 1 { "" } else { "s" },
+                    active.map_or("Default", |v| v.name.as_str())
+                );
+                variants = board_action_row(ui, "Variants", &summary, "Edit assembly variants");
+            }
+
+            if !has_classes || !has_signals || !has_variants {
+                let t = Tokens::get();
+                ui.add_space(t.space_6);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("NOT SET YET")
+                            .font(type_face::semibold(t.font_small))
+                            .color(t.form_dim),
+                    )
+                    .selectable(false),
+                );
+                ui.add_space(t.space_2);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(t.space_6, t.space_4);
+                    if !has_classes && board_add_chip(ui, "+ Net classes").clicked() {
+                        classes = true;
+                    }
+                    if !has_signals && board_add_chip(ui, "+ Diff pairs").clicked() {
+                        signals = true;
+                    }
+                    if !has_variants && board_add_chip(ui, "+ Variants").clicked() {
+                        variants = true;
+                    }
+                });
+            }
         });
         if variants {
             self.open_variants();
@@ -421,4 +457,295 @@ fn silkscreen_options() -> [(SilkscreenColour, String); 3] {
         (SilkscreenColour::Yellow, "Yellow"),
     ]
     .map(|(value, label)| (value, label.to_owned()))
+}
+
+/// Uniform full-width clickable Board card row: muted label on left, full value
+/// across the middle without ragged button chrome, and a subtle right-aligned
+/// `Edit` affordance. Clicking anywhere on the row opens its dialog.
+fn board_action_row(ui: &mut Ui, label: &str, value: &str, hover_tip: &str) -> bool {
+    let t = Tokens::get();
+    let width = ui.available_width().max(1.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
+    }
+
+    let label_w = t.form_label_width.min((width * 0.36).max(48.0));
+    let label_galley = kit::text::one_line(
+        ui,
+        label,
+        FontId::proportional(t.font_label),
+        t.form_dim,
+        label_w,
+    );
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - label_galley.size().y * 0.5),
+        label_galley,
+        t.form_dim,
+    );
+
+    let edit_ink = if hovered { t.form_primary } else { t.accent };
+    let edit_galley =
+        ui.painter()
+            .layout_no_wrap("Edit".to_owned(), type_face::medium(t.font_small), edit_ink);
+    let edit_x = (rect.right() - t.space_4 - edit_galley.size().x).max(rect.left() + label_w);
+    ui.painter().galley(
+        pos2(edit_x, rect.center().y - edit_galley.size().y * 0.5),
+        edit_galley,
+        edit_ink,
+    );
+
+    let val_left = rect.left() + label_w + t.space_8;
+    let val_w = (edit_x - t.space_8 - val_left).max(0.0);
+    let val_galley = kit::text::one_line(
+        ui,
+        value,
+        FontId::proportional(t.font_label),
+        t.form_ink,
+        val_w,
+    );
+    let cut = val_galley.elided;
+    ui.painter().galley(
+        pos2(val_left, rect.center().y - val_galley.size().y * 0.5),
+        val_galley,
+        t.form_ink,
+    );
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let accessible = format!("{label}: {value} · Edit");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+    let clicked = response.clicked();
+    if cut {
+        response.on_hover_text(format!("{value}\n{hover_tip}"));
+    } else if !hover_tip.is_empty() {
+        response.on_hover_text(hover_tip);
+    }
+    clicked
+}
+
+/// Compact bordered add chip used under `NOT SET YET` for optional board features.
+fn board_add_chip(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(t.font_small),
+        t.form_dim,
+    );
+    let size = vec2(
+        galley.size().x + t.space_14,
+        (t.control_height - 2.0).max(22.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered { t.hover } else { t.input_fill() };
+    let border = if hovered { t.form_primary } else { t.border };
+    let ink = if hovered { t.form_ink } else { t.form_dim };
+    ui.painter().rect(
+        rect,
+        t.radius_sm,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, ink);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::PcbDialog;
+    use sparksmith_core::rules::{NetClassSpec, RulesCommand};
+
+    fn render_board_card(
+        editor: &mut PcbEditor,
+        engine: &Engine,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<Operation>) {
+        let mut op = None;
+        let out = crate::test_frame::run(
+            ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(300.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                op = editor.subject_slot(ui, engine).output;
+            },
+        );
+        (out, op)
+    }
+
+    fn painted_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                texts.push(t.galley.text().to_owned());
+            }
+        }
+        texts
+    }
+
+    fn click_text(
+        editor: &mut PcbEditor,
+        engine: &Engine,
+        ctx: &egui::Context,
+        target: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (out, _) = render_board_card(editor, engine, ctx, Vec::new());
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == target => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing text {target:?} in {:?}", painted_texts(&out)))?;
+        render_board_card(
+            editor,
+            engine,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render_board_card(
+            editor,
+            engine,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_card_collapses_unset_optional_rows_into_add_chips_and_opens_dialogs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let (engine, _) = crate::file_ui::new_project()?;
+        for dark in [true, false] {
+            sparksmith_ui::theme::set_dark(dark);
+            let ctx = egui::Context::default();
+            sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+            let mut editor = PcbEditor::default();
+            let (out, _) = render_board_card(&mut editor, &engine, &ctx, Vec::new());
+            let texts = painted_texts(&out);
+
+            // Duplicate "Board" kind chip is hidden under "Board" title.
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == "Board").count(),
+                1,
+                "duplicate Board kind chip must be hidden: {texts:?}"
+            );
+            // Unset optional rows collapse into NOT SET YET add chips.
+            assert!(texts.iter().any(|t| t == "NOT SET YET"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "+ Net classes"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "+ Variants"), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "No pairs or groups"));
+            assert!(!texts.iter().any(|t| t == "Default only"));
+            // Ragged legacy buttons are gone.
+            assert!(!texts.iter().any(|t| t == "Stackup…"));
+            assert!(!texts.iter().any(|t| t == "Setup…"));
+            assert!(!texts.iter().any(|t| t == "Rules…"));
+
+            click_text(&mut editor, &engine, &ctx, "+ Net classes")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::NetClasses));
+
+            let mut editor = PcbEditor::default();
+            click_text(&mut editor, &engine, &ctx, "+ Diff pairs")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::HighSpeed));
+
+            let mut editor = PcbEditor::default();
+            click_text(&mut editor, &engine, &ctx, "+ Variants")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Variants));
+
+            let mut editor = PcbEditor::default();
+            click_text(&mut editor, &engine, &ctx, "Copper")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Stackup));
+
+            let mut editor = PcbEditor::default();
+            click_text(&mut editor, &engine, &ctx, "Rules")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Rules));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn board_card_shows_set_optional_rows_and_preserves_board_parameters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut engine = Engine::demo()?;
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Rules(RulesCommand::AddNetClass {
+                class: NetClassSpec {
+                    name: "Power".into(),
+                    ..Default::default()
+                },
+            }),
+        )?;
+
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut editor = PcbEditor::default();
+        let (out, _) = render_board_card(&mut editor, &engine, &ctx, Vec::new());
+        let texts = painted_texts(&out);
+        assert!(texts.iter().any(|t| t == "Net classes"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "1 class"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "+ Net classes"),
+            "set Net classes must not appear under NOT SET YET: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
+
+        // Verify parametric Board Parameters remain visible on the ESP32-S31 example.
+        if let Some(example_path) = crate::app::welcome::example_board_path() {
+            let loaded = sparksmith_io::read_project(&example_path)?;
+            let example_engine = Engine::from_file(loaded)?;
+            let mut ex_editor = PcbEditor::default();
+            let (ex_out, _) = render_board_card(&mut ex_editor, &example_engine, &ctx, Vec::new());
+            let ex_texts = painted_texts(&ex_out);
+            assert!(
+                ex_texts.iter().any(|t| t.starts_with("BOARD PARAMETERS")),
+                "parametric Board Parameters must stay visible when populated: {ex_texts:?}"
+            );
+            assert!(
+                ex_texts.iter().any(|t| t == "width"),
+                "Board Parameters must still show width: {ex_texts:?}"
+            );
+        }
+        Ok(())
+    }
 }

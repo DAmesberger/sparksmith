@@ -26,6 +26,8 @@ pub(crate) mod part_publish;
 pub(crate) mod part_publish_modal;
 mod project_sync;
 pub(crate) use project_sync::deep_link;
+#[path = "project_thumbnails.rs"]
+pub(crate) mod project_thumbnails;
 #[path = "pcb_editor/resize_reroute.rs"]
 mod resize_reroute;
 mod settings_ai;
@@ -33,7 +35,7 @@ mod settings_window;
 mod shortcut_sheet;
 mod system_windows;
 mod update_host;
-mod welcome;
+pub(crate) mod welcome;
 pub(crate) mod window_host;
 pub(crate) mod window_state;
 mod workflow_host;
@@ -62,6 +64,18 @@ struct PendingImport {
     revision: u64,
     name: String,
     target: sparksmith_core::Revision,
+}
+
+/// Whether the desktop window is showing the clean Home start surface or an
+/// active project workspace.
+///
+/// The backing `Engine` remains initialized internally so Live MCP, command
+/// dispatch, and `TestFrame` never need `Option<Engine>` plumbing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkspaceStage {
+    Home,
+    #[default]
+    Project,
 }
 
 /// What [`App::with_parts`] builds the app around.
@@ -271,12 +285,17 @@ pub struct App {
     recent: crate::recent_projects::Availability,
     /// The project file last kept in Open Recent.
     recent_seen: Option<std::path::PathBuf>,
+    /// Async non-blocking cached project thumbnails for the Home screen.
+    thumbnails: project_thumbnails::ProjectThumbnails,
     /// This frame's "Updating" chip over a 3D view: the view's area and
     /// the error when the newer model failed. It is drawn after the issues
     /// badge, beside it.
     updating: Option<(egui::Rect, Option<String>)>,
-    /// First-launch welcome card over the empty canvas, carrying the engine
-    /// revision it was shown for so any edit dismisses it.
+    /// Current top-level workspace stage (`Home` start screen vs `Project`).
+    stage: WorkspaceStage,
+    /// Compatibility mirror of `stage == WorkspaceStage::Home` keyed on the
+    /// engine revision when Home was entered, so external dismissals (deep
+    /// links, capture driver, workspace switches, edits) transition cleanly.
     welcome: Option<u64>,
     /// Deterministic website media capture driver (`SPARKSMITH_CAPTURE_SPEC`).
     capture: Option<capture::CaptureDriver>,
@@ -315,7 +334,7 @@ impl App {
             .skip(1)
             .map(PathBuf::from)
             .find(|p| crate::open_documents::is_openable(p));
-        let welcome = opened_arg.is_none() && !project_sync::deep_link::has_pending();
+        let start_in_home = opened_arg.is_none() && !project_sync::deep_link::has_pending();
         if let Some(path) = opened_arg {
             files.request(crate::open_documents::action(path));
         }
@@ -432,7 +451,11 @@ impl App {
             },
         );
         app.gpu_backend_label = gpu_backend_label;
-        app.welcome = welcome.then(|| app.engine.revision());
+        if start_in_home {
+            app.enter_home();
+        } else {
+            app.enter_project();
+        }
         // The learned routing prior runs on the renderer's device (Settings › Routing).
         app.autoroute.set_gpu(
             std::sync::Arc::new(render_state.device.clone()),
@@ -572,7 +595,9 @@ impl App {
             steps: Default::default(),
             recent: Default::default(),
             recent_seen: None,
+            thumbnails: project_thumbnails::ProjectThumbnails::default(),
             updating: None,
+            stage: WorkspaceStage::Project,
             welcome: None,
             capture: capture::CaptureDriver::from_env(),
             last_pcb_block: None,
@@ -2065,6 +2090,7 @@ impl App {
             pending_import,
             after_commit,
             updating,
+            stage,
             welcome,
             #[cfg(target_os = "macos")]
             menu_runs,
@@ -2130,6 +2156,7 @@ impl App {
             steps: _,
             recent: _,
             recent_seen: _,
+            thumbnails: _,
             capture: _,
             last_pcb_block,
         } = self;
@@ -2141,6 +2168,7 @@ impl App {
         scene.viewport.set_pdn_heatmap(None);
         *last_autoroute_report = None;
         engine_worker.cancel_all();
+        *stage = WorkspaceStage::Project;
         *welcome = None;
         sources.forget_project();
         part.document_opened();
@@ -2453,7 +2481,12 @@ impl App {
     /// which asks about unsaved work first. They wait while a file operation
     /// or a file question is open, so none is dropped.
     fn opened_documents(&mut self) {
-        if self.closing || self.files.busy() || self.files.prompting() {
+        let blocked = if self.in_home() {
+            self.files.has_blocking_prompt()
+        } else {
+            self.files.prompting()
+        };
+        if self.closing || self.files.busy() || blocked {
             return;
         }
         let arrivals = crate::open_documents::sort(crate::open_documents::take());
@@ -2472,6 +2505,10 @@ impl App {
             );
         }
         if let Some(path) = arrivals.open {
+            if self.in_home() {
+                self.files.keep_recoveries_for_later();
+                self.enter_project();
+            }
             self.files.request(crate::open_documents::action(path));
         }
     }
@@ -2859,7 +2896,60 @@ impl App {
 
     /// File › Open Recent's rows now, newest first.
     fn recent_items(&self) -> Vec<crate::recent_projects::RecentItem> {
-        crate::recent_projects::items(self.sources.recent_projects(), self.recent.missing())
+        self.recent.items(self.sources.recent_projects())
+    }
+
+    /// Enter the clean Home start screen without tearing down the lazy engine.
+    pub(crate) fn enter_home(&mut self) {
+        self.stage = WorkspaceStage::Home;
+        self.welcome = Some(self.engine.revision());
+    }
+
+    /// Transition from Home into the active Project workspace.
+    pub(crate) fn enter_project(&mut self) {
+        self.stage = WorkspaceStage::Project;
+        self.welcome = None;
+    }
+
+    /// Whether the window is currently showing the Home start screen.
+    pub(crate) fn in_home(&self) -> bool {
+        self.stage == WorkspaceStage::Home
+    }
+
+    /// Keep `WorkspaceStage::Home` synchronized with external triggers
+    /// (deep links, capture driver, opened files, engine edits, assistant).
+    fn sync_workspace_stage(&mut self) {
+        if self.stage == WorkspaceStage::Project
+            && self.welcome == Some(self.engine.revision())
+            && !self.assistant.open
+        {
+            self.stage = WorkspaceStage::Home;
+        } else if self.stage == WorkspaceStage::Home {
+            let edited = self.welcome != Some(self.engine.revision());
+            if self.welcome.is_none() || edited || self.assistant.open {
+                self.enter_project();
+            }
+        }
+    }
+
+    /// Active AI mode or provider label for the Home composer footer.
+    /// Reads only cached in-memory state — never probes the OS keyring.
+    pub(super) fn home_ai_mode_label(&self) -> String {
+        let privacy_label = |mode: sparksmith_assist::model::AiPrivacyMode| match mode {
+            sparksmith_assist::model::AiPrivacyMode::EuSovereign => "EU Sovereign",
+            sparksmith_assist::model::AiPrivacyMode::EuHybrid => "EU Hybrid",
+            sparksmith_assist::model::AiPrivacyMode::Frontier => "Frontier",
+        };
+        if let Some(provider) = &self.assistant.active_provider_label {
+            if provider == "Sparksmith AI" {
+                return privacy_label(self.assistant.conversation.ai_privacy_mode).to_owned();
+            }
+            return provider.clone();
+        }
+        if self.signed_in_handle().is_some() {
+            return privacy_label(self.assistant.conversation.ai_privacy_mode).to_owned();
+        }
+        "Set up AI…".to_owned()
     }
 
     /// Open a recent project as File › Open does (asking about unsaved
@@ -2975,6 +3065,15 @@ impl eframe::App for App {
         self.scene.receive();
         self.poll_sheet(&ctx);
         self.file_effects(&ctx);
+        if let Some(saved_path) = self.files.take_saved_path() {
+            self.thumbnails.schedule_capture(
+                &ctx,
+                saved_path,
+                Arc::clone(self.engine.project_arc()),
+                self.now,
+            );
+        }
+        self.thumbnails.poll(&ctx);
         self.refill_fills(&ctx);
         self.poll_autoroute(&ctx);
         self.poll_routing_tools(&ctx);
@@ -3017,9 +3116,12 @@ impl eframe::App for App {
         self.command_palette(&ctx);
         self.system_windows(&ctx);
         self.escape_review(&ctx);
+        self.sync_workspace_stage();
         self.app_bar(ui);
-        self.ribbon(ui);
-        self.assistant_column(ui);
+        if !self.in_home() {
+            self.ribbon(ui);
+            self.assistant_column(ui);
+        }
         self.workspace_area(ui);
         self.sync_block_selection();
         if self.resize_reroute.observe(&self.engine) {
@@ -3045,7 +3147,7 @@ impl eframe::App for App {
         self.native_menu(&ctx);
         guard_close(&ctx, &mut self.files, self.closing);
         self.files.observe(&self.engine, ctx.input(|i| i.time));
-        self.files.dialogs(&ctx);
+        self.files.dialogs_with_recovery(&ctx, !self.in_home());
         self.sources.dialogs(&ctx);
         self.messages_window(&ctx);
         self.settings(&ctx);
@@ -3078,7 +3180,9 @@ impl eframe::App for App {
         self.reveal_overlay(&ctx);
         self.feedback(&ctx);
         self.unclaimed_refusals(&ctx);
-        self.request_model(&ctx);
+        if !self.in_home() {
+            self.request_model(&ctx);
+        }
         self.step_capture(&ctx);
         if self.open_timing.pending() {
             ctx.request_repaint();

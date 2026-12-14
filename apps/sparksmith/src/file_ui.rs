@@ -716,6 +716,20 @@ pub struct FileUi {
     /// A Save As asked for the assistant on an untitled project: the native
     /// save dialog is open for it, then the saved path or refusal.
     run_save: RunSave,
+    /// Last path whose save finished, consumed by the async thumbnail worker
+    /// strictly off the save critical path.
+    saved_thumbnail_path: Option<PathBuf>,
+}
+
+/// Summary of one pending crash-recovery session for the Home screen's RECENT list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoverySummary {
+    pub index: usize,
+    pub project_name: String,
+    pub age: String,
+    pub instances: usize,
+    pub original_path: Option<PathBuf>,
+    pub error: Option<String>,
 }
 /// A New asked for a run, through the person's own unsaved-changes
 /// question ([`FileUi::ask_new_for_run`]).
@@ -790,6 +804,7 @@ impl FileUi {
             close_pending: false,
             run_new: RunNew::None,
             run_save: RunSave::None,
+            saved_thumbnail_path: None,
             writing: None,
 
             access: (0.0, PathBuf::new()),
@@ -977,6 +992,79 @@ impl FileUi {
     }
     pub fn prompting(&self) -> bool {
         self.controller.prompt.is_some() || self.not_saved.is_some() || !self.recoveries.is_empty()
+    }
+    /// Whether a non-recovery modal prompt (unsaved-changes or save-refused) is active.
+    pub fn has_blocking_prompt(&self) -> bool {
+        self.controller.prompt.is_some() || self.not_saved.is_some()
+    }
+    /// Take the path of a just-completed save so async thumbnail refresh can
+    /// run off the save critical path.
+    pub fn take_saved_path(&mut self) -> Option<PathBuf> {
+        self.saved_thumbnail_path.take()
+    }
+    /// Pending startup crash-recovery sessions for inline display on Home.
+    pub fn recovery_summaries(&self) -> Vec<RecoverySummary> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.recoveries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| RecoverySummary {
+                index,
+                project_name: entry.project_name.clone(),
+                age: recovery_age(entry.saved_unix_ms, now_ms),
+                instances: entry.instances,
+                original_path: entry.original_path.clone(),
+                error: entry.error.clone(),
+            })
+            .collect()
+    }
+    /// Number of older crash-recovery sessions beyond the listing limit.
+    pub fn older_recovery_count(&self) -> usize {
+        self.older_recoveries.len()
+    }
+    /// Restore a pending recovery session by index (from the Home inline row).
+    pub fn restore_recovery(&mut self, index: usize) {
+        if self.busy() {
+            return;
+        }
+        let Some(entry) = self.recoveries.get(index).cloned() else {
+            return;
+        };
+        if entry.error.is_some() {
+            return;
+        }
+        if let Some(ticket) = self.begin(Kind::Restore, None) {
+            self.recovery_selected = index;
+            self.recovery_choice_pending = true;
+            self.send(Job::Restore(ticket, entry.snapshot));
+        }
+    }
+    /// Discard a pending recovery session by index (from the Home inline row).
+    pub fn discard_recovery(&mut self, index: usize) {
+        if self.busy() {
+            return;
+        }
+        let Some(entry) = self.recoveries.get(index).cloned() else {
+            return;
+        };
+        self.recovery_choice_pending = true;
+        self.send(Job::DiscardRecovery(entry.snapshot));
+    }
+    /// Discard older recovery snapshots past the read limit.
+    pub fn discard_older_recoveries(&mut self) {
+        if self.busy() || self.older_recoveries.is_empty() {
+            return;
+        }
+        self.recovery_choice_pending = true;
+        self.send(Job::DiscardOlder(self.older_recoveries.clone()));
+    }
+    /// Defer pending recovery snapshots for the next launch without deleting them.
+    pub fn keep_recoveries_for_later(&mut self) {
+        self.recoveries.clear();
+        self.older_recoveries.clear();
+        self.recovery_selected = 0;
     }
     /// The latest file message, with its severity said explicitly.
     pub fn take_status(&mut self) -> Option<(Level, String)> {
@@ -1854,6 +1942,7 @@ impl FileUi {
                         });
                         if current {
                             self.clear_recovery(false);
+                            self.saved_thumbnail_path = Some(path.clone());
                         }
                         if self.run_save == RunSave::Asking {
                             self.run_save = RunSave::Ended(Ok(path.clone()));
@@ -1900,6 +1989,7 @@ impl FileUi {
                         });
                         if current {
                             self.clear_recovery(false);
+                            self.saved_thumbnail_path = Some(path.clone());
                         }
                         if !saved.first.is_empty() {
                             self.effects.push(Effect::FirstSave {
@@ -2074,8 +2164,14 @@ impl FileUi {
         }
     }
     /// Unsaved-changes and startup-recovery prompts, in Solidcraft's system
-    /// window chrome.
+    /// window chrome (tests).
+    #[cfg(test)]
     pub fn dialogs(&mut self, ctx: &egui::Context) {
+        self.dialogs_with_recovery(ctx, true);
+    }
+    /// Like [`Self::dialogs`], allowing the Home surface to present startup
+    /// crash-recovery sessions inline instead of hiding Home behind a modal.
+    pub fn dialogs_with_recovery(&mut self, ctx: &egui::Context, show_recovery_modal: bool) {
         if self.model_export.show(ctx) == Some(crate::model_export::Answer::Pick) {
             if self.busy() || self.prompting() {
                 self.status = Some((
@@ -2151,7 +2247,7 @@ impl FileUi {
             }
             return;
         }
-        if self.recoveries.is_empty() {
+        if !show_recovery_modal || self.recoveries.is_empty() {
             return;
         }
         self.recovery_selected = self.recovery_selected.min(self.recoveries.len() - 1);
@@ -2280,11 +2376,9 @@ fn older_sessions_note(count: usize) -> String {
 const UNREADABLE_NOTE: &str =
     "Saved by another version or damaged, so this session cannot be restored.";
 
-/// One recovery as the dialog lists it: name, age and size (an unreadable
-/// one: name and file age).
-fn recovery_label(entry: &RecoveryEntry, now_ms: u64) -> String {
-    let minutes = now_ms.saturating_sub(entry.saved_unix_ms) / 60_000;
-    let age = match minutes {
+fn recovery_age(saved_unix_ms: u64, now_ms: u64) -> String {
+    let minutes = now_ms.saturating_sub(saved_unix_ms) / 60_000;
+    match minutes {
         0 => "just now".to_owned(),
         1..=59 => format!("{minutes} min ago"),
         60..=1439 => format!("{} h ago", minutes / 60),
@@ -2296,7 +2390,13 @@ fn recovery_label(entry: &RecoveryEntry, now_ms: u64) -> String {
                 "days"
             )
         ),
-    };
+    }
+}
+
+/// One recovery as the dialog lists it: name, age and size (an unreadable
+/// one: name and file age).
+fn recovery_label(entry: &RecoveryEntry, now_ms: u64) -> String {
+    let age = recovery_age(entry.saved_unix_ms, now_ms);
     if entry.error.is_some() {
         return format!("{} · {age}", entry.project_name);
     }

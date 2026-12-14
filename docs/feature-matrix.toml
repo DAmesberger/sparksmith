@@ -14,9 +14,10 @@ walked_finding_domains = 40
 walked_guides = 46
 walked_media_shots = 17
 
+# Home start screen architecture & contract: `docs/start-screen.md`.
 [[feature]]
 id = "welcome-and-project-files"
-title = "Welcome, Project Files, Git Folders & Crash Recovery"
+title = "Home Start Screen, Project Files, Git Folders & Crash Recovery"
 workspace = "global"
 unique_differentiator = false
 commands = [
