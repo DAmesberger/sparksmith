@@ -34,6 +34,8 @@ pub struct Release {
     pub name: String,
     /// Release notes, Markdown.
     pub notes: String,
+    /// Publication date (`YYYY-MM-DD`), parsed from GitHub's `published_at`.
+    pub published_at: Option<String>,
     /// The release's page.
     pub page: String,
     pub assets: Vec<Asset>,
@@ -55,6 +57,31 @@ impl Release {
 pub fn parse_version(text: &str) -> Option<semver::Version> {
     let text = text.trim();
     semver::Version::parse(text.strip_prefix('v').unwrap_or(text)).ok()
+}
+
+/// Parse an ISO-8601 publication timestamp (such as GitHub's `published_at`,
+/// e.g. `"2026-12-13T18:42:10Z"`) into a clean `YYYY-MM-DD` date string.
+pub fn parse_published_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let date = s.get(..10)?;
+    let b = date.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year: u16 = date.get(0..4)?.parse().ok()?;
+    let month: u8 = date.get(5..7)?.parse().ok()?;
+    let day: u8 = date.get(8..10)?.parse().ok()?;
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(date.to_string())
 }
 
 /// GitHub's answer to the list of releases: every published release whose
@@ -120,12 +147,17 @@ fn release(v: &Value) -> Option<Release> {
     let name = Some(text("name"))
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("{} {tag}", sparksmith_core::product::NAME));
+    let published_at = v
+        .get("published_at")
+        .and_then(Value::as_str)
+        .and_then(parse_published_date);
     Some(Release {
         prerelease: flag("prerelease") || !version.pre.is_empty(),
         tag,
         version,
         name,
         notes,
+        published_at,
         page,
         assets,
     })
@@ -278,5 +310,42 @@ mod tests {
         assert!(is_newer("0.1.0", "0.1.0-alpha.9"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("garbage", "0.1.0"));
+    }
+
+    #[test]
+    fn published_at_parses_iso_dates_and_ignores_invalid_values() -> Result<(), FetchError> {
+        assert_eq!(
+            parse_published_date("2026-12-13T18:42:10Z").as_deref(),
+            Some("2026-12-13")
+        );
+        assert_eq!(
+            parse_published_date(" 2026-01-05 ").as_deref(),
+            Some("2026-01-05")
+        );
+        assert_eq!(
+            parse_published_date("2026-12-13 09:00:00+00:00").as_deref(),
+            Some("2026-12-13")
+        );
+        assert_eq!(parse_published_date(""), None);
+        assert_eq!(parse_published_date("not-a-date"), None);
+        assert_eq!(parse_published_date("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_published_date("2026-02-00T00:00:00Z"), None);
+        assert_eq!(parse_published_date("2026-12-13XYZ"), None);
+
+        let mut dated = listed("v0.1.0-beta.3", true);
+        dated["published_at"] = json!("2026-12-13T14:22:00Z");
+        let mut undated = listed("v0.1.0-beta.2", true);
+        undated["published_at"] = Value::Null;
+        let mut malformed = listed("v0.1.0-beta.1", true);
+        malformed["published_at"] = json!("yesterday");
+
+        let body = serde_json::to_vec(&json!([dated, undated, malformed]))
+            .map_err(|e| FetchError::Failed(e.to_string()))?;
+        let releases = parse_list(&body)?;
+        assert_eq!(releases.len(), 3);
+        assert_eq!(releases[0].published_at.as_deref(), Some("2026-12-13"));
+        assert_eq!(releases[1].published_at, None);
+        assert_eq!(releases[2].published_at, None);
+        Ok(())
     }
 }
