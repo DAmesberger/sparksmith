@@ -646,6 +646,15 @@ pub enum Request {
     /// A workflow model step's answer, checked against its output.
     #[serde(rename = "assist.step_result")]
     StepResult(crate::workflow::entries::StepResultParams),
+    /// Start a WASM workflow run driven step-by-step by an external agent.
+    #[serde(rename = "assist.workflow_start")]
+    WorkflowStart(crate::workflow::entries::WorkflowStartParams),
+    /// Submit an answer to a yielded step of an active workflow run.
+    #[serde(rename = "assist.workflow_submit")]
+    WorkflowSubmit(crate::workflow::entries::WorkflowSubmitParams),
+    /// Inspect the current status of an active external workflow run.
+    #[serde(rename = "assist.workflow_status")]
+    WorkflowStatus(crate::workflow::entries::WorkflowStatusParams),
     /// Show a workflow's card in the chat, with the inputs already known.
     #[serde(rename = "assist.offer")]
     Offer(crate::workflow::entries::OfferParams),
@@ -826,6 +835,9 @@ declare_requests! {
     HelpTopic "help.topic" Read "Read a help topic" [in help, effect(Pure)],
     Workflows "assist.workflows" Read "List workflows" [in assist, effect(World)],
     StepResult "assist.step_result" Read "Answer a workflow step" [in assist, effect(World)],
+    WorkflowStart "assist.workflow_start" Edit "Start an external workflow run" [in assist, effect(World)],
+    WorkflowSubmit "assist.workflow_submit" Edit "Submit a workflow step answer" [in assist, effect(World)],
+    WorkflowStatus "assist.workflow_status" Read "Inspect an external workflow run" [in assist, effect(World)],
     Offer "assist.offer" Show "Offer a workflow in the chat" [in assist, reach(Window), needs(Window)],
     AskPerson "assist.ask" Show "Ask the person in the chat" [in assist, reach(Window), needs(Window)],
     ViewContext "view.context" Read "What the window shows" [in view, reach(Window), needs(Window)],
@@ -1411,6 +1423,21 @@ impl Request {
                 StepResult,
                 "Answer the workflow step you are working on; the answer is checked against the step's output.",
                 "End the open model step of a workflow run with its answer, an object with the fields of the step's output. Answers accepted, or the problems by field (each a pointer into result) with an example; fix them and answer again. A session with no open step refuses it. Not a document change.",
+            ),
+            entry!(
+                WorkflowStart,
+                "Start a WASM workflow run and advance to the first model, decision or item yield.",
+                "Start a shipped or user WASM workflow on this session using your own agent tokens. Deterministic front-door calls, document reads and checks run automatically; returns run_id and the first needs_model, needs_decision, needs_item, done or failed outcome.",
+            ),
+            entry!(
+                WorkflowSubmit,
+                "Submit an answer for a yielded workflow step and advance to the next yield or completion.",
+                "Validate and deliver an answer (model JSON, decision choice or item action/values) to the active run_id. Invalid answers are rejected with field problems without advancing the run; valid answers advance deterministically to the next yield or done.",
+            ),
+            entry!(
+                WorkflowStatus,
+                "Inspect the current yielded step or completion outcome of an active workflow run.",
+                "Return the current needs_model, needs_decision, needs_item, done or failed outcome for run_id without advancing or mutating the workflow state.",
             ),
             entry!(
                 Offer,
@@ -2490,6 +2517,9 @@ impl Session {
             Request::HelpTopic(params) => return self.read_help(params),
             Request::Workflows(params) => return self.workflows(&params),
             Request::StepResult(params) => return self.step_result(params),
+            Request::WorkflowStart(params) => return self.workflow_start(params),
+            Request::WorkflowSubmit(params) => return self.workflow_submit(params),
+            Request::WorkflowStatus(params) => return self.workflow_status(&params),
             // The front door runs these in the window; here is none.
             request @ (Request::ViewContext(_)
             | Request::ViewSelect(_)

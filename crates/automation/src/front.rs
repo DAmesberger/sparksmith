@@ -257,6 +257,7 @@ impl Surface for Session {
             }
             _ => false,
         };
+        let previous_grant = self.set_active_grant(cx.who.grant().cloned());
         let result = if call.dry_run {
             self.rehearse_target(target)
         } else if verbose {
@@ -264,6 +265,7 @@ impl Surface for Session {
         } else {
             self.run_compact(target.request, target.expected)
         };
+        let _ = self.set_active_grant(previous_grant);
         if let Some((id, admitted)) = turn {
             let mark = if grouped {
                 self.engine_mut().end_group()

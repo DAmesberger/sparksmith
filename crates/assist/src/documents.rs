@@ -317,7 +317,7 @@ pub fn prepare(datasheets: &[Datasheet], capabilities: &Capabilities) -> Result<
 /// The run's documents as the session reads them: each one's page text
 /// where it was read on this computer, the PDFs a model with vision can see
 /// rendered on request, and how many views it has used.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PageStore {
     titles: Vec<String>,
     texts: Vec<(String, Vec<String>)>,

@@ -143,3 +143,71 @@ impl From<Problem> for FieldProblem {
         }
     }
 }
+
+/// Refusal sent by an external agent when it cannot answer a yielded model step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowRefusal {
+    pub code: String,
+    pub message: String,
+}
+
+/// `assist.workflow_start`: start a WASM workflow run driven step-by-step by an
+/// external agent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowStartParams {
+    /// Workflow id (for example `part-design` or `kicad-import`).
+    pub workflow: String,
+    /// Workflow inputs by name; `files` inputs take paths as a list of strings.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub inputs: Map<String, Value>,
+    /// Optional harness name; defaults to the workflow's fallback/first harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Automatically accept recommended decisions and primary card actions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_recommended: bool,
+}
+
+/// `assist.workflow_submit`: deliver an answer for the current yielded step of
+/// an active external workflow run and advance to the next yield or completion.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowSubmitParams {
+    /// Run id returned by `assist.workflow_start`.
+    pub run_id: String,
+    /// Single JSON answer for a `needs_model` yield (`samples == 1`, or with `broadcast: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Value>,
+    /// Multiple JSON answers for a `needs_model` yield (`samples >= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<Value>>,
+    /// Broadcast a single `answer` across all requested samples when `samples > 1`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broadcast: bool,
+    /// Explicit refusal for a `needs_model` yield when the agent cannot answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<WorkflowRefusal>,
+    /// Action id for `needs_item` or `needs_decision` (`choose`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Answer payload (`ItemAnswer` for `needs_item`, or `{"value": "..."}` for `needs_decision`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Value>,
+    /// Shorthand candidate value for `needs_decision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Accept the recommended candidate or primary card action for this yield.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_recommended: bool,
+}
+
+/// `assist.workflow_status`: inspect the current yielded step or completion
+/// state of an active external workflow run without advancing it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowStatusParams {
+    /// Run id returned by `assist.workflow_start`.
+    pub run_id: String,
+}

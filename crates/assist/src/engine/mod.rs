@@ -15,6 +15,7 @@
 pub mod bench;
 mod bundle;
 mod drive;
+pub mod external;
 pub mod faults;
 pub mod held;
 mod host;
@@ -25,6 +26,8 @@ mod store;
 mod view;
 
 #[cfg(test)]
+mod external_tests;
+#[cfg(test)]
 mod lab_tests;
 #[cfg(test)]
 mod tests;
@@ -33,6 +36,10 @@ pub use bundle::{Bundle, Chosen, Harness, How};
 pub use drive::{
     Called, Condensing, End, Host, ModelAnswered, ModelAsk, RefusedCall, Shown, Start, Turn,
     WINDOW_BUSY, Waited, WindowWait, resume, start,
+};
+pub use external::{
+    DRIVER_FILE, ExternalDriver, ExternalStart, IMAGES_DIR, LedgerCounts, SavedRunInfo,
+    SessionWorkflowDriver, StepOutcome, SubmitAnswer, load_installed_bundle,
 };
 pub use host::{
     CHILD_IDS, CHILDREN_FOLDER, MAX_CHILDREN, Person, PluginOutcome, PluginRun, RECORD_FILE,

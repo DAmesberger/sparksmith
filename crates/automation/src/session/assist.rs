@@ -23,7 +23,8 @@
 use super::Session;
 use crate::workflow::entries::{
     DEFAULT_LIMIT, FieldProblem, MAX_LIMIT, MAX_QUERY, StepResultParams, StepResultReply,
-    WorkflowSummary, WorkflowsParams, WorkflowsReply,
+    WorkflowStartParams, WorkflowStatusParams, WorkflowSubmitParams, WorkflowSummary,
+    WorkflowsParams, WorkflowsReply,
 };
 use crate::workflow::{Listed, Output};
 use crate::{Error, Result};
@@ -107,14 +108,40 @@ pub(super) struct PinoutEditReply {
     document: DocumentSummary,
 }
 
+/// External-agent inverted workflow driver lent to a session for
+/// `assist.workflow_start`, `assist.workflow_submit` and
+/// `assist.workflow_status`.
+pub trait WorkflowDriver: Send {
+    /// Start a workflow run and advance until the first yield or completion.
+    fn start(
+        &mut self,
+        session: &mut Session,
+        grant: &crate::Grant,
+        params: WorkflowStartParams,
+    ) -> Result<Value>;
+
+    /// Submit an answer to a yielded step and advance to the next yield or completion.
+    fn submit(
+        &mut self,
+        session: &mut Session,
+        grant: &crate::Grant,
+        params: WorkflowSubmitParams,
+    ) -> Result<Value>;
+
+    /// Inspect the current yield or completion state without advancing.
+    fn status(&self, params: &WorkflowStatusParams) -> Result<Value>;
+}
+
 /// The session's `assist` state: attached documents, working pinouts, the
-/// workflows lent and the open model step.
+/// workflows lent, the open model step and the external workflow driver.
 #[derive(Default)]
 pub(crate) struct Assist {
     documents: Option<Box<dyn Documents>>,
     working: BTreeMap<String, Working>,
     workflows: Option<Vec<Listed>>,
     step: Option<OpenStep>,
+    workflow_driver: Option<Box<dyn WorkflowDriver>>,
+    active_grant: Option<crate::Grant>,
 }
 
 /// A workflow run's open model step: its id and the shape of its answer.
@@ -398,6 +425,73 @@ impl Session {
     /// with the step open before; `None` closes it.
     pub fn open_step(&mut self, step: Option<OpenStep>) -> Option<OpenStep> {
         std::mem::replace(&mut self.assist.step, step)
+    }
+
+    /// Attach an external-agent workflow driver for `assist.workflow_start`,
+    /// `assist.workflow_submit` and `assist.workflow_status`, returning any
+    /// previously attached driver.
+    pub fn attach_workflow_driver(
+        &mut self,
+        driver: Option<Box<dyn WorkflowDriver>>,
+    ) -> Option<Box<dyn WorkflowDriver>> {
+        std::mem::replace(&mut self.assist.workflow_driver, driver)
+    }
+
+    /// Record the caller's active grant for the duration of one front-door
+    /// call so an attached [`WorkflowDriver`] runs plugin calls under the
+    /// same grant.
+    pub(crate) fn set_active_grant(&mut self, grant: Option<crate::Grant>) -> Option<crate::Grant> {
+        std::mem::replace(&mut self.assist.active_grant, grant)
+    }
+
+    /// `assist.workflow_start`: start a workflow run on this session and
+    /// advance until the first yield or completion.
+    pub(super) fn workflow_start(&mut self, params: WorkflowStartParams) -> Result<Value> {
+        let Some(mut driver) = self.assist.workflow_driver.take() else {
+            return Err(refused(
+                "assist.no_workflow_driver",
+                "no external workflow driver is attached to this session".into(),
+            ));
+        };
+        let grant = self
+            .assist
+            .active_grant
+            .clone()
+            .unwrap_or_else(|| crate::Grant::new(crate::Mode::AllowAll, Vec::new()));
+        let reply = driver.start(self, &grant, params);
+        self.assist.workflow_driver = Some(driver);
+        reply
+    }
+
+    /// `assist.workflow_submit`: submit an answer for a yielded step of an
+    /// active workflow run and advance to the next yield or completion.
+    pub(super) fn workflow_submit(&mut self, params: WorkflowSubmitParams) -> Result<Value> {
+        let Some(mut driver) = self.assist.workflow_driver.take() else {
+            return Err(refused(
+                "assist.no_workflow_driver",
+                "no external workflow driver is attached to this session".into(),
+            ));
+        };
+        let grant = self
+            .assist
+            .active_grant
+            .clone()
+            .unwrap_or_else(|| crate::Grant::new(crate::Mode::AllowAll, Vec::new()));
+        let reply = driver.submit(self, &grant, params);
+        self.assist.workflow_driver = Some(driver);
+        reply
+    }
+
+    /// `assist.workflow_status`: inspect the current yield or completion
+    /// state of an active workflow run without advancing it.
+    pub(super) fn workflow_status(&self, params: &WorkflowStatusParams) -> Result<Value> {
+        let Some(driver) = self.assist.workflow_driver.as_deref() else {
+            return Err(refused(
+                "assist.no_workflow_driver",
+                "no external workflow driver is attached to this session".into(),
+            ));
+        };
+        driver.status(params)
     }
 
     /// `assist.workflows`: the lent workflows ranked by `text` against each
