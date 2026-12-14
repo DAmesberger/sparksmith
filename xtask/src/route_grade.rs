@@ -4759,6 +4759,7 @@ mod tests {
                 layer,
                 teardrop: None,
                 locked: false,
+                arc: None,
             });
             Ok(())
         }
@@ -4838,6 +4839,7 @@ mod tests {
             layer: CopperLayer::Inner(1),
             teardrop: None,
             locked: false,
+            arc: None,
         });
 
         let report = grade_project(&project, "plane-cut-4l");
@@ -4936,6 +4938,7 @@ mod tests {
             layer: CopperLayer::Top,
             teardrop: None,
             locked: false,
+            arc: None,
         });
         proj.tracks.push(Track {
             id: id0 + 1,
@@ -4946,6 +4949,7 @@ mod tests {
             layer: CopperLayer::Bottom,
             teardrop: None,
             locked: false,
+            arc: None,
         });
         proj.vias.push(Via {
             id: id0 + 2,
@@ -5141,7 +5145,7 @@ mod tests {
         // 3. Degenerate zero-area board outline.
         let mut zero_area = make_base_board(StackupKind::TwoLayer)?;
         zero_area.board_shape = sparksmith_core::model::BoardShape::Rectangle;
-        zero_area.board_size = PointNm::ZERO;
+        zero_area.board_size = PointNm::from_nm(0, 0);
         let rep_area = grade_project(&zero_area, "zero-area");
         assert!(!rep_area.pass);
         assert_eq!(rep_area.board_outline_area_mm2, 0.0);

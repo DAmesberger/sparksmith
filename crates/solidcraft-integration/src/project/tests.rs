@@ -104,6 +104,7 @@ fn fixture() -> Result<Project> {
             layer: layer.into(),
             teardrop: None,
             locked: false,
+            arc: None,
         });
     }
     Ok(project)
@@ -562,6 +563,7 @@ fn build_timings() -> Result<()> {
             },
             teardrop: None,
             locked: false,
+            arc: None,
         });
     }
     let showcase = Engine::showcase()
@@ -608,6 +610,7 @@ fn build_timings() -> Result<()> {
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
                 teardrop: None,
                 locked: false,
+                arc: None,
             });
         }
     }
@@ -694,6 +697,7 @@ fn with_tracks(count: usize, total: usize) -> Result<Project> {
             },
             teardrop: None,
             locked: false,
+            arc: None,
         });
         k += 1;
     }
@@ -1053,6 +1057,7 @@ fn mask_caps_stop_at_mask_openings_and_exposed_track_copper_is_plated() -> Resul
             layer: CopperLayer::Top,
             teardrop: None,
             locked: false,
+            arc: None,
         });
         Ok(id)
     };
@@ -1122,6 +1127,7 @@ fn native_bodies_are_disjoint_except_where_copper_joins_copper() -> Result<()> {
         layer: CopperLayer::Top,
         teardrop: None,
         locked: false,
+        arc: None,
     });
     let model = build(&project)?;
     let bodies: Vec<&Geometry> = native(&model).collect();
@@ -1931,6 +1937,7 @@ pub(super) fn via_board(count: usize) -> Result<Project> {
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
                 teardrop: None,
                 locked: false,
+                arc: None,
             });
         }
     }
@@ -2083,6 +2090,7 @@ fn ten_thousand_vias_and_many_tracks_survive_reopening() -> Result<()> {
             layer: CopperLayer::Inner(1 + u8::from(k.is_multiple_of(2))),
             teardrop: None,
             locked: false,
+            arc: None,
         });
         k += 1;
     }
@@ -2542,6 +2550,7 @@ pub(super) fn four_layer_shaped() -> Result<Project> {
             layer,
             teardrop: None,
             locked: false,
+            arc: None,
         });
     }
     project.vias.push(sparksmith_core::Via {

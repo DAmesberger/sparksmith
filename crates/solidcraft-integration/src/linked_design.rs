@@ -1796,7 +1796,7 @@ mod tests {
         let rough_under = RoughPosition {
             instance: inst_id,
             position: left_pt,
-            rotation: Angle::ZERO,
+            rotation_mdeg: Angle::ZERO,
             side: Layer::Top,
         };
         let note_under = eval_height(&project, &rough_under);

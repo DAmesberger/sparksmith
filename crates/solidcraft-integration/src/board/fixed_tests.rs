@@ -794,7 +794,7 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
             binding: AssemblyBinding {
                 board_param: param.clone(),
                 assembly_param: "inner".into(),
-                value: Nm::from_mm_f64_rounded(width)?,
+                value_nm: Nm::from_mm_f64_rounded(width)?,
             },
         }),
     )?;

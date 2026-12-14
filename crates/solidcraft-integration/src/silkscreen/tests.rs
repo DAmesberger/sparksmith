@@ -164,6 +164,7 @@ fn legend_over_a_track_stands_on_its_mask_cap() -> Result<()> {
         layer: CopperLayer::Top,
         teardrop: None,
         locked: false,
+        arc: None,
     });
     let model = crate::project::build(&project)?;
     let films: Vec<&Geometry> = model

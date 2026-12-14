@@ -61,6 +61,7 @@ fn four_layer() -> Result<(Project, [Id; 2], [Id; 2])> {
             layer,
             teardrop: None,
             locked: false,
+            arc: None,
         });
         tracks[k] = id;
     }
