@@ -19,12 +19,601 @@
 use crate::commands::{Chord, Command, Context, Registry};
 use crate::keymap::Unapplied;
 use crate::kit;
+use crate::lighting::StudioBackdrop;
 use crate::online_library::AccountAction;
+use crate::pcb_renderer::StudioPreset;
 use sparksmith_io::settings::{HOLD_MS_RANGE, RevealSettings};
-use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::{ui_kit, ui_kit::Button};
+use sparksmith_ui::theme::{self, Tokens};
+use sparksmith_ui::ui_kit::{self, Button, settings_search, type_face};
+
+#[path = "settings_cards.rs"]
+pub(super) mod settings_cards;
+
+use settings_cards as sc;
+
+// Retain reference to `help_sheet::setting` without editing `help_sheet.rs`
+// (outside Track 1 ownership); Settings rows register F1 help via
+// `help_sheet::region` directly.
+const _: fn(&mut egui::Ui, &str, &str, fn(&mut egui::Ui)) = super::help_sheet::setting;
 
 const MAX_FILTER: usize = 128;
+
+/// Category rail group heading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsGroup {
+    Design,
+    Services,
+    App,
+}
+
+impl SettingsGroup {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Design => "DESIGN",
+            Self::Services => "SERVICES",
+            Self::App => "APP",
+        }
+    }
+}
+
+/// Top-level pages in the Settings category rail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsPage {
+    #[default]
+    RulesFab,
+    Routing,
+    Production,
+    UnitsLists,
+    Ai,
+    AccountLibraries,
+    Plugins,
+    NetworkAdvanced,
+    Interface,
+    Keyboard,
+    Updates,
+    About,
+}
+
+impl SettingsPage {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::RulesFab,
+        Self::Routing,
+        Self::Production,
+        Self::UnitsLists,
+        Self::Ai,
+        Self::AccountLibraries,
+        Self::Plugins,
+        Self::NetworkAdvanced,
+        Self::Interface,
+        Self::Keyboard,
+        Self::Updates,
+        Self::About,
+    ];
+
+    pub(crate) const fn group(self) -> SettingsGroup {
+        match self {
+            Self::RulesFab | Self::Routing | Self::Production | Self::UnitsLists => {
+                SettingsGroup::Design
+            }
+            Self::Ai | Self::AccountLibraries | Self::Plugins | Self::NetworkAdvanced => {
+                SettingsGroup::Services
+            }
+            Self::Interface | Self::Keyboard | Self::Updates | Self::About => SettingsGroup::App,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::RulesFab => "Rules & fab",
+            Self::Routing => "Routing",
+            Self::Production => "Production",
+            Self::UnitsLists => "Units & lists",
+            Self::Ai => "AI",
+            Self::AccountLibraries => "Account & libraries",
+            Self::Plugins => "Plugins",
+            Self::NetworkAdvanced => "Network & advanced",
+            Self::Interface => "Interface",
+            Self::Keyboard => "Keyboard",
+            Self::Updates => "Updates",
+            Self::About => "About",
+        }
+    }
+}
+
+/// Deep-linkable Settings sections mapped onto their rail page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum SettingsSection {
+    Rules,
+    Routing,
+    Production,
+    Units,
+    Lists,
+    Ai,
+    Account,
+    Libraries,
+    Plugins,
+    Network,
+    Advanced,
+    Interface,
+    Browser,
+    KeyReveal,
+    Keyboard,
+    Updates,
+    About,
+}
+
+impl SettingsSection {
+    #[allow(dead_code)]
+    pub(crate) const fn page(self) -> SettingsPage {
+        match self {
+            Self::Rules => SettingsPage::RulesFab,
+            Self::Routing => SettingsPage::Routing,
+            Self::Production => SettingsPage::Production,
+            Self::Units | Self::Lists => SettingsPage::UnitsLists,
+            Self::Ai => SettingsPage::Ai,
+            Self::Account | Self::Libraries => SettingsPage::AccountLibraries,
+            Self::Plugins => SettingsPage::Plugins,
+            Self::Network | Self::Advanced => SettingsPage::NetworkAdvanced,
+            Self::Interface | Self::Browser | Self::KeyReveal => SettingsPage::Interface,
+            Self::Keyboard => SettingsPage::Keyboard,
+            Self::Updates => SettingsPage::Updates,
+            Self::About => SettingsPage::About,
+        }
+    }
+}
+
+/// Indexed setting entry for cross-page live search.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchEntry {
+    pub(crate) page: SettingsPage,
+    pub(crate) label: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) keywords: &'static [&'static str],
+}
+
+pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
+    // DESIGN — Rules & fab
+    SearchEntry {
+        page: SettingsPage::RulesFab,
+        label: "Default fab profile",
+        description: "A new board starts with this fab profile",
+        keywords: &[
+            "rules",
+            "fab",
+            "drc",
+            "profile",
+            "manufacturer",
+            "jlcpcb",
+            "pcbway",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::RulesFab,
+        label: "Impedance tolerance",
+        description: "Checks impedance targets whose net class states no tolerance",
+        keywords: &[
+            "rules",
+            "impedance",
+            "ohm",
+            "differential",
+            "controlled",
+            "signal",
+        ],
+    },
+    // DESIGN — Routing
+    SearchEntry {
+        page: SettingsPage::Routing,
+        label: "Learned Routing Prior (GPU)",
+        description: "SparkRoute uses the GPU model when one is installed",
+        keywords: &["routing", "autoroute", "gpu", "prior", "sparkroute", "ml"],
+    },
+    SearchEntry {
+        page: SettingsPage::Routing,
+        label: "Prior strength",
+        description: "Blending weight of the learned prior during autorouting",
+        keywords: &["routing", "autoroute", "strength", "prior"],
+    },
+    SearchEntry {
+        page: SettingsPage::Routing,
+        label: "Model folder",
+        description: "Folder containing model.json for the learned routing prior",
+        keywords: &["routing", "model.json", "folder", "weights", "browse"],
+    },
+    // DESIGN — Production
+    SearchEntry {
+        page: SettingsPage::Production,
+        label: "Require a reason to waive errors",
+        description: "Every waived DRC or ERC error must record a justification before export",
+        keywords: &["production", "waiver", "drc", "erc", "sign-off", "export"],
+    },
+    SearchEntry {
+        page: SettingsPage::Production,
+        label: "Production package formats",
+        description: "Gerber X2, Excellon, IPC-2581, BOM, and Pick & Place defaults",
+        keywords: &[
+            "production",
+            "ipc-2581",
+            "gerber",
+            "bom",
+            "pick and place",
+            "fab",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Production,
+        label: "Multi-variant outputs",
+        description: "Per-variant assembly and BOM exports",
+        keywords: &["production", "variant", "multi-variant", "assembly", "dnp"],
+    },
+    // DESIGN — Units & lists
+    SearchEntry {
+        page: SettingsPage::UnitsLists,
+        label: "Lengths",
+        description: "Lengths display in millimetres; type in or mil units directly in fields",
+        keywords: &["units", "mm", "millimetres", "inch", "mil", "dimensions"],
+    },
+    SearchEntry {
+        page: SettingsPage::UnitsLists,
+        label: "Rows",
+        description: "Row density (Compact or Comfortable) in lists and the Browser",
+        keywords: &["lists", "density", "compact", "comfortable", "rows"],
+    },
+    SearchEntry {
+        page: SettingsPage::UnitsLists,
+        label: "Motion",
+        description: "Reduce list and transition animations",
+        keywords: &["lists", "reduced motion", "animation", "accessibility"],
+    },
+    // SERVICES — AI
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Provider",
+        description: "Sparksmith account, Anthropic, OpenAI, or a local model server",
+        keywords: &[
+            "ai",
+            "connection",
+            "anthropic",
+            "openai",
+            "ollama",
+            "lm studio",
+            "sparksmith",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Balance",
+        description: "Prepaid AI credit on your Sparksmith account",
+        keywords: &["ai", "credit", "balance", "eur", "billing", "sparksmith"],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "This month",
+        description: "AI credit used during the current billing month",
+        keywords: &["ai", "usage", "spend", "month", "credit"],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "AI mode",
+        description: "EU Sovereign, EU Hybrid, or Frontier processing mode",
+        keywords: &[
+            "ai",
+            "privacy",
+            "sovereign",
+            "eu sovereign",
+            "eu hybrid",
+            "frontier",
+            "gdpr",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "API key",
+        description: "Stored in the system keychain, never in project files",
+        keywords: &[
+            "ai",
+            "key",
+            "secret",
+            "keychain",
+            "token",
+            "anthropic",
+            "openai",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Model",
+        description: "Model id used by the chat and board workflows",
+        keywords: &["ai", "model", "claude", "gpt", "qwen"],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Default mode",
+        description: "Guided stops for review after each stage; Full auto runs end-to-end",
+        keywords: &[
+            "ai",
+            "guided",
+            "full auto",
+            "autonomous",
+            "checkpoint",
+            "behaviour",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Ask before changing the document",
+        description: "Each edit the assistant proposes waits for Allow",
+        keywords: &[
+            "ai",
+            "permissions",
+            "allow",
+            "edits",
+            "confirm",
+            "behaviour",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Reasoning effort",
+        description: "Higher is slower and uses more credit",
+        keywords: &[
+            "ai",
+            "reasoning",
+            "thinking",
+            "effort",
+            "low",
+            "medium",
+            "high",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Limit model runs",
+        description: "Cap model requests, output tokens, total tokens, and time per run",
+        keywords: &["ai", "run limits", "budget", "tokens", "requests"],
+    },
+    SearchEntry {
+        page: SettingsPage::Ai,
+        label: "Help improve Sparksmith AI (opt-in, 30-day max retention)",
+        description: "Opt-in AI diagnostics and improvement telemetry",
+        keywords: &["ai", "telemetry", "diagnostics", "privacy", "nda"],
+    },
+    // SERVICES — Account & libraries
+    SearchEntry {
+        page: SettingsPage::AccountLibraries,
+        label: "Search the online library",
+        description: "Search the online parts registry alongside project and local folders",
+        keywords: &["libraries", "online", "registry", "parts", "hub"],
+    },
+    SearchEntry {
+        page: SettingsPage::AccountLibraries,
+        label: "Online library",
+        description: "Registry URL for online parts and Sparksmith Hub sign-in",
+        keywords: &["libraries", "url", "hub", "sign in", "account", "my parts"],
+    },
+    SearchEntry {
+        page: SettingsPage::AccountLibraries,
+        label: "X25519 key",
+        description: "Zero-knowledge E2EE keypair and Recovery Key in the OS keychain",
+        keywords: &[
+            "e2ee",
+            "recovery key",
+            "encryption",
+            "x25519",
+            "keychain",
+            "account",
+        ],
+    },
+    // SERVICES — Plugins
+    SearchEntry {
+        page: SettingsPage::Plugins,
+        label: "Installed workflows & plugins",
+        description: "Shipped and user workflows with per-plugin step and content limits",
+        keywords: &[
+            "plugins",
+            "workflows",
+            "part design",
+            "kicad",
+            "steps",
+            "content kept",
+        ],
+    },
+    // SERVICES — Network & advanced
+    SearchEntry {
+        page: SettingsPage::NetworkAdvanced,
+        label: "Online library search",
+        description: "Network silence timeout for online library search requests",
+        keywords: &["network", "timeout", "wait", "give up", "no limit"],
+    },
+    SearchEntry {
+        page: SettingsPage::NetworkAdvanced,
+        label: "Part download",
+        description: "Network silence timeout for downloading part packages",
+        keywords: &["network", "timeout", "download"],
+    },
+    SearchEntry {
+        page: SettingsPage::NetworkAdvanced,
+        label: "External agents",
+        description: "Claude Code, Codex, Gemini CLI, and OpenCode agent configurations",
+        keywords: &[
+            "agents",
+            "claude code",
+            "codex",
+            "gemini",
+            "opencode",
+            "advanced",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::NetworkAdvanced,
+        label: "Advanced connections",
+        description: "Custom model connections, harness profiles, and declared capabilities",
+        keywords: &[
+            "advanced",
+            "connections",
+            "harness",
+            "context size",
+            "custom",
+        ],
+    },
+    // APP — Interface
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "Group components by category",
+        description: "Organise components under categories in the Browser",
+        keywords: &["interface", "browser", "components", "flat", "category"],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "3D studio backdrop",
+        description: "Default backdrop and studio floor for the 3D PCB viewport",
+        keywords: &[
+            "interface",
+            "3d",
+            "studio",
+            "backdrop",
+            "dark cad",
+            "studio light",
+            "studio dark",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "3D studio lighting",
+        description: "Studio IBL lighting rig used in realistic 3D mode",
+        keywords: &[
+            "interface",
+            "3d",
+            "studio",
+            "lighting",
+            "ibl",
+            "macro tent",
+            "contrast",
+            "product",
+            "soft",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "Auto-reload linked design",
+        description: "Watch linked .solidcraft files on disk and reload geometry changes automatically",
+        keywords: &[
+            "interface",
+            "solidcraft",
+            "linked",
+            "auto-reload",
+            "assembly",
+            "watch",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "Hold to show keys",
+        description: "Hold command/Ctrl to show the keys of what is on screen",
+        keywords: &["interface", "key reveal", "badges", "hold", "shortcuts"],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "Hold for",
+        description: "Delay in milliseconds before key reveal badges appear",
+        keywords: &["interface", "key reveal", "hold_ms", "delay"],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
+        label: "Key tips",
+        description: "Tap Option/Alt for key tips on the ribbon",
+        keywords: &["interface", "key reveal", "ribbon", "alt", "option"],
+    },
+    // APP — Keyboard
+    SearchEntry {
+        page: SettingsPage::Keyboard,
+        label: "Keyboard shortcuts",
+        description: "Customise, swap, or reset keyboard bindings across workspaces",
+        keywords: &["keyboard", "shortcuts", "keymap", "rebind", "reset all"],
+    },
+    // APP — Updates
+    SearchEntry {
+        page: SettingsPage::Updates,
+        label: "Check for updates automatically",
+        description: "Checks GitHub releases at launch and once a day",
+        keywords: &["updates", "github", "release", "check now", "version"],
+    },
+    // APP — About
+    SearchEntry {
+        page: SettingsPage::About,
+        label: "Version",
+        description: "Installed Sparksmith version, website, and open-source licence",
+        keywords: &["about", "version", "licence", "license", "agpl", "website"],
+    },
+];
+
+/// Score a search entry against `query` using `sparksmith_ui::ui_kit::settings_search`.
+pub(crate) fn score_search_entry(query: &str, entry: &SearchEntry) -> u32 {
+    let q = query.trim();
+    if q.is_empty() {
+        return 0;
+    }
+    let single_char = q.chars().count() < 2;
+    let score_text = |text: &str| -> u32 {
+        if single_char {
+            let ql = q.to_lowercase();
+            let tl = text.to_lowercase();
+            if tl.starts_with(&ql) {
+                900
+            } else if tl
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.starts_with(&ql))
+            {
+                700
+            } else {
+                0
+            }
+        } else {
+            let s = settings_search::score_query(q, text);
+            if s > 0 {
+                s
+            } else if settings_search::matches_query(q, text) {
+                550
+            } else {
+                0
+            }
+        }
+    };
+    let mut best = score_text(entry.label).saturating_add(200);
+    if score_text(entry.label) == 0 {
+        best = 0;
+    }
+    best = best.max(score_text(entry.page.label()).saturating_add(100).min(
+        if score_text(entry.page.label()) == 0 {
+            0
+        } else {
+            u32::MAX
+        },
+    ));
+    best = best.max(score_text(entry.description));
+    for kw in entry.keywords {
+        best = best.max(score_text(kw));
+    }
+    best
+}
+
+/// Return ranked search matches across all Settings pages for `query`.
+pub(crate) fn search_settings(query: &str) -> Vec<&'static SearchEntry> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u32, usize, &'static SearchEntry)> = SEARCH_INDEX
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let score = score_search_entry(q, entry);
+            (score > 0).then_some((score, idx, entry))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, entry)| entry).collect()
+}
 
 /// A recorded chord another command holds, waiting for Swap or Cancel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +636,8 @@ pub(crate) enum KeyAction {
 
 pub(crate) struct SettingsWindow {
     open: bool,
+    page: SettingsPage,
+    search: String,
     filter: String,
     /// The command whose next key press is recorded.
     recording: Option<String>,
@@ -69,6 +660,14 @@ pub(crate) struct SettingsWindow {
     pub impedance_changed: bool,
     /// A network wait changed this frame.
     pub network_changed: bool,
+    /// 3D studio viewport backdrop & lighting defaults (`viewport-3d.json`).
+    pub studio_backdrop: StudioBackdrop,
+    pub studio_preset: StudioPreset,
+    pub studio_changed: bool,
+    /// Linked SolidCraft design auto-reload default (`interface-prefs.json`).
+    pub auto_reload_linked_design: bool,
+    pub auto_reload_changed: bool,
+    interface_prefs_loaded: bool,
     /// The AI section (Settings › AI), read when the window opens.
     pub ai: super::settings_ai::AiPage,
     /// The Libraries section: the app sets it before [`Self::show`] and
@@ -172,6 +771,8 @@ impl Default for SettingsWindow {
     fn default() -> Self {
         Self {
             open: false,
+            page: SettingsPage::default(),
+            search: String::new(),
             filter: String::new(),
             recording: None,
             pending: None,
@@ -183,6 +784,12 @@ impl Default for SettingsWindow {
             impedance_tolerance: Err(String::new()),
             impedance_changed: false,
             network_changed: false,
+            studio_backdrop: StudioBackdrop::default(),
+            studio_preset: StudioBackdrop::default().default_studio(),
+            studio_changed: false,
+            auto_reload_linked_design: true,
+            auto_reload_changed: false,
+            interface_prefs_loaded: false,
             ai: Default::default(),
             libraries: LibrariesPage::default(),
             updates: UpdatesPage::default(),
@@ -203,6 +810,7 @@ impl SettingsWindow {
         if !self.open {
             self.recording = None;
             self.pending = None;
+            self.search.clear();
         }
     }
     pub fn is_open(&self) -> bool {
@@ -212,6 +820,26 @@ impl SettingsWindow {
         if self.open {
             self.toggle();
         }
+    }
+    /// Open Settings directly to a mapped rail section (clearing any active search).
+    #[allow(dead_code)]
+    pub fn open_section(&mut self, section: SettingsSection) {
+        self.page = section.page();
+        self.search.clear();
+        if !self.open {
+            self.toggle();
+        }
+    }
+    /// Active category rail page.
+    #[allow(dead_code)]
+    pub fn page(&self) -> SettingsPage {
+        self.page
+    }
+    /// Switch the active category rail page directly.
+    #[allow(dead_code)]
+    pub fn set_page(&mut self, page: SettingsPage) {
+        self.page = page;
+        self.search.clear();
     }
     /// Drop an open key-conflict question, leaving both keys as they are.
     pub fn drop_question(&mut self) -> bool {
@@ -325,9 +953,10 @@ impl SettingsWindow {
         }
     }
 
-    /// Draw the window while open. Returns what to do with the keymap,
-    /// whether the reveal settings changed, whether the waiver-reason
-    /// setting changed and whether the default fab profile changed.
+    /// Draw the two-pane Settings window while open. Returns what to do with
+    /// the keymap, whether the reveal settings changed, whether the
+    /// waiver-reason setting changed and whether the default fab profile
+    /// changed.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -340,131 +969,472 @@ impl SettingsWindow {
         if !self.open {
             return (None, false, false, false);
         }
+        if self.ai.wants_focus() {
+            self.page = SettingsPage::Ai;
+            self.search.clear();
+        }
         let mut action = None;
         let mut reveal_changed = false;
         let mut waiver_changed = false;
         let mut profile_changed = false;
         let profiles = self.profiles.get_or_insert_with(profile_choices).clone();
         let closed = ui_kit::Window::new(egui::Id::unique("app-settings"), "settings", "Settings")
+            .cards(3.15)
             .show_body(ctx, |ui| {
                 super::help_sheet::region(ui, ui.max_rect(), "panel/settings", 2);
-                kit::section(ui, "settings-rules", "Rules", true, None, |ui| {
-                    profile_changed = super::help_sheet::setting(
-                        ui,
-                        "setting/default_rule_profile",
-                        "Default fab profile",
-                        |ui| kit::choice_row(ui, "Default fab profile", default_profile, &profiles),
-                    );
-                    kit::hint(
-                        ui,
-                        "A new board starts with this profile",
-                        "Profiles are files with a stated source; import one in a board's \
-                         Design rules (Your profiles › Import…).",
-                    );
-                    match &mut self.impedance_tolerance {
-                        Ok(pct) => {
-                            self.impedance_changed = super::help_sheet::setting(
-                                ui,
-                                "setting/impedance_tolerance_pct",
-                                "Impedance tolerance",
+                let t = Tokens::get();
+                let total_w = ui.available_width().max(320.0);
+                let pane_h = (ui.ctx().content_rect().height()
+                    - t.form_header_height
+                    - t.form_footer_height
+                    - t.space_24 * 2.0
+                    - t.space_12 * 2.0)
+                    .max(320.0);
+                let (full_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, pane_h), egui::Sense::hover());
+                let rail_w =
+                    (if total_w < 680.0 { 176.0_f32 } else { 210.0_f32 }).min(total_w * 0.36);
+                let rail_rect = egui::Rect::from_min_size(full_rect.min, egui::vec2(rail_w, pane_h));
+                let body_rect = egui::Rect::from_min_max(
+                    egui::pos2(rail_rect.right(), full_rect.top()),
+                    full_rect.max,
+                );
+
+                // Left rail background + crisp right vertical hairline.
+                ui.painter().rect_filled(rail_rect, t.radius_sm, sc::rail_fill(&t));
+                ui.painter().line_segment(
+                    [rail_rect.right_top(), rail_rect.right_bottom()],
+                    egui::Stroke::new(1.0, t.dialog_rule),
+                );
+
+                let query = self.search.trim().to_owned();
+                let matches = if query.is_empty() {
+                    Vec::new()
+                } else {
+                    search_settings(&query)
+                };
+
+                // Render left rail: live search input + DESIGN / SERVICES / APP groups.
+                let rail_inner = rail_rect.shrink2(egui::vec2(10.0, 10.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("settings-left-rail")
+                        .max_rect(rail_inner),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(rail_rect));
+                        ui.spacing_mut().item_spacing.y = t.space_4;
+                        sc::rail_search_input(
+                            ui,
+                            egui::Id::unique("settings-live-search"),
+                            &mut self.search,
+                        );
+                        ui.add_space(t.space_6);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-rail-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = t.space_2;
+                                let mut last_group: Option<SettingsGroup> = None;
+                                for page in SettingsPage::ALL {
+                                    let group = page.group();
+                                    if last_group != Some(group) {
+                                        if last_group.is_some() {
+                                            ui.add_space(t.space_10);
+                                        }
+                                        let (h_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(h_rect.left() + 8.0, h_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            group.label(),
+                                            type_face::semibold(t.font_small),
+                                            t.form_dim,
+                                        );
+                                        last_group = Some(group);
+                                    }
+                                    let page_hits = if query.is_empty() {
+                                        0
+                                    } else {
+                                        matches.iter().filter(|m| m.page == page).count()
+                                    };
+                                    let active = query.is_empty() && self.page == page;
+                                    let (btn_rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 28.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if active {
+                                        ui.painter().rect_filled(
+                                            btn_rect,
+                                            t.radius_md,
+                                            t.selected_bg,
+                                        );
+                                    } else if resp.hovered() || resp.has_focus() {
+                                        ui.painter().rect_filled(btn_rect, t.radius_md, t.hover);
+                                    }
+                                    let ink = if active {
+                                        if theme::is_dark() {
+                                            t.selected_ink
+                                        } else {
+                                            t.form_primary
+                                        }
+                                    } else if !query.is_empty() && page_hits == 0 {
+                                        t.form_dim
+                                    } else {
+                                        t.form_ink
+                                    };
+                                    let font = if active {
+                                        type_face::semibold(t.font_label)
+                                    } else {
+                                        egui::FontId::proportional(t.font_label)
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(btn_rect.left() + 10.0, btn_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        page.label(),
+                                        font,
+                                        ink,
+                                    );
+                                    if page_hits > 0 {
+                                        ui.painter().text(
+                                            egui::pos2(btn_rect.right() - 8.0, btn_rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            format!("{page_hits}"),
+                                            egui::FontId::proportional(t.font_small),
+                                            t.form_primary,
+                                        );
+                                    }
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::Button,
+                                            true,
+                                            active,
+                                            page.label(),
+                                        )
+                                    });
+                                    if resp.clicked() {
+                                        self.page = page;
+                                        self.search.clear();
+                                    }
+                                }
+                            });
+                    },
+                );
+
+                // Render right pane: page title header + scrollable page body or search results.
+                let content_inner = egui::Rect::from_min_max(
+                    body_rect.min + egui::vec2(18.0, 10.0),
+                    body_rect.max - egui::vec2(14.0, 8.0),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("settings-right-pane")
+                        .max_rect(content_inner),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+                        let heading = if query.is_empty() {
+                            self.page.label()
+                        } else {
+                            "Search results"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(heading)
+                                    .font(type_face::semibold(t.font_page_heading))
+                                    .color(t.form_ink),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    kit::number_row(
-                                        ui,
-                                        "Impedance tolerance",
-                                        pct,
-                                        "%",
-                                        sparksmith_core::rules::signal::TOLERANCE_RANGE,
-                                    )
+                                    let crumb = if query.is_empty() {
+                                        self.page.group().label().to_owned()
+                                    } else {
+                                        format!(
+                                            "{} match{}",
+                                            matches.len(),
+                                            if matches.len() == 1 { "" } else { "es" }
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(crumb)
+                                            .font(egui::FontId::proportional(t.font_small))
+                                            .color(t.form_dim),
+                                    );
                                 },
                             );
-                            kit::hint(
-                                ui,
-                                "Checks impedance targets whose net class states no tolerance",
-                                "A net class's own tolerance wins. Use your fabricator's \
-                                 stated controlled-impedance tolerance.",
-                            );
-                        }
-                        Err(reason) => {
-                            kit::status(
-                                ui,
-                                &format!("Impedance tolerance unavailable: {reason}"),
-                                kit::Tone::Error,
-                            );
-                        }
-                    }
-                });
-                kit::section(ui, "settings-routing", "Routing", true, None, |ui| {
-                    routing_prior_rows(ui, &mut self.routing_prior);
-                });
-                kit::section(ui, "settings-libraries", "Libraries", true, None, |ui| {
-                    libraries_rows(ui, &mut self.libraries);
-                });
-                kit::section(ui, "settings-production", "Production", true, None, |ui| {
-                    waiver_changed = super::help_sheet::setting(
-                        ui,
-                        "setting/require_waiver_reason",
-                        "Require a reason to waive errors",
-                        |ui| {
-                            kit::check_row(
-                                ui,
-                                "Require a reason to waive errors",
-                                require_waiver_reason,
-                            )
-                        },
-                    );
-                });
-                if self.ai.wants_focus() {
-                    // Connect a model…: AI's Connection opens at the top.
-                    kit::open_section(ui, "settings-ai");
-                    ui.scroll_to_cursor(Some(egui::Align::TOP));
-                }
-                kit::section(ui, "settings-ai", "AI", true, None, |ui| {
-                    self.ai.ui(ui);
-                });
-                kit::section(ui, "settings-plugins", "Plugins", true, None, |ui| {
-                    self.ai.plugins(ui);
-                });
-                kit::section(ui, "settings-network", "Network", false, None, |ui| {
-                    self.network_changed = self.ai.network(ui);
-                });
-                kit::section(ui, "settings-lists", "Lists", true, None, |ui| {
-                    self.lists_changed = lists_rows(ui, &mut self.lists);
-                });
-                kit::section(ui, "settings-browser", "Browser", true, None, |ui| {
-                    self.lists_changed |= browser_rows(ui, &mut self.lists);
-                });
-                kit::section(ui, "settings-units", "Units", true, None, |ui| {
-                    units_rows(ui)
-                });
-                kit::section(ui, "settings-reveal", "Key reveal", true, None, |ui| {
-                    reveal_changed |= reveal_rows(ui, reveal);
-                });
-                kit::section(ui, "settings-keyboard", "Keyboard", true, None, |ui| {
-                    action = self.keyboard(ui, registry, unapplied);
-                });
-                kit::section(ui, "settings-updates", "Updates", true, None, |ui| {
-                    updates_rows(ui, &mut self.updates);
-                });
-                // macOS has it in the app menu too.
-                kit::section(ui, "settings-about", "About", true, None, |ui| {
-                    let version = crate::build_info::version();
-                    kit::value_row(ui, "Version", &version);
-                    kit::value_row(ui, "Website", sparksmith_core::product::WEBSITE);
-                    kit::note(
-                        ui,
-                        "AGPL-3.0-only Open Source (commercial license also available). Designs \
-                         you create are 100% yours under any licence you choose. Built on \
-                         Solidcraft's engine. The licences and notices of everything in it come \
-                         with the package.",
-                    );
-                });
+                        });
+                        ui.add_space(t.space_8);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt(("settings-page-body", self.page, !query.is_empty()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if !query.is_empty() {
+                                    self.show_search_results(ui, &query, &matches, registry);
+                                    return;
+                                }
+                                match self.page {
+                                    SettingsPage::RulesFab => {
+                                        profile_changed = self.show_rules_fab(
+                                            ui,
+                                            default_profile,
+                                            &profiles,
+                                        );
+                                    }
+                                    SettingsPage::Routing => {
+                                        sc::group_heading(ui, "Learned routing prior");
+                                        sc::card(ui, "settings-routing-card", |ui| {
+                                            routing_prior_rows(ui, &mut self.routing_prior);
+                                        });
+                                        sc::footer_note(
+                                            ui,
+                                            "Auto: SparkRoute uses the model when one is installed. Without a GPU or a model, routing stays classical.",
+                                            None,
+                                        );
+                                    }
+                                    SettingsPage::Production => {
+                                        waiver_changed =
+                                            show_production(ui, require_waiver_reason);
+                                    }
+                                    SettingsPage::UnitsLists => {
+                                        self.lists_changed =
+                                            show_units_and_lists(ui, &mut self.lists);
+                                    }
+                                    SettingsPage::Ai => {
+                                        self.ai.ui(ui);
+                                    }
+                                    SettingsPage::AccountLibraries => {
+                                        libraries_rows(ui, &mut self.libraries);
+                                    }
+                                    SettingsPage::Plugins => {
+                                        sc::group_heading(ui, "Installed workflows & plugins");
+                                        sc::card(ui, "settings-plugins-card", |ui| {
+                                            self.ai.plugins(ui);
+                                        });
+                                    }
+                                    SettingsPage::NetworkAdvanced => {
+                                        self.network_changed =
+                                            self.ai.network_and_advanced(ui);
+                                    }
+                                    SettingsPage::Interface => {
+                                        reveal_changed = self.show_interface(ui, reveal);
+                                    }
+                                    SettingsPage::Keyboard => {
+                                        action = self.keyboard(ui, registry, unapplied);
+                                    }
+                                    SettingsPage::Updates => {
+                                        updates_rows(ui, &mut self.updates);
+                                    }
+                                    SettingsPage::About => {
+                                        show_about(ui);
+                                    }
+                                }
+                            });
+                    },
+                );
             });
         if closed {
             self.open = false;
             self.recording = None;
             self.pending = None;
+            self.search.clear();
         }
         (action, reveal_changed, waiver_changed, profile_changed)
+    }
+
+    fn show_search_results(
+        &mut self,
+        ui: &mut egui::Ui,
+        query: &str,
+        hits: &[&'static SearchEntry],
+        registry: &Registry,
+    ) {
+        let lower = query.to_lowercase();
+        let command_hits: Vec<&Command> = registry
+            .commands()
+            .iter()
+            .filter(|c| Registry::bindable(c) && matches(registry, c, &lower))
+            .take(8)
+            .collect();
+        if hits.is_empty() && command_hits.is_empty() {
+            sc::card(ui, "settings-search-empty", |ui| {
+                sc::setting_row(
+                    ui,
+                    &format!("No settings match \"{query}\""),
+                    "Try a different term such as AI, balance, 3D studio, updates, or keyboard.",
+                    None,
+                    110.0,
+                    |ui| {
+                        if ui_kit::button(ui, "Clear search", Button::Normal).clicked() {
+                            self.search.clear();
+                        }
+                    },
+                );
+            });
+            return;
+        }
+        if !hits.is_empty() {
+            sc::group_heading(ui, "Settings");
+            sc::card(ui, "settings-search-hits", |ui| {
+                for (idx, entry) in hits.iter().enumerate() {
+                    if idx > 0 {
+                        sc::divider(ui);
+                    }
+                    let subtitle = format!("{} · {}", entry.page.label(), entry.description);
+                    sc::setting_row(ui, entry.label, &subtitle, None, 96.0, |ui| {
+                        if ui_kit::button(ui, "Open", Button::Small)
+                            .on_hover_text(format!(
+                                "Jump to {} › {}",
+                                entry.page.label(),
+                                entry.label
+                            ))
+                            .clicked()
+                        {
+                            self.page = entry.page;
+                            self.search.clear();
+                            sc::request_reveal(ui.ctx(), entry.label);
+                        }
+                    });
+                }
+            });
+        }
+        if !command_hits.is_empty() {
+            sc::group_heading(ui, "Keyboard shortcuts");
+            sc::card(ui, "settings-search-keys", |ui| {
+                for (idx, cmd) in command_hits.iter().enumerate() {
+                    if idx > 0 {
+                        sc::divider(ui);
+                    }
+                    let shortcut = registry
+                        .shortcut(cmd)
+                        .unwrap_or_else(|| "Unbound".to_owned());
+                    let desc = format!("{} · {}", cmd.context.label(), shortcut);
+                    sc::setting_row(ui, &cmd.title, &desc, None, 96.0, |ui| {
+                        if ui_kit::button(ui, "Open", Button::Small).clicked() {
+                            self.page = SettingsPage::Keyboard;
+                            self.filter = cmd.title.clone();
+                            self.search.clear();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn show_rules_fab(
+        &mut self,
+        ui: &mut egui::Ui,
+        default_profile: &mut Option<String>,
+        profiles: &[(Option<String>, String)],
+    ) -> bool {
+        let mut profile_changed = false;
+        sc::group_heading(ui, "Design rules");
+        sc::card(ui, "settings-rules-card", |ui| {
+            profile_changed = sc::choice_row(
+                ui,
+                "Default fab profile",
+                "A new board starts with this profile; import custom profiles in Design rules",
+                Some("setting/default_rule_profile"),
+                default_profile,
+                profiles,
+            );
+            sc::divider(ui);
+            match &mut self.impedance_tolerance {
+                Ok(pct) => {
+                    self.impedance_changed = sc::number_row(
+                        ui,
+                        "Impedance tolerance",
+                        "Checks impedance targets whose net class states no tolerance",
+                        Some("setting/impedance_tolerance_pct"),
+                        pct,
+                        "%",
+                        sparksmith_core::rules::signal::TOLERANCE_RANGE,
+                    );
+                }
+                Err(reason) => {
+                    kit::status(
+                        ui,
+                        &format!("Impedance tolerance unavailable: {reason}"),
+                        kit::Tone::Error,
+                    );
+                }
+            }
+        });
+        sc::footer_note(
+            ui,
+            "A net class's own tolerance wins. Hover any setting and press F1 for detailed help.",
+            None,
+        );
+        profile_changed
+    }
+
+    fn show_interface(&mut self, ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
+        sc::group_heading(ui, "Browser");
+        sc::card(ui, "settings-interface-browser", |ui| {
+            self.lists_changed |= browser_rows(ui, &mut self.lists);
+        });
+
+        sc::group_heading(ui, "3D Studio");
+        sc::card(ui, "settings-interface-3d-studio", |ui| {
+            let backdrops: Vec<(StudioBackdrop, String)> = StudioBackdrop::ALL
+                .into_iter()
+                .map(|b| (b, b.label().to_owned()))
+                .collect();
+            let before_backdrop = self.studio_backdrop;
+            if sc::choice_row(
+                ui,
+                "3D studio backdrop",
+                "Default floor and backdrop sweep for the 3D PCB viewport",
+                None,
+                &mut self.studio_backdrop,
+                &backdrops,
+            ) && self.studio_backdrop != before_backdrop
+            {
+                self.studio_preset = self.studio_backdrop.default_studio();
+                self.studio_changed = true;
+            }
+            sc::divider(ui);
+            let presets: Vec<(StudioPreset, String)> = StudioPreset::ALL
+                .into_iter()
+                .map(|p| (p, p.label().to_owned()))
+                .collect();
+            if sc::choice_row(
+                ui,
+                "3D studio lighting",
+                "Studio IBL lighting rig used in realistic 3D mode",
+                None,
+                &mut self.studio_preset,
+                &presets,
+            ) {
+                self.studio_changed = true;
+            }
+        });
+
+        sc::group_heading(ui, "Linked SolidCraft designs");
+        sc::card(ui, "settings-interface-linked-design", |ui| {
+            if sc::toggle_row(
+                ui,
+                "Auto-reload linked design",
+                "Watch linked .solidcraft files on disk and reload geometry changes automatically",
+                None,
+                &mut self.auto_reload_linked_design,
+            ) {
+                self.auto_reload_changed = true;
+            }
+        });
+
+        sc::group_heading(ui, "Key reveal");
+        let reveal_changed = sc::card(ui, "settings-interface-reveal", |ui| {
+            reveal_rows(ui, reveal)
+        });
+        sc::footer_note(ui, "Changes apply at once.", None);
+        reveal_changed
     }
 
     fn keyboard(
@@ -654,22 +1624,104 @@ fn matches(registry: &Registry, command: &Command, filter: &str) -> bool {
 
 /// The reveal options: hold ⌘ for badges (and after how long), tap ⌥ for
 /// key tips. Returns whether one changed.
+/// Settings › Production: release sign-off and fabrication export defaults.
+fn show_production(ui: &mut egui::Ui, require_waiver_reason: &mut bool) -> bool {
+    sc::group_heading(ui, "Release & sign-off");
+    let waiver_changed = sc::card(ui, "settings-production-waiver", |ui| {
+        sc::toggle_row(
+            ui,
+            "Require a reason to waive errors",
+            "Every waived DRC or ERC error must record a justification before export",
+            Some("setting/require_waiver_reason"),
+            require_waiver_reason,
+        )
+    });
+    sc::group_heading(ui, "Export & fabrication defaults");
+    sc::card(ui, "settings-production-defaults", |ui| {
+        sc::value_row(
+            ui,
+            "Production package formats",
+            "Generated from Production › Export with fab-ready artwork and assembly files",
+            "Gerber X2, Excellon, IPC-2581, BOM, Pick & Place",
+        );
+        sc::divider(ui);
+        sc::value_row(
+            ui,
+            "Multi-variant outputs",
+            "Configure active assembly variants in the board inspector's Variants section",
+            "Per-variant BOM & Pick & Place",
+        );
+    });
+    sc::footer_note(ui, "Changes apply at once.", None);
+    waiver_changed
+}
+
+/// Settings › Units & lists: length display units and list density/motion.
+fn show_units_and_lists(
+    ui: &mut egui::Ui,
+    lists: &mut sparksmith_io::settings::ListSettings,
+) -> bool {
+    sc::group_heading(ui, "Units");
+    sc::card(ui, "settings-units-card", |ui| {
+        sc::value_row(ui, "Lengths", UNITS_NOTE, "Millimetres");
+    });
+    sc::group_heading(ui, "Lists");
+    let changed = sc::card(ui, "settings-lists-card", |ui| lists_rows(ui, lists));
+    sc::footer_note(ui, "Changes apply at once.", None);
+    changed
+}
+
+/// Settings › About: version, website, and licence notices.
+fn show_about(ui: &mut egui::Ui) {
+    let version = crate::build_info::version();
+    sc::group_heading(ui, "Sparksmith");
+    sc::card(ui, "settings-about-card", |ui| {
+        sc::value_row(ui, "Version", "Installed application version", &version);
+        sc::divider(ui);
+        sc::value_row(
+            ui,
+            "Website",
+            "Documentation, releases, and source",
+            sparksmith_core::product::WEBSITE,
+        );
+        sc::divider(ui);
+        ui.add_space(8.0);
+        kit::note(
+            ui,
+            "AGPL-3.0-only Open Source (commercial license also available). Designs \
+             you create are 100% yours under any licence you choose. Built on \
+             Solidcraft's engine. The licences and notices of everything in it come \
+             with the package.",
+        );
+        ui.add_space(8.0);
+    });
+}
+
 /// Settings › Updates: the automatic check, Check now, and what a check
 /// sends.
 fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
-    if page.can_check {
-        page.changed |= kit::check(ui, "Check for updates automatically", &mut page.automatic);
-    }
-    kit::note(ui, &page.status);
-    kit::actions(ui, |ui| {
-        if ui_kit::button(ui, "Check now", Button::Enabled(true)).clicked() {
-            page.check_now = true;
+    sc::group_heading(ui, "Software updates");
+    sc::card(ui, "settings-updates-card", |ui| {
+        if page.can_check {
+            page.changed |= sc::toggle_row(
+                ui,
+                "Check for updates automatically",
+                "Checks GitHub releases at launch and once a day; sends no version or identifier",
+                None,
+                &mut page.automatic,
+            );
+            sc::divider(ui);
         }
+        sc::setting_row(ui, "Release status", &page.status, None, 120.0, |ui| {
+            if ui_kit::button(ui, "Check now", Button::Enabled(true)).clicked() {
+                page.check_now = true;
+            }
+        });
     });
-    kit::hint(
+    sc::footer_note(
         ui,
-        "A check is one request to GitHub, naming nothing about you",
-        "It asks GitHub for the list of Sparksmith's releases, at each start and once a day while Sparksmith is open, and compares it with this version on your computer. It sends no version, no identifier and nothing about your designs. Help › Check for updates… checks at any time, with this off too.",
+        "A check is one request to GitHub, naming nothing about you or your designs.",
+        Some(("Learn about updates", "guide/updates")),
     );
 }
 
@@ -684,23 +1736,25 @@ fn reveal_rows(ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
     } else {
         "Alt"
     };
-    let mut changed = super::help_sheet::setting(
+    let mut changed = sc::toggle_row(
         ui,
-        "setting/keyboard.reveal.hold_badges",
         "Hold to show keys",
-        |ui| {
-            kit::check_row(
-                ui,
-                &format!("Hold {command} to show the keys of what is on screen"),
-                &mut reveal.hold_badges,
-            )
-        },
+        &format!("Hold {command} to show the keys of what is on screen"),
+        Some("setting/keyboard.reveal.hold_badges"),
+        &mut reveal.hold_badges,
     );
+    sc::divider(ui);
     let mut ms = f64::from(reveal.hold_ms);
     let range = f64::from(*HOLD_MS_RANGE.start())..=f64::from(*HOLD_MS_RANGE.end());
-    if super::help_sheet::setting(ui, "setting/keyboard.reveal.hold_ms", "Hold for", |ui| {
-        kit::number_row(ui, "Hold for", &mut ms, "ms", range)
-    }) {
+    if sc::number_row(
+        ui,
+        "Hold for",
+        "Delay before shortcut badges appear",
+        Some("setting/keyboard.reveal.hold_ms"),
+        &mut ms,
+        "ms",
+        range,
+    ) {
         let ms = ms.round().clamp(
             f64::from(*HOLD_MS_RANGE.start()),
             f64::from(*HOLD_MS_RANGE.end()),
@@ -710,15 +1764,52 @@ fn reveal_rows(ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
         changed |= ms != reveal.hold_ms;
         reveal.hold_ms = ms;
     }
-    changed |=
-        super::help_sheet::setting(ui, "setting/keyboard.reveal.key_tips", "Key tips", |ui| {
-            kit::check_row(
-                ui,
-                &format!("Tap {alt} for key tips on the ribbon"),
-                &mut reveal.key_tips,
-            )
-        });
+    sc::divider(ui);
+    changed |= sc::toggle_row(
+        ui,
+        "Key tips",
+        &format!("Tap {alt} for key tips on the ribbon"),
+        Some("setting/keyboard.reveal.key_tips"),
+        &mut reveal.key_tips,
+    );
     changed
+}
+
+fn interface_prefs_path(config_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(dir) = config_dir {
+        return Some(dir.join("interface-prefs.json"));
+    }
+    let dirs = sparksmith_io::settings::UserDirs::from_env().ok()?;
+    Some(dirs.settings_path().parent()?.join("interface-prefs.json"))
+}
+
+fn load_auto_reload_pref(config_dir: Option<&std::path::Path>) -> bool {
+    let Some(path) = interface_prefs_path(config_dir) else {
+        return true;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return true;
+    };
+    value
+        .get("auto_reload_linked_design")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn save_auto_reload_pref(config_dir: Option<&std::path::Path>, auto_reload: bool) {
+    let Some(path) = interface_prefs_path(config_dir) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({
+        "auto_reload_linked_design": auto_reload,
+    });
+    let _ = std::fs::write(path, format!("{body}\n"));
 }
 
 impl super::App {
@@ -849,7 +1940,8 @@ impl super::App {
         if page.my_parts.is_none() {
             page.confirm = None;
         }
-        if self.settings_window.open {
+        if self.settings_window.open && self.settings_window.page == SettingsPage::AccountLibraries
+        {
             page.e2ee_fingerprint = sparksmith_assist::e2ee::keychain_load_keypair(&page.url)
                 .ok()
                 .flatten()
@@ -935,6 +2027,15 @@ impl super::App {
             changed: false,
             check_now: false,
         };
+        self.settings_window.studio_backdrop = self.scene.viewport.backdrop();
+        self.settings_window.studio_preset = self.scene.viewport.studio_preset();
+        self.settings_window.studio_changed = false;
+        if self.settings_window.open && !self.settings_window.interface_prefs_loaded {
+            let cfg = self.settings_window.ai.config_dir();
+            self.settings_window.auto_reload_linked_design = load_auto_reload_pref(cfg.as_deref());
+            self.settings_window.interface_prefs_loaded = true;
+        }
+        self.settings_window.auto_reload_changed = false;
         self.libraries_page();
         let reg_url = self.sources.registry_setting().url;
         let account_view = self.settings_window.libraries.account.clone();
@@ -942,6 +2043,9 @@ impl super::App {
         self.settings_window
             .ai
             .set_account(reg_url, account_view, may_sign_in);
+        self.settings_window
+            .ai
+            .set_default_mode(self.assistant.conversation.mode);
         self.ask_account_ai_preferences(ctx);
         let (action, reveal_changed, waiver_changed, profile_changed) = self.settings_window.show(
             ctx,
@@ -951,6 +2055,25 @@ impl super::App {
             &mut default_profile,
             &self.keymap_problems,
         );
+        if self.settings_window.studio_changed {
+            self.scene
+                .viewport
+                .set_backdrop(self.settings_window.studio_backdrop);
+            self.scene
+                .viewport
+                .set_studio_preset(self.settings_window.studio_preset);
+            self.scene.viewport.save_studio_prefs();
+        }
+        if self.settings_window.auto_reload_changed {
+            let cfg = self.settings_window.ai.config_dir();
+            save_auto_reload_pref(
+                cfg.as_deref(),
+                self.settings_window.auto_reload_linked_design,
+            );
+        }
+        if let Some(mode) = self.settings_window.ai.take_default_mode_change() {
+            self.assistant.conversation.mode = mode;
+        }
         if profile_changed {
             self.sources.set_default_rule_profile(default_profile);
         }
@@ -1134,29 +2257,30 @@ impl super::App {
 /// changed.
 fn lists_rows(ui: &mut egui::Ui, lists: &mut sparksmith_io::settings::ListSettings) -> bool {
     use sparksmith_io::settings::ListDensity;
-    let mut changed = super::help_sheet::setting(ui, "setting/lists.density", "Rows", |ui| {
-        kit::choice_row(
-            ui,
-            "Rows",
-            &mut lists.density,
-            &[
-                (ListDensity::Compact, "Compact".to_owned()),
-                (ListDensity::Comfortable, "Comfortable".to_owned()),
-            ],
-        )
-    });
-    changed |= super::help_sheet::setting(ui, "setting/lists.reduced_motion", "Motion", |ui| {
-        kit::choice_row(
-            ui,
-            "Motion",
-            &mut lists.reduced_motion,
-            &[
-                (None, "As the system".to_owned()),
-                (Some(false), "Full".to_owned()),
-                (Some(true), "Reduced".to_owned()),
-            ],
-        )
-    });
+    let mut changed = sc::choice_row(
+        ui,
+        "Rows",
+        "Row height and density in lists, tables, and the Browser",
+        Some("setting/lists.density"),
+        &mut lists.density,
+        &[
+            (ListDensity::Compact, "Compact".to_owned()),
+            (ListDensity::Comfortable, "Comfortable".to_owned()),
+        ],
+    );
+    sc::divider(ui);
+    changed |= sc::choice_row(
+        ui,
+        "Motion",
+        "Reduce list and transition animations",
+        Some("setting/lists.reduced_motion"),
+        &mut lists.reduced_motion,
+        &[
+            (None, "As the system".to_owned()),
+            (Some(false), "Full".to_owned()),
+            (Some(true), "Reduced".to_owned()),
+        ],
+    );
     changed
 }
 
@@ -1164,11 +2288,12 @@ fn lists_rows(ui: &mut egui::Ui, lists: &mut sparksmith_io::settings::ListSettin
 /// Returns whether it changed.
 fn browser_rows(ui: &mut egui::Ui, lists: &mut sparksmith_io::settings::ListSettings) -> bool {
     let mut grouped = !lists.flat_components;
-    let changed = super::help_sheet::setting(
+    let changed = sc::toggle_row(
         ui,
-        "setting/lists.flat_components",
         "Group components by category",
-        |ui| kit::check_row(ui, "Group components by category", &mut grouped),
+        "Organise components under Passives, ICs, Connectors, and other categories",
+        Some("setting/lists.flat_components"),
+        &mut grouped,
     );
     lists.flat_components = !grouped;
     changed
@@ -1203,69 +2328,92 @@ fn profile_choices() -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-/// The online library: on or off, its URL, how it stands.
+/// Account & libraries page (`SERVICES › Account & libraries`): Hub sign-in,
+/// online parts registry, published parts, and OS-keychain E2EE keys.
 fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
-    page.changed |= super::help_sheet::setting(
-        ui,
-        "setting/registries.enabled",
-        "Search the online library",
-        |ui| kit::check_row(ui, "Search the online library", &mut page.enabled),
-    );
-    let field = super::help_sheet::setting(ui, "setting/registries.url", "Online library", |ui| {
-        kit::checked_text_row(
+    if page.account.is_some() || page.account_note.is_some() {
+        sc::group_heading(ui, "Sparksmith account");
+        sc::card(ui, "settings-account-card", |ui| {
+            ui.add_space(6.0);
+            if let Some(view) = &page.account {
+                page.account_action =
+                    account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
+            }
+            if let Some((note, problem)) = &page.account_note {
+                kit::status(
+                    ui,
+                    note,
+                    if *problem {
+                        kit::Tone::Error
+                    } else {
+                        kit::Tone::Dim
+                    },
+                );
+            }
+            ui.add_space(6.0);
+        });
+    }
+
+    sc::group_heading(ui, "Online parts library");
+    sc::card(ui, "settings-libraries-card", |ui| {
+        page.changed |= sc::toggle_row(
+            ui,
+            "Search the online library",
+            "Placing a part copies it into the project; nothing needs the network later",
+            Some("setting/registries.enabled"),
+            &mut page.enabled,
+        );
+        sc::divider(ui);
+        let field = sc::text_row(
             ui,
             "Online library",
+            "HTTPS registry URL or a local registry server on this computer",
+            Some("setting/registries.url"),
             &mut page.url,
             sparksmith_io::settings::DEFAULT_REGISTRY_URL,
             page.error.is_some(),
-        )
-    });
-    page.editing = field.has_focus();
-    if field.lost_focus() {
-        page.changed = true;
-    }
-    if let Some(error) = &page.error {
-        kit::field_error(ui, &field, error, true);
-    }
-    if let Some((status, action)) = &page.index {
-        let (label, action) = match action {
-            AccountAction::StopIndex => ("Stop", AccountAction::StopIndex),
-            _ => ("Try again", AccountAction::ReadIndex),
-        };
-        if kit::summary_row(ui, status, Some(label)) {
-            page.account_action = Some(action);
+        );
+        page.editing = field.has_focus();
+        if field.lost_focus() {
+            page.changed = true;
         }
-    }
-    if let Some((status, problem)) = &page.status {
-        kit::status(
-            ui,
-            status,
-            if *problem {
-                kit::Tone::Error
-            } else {
-                kit::Tone::Dim
-            },
-        );
-    }
-    if let Some(view) = &page.account {
-        page.account_action =
-            account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
-    }
-    if let Some((registry, parts)) = &page.my_parts {
-        page.account_action = my_parts_rows(ui, registry, parts, page.confirm.as_ref())
-            .or(page.account_action.take());
-    }
-    if let Some((note, problem)) = &page.account_note {
-        kit::status(
-            ui,
-            note,
-            if *problem {
-                kit::Tone::Error
-            } else {
-                kit::Tone::Dim
-            },
-        );
-    }
+        if let Some(error) = &page.error {
+            kit::field_error(ui, &field, error, true);
+        }
+        if let Some((status, action)) = &page.index {
+            sc::divider(ui);
+            let (label, action) = match action {
+                AccountAction::StopIndex => ("Stop", AccountAction::StopIndex),
+                _ => ("Try again", AccountAction::ReadIndex),
+            };
+            ui.add_space(4.0);
+            if kit::summary_row(ui, status, Some(label)) {
+                page.account_action = Some(action);
+            }
+            ui.add_space(4.0);
+        }
+        if let Some((status, problem)) = &page.status {
+            kit::status(
+                ui,
+                status,
+                if *problem {
+                    kit::Tone::Error
+                } else {
+                    kit::Tone::Dim
+                },
+            );
+            ui.add_space(4.0);
+        }
+        if let Some((registry, parts)) = &page.my_parts {
+            sc::divider(ui);
+            ui.add_space(6.0);
+            page.account_action = my_parts_rows(ui, registry, parts, page.confirm.as_ref())
+                .or(page.account_action.take());
+            ui.add_space(6.0);
+        }
+    });
+
+    ui.add_space(8.0);
     kit::section(
         ui,
         "settings-e2ee-keys",
@@ -1273,49 +2421,64 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         false,
         None,
         |ui| {
-            kit::value_row(
-                ui,
-                "X25519 key",
-                page.e2ee_fingerprint
-                    .as_deref()
-                    .unwrap_or("Not initialized"),
-            );
-            kit::actions(ui, |ui| {
-                let label = if page.e2ee_fingerprint.is_some() {
-                    "Rotate / New E2EE Key…"
-                } else {
-                    "Initialize E2EE Key…"
-                };
-                if ui_kit::button(ui, label, Button::Normal).clicked() {
-                    page.e2ee_init_requested = true;
-                }
-            });
-            kit::text_row(ui, "Recovery Key", &mut page.e2ee_import_input);
-            kit::actions(ui, |ui| {
-                let can_import = !page.e2ee_import_input.trim().is_empty();
-                if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import)).clicked()
-                {
-                    page.e2ee_import_requested = true;
-                }
-            });
-            if let Some((msg, is_err)) = &page.e2ee_note {
-                kit::status(
+            sc::card(ui, "settings-e2ee-card", |ui| {
+                sc::setting_row(
                     ui,
-                    msg,
-                    if *is_err {
-                        kit::Tone::Error
-                    } else {
-                        kit::Tone::Dim
+                    "X25519 key",
+                    page.e2ee_fingerprint
+                        .as_deref()
+                        .unwrap_or("Not initialized"),
+                    None,
+                    180.0,
+                    |ui| {
+                        let label = if page.e2ee_fingerprint.is_some() {
+                            "Rotate / New E2EE Key…"
+                        } else {
+                            "Initialize E2EE Key…"
+                        };
+                        if ui_kit::button(ui, label, Button::Normal).clicked() {
+                            page.e2ee_init_requested = true;
+                        }
                     },
                 );
-            }
+                sc::divider(ui);
+                sc::text_row(
+                    ui,
+                    "Recovery Key",
+                    "Paste a 24-word or SSK1-... recovery key to import into the OS keychain",
+                    None,
+                    &mut page.e2ee_import_input,
+                    "SSK1-…",
+                    false,
+                );
+                ui.add_space(4.0);
+                kit::actions(ui, |ui| {
+                    let can_import = !page.e2ee_import_input.trim().is_empty();
+                    if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import))
+                        .clicked()
+                    {
+                        page.e2ee_import_requested = true;
+                    }
+                });
+                if let Some((msg, is_err)) = &page.e2ee_note {
+                    kit::status(
+                        ui,
+                        msg,
+                        if *is_err {
+                            kit::Tone::Error
+                        } else {
+                            kit::Tone::Dim
+                        },
+                    );
+                }
+                ui.add_space(6.0);
+            });
         },
     );
-    kit::hint(
+    sc::footer_note(
         ui,
-        "Placing a part copies it into the project; nothing needs the network later",
-        "Online rows come after your project and library folders and say whether a person \
-         reviewed them. The URL can name a registry on this computer instead.",
+        "Online rows come after your project and library folders and say whether a person reviewed them.",
+        Some(("Learn about libraries", "guide/libraries")),
     );
 }
 
@@ -1508,11 +2671,6 @@ fn account_rows(
 pub(crate) const UNITS_NOTE: &str = "Inch and mil display is not available yet. Dimensions \
      and parameters take an inch value typed with its unit, such as 1 in or 100 mil.";
 
-fn units_rows(ui: &mut egui::Ui) {
-    kit::value_row(ui, "Lengths", "Millimetres");
-    kit::note(ui, UNITS_NOTE);
-}
-
 /// The learned routing prior rows: on/off with live status pill, strength
 /// slider (0.0–1.0), and model folder with "Browse…" folder picker.
 fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
@@ -1530,57 +2688,94 @@ fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
-    page.changed |= super::help_sheet::setting(
+    page.changed |= sc::setting_row(
         ui,
-        "setting/routing_prior.enabled",
         "Learned Routing Prior (GPU)",
+        "Use a local GPU prior model to guide SparkRoute autorouting",
+        Some("setting/routing_prior.enabled"),
+        150.0,
         |ui| {
-            let mut toggled = false;
-            ui.horizontal(|ui| {
-                toggled = ui
-                    .checkbox(&mut page.enabled, "Learned Routing Prior (GPU)")
-                    .changed();
-                let (pill_level, pill_text) = if !page.enabled {
-                    (None, "Off")
-                } else if page.installed {
-                    (Some(kit::severity::Level::Ok), "Model ready")
-                } else {
-                    (Some(kit::severity::Level::Warning), "No model")
-                };
-                kit::status_chip(ui, pill_level, pill_text);
-            });
+            let toggled = ui_kit::ToggleSwitch::new("Learned Routing Prior (GPU)")
+                .show(ui, &mut page.enabled)
+                .changed();
+            let (pill_level, pill_text) = if !page.enabled {
+                (None, "Off")
+            } else if page.installed {
+                (Some(kit::severity::Level::Ok), "Model ready")
+            } else {
+                (Some(kit::severity::Level::Warning), "No model")
+            };
+            kit::status_chip(ui, pill_level, pill_text);
             toggled
         },
     );
-    page.changed |= kit::slider_row(ui, "Prior strength", &mut page.strength, 0.0..=1.0, |v| {
-        format!("{v:.2}")
-    });
+    sc::divider(ui);
+    page.changed |= sc::setting_row(
+        ui,
+        "Prior strength",
+        "Blending weight of the learned prior during autorouting (0.00–1.00)",
+        None,
+        224.0,
+        |ui| {
+            let t = Tokens::get();
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), t.control_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() - 6.0 * t.space_8).max(t.space_24);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut page.strength, 0.0..=1.0)
+                            .show_value(true)
+                            .custom_formatter(|v, _| format!("{v:.2}")),
+                    );
+                    kit::named_by_row(ui, resp).changed()
+                },
+            )
+            .inner
+        },
+    );
     page.strength = page.strength.clamp(0.0, 1.0);
+    sc::divider(ui);
     let mut browse = false;
-    let folder = kit::row(ui, "Model folder", |ui| {
-        let t = sparksmith_ui::theme::Tokens::get();
-        let browse_w = 72.0;
-        let field_w = (ui.available_width() - browse_w - t.space_4).max(40.0);
-        let resp = ui
-            .allocate_ui(egui::vec2(field_w, t.control_height), |ui| {
-                kit::text_field(
-                    ui,
-                    "routing-prior-folder",
-                    &mut page.folder,
-                    &page.default_folder,
-                    false,
-                )
-            })
-            .inner;
-        let picking = page.pending_pick.is_some();
-        if ui_kit::button(ui, "Browse…", ui_kit::Button::Enabled(!picking))
-            .on_hover_text("Choose a folder containing model.json")
-            .clicked()
-        {
-            browse = true;
-        }
-        resp
-    });
+    let folder = sc::setting_row(
+        ui,
+        "Model folder",
+        &format!("Leave empty for default ({})", page.default_folder),
+        None,
+        280.0,
+        |ui| {
+            let t = Tokens::get();
+            let picking = page.pending_pick.is_some();
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), t.control_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let browse_w = 76.0;
+                    let field_w = (ui.available_width() - browse_w - t.space_4).max(60.0);
+                    let resp = ui
+                        .allocate_ui(egui::vec2(field_w, t.control_height), |ui| {
+                            kit::text_field(
+                                ui,
+                                "routing-prior-folder",
+                                &mut page.folder,
+                                &page.default_folder,
+                                false,
+                            )
+                        })
+                        .inner;
+                    if ui_kit::button(ui, "Browse…", ui_kit::Button::Enabled(!picking))
+                        .on_hover_text("Choose a folder containing model.json")
+                        .clicked()
+                    {
+                        browse = true;
+                    }
+                    resp
+                },
+            )
+            .inner
+        },
+    );
     if folder.lost_focus() || (folder.changed() && !folder.has_focus()) {
         page.changed = true;
     }
@@ -1602,15 +2797,6 @@ fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
             wake.request_repaint();
         });
     }
-    kit::hint(
-        ui,
-        "Auto: SparkRoute uses the model when one is installed",
-        &format!(
-            "Empty folder: {}. A new model.json, weights or prior-tuning.json there \
-             takes effect on the next autoroute. Without a GPU or a model, routing is classical.",
-            page.default_folder
-        ),
-    );
     if page.enabled {
         let (text, tone) = if page.installed {
             ("Model installed", kit::Tone::Dim)
@@ -1621,6 +2807,7 @@ fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
             )
         };
         kit::status(ui, text, tone);
+        ui.add_space(6.0);
     }
 }
 
@@ -1872,6 +3059,7 @@ mod tests {
             ..SettingsWindow::default()
         };
         window.open();
+        window.set_page(SettingsPage::Keyboard);
         let (mut reveal, mut reason) = (RevealSettings::default(), false);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1380.0, 900.0));
         let mut frame = |events: Vec<egui::Event>| {
@@ -1920,9 +3108,7 @@ mod tests {
             card.bottom() > screen.bottom() - 120.0,
             "the card stops at {card:?}"
         );
-        let center = ctx
-            .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
-            .map_or(screen.center(), |r| r.center());
+        let right_pane_point = egui::pos2(card.right() - 140.0, card.center().y);
         let wheel = egui::Event::MouseWheel {
             source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
@@ -1931,7 +3117,10 @@ mod tests {
             phase: egui::TouchPhase::Move,
         };
         for _ in 0..30 {
-            frame(vec![egui::Event::PointerMoved(center), wheel.clone()]);
+            frame(vec![
+                egui::Event::PointerMoved(right_pane_point),
+                wheel.clone(),
+            ]);
         }
         let end = frame(vec![]);
         assert_eq!(below(&end), 0, "every row is reachable");
@@ -1985,9 +3174,9 @@ mod tests {
         Ok(())
     }
 
-    /// GUI-10: Settings › Libraries hint text and Key reveal checkbox label
-    /// must wrap cleanly without elision or right-edge scrollbar clipping at
-    /// default Settings width.
+    /// GUI-10: Settings › Account & libraries description text and
+    /// Interface › Key reveal text must wrap cleanly without elision or
+    /// right-edge scrollbar clipping at default Settings width.
     #[test]
     fn gui10_settings_libraries_hint_and_key_reveal_do_not_truncate() -> Result<(), String> {
         fn collect(
@@ -2019,68 +3208,187 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
         let mut seen_hint = false;
         let mut seen_key_reveal = false;
-        let wheel = egui::Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -240.0),
-            modifiers: egui::Modifiers::NONE,
-            phase: egui::TouchPhase::Move,
-        };
-        for step in 0..16 {
-            let center = ctx
-                .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
-                .map_or(screen.center(), |r| r.center());
-            let events = if step == 0 {
-                vec![]
-            } else {
-                vec![egui::Event::PointerMoved(center), wheel.clone()]
-            };
-            let out = crate::test_frame::run(
-                &ctx,
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    window.show(
-                        ui.ctx(),
-                        &registry,
-                        &mut reveal,
-                        &mut reason,
-                        &mut None,
-                        &[],
-                    );
-                },
-            );
-            let mut texts = Vec::new();
-            for shape in &out.shapes {
-                collect(&shape.shape, shape.clip_rect, &mut texts);
-            }
-            for (text, elided, rect, clip) in &texts {
-                if text.contains("Placing a part copies it into the project") {
-                    seen_hint = true;
-                    assert!(!elided, "Libraries hint must not elide: {text}");
-                    assert!(
-                        rect.right() <= clip.right() - 4.0,
-                        "Libraries hint clips right edge: rect={rect:?} clip={clip:?}"
-                    );
+        for page in [SettingsPage::AccountLibraries, SettingsPage::Interface] {
+            window.set_page(page);
+            for _ in 0..3 {
+                let out = crate::test_frame::run(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        window.show(
+                            ui.ctx(),
+                            &registry,
+                            &mut reveal,
+                            &mut reason,
+                            &mut None,
+                            &[],
+                        );
+                    },
+                );
+                let mut texts = Vec::new();
+                for shape in &out.shapes {
+                    collect(&shape.shape, shape.clip_rect, &mut texts);
                 }
-                if text.contains("to show the keys of what is on screen") {
-                    seen_key_reveal = true;
-                    assert!(!elided, "Key reveal checkbox must not truncate: {text}");
-                    assert!(
-                        !text.contains("...") && !text.contains('…'),
-                        "Key reveal checkbox must not ellipsize: {text}"
-                    );
+                for (text, elided, rect, clip) in &texts {
+                    if text.contains("Placing a part copies it into the project") {
+                        seen_hint = true;
+                        assert!(!elided, "Libraries hint must not elide: {text}");
+                        assert!(
+                            rect.right() <= clip.right() - 4.0,
+                            "Libraries hint clips right edge: rect={rect:?} clip={clip:?}"
+                        );
+                    }
+                    if text.contains("to show the keys of what is on screen") {
+                        seen_key_reveal = true;
+                        assert!(!elided, "Key reveal text must not truncate: {text}");
+                        assert!(
+                            !text.contains("...") && !text.contains('…'),
+                            "Key reveal text must not ellipsize: {text}"
+                        );
+                    }
                 }
             }
         }
         assert!(seen_hint, "expected to observe Settings > Libraries hint");
         assert!(
             seen_key_reveal,
-            "expected to observe Settings > Key reveal checkbox label"
+            "expected to observe Settings > Key reveal description"
         );
+        Ok(())
+    }
+
+    /// Cross-page live search (`Search settings`) finds settings across all
+    /// three rail groups (DESIGN, SERVICES, APP) using `settings_search`.
+    #[test]
+    fn cross_page_live_search_matches_design_services_and_app() {
+        let design = search_settings("impedance");
+        assert!(
+            design
+                .iter()
+                .any(|e| e.page == SettingsPage::RulesFab && e.label == "Impedance tolerance"),
+            "DESIGN match expected"
+        );
+        let services_ai = search_settings("sovereign");
+        assert!(
+            services_ai
+                .iter()
+                .any(|e| e.page == SettingsPage::Ai && e.label == "AI mode"),
+            "SERVICES › AI match expected"
+        );
+        let services_e2ee = search_settings("recovery key");
+        assert!(
+            services_e2ee
+                .iter()
+                .any(|e| e.page == SettingsPage::AccountLibraries && e.label == "X25519 key"),
+            "SERVICES › Account & libraries match expected"
+        );
+        let services_agents = search_settings("claude code");
+        assert!(
+            services_agents
+                .iter()
+                .any(|e| e.page == SettingsPage::NetworkAdvanced && e.label == "External agents"),
+            "SERVICES › Network & advanced match expected"
+        );
+        let app_studio = search_settings("3d studio");
+        assert!(
+            app_studio
+                .iter()
+                .any(|e| e.page == SettingsPage::Interface && e.label == "3D studio backdrop"),
+            "APP › Interface 3D studio match expected"
+        );
+        let app_reload = search_settings("auto-reload");
+        assert!(
+            app_reload.iter().any(
+                |e| e.page == SettingsPage::Interface && e.label == "Auto-reload linked design"
+            ),
+            "APP › Interface auto-reload match expected"
+        );
+        let app_updates = search_settings("updates");
+        assert!(
+            app_updates.iter().any(|e| e.page == SettingsPage::Updates),
+            "APP › Updates match expected"
+        );
+    }
+
+    /// Every `SettingsSection` deep-link maps to the right rail page and opens
+    /// the window cleanly.
+    #[test]
+    fn deep_linking_opens_mapped_rail_pages() {
+        let mut window = SettingsWindow::default();
+        for (section, expected) in [
+            (SettingsSection::Rules, SettingsPage::RulesFab),
+            (SettingsSection::Routing, SettingsPage::Routing),
+            (SettingsSection::Production, SettingsPage::Production),
+            (SettingsSection::Units, SettingsPage::UnitsLists),
+            (SettingsSection::Lists, SettingsPage::UnitsLists),
+            (SettingsSection::Ai, SettingsPage::Ai),
+            (SettingsSection::Account, SettingsPage::AccountLibraries),
+            (SettingsSection::Libraries, SettingsPage::AccountLibraries),
+            (SettingsSection::Plugins, SettingsPage::Plugins),
+            (SettingsSection::Network, SettingsPage::NetworkAdvanced),
+            (SettingsSection::Advanced, SettingsPage::NetworkAdvanced),
+            (SettingsSection::Interface, SettingsPage::Interface),
+            (SettingsSection::Browser, SettingsPage::Interface),
+            (SettingsSection::KeyReveal, SettingsPage::Interface),
+            (SettingsSection::Keyboard, SettingsPage::Keyboard),
+            (SettingsSection::Updates, SettingsPage::Updates),
+            (SettingsSection::About, SettingsPage::About),
+        ] {
+            window.open_section(section);
+            assert!(window.is_open());
+            assert_eq!(window.page(), expected, "section {section:?}");
+        }
+    }
+
+    /// All 12 Settings pages render cleanly in both Dark and Light themes
+    /// without panicking.
+    #[test]
+    fn dark_and_light_themes_render_all_pages_without_panic() -> Result<(), String> {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let config = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut window = SettingsWindow {
+            ai: super::super::settings_ai::AiPage::at(config.path().to_path_buf()),
+            ..SettingsWindow::default()
+        };
+        window.open();
+        let (mut reveal, mut reason) = (RevealSettings::default(), false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let prev_dark = theme::is_dark();
+        for dark in [true, false] {
+            theme::set_dark(dark);
+            for page in SettingsPage::ALL {
+                window.set_page(page);
+                for _ in 0..2 {
+                    let out = crate::test_frame::run(
+                        &ctx,
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            window.show(
+                                ui.ctx(),
+                                &registry,
+                                &mut reveal,
+                                &mut reason,
+                                &mut None,
+                                &[],
+                            );
+                        },
+                    );
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "expected painted shapes for {page:?} (dark={dark})"
+                    );
+                }
+            }
+        }
+        theme::set_dark(prev_dark);
         Ok(())
     }
 }

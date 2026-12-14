@@ -89,25 +89,8 @@ fn settings_check_now_shows_the_updates_window() -> Fallible {
     ax.app.settings_window.toggle();
     ax.settle();
     assert!(ax.app.settings_window.is_open());
-    let window = ax
-        .ctx
-        .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
-        .unwrap_or_else(|| ax.ctx.content_rect());
-    for _ in 0..80 {
-        let button = ax.find(Role::Button, "Check now")?;
-        if window.contains_rect(button.rect) {
-            break;
-        }
-        ax.hover(window.center());
-        ax.frame(vec![egui::Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -120.0),
-            modifiers: egui::Modifiers::NONE,
-            phase: egui::TouchPhase::Move,
-        }]);
-        ax.settle();
-    }
+    ax.button("Updates")?;
+    ax.settle();
     ax.button("Check now")?;
     ax.settle();
     // Frames later too: the window stays, and shows what the check found.

@@ -23,22 +23,51 @@ fn app_at(size: egui::Vec2) -> Fallible<Ax> {
     Ok(ax)
 }
 
-/// The app at `size` with Settings open, settled.
+/// The app at `size` with Settings open on the AI page, settled.
 fn settings_at(size: egui::Vec2) -> Fallible<Ax> {
     let mut ax = app_at(size)?;
-    ax.app.settings_window.toggle();
+    ax.app
+        .settings_window
+        .open_section(crate::app::settings_window::SettingsSection::Ai);
     ax.settle();
     Ok(ax)
 }
 
+/// Click a category rail page button by label and settle.
+fn open_rail_page(ax: &mut Ax, label: &str) -> Fallible {
+    ax.button(label)?;
+    ax.settle();
+    Ok(())
+}
+
+/// Point inside the right-hand Settings scroll pane (to the right of the
+/// ~210 px category rail) so wheel events scroll page content rather than the
+/// rail.
+fn right_pane_center(ax: &Ax) -> egui::Pos2 {
+    ax.ctx
+        .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
+        .map_or(egui::pos2(ax.window.x * 0.65, ax.window.y * 0.5), |r| {
+            egui::pos2(r.right() - (r.width() * 0.35).max(120.0), r.center().y)
+        })
+}
+
 /// Scroll the Settings body until the node of `role` named `name` is well
-/// inside the window; the node.
+/// inside the window; the node. If not on the current rail page, steps across
+/// rail pages automatically (preserving callers like `browser_tree_tests`).
 pub(crate) fn scroll_to(
     ax: &mut Ax,
     role: Role,
     name: &str,
 ) -> Fallible<crate::app::ax_harness::Node> {
     scroll_to_nth(ax, role, name, false)
+}
+
+fn find_matching_nodes(ax: &Ax, role: Role, name: &str) -> Vec<crate::app::ax_harness::Node> {
+    let mut all: Vec<_> = ax.all(role, name).into_iter().cloned().collect();
+    if all.is_empty() && role == Role::CheckBox {
+        all = ax.all(Role::Switch, name).into_iter().cloned().collect();
+    }
+    all
 }
 
 /// [`scroll_to`] the last node of that name (a form's Save below
@@ -49,17 +78,31 @@ fn scroll_to_nth(
     name: &str,
     last: bool,
 ) -> Fallible<crate::app::ax_harness::Node> {
+    if find_matching_nodes(ax, role, name).is_empty() {
+        for page in crate::app::settings_window::SettingsPage::ALL {
+            ax.app.settings_window.set_page(page);
+            ax.settle();
+            if !find_matching_nodes(ax, role, name).is_empty() {
+                break;
+            }
+        }
+    }
     for _ in 0..240 {
-        let all = ax.all(role, name);
+        let all = find_matching_nodes(ax, role, name);
         let node = if last { all.last() } else { all.first() }
-            .map(|n| (*n).clone())
+            .cloned()
             .ok_or_else(|| format!("no {role:?} {name:?} in:\n{}", ax.dump()))?;
-        let room = ax.window.y;
-        if node.rect.top() > 70.0 && node.rect.bottom() < room - 90.0 {
+        let (top_bound, bottom_bound) = ax
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
+            .map_or((70.0, ax.window.y - 90.0), |r| {
+                (r.top() + 92.0, r.bottom() - 28.0)
+            });
+        if node.rect.top() > top_bound && node.rect.bottom() < bottom_bound {
             return Ok(node);
         }
-        let down = node.rect.bottom() >= room - 90.0;
-        let at = egui::pos2(ax.window.x / 2.0, room / 2.0);
+        let down = node.rect.bottom() >= bottom_bound;
+        let at = right_pane_center(ax);
         ax.frame(vec![
             egui::Event::PointerMoved(at),
             egui::Event::MouseWheel {
@@ -83,7 +126,7 @@ fn scroll_to_text(ax: &mut Ax, text: &str) -> Fallible {
         if ax.texts.iter().any(|t| t == text) {
             return Ok(());
         }
-        let at = egui::pos2(ax.window.x / 2.0, ax.window.y / 2.0);
+        let at = right_pane_center(ax);
         ax.frame(vec![
             egui::Event::PointerMoved(at),
             egui::Event::MouseWheel {
@@ -163,29 +206,23 @@ fn keychain_has(base: &str) -> bool {
     test_keyring::KEYS.with(|k| k.borrow().contains_key(base))
 }
 
-/// The first screen is Connection alone: what to use, one API key field
-/// with Paste and Show, the model and Test connection; everything else is
-/// folded, and no jargon shows. Opened, the folded parts are all there.
+/// The first screen is Connection + Behaviour; everything secondary is
+/// folded, and no jargon shows. Opened, the folded parts and Plugins page
+/// are all there.
 #[test]
 fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
     for size in [SMALL, LARGE] {
         let mut ax = settings_at(size)?;
-        for caption in [
-            "AI",
-            "CONNECTION",
-            "ADVANCED",
-            "PERMISSIONS",
-            "RUN LIMITS",
-            "PROFILES",
-            "PLUGINS",
-        ] {
+        for caption in ["AI", "Connection", "Provider"] {
             assert!(
                 ax.texts.iter().any(|t| t == caption),
                 "{caption} at {size:?}: {:?}",
                 ax.texts
             );
         }
-        scroll_to(&mut ax, Role::Label, "Use")?;
+        scroll_to(&mut ax, Role::Label, "Provider")?;
+        scroll_to_text(&mut ax, "Behaviour")?;
+        scroll_to(&mut ax, Role::Label, "Provider")?;
         assert!(ax.texts.iter().any(|t| t == "Anthropic"), "{:?}", ax.texts);
         assert!(ax.has(Role::PasswordInput, "API key"), "{}", ax.dump());
         for button in ["Paste", "Show", "Test connection", "Save"] {
@@ -217,7 +254,7 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
                 ax.texts
             );
         }
-        // Opened, each part is there.
+        // Opened, each folded part is there.
         unfold(&mut ax, "Permissions")?;
         for label in [
             "Edit the design",
@@ -233,13 +270,19 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
         // Model runs are not limited by default; turned on, the limits
         // start from the shipped values (45 minutes, Q7) and are kept.
         unfold(&mut ax, "Run limits")?;
-        let check = scroll_to(&mut ax, Role::CheckBox, "Limit model runs")?;
+        let check = scroll_to(&mut ax, Role::Switch, "Limit model runs")?;
         assert_eq!(check.toggled, Some(false));
         ax.click_at(check.center());
         ax.settle();
         assert!(ax.has(Role::Label, "Model requests"), "{}", ax.dump());
         let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
         assert_eq!(saved.limits.map(|l| l.minutes), Some(45));
+        unfold(&mut ax, "Profiles")?;
+        scroll_to_nth(&mut ax, Role::Button, "Copy to edit", true)?;
+        assert!(ax.texts.iter().any(|t| t.starts_with("default · built in")));
+
+        // Plugins live on their own category rail page.
+        open_rail_page(&mut ax, "Plugins")?;
         scroll_to(&mut ax, Role::Label, "Content kept")?;
         assert!(
             ax.texts
@@ -248,8 +291,6 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
             "{:?}",
             ax.texts
         );
-        unfold(&mut ax, "Profiles")?;
-        assert!(ax.texts.iter().any(|t| t.starts_with("default · built in")));
         for (text, rect) in &ax.seen {
             assert!(
                 rect.right() <= size.x + 0.5,
@@ -387,7 +428,9 @@ fn a_stored_key_is_replaced_and_removed() -> Fallible {
         ax.app.toggle_assistant(&ctx);
         ax.settle();
         assert_eq!(ax.app.assistant.conversation.state, Chat::Idle);
-        ax.app.settings_window.toggle();
+        ax.app
+            .settings_window
+            .open_section(crate::app::settings_window::SettingsSection::Ai);
         ax.settle();
         scroll_to(&mut ax, Role::Button, "Replace")?;
         assert!(ax.texts.iter().any(|t| t == STORED));
@@ -429,29 +472,13 @@ fn a_stored_key_is_replaced_and_removed() -> Fallible {
     Ok(())
 }
 
-/// An agent is one click: Use Claude Code, with no command, arguments or
-/// key on the screen; it is kept as the connection.
+/// External agents live under Network & advanced (moved out of primary AI
+/// setup until runnable in chat): one click selects Claude Code with no
+/// command, arguments, or key on screen.
 #[test]
 fn an_agent_is_chosen_in_one_click() -> Fallible {
     let mut ax = settings_at(LARGE)?;
-    let state = page(&mut ax)?;
-    let settings = state.settings.clone()?;
-    let shipped = Shipped::locate()?;
-    let index = shipped
-        .agent_presets
-        .iter()
-        .position(|p| p.title == "Claude Code")
-        .ok_or("Claude Code")?;
-    // As the dropdown sets it.
-    let quick = Quick::open(
-        Choice::Agent(index),
-        state,
-        &settings,
-        &shipped,
-        test_keyring::MEMORY,
-    );
-    state.quick = Some(quick);
-    ax.settle();
+    open_rail_page(&mut ax, "Network & advanced")?;
     assert!(!ax.has(Role::PasswordInput, "API key"));
     for hidden in ["Command", "Arguments", "Environment", "Model"] {
         assert!(!ax.has(Role::Label, hidden), "{hidden} shows");
@@ -502,8 +529,8 @@ fn a_local_server_asks_for_its_address_and_no_key() -> Fallible {
     Ok(())
 }
 
-/// Adding a connection under Advanced by clicking: the form opens with the
-/// choice's values, a typed key is masked, Save writes the connection
+/// Adding a connection under Network & advanced by clicking: the form opens
+/// with the choice's values, a typed key is masked, Save writes the connection
 /// (never the key) and the key goes to the keychain only.
 #[test]
 fn a_connection_is_added_under_advanced_and_its_key_kept_out_of_files() -> Fallible {
@@ -511,10 +538,13 @@ fn a_connection_is_added_under_advanced_and_its_key_kept_out_of_files() -> Falli
     for size in [LARGE, SMALL] {
         let mut ax = settings_at(size)?;
         let config = ax.dir.path().join("config");
-        unfold(&mut ax, "Advanced")?;
+        open_rail_page(&mut ax, "Network & advanced")?;
         let row = scroll_to(&mut ax, Role::Label, "Add a model")?;
-        let column = ax.find(Role::TextInput, "Impedance tolerance")?.center().x;
-        ax.click_at(egui::pos2(column, row.center().y));
+        let card = ax
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique("app-settings")))
+            .ok_or("no Settings card")?;
+        ax.click_at(egui::pos2(card.right() - 100.0, row.center().y));
         let preset = [
             Role::Button,
             Role::ListBoxOption,
@@ -929,6 +959,7 @@ fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
 #[test]
 fn a_plugins_limits_are_set_in_settings_and_out_of_range_is_refused() -> Fallible {
     let mut ax = settings_at(LARGE)?;
+    open_rail_page(&mut ax, "Plugins")?;
     let file = stored::user_file(&ax.dir.path().join("config"));
     // Shipped, by id: datasheet-to-body (steps, no module), kicad-import,
     // part-design.
@@ -1046,7 +1077,7 @@ fn test_connection_fills_the_context_the_server_reports() -> Fallible {
 
     // Saved: a lower report is warned of and only offered.
     report(Some(131_072));
-    press(&mut ax, "Test connection")?;
+    press(&mut ax, "Test again")?;
     let warned = "This connection declares 262,144, more than the 131,072 reported by the server's model list (vLLM): longer requests are refused.";
     ax.until("the warning", |ax| ax.texts.iter().any(|t| t == warned))?;
     assert_eq!(context(&mut ax)?, Some(262_144), "not replaced without Use");
@@ -1068,7 +1099,7 @@ fn test_connection_fills_the_context_the_server_reports() -> Fallible {
 
     // A server that reports nothing: the value stays, and it says so.
     report(None);
-    press(&mut ax, "Test connection")?;
+    press(&mut ax, "Test again")?;
     let silent = "The server does not report its context size; 131,072 is kept as declared.";
     ax.until("the silent server", |ax| {
         ax.texts.iter().any(|t| t == silent)
@@ -1122,7 +1153,7 @@ fn advanced_reasoning_rows_and_test_connection_verdict_are_shown() -> Fallible {
     })?;
 
     test_keyring::report_reasoning(MODEL, Some(ReasoningCheck::NoEffect));
-    press(&mut ax, "Test connection")?;
+    press(&mut ax, "Test again")?;
     ax.until("reasoning no effect verdict", |ax| {
         ax.texts
             .iter()
@@ -1130,16 +1161,16 @@ fn advanced_reasoning_rows_and_test_connection_verdict_are_shown() -> Fallible {
     })?;
 
     test_keyring::report_reasoning(MODEL, Some(ReasoningCheck::AlwaysOn));
-    press(&mut ax, "Test connection")?;
+    press(&mut ax, "Test again")?;
     ax.until("reasoning always on verdict", |ax| {
         ax.texts
             .iter()
             .any(|t| t.starts_with("Reasoning: always on."))
     })?;
 
-    // Under Advanced, the endpoint editor exposes Reasoning control, Usual
-    // reasoning, and the control-specific rows.
-    unfold(&mut ax, "Advanced")?;
+    // Under Network & advanced, the endpoint editor exposes Reasoning control,
+    // Usual reasoning, and the control-specific rows.
+    open_rail_page(&mut ax, "Network & advanced")?;
     {
         let state = page(&mut ax)?;
         let mut draft = shipped.endpoint_presets[local].endpoint.clone();
@@ -1200,6 +1231,11 @@ fn sparksmith_account_provider_shows_balance_and_gates_zero_credit() -> Fallible
     }
     ax.settle();
     assert!(!ax.has(Role::PasswordInput, "API key"), "{}", ax.dump());
+    assert!(
+        !ax.has(Role::TextInput, "Model"),
+        "Sparksmith account hides Model input: {}",
+        ax.dump()
+    );
     assert!(
         ax.texts.iter().any(|t| t == account::SIGNED_OUT_NOTE),
         "{:?}",
@@ -1282,7 +1318,7 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
             plan_locked_sovereign: true,
             allowed_modes: vec!["eu-sovereign".into()],
         }));
-    unfold(&mut ax, "Privacy & AI Diagnostics")?;
+    ax.settle();
     scroll_to(&mut ax, Role::Button, "EU Sovereign")?;
     assert!(
         ax.find(Role::Button, "EU Hybrid")?.disabled,
@@ -1338,7 +1374,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
         true,
     );
     ax.settle();
-    assert!(ax.texts.iter().any(|t| t == "AI MODE"), "{:?}", ax.texts);
+    assert!(ax.texts.iter().any(|t| t == "AI mode"), "{:?}", ax.texts);
     for mode in ["EU Sovereign", "EU Hybrid", "Frontier"] {
         assert!(scroll_to(&mut ax, Role::Button, mode)?.disabled, "{mode}");
     }
@@ -1377,7 +1413,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
     scroll_to_text(&mut ax, "Requires Personal or Team — manage on")?;
     assert!(
         !ax.has(
-            Role::CheckBox,
+            Role::Switch,
             "Help improve Sparksmith AI (opt-in, 30-day max retention)"
         ),
         "Privacy & AI Diagnostics stays folded"
@@ -1388,9 +1424,6 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
 /// Beta.2 QA BUG-S1-13: Ctrl+P "privacy" listed eleven unrelated "Show
 /// or hide …" commands and no way to the AI mode. It now lists AI mode
 /// (privacy)… and no Show or hide command; Enter opens Settings at AI mode.
-/// (The test app listed no Show or hide command even before the fix: the
-/// ranking by meaning that listed them is held by the shipped-model test
-/// `help_questions::privacy_finds_the_ai_mode_command_and_no_show_or_hide`.)
 #[test]
 fn the_palette_finds_ai_mode_by_privacy_and_nothing_unrelated() -> Fallible {
     let mut ax = app_at(LARGE)?;
@@ -1419,18 +1452,22 @@ fn the_palette_finds_ai_mode_by_privacy_and_nothing_unrelated() -> Fallible {
     ax.key(egui::Key::Enter);
     ax.settle();
     assert!(ax.app.settings_window.is_open());
-    assert!(ax.texts.iter().any(|t| t == "AI MODE"), "{:?}", ax.texts);
+    assert_eq!(
+        ax.app.settings_window.page(),
+        crate::app::settings_window::SettingsPage::Ai
+    );
+    assert!(ax.texts.iter().any(|t| t == "AI mode"), "{:?}", ax.texts);
     scroll_to(&mut ax, Role::Button, "EU Sovereign")?;
     Ok(())
 }
 
 /// Beta.2 QA BUG-S1-15: Settings had no word of units. Inch and mil
-/// display is deferred; Settings › Units says lengths are in millimetres
-/// and how to type an inch value meanwhile.
+/// display is deferred; Settings › Units & lists says lengths are in
+/// millimetres and how to type an inch value meanwhile.
 #[test]
 fn settings_say_what_units_lengths_are_in() -> Fallible {
     let mut ax = settings_at(SMALL)?;
-    scroll_to_text(&mut ax, "UNITS")?;
+    open_rail_page(&mut ax, "Units & lists")?;
     scroll_to(&mut ax, Role::Label, "Lengths")?;
     assert!(
         ax.texts.iter().any(|t| t == "Millimetres"),
@@ -1438,5 +1475,157 @@ fn settings_say_what_units_lengths_are_in() -> Fallible {
         ax.texts
     );
     scroll_to_text(&mut ax, crate::app::settings_window::UNITS_NOTE)?;
+    Ok(())
+}
+
+/// Wave 3: When signed into a Sparksmith account, Settings › AI leads with
+/// Balance / This month / AI mode and hides Model and API key rows; switching
+/// to an own-key provider reveals API key, Model, and the Save/Cancel draft
+/// footer.
+#[test]
+fn sparksmith_account_leads_with_balance_and_hides_model_and_api_key() -> Fallible {
+    use sparksmith_assist::model::AiPrivacyMode;
+    use sparksmith_assist::model::account::AccountAiPreferences;
+
+    test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = true);
+    test_keyring::set_account_ai(Some(Ok(AccountAi {
+        balance_neur: 17_000_000_000,
+        available_neur: 17_000_000_000,
+        month_neur: 1_250_000_000,
+        allowed: true,
+        ..AccountAi::default()
+    })));
+    let mut ax = app_at(LARGE)?;
+    ax.app.settings_window.ai.set_test_account(
+        "https://hub.sparksmith.io".into(),
+        Some(AccountView::SignedIn(Some("ada@sparksmith.io".into()))),
+        true,
+    );
+    ax.app
+        .settings_window
+        .ai
+        .set_ai_preferences(Some(AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: Vec::new(),
+        }));
+    ax.app
+        .settings_window
+        .open_section(crate::app::settings_window::SettingsSection::Ai);
+    ax.until("account credit loaded", |ax| {
+        ax.texts.iter().any(|t| t == "€17.00") && ax.texts.iter().any(|t| t == "€1.25")
+    })?;
+
+    assert!(ax.texts.iter().any(|t| t == "Sparksmith Account"));
+    assert!(ax.texts.iter().any(|t| t == "Balance"));
+    assert!(ax.texts.iter().any(|t| t == "This month"));
+    assert!(ax.has(Role::Button, "EU Sovereign"));
+    assert!(ax.has(Role::Button, "EU Hybrid"));
+    assert!(ax.has(Role::Button, "Frontier"));
+    assert!(
+        !ax.has(Role::PasswordInput, "API key"),
+        "Sparksmith Account must hide API key"
+    );
+    assert!(
+        !ax.has(Role::TextInput, "Model"),
+        "Sparksmith Account must hide Model input"
+    );
+    assert!(
+        !ax.has(Role::Button, "Save"),
+        "Sparksmith Account must not show own-key Save draft footer"
+    );
+
+    // Switching to an own-key provider reveals API key, Model, and Save/Cancel.
+    let shipped = Shipped::locate()?;
+    let anthropic_idx = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.provider == Wire::Anthropic)
+        .ok_or("Anthropic preset")?;
+    {
+        let state = page(&mut ax)?;
+        let settings = state.settings.clone()?;
+        state.quick = Some(Quick::open(
+            Choice::Model(anthropic_idx),
+            state,
+            &settings,
+            &shipped,
+            test_keyring::MEMORY,
+        ));
+    }
+    ax.settle();
+    assert!(ax.has(Role::PasswordInput, "API key"));
+    assert!(ax.has(Role::TextInput, "Model"));
+    assert!(ax.has(Role::Button, "Save"));
+    assert!(ax.has(Role::Button, "Cancel"));
+
+    test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = false);
+    test_keyring::set_account_ai(None);
+    Ok(())
+}
+
+/// Wave 3: Behaviour controls (Default mode Guided | Full auto, Ask before
+/// changing the document toggle) apply live immediately without a Save button.
+#[test]
+fn behaviour_controls_apply_live_without_save_button() -> Fallible {
+    let mut ax = settings_at(LARGE)?;
+    assert_eq!(ax.app.assistant.conversation.mode, AssistantMode::Guided);
+    press(&mut ax, "Full auto")?;
+    ax.settle();
+    assert_eq!(
+        ax.app.assistant.conversation.mode,
+        AssistantMode::FullAuto,
+        "Full auto applies live to assistant conversation"
+    );
+
+    let ask_toggle = scroll_to(&mut ax, Role::Switch, "Ask before changing the document")?;
+    let initial = ask_toggle.toggled.ok_or("toggled state")?;
+    ax.click_at(ask_toggle.center());
+    ax.settle();
+    let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
+    let shipped = Shipped::locate()?;
+    let edits_rule = saved.permissions_or(&shipped).edits;
+    if initial {
+        assert_eq!(edits_rule, Rule::Always);
+    } else {
+        assert_eq!(edits_rule, Rule::Ask);
+    }
+    Ok(())
+}
+
+/// Wave 3: Category rail switching and cross-page live search jump directly to
+/// matching settings across DESIGN, SERVICES, and APP pages.
+#[test]
+fn category_rail_and_live_search_jump_between_pages() -> Fallible {
+    use crate::app::settings_window::SettingsPage;
+
+    let mut ax = app_at(LARGE)?;
+    ax.app.settings_window.toggle();
+    ax.settle();
+    assert_eq!(ax.app.settings_window.page(), SettingsPage::RulesFab);
+
+    // Click rail buttons across DESIGN / SERVICES / APP.
+    open_rail_page(&mut ax, "Interface")?;
+    assert_eq!(ax.app.settings_window.page(), SettingsPage::Interface);
+    assert!(ax.has(Role::Label, "3D studio backdrop"));
+    assert!(ax.has(Role::Label, "3D studio lighting"));
+    assert!(ax.has(Role::Switch, "Auto-reload linked design"));
+
+    // Type into Search settings and jump straight to Updates.
+    let search_id = egui::Id::unique("settings-live-search");
+    ax.ctx.memory_mut(|m| m.request_focus(search_id));
+    ax.settle();
+    ax.type_text("updates");
+    ax.settle();
+    assert!(ax.texts.iter().any(|t| t == "Search results"));
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t == "Check for updates automatically")
+    );
+    press(&mut ax, "Open")?;
+    ax.settle();
+    assert_eq!(ax.app.settings_window.page(), SettingsPage::Updates);
+    assert!(ax.has(Role::Button, "Check now"));
     Ok(())
 }
