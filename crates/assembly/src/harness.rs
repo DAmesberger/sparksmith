@@ -1,6 +1,6 @@
 //! Multi-conductor wire harness 3D routed path and exact cut-length solver.
 use crate::mates::ResolvedAssembly;
-use crate::model::WireHarnessLink;
+use crate::model::{ConductorKind, WireHarnessLink};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::geometry::Point3;
@@ -21,6 +21,8 @@ pub struct ResolvedWire {
     pub to_pin: String,
     pub awg: u8,
     pub color: String,
+    #[serde(default)]
+    pub conductor_kind: ConductorKind,
     pub signal_hint: Option<String>,
     /// Full 3D polyline in assembly mm: `[from_anchor, ...waypoints, to_anchor]`.
     pub path_mm: Vec<Point3>,
@@ -37,6 +39,8 @@ pub struct ResolvedWire {
 pub struct ResolvedHarness {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve: Option<String>,
     pub wires: Vec<ResolvedWire>,
     pub total_wire_length_mm: f64,
 }
@@ -92,6 +96,7 @@ impl ResolvedHarness {
                 to_pin: w.to_pin.clone(),
                 awg: w.awg,
                 color: w.color.clone(),
+                conductor_kind: w.conductor_kind,
                 signal_hint: w.signal_hint.clone(),
                 path_mm,
                 routed_length_mm,
@@ -103,6 +108,7 @@ impl ResolvedHarness {
         Ok(Self {
             id: link.id.clone(),
             name: link.name.clone(),
+            sleeve: link.sleeve.clone(),
             wires,
             total_wire_length_mm,
         })

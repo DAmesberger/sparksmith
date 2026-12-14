@@ -10,10 +10,9 @@
 //! `xtask ui-containers`, `xtask ui-forms`, and `xtask raw-keys` all pass.
 use crate::kit::{self, severity::Level, toast};
 use sparksmith_assembly::{
-    AssemblyCheckReport, AssemblySpec, BoardPlacement, ContactSide, FfcCableType, FfcFoldTopology,
-    FfcPinOrder, FindingSeverity, Interconnect, MateConstraint, PinMapMode, ResolvedAssembly,
-    UnifiedAssemblyBom, bom, build_unified_bom, check_assembly, generate_assembly_panel,
-    suggest_assembly_panel,
+    AssemblyCheckReport, AssemblySpec, BoardPlacement, BoardSubstrate, FindingSeverity,
+    MateConstraint, ResolvedAssembly, ResolvedInterconnect, UnifiedAssemblyBom, bom,
+    build_unified_bom, check_assembly, generate_assembly_panel, suggest_assembly_panel,
 };
 use sparksmith_core::fabrication::mixed_panel::{MixedPanelSuggestRequest, MixedPanelSuggestion};
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -556,12 +555,33 @@ fn render_boards_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
                     ),
                 };
                 kit::value_row(ui, &format!("{prefix} · {title}"), &mate_desc);
+                let substrate_desc = match &entry.substrate {
+                    BoardSubstrate::Rigid => "Rigid PCB".to_owned(),
+                    BoardSubstrate::Flex {
+                        thickness_nm,
+                        bend_regions,
+                        stiffeners,
+                    } => format!(
+                        "Flex FPC (t={:.2} mm · {} bend(s) · {} stiffener(s))",
+                        thickness_nm.to_mm_f64(),
+                        bend_regions.len(),
+                        stiffeners.len()
+                    ),
+                    BoardSubstrate::RigidFlex {
+                        bend_regions,
+                        stiffeners,
+                    } => format!(
+                        "Rigid-Flex ({} bend(s) · {} stiffener(s))",
+                        bend_regions.len(),
+                        stiffeners.len()
+                    ),
+                };
                 if let Some(rb) = loaded.resolved.boards.get(&entry.id) {
                     let b = &rb.substrate_aabb;
                     kit::note(
                         ui,
                         &format!(
-                            "File: {} · 3D AABB: ({:.1}, {:.1}, {:.1})..({:.1}, {:.1}, {:.1}) mm · t={:.2} mm",
+                            "{substrate_desc} · File: {} · 3D AABB: ({:.1}, {:.1}, {:.1})..({:.1}, {:.1}, {:.1}) mm · t={:.2} mm",
                             entry.project_path,
                             b.min[0],
                             b.min[1],
@@ -579,157 +599,55 @@ fn render_boards_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
 }
 
 fn render_interconnects_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
-    // 1. Board-to-Board links
-    let b2bs: Vec<_> = loaded
-        .spec
-        .interconnects
-        .iter()
-        .filter_map(|ic| match ic {
-            Interconnect::BoardToBoard(b) => Some(b),
-            _ => None,
-        })
-        .collect();
-    if !b2bs.is_empty() {
-        kit::section(
-            ui,
-            "asm-ic-b2b",
-            "Board-to-Board connectors",
-            true,
-            Some(b2bs.len()),
-            |ui| {
-                for b in b2bs {
-                    let map_str = match &b.pin_map {
-                        PinMapMode::OneToOne => "1:1 straight",
-                        PinMapMode::Reversed => "Reversed (1 ↔ N)",
-                        PinMapMode::Explicit(_) => "Explicit map",
-                    };
-                    kit::value_row(
-                        ui,
-                        &b.id,
-                        &format!(
-                            "{}.{} ↔ {}.{} ({map_str})",
-                            b.board_a, b.connector_a, b.board_b, b.connector_b
-                        ),
-                    );
-                }
-            },
-        );
+    if loaded.report.resolved_interconnects.is_empty() {
+        kit::note(ui, "No interconnects declared in this assembly manifest.");
+        return;
     }
 
-    // 2. FFC / FPC flat-flex ribbons with prominent Straight vs FLIPPED! indicator
-    if !loaded.report.resolved_ffcs.is_empty() {
-        kit::section(
-            ui,
-            "asm-ic-ffc",
-            "FFC / FPC flat-flex ribbons",
-            true,
-            Some(loaded.report.resolved_ffcs.len()),
-            |ui| {
-                for ffc in &loaded.report.resolved_ffcs {
-                    let pin_order_badge = match ffc.pin_order {
-                        FfcPinOrder::Straight => "Straight (Pin 1 → Pin 1)",
-                        FfcPinOrder::Flipped => "FLIPPED! (Pin 1 → Pin N)",
-                    };
-                    let cable_type = match ffc.cable_type {
-                        FfcCableType::SameSideTypeA => "Type-A (same-side)",
-                        FfcCableType::OppositeSideTypeD => "Type-D (opposite-side)",
-                    };
-                    let side_str = |s: ContactSide| match s {
-                        ContactSide::TopContact => "Top",
-                        ContactSide::BottomContact => "Bottom",
-                    };
-                    let fold_str = match ffc.fold_topology {
-                        FfcFoldTopology::StraightOrSBend => "Straight / S-bend",
-                        FfcFoldTopology::UFold180 => "180° U-fold",
-                        FfcFoldTopology::LBend90 => "90° L-bend",
-                    };
-                    kit::value_row(
-                        ui,
-                        &format!("{} ({}-pin {:.2} mm)", ffc.id, ffc.pin_count, ffc.pitch_mm),
-                        &format!("{pin_order_badge} · {cable_type}"),
-                    );
-                    if ffc.pin_order == FfcPinOrder::Flipped {
-                        kit::warning_row(
-                            ui,
-                            &format!(
-                                "FLIPPED! Pin 1 maps to Pin {} ({} → {}, {}). Verify connector contact side or switch Type-A / Type-D cable.",
-                                ffc.pin_count,
-                                side_str(ffc.contact_side_a),
-                                side_str(ffc.contact_side_b),
-                                fold_str,
-                            ),
-                        );
-                    }
-                    let bend_str = match ffc.effective_bend_radius_mm {
-                        Some(r) => format!("R={r:.2} mm (min {:.2} mm)", ffc.min_bend_radius_mm),
-                        None => "Flat (no bend)".into(),
-                    };
+    // Group resolved interconnects uniformly by `kind_label` with zero per-variant switches.
+    let mut grouped: BTreeMap<&str, Vec<&ResolvedInterconnect>> = BTreeMap::new();
+    for ric in &loaded.report.resolved_interconnects {
+        grouped
+            .entry(ric.kind_label.as_str())
+            .or_default()
+            .push(ric);
+    }
+
+    for (kind_label, items) in grouped {
+        let section_id = format!(
+            "asm-ic-{}",
+            kind_label.to_ascii_lowercase().replace(' ', "-")
+        );
+        kit::section(ui, &section_id, kind_label, true, Some(items.len()), |ui| {
+            for ric in items {
+                let summary = if ric.summary.is_empty() {
+                    format!(
+                        "{} pin edge(s) · {} 3D mesh part(s)",
+                        ric.electrical_edges.len(),
+                        ric.mesh_parts.len()
+                    )
+                } else {
+                    ric.summary.clone()
+                };
+                kit::value_row(ui, &ric.id, &summary);
+                for f in &ric.mechanical_findings {
+                    kit::warning_row(ui, &format!("[{}] {}", f.code, f.message));
+                }
+                for line in &ric.detail_lines {
+                    kit::note(ui, line);
+                }
+                if !ric.mesh_parts.is_empty() {
                     kit::note(
                         ui,
                         &format!(
-                            "Contacts: {} → {} · Fold: {fold_str} · Cut length: {:.1} mm (span {:.1} mm) · {bend_str}",
-                            side_str(ffc.contact_side_a),
-                            side_str(ffc.contact_side_b),
-                            ffc.effective_length_mm,
-                            ffc.span_mm,
+                            "{} pin edge(s) · {} 3D mesh part(s)",
+                            ric.electrical_edges.len(),
+                            ric.mesh_parts.len()
                         ),
                     );
-                    if !ffc.explanation.is_empty() {
-                        kit::note(ui, &ffc.explanation);
-                    }
                 }
-            },
-        );
-    }
-
-    // 3. Wire harnesses & cut lengths
-    if !loaded.report.resolved_harnesses.is_empty() {
-        kit::section(
-            ui,
-            "asm-ic-harness",
-            "Wire harnesses & cut lengths",
-            true,
-            Some(loaded.report.resolved_harnesses.len()),
-            |ui| {
-                for h in &loaded.report.resolved_harnesses {
-                    kit::value_row(
-                        ui,
-                        &h.id,
-                        &format!(
-                            "{} wire(s) · total {:.1} mm",
-                            h.wires.len(),
-                            h.total_wire_length_mm
-                        ),
-                    );
-                    for w in &h.wires {
-                        let gauge = format!("{} AWG", w.awg);
-                        let color = if w.color.is_empty() {
-                            "—"
-                        } else {
-                            w.color.as_str()
-                        };
-                        kit::note(
-                            ui,
-                            &format!(
-                                "  {} · {}.{}:{} ↔ {}.{}:{} · {gauge} {color} · cut {:.1} mm",
-                                w.wire_id,
-                                w.from_board,
-                                w.from_connector,
-                                w.from_pin,
-                                w.to_board,
-                                w.to_connector,
-                                w.to_pin,
-                                w.cut_length_mm,
-                            ),
-                        );
-                    }
-                }
-            },
-        );
-    }
-
-    if loaded.spec.interconnects.is_empty() {
-        kit::note(ui, "No interconnects declared in this assembly manifest.");
+            }
+        });
     }
 }
 
@@ -1052,6 +970,7 @@ mod tests {
                         rotation_mdeg: [Angle::ZERO; 3],
                     },
                     thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
                 },
                 BoardEntry {
                     id: "ui".into(),
@@ -1063,6 +982,7 @@ mod tests {
                         rotation_mdeg: [Angle::ZERO; 3],
                     },
                     thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
                 },
             ],
             linked_mechanical: None,

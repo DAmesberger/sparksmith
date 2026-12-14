@@ -1,8 +1,9 @@
 //! Unified multi-board BOM, FFC/FPC ribbon schedule, and wire harness cut-list.
 use crate::ffc::ResolvedFfc;
-use crate::harness::{ResolvedHarness, ResolvedWire};
+use crate::harness::ResolvedWire;
+use crate::interconnect::resolve_all_interconnects;
 use crate::mates::ResolvedAssembly;
-use crate::model::{AssemblySpec, FfcCableType, Interconnect};
+use crate::model::AssemblySpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::completeness;
@@ -33,6 +34,9 @@ pub struct UnifiedBomLine {
     pub mpn: String,
     pub notes: String,
 }
+
+/// Alias matching the [`crate::interconnect::ResolvedInterconnect`] contract.
+pub type UnifiedBomRow = UnifiedBomLine;
 
 /// Complete multi-board BOM + FFC ribbon list + wire harness cut-list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -109,61 +113,18 @@ pub fn build_unified_bom(
         })
         .collect();
 
-    // 2. Roll up FFC/FPC ribbons & wire harnesses.
+    // 2. Roll up every interconnect uniformly through `InterconnectModel`.
+    let resolved_interconnects = resolve_all_interconnects(spec, &resolved, projects)?;
     let mut ffc_ribbons = Vec::new();
     let mut harness_wires = Vec::new();
 
-    for ic in &spec.interconnects {
-        match ic {
-            Interconnect::FfcRibbon(link) => {
-                let ffc = ResolvedFfc::resolve(link, &resolved, projects)?;
-                let type_label = match ffc.cable_type {
-                    FfcCableType::SameSideTypeA => "Type-A (same-side)",
-                    FfcCableType::OppositeSideTypeD => "Type-D (opposite-side)",
-                };
-                lines.push(UnifiedBomLine {
-                    kind: BomItemKind::FfcRibbon,
-                    quantity: 1,
-                    designators: vec![ffc.id.clone()],
-                    value: format!(
-                        "{}p {:.2}mm pitch {:.1}mm FFC",
-                        ffc.pin_count, ffc.pitch_mm, ffc.effective_length_mm
-                    ),
-                    package: type_label.into(),
-                    manufacturer: String::new(),
-                    mpn: link.part_number.clone().unwrap_or_default(),
-                    notes: format!(
-                        "{}:{} <-> {}:{} (min_len={:.1}mm)",
-                        link.board_a,
-                        link.connector_a,
-                        link.board_b,
-                        link.connector_b,
-                        ffc.min_required_length_mm
-                    ),
-                });
-                ffc_ribbons.push(ffc);
-            }
-            Interconnect::WireHarness(link) => {
-                let h = ResolvedHarness::resolve(link, &resolved, projects)?;
-                lines.push(UnifiedBomLine {
-                    kind: BomItemKind::WireHarness,
-                    quantity: 1,
-                    designators: vec![h.id.clone()],
-                    value: format!(
-                        "{} ({} wires, total {:.1} mm)",
-                        h.name,
-                        h.wires.len(),
-                        h.total_wire_length_mm
-                    ),
-                    package: "Wire Harness".into(),
-                    manufacturer: String::new(),
-                    mpn: String::new(),
-                    notes: "See harness cut-list for wire-by-wire AWG, color & exact cut lengths"
-                        .into(),
-                });
-                harness_wires.extend(h.wires);
-            }
-            Interconnect::BoardToBoard(_) => {}
+    for ric in resolved_interconnects {
+        lines.extend(ric.bom_items);
+        if let Some(ffc) = ric.ffc_detail {
+            ffc_ribbons.push(ffc);
+        }
+        if let Some(harness) = ric.harness_detail {
+            harness_wires.extend(harness.wires);
         }
     }
 
