@@ -23,8 +23,6 @@ pub enum AssistantMode {
 }
 
 impl AssistantMode {
-    pub const ALL: [Self; 2] = [Self::Guided, Self::FullAuto];
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Guided => "Guided",

@@ -1326,7 +1326,14 @@ fn settings_question_opens_the_source_of_the_default() -> Fallible {
         .set_context(sparksmith_io::standards::shipped_context()?);
     ax.app.settings_window.open();
     ax.settle();
-    ax.button("Help for Impedance tolerance")?;
+    let imp_rect = ax
+        .seen
+        .iter()
+        .find(|(text, _)| text.contains("Impedance tolerance"))
+        .map(|(_, rect)| *rect)
+        .ok_or_else(|| format!("Impedance tolerance row not found: {}", ax.dump()))?;
+    ax.hover(imp_rect.center());
+    ax.key(Key::F1);
     ax.settle();
     assert!(ax.has(Role::Heading, "Default source"), "{}", ax.dump());
     ax.button("Close help")?;
