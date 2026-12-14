@@ -280,7 +280,7 @@ impl PcbEditor {
                 .tracks
                 .iter()
                 .filter(|t| tracks.contains(&t.id))
-                .find(|t| t.net == net && geometry::distance(t.end_mm(), end) < 1e-9)
+                .find(|t| t.net == net && geometry::distance(t.end_mm(), end) < 2e-6)
                 .map(|t| t.id)
         };
         route.last = after.coupled.and_then(|_| {

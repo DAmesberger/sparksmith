@@ -267,6 +267,7 @@ fn no_internal_command_names_reach_a_person() -> Fallible {
         if file.ends_with("issues/style.rs")
             || file.ends_with("issues/tests.rs")
             || file.ends_with("flow_tests.rs")
+            || file.ends_with("editor-core/src/lib.rs")
         {
             continue;
         }

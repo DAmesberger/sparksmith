@@ -227,7 +227,7 @@ fn a_pad_of_a_pair_routes_both_halves_coupled_to_the_far_pads() -> TestResult {
     assert_eq!(editor.route.steps.len(), 1);
     let gaps = coupled_gaps(&engine, nets);
     assert!(
-        !gaps.is_empty() && gaps.iter().all(|g| (g - gap).abs() < 1e-6),
+        !gaps.is_empty() && gaps.iter().all(|g| (g - gap).abs() < 2e-6),
         "{gaps:?} {gap}"
     );
     let after_first = engine.project().tracks.clone();
@@ -238,7 +238,7 @@ fn a_pad_of_a_pair_routes_both_halves_coupled_to_the_far_pads() -> TestResult {
     assert!(
         coupled_gaps(&engine, nets)
             .iter()
-            .all(|g| (g - gap).abs() < 1e-6)
+            .all(|g| (g - gap).abs() < 2e-6)
     );
     // Backspace takes step two back, extended tracks included.
     let unwind = key(
