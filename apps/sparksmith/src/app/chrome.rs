@@ -1277,7 +1277,8 @@ impl App {
             if backdrop != prev_backdrop || studio_preset != prev_studio {
                 self.scene.viewport.set_backdrop(backdrop);
                 self.scene.viewport.set_studio_preset(studio_preset);
-                self.scene.viewport.save_studio_prefs();
+                self.sources
+                    .set_viewport_3d_settings(self.scene.viewport.viewport_3d_settings());
             }
             if export_studio_render {
                 let cam = self

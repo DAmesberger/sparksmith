@@ -1200,6 +1200,33 @@ impl LibrarySources {
         }
     }
 
+    /// Interface preferences (Settings › Interface): theme and linked-design auto-reload.
+    pub fn interface_settings(&self) -> settings::InterfaceSettings {
+        self.settings.interface
+    }
+
+    /// Keep the interface preferences per user.
+    pub fn set_interface_settings(&mut self, interface: settings::InterfaceSettings) {
+        if interface != self.settings.interface {
+            self.settings.interface = interface;
+            self.persist();
+        }
+    }
+
+    /// 3D studio viewport display preferences (Settings › Interface, 3D toolbar).
+    pub fn viewport_3d_settings(&self) -> &settings::Viewport3dSettings {
+        &self.settings.viewport_3d
+    }
+
+    /// Keep the 3D studio viewport display preferences per user; invalid slugs
+    /// are not kept.
+    pub fn set_viewport_3d_settings(&mut self, viewport_3d: settings::Viewport3dSettings) {
+        if viewport_3d != self.settings.viewport_3d && viewport_3d.check().is_ok() {
+            self.settings.viewport_3d = viewport_3d;
+            self.persist();
+        }
+    }
+
     /// The impedance tolerance, percent, the checks use for a net class
     /// that states none (Settings): the user's own, else the shipped
     /// default; an error names the shipped file when it cannot be read.

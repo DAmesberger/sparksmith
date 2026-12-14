@@ -209,6 +209,108 @@ pub struct UserSettings {
     /// what it remembers.
     #[serde(default, skip_serializing_if = "UpdateSettings::is_default")]
     pub updates: UpdateSettings,
+    /// Interface preferences (Settings › Interface): theme and linked-design auto-reload.
+    #[serde(default, skip_serializing_if = "InterfaceSettings::is_default")]
+    pub interface: InterfaceSettings,
+    /// 3D studio viewport display preferences (Settings › Interface, 3D toolbar).
+    #[serde(default, skip_serializing_if = "Viewport3dSettings::is_default")]
+    pub viewport_3d: Viewport3dSettings,
+}
+
+/// In-app UI theme preference (Settings › Interface).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// Interface preferences (Settings › Interface).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct InterfaceSettings {
+    /// Watch linked `.solidcraft` files on disk and reload geometry changes automatically.
+    pub auto_reload_linked_design: bool,
+    /// In-app UI theme preference (`system`, `light`, or `dark`).
+    pub theme: ThemePreference,
+}
+
+impl Default for InterfaceSettings {
+    fn default() -> Self {
+        Self {
+            auto_reload_linked_design: true,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
+impl InterfaceSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Default 3D studio viewport backdrop slug (`StudioBackdrop::StudioLight`).
+pub const DEFAULT_VIEWPORT_3D_BACKDROP: &str = "studio_light";
+/// Default 3D studio viewport IBL preset slug (`StudioPreset::MacroTent`).
+pub const DEFAULT_VIEWPORT_3D_STUDIO_PRESET: &str = "macro_tent";
+/// Bytes of a 3D viewport setting slug.
+pub const MAX_VIEWPORT_3D_SLUG: usize = 64;
+
+/// Persisted 3D studio viewport display preferences (Settings › Interface, 3D toolbar).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Viewport3dSettings {
+    /// Backdrop slug (`dark_cad`, `studio_light`, `studio_dark`).
+    pub backdrop: String,
+    /// Studio IBL lighting preset slug (`macro_tent`, `contrast`, `product`, `soft`).
+    pub studio_preset: String,
+}
+
+impl Default for Viewport3dSettings {
+    fn default() -> Self {
+        Self {
+            backdrop: DEFAULT_VIEWPORT_3D_BACKDROP.to_owned(),
+            studio_preset: DEFAULT_VIEWPORT_3D_STUDIO_PRESET.to_owned(),
+        }
+    }
+}
+
+impl Viewport3dSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let valid_slug = |s: &str| {
+            !s.is_empty()
+                && s.len() <= MAX_VIEWPORT_3D_SLUG
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+        if !valid_slug(&self.backdrop) || !valid_slug(&self.studio_preset) {
+            return Err(Error::Invalid(format!(
+                "3D viewport slugs must be non-empty snake_case of at most {MAX_VIEWPORT_3D_SLUG} bytes"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The update check's setting and bookkeeping (`sparksmith-update`'s
@@ -526,6 +628,8 @@ impl Default for UserSettings {
             routing_prior: RoutingPriorSetting::default(),
             registries: Vec::new(),
             updates: UpdateSettings::default(),
+            interface: InterfaceSettings::default(),
+            viewport_3d: Viewport3dSettings::default(),
         }
     }
 }
@@ -1069,6 +1173,7 @@ impl UserSettings {
             window.check()?;
         }
         self.updates.check()?;
+        self.viewport_3d.check()?;
         self.lists.check()
     }
 }
@@ -1853,6 +1958,93 @@ mod tests {
                 .is_err_and(|e| e.contains(DEFAULTS_FILE)),
             "{out_of_bounds:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interface_and_viewport_3d_settings_round_trip_and_omit_defaults() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(SETTINGS_FILE);
+
+        // Defaults match desktop expectations and are omitted when writing default UserSettings.
+        let defaults = UserSettings::default();
+        assert!(defaults.interface.auto_reload_linked_design);
+        assert_eq!(defaults.interface.theme, ThemePreference::System);
+        assert_eq!(defaults.viewport_3d.backdrop, DEFAULT_VIEWPORT_3D_BACKDROP);
+        assert_eq!(
+            defaults.viewport_3d.studio_preset,
+            DEFAULT_VIEWPORT_3D_STUDIO_PRESET
+        );
+        assert!(defaults.interface.is_default());
+        assert!(defaults.viewport_3d.is_default());
+        write_settings(&path, &defaults)?;
+        let raw_default = std::fs::read_to_string(&path)?;
+        assert!(!raw_default.contains("interface"), "{raw_default}");
+        assert!(!raw_default.contains("viewport_3d"), "{raw_default}");
+
+        // Non-default values round-trip cleanly through settings.json.
+        let custom = UserSettings {
+            interface: InterfaceSettings {
+                auto_reload_linked_design: false,
+                theme: ThemePreference::Light,
+            },
+            viewport_3d: Viewport3dSettings {
+                backdrop: "dark_cad".to_owned(),
+                studio_preset: "contrast".to_owned(),
+            },
+            ..UserSettings::default()
+        };
+        write_settings(&path, &custom)?;
+        assert_eq!(read_settings(&path)?, custom);
+
+        // Partial objects apply per-struct defaults while rejecting unknown fields.
+        std::fs::write(
+            &path,
+            r#"{"format":1,"sources":[],"favourites":[],"recent":[],
+            "interface":{"theme":"dark"},"viewport_3d":{"backdrop":"studio_dark"}}"#,
+        )?;
+        let partial = read_settings(&path)?;
+        assert!(partial.interface.auto_reload_linked_design);
+        assert_eq!(partial.interface.theme, ThemePreference::Dark);
+        assert_eq!(partial.viewport_3d.backdrop, "studio_dark");
+        assert_eq!(
+            partial.viewport_3d.studio_preset,
+            DEFAULT_VIEWPORT_3D_STUDIO_PRESET
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"format":1,"sources":[],"favourites":[],"recent":[],
+            "interface":{"theme":"light","extra":true}}"#,
+        )?;
+        assert!(read_settings(&path).is_err(), "unknown interface field");
+
+        std::fs::write(
+            &path,
+            r#"{"format":1,"sources":[],"favourites":[],"recent":[],
+            "viewport_3d":{"backdrop":"studio_light","extra":"x"}}"#,
+        )?;
+        assert!(read_settings(&path).is_err(), "unknown viewport_3d field");
+
+        // Invalid viewport_3d slugs are refused by check().
+        for bad in [
+            Viewport3dSettings {
+                backdrop: String::new(),
+                studio_preset: "macro_tent".to_owned(),
+            },
+            Viewport3dSettings {
+                backdrop: "StudioLight".to_owned(),
+                studio_preset: "macro_tent".to_owned(),
+            },
+            Viewport3dSettings {
+                backdrop: "a".repeat(MAX_VIEWPORT_3D_SLUG + 1),
+                studio_preset: "macro_tent".to_owned(),
+            },
+        ] {
+            let mut settings = UserSettings::default();
+            settings.viewport_3d = bad;
+            assert!(settings.check().is_err());
+        }
         Ok(())
     }
 }

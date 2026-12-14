@@ -301,8 +301,8 @@ pub struct App {
     capture: Option<capture::CaptureDriver>,
     /// Last PCB block selection seen, for bidirectional cross-probe sync with Schematic.
     last_pcb_block: Option<sparksmith_core::Id>,
-    /// In-app UI theme preference (`System | Light | Dark`), persisted in `interface-prefs.json`.
-    pub(crate) theme_preference: settings_window::ThemePreference,
+    /// In-app UI theme preference (`System | Light | Dark`), persisted in `settings.json`.
+    pub(crate) theme_preference: sparksmith_io::settings::ThemePreference,
 }
 
 impl App {
@@ -320,8 +320,6 @@ impl App {
         // What a new project starts with (fab profile, stackup, board
         // size), from the shipped library, once.
         sparksmith_io::new_project::shipped()?;
-        let interface_prefs = settings_window::load_interface_prefs(None);
-        follow_system_theme(&cc.egui_ctx, interface_prefs.theme, true);
         // Solidcraft's icons and glyphs, which its UI kit draws only once
         // a host installs them (once per process).
         sparksmith_ui::icon_svg::install();
@@ -348,6 +346,7 @@ impl App {
         // A system quit wakes the UI too (src/system_quit.rs).
         crate::system_quit::set_ui(&cc.egui_ctx);
         let mut sources = LibrarySources::from_env(&cc.egui_ctx);
+        follow_system_theme(&cc.egui_ctx, sources.interface_settings().theme, true);
         if sources.online().is_none()
             && sparksmith_assist::model::keys::account_token_has(
                 &sparksmith_io::settings::effective_registry_url(""),
@@ -438,9 +437,10 @@ impl App {
             adapter_info.backend, adapter_info.name
         ));
         let routing_prior = sources.routing_prior().clone();
+        let viewport_3d = sources.viewport_3d_settings().clone();
         let mut app = Self::with_parts(
             &cc.egui_ctx,
-            viewport::Viewport::new(render_state, &cc.egui_ctx),
+            viewport::Viewport::new(render_state, &cc.egui_ctx, &viewport_3d),
             Parts {
                 engine,
                 files,
@@ -454,9 +454,6 @@ impl App {
             },
         );
         app.gpu_backend_label = gpu_backend_label;
-        app.theme_preference = interface_prefs.theme;
-        app.settings_window.theme_preference = interface_prefs.theme;
-        app.settings_window.auto_reload_linked_design = interface_prefs.auto_reload_linked_design;
         if start_in_home {
             app.enter_home();
         } else {
@@ -516,6 +513,10 @@ impl App {
         part.share_reports(reports.clone());
         part.set_shelf(&shelf);
         let resize_reroute = resize_reroute::ResizeReroute::new(&engine);
+        let interface_settings = sources.interface_settings();
+        let mut settings_window = settings_window::SettingsWindow::default();
+        settings_window.theme_preference = interface_settings.theme;
+        settings_window.auto_reload_linked_design = interface_settings.auto_reload_linked_design;
         Self {
             ctx: ctx.clone(),
             opening: engine.opening(),
@@ -578,7 +579,7 @@ impl App {
             kicad_check: None,
             after_commit: Default::default(),
             help: Default::default(),
-            settings_window: Default::default(),
+            settings_window,
             project_sync: Default::default(),
             part_publish: Default::default(),
             hardware_diff: Default::default(),
@@ -607,7 +608,7 @@ impl App {
             welcome: None,
             capture: capture::CaptureDriver::from_env(),
             last_pcb_block: None,
-            theme_preference: settings_window::ThemePreference::System,
+            theme_preference: interface_settings.theme,
         }
     }
 
@@ -3299,18 +3300,17 @@ fn updating_chip(
 /// ATTRIBUTION.md).
 fn follow_system_theme(
     ctx: &egui::Context,
-    preference: settings_window::ThemePreference,
+    preference: sparksmith_io::settings::ThemePreference,
     force: bool,
 ) {
+    use sparksmith_io::settings::ThemePreference;
     if force {
         ctx.options_mut(|o| o.sync_window_theme = false);
     }
     let dark = match preference {
-        settings_window::ThemePreference::Light => false,
-        settings_window::ThemePreference::Dark => true,
-        settings_window::ThemePreference::System => {
-            ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark)
-        }
+        ThemePreference::Light => false,
+        ThemePreference::Dark => true,
+        ThemePreference::System => ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark),
     };
     if force || dark != theme::is_dark() {
         theme::set_dark(dark);
@@ -3652,8 +3652,9 @@ mod theme_tests {
     /// keep its launch theme.
     #[test]
     fn following_the_system_theme_leaves_the_window_appearance_alone() {
+        use sparksmith_io::settings::ThemePreference;
         let ctx = egui::Context::default();
-        super::follow_system_theme(&ctx, super::settings_window::ThemePreference::System, true);
+        super::follow_system_theme(&ctx, ThemePreference::System, true);
         for _ in 0..3 {
             let output = crate::test_frame::run(
                 &ctx,
@@ -3662,11 +3663,7 @@ mod theme_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    super::follow_system_theme(
-                        ui.ctx(),
-                        super::settings_window::ThemePreference::System,
-                        false,
-                    );
+                    super::follow_system_theme(ui.ctx(), ThemePreference::System, false);
                 },
             );
             let told: Vec<_> = output
@@ -3682,18 +3679,30 @@ mod theme_tests {
     #[test]
     fn theme_preference_light_applies_immediately_and_persists()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::settings_window::{
-            InterfacePrefs, ThemePreference, load_interface_prefs, save_interface_prefs,
-            search_settings,
+        use super::settings_window::search_settings;
+        use crate::library_sources::LibrarySources;
+        use sparksmith_io::settings::{
+            InterfaceSettings, ThemePreference, UserDirs, read_settings,
         };
         let dir = tempfile::tempdir()?;
-        let prefs = InterfacePrefs {
+        let dirs = UserDirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        };
+        let want = InterfaceSettings {
             auto_reload_linked_design: true,
             theme: ThemePreference::Light,
         };
-        save_interface_prefs(Some(dir.path()), prefs);
-        let reloaded = load_interface_prefs(Some(dir.path()));
-        assert_eq!(reloaded, prefs);
+        let mut sources = LibrarySources::new(Some(dirs.clone()));
+        sources.set_interface_settings(want);
+        sources.wait()?;
+        assert_eq!(sources.problem(), None);
+
+        let reloaded = LibrarySources::new(Some(dirs.clone()));
+        assert_eq!(reloaded.interface_settings(), want);
+        assert_eq!(read_settings(&dirs.settings_path())?.interface, want);
+        assert!(!dirs.config.join("interface-prefs.json").exists());
+        assert!(!dirs.config.join("viewport-3d.json").exists());
 
         let ctx = egui::Context::default();
         // Start in Dark with no system theme (Linux X11/Xvfb case).
