@@ -393,3 +393,353 @@ fn mixed_board_gerber_multi_step_odb_and_unified_cpl_bom() -> Fallible<()> {
     assert_eq!(sr_names.iter().filter(|&&n| n == "pcb_ui").count(), 2);
     Ok(())
 }
+
+/// Build an independent 4-layer board containing through (L1-L4), L1-L2 blind,
+/// and L2-L3 buried vias with asymmetric tenting.
+fn make_four_layer_hdi_board(width_mm: f64, height_mm: f64) -> Fallible<Project> {
+    use crate::model::{CopperLayer, Stackup, Via, ViaFill, ViaSpan, ViaTenting};
+
+    let mut proj = make_board(width_mm, height_mm, false)?;
+    proj.stackup = Stackup::preset(4)?;
+    let net = proj.nets.first().ok_or("missing net")?.id;
+    let mut next_id = proj.next_id;
+    let mut add_via =
+        |at: [f64; 2], drill: f64, dia: f64, span: ViaSpan, tenting: ViaTenting| -> Fallible<()> {
+            let id = next_id;
+            next_id += 1;
+            proj.vias.push(Via {
+                id,
+                net,
+                position: PointNm::from_mm_f64_rounded(at)?,
+                drill_nm: Nm::from_mm_f64_rounded(drill)?,
+                diameter_nm: Nm::from_mm_f64_rounded(dia)?,
+                span,
+                tenting,
+                fill: ViaFill::None,
+                backdrill: None,
+                locked: false,
+            });
+            Ok(())
+        };
+    add_via([8.0, 6.0], 0.300, 0.600, ViaSpan::Through, ViaTenting::Top)?;
+    add_via(
+        [12.0, 6.0],
+        0.200,
+        0.450,
+        ViaSpan::Blind {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(1),
+        },
+        ViaTenting::None,
+    )?;
+    add_via(
+        [16.0, 6.0],
+        0.250,
+        0.500,
+        ViaSpan::Buried {
+            start_layer: CopperLayer::Inner(1),
+            end_layer: CopperLayer::Inner(2),
+        },
+        ViaTenting::None,
+    )?;
+    proj.next_id = next_id;
+    Ok(proj)
+}
+
+#[test]
+fn panel_and_mixed_panel_excellon_preserve_via_spans_and_readback_rejects_collapsed_drills()
+-> Fallible<()> {
+    use crate::fabrication::{self, ProductionSnapshot, readback};
+    use crate::model::Stackup;
+    use sparksmith_fabcheck::excellon;
+
+    // 1. Single-board 2x1 panel with 4-layer through + L1-L2 blind + L2-L3 buried vias.
+    let mut panel_proj = make_four_layer_hdi_board(40.0, 30.0)?;
+    panel_proj.production.panel = Some(PanelSpec {
+        layout: PanelLayout::Grid {
+            cols: 2,
+            rows: 1,
+            pitch_x_nm: Nm::new(40_000_000)?,
+            pitch_y_nm: Nm::new(30_000_000)?,
+            alternate_rows_180: false,
+            alternate_cols_180: false,
+        },
+        depanel: DepanelMethod::VScore,
+        rails: PerimeterRails::top_bottom(Nm::new(5_000_000)?),
+        tooling_holes: Vec::new(),
+        fiducials: Vec::new(),
+        hybrid_mouse_bite: None,
+        hybrid_vscore_horizontal: None,
+        hybrid_vscore_vertical: None,
+        boards: Vec::new(),
+        rationale: None,
+    });
+    let snapshot = ProductionSnapshot::resolve(&panel_proj, None)?;
+    let opts = FabricationOptions {
+        base_name: Some("hdi_panel".into()),
+        outputs: Outputs {
+            gerber: true,
+            drill: true,
+            assembly: false,
+            drawings: false,
+            odb: false,
+            ipc2581: false,
+        },
+        ..FabricationOptions::default()
+    };
+    let set = fabrication::generate(&snapshot, &opts, &Default::default())?;
+
+    // Must emit span-separated Excellon files — NEVER a collapsed plated.drl!
+    assert!(
+        !set.files.iter().any(|f| f.name == "hdi_panel-plated.drl"),
+        "HDI panel must not collapse spans into plated.drl"
+    );
+    let pth_file = set
+        .files
+        .iter()
+        .find(|f| f.name == "hdi_panel-PTH.drl")
+        .ok_or("missing hdi_panel-PTH.drl")?;
+    let blind_file = set
+        .files
+        .iter()
+        .find(|f| f.name == "hdi_panel-L1-L2-blind.drl")
+        .ok_or("missing hdi_panel-L1-L2-blind.drl")?;
+    let buried_file = set
+        .files
+        .iter()
+        .find(|f| f.name == "hdi_panel-L2-L3-buried.drl")
+        .ok_or("missing hdi_panel-L2-L3-buried.drl")?;
+
+    let pth_text = std::str::from_utf8(&pth_file.bytes)?;
+    let blind_text = std::str::from_utf8(&blind_file.bytes)?;
+    let buried_text = std::str::from_utf8(&buried_file.bytes)?;
+    assert!(pth_text.contains("TF.FileFunction,Plated,1,4,PTH"));
+    assert!(blind_text.contains("TF.FileFunction,Plated,1,2,Blind"));
+    assert!(buried_text.contains("TF.FileFunction,Plated,2,3,Buried"));
+
+    let pth_parsed = excellon::parse(pth_text)?;
+    let blind_parsed = excellon::parse(blind_text)?;
+    let buried_parsed = excellon::parse(buried_text)?;
+    assert_eq!(blind_parsed.hits.len(), 2, "2 slots x 1 blind via");
+    assert_eq!(buried_parsed.hits.len(), 2, "2 slots x 1 buried via");
+    let hit_pt = |h: &excellon::Hit| match *h {
+        excellon::Hit::Round { at, .. } | excellon::Hit::Slot { from: at, .. } => at,
+    };
+    // Blind & buried coordinates must NOT appear in full-stack PTH.drl.
+    for b_hit in &blind_parsed.hits {
+        let bp = hit_pt(b_hit);
+        assert!(
+            !pth_parsed.hits.iter().any(|p| {
+                let pp = hit_pt(p);
+                (pp[0] - bp[0]).hypot(pp[1] - bp[1]) < 0.002
+            }),
+            "blind via hit leaked into L1-L4 PTH.drl"
+        );
+    }
+    for u_hit in &buried_parsed.hits {
+        let up = hit_pt(u_hit);
+        assert!(
+            !pth_parsed.hits.iter().any(|p| {
+                let pp = hit_pt(p);
+                (pp[0] - up[0]).hypot(pp[1] - up[1]) < 0.002
+            }),
+            "buried via hit leaked into L1-L4 PTH.drl"
+        );
+    }
+
+    // Clean panel readback passes with 0 mismatches.
+    let pairs: Vec<(String, Vec<u8>)> = set
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
+    let found = readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &opts,
+            identity: &set.identity,
+            drawing: None,
+        },
+        &pairs,
+        &mut |_| true,
+    )?;
+    assert!(found.is_empty(), "panel readback mismatches: {found:?}");
+
+    // Negative mutation test: move a blind via hit from L1-L2-blind.drl into L1-L4 PTH.drl.
+    let blind_hit_line = blind_text
+        .lines()
+        .find(|l| l.starts_with('X'))
+        .ok_or("no hit line in blind drl")?
+        .to_owned();
+    let mut mutated_pairs = pairs.clone();
+    for (name, bytes) in &mut mutated_pairs {
+        if name == "hdi_panel-L1-L2-blind.drl" {
+            let text = String::from_utf8(bytes.clone())?;
+            let removed = text.replacen(&format!("{blind_hit_line}\n"), "", 1);
+            *bytes = removed.into_bytes();
+        } else if name == "hdi_panel-PTH.drl" {
+            let text = String::from_utf8(bytes.clone())?;
+            let injected = text.replacen("T0\nM30\n", &format!("{blind_hit_line}\nT0\nM30\n"), 1);
+            *bytes = injected.into_bytes();
+        }
+    }
+    let bad = readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &opts,
+            identity: &set.identity,
+            drawing: None,
+        },
+        &mutated_pairs,
+        &mut |_| true,
+    )?;
+    assert!(
+        bad.iter().any(|m| m.file == "hdi_panel-PTH.drl")
+            && bad.iter().any(|m| m.file == "hdi_panel-L1-L2-blind.drl"),
+        "panel readback MUST reject blind via moved into L1-L4 PTH.drl, got: {bad:?}"
+    );
+
+    // 2. Mixed panel: 4-layer HDI board + 4-layer companion board.
+    let hdi_board = make_four_layer_hdi_board(40.0, 30.0)?;
+    let mut companion = make_board(30.0, 30.0, false)?;
+    companion.stackup = Stackup::preset(4)?;
+
+    let inputs = [
+        MixedBoardInput {
+            id: "hdi",
+            prefix: "B1",
+            title: Some("HDI Board"),
+            project_path: None,
+            project: &hdi_board,
+            count: 2,
+        },
+        MixedBoardInput {
+            id: "comp",
+            prefix: "B2",
+            title: Some("Companion"),
+            project_path: None,
+            project: &companion,
+            count: 1,
+        },
+    ];
+    let suggestion = mixed_panel::suggest_mixed(&inputs, &MixedPanelSuggestRequest::default())?;
+    let mut board_map = BTreeMap::new();
+    board_map.insert("hdi".to_owned(), &hdi_board);
+    board_map.insert("comp".to_owned(), &companion);
+
+    let mixed_opts = FabricationOptions {
+        base_name: Some("mixed_hdi".into()),
+        outputs: Outputs {
+            gerber: true,
+            drill: true,
+            assembly: true,
+            drawings: false,
+            odb: true,
+            ipc2581: false,
+        },
+        ..FabricationOptions::default()
+    };
+    let (identity, mixed_files) = mixed_panel::generate_mixed_panel_set(
+        &board_map,
+        &suggestion.resolved,
+        &suggestion.spec,
+        &mixed_opts,
+        "mixed_hdi",
+    )?;
+    assert!(
+        !mixed_files.iter().any(|f| f.name == "mixed_hdi-plated.drl"),
+        "mixed HDI panel must not collapse spans into plated.drl"
+    );
+    let mixed_blind = mixed_files
+        .iter()
+        .find(|f| f.name == "mixed_hdi-L1-L2-blind.drl")
+        .ok_or("missing mixed_hdi-L1-L2-blind.drl")?;
+    let mixed_buried = mixed_files
+        .iter()
+        .find(|f| f.name == "mixed_hdi-L2-L3-buried.drl")
+        .ok_or("missing mixed_hdi-L2-L3-buried.drl")?;
+    let mixed_blind_text = std::str::from_utf8(&mixed_blind.bytes)?;
+    let mixed_buried_text = std::str::from_utf8(&mixed_buried.bytes)?;
+    assert!(mixed_blind_text.contains("TF.FileFunction,Plated,1,2,Blind"));
+    assert!(mixed_buried_text.contains("TF.FileFunction,Plated,2,3,Buried"));
+    assert_eq!(excellon::parse(mixed_blind_text)?.hits.len(), 2);
+    assert_eq!(excellon::parse(mixed_buried_text)?.hits.len(), 2);
+
+    // Mixed-panel ODB++ archive must also preserve span drill layers!
+    let mixed_odb = mixed_files
+        .iter()
+        .find(|f| f.group == FileGroup::Odb)
+        .ok_or("missing mixed_hdi-odb.tgz")?;
+    let archive = odb::parse_tgz(&mixed_odb.bytes)?;
+    assert!(
+        archive
+            .matrix
+            .layers
+            .iter()
+            .any(|l| l.name == "drill_l1_l2_blind")
+    );
+    assert!(
+        archive
+            .matrix
+            .layers
+            .iter()
+            .any(|l| l.name == "drill_l2_l3_buried")
+    );
+
+    // Clean mixed-panel readback passes with 0 mismatches.
+    let mixed_pairs: Vec<(String, Vec<u8>)> = mixed_files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
+    let mixed_found = readback::check_mixed_panel(
+        &board_map,
+        &suggestion.resolved,
+        &mixed_opts,
+        &identity,
+        "mixed_hdi",
+        &mixed_pairs,
+        &mut |_| true,
+    )?;
+    assert!(
+        mixed_found.is_empty(),
+        "mixed panel readback mismatches: {mixed_found:?}"
+    );
+
+    // Negative mutation test on mixed panel: move blind hit into L1-L4 PTH.drl.
+    let mixed_blind_hit = mixed_blind_text
+        .lines()
+        .find(|l| l.starts_with('X'))
+        .ok_or("no hit line in mixed blind drl")?
+        .to_owned();
+    let mut mixed_mutated = mixed_pairs;
+    for (name, bytes) in &mut mixed_mutated {
+        if name == "mixed_hdi-L1-L2-blind.drl" {
+            let text = String::from_utf8(bytes.clone())?;
+            *bytes = text
+                .replacen(&format!("{mixed_blind_hit}\n"), "", 1)
+                .into_bytes();
+        } else if name == "mixed_hdi-PTH.drl" {
+            let text = String::from_utf8(bytes.clone())?;
+            *bytes = text
+                .replacen("T0\nM30\n", &format!("{mixed_blind_hit}\nT0\nM30\n"), 1)
+                .into_bytes();
+        }
+    }
+    let mixed_bad = readback::check_mixed_panel(
+        &board_map,
+        &suggestion.resolved,
+        &mixed_opts,
+        &identity,
+        "mixed_hdi",
+        &mixed_mutated,
+        &mut |_| true,
+    )?;
+    assert!(
+        mixed_bad.iter().any(|m| m.file == "mixed_hdi-PTH.drl")
+            && mixed_bad
+                .iter()
+                .any(|m| m.file == "mixed_hdi-L1-L2-blind.drl"),
+        "mixed-panel readback MUST reject blind via moved into L1-L4 PTH.drl, got: {mixed_bad:?}"
+    );
+    Ok(())
+}

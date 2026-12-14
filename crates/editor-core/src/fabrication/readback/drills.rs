@@ -214,6 +214,7 @@ fn order(r: &mut Reading<'_, '_>, holes: &[DesignHole]) {
     let drill = r
         .files
         .get(r.name("plated.drl").as_str())
+        .or_else(|| r.files.get(r.name("PTH.drl").as_str()))
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|t| excellon::parse(t).ok());
     let mut tools: BTreeMap<(bool, i64), usize> = BTreeMap::new();
@@ -586,7 +587,8 @@ fn map(
     Ok(())
 }
 
-/// Read back panelized Excellon drill files, drill map, drill table and order notes.
+/// Read back panelized Excellon drill files (preserving per-span blind/buried/microvia
+/// drill pairs), drill map, drill table and order notes.
 fn check_panel_drills(
     r: &mut Reading<'_, '_>,
     spec: &crate::model::panel::PanelSpec,
@@ -594,33 +596,195 @@ fn check_panel_drills(
     let project = r.project;
     let resolved = crate::fabrication::panel::ResolvedPanel::resolve(project, spec)
         .map_err(|e| format!("panel resolve: {e}"))?;
-    let holes = crate::fabrication::panel::panel_holes(project, &resolved);
-    let layers = project.stackup.copper.len();
-    let allowance = project.rules.profile.as_ref().map(|p| &p.drill_files);
-    for (plated, suffix, function) in [
-        (true, "plated.drl", format!("Plated,1,{layers},PTH")),
-        (
+    let unit_holes = oracle::holes(project)?;
+    let mut panel_holes: Vec<DesignHole> = Vec::with_capacity(
+        unit_holes.len() * resolved.slots.len()
+            + resolved.tooling_holes.len()
+            + resolved.mouse_bite_holes.len(),
+    );
+    for slot in &resolved.slots {
+        for h in &unit_holes {
+            panel_holes.push(DesignHole {
+                from: slot.transform.apply(h.from),
+                to: slot.transform.apply(h.to),
+                width: h.width,
+                plated: h.plated,
+                via: h.via,
+                capped: h.capped,
+                lead: h.lead,
+                span: h.span,
+                what: h.what.clone(),
+            });
+        }
+    }
+    for h in resolved
+        .tooling_holes
+        .iter()
+        .chain(&resolved.mouse_bite_holes)
+    {
+        let (from, to, width) = match h.feature {
+            crate::fabrication::HoleFeature::Round { at, diameter } => (at, at, diameter),
+            crate::fabrication::HoleFeature::Slot { from, to, width } => (from, to, width),
+        };
+        panel_holes.push(DesignHole {
+            from,
+            to,
+            width,
+            plated: false,
+            via: false,
+            capped: false,
+            lead: false,
+            span: crate::model::ViaSpan::Through,
+            what: "a panel mechanical hole".into(),
+        });
+    }
+    let has_non_through = crate::fabrication::drill::has_non_through_vias(project);
+    verify_spanned_excellon_files(r, project, &panel_holes, has_non_through)?;
+    if !panel_holes.is_empty() {
+        let _ = r.gerber("drill-map.gbr", "Drillmap", "Positive", true);
+    }
+    let _ = r.text(&r.name("drill-table.txt"), true);
+    order(r, &unit_holes);
+    Ok(())
+}
+
+/// Read back mixed-panel Excellon drill files, verifying every drill span
+/// independently against each participating board's oracle holes plus tooling
+/// and mouse-bite NPTHs.
+pub(super) fn check_mixed_panel_drills(
+    r: &mut Reading<'_, '_>,
+    ref_project: &crate::model::Project,
+    boards: &BTreeMap<String, &crate::model::Project>,
+    resolved: &crate::fabrication::mixed_panel::ResolvedMixedPanel,
+) -> Fallible<()> {
+    let mut unit_by_board: BTreeMap<&str, Vec<DesignHole>> = BTreeMap::new();
+    for (bid, proj) in boards {
+        unit_by_board.insert(bid.as_str(), oracle::holes(proj)?);
+    }
+    let mut panel_holes: Vec<DesignHole> = Vec::new();
+    for slot in &resolved.slots {
+        let Some(unit) = unit_by_board.get(slot.board_id.as_str()) else {
+            continue;
+        };
+        for h in unit {
+            panel_holes.push(DesignHole {
+                from: slot.transform.apply(h.from),
+                to: slot.transform.apply(h.to),
+                width: h.width,
+                plated: h.plated,
+                via: h.via,
+                capped: h.capped,
+                lead: h.lead,
+                span: h.span,
+                what: format!("{}: {}", slot.board_id, h.what),
+            });
+        }
+    }
+    for h in resolved
+        .tooling_holes
+        .iter()
+        .chain(&resolved.mouse_bite_holes)
+    {
+        let (from, to, width) = match h.feature {
+            crate::fabrication::HoleFeature::Round { at, diameter } => (at, at, diameter),
+            crate::fabrication::HoleFeature::Slot { from, to, width } => (from, to, width),
+        };
+        panel_holes.push(DesignHole {
+            from,
+            to,
+            width,
+            plated: false,
+            via: false,
+            capped: false,
+            lead: false,
+            span: crate::model::ViaSpan::Through,
+            what: "a mixed-panel mechanical hole".into(),
+        });
+    }
+    let has_non_through = crate::fabrication::mixed_panel::has_non_through_vias(boards, resolved);
+    verify_spanned_excellon_files(r, ref_project, &panel_holes, has_non_through)?;
+    if !panel_holes.is_empty() {
+        let _ = r.gerber("drill-map.gbr", "Drillmap", "Positive", true);
+    }
+    let _ = r.text(&r.name("drill-table.txt"), true);
+    Ok(())
+}
+
+/// Verify Excellon drill files for `holes` grouped by exact drill span
+/// (`plated.drl`/`non-plated.drl` for pure through-hole sets; `PTH.drl`,
+/// `NPTH.drl`, and per-span `{suffix}.drl` when `has_non_through` is true).
+fn verify_spanned_excellon_files(
+    r: &mut Reading<'_, '_>,
+    ref_project: &crate::model::Project,
+    holes: &[DesignHole],
+    has_non_through: bool,
+) -> Fallible<()> {
+    use crate::fabrication::drill::DrillSpanPair;
+    let stack = ref_project.stackup.layers();
+    let layers = ref_project.stackup.copper.len();
+    let allowance = ref_project.rules.profile.as_ref().map(|p| &p.drill_files);
+    let mut specs: Vec<(bool, String, String, Vec<&DesignHole>)> = Vec::new();
+    if !has_non_through {
+        specs.push((
+            true,
+            "plated.drl".into(),
+            format!("Plated,1,{layers},PTH"),
+            holes.iter().filter(|h| h.plated).collect(),
+        ));
+        specs.push((
             false,
-            "non-plated.drl",
+            "non-plated.drl".into(),
             format!("NonPlated,1,{layers},NPTH"),
-        ),
-    ] {
-        let name = r.name(suffix);
-        let wanted: Vec<DrillHit> = holes
-            .iter()
-            .filter(|h| h.plated == plated)
-            .map(|h| match h.feature {
-                crate::fabrication::HoleFeature::Round { at, diameter } => DrillHit {
-                    feature: Feature::Round { at },
-                    diameter: allowance.map_or(diameter, |a| a.file_size(diameter, plated)),
-                },
-                crate::fabrication::HoleFeature::Slot { from, to, width } => DrillHit {
-                    feature: Feature::Slot { from, to },
-                    diameter: allowance.map_or(width, |a| a.file_size(width, plated)),
-                },
-            })
-            .collect();
-        if wanted.is_empty() && !r.files.contains_key(name.as_str()) {
+            holes.iter().filter(|h| !h.plated).collect(),
+        ));
+    } else {
+        let mut pth = Vec::new();
+        let mut npth = Vec::new();
+        let mut by_pair: BTreeMap<DrillSpanPair, Vec<&DesignHole>> = BTreeMap::new();
+        for h in holes {
+            if !h.plated {
+                npth.push(h);
+                continue;
+            }
+            let Some(pair) = DrillSpanPair::of(h.span, &stack) else {
+                r.say(
+                    &r.name("PTH.drl"),
+                    Some(h.from),
+                    "unresolvable drill span",
+                    "a via span present in the stackup",
+                );
+                continue;
+            };
+            if pair.is_through(layers) {
+                pth.push(h);
+            } else {
+                by_pair.entry(pair).or_default().push(h);
+            }
+        }
+        specs.push((
+            true,
+            "PTH.drl".into(),
+            format!("Plated,1,{layers},PTH"),
+            pth,
+        ));
+        specs.push((
+            false,
+            "NPTH.drl".into(),
+            format!("NonPlated,1,{layers},NPTH"),
+            npth,
+        ));
+        for (pair, pair_holes) in by_pair {
+            specs.push((
+                true,
+                format!("{}.drl", pair.excellon_suffix(layers)),
+                pair.x2_function(true, layers),
+                pair_holes,
+            ));
+        }
+    }
+    for (plated, suffix, function, design) in specs {
+        let name = r.name(&suffix);
+        if design.is_empty() && !r.files.contains_key(name.as_str()) {
             continue;
         }
         let Some(text) = r.text(&name, true) else {
@@ -633,27 +797,45 @@ fn check_panel_drills(
                 continue;
             }
         };
+        if !file.metric {
+            r.say(&name, None, "inches", "mm");
+        }
         let stated = |k: &str| {
             file.attribute(k)
                 .map(|v| v.iter().map(|v| unescape(v)).collect::<Vec<String>>())
         };
         r.head(&name, stated, &function, "Positive");
-        let written = drills::hits(&file, |_| true)?;
-        let diff = drills::pair(&written, &wanted, HIT_MM);
-        for hit in diff.unmatched_a.iter().take(MOST) {
-            let (at, words) = words(hit, "MechanicalDrill", plated);
-            r.say(&name, Some(at), &words, "no such panel hole");
+        let mut read = 0;
+        for use_ in [
+            "ViaDrill",
+            "ViaDrill,VII",
+            "ComponentDrill",
+            "MechanicalDrill",
+        ] {
+            let written = drills::hits(&file, |f| f.join(",") == use_)?;
+            read += written.len();
+            let wanted: Vec<DrillHit> = design
+                .iter()
+                .filter(|h| h.function() == use_)
+                .map(|h| DrillHit {
+                    feature: feature(h),
+                    diameter: allowance.map_or(h.width, |a| a.file_size(h.width, plated)),
+                })
+                .collect();
+            let diff = drills::pair(&written, &wanted, HIT_MM);
+            for hit in diff.unmatched_a.iter().take(MOST) {
+                let (at, words) = words(hit, use_, plated);
+                r.say(&name, Some(at), &words, "no such panel hole");
+            }
+            for hit in diff.unmatched_b.iter().take(MOST) {
+                let (at, words) = words(hit, use_, plated);
+                r.say(&name, Some(at), "no such panel hole", &words);
+            }
         }
-        for hit in diff.unmatched_b.iter().take(MOST) {
-            let (at, words) = words(hit, "MechanicalDrill", plated);
-            r.say(&name, Some(at), "no such panel hole", &words);
+        if read != file.hits.len() {
+            let n = file.hits.len() - read;
+            r.say(&name, None, &format!("{n} hits of no use"), "none");
         }
     }
-    if !holes.is_empty() {
-        let _ = r.gerber("drill-map.gbr", "Drillmap", "Positive", true);
-    }
-    let _ = r.text(&r.name("drill-table.txt"), true);
-    let unit_holes = oracle::holes(project)?;
-    order(r, &unit_holes);
     Ok(())
 }

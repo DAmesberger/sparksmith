@@ -8,13 +8,13 @@
 //! production inventory as the Gerber X2, Excellon, and ODB++ v8.1 writers.
 use super::artwork;
 use super::assembly::{self, PlacementConvention};
-use super::drill::{self, DrillHole, HoleFeature, HoleFunction};
+use super::drill::{self, DrillHole, DrillSpanPair, HoleFeature, HoleFunction};
 use super::gerber::Seg;
 use super::job;
 use super::snapshot::Identity;
 use super::{FabFile, FabricationOptions, FileGroup};
 use crate::completeness;
-use crate::diagnostics::Result;
+use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, Shape, Transform2};
 use crate::ids::Id;
 use crate::layout::physical::LandOwner;
@@ -35,6 +35,39 @@ pub fn copper_layer_name(project: &Project, layer: CopperLayer) -> String {
         CopperLayer::Bottom => format!("L{n}_BOTTOM"),
         CopperLayer::Inner(k) => format!("L{n}_INNER{k}"),
     }
+}
+
+/// Canonical IPC-2581 drill layer name for a non-through [`DrillSpanPair`]
+/// (`"DRILL_L1_L2_BLIND"`, `"DRILL_L2_L3_BURIED"`, `"DRILL_L1_L2_MICROVIA"`).
+pub fn drill_span_layer_name(pair: DrillSpanPair, layer_count: usize) -> String {
+    let (s, e) = pair.one_based();
+    let kind = if pair.microvia {
+        "MICROVIA"
+    } else if pair.is_blind(layer_count) {
+        "BLIND"
+    } else {
+        "BURIED"
+    };
+    format!("DRILL_L{s}_L{e}_{kind}")
+}
+
+/// Canonical IPC-2581 `span` attribute (`"L1_TOP:L2_INNER1"`) for a drill pair.
+pub fn drill_span_attr(
+    project: &Project,
+    copper_layers: &[CopperLayer],
+    pair: DrillSpanPair,
+) -> String {
+    let start = copper_layers
+        .get(pair.lo)
+        .or_else(|| copper_layers.first())
+        .map(|l| copper_layer_name(project, *l))
+        .unwrap_or_else(|| "L1_TOP".into());
+    let end = copper_layers
+        .get(pair.hi)
+        .or_else(|| copper_layers.last())
+        .map(|l| copper_layer_name(project, *l))
+        .unwrap_or_else(|| "L2_BOTTOM".into());
+    format!("{start}:{end}")
 }
 
 /// Build the `{stem}-ipc2581.xml` [`FabFile`] for `project`.
@@ -62,11 +95,9 @@ pub fn render(
     super::representable(project)?;
 
     let board = IpcBoard::of(project);
-    let holes = drill::holes(project);
-    let has_pth = holes.iter().any(|h| h.plated);
-    let has_npth = holes.iter().any(|h| !h.plated);
     let placement_rows = assembly::rows(project, &PlacementConvention::default())?;
     let copper_layers = project.stackup.layers();
+    let layer_count = copper_layers.len();
     let first_copper = copper_layers
         .first()
         .map(|l| copper_layer_name(project, *l))
@@ -75,7 +106,33 @@ pub fn render(
         .last()
         .map(|l| copper_layer_name(project, *l))
         .unwrap_or_else(|| "L2_BOTTOM".into());
-    let drill_span = format!("{first_copper}:{last_copper}");
+    let full_span = format!("{first_copper}:{last_copper}");
+
+    // Partition drills by exact copper span so blind, buried, and microvia
+    // holes are emitted in dedicated span-scoped drill layers instead of
+    // collapsed into full-stack DRILL_PTH.
+    let mut through_plated = Vec::new();
+    let mut through_npth = Vec::new();
+    let mut by_pair: BTreeMap<DrillSpanPair, Vec<DrillHole>> = BTreeMap::new();
+    for item in drill::span_holes(project) {
+        if !item.hole.plated {
+            through_npth.push(item.hole);
+            continue;
+        }
+        let pair = DrillSpanPair::of(item.span, &copper_layers).ok_or_else(|| {
+            Error::Unsupported(
+                "fabrication.via_span: a via span references layers not present in the board stackup"
+                    .into(),
+            )
+        })?;
+        if pair.is_through(layer_count) {
+            through_plated.push(item.hole);
+        } else {
+            by_pair.entry(pair).or_default().push(item.hole);
+        }
+    }
+    let has_pth = !through_plated.is_empty();
+    let has_npth = !through_npth.is_empty();
 
     // Collect layer declarations in stackup order.
     let mut layer_decls: Vec<LayerDecl> = Vec::new();
@@ -131,7 +188,7 @@ pub fn render(
             "DRILL_PTH",
             "DRILL",
             "ALL",
-            Some(drill_span.clone()),
+            Some(full_span.clone()),
         ));
     }
     if has_npth {
@@ -139,8 +196,13 @@ pub fn render(
             "DRILL_NPTH",
             "DRILL",
             "ALL",
-            Some(drill_span),
+            Some(full_span),
         ));
+    }
+    for &pair in by_pair.keys() {
+        let name = drill_span_layer_name(pair, layer_count);
+        let span = drill_span_attr(project, &copper_layers, pair);
+        layer_decls.push(LayerDecl::new(&name, "DRILL", "ALL", Some(span)));
     }
 
     let mut xml = String::with_capacity(64 * 1024);
@@ -282,10 +344,14 @@ pub fn render(
         write_silkscreen_layer(&mut xml, &board, Layer::Bottom, "BOT_LEGEND");
     }
     if has_pth {
-        write_drill_layer(&mut xml, project, &holes, true, "DRILL_PTH");
+        write_drill_layer(&mut xml, project, &through_plated, true, "DRILL_PTH");
     }
     if has_npth {
-        write_drill_layer(&mut xml, project, &holes, false, "DRILL_NPTH");
+        write_drill_layer(&mut xml, project, &through_npth, false, "DRILL_NPTH");
+    }
+    for (pair, pair_holes) in &by_pair {
+        let lyr_name = drill_span_layer_name(*pair, layer_count);
+        write_drill_layer(&mut xml, project, pair_holes, true, &lyr_name);
     }
 
     xml.push_str("      </Step>\n");

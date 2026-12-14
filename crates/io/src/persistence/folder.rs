@@ -382,6 +382,11 @@ fn cleanup_uncommitted(root: &Path) {
 }
 
 /// Replay a committed `.sparksmith-journal.json` to completion.
+///
+/// Validates the SHA-256 hash of every staged file (and every already-applied
+/// target) plus every delete path BEFORE executing the first rename or delete,
+/// so a damaged or missing staged file aborts cleanly without overwriting
+/// intact target files or removing recovery evidence.
 pub(crate) fn replay_journal(root: &Path) -> Result<()> {
     let journal_path = root.join(JOURNAL_FILE);
     let bytes = fs::read(&journal_path)?;
@@ -393,6 +398,9 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
         )));
     }
     let stage_dir = root.join(STAGE_DIR);
+
+    // Phase 1: Validate every write and delete entry before mutating anything.
+    let mut planned_renames: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(journal.writes.len());
     for write in &journal.writes {
         file_kind(&write.path)?;
         if write.staged.is_empty()
@@ -405,30 +413,81 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
                 write.staged
             )));
         }
+        if ContentHash::parse(&write.sha256).is_none() {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: invalid sha256 digest {:?} for {}",
+                write.sha256, write.path
+            )));
+        }
         let target = root.join(&write.path);
         let staged = stage_dir.join(&write.staged);
-        if staged.exists() {
-            let parent = parent_of(&target);
-            fs::create_dir_all(parent)?;
-            fs::rename(&staged, &target)?;
-            sync_directory(parent)?;
-        } else if target.exists() {
-            let actual = hash_file(&target)?;
-            if actual != write.sha256 {
+        match fs::symlink_metadata(&staged) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let actual = hash_file(&staged)?;
+                if actual != write.sha256 {
+                    return Err(Error::Invalid(format!(
+                        "{JOURNAL_FILE}: staged file {} for {} failed integrity check (expected {}, got {actual})",
+                        write.staged, write.path, write.sha256
+                    )));
+                }
+                planned_renames.push((staged, target));
+            }
+            Ok(_) => {
                 return Err(Error::Invalid(format!(
-                    "{JOURNAL_FILE}: staged file for {} is missing and target hash does not match",
-                    write.path
+                    "{JOURNAL_FILE}: staged entry {} for {} is not a regular file",
+                    write.staged, write.path
                 )));
             }
-        } else {
-            return Err(Error::Invalid(format!(
-                "{JOURNAL_FILE}: staged file for {} is missing",
-                write.path
-            )));
+            Err(err) if err.kind() == ErrorKind::NotFound => match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    let actual = hash_file(&target)?;
+                    if actual != write.sha256 {
+                        return Err(Error::Invalid(format!(
+                            "{JOURNAL_FILE}: staged file for {} is missing and target hash does not match",
+                            write.path
+                        )));
+                    }
+                }
+                Ok(_) => {
+                    return Err(Error::Invalid(format!(
+                        "{JOURNAL_FILE}: target {} is not a regular file",
+                        write.path
+                    )));
+                }
+                Err(target_err) if target_err.kind() == ErrorKind::NotFound => {
+                    return Err(Error::Invalid(format!(
+                        "{JOURNAL_FILE}: staged file for {} is missing",
+                        write.path
+                    )));
+                }
+                Err(target_err) => return Err(target_err.into()),
+            },
+            Err(err) => return Err(err.into()),
         }
     }
     for rel in &journal.deletes {
         file_kind(rel)?;
+        let target = root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(Error::Invalid(format!(
+                    "{JOURNAL_FILE}: delete target {rel} is not a regular file"
+                )));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // Phase 2: All staged files and targets verified; apply renames and deletes.
+    for (staged, target) in planned_renames {
+        let parent = parent_of(&target);
+        fs::create_dir_all(parent)?;
+        fs::rename(&staged, &target)?;
+        sync_directory(parent)?;
+    }
+    for rel in &journal.deletes {
         let target = root.join(rel);
         match fs::remove_file(&target) {
             Ok(()) => {}
@@ -730,4 +789,129 @@ pub(crate) fn digest_identity(tree: &FileSet) -> Result<DiskIdentity> {
     let hash = ContentHash::parse(&hex)
         .ok_or_else(|| Error::Invalid(format!("invalid tree digest {hex:?}")))?;
     Ok(DiskIdentity(hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S6 regression: corrupting the second staged entry in a pending folder
+    /// save journal must abort replay BEFORE any rename or delete runs,
+    /// leaving both original target files, any scheduled delete target, and
+    /// all recovery evidence (`.sparksmith-journal.json` and
+    /// `.sparksmith-stage/`) completely intact.
+    #[test]
+    fn journal_replay_verifies_all_staged_hashes_before_any_mutation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("board.sparksmith");
+        let file = sparksmith_core::Engine::demo()?.to_file();
+        create_folder(&folder, &file)?;
+
+        let existing = walk_files(&folder)?;
+        assert!(
+            existing.len() >= 2,
+            "folder project must contain at least 2 files, got {}",
+            existing.len()
+        );
+        let (rel_a, path_a) = existing[0].clone();
+        let (rel_b, path_b) = existing[1].clone();
+        let orig_a = fs::read(&path_a)?;
+        let orig_b = fs::read(&path_b)?;
+
+        // Add a valid optional file that the journal plans to delete so we also
+        // prove deletes do not execute before full validation passes.
+        let rel_del = "cache/thumbnail.json".to_owned();
+        let del_path = folder.join(&rel_del);
+        if let Some(parent) = del_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let orig_del = br#"{"keep":true}"#.to_vec();
+        fs::write(&del_path, &orig_del)?;
+
+        let mut new_a = orig_a.clone();
+        new_a.push(b'\n');
+        let mut new_b = orig_b.clone();
+        new_b.push(b'\n');
+
+        let stage_dir = folder.join(STAGE_DIR);
+        fs::create_dir_all(&stage_dir)?;
+        let staged_a = stage_dir.join("f000000");
+        let staged_b = stage_dir.join("f000001");
+        fs::write(&staged_a, &new_a)?;
+        // Corrupt the 2nd staged file on disk so its SHA-256 differs from the journal.
+        fs::write(&staged_b, b"CORRUPTED STAGED PAYLOAD")?;
+
+        let journal = SaveJournal {
+            version: JOURNAL_VERSION,
+            writes: vec![
+                JournalWrite {
+                    path: rel_a.clone(),
+                    staged: "f000000".into(),
+                    sha256: sha256_hex(&new_a),
+                },
+                JournalWrite {
+                    path: rel_b.clone(),
+                    staged: "f000001".into(),
+                    sha256: sha256_hex(&new_b),
+                },
+            ],
+            deletes: vec![rel_del.clone()],
+        };
+        let journal_bytes = serde_json::to_vec(&journal)?;
+        let journal_path = folder.join(JOURNAL_FILE);
+        fs::write(&journal_path, &journal_bytes)?;
+
+        // Both direct replay and open_folder must fail cleanly.
+        let err = replay_journal(&folder).err().ok_or_else(|| {
+            Error::Invalid("expected replay_journal to reject corrupted stage".into())
+        })?;
+        assert!(
+            err.to_string().contains("failed integrity check"),
+            "unexpected error: {err}"
+        );
+        assert!(open_folder(&folder).is_err());
+
+        // Both original targets and the scheduled delete must remain untouched!
+        assert_eq!(
+            fs::read(&path_a)?,
+            orig_a,
+            "first target must not be overwritten"
+        );
+        assert_eq!(
+            fs::read(&path_b)?,
+            orig_b,
+            "second target must not be overwritten"
+        );
+        assert_eq!(
+            fs::read(&del_path)?,
+            orig_del,
+            "delete target must survive failed replay"
+        );
+        // Recovery evidence (journal + both staged files) must survive intact!
+        assert_eq!(
+            fs::read(&journal_path)?,
+            journal_bytes,
+            "journal file must survive failed replay"
+        );
+        assert_eq!(
+            fs::read(&staged_a)?,
+            new_a,
+            "first staged file must survive failed replay"
+        );
+        assert_eq!(
+            fs::read(&staged_b)?,
+            b"CORRUPTED STAGED PAYLOAD",
+            "corrupted staged file must remain for inspection"
+        );
+
+        // Once the second staged file matches its expected SHA-256, replay commits cleanly.
+        fs::write(&staged_b, &new_b)?;
+        replay_journal(&folder)?;
+        assert_eq!(fs::read(&path_a)?, new_a);
+        assert_eq!(fs::read(&path_b)?, new_b);
+        assert!(!del_path.exists());
+        assert!(!journal_path.exists());
+        assert!(!stage_dir.exists());
+        Ok(())
+    }
 }

@@ -535,6 +535,8 @@ pub fn build_mixed_panel_tree(
 
     let mut any_pth = false;
     let mut any_npth = !resolved.tooling_holes.is_empty() || !resolved.mouse_bite_holes.is_empty();
+    let mut span_pairs: BTreeSet<drill::DrillSpanPair> = BTreeSet::new();
+    let layer_count = copper_layers.len();
     let mut any_top_comp = false;
     let mut any_bot_comp = false;
     let mut step_names: Vec<String> = Vec::new();
@@ -550,8 +552,6 @@ pub fn build_mixed_panel_tree(
         let step = &meta.step_name;
         step_names.push(step.clone());
         let board = OdbBoard::of(project);
-        let unit_holes = drill::holes(project);
-        let unit_drill_table = drill::table(&unit_holes);
 
         if ref_project.stackup.silkscreen_top
             && let Some(layer_text) = render_legend_layer(&board, Layer::Top)?
@@ -626,34 +626,74 @@ pub fn build_mixed_panel_tree(
             );
         }
 
-        if unit_holes.iter().any(|h| h.plated) {
+        let unit_spanned = drill::span_holes(project);
+        let mut pth_holes = Vec::new();
+        let mut npth_holes = Vec::new();
+        let mut by_pair: BTreeMap<drill::DrillSpanPair, Vec<DrillHole>> = BTreeMap::new();
+        for item in unit_spanned {
+            if !item.hole.plated {
+                npth_holes.push(item.hole);
+                continue;
+            }
+            let pair = drill::DrillSpanPair::of(item.span, &copper_layers).ok_or_else(|| {
+                Error::Unsupported(
+                    "fabrication.via_span: a via span references layers not present in the board stackup"
+                        .into(),
+                )
+            })?;
+            if pair.is_through(layer_count) {
+                pth_holes.push(item.hole);
+            } else {
+                by_pair.entry(pair).or_default().push(item.hole);
+            }
+        }
+        if !pth_holes.is_empty() {
             any_pth = true;
+            let pth_table = drill::table(&pth_holes);
             put(
                 &format!("steps/{step}/layers/drill_pth/features"),
-                render_drill_layer(project, &unit_holes, true)?,
+                render_drill_layer(project, &pth_holes, true)?,
             );
             put(
                 &format!("steps/{step}/layers/drill_pth/tools"),
-                render_drill_tools(project, &unit_drill_table, true),
+                render_drill_tools(project, &pth_table, true),
             );
             put(
                 &format!("steps/{step}/layers/drill_pth/attrlist"),
                 layer_attrlist("Plated,PTH"),
             );
         }
-        if unit_holes.iter().any(|h| !h.plated) {
+        if !npth_holes.is_empty() {
             any_npth = true;
+            let npth_table = drill::table(&npth_holes);
             put(
                 &format!("steps/{step}/layers/drill_npth/features"),
-                render_drill_layer(project, &unit_holes, false)?,
+                render_drill_layer(project, &npth_holes, false)?,
             );
             put(
                 &format!("steps/{step}/layers/drill_npth/tools"),
-                render_drill_tools(project, &unit_drill_table, false),
+                render_drill_tools(project, &npth_table, false),
             );
             put(
                 &format!("steps/{step}/layers/drill_npth/attrlist"),
                 layer_attrlist("NonPlated,NPTH"),
+            );
+        }
+        for (pair, pair_holes) in by_pair {
+            span_pairs.insert(pair);
+            let layer_name = pair.odb_layer_name(layer_count);
+            let pair_table = drill::table(&pair_holes);
+            put(
+                &format!("steps/{step}/layers/{layer_name}/features"),
+                render_drill_layer(project, &pair_holes, true)?,
+            );
+            put(
+                &format!("steps/{step}/layers/{layer_name}/tools"),
+                render_drill_tools(project, &pair_table, true),
+            );
+            put(
+                &format!("steps/{step}/layers/{layer_name}/attrlist"),
+                layer_attrlist(pair.odb_attr(layer_count)),
             );
         }
 
@@ -694,6 +734,21 @@ pub fn build_mixed_panel_tree(
             "drill_npth",
             &first_copper,
             &last_copper,
+        ));
+    }
+    for pair in span_pairs {
+        let start_name = copper_layers
+            .get(pair.lo)
+            .map(|l| copper_layer_name(ref_project, *l))
+            .unwrap_or_else(|| first_copper.clone());
+        let end_name = copper_layers
+            .get(pair.hi)
+            .map(|l| copper_layer_name(ref_project, *l))
+            .unwrap_or_else(|| last_copper.clone());
+        ensure_layer(MatrixLayerSpec::drill(
+            &pair.odb_layer_name(layer_count),
+            &start_name,
+            &end_name,
         ));
     }
     let has_vscore = !resolved.vscores.is_empty();

@@ -7,12 +7,14 @@
 use super::oracle::{self, DesignHole};
 use super::{Fallible, MOST, Reading};
 use crate::fabrication::assembly::{self, PlacementConvention};
+use crate::fabrication::drill::DrillSpanPair;
 use crate::fabrication::ipc2581 as writer;
 use crate::geometry::Point;
 use crate::layout;
-use crate::model::Layer;
+use crate::library::{CHECK_CHORD_MM, PadKind};
+use crate::model::{CopperLayer, Layer};
 use sparksmith_fabcheck::drills::{self, DrillHit, Feature as DrillFeature};
-use sparksmith_fabcheck::ipc2581::{self, Ipc2581Document, IpcStep};
+use sparksmith_fabcheck::ipc2581::{self, Ipc2581Document, IpcPadShape, IpcStep};
 use sparksmith_fabcheck::outline;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -142,7 +144,8 @@ pub(super) fn check_doc(
     check_logical_nets(r, name, pcb);
     check_components(r, name, pcb)?;
     check_copper_layers(r, name, pcb);
-    check_drills(r, name, pcb)?;
+    check_mask_layers(r, name, pcb);
+    check_drills(r, name, doc, pcb)?;
 
     Ok(())
 }
@@ -260,7 +263,8 @@ fn check_components(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) -> Falli
 fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
     let pads = layout::placed_pads(r.project);
     let lands = layout::physical::lands_of(r.project, &pads);
-    for layer in r.project.stackup.layers() {
+    let stack = r.project.stackup.layers();
+    for &layer in &stack {
         let lyr_name = writer::copper_layer_name(r.project, layer);
         let label = format!("{name}:{lyr_name}");
         let Some(feats) = pcb.layer_features.get(&lyr_name) else {
@@ -276,26 +280,302 @@ fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
                 &format!("{expected_tracks} copper tracks"),
             );
         }
+
+        // 1. Exact per-layer via pad verification against via.span.
+        let mut written_vias = Vec::new();
+        let mut non_via_pads = 0usize;
+        for pad in &feats.pads {
+            if pad.pad_usage == "VIA" {
+                match pad.shape {
+                    IpcPadShape::Circle { diameter } => written_vias.push(DrillHit {
+                        feature: DrillFeature::Round { at: pad.at },
+                        diameter,
+                    }),
+                    _ => r.say(
+                        &label,
+                        Some(pad.at),
+                        "non-circular via pad",
+                        "circular via pad",
+                    ),
+                }
+            } else {
+                non_via_pads += 1;
+            }
+        }
+        let expected_vias: Vec<DrillHit> = r
+            .project
+            .vias
+            .iter()
+            .filter(|v| v.on(layer, &stack))
+            .map(|v| DrillHit {
+                feature: DrillFeature::Round {
+                    at: v.position_mm(),
+                },
+                diameter: v.diameter_mm(),
+            })
+            .collect();
+        let via_diff = drills::pair(&written_vias, &expected_vias, HIT_MM);
+        for hit in via_diff.unmatched_a.iter().take(MOST) {
+            r.say(
+                &label,
+                Some(hit_point(hit)),
+                &format!("unexpected via pad {:.3} mm", hit.diameter),
+                "no via pad on this layer",
+            );
+        }
+        for hit in via_diff.unmatched_b.iter().take(MOST) {
+            r.say(
+                &label,
+                Some(hit_point(hit)),
+                "missing via pad",
+                &format!("via pad {:.3} mm", hit.diameter),
+            );
+        }
+
+        // 2. Non-via copper pads (component pads + mounting-hole washers) must
+        // match expected lands on this layer (rejecting stray untagged pads too).
         let expected_lands = lands.iter().filter(|l| l.on(layer)).count();
-        let expected_vias = r.project.vias.len();
-        let expected_pads_min = expected_vias + expected_lands;
-        if feats.pads.len() < expected_pads_min {
+        if non_via_pads != expected_lands {
             r.say(
                 &label,
                 None,
-                &format!("{} copper pads", feats.pads.len()),
-                &format!("at least {expected_pads_min} copper pads/vias"),
+                &format!("{non_via_pads} non-via copper pads"),
+                &format!("{expected_lands} non-via copper lands"),
             );
         }
     }
 }
 
-fn check_drills(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) -> Fallible<()> {
+fn check_mask_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
+    let project = r.project;
+    let stack = project.stackup.layers();
+    let e = project.rules.effective().mask.expansion_nm.to_mm_f64();
+    let placed_pads = layout::placed_pads(project);
+
+    for (side, enabled, lyr_name) in [
+        (Layer::Top, project.stackup.mask_top, "TOP_MASK"),
+        (Layer::Bottom, project.stackup.mask_bottom, "BOT_MASK"),
+    ] {
+        let label = format!("{name}:{lyr_name}");
+        if !enabled {
+            if pcb.layer_features.contains_key(lyr_name) {
+                r.say(
+                    &label,
+                    None,
+                    "unexpected solder mask <LayerFeature>",
+                    "no solder mask on this side",
+                );
+            }
+            continue;
+        }
+        let Some(feats) = pcb.layer_features.get(lyr_name) else {
+            r.say(&label, None, "missing solder mask <LayerFeature>", lyr_name);
+            continue;
+        };
+
+        // Track which written mask `<Pad>` entries are consumed by expected vias
+        // and mounting holes so exact pad-opening counts and zero stray via
+        // openings can be enforced.
+        let mut consumed = vec![false; feats.pads.len()];
+        let mut claim_circle = |at: Point, dia: f64| -> bool {
+            for (idx, pad) in feats.pads.iter().enumerate() {
+                if consumed[idx] {
+                    continue;
+                }
+                if let IpcPadShape::Circle { diameter } = pad.shape
+                    && (pad.at[0] - at[0]).hypot(pad.at[1] - at[1]) <= HIT_MM
+                    && (diameter - dia).abs() <= HIT_MM
+                {
+                    consumed[idx] = true;
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Expected open via mask openings: ONLY vias reaching `side` AND untented on `side`.
+        let outer_copper = CopperLayer::from(side);
+        for via in project
+            .vias
+            .iter()
+            .filter(|v| !v.tenting.covers(side) && v.on(outer_copper, &stack))
+        {
+            let at = via.position_mm();
+            let dia = via.mask_opening(e);
+            if !claim_circle(at, dia) {
+                r.say(
+                    &label,
+                    Some(at),
+                    "missing via solder mask opening",
+                    &format!("mask opening {:.3} mm", dia),
+                );
+            }
+        }
+
+        // Expected mounting-hole mask openings.
+        for hole in &project.board().holes {
+            let size = if hole.plated {
+                hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
+            } else {
+                hole.drill_mm()
+            };
+            let at = hole.at_mm();
+            let dia = size + 2.0 * e;
+            if !claim_circle(at, dia) {
+                r.say(
+                    &label,
+                    Some(at),
+                    "missing mounting-hole solder mask opening",
+                    &format!("mask opening {:.3} mm", dia),
+                );
+            }
+        }
+
+        // Count expected component pad openings (simple pads vs holed surfaces).
+        let mut expected_pad_openings = 0usize;
+        let mut expected_surface_openings = 0usize;
+        for pad in &placed_pads {
+            let on = match pad.pad.kind {
+                PadKind::PlatedThrough | PadKind::NonPlatedHole => true,
+                _ => pad.layer == side,
+            };
+            if !on {
+                continue;
+            }
+            let Some(by) = pad.mask_expansion(e) else {
+                continue;
+            };
+            for piece in pad.pad.shape.offset_pieces(by, CHECK_CHORD_MM) {
+                if piece.holes.is_empty() {
+                    expected_pad_openings += 1;
+                } else {
+                    expected_surface_openings += 1;
+                }
+            }
+        }
+
+        let remaining_pads = consumed.iter().filter(|&&used| !used).count();
+        if remaining_pads != expected_pad_openings {
+            r.say(
+                &label,
+                None,
+                &format!("{remaining_pads} remaining mask pad openings"),
+                &format!("{expected_pad_openings} pad mask openings"),
+            );
+        }
+        if feats.surfaces.len() != expected_surface_openings {
+            r.say(
+                &label,
+                None,
+                &format!("{} mask surface openings", feats.surfaces.len()),
+                &format!("{expected_surface_openings} pad mask surface openings"),
+            );
+        }
+    }
+}
+
+fn check_drills(
+    r: &mut Reading<'_, '_>,
+    name: &str,
+    doc: &Ipc2581Document,
+    pcb: &IpcStep,
+) -> Fallible<()> {
     let holes = oracle::holes(r.project)?;
     let allowance = r.project.rules.profile.as_ref().map(|p| &p.drill_files);
-    for (plated, lyr_name) in [(true, "DRILL_PTH"), (false, "DRILL_NPTH")] {
+    let stack = r.project.stackup.layers();
+    let layer_count = stack.len();
+    let first_copper = stack
+        .first()
+        .map(|l| writer::copper_layer_name(r.project, *l))
+        .unwrap_or_else(|| "L1_TOP".into());
+    let last_copper = stack
+        .last()
+        .map(|l| writer::copper_layer_name(r.project, *l))
+        .unwrap_or_else(|| "L2_BOTTOM".into());
+    let full_span = format!("{first_copper}:{last_copper}");
+
+    let mut pth: Vec<&DesignHole> = Vec::new();
+    let mut npth: Vec<&DesignHole> = Vec::new();
+    let mut by_pair: BTreeMap<DrillSpanPair, Vec<&DesignHole>> = BTreeMap::new();
+    for h in &holes {
+        if !h.plated {
+            npth.push(h);
+            continue;
+        }
+        let Some(pair) = DrillSpanPair::of(h.span, &stack) else {
+            r.say(
+                name,
+                Some(h.from),
+                "unresolvable drill span",
+                "a via span present in the stackup",
+            );
+            continue;
+        };
+        if pair.is_through(layer_count) {
+            pth.push(h);
+        } else {
+            by_pair.entry(pair).or_default().push(h);
+        }
+    }
+
+    let mut groups: Vec<(bool, String, String, Vec<&DesignHole>)> = Vec::new();
+    if !pth.is_empty() {
+        groups.push((true, "DRILL_PTH".into(), full_span.clone(), pth));
+    }
+    if !npth.is_empty() {
+        groups.push((false, "DRILL_NPTH".into(), full_span, npth));
+    }
+    for (pair, pair_holes) in by_pair {
+        groups.push((
+            true,
+            writer::drill_span_layer_name(pair, layer_count),
+            writer::drill_span_attr(r.project, &stack, pair),
+            pair_holes,
+        ));
+    }
+
+    let mut declared_drills: BTreeMap<&str, Option<&str>> = doc
+        .layers
+        .iter()
+        .filter(|l| l.layer_function == "DRILL")
+        .map(|l| (l.name.as_str(), l.span.as_deref()))
+        .collect();
+    let content_layer_refs: BTreeSet<&str> =
+        doc.content.layer_refs.iter().map(String::as_str).collect();
+    let mut expected_drill_names: BTreeSet<String> = BTreeSet::new();
+
+    for (plated, lyr_name, expected_span, design) in groups {
         let label = format!("{name}:{lyr_name}");
-        let design: Vec<&DesignHole> = holes.iter().filter(|h| h.plated == plated).collect();
+        expected_drill_names.insert(lyr_name.clone());
+
+        match declared_drills.remove(lyr_name.as_str()) {
+            Some(actual_span) if actual_span == Some(expected_span.as_str()) => {}
+            Some(actual_span) => {
+                r.say(
+                    &label,
+                    None,
+                    &format!("drill layer span '{}'", actual_span.unwrap_or("none")),
+                    &format!("drill layer span '{expected_span}'"),
+                );
+            }
+            None => {
+                r.say(
+                    &label,
+                    None,
+                    "missing <Layer layerFunction=\"DRILL\">",
+                    &format!("{lyr_name} (span '{expected_span}')"),
+                );
+            }
+        }
+        if !content_layer_refs.contains(lyr_name.as_str()) {
+            r.say(
+                &label,
+                None,
+                "missing <LayerRef> in <Content>",
+                &format!("<LayerRef name=\"{lyr_name}\"/>"),
+            );
+        }
+
         let wanted: Vec<DrillHit> = design
             .iter()
             .map(|h| DrillHit {
@@ -310,12 +590,30 @@ fn check_drills(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) -> Fallible<
                 diameter: allowance.map_or(h.width, |a| a.file_size(h.width, plated)),
             })
             .collect();
-        let Some(feats) = pcb.layer_features.get(lyr_name) else {
-            if !wanted.is_empty() {
-                r.say(&label, None, "missing drill <LayerFeature>", lyr_name);
-            }
+        let Some(feats) = pcb.layer_features.get(&lyr_name) else {
+            r.say(&label, None, "missing drill <LayerFeature>", &lyr_name);
             continue;
         };
+        for hole in &feats.holes {
+            if hole.plated != plated {
+                r.say(
+                    &label,
+                    Some(hole.at),
+                    if hole.plated { "PLATED" } else { "NONPLATED" },
+                    if plated { "PLATED" } else { "NONPLATED" },
+                );
+            }
+        }
+        for slot in &feats.slots {
+            if slot.plated != plated {
+                r.say(
+                    &label,
+                    Some(slot.start),
+                    if slot.plated { "PLATED" } else { "NONPLATED" },
+                    if plated { "PLATED" } else { "NONPLATED" },
+                );
+            }
+        }
         let written = ipc2581::drill_hits(feats);
         let diff = drills::pair(&written, &wanted, HIT_MM);
         for hit in diff.unmatched_a.iter().take(MOST) {
@@ -332,6 +630,28 @@ fn check_drills(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) -> Fallible<
                 Some(hit_point(hit)),
                 "no such hole",
                 &format!("IPC-2581 drill {:.3} mm", hit.diameter),
+            );
+        }
+    }
+
+    for (extra_name, extra_span) in declared_drills {
+        r.say(
+            name,
+            None,
+            &format!(
+                "unexpected drill <Layer name=\"{extra_name}\" span=\"{}\">",
+                extra_span.unwrap_or("none")
+            ),
+            "no such drill span layer",
+        );
+    }
+    for feat_name in pcb.layer_features.keys() {
+        if feat_name.starts_with("DRILL_") && !expected_drill_names.contains(feat_name) {
+            r.say(
+                name,
+                None,
+                &format!("unexpected drill <LayerFeature layerRef=\"{feat_name}\">"),
+                "no such drill span layer",
             );
         }
     }

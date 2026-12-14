@@ -33,6 +33,36 @@ pub(super) fn check(r: &mut Reading<'_, '_>, data: &DrawingData) -> Fallible<()>
     Ok(())
 }
 
+/// Check only `{stem}-fabrication.pdf` (used by multi-variant archives where
+/// bare-board fabrication drawings live under `fab/` and per-variant assembly
+/// drawings live under `variants/<slug>/`).
+pub(super) fn check_fabrication_only(r: &mut Reading<'_, '_>, data: &DrawingData) -> Fallible<()> {
+    let fabrication = r.name("fabrication.pdf");
+    let assembly = r.name("assembly.pdf");
+    design(r, data, &fabrication, &assembly)?;
+    if let Some(pages) = pages(r, &fabrication) {
+        tables(r, data, &fabrication, &pages);
+        holes(r, data, &fabrication, &pages);
+    }
+    Ok(())
+}
+
+/// Check only `{stem}-assembly.pdf` (used by multi-variant archives to verify
+/// each variant's assembly drawing under `variants/<slug>/`).
+pub(super) fn check_assembly_only(r: &mut Reading<'_, '_>, data: &DrawingData) -> Fallible<()> {
+    let assembly = r.name("assembly.pdf");
+    let identity = r.identity;
+    if (&data.release, &data.project_id) != (&identity.revision, &identity.guid) {
+        let written = format!("the release {} of {}", data.release, data.project_id);
+        let design = format!("{} of {}", identity.revision, identity.guid);
+        r.say(&assembly, None, &written, &design);
+    }
+    if let Some(pages) = pages(r, &assembly) {
+        parts(r, data, &assembly, &pages);
+    }
+    Ok(())
+}
+
 fn pages(r: &mut Reading<'_, '_>, name: &str) -> Option<Vec<Page>> {
     let bytes = r.bytes(name, true)?;
     match pdf::pages(bytes) {

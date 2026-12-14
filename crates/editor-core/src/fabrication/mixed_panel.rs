@@ -850,17 +850,30 @@ pub fn mixed_panel_holes(
     boards: &BTreeMap<String, &Project>,
     resolved: &ResolvedMixedPanel,
 ) -> Vec<DrillHole> {
-    let mut unit_holes: BTreeMap<&str, Vec<DrillHole>> = BTreeMap::new();
+    mixed_panel_span_holes(boards, resolved)
+        .into_iter()
+        .map(|item| item.hole)
+        .collect()
+}
+
+/// All drill holes of a mixed-board panel paired with their physical copper
+/// layer span: every distinct board's spanned unit holes transformed into each
+/// of its slots, plus panel tooling & mouse-bite NPTHs (`ViaSpan::Through`).
+pub fn mixed_panel_span_holes(
+    boards: &BTreeMap<String, &Project>,
+    resolved: &ResolvedMixedPanel,
+) -> Vec<drill::SpanDrillHole> {
+    let mut unit_holes: BTreeMap<&str, Vec<drill::SpanDrillHole>> = BTreeMap::new();
     for (bid, project) in boards {
-        unit_holes.insert(bid.as_str(), drill::holes(project));
+        unit_holes.insert(bid.as_str(), drill::span_holes(project));
     }
     let mut out = Vec::new();
     for slot in &resolved.slots {
         let Some(holes) = unit_holes.get(slot.board_id.as_str()) else {
             continue;
         };
-        for hole in holes {
-            let feature = match hole.feature {
+        for item in holes {
+            let feature = match item.hole.feature {
                 HoleFeature::Round { at, diameter } => HoleFeature::Round {
                     at: slot.transform.apply(at),
                     diameter,
@@ -871,20 +884,44 @@ pub fn mixed_panel_holes(
                     width,
                 },
             };
-            out.push(DrillHole {
-                feature,
-                plated: hole.plated,
-                function: hole.function,
-                fill: hole.fill,
-                net: hole.net,
-                component: hole.component,
-                pad: hole.pad.clone(),
+            out.push(drill::SpanDrillHole {
+                hole: DrillHole {
+                    feature,
+                    plated: item.hole.plated,
+                    function: item.hole.function,
+                    fill: item.hole.fill,
+                    net: item.hole.net,
+                    component: item.hole.component,
+                    pad: item.hole.pad.clone(),
+                },
+                span: item.span,
             });
         }
     }
-    out.extend(resolved.tooling_holes.iter().cloned());
-    out.extend(resolved.mouse_bite_holes.iter().cloned());
+    for hole in resolved
+        .tooling_holes
+        .iter()
+        .chain(&resolved.mouse_bite_holes)
+    {
+        out.push(drill::SpanDrillHole {
+            hole: hole.clone(),
+            span: crate::model::ViaSpan::Through,
+        });
+    }
     out
+}
+
+/// Whether any board participating in `resolved` contains blind, buried, or
+/// laser microvia drill spans.
+pub fn has_non_through_vias(
+    boards: &BTreeMap<String, &Project>,
+    resolved: &ResolvedMixedPanel,
+) -> bool {
+    resolved
+        .boards
+        .keys()
+        .filter_map(|bid| boards.get(bid).copied())
+        .any(drill::has_non_through_vias)
 }
 
 /// Emit `{stem}-vscore.gbr` for a mixed-board panel when V-score lines exist.
@@ -1195,20 +1232,79 @@ pub fn mixed_panel_bom_parts_csv(
 
 /// Generate the complete manufacturing file set for a mixed-board panel:
 /// merged Gerber X2 layers (copper, mask, paste, legend, profile, vscore, rout),
-/// unified Excellon drills, unified panel CPL & BOM, and (when `options.outputs.odb`)
-/// a native multi-step ODB++ v8.1 `.tgz` archive with `STEP-REPEAT` matrix entries.
+/// unified (and per-span when HDI vias exist) Excellon drills, unified panel
+/// CPL & BOM, and (when `options.outputs.odb`) a native multi-step ODB++ v8.1
+/// `.tgz` archive with `STEP-REPEAT` matrix entries.
 pub fn generate_mixed_panel(
     boards: &BTreeMap<String, &Project>,
     resolved: &ResolvedMixedPanel,
     options: &FabricationOptions,
     stem: &str,
 ) -> Result<Vec<FabFile>> {
-    let ref_project = validate_stackup_compatibility(boards, resolved)?;
     let identity = Identity {
         name: stem.to_owned(),
         guid: format!("mixed-panel-{stem}"),
         revision: "1".into(),
     };
+    generate_mixed_panel_with_identity(boards, resolved, &identity, options, stem)
+}
+
+/// Generate a complete, release-identified mixed-board panel set (all Gerber,
+/// per-span Excellon, assembly CSV, optional ODB++, and `{stem}-panel-spec.json`)
+/// with a deterministic content-derived [`Identity`] computed over every
+/// delivered file written without self-identifying fields.
+pub fn generate_mixed_panel_set(
+    boards: &BTreeMap<String, &Project>,
+    resolved: &ResolvedMixedPanel,
+    spec: &PanelSpec,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<(Identity, Vec<FabFile>)> {
+    let spec_file = panel_spec_file(spec, stem)?;
+    let unnamed = Identity {
+        name: stem.to_owned(),
+        ..Identity::default()
+    };
+    let undated = FabricationOptions {
+        creation_date: None,
+        ..options.clone()
+    };
+    let undated_files =
+        generate_mixed_panel_with_identity(boards, resolved, &unnamed, &undated, stem)?;
+    let digest = super::release_digest(undated_files.iter().chain(std::iter::once(&spec_file)));
+    let identity = Identity {
+        name: stem.to_owned(),
+        guid: crate::model::production::guid_of(&digest),
+        revision: digest.iter().take(8).map(|b| format!("{b:02x}")).collect(),
+    };
+    let mut files = generate_mixed_panel_with_identity(boards, resolved, &identity, options, stem)?;
+    files.push(spec_file);
+    Ok((identity, files))
+}
+
+fn panel_spec_file(spec: &PanelSpec, stem: &str) -> Result<FabFile> {
+    let mut bytes = serde_json::to_vec_pretty(spec).map_err(|e| {
+        Error::Invalid(format!(
+            "fabrication.mixed_panel: serialize panel spec: {e}"
+        ))
+    })?;
+    bytes.push(b'\n');
+    Ok(FabFile {
+        name: format!("{stem}-panel-spec.json"),
+        group: FileGroup::Job,
+        description: "Mixed-board panel specification".into(),
+        bytes,
+    })
+}
+
+fn generate_mixed_panel_with_identity(
+    boards: &BTreeMap<String, &Project>,
+    resolved: &ResolvedMixedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<Vec<FabFile>> {
+    let ref_project = validate_stackup_compatibility(boards, resolved)?;
 
     let mut files = Vec::new();
     if options.outputs.gerber {
@@ -1216,7 +1312,7 @@ pub fn generate_mixed_panel(
             ref_project,
             boards,
             resolved,
-            &identity,
+            identity,
             options,
             stem,
         )?);
@@ -1226,7 +1322,7 @@ pub fn generate_mixed_panel(
             ref_project,
             boards,
             resolved,
-            &identity,
+            identity,
             options,
             stem,
         )?);
@@ -1239,7 +1335,7 @@ pub fn generate_mixed_panel(
             ref_project,
             boards,
             resolved,
-            &identity,
+            identity,
             options,
             stem,
         )?);
