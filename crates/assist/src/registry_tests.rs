@@ -411,6 +411,11 @@ impl Registry {
                             remix_count: 2,
                             updated_at: 1_765_200_000,
                             remix_of: None,
+                            featured: false,
+                            featured_order: None,
+                            description: String::new(),
+                            layers: None,
+                            part_count: None,
                         }]
                     }
                     _ => Vec::new(),
@@ -1015,6 +1020,11 @@ fn publishing_vectors(
                     remix_count: 2,
                     updated_at: latest.uploaded_at,
                     remix_of: Some(remix_of),
+                    featured: false,
+                    featured_order: None,
+                    description: String::new(),
+                    layers: None,
+                    part_count: None,
                 }],
             }),
         ),
@@ -1405,6 +1415,7 @@ fn publishing_vectors(
         Route::PublicProjects(sparksmith_hub_contract::project::PublicProjectsQuery {
             page,
             sort: sparksmith_hub_contract::project::ProjectSort::Updated,
+            featured: false,
         }),
         Route::CreateProject,
         Route::MyProjects(page),
@@ -2670,6 +2681,7 @@ fn client_lists_public_projects_and_runs_nl_search() -> TestResult {
             offset: 0,
         },
         sort: ProjectSort::Remixes,
+        featured: false,
     })?;
     assert_eq!(public.total, 1);
     assert_eq!(public.rows[0].title.as_str(), "Blinky");

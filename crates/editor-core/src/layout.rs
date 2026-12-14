@@ -331,7 +331,7 @@ pub enum LayoutCommand {
     },
     /// Add text to the board's silkscreen; the outcome names it
     /// (`Outcome::TextAdded`). Example:
-    /// `{"text":{"text":"Sensor node rev A","position":{"x_nm":20000000,"y_nm":5000000},"height_nm":1000000,"side":"Top"}}`.
+    /// `{"text":{"text":"Sensor node rev A","position":{"x_nm":20000000,"y_nm":5000000},"height_nm":1000000,"side":"top"}}`.
     #[serde(rename = "layout.text_add")]
     AddText {
         text: Box<crate::model::BoardTextSpec>,

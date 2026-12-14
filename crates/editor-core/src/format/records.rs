@@ -610,7 +610,7 @@ pub const DIMENSIONS: DocumentLayout = DocumentLayout {
     path: "dimensions.json",
     fields: &["dimensions"],
     tables: &["dimensions"],
-    numbers: Numbers::IntegersOnly,
+    numbers: Numbers::FloatsAllowed,
 };
 
 /// Staged floorplan: areas, shared edges, corridors, power rails, intents,

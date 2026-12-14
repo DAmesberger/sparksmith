@@ -2232,6 +2232,7 @@ mod tests {
             PublicProjectsQuery {
                 page: Page::default(),
                 sort: SyncProjectSort::Remixes,
+                featured: false,
             },
         )?;
         assert_eq!(reply.total, 1);

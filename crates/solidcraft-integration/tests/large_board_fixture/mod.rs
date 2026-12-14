@@ -121,6 +121,7 @@ pub fn large_board() -> Fallible<Project> {
                     width_nm: nm(TRACK_WIDTH),
                     layer: *layer,
                     teardrop: None,
+                    arc: None,
                     locked: false,
                 });
             }
