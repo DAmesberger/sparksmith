@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "grid.wasm",
-    "sha256": "d2c14c09a14d468d4a603a9236f53107a629cfea391d4e85e401ebddb9873777"
+    "sha256": "3ae20500cf2b7a8196f7bca774013ade985daa385d2b6669c75a1a47d16b90a6"
   },
   "name": "grid",
   "parts": [

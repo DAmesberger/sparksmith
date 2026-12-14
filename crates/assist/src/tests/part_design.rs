@@ -4274,7 +4274,7 @@ fn a_row_too_large_for_one_edit_goes_in_several_never_refused() -> Fallible {
     assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
     assert!(
         ran.record
-            .contains(r#""params":"{\"functions\":[{\"function\""#),
+            .contains(r#"\"add_functions\":[{\"function\""#),
         "no edit added functions to the row\n{}",
         ran.record
     );

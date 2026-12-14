@@ -158,9 +158,79 @@ pub fn body_mm_of(query_pkg: &str) -> Option<[f64; 2]> {
     None
 }
 
+/// Whether `needle` appears in `hay` starting and ending on token boundaries:
+/// never mid-word (`"sop-16"` / `"sop16"` must not match `"tssop-16"`,
+/// `"ssop-16"`, `"msop-8"`, or `"htssop-16"`), and never mid-number (`"soic-1"`
+/// must not match `"soic-16"`).
+fn matches_bounded(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let needle_first_digit = needle.chars().next().is_some_and(char::is_numeric);
+    let needle_last_alpha = needle.chars().last().is_some_and(char::is_alphabetic);
+    let needle_last_digit = needle.chars().last().is_some_and(char::is_numeric);
+    let mut previous: Option<char> = None;
+    for (at, c) in hay.char_indices() {
+        let start_ok = match previous {
+            None => true,
+            Some(p) => {
+                !p.is_alphanumeric() || (needle_first_digit && p.is_alphabetic() && c.is_numeric())
+            }
+        };
+        if start_ok && hay[at..].starts_with(needle) {
+            let after = hay[at + needle.len()..].chars().next();
+            let end_ok = match after {
+                None => true,
+                Some(n) => {
+                    !n.is_alphanumeric()
+                        || (needle_last_alpha && n.is_numeric())
+                        || (needle_last_digit && n.is_alphabetic())
+                }
+            };
+            if end_ok {
+                return true;
+            }
+        }
+        previous = Some(c);
+    }
+    false
+}
+
+/// Whether `pkg_folded` contains a separator-delimited token (or full compact
+/// form) matching `needle_compact` starting at the token's beginning and ending
+/// on a boundary (never matching a suffix like `"sop16"` inside `"tssop16"`).
+fn matches_compact_token(pkg_folded: &str, pkg_compact: &str, needle_compact: &str) -> bool {
+    if needle_compact.len() < 3 {
+        return false;
+    }
+    if pkg_compact == needle_compact {
+        return true;
+    }
+    let needle_last_alpha = needle_compact
+        .chars()
+        .last()
+        .is_some_and(char::is_alphabetic);
+    let needle_last_digit = needle_compact.chars().last().is_some_and(char::is_numeric);
+    for token in pkg_folded.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        let tc = compact(token);
+        if tc == needle_compact {
+            return true;
+        }
+        if let Some(rest) = tc.strip_prefix(needle_compact)
+            && let Some(next) = rest.chars().next()
+            && ((needle_last_alpha && next.is_numeric())
+                || (needle_last_digit && next.is_alphabetic()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a single package label `pkg_label` matches an alias `needle`,
 /// preventing imperial chip code `"0603"` from falsely matching `"0603 metric"`
-/// (which is imperial 0201).
+/// (which is imperial 0201) and preventing `"sop-16"` from falsely matching
+/// `"tssop-16"` / `"ssop-16"` / `"htssop-16"`.
 fn label_matches_alias(pkg_folded: &str, pkg_compact: &str, needle: &str) -> bool {
     if is_plain_chip_digits(needle) {
         // Strip metric spelling (`0603 metric`, `0603m`) before matching a plain
@@ -170,13 +240,13 @@ fn label_matches_alias(pkg_folded: &str, pkg_compact: &str, needle: &str) -> boo
         let scrubbed = pkg_folded
             .replace(&metric_phrase, "")
             .replace(&metric_short, "");
-        return super::words::starts_word(&scrubbed, needle);
+        return matches_bounded(&scrubbed, needle);
     }
-    if pkg_folded.contains(needle) || super::words::starts_word(pkg_folded, needle) {
+    if matches_bounded(pkg_folded, needle) {
         return true;
     }
     let needle_compact = compact(needle);
-    needle_compact.len() >= 3 && pkg_compact.contains(&needle_compact)
+    matches_compact_token(pkg_folded, pkg_compact, &needle_compact)
 }
 
 /// Whether an entry's `packages` or `shapes` match `query_pkg` via direct label,
@@ -218,4 +288,49 @@ pub fn match_entry(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tssop_ssop_msop_do_not_match_soic_or_sop_aliases() {
+        for (label, needle) in [
+            ("tssop-16", "sop-16"),
+            ("tssop-16", "sop16"),
+            ("tssop16", "sop16"),
+            ("ssop-16", "sop-16"),
+            ("htssop-16", "sop-16"),
+            ("msop-8", "sop-8"),
+            ("soic-16", "soic-1"),
+            ("0603 metric", "0603"),
+        ] {
+            let f = fold(label);
+            let c = compact(&f);
+            assert!(
+                !label_matches_alias(&f, &c, needle),
+                "expected '{label}' NOT to match '{needle}'"
+            );
+        }
+        for (label, needle) in [
+            ("SOIC-16", "soic-16"),
+            ("SOIC-16N", "soic-16"),
+            ("SOIC-16 (3.9mm)", "soic16"),
+            ("SOP-16", "sop-16"),
+            ("SOP-16", "sop16"),
+            ("QFN-24-EP", "qfn24"),
+            ("SOT-23-5", "sot235"),
+            ("TSSOP-16", "tssop-16"),
+            ("0603", "0603"),
+            ("R0603", "0603"),
+        ] {
+            let f = fold(label);
+            let c = compact(&f);
+            assert!(
+                label_matches_alias(&f, &c, needle),
+                "expected '{label}' to match '{needle}'"
+            );
+        }
+    }
 }
