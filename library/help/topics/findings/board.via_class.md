@@ -6,7 +6,7 @@
   },
   "fix": "Remove the via, move the track to an allowed layer, or change the net class",
   "fixed_by": [
-    "entry/layout.via_delete",
+    "entry/layout.delete_objects",
     "entry/layout.track_set",
     "entry/net_class.edit"
   ],

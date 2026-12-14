@@ -54,23 +54,23 @@
     "charges": [
       {
         "when": {
-          "drill_below_mm": 0.2
+          "drill_below_nm": 200000
         },
         "text": "0.1mm or 0.15mm hole size with any size via diameter, and 0.2mm or 0.25mm hole size with via diameter less than 0.45mm, will cost more.",
         "source": "https://jlcpcb.com/capabilities/pcb-capabilities (read 2026-11-24), Drilling, \"Min. Via hole size/diameter\"; no amount is published."
       },
       {
         "when": {
-          "drill_below_mm": 0.3,
-          "diameter_below_mm": 0.45
+          "drill_below_nm": 300000,
+          "diameter_below_nm": 450000
         },
         "text": "0.1mm or 0.15mm hole size with any size via diameter, and 0.2mm or 0.25mm hole size with via diameter less than 0.45mm, will cost more.",
         "source": "https://jlcpcb.com/capabilities/pcb-capabilities (read 2026-11-24), Drilling, \"Min. Via hole size/diameter\"; no amount is published."
       },
       {
         "when": {
-          "drill_below_mm": 0.3,
-          "diameter_at_most_mm": 0.4
+          "drill_below_nm": 300000,
+          "diameter_at_most_nm": 400000
         },
         "text": "Additional charges will apply when the via hole<0.3mm and the via diameter≤0.4mm",
         "source": "JLCPCB quote page, read 2026-11-23; no amount is published."
@@ -101,12 +101,12 @@
           {
             "id": "1oz",
             "name": "1 oz (35 µm)",
-            "outer_copper_um": 35.0
+            "outer_copper_nm": 35000
           },
           {
             "id": "2oz",
             "name": "2 oz (70 µm)",
-            "outer_copper_um": 70.0
+            "outer_copper_nm": 70000
           }
         ],
         "source": "Finished Outer Layer Copper: \"2-layer: 1 oz / 2 oz / 2.5 oz / 3.5 oz / 4.5oz\" (read 2026-11-14). JLCPCB publishes track, annular ring and soldermask limits for 1 oz and 2 oz only (2.5–4.5 oz give track and spacing only), so only those two are offered. The page gives no thickness: 35 µm an ounce per square foot (IPC-4562 nominal 34.8 µm, rounded as fabricators quote it; library/stackups). The board's top and bottom foils follow the choice. The default is 1 oz, the standard order."
@@ -152,7 +152,7 @@
             "id": "microvia",
             "name": "0.1 mm (board 1 mm or thinner, ENIG or OSP finish)",
             "requires": {
-              "board_thickness_max_mm": 1.0,
+              "board_thickness_max_nm": 1000000,
               "finishes": [
                 "enig",
                 "osp"
@@ -169,341 +169,341 @@
         "source": "JLCPCB does not publish an aspect ratio: not checked."
       },
       "board_outline_fit": {
-        "value": 0.01,
+        "value": 10000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "capped_drill_max": {
-        "value": 0.5,
+        "value": 500000,
         "source": "\"Via hole size: 0.2 to 0.5 mm\" (https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv, dated Nov 02, 2022, read 2026-11-24); \"Min: 0.20 mm / Max: 0.50 mm\" (https://jlcpcb.com/blog/via-in-pad-design-deep-dive, updated Jul 16, 2026, read 2026-11-24); \"Plugged and epoxy-filled vias holes should not be larger than 0.5 mm\" (https://jlcpcb.com/help/article/pcb-via-covering, updated Nov 10, 2026, read 2026-11-24). Every JLCPCB page read allows this size.",
         "unclear": {
-          "to": 0.55,
+          "to": 550000,
           "source": "JLCPCB's pages disagree over 0.5 mm: \"Compatible with via diameters from 0.15 to 0.55 mm.\" (https://jlcpcb.com/capabilities/pcb-capabilities, Drilling, \"Epoxy Filled & Capped\" and \"Copper paste Filled&Capped\", read 2026-11-24); \"Via hole size: 0.2 to 0.5 mm\" (https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv, dated Nov 02, 2022, read 2026-11-24); \"Min: 0.20 mm / Max: 0.50 mm\" (https://jlcpcb.com/blog/via-in-pad-design-deep-dive, updated Jul 16, 2026, read 2026-11-24); \"Plugged and epoxy-filled vias holes should not be larger than 0.5 mm\" (https://jlcpcb.com/help/article/pcb-via-covering, updated Nov 10, 2026, read 2026-11-24)."
         }
       },
       "capped_drill_min": {
-        "value": 0.2,
+        "value": 200000,
         "source": "\"Via hole size: 0.2 to 0.5 mm\" (https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv, dated Nov 02, 2022, read 2026-11-24); \"Min: 0.20 mm / Max: 0.50 mm\" (https://jlcpcb.com/blog/via-in-pad-design-deep-dive, updated Jul 16, 2026, read 2026-11-24). Every JLCPCB page read allows this size.",
         "unclear": {
-          "to": 0.15,
+          "to": 150000,
           "source": "JLCPCB's pages disagree under 0.2 mm: \"Compatible with via diameters from 0.15 to 0.55 mm.\" (https://jlcpcb.com/capabilities/pcb-capabilities, Drilling, \"Epoxy Filled & Capped\" and \"Copper paste Filled&Capped\", read 2026-11-24); \"Via hole size: 0.2 to 0.5 mm\" (https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv, dated Nov 02, 2022, read 2026-11-24); \"Min: 0.20 mm / Max: 0.50 mm\" (https://jlcpcb.com/blog/via-in-pad-design-deep-dive, updated Jul 16, 2026, read 2026-11-24)."
         }
       },
       "chip_gap_min": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "clearance_board_edge_board_edge": {
-        "value": 0.0,
+        "value": 0,
         "source": "Not a meaningful pair: 0."
       },
       "clearance_board_edge_npth_hole": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "clearance_board_edge_pth_hole": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "clearance_board_edge_via_hole": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "clearance_fill_board_edge": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Outline, \"Routed\": \"0.2mm\"; \"① Copper clearance from routed board edges: ≧0.2 mm\"."
       },
       "clearance_fill_fill": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_fill_npth_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"NPTH to Track\": \"0.2mm\". JLCPCB states no value for fills: fill copper at least this far from an unplated hole is made as a track is; nearer is not stated (no borrowed limits, founder decision, 25 November 2026).",
         "unclear": {
-          "to": 0.0,
+          "to": 0,
           "source": "JLCPCB states \"NPTH to Track\": \"0.2mm\" (Traces) and no row for fills to unplated holes (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-14)."
         }
       },
       "clearance_fill_pth_hole": {
-        "value": 0.35,
+        "value": 350000,
         "source": "Traces, \"PTH to Track\": \"0.28mm\", \"0.35mm is recommended, minimum 0.28mm\"; the recommended value, chosen over the minimum (0.28 mm).",
         "cases": [
           {
             "when": {
               "limits": "minimum"
             },
-            "value": 0.28,
+            "value": 280000,
             "source": "Traces, \"PTH to Track\": \"0.35mm is recommended, minimum 0.28mm\"; the minimum."
           }
         ]
       },
       "clearance_fill_via_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"Via hole to Track\": \"0.2mm\"."
       },
       "clearance_npth_hole_npth_hole": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Drilling, \"Pad Hole-to-Hole Spacing\": \"0.45mm\". JLCPCB gives no NPTH-specific row; Sparksmith reads the pad hole row as covering unplated pad holes too (founder decision, 2026-11-12)."
       },
       "clearance_pad_board_edge": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Outline, \"Routed\": \"0.2mm\"; \"① Copper clearance from routed board edges: ≧0.2 mm\"."
       },
       "clearance_pad_fill": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_pad_npth_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"NPTH to Track\": \"0.2mm\". JLCPCB states no value for pads: a pad at least this far from an unplated hole is made as a track is; nearer is not stated (founder decision, 25 November 2026).",
         "unclear": {
-          "to": 0.0,
+          "to": 0,
           "source": "JLCPCB states \"NPTH to Track\": \"0.2mm\" (Traces) and no row for pads to unplated holes (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-14)."
         }
       },
       "clearance_pad_pad": {
-        "value": 0.15,
+        "value": 150000,
         "source": "Traces, \"SMD pad to pad clearance (different nets)\": \"0.15mm\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"SMD pad to pad clearance (different nets)\": \"0.15mm\"; the larger 2 oz spacing applies: Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_pad_pth_hole": {
-        "value": 0.35,
+        "value": 350000,
         "source": "Traces, \"PTH to Track\": \"0.28mm\", \"0.35mm is recommended, minimum 0.28mm\"; the recommended value, chosen over the minimum (0.28 mm).",
         "cases": [
           {
             "when": {
               "limits": "minimum"
             },
-            "value": 0.28,
+            "value": 280000,
             "source": "Traces, \"PTH to Track\": \"0.35mm is recommended, minimum 0.28mm\"; the minimum."
           }
         ]
       },
       "clearance_pad_via": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_pad_via_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"Via hole to Track\": \"0.2mm\"."
       },
       "clearance_pth_hole_npth_hole": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Drilling, \"Pad Hole-to-Hole Spacing\": \"0.45mm\". JLCPCB gives no NPTH-specific row; Sparksmith reads the pad hole row as covering unplated pad holes too (founder decision, 2026-11-12)."
       },
       "clearance_pth_hole_pth_hole": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Drilling, \"Pad Hole-to-Hole Spacing\": \"0.45mm\"."
       },
       "clearance_track_board_edge": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Outline, \"Routed\": \"0.2mm\"; \"① Copper clearance from routed board edges: ≧0.2 mm\"."
       },
       "clearance_track_fill": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_track_npth_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"NPTH to Track\": \"0.2mm\"."
       },
       "clearance_track_pad": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Pad to track clearance (1oz)\": \"0.1mm\"; \"Min. 0.1 mm (stay well above if possible)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Pad to track clearance (1oz)\": \"0.1mm\" has no 2 oz row; the 2 oz spacing applies: Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_track_pth_hole": {
-        "value": 0.35,
+        "value": 350000,
         "source": "Traces, \"PTH to Track\": \"0.28mm\", \"0.35mm is recommended, minimum 0.28mm\"; the recommended value, chosen over the minimum (0.28 mm).",
         "cases": [
           {
             "when": {
               "limits": "minimum"
             },
-            "value": 0.28,
+            "value": 280000,
             "source": "Traces, \"PTH to Track\": \"0.35mm is recommended, minimum 0.28mm\"; the minimum."
           }
         ]
       },
       "clearance_track_track": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_track_via": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_track_via_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"Via hole to Track\": \"0.2mm\"."
       },
       "clearance_via_board_edge": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Outline, \"Routed\": \"0.2mm\"; \"① Copper clearance from routed board edges: ≧0.2 mm\"."
       },
       "clearance_via_fill": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_via_hole_npth_hole": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Drilling, \"Via Hole-to-Hole Spacing\": \"0.2mm\"; \"Pad Hole-to-Hole Spacing\": \"0.45mm\". JLCPCB gives no NPTH-specific or via-to-pad-hole row; Sparksmith reads the pad hole row as covering unplated pad holes too (founder decision, 2026-11-12): the larger, the pad hole's."
       },
       "clearance_via_hole_pth_hole": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Drilling, \"Via Hole-to-Hole Spacing\": \"0.2mm\"; \"Pad Hole-to-Hole Spacing\": \"0.45mm\". JLCPCB gives no via-to-pad-hole row: the larger, the pad hole's."
       },
       "clearance_via_hole_via_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Drilling, \"Via Hole-to-Hole Spacing\": \"0.2mm\"."
       },
       "clearance_via_npth_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"NPTH to Track\": \"0.2mm\". JLCPCB states no value for vias: a via at least this far from an unplated hole is made as a track is; nearer is not stated (no borrowed limits, founder decision, 25 November 2026).",
         "unclear": {
-          "to": 0.0,
+          "to": 0,
           "source": "JLCPCB states \"NPTH to Track\": \"0.2mm\" (Traces) and no row for vias to unplated holes (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-14)."
         }
       },
       "clearance_via_pth_hole": {
-        "value": 0.35,
+        "value": 350000,
         "source": "Traces, \"PTH to Track\": \"0.28mm\", \"0.35mm is recommended, minimum 0.28mm\"; the recommended value, chosen over the minimum (0.28 mm).",
         "cases": [
           {
             "when": {
               "limits": "minimum"
             },
-            "value": 0.28,
+            "value": 280000,
             "source": "Traces, \"PTH to Track\": \"0.35mm is recommended, minimum 0.28mm\"; the minimum."
           }
         ]
       },
       "clearance_via_via": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
       },
       "clearance_via_via_hole": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Traces, \"Via hole to Track\": \"0.2mm\"."
       },
       "copper_angle_min": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "courtyard_clearance": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "drill_min": {
-        "value": 0.15,
+        "value": 150000,
         "source": "Drilling, \"Drill Diameter\": \"2-layer: 0.15 – 6.3 mm\"; \"Min. Via hole size/diameter\": \"0.15/0.25mm\". The absolute minimum.",
         "cases": [
           {
             "when": {
               "drill": "microvia"
             },
-            "value": 0.1,
+            "value": 100000,
             "source": "Drilling, \"Drill Diameter\": \"0.1mm microvias only available for board thickness ≤1mm; ENIG/OSP surface finish required\"; \"Min. drill diameter for 2- or more-layer PCBs is 0.1 mm (more costly!)\"."
           },
           {
             "when": {
               "limits": "recommended"
             },
-            "value": 0.2,
+            "value": 200000,
             "source": "Drilling, \"Min. Via hole size/diameter\": \"② Preferred Min. Via hole size: 0.2mm\" (read 2026-11-14); the recommended value. Ordered 0.1 mm microvias (first case) take precedence."
           }
         ]
       },
       "exposed_pad_clearance": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "fiducial_count_min": {
@@ -524,7 +524,7 @@
         "source": "JLCPCB blog, \"Fiducial Marks in PCB and SMT Assembly\" (https://jlcpcb.com/blog/fiducial-marks, updated 2026-09-09, read 2026-11-21): \"They should be placed in an \"L\" configuration\" and, for round boards, \"in a non-symmetrical, non-linear \"L\" pattern.\" Checked as: the side's fiducials may not map onto themselves under a half turn about the board outline's centre."
       },
       "fill_clearance": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "fill_connection": {
@@ -536,47 +536,47 @@
         "source": "The narrowest copper JLCPCB etches (min. trace width)."
       },
       "gull_wing_toe_shift": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "gull_wing_width_extra": {
-        "value": 0.2,
+        "value": 200000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "island_area_min": {
-        "value": 0.0,
+        "value": 0,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "mask_expansion": {
-        "value": 0.0,
+        "value": 0,
         "source": "Soldermask, \"Soldermask Expansion\": \"1:1\"; \"Pad size:soldermask opening can be 1:1\"."
       },
       "mask_web_min": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Soldermask, \"Soldermask bridge\": \"0.10mm\"; \"1oz: Min. pad spacing: 0.10 mm (green, red, yellow, blue, purple)\", \"Min. pad spacing: 0.13 mm (black, white)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.2,
+            "value": 200000,
             "source": "Soldermask, \"Soldermask bridge\": \"2oz: Min. pad spacing: 0.20 mm (any color)\" (read 2026-11-14)."
           },
           {
             "when": {
               "mask_colour": "black_white"
             },
-            "value": 0.13,
+            "value": 130000,
             "source": "Soldermask, \"Soldermask bridge\": \"Min. pad spacing: 0.13 mm (black, white)\" (1 oz)."
           }
         ]
       },
       "npth_annular_ring_min": {
-        "value": 0.45,
+        "value": 450000,
         "source": "Traces, \"NPTH pad annular ring\": \"≧0.45mm\"; \"Recommended 0.45 mm or more. This is to allow a 0.2 mm ring of copper to be removed around the hole for the sealing film to attach.\""
       },
       "pair_gap_tolerance": {
-        "value": 0.02,
+        "value": 20000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "pair_gap_tolerance_share": {
@@ -584,43 +584,43 @@
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "paste_reduction": {
-        "value": 0.0,
+        "value": 0,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "pth_annular_ring_min": {
-        "value": 0.25,
+        "value": 250000,
         "source": "Traces, \"PTH annular ring\": \"≧0.20mm\"; under \"2-layer:\", \"1 oz: Recommended 0.25 mm or above; absolute minimum 0.18 mm\". The recommended value, chosen over the absolute minimum (0.18 mm).",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.254,
+            "value": 254000,
             "source": "Traces, \"PTH annular ring\": under \"2-layer:\", \"2 oz: 0.254 mm or above\" (read 2026-11-14)."
           },
           {
             "when": {
               "limits": "minimum"
             },
-            "value": 0.18,
+            "value": 180000,
             "source": "Traces, \"PTH annular ring\": \"1 oz: Recommended 0.25 mm or above; absolute minimum 0.18 mm\"; the absolute minimum."
           }
         ]
       },
       "silk_edge_clearance": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "silk_line_width_min": {
-        "value": 0.15,
+        "value": 150000,
         "source": "Legend, \"Minimum Line Width\": \"≥0.15mm\"."
       },
       "silk_pad_clearance": {
-        "value": 0.15,
+        "value": 150000,
         "source": "Legend, \"Pad To Silkscreen\": \"0.15mm\"."
       },
       "silk_text_height_min": {
-        "value": 1.0,
+        "value": 1000000,
         "source": "Legend, \"Minimum text height\": \"40 mil (1.0mm)\"."
       },
       "silk_text_stroke_share": {
@@ -628,23 +628,23 @@
         "source": "Text at the least height prints at the least line width."
       },
       "sliver_width_min": {
-        "value": 0.0,
+        "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
       "tent_vias": {
-        "value": true,
+        "value": "both",
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "thermal_angle": {
-        "value": 0.0,
+        "value": 0,
         "source": "Profile author's choice (a default, not a JLCPCB limit): spokes along the pad's axes on every pad that is not round, so the spokes of a fine-pitch rectangular pad run into the pour, not a neighbour's clearance."
       },
       "thermal_angle_round": {
-        "value": 45.0,
+        "value": 45000,
         "source": "Profile author's choice (a default, not a JLCPCB limit): diagonal spokes on round pads and vias."
       },
       "thermal_gap": {
-        "value": 0.25,
+        "value": 250000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "thermal_spoke_count": {
@@ -652,34 +652,34 @@
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "thermal_spoke_width": {
-        "value": 0.3,
+        "value": 300000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "tht_drill_clearance": {
-        "value": 0.3,
+        "value": 300000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "tht_land_extra": {
-        "value": 0.6,
+        "value": 600000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "tht_land_gap": {
-        "value": 0.25,
+        "value": 250000,
         "source": "Sparksmith's land estimator margin (an original rule of thumb, not a JLCPCB value); the estimators do not read profiles yet."
       },
       "track_width_default": {
-        "value": 0.25,
+        "value": 250000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       },
       "track_width_min": {
-        "value": 0.1,
+        "value": 100000,
         "source": "Traces, \"Min. track width and spacing (1 oz)\": \"0.10 / 0.10 mm (4 / 4 mil)\"; \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\".",
         "cases": [
           {
             "when": {
               "copper_weight": "2oz"
             },
-            "value": 0.16,
+            "value": 160000,
             "source": "Traces, \"Min. track width and spacing (2 oz)\": \"0.16 / 0.16 mm (6.5 / 6.5 mil)\"; \"2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)\" (read 2026-11-14)."
           }
         ]
@@ -693,7 +693,7 @@
         "source": "Drilling, \"Min. Via hole size/diameter\": \"① Via diameter should be 0.1mm(0.15mm preferred) larger than Via hole size.\"; the preferred margin."
       },
       "via_drill_default": {
-        "value": 0.3,
+        "value": 300000,
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       }
     }

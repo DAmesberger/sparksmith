@@ -6,8 +6,8 @@
   },
   "fix": "Fill and cap the via, or move it out of the pad",
   "fixed_by": [
-    "entry/layout.via_set",
-    "entry/layout.via_delete"
+    "entry/layout.via_edit",
+    "entry/layout.delete_objects"
   ],
   "id": "finding/board.via_in_pad_open",
   "kind": "finding",

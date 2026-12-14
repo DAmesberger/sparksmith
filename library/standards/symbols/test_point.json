@@ -7,23 +7,32 @@
     {
       "op": "pin",
       "terminal": 1,
-      "at": [0.0, -2.5],
+      "at": {
+        "x_nm": 0,
+        "y_nm": -2500000
+      },
       "direction": "up",
-      "length": 1.25
+      "length_nm": 1250000
     },
     {
       "op": "shape",
       "shape": {
         "circle": {
-          "center": [0.0, -0.5],
-          "radius": 0.75
+          "center": {
+            "x_nm": 0,
+            "y_nm": -500000
+          },
+          "radius_nm": 750000
         }
       },
       "fill": "body"
     },
     {
       "op": "side_labels",
-      "at": [1.25, -0.5]
+      "at": {
+        "x_nm": 1250000,
+        "y_nm": -500000
+      }
     }
   ]
 }

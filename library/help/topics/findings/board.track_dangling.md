@@ -7,7 +7,7 @@
   "fix": "Route the end to copper of its net or delete the track",
   "fixed_by": [
     "entry/layout.route",
-    "entry/layout.track_delete"
+    "entry/layout.delete_objects"
   ],
   "id": "finding/board.track_dangling",
   "kind": "finding",

@@ -6,8 +6,8 @@
   },
   "fix": "Stagger the microvias or raise the stack limit in Board Rules",
   "fixed_by": [
-    "entry/layout.via_set",
-    "entry/layout.via_delete"
+    "entry/layout.via_edit",
+    "entry/layout.delete_objects"
   ],
   "id": "finding/board.microvia_stack",
   "kind": "finding",

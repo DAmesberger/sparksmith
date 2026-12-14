@@ -6,8 +6,8 @@
   },
   "fix": "Change the via span, or allow HDI vias in Board Rules",
   "fixed_by": [
-    "entry/layout.via_set",
-    "entry/layout.via_delete"
+    "entry/layout.via_edit",
+    "entry/layout.delete_objects"
   ],
   "id": "finding/board.via_span",
   "kind": "finding",

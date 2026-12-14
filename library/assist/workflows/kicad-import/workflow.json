@@ -11,12 +11,12 @@
   ],
   "offer_when": [{"extension": "kicad_pro"}],
   "needs": [
-    {"module": "project", "major": 17, "minor": 0},
-    {"module": "files", "major": 7, "minor": 0},
-    {"module": "kicad", "major": 1, "minor": 4},
-    {"module": "library", "major": 12, "minor": 0},
-    {"module": "generators", "major": 10, "minor": 0},
-    {"module": "assist", "major": 2, "minor": 5}
+    {"module": "project", "major": 1, "minor": 0},
+    {"module": "files", "major": 1, "minor": 0},
+    {"module": "kicad", "major": 1, "minor": 0},
+    {"module": "library", "major": 1, "minor": 0},
+    {"module": "generators", "major": 1, "minor": 0},
+    {"module": "assist", "major": 1, "minor": 0}
   ],
   "reach": {"project": "read", "files": "ask", "kicad": "ask", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
