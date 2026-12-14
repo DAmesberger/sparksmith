@@ -3181,6 +3181,15 @@ impl PcbEditor {
             );
         }
         let focus = crate::keys::labelled(ui.ctx(), self.focus.label(), "pcb.layer-focus");
+        let corner_hint = self.corner_drag.is_some().then(|| {
+            if let Some(why) = self.corner_drag_blocked_reason() {
+                format!("Can't drag corner: {why} · Esc cancels")
+            } else if cfg!(target_os = "macos") {
+                "Drag corner (Option: off-grid) · Esc cancels".to_owned()
+            } else {
+                "Drag corner (Alt: off-grid) · Esc cancels".to_owned()
+            }
+        });
         let hint_text = if self.mode == PcbMode::Floorplan {
             format!(
                 "Floorplan · {} copper · drag corners, shared edges, corridors or rough parts · Esc cancels{}",
@@ -3202,12 +3211,8 @@ impl PcbEditor {
                     Tool::Text => "Text",
                     Tool::Tune => "Tune",
                     Tool::Dimension => "Dimension",
-                    Tool::Select if self.corner_drag.is_some() => {
-                        if cfg!(target_os = "macos") {
-                            "Drag corner (Option: off-grid) · Esc cancels"
-                        } else {
-                            "Drag corner (Alt: off-grid) · Esc cancels"
-                        }
+                    Tool::Select if corner_hint.is_some() => {
+                        corner_hint.as_deref().unwrap_or("Select / move")
                     }
                     Tool::Select if self.dragging_pair_half(project) => {
                         if cfg!(target_os = "macos") {

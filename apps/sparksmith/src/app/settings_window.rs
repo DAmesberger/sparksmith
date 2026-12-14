@@ -812,6 +812,8 @@ pub(crate) struct UpdatesPage {
     pub available_date: Option<String>,
     /// Whether the offered update is a pre-release.
     pub available_prerelease: bool,
+    /// Whether this running copy can install updates in place (false => manual download).
+    pub updates_in_place: bool,
     /// The switch changed this frame.
     pub changed: bool,
     /// Check now was pressed this frame.
@@ -1865,27 +1867,35 @@ fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = t.space_4;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = t.space_6;
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {version} is available",
-                                    sparksmith_core::product::NAME
-                                ))
-                                .font(type_face::semibold(t.font_label))
-                                .color(t.selected_ink),
-                            );
-                            if page.available_prerelease {
-                                chip(ui, "Pre-release", ChipTone::Warning);
-                            } else {
-                                chip(ui, "Stable", ChipTone::Success);
-                            }
-                        });
+                        let chip_row_h = (t.font_small + t.space_8).max(20.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), chip_row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = t.space_6;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {version} is available",
+                                        sparksmith_core::product::NAME
+                                    ))
+                                    .font(type_face::semibold(t.font_label))
+                                    .color(t.selected_ink),
+                                );
+                                if page.available_prerelease {
+                                    chip(ui, "Pre-release", ChipTone::Warning);
+                                } else {
+                                    chip(ui, "Stable", ChipTone::Success);
+                                }
+                            },
+                        );
+                        let action_tail = if page.updates_in_place {
+                            "Review release notes and install in place"
+                        } else {
+                            "Release notes and package available to download"
+                        };
                         let subtitle = match page.available_date.as_deref() {
-                            Some(date) => format!(
-                                "Released {date} · Review release notes and install in place"
-                            ),
-                            None => "Review release notes and install in place".to_string(),
+                            Some(date) => format!("Released {date} · {action_tail}"),
+                            None => action_tail.to_string(),
                         };
                         ui.label(
                             egui::RichText::new(subtitle)
@@ -1894,7 +1904,12 @@ fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::button(ui, "Review & update…", Button::Primary).clicked() {
+                        let cta = if page.updates_in_place {
+                            "Review & update…"
+                        } else {
+                            "Review & download…"
+                        };
+                        if ui_kit::button(ui, cta, Button::Primary).clicked() {
                             page.open_updater = true;
                         }
                     });
@@ -1911,16 +1926,23 @@ fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
             "Stable channel — receives stable releases only"
         };
         sc::setting_row(ui, "Installed version", channel_desc, None, 220.0, |ui| {
-            ui.spacing_mut().item_spacing.x = t.space_6;
-            if prerelease {
-                chip(ui, "Pre-release", ChipTone::Warning);
-            } else {
-                chip(ui, "Stable", ChipTone::Success);
-            }
-            ui.label(
-                egui::RichText::new(current_version)
-                    .font(type_face::semibold(t.font_label))
-                    .color(t.form_ink),
+            let chip_row_h = (t.font_small + t.space_8).max(20.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), chip_row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    if prerelease {
+                        chip(ui, "Pre-release", ChipTone::Warning);
+                    } else {
+                        chip(ui, "Stable", ChipTone::Success);
+                    }
+                    ui.label(
+                        egui::RichText::new(current_version)
+                            .font(type_face::semibold(t.font_label))
+                            .color(t.form_ink),
+                    );
+                },
             );
         });
         sc::divider(ui);
@@ -2283,6 +2305,7 @@ impl super::App {
             available_version: offered.map(sparksmith_update::release::Release::version_text),
             available_date: offered.and_then(|r| r.published_at.clone()),
             available_prerelease: offered.is_some_and(|r| r.prerelease),
+            updates_in_place: self.updater.updates_in_place(),
             changed: false,
             check_now: false,
             open_updater: false,
@@ -3704,6 +3727,7 @@ mod tests {
             available_version: Some("0.1.0-beta.3".into()),
             available_date: Some("2026-12-13".into()),
             available_prerelease: true,
+            updates_in_place: true,
             changed: false,
             check_now: false,
             open_updater: false,
@@ -3777,7 +3801,9 @@ mod tests {
         }
         theme::set_dark(prev_dark);
 
-        // End-to-end check through App/Ax: clicking "Review & update…" opens the Update window.
+        // End-to-end check through App/Ax:
+        // 1) Self-replaceable shape -> "Review & update…" and "install in place".
+        // 2) Non-self-replaceable (Shape::Other) -> "Review & download…" and "available to download".
         let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Schematic)?;
         let release = sparksmith_update::release::Release {
             tag: "v9.9.9-beta.1".into(),
@@ -3790,7 +3816,12 @@ mod tests {
             page: format!("{}/tag/v9.9.9-beta.1", sparksmith_update::RELEASES_PAGE),
             assets: Vec::new(),
         };
-        ax.app.updater.release_for_test(release);
+        ax.app
+            .updater
+            .set_shape_for_test(sparksmith_update::install::Shape::Folder(
+                std::path::PathBuf::from("/opt/sparksmith"),
+            ));
+        ax.app.updater.release_for_test(release.clone());
         ax.app.updater.close();
         ax.app
             .settings_window
@@ -3798,7 +3829,7 @@ mod tests {
         ax.settle();
         assert!(
             ax.has(egui::Role::Button, "Review & update…"),
-            "expected Review & update… button in Settings › Updates: {}",
+            "expected Review & update… button for self-replaceable build: {}",
             ax.dump()
         );
         ax.button("Review & update…")?;
@@ -3807,6 +3838,112 @@ mod tests {
             ax.app.updater.is_open(),
             "clicking Review & update… must open the Update window"
         );
+
+        // Non-self-replaceable build (Shape::Other): wording aligns with manual download.
+        ax.app.updater.close();
+        ax.app
+            .updater
+            .set_shape_for_test(sparksmith_update::install::Shape::Other);
+        ax.app
+            .settings_window
+            .open_section(SettingsSection::Updates);
+        ax.settle();
+        assert!(
+            ax.has(egui::Role::Button, "Review & download…"),
+            "expected Review & download… button for manual-download build: {}",
+            ax.dump()
+        );
+        assert!(
+            ax.texts.iter().any(|t| t.contains("available to download")),
+            "expected 'available to download' banner wording: {:?}",
+            ax.texts
+        );
+        assert!(
+            !ax.texts.iter().any(|t| t.contains("install in place")),
+            "manual-download build must not claim 'install in place': {:?}",
+            ax.texts
+        );
+        Ok(())
+    }
+
+    /// P2-7: Installed-version "Pre-release" chip stays compact (does not stretch to full row height).
+    #[test]
+    fn settings_updates_installed_chip_stays_compact_height()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let config = tempfile::tempdir()?;
+        let mut window = SettingsWindow {
+            ai: super::super::settings_ai::AiPage::at(config.path().to_path_buf()),
+            ..SettingsWindow::default()
+        };
+        window.open_section(SettingsSection::Updates);
+        window.updates = UpdatesPage {
+            automatic: true,
+            can_check: true,
+            status: "Up to date".into(),
+            current_version: "0.1.0-beta.2".into(),
+            prerelease_channel: true,
+            last_checked: "Just now".into(),
+            available_version: Some("0.1.0-beta.3".into()),
+            available_date: Some("2026-12-13".into()),
+            available_prerelease: true,
+            updates_in_place: false,
+            changed: false,
+            check_now: false,
+            open_updater: false,
+        };
+        let (mut reveal, mut reason) = (RevealSettings::default(), false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut chip_heights = Vec::new();
+        for _ in 0..2 {
+            let out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    window.show(
+                        ui.ctx(),
+                        &registry,
+                        &mut reveal,
+                        &mut reason,
+                        &mut None,
+                        &[],
+                    );
+                },
+            );
+            chip_heights.clear();
+            let warning_bg = ChipTone::Warning.style(&Tokens::get()).fill;
+            fn collect_chips(shape: &egui::epaint::Shape, fill: egui::Color32, out: &mut Vec<f32>) {
+                match shape {
+                    egui::epaint::Shape::Rect(r) if r.fill == fill => {
+                        out.push(r.rect.height());
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            collect_chips(s, fill, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                collect_chips(&c.shape, warning_bg, &mut chip_heights);
+            }
+        }
+        assert!(
+            chip_heights.len() >= 2,
+            "expected both banner and installed-version Pre-release chips, found {chip_heights:?}"
+        );
+        for h in &chip_heights {
+            assert!(
+                *h <= 26.0,
+                "Pre-release chip height {h:.1} px stretched too tall (heights={chip_heights:?})"
+            );
+        }
         Ok(())
     }
 }

@@ -851,7 +851,7 @@ impl FeedbackModal {
         let mut apply_recs = false;
         let mut attach_image = false;
 
-        let scroll_max_h = (ctx.content_rect().height() - 250.0).clamp(240.0, 580.0);
+        let scroll_max_h = (ctx.content_rect().height() - 210.0).clamp(260.0, 680.0);
         let closed = ui_kit::Window::new(
             egui::Id::unique("app-feedback-issue-modal"),
             "help",
@@ -882,11 +882,24 @@ impl FeedbackModal {
                 return;
             }
 
+            let t = Tokens::get();
+            let scrollbar_right_pad = (ui.spacing().scroll.bar_width
+                + ui.spacing().scroll.bar_inner_margin
+                + t.space_8)
+                .ceil() as i8;
             egui::ScrollArea::vertical()
                 .id_salt("feedback-modal-scroll")
                 .max_height(scroll_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: scrollbar_right_pad,
+                            top: 0,
+                            bottom: t.space_8 as i8,
+                        })
+                        .show(ui, |ui| {
 
                     if self.locked_sovereign {
                         kit::warning_row(
@@ -1136,6 +1149,7 @@ impl FeedbackModal {
                         );
                     }
                     ui.add_space(10.0);
+                        });
                 });
 
             // Pinned footer outside the ScrollArea so expanding "Inspect payload…"

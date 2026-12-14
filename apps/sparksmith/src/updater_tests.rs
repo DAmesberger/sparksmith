@@ -405,3 +405,47 @@ fn installed_state_renders_ready_to_restart_card_and_actions_in_both_themes() {
     }
     theme::set_dark(prev_dark);
 }
+
+/// P2-8: When the build cannot replace itself (`Shape::Other`), Download is the
+/// sole install CTA and uses Primary styling.
+#[test]
+fn manual_download_shape_styles_download_button_as_primary() {
+    let ctx = egui::Context::default();
+    sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+    let prev_dark = theme::is_dark();
+    theme::set_dark(false);
+    theme::apply(&ctx);
+    let primary_fill = sparksmith_ui::theme::Tokens::get().form_primary_fill;
+
+    let mut updater = Updater::default();
+    updater.set_shape_for_test(Shape::Other);
+    updater.release_for_test(release("0.2.0-beta.3"));
+    let mut settings = UpdateSettings::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let mut has_primary_rect = false;
+    for _ in 0..2 {
+        let out = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = updater.window(ui.ctx(), &mut settings);
+            },
+        );
+        fn find_fill(shape: &egui::epaint::Shape, target: egui::Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => r.fill == target,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| find_fill(s, target)),
+                _ => false,
+            }
+        }
+        has_primary_rect = out.shapes.iter().any(|c| find_fill(&c.shape, primary_fill));
+    }
+    theme::set_dark(prev_dark);
+    assert!(
+        has_primary_rect,
+        "Download CTA must render with Primary fill ({primary_fill:?}) when !updates_in_place"
+    );
+}

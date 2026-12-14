@@ -807,13 +807,9 @@ fn open_another_project_card(ui: &mut Ui, width: f32) -> egui::Response {
     let border = if hovered || response.has_focus() {
         t.form_primary
     } else {
-        t.border
+        t.control_border
     };
-    let fill = if hovered {
-        t.panel_header
-    } else {
-        t.viewport_bottom
-    };
+    let fill = if hovered { t.panel_header } else { t.panel };
     ui.painter().rect(
         rect,
         t.radius_md,
@@ -824,7 +820,7 @@ fn open_another_project_card(ui: &mut Ui, width: f32) -> egui::Response {
 
     let center = rect.center();
     let icon_rect = Rect::from_center_size(pos2(center.x, center.y - 12.0), vec2(18.0, 18.0));
-    let ink = if hovered { t.text } else { t.text_dim };
+    let ink = if hovered { t.text } else { t.form_dim };
     sparksmith_ui::icons::paint_icon(
         ui.painter(),
         icon_rect,
@@ -1383,13 +1379,22 @@ mod tests {
             "Assistant button on Home should focus the Home composer"
         );
 
-        // P1-5: Top-bar "?" icon opens Offline Help (NOT Report Issue) while staying on Home.
+        // P1-5 & P2-10: Top-bar "?" icon opens Offline Help directly on Home's
+        // first-board guide (NOT Report Issue and NOT the generic "Help" command card).
+        ax.app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
         ax.click(Role::Button, "Help (F1)")?;
         ax.settle();
         assert!(ax.app.help.open, "top-bar ? must open Offline Help");
         assert!(
             !ax.app.feedback_modal.open,
             "top-bar ? must not open Report Issue"
+        );
+        assert!(
+            ax.has(Role::Heading, "Make your first board"),
+            "top-bar ? on Home should open Make your first board guide: {}",
+            ax.dump()
         );
         assert!(ax.has(Role::Button, "Close help"));
         ax.click(Role::Button, "Close help")?;

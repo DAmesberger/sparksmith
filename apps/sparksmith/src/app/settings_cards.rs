@@ -285,15 +285,22 @@ pub(crate) fn number_row(
 }
 
 /// Read-only value row: label + optional muted description on the left, value on
-/// the right.
+/// the right. When the value truncates to fit the column, hovering shows the
+/// full string.
 pub(crate) fn value_row(ui: &mut Ui, label: &str, description: &str, value: &str) {
     let t = Tokens::get();
     setting_row(ui, label, description, None, 240.0, |ui| {
-        ui.label(
-            RichText::new(value)
-                .font(FontId::proportional(t.font_label))
-                .color(t.form_ink),
-        );
+        let font = FontId::proportional(t.font_label);
+        let full_w = ui
+            .painter()
+            .layout_no_wrap(value.to_owned(), font.clone(), t.form_ink)
+            .size()
+            .x;
+        let truncated = full_w > ui.available_width() + 0.5;
+        let response = ui.label(RichText::new(value).font(font).color(t.form_ink));
+        if truncated {
+            response.on_hover_text(value);
+        }
     });
 }
 
