@@ -23,6 +23,7 @@ use crate::lighting::StudioBackdrop;
 use crate::online_library::AccountAction;
 use crate::pcb_renderer::StudioPreset;
 use sparksmith_io::settings::{HOLD_MS_RANGE, RevealSettings};
+use sparksmith_ui::chat_cards::{ChipTone, chip};
 use sparksmith_ui::theme::{self, Tokens};
 use sparksmith_ui::ui_kit::{self, Button, settings_search, type_face};
 
@@ -536,7 +537,15 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
         page: SettingsPage::Updates,
         label: "Check for updates automatically",
         description: "Checks GitHub releases at launch and once a day",
-        keywords: &["updates", "github", "release", "check now", "version"],
+        keywords: &[
+            "updates",
+            "github",
+            "release",
+            "check now",
+            "version",
+            "channel",
+            "last checked",
+        ],
     },
     // APP — About
     SearchEntry {
@@ -710,7 +719,7 @@ impl Default for RoutingPriorPage {
     }
 }
 
-/// Settings › Updates: the automatic check and Check now.
+/// Settings › Updates: the automatic check, channel, status, and available update banner.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpdatesPage {
     /// Check for updates automatically.
@@ -719,10 +728,24 @@ pub(crate) struct UpdatesPage {
     pub can_check: bool,
     /// The last check, or why there is none.
     pub status: String,
+    /// Installed version string (e.g. `"0.1.0-beta.2"`).
+    pub current_version: String,
+    /// Whether this build tracks the pre-release channel.
+    pub prerelease_channel: bool,
+    /// Relative last-checked timestamp (`"Just now"`, `"12 min ago"`, `"3 hours ago"`, `"Never"`).
+    pub last_checked: String,
+    /// Offered update version when a newer release is available.
+    pub available_version: Option<String>,
+    /// Optional publication date (`YYYY-MM-DD`) of the offered update.
+    pub available_date: Option<String>,
+    /// Whether the offered update is a pre-release.
+    pub available_prerelease: bool,
     /// The switch changed this frame.
     pub changed: bool,
     /// Check now was pressed this frame.
     pub check_now: bool,
+    /// Review & update… was pressed this frame to open the Update window.
+    pub open_updater: bool,
 }
 
 /// Settings › Libraries: the online parts registry, off until turned on.
@@ -1697,11 +1720,97 @@ fn show_about(ui: &mut egui::Ui) {
     });
 }
 
-/// Settings › Updates: the automatic check, Check now, and what a check
-/// sends.
+/// Settings › Updates: available-update banner, channel/version, automatic
+/// check, relative last-checked timestamp, and Check now.
 fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
+    let t = Tokens::get();
+    let current_version = if page.current_version.is_empty() {
+        sparksmith_update::current_version()
+    } else {
+        page.current_version.as_str()
+    };
+    let prerelease = if page.current_version.is_empty() {
+        crate::updater::is_prerelease_version(current_version)
+    } else {
+        page.prerelease_channel
+    };
+    let last_checked = if page.last_checked.is_empty() {
+        "Never"
+    } else {
+        page.last_checked.as_str()
+    };
+
+    if let Some(version) = page.available_version.clone() {
+        ui.add_space(t.space_8);
+        egui::Frame::NONE
+            .fill(t.selected_bg)
+            .stroke(egui::Stroke::new(1.2, t.form_primary))
+            .corner_radius(t.radius_lg)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = t.space_4;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = t.space_6;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {version} is available",
+                                    sparksmith_core::product::NAME
+                                ))
+                                .font(type_face::semibold(t.font_label))
+                                .color(t.selected_ink),
+                            );
+                            if page.available_prerelease {
+                                chip(ui, "Pre-release", ChipTone::Warning);
+                            } else {
+                                chip(ui, "Stable", ChipTone::Success);
+                            }
+                        });
+                        let subtitle = match page.available_date.as_deref() {
+                            Some(date) => format!(
+                                "Released {date} · Review release notes and install in place"
+                            ),
+                            None => "Review release notes and install in place".to_string(),
+                        };
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(t.font_small)
+                                .color(t.form_ink),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_kit::button(ui, "Review & update…", Button::Primary).clicked() {
+                            page.open_updater = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(t.space_4);
+    }
+
     sc::group_heading(ui, "Software updates");
     sc::card(ui, "settings-updates-card", |ui| {
+        let channel_desc = if prerelease {
+            "Pre-release channel — receives beta and stable releases"
+        } else {
+            "Stable channel — receives stable releases only"
+        };
+        sc::setting_row(ui, "Installed version", channel_desc, None, 220.0, |ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            if prerelease {
+                chip(ui, "Pre-release", ChipTone::Warning);
+            } else {
+                chip(ui, "Stable", ChipTone::Success);
+            }
+            ui.label(
+                egui::RichText::new(current_version)
+                    .font(type_face::semibold(t.font_label))
+                    .color(t.form_ink),
+            );
+        });
+        sc::divider(ui);
         if page.can_check {
             page.changed |= sc::toggle_row(
                 ui,
@@ -1712,10 +1821,23 @@ fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
             );
             sc::divider(ui);
         }
-        sc::setting_row(ui, "Release status", &page.status, None, 120.0, |ui| {
+        let status_desc = if !page.can_check && !page.status.is_empty() {
+            page.status.as_str()
+        } else if page.available_version.is_some() {
+            "A newer release is ready to review"
+        } else {
+            "Checks GitHub releases for newer builds"
+        };
+        sc::setting_row(ui, "Last checked", status_desc, None, 220.0, |ui| {
+            ui.spacing_mut().item_spacing.x = t.space_8;
             if ui_kit::button(ui, "Check now", Button::Enabled(true)).clicked() {
                 page.check_now = true;
             }
+            ui.label(
+                egui::RichText::new(last_checked)
+                    .font(type_face::medium(t.font_label))
+                    .color(t.form_dim),
+            );
         });
     });
     sc::footer_note(
@@ -2020,12 +2142,21 @@ impl super::App {
             pending_pick,
         };
         let updates = self.sources.update_settings();
+        let current_version = sparksmith_update::current_version();
+        let offered = self.updater.offered(updates);
         self.settings_window.updates = super::settings_window::UpdatesPage {
             automatic: updates.automatic,
             can_check: self.updater.available(),
             status: self.updater.status_line(updates),
+            current_version: current_version.to_string(),
+            prerelease_channel: crate::updater::is_prerelease_version(current_version),
+            last_checked: crate::updater::relative_last_checked(updates.last_check),
+            available_version: offered.map(sparksmith_update::release::Release::version_text),
+            available_date: offered.and_then(|r| r.published_at.clone()),
+            available_prerelease: offered.is_some_and(|r| r.prerelease),
             changed: false,
             check_now: false,
+            open_updater: false,
         };
         self.settings_window.studio_backdrop = self.scene.viewport.backdrop();
         self.settings_window.studio_preset = self.scene.viewport.studio_preset();
@@ -2084,6 +2215,9 @@ impl super::App {
         }
         if self.settings_window.updates.check_now {
             self.check_updates();
+        }
+        if self.settings_window.updates.open_updater {
+            self.updater.open = true;
         }
         let ai_account_action = self.settings_window.ai.take_account_action();
         if let Some(chosen) = self.settings_window.ai.take_ai_mode_change() {
@@ -3389,6 +3523,137 @@ mod tests {
             }
         }
         theme::set_dark(prev_dark);
+        Ok(())
+    }
+
+    /// Settings › Updates displays current version + channel badge, relative
+    /// "Last checked" timestamp, and the highlighted available-update banner
+    /// with a "Review & update…" CTA that opens the Update window.
+    #[test]
+    fn settings_updates_page_shows_channel_last_checked_and_update_banner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let config = tempfile::tempdir()?;
+        let mut window = SettingsWindow {
+            ai: super::super::settings_ai::AiPage::at(config.path().to_path_buf()),
+            ..SettingsWindow::default()
+        };
+        window.open_section(SettingsSection::Updates);
+        window.updates = UpdatesPage {
+            automatic: true,
+            can_check: true,
+            status: "Last checked 12 minutes ago.".into(),
+            current_version: "0.1.0-beta.2".into(),
+            prerelease_channel: true,
+            last_checked: "12 min ago".into(),
+            available_version: Some("0.1.0-beta.3".into()),
+            available_date: Some("2026-12-13".into()),
+            available_prerelease: true,
+            changed: false,
+            check_now: false,
+            open_updater: false,
+        };
+        let (mut reveal, mut reason) = (RevealSettings::default(), false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let prev_dark = theme::is_dark();
+
+        for dark in [true, false] {
+            theme::set_dark(dark);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let out = crate::test_frame::run(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        window.show(
+                            ui.ctx(),
+                            &registry,
+                            &mut reveal,
+                            &mut reason,
+                            &mut None,
+                            &[],
+                        );
+                    },
+                );
+                texts.clear();
+                fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                    match shape {
+                        egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                        egui::epaint::Shape::Vec(v) => {
+                            for s in v {
+                                collect_text(s, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for clipped in &out.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+            }
+            let joined = texts.join("\n");
+            assert!(
+                joined.contains("0.1.0-beta.2"),
+                "current version missing (dark={dark}): {joined}"
+            );
+            assert!(
+                joined.contains("Pre-release"),
+                "channel badge missing (dark={dark}): {joined}"
+            );
+            assert!(
+                joined.contains("12 min ago"),
+                "relative last checked missing (dark={dark}): {joined}"
+            );
+            assert!(
+                joined.contains("Sparksmith 0.1.0-beta.3 is available"),
+                "available update banner missing (dark={dark}): {joined}"
+            );
+            assert!(
+                joined.contains("Released 2026-12-13"),
+                "release date missing (dark={dark}): {joined}"
+            );
+            assert!(
+                joined.contains("Review & update…"),
+                "CTA button missing (dark={dark}): {joined}"
+            );
+        }
+        theme::set_dark(prev_dark);
+
+        // End-to-end check through App/Ax: clicking "Review & update…" opens the Update window.
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Schematic)?;
+        let release = sparksmith_update::release::Release {
+            tag: "v9.9.9-beta.1".into(),
+            version: sparksmith_update::release::parse_version("9.9.9-beta.1")
+                .ok_or("valid version")?,
+            prerelease: true,
+            name: "Sparksmith v9.9.9-beta.1".into(),
+            notes: "## Highlights\n- Faster routing".into(),
+            published_at: Some("2026-12-13".into()),
+            page: format!("{}/tag/v9.9.9-beta.1", sparksmith_update::RELEASES_PAGE),
+            assets: Vec::new(),
+        };
+        ax.app.updater.release_for_test(release);
+        ax.app.updater.close();
+        ax.app
+            .settings_window
+            .open_section(SettingsSection::Updates);
+        ax.settle();
+        assert!(
+            ax.has(egui::Role::Button, "Review & update…"),
+            "expected Review & update… button in Settings › Updates: {}",
+            ax.dump()
+        );
+        ax.button("Review & update…")?;
+        ax.settle();
+        assert!(
+            ax.app.updater.is_open(),
+            "clicking Review & update… must open the Update window"
+        );
         Ok(())
     }
 }

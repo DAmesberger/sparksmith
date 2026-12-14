@@ -112,6 +112,7 @@ mod tests {
             prerelease: true,
             name: String::new(),
             notes: String::new(),
+            published_at: None,
             page: String::new(),
             assets: Vec::new(),
         }

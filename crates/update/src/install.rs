@@ -319,13 +319,44 @@ impl From<&str> for Error {
     }
 }
 
+/// Sentinel stored in [`Progress::eta_seconds`] when no estimate is available.
+const NO_ETA: u64 = u64::MAX;
+
+/// Minimum window between smoothed transfer-rate samples (milliseconds).
+const RATE_SAMPLE_WINDOW_MS: u64 = 200;
+
 /// A running update's progress, shared with the window.
-#[derive(Default)]
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
     step: AtomicU8,
+    /// Milliseconds elapsed since `Step::Downloading` began.
+    elapsed_ms: AtomicU64,
+    /// Smoothed transfer rate in bytes/sec during `Step::Downloading` (0 = unknown).
+    bytes_per_sec: AtomicU64,
+    /// Estimated remaining seconds during `Step::Downloading` (`NO_ETA` = unknown).
+    eta_seconds: AtomicU64,
+    /// Byte count at the last rate-smoothing sample.
+    last_sample_done: AtomicU64,
+    /// Elapsed milliseconds at the last rate-smoothing sample.
+    last_sample_ms: AtomicU64,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            cancel: AtomicBool::new(false),
+            step: AtomicU8::new(Step::Checking as u8),
+            elapsed_ms: AtomicU64::new(0),
+            bytes_per_sec: AtomicU64::new(0),
+            eta_seconds: AtomicU64::new(NO_ETA),
+            last_sample_done: AtomicU64::new(0),
+            last_sample_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Progress {
@@ -339,8 +370,95 @@ impl Progress {
         }
     }
 
-    fn at(&self, step: Step) -> Result<(), Error> {
+    /// Set the current [`Step`] directly (resets download telemetry when entering
+    /// [`Step::Downloading`]).
+    pub fn set_step(&self, step: Step) {
+        if step == Step::Downloading {
+            self.elapsed_ms.store(0, Ordering::Relaxed);
+            self.bytes_per_sec.store(0, Ordering::Relaxed);
+            self.eta_seconds.store(NO_ETA, Ordering::Relaxed);
+            self.last_sample_done.store(0, Ordering::Relaxed);
+            self.last_sample_ms.store(0, Ordering::Relaxed);
+        }
         self.step.store(step as u8, Ordering::Relaxed);
+    }
+
+    /// Elapsed milliseconds recorded during [`Step::Downloading`].
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::Relaxed)
+    }
+
+    /// Completion fraction in `0.0..=1.0`, or `None` when total size is unknown (`0`).
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return None;
+        }
+        let done = self.done.load(Ordering::Relaxed);
+        Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Smoothed transfer speed in bytes/second, or `None` when unknown / zero.
+    pub fn speed_bytes_per_sec(&self) -> Option<u64> {
+        let bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        (bps > 0).then_some(bps)
+    }
+
+    /// Estimated seconds remaining for the active download, or `None` when total
+    /// size or transfer rate is unknown.
+    pub fn eta_secs(&self) -> Option<u64> {
+        let eta = self.eta_seconds.load(Ordering::Relaxed);
+        if eta != NO_ETA {
+            return Some(eta);
+        }
+        let total = self.total.load(Ordering::Relaxed);
+        let done = self.done.load(Ordering::Relaxed);
+        let bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        compute_eta_secs(done, total, bps)
+    }
+
+    /// Record a download progress sample, updating `done`, optional `total`,
+    /// elapsed duration, smoothed transfer rate, and ETA lock-free.
+    pub fn record_transfer(&self, done: u64, total: Option<u64>, elapsed: Duration) {
+        self.done.store(done, Ordering::Relaxed);
+        if let Some(total) = total {
+            self.total.store(total, Ordering::Relaxed);
+        }
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.elapsed_ms.store(ms, Ordering::Relaxed);
+        let effective_total = self.total.load(Ordering::Relaxed);
+
+        let prev_bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        let prev_ms = self.last_sample_ms.load(Ordering::Relaxed);
+        let prev_done = self.last_sample_done.load(Ordering::Relaxed);
+
+        let bps = if ms == 0 || done == 0 {
+            0
+        } else if prev_bps == 0 {
+            let avg = (u128::from(done).saturating_mul(1000) / u128::from(ms)) as u64;
+            self.last_sample_ms.store(ms, Ordering::Relaxed);
+            self.last_sample_done.store(done, Ordering::Relaxed);
+            avg
+        } else if ms.saturating_sub(prev_ms) >= RATE_SAMPLE_WINDOW_MS && done >= prev_done {
+            let dt = ms - prev_ms;
+            let dd = done - prev_done;
+            let inst = (u128::from(dd).saturating_mul(1000) / u128::from(dt)) as u64;
+            let smoothed = ((u128::from(prev_bps) * 7 + u128::from(inst) * 3) / 10) as u64;
+            self.last_sample_ms.store(ms, Ordering::Relaxed);
+            self.last_sample_done.store(done, Ordering::Relaxed);
+            smoothed
+        } else {
+            prev_bps
+        };
+        self.bytes_per_sec.store(bps, Ordering::Relaxed);
+
+        let eta = compute_eta_secs(done, effective_total, bps);
+        self.eta_seconds
+            .store(eta.unwrap_or(NO_ETA), Ordering::Relaxed);
+    }
+
+    fn at(&self, step: Step) -> Result<(), Error> {
+        self.set_step(step);
         if self.cancelled() {
             Err(Error::Cancelled)
         } else {
@@ -351,6 +469,17 @@ impl Progress {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+}
+
+fn compute_eta_secs(done: u64, total: u64, bytes_per_sec: u64) -> Option<u64> {
+    if total == 0 || bytes_per_sec == 0 {
+        return None;
+    }
+    let remaining = total.saturating_sub(done);
+    if remaining == 0 {
+        return Some(0);
+    }
+    Some(remaining.div_ceil(bytes_per_sec))
 }
 
 /// What the update needs from the host.
@@ -502,11 +631,9 @@ pub(crate) fn run_with(
             .map_err(|e| Stop::Failed(e.to_string()))?;
         let package = staging.join(&name);
         progress.total.store(asset.size, Ordering::Relaxed);
+        let download_started = std::time::Instant::now();
         let report = |done: u64, total: Option<u64>| {
-            progress.done.store(done, Ordering::Relaxed);
-            if let Some(total) = total {
-                progress.total.store(total, Ordering::Relaxed);
-            }
+            progress.record_transfer(done, total, download_started.elapsed());
             !progress.cancelled() && done <= MAX_PACKAGE
         };
         (net.download)(&asset.url, &package, &report)
@@ -1280,3 +1407,69 @@ fn old_things(shape: &Shape) -> Vec<PathBuf> {
 #[cfg(test)]
 #[path = "install_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn default_progress_handles_zero_elapsed_and_unknown_total() {
+        let p = Progress::default();
+        assert_eq!(p.step(), Step::Checking);
+        assert_eq!(p.elapsed_ms(), 0);
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.speed_bytes_per_sec(), None);
+        assert_eq!(p.eta_secs(), None);
+
+        // Zero elapsed time must not divide by zero or report bogus speed/ETA.
+        p.set_step(Step::Downloading);
+        p.record_transfer(4_000_000, Some(20_000_000), Duration::ZERO);
+        assert_eq!(p.fraction(), Some(0.2));
+        assert_eq!(p.speed_bytes_per_sec(), None);
+        assert_eq!(p.eta_secs(), None);
+    }
+
+    #[test]
+    fn download_telemetry_computes_fraction_speed_and_eta() {
+        let p = Progress::default();
+        p.set_step(Step::Downloading);
+        // 10 MB in 2 s => 5 MB/s, 30 MB remaining => 6 s ETA.
+        p.record_transfer(10_000_000, Some(40_000_000), Duration::from_secs(2));
+        assert_eq!(p.elapsed_ms(), 2_000);
+        assert_eq!(p.fraction(), Some(0.25));
+        assert_eq!(p.speed_bytes_per_sec(), Some(5_000_000));
+        assert_eq!(p.eta_secs(), Some(6));
+
+        // 1 s later, 10 MB more (inst = 10 MB/s) => EMA: 0.7 * 5 + 0.3 * 10 = 6.5 MB/s.
+        // Remaining = 20 MB => ceil(20 / 6.5) = 4 s.
+        p.record_transfer(20_000_000, None, Duration::from_secs(3));
+        assert_eq!(p.fraction(), Some(0.5));
+        assert_eq!(p.speed_bytes_per_sec(), Some(6_500_000));
+        assert_eq!(p.eta_secs(), Some(4));
+
+        // Completion reports fraction = 1.0 and ETA = 0 s.
+        p.record_transfer(40_000_000, None, Duration::from_secs(6));
+        assert_eq!(p.fraction(), Some(1.0));
+        assert_eq!(p.eta_secs(), Some(0));
+    }
+
+    #[test]
+    fn unknown_total_reports_speed_but_none_for_fraction_and_eta() {
+        let p = Progress::default();
+        p.set_step(Step::Downloading);
+        p.record_transfer(5_000_000, None, Duration::from_secs(1));
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.speed_bytes_per_sec(), Some(5_000_000));
+        assert_eq!(p.eta_secs(), None);
+    }
+
+    #[test]
+    fn over_total_clamps_fraction_to_one_and_zero_eta() {
+        let p = Progress::default();
+        p.set_step(Step::Downloading);
+        p.record_transfer(12_000_000, Some(10_000_000), Duration::from_secs(2));
+        assert_eq!(p.fraction(), Some(1.0));
+        assert_eq!(p.speed_bytes_per_sec(), Some(6_000_000));
+        assert_eq!(p.eta_secs(), Some(0));
+    }
+}

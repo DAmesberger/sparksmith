@@ -10,7 +10,11 @@
 
 use crate::kit;
 use sparksmith_io::settings::UpdateSettings;
-use sparksmith_ui::ui_kit::{self, Button};
+use sparksmith_ui::chat_cards::{ChipTone, StepState, chip};
+use sparksmith_ui::theme::{self, Tokens};
+use sparksmith_ui::ui_kit::{
+    self, Button, StageSegment, stage_progress_bar_with_states, type_face,
+};
 use sparksmith_update::install::{self, Outcome, Progress, Shape, Step};
 use sparksmith_update::memo::{Memo, unix_now};
 use sparksmith_update::net::{self, FetchError};
@@ -397,34 +401,51 @@ impl Updater {
         let current = sparksmith_update::current_version();
         let name = sparksmith_core::product::NAME;
         let in_place = self.shape().updates_in_place();
-        // Two cards wide: the four choices fit on one row.
+        // Two cards wide: header, changelog, progress rail and actions fit cleanly.
         let closed = ui_kit::Window::new(egui::Id::unique("app-update"), "update", "Updates")
             .cards(2.0)
             .show_body(ctx, |ui| {
+                let t = Tokens::get();
                 if let Some((_, progress)) = &self.job {
-                    let version = self.release.as_ref().map(Release::version_text).unwrap_or_default();
-                    kit::note(ui, &progress_line(name, &version, progress));
+                    let version = self
+                        .release
+                        .as_ref()
+                        .map(Release::version_text)
+                        .unwrap_or_default();
+                    render_install_progress(ui, name, &version, progress);
+                    ui.add_space(t.space_8);
                     kit::actions(ui, |ui| {
                         if ui_kit::button(ui, "Cancel", Button::Enabled(true)).clicked() {
                             progress.cancel.store(true, Ordering::Relaxed);
                         }
                     });
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
                 match &self.installed {
                     Some(Ok(outcome)) => {
-                        kit::note(ui, &format!("{name} {} is installed. Restart to use it.", outcome.version));
+                        render_installed_card(ui, name, outcome);
+                        ui.add_space(t.space_8);
                         kit::actions(ui, |ui| {
                             if ui_kit::button(ui, "Restart now", Button::Primary).clicked() {
                                 pressed = Some("restart");
+                            }
+                            if ui_kit::button(ui, "Later", Button::Enabled(true)).clicked() {
+                                pressed = Some("close");
                             }
                         });
                         return;
                     }
                     Some(Err(error)) => {
                         kit::refusal_wrapped(ui, error);
+                        ui.add_space(t.space_8);
                         kit::actions(ui, |ui| {
+                            if in_place
+                                && self.release.is_some()
+                                && ui_kit::button(ui, "Try again", Button::Primary).clicked()
+                            {
+                                pressed = Some("update");
+                            }
                             if ui_kit::button(ui, "Download", Button::Enabled(true)).clicked() {
                                 pressed = Some("download");
                             }
@@ -441,7 +462,9 @@ impl Updater {
                         ),
                     );
                     kit::actions(ui, |ui| {
-                        if ui_kit::button(ui, "Open the release page", Button::Enabled(true)).clicked() {
+                        if ui_kit::button(ui, "Open the release page", Button::Enabled(true))
+                            .clicked()
+                        {
                             pressed = Some("page");
                         }
                     });
@@ -449,40 +472,69 @@ impl Updater {
                 }
                 match (&self.status, self.release.as_ref()) {
                     (Status::Checking, _) => {
-                        kit::note(ui, "Checking for updates…");
+                        surface_card(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Checking for updates…")
+                                    .font(type_face::semibold(t.font_label))
+                                    .color(t.form_ink),
+                            );
+                            ui.add_space(t.space_6);
+                            render_progress_bar(ui, None);
+                        });
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
                     (Status::Failed(error), _) => {
                         kit::refusal_wrapped(ui, error);
                     }
                     (_, Some(release)) => {
-                        kit::section(ui, "update-release", &format!("{name} {}", release.version_text()), true, None, |ui| {
-                            kit::value_row(ui, "This version", current);
-                            if !release.notes.trim().is_empty() {
-                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                    crate::assistant::markdown(ui, &release.notes);
-                                });
-                            }
-                        });
+                        if render_release_header(ui, name, current, release) {
+                            pressed = Some("github");
+                        }
+                        ui.add_space(t.space_8);
+                        render_changelog_card(ui, release);
+                        ui.add_space(t.space_10);
                         kit::actions(ui, |ui| {
-                            if in_place && ui_kit::button(ui, "Update now", Button::Primary).clicked() {
+                            if in_place
+                                && ui_kit::button(ui, "Update now", Button::Primary).clicked()
+                            {
                                 pressed = Some("update");
                             }
                             if ui_kit::button(ui, "Download", Button::Enabled(true)).clicked() {
                                 pressed = Some("download");
                             }
-                            if ui_kit::button(ui, "Skip this version", Button::Enabled(true)).clicked() {
+                            if ui_kit::button(ui, "Skip this version", Button::Enabled(true))
+                                .clicked()
+                            {
                                 pressed = Some("skip");
                             }
-                            if ui_kit::button(ui, "Remind me later", Button::Enabled(true)).clicked() {
+                            if ui_kit::button(ui, "Remind me later", Button::Enabled(true))
+                                .clicked()
+                            {
                                 pressed = Some("later");
                             }
                         });
                         if !in_place {
-                            kit::note(ui, "This copy can't replace itself: Download gets the package to unpack.");
+                            ui.add_space(t.space_4);
+                            kit::note(
+                                ui,
+                                "This copy can't replace itself: Download gets the package to unpack.",
+                            );
                         }
                     }
                     (Status::UpToDate, None) => {
-                        kit::note(ui, &format!("{name} is up to date ({current})."));
+                        surface_card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                chip(ui, "Up to date", ChipTone::Success);
+                                ui.add_space(t.space_4);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{name} is up to date ({current})."
+                                    ))
+                                    .font(type_face::semibold(t.font_label))
+                                    .color(t.form_ink),
+                                );
+                            });
+                        });
                     }
                     (Status::Idle, None) => {
                         kit::note(ui, "No update was found yet.");
@@ -499,6 +551,14 @@ impl Updater {
                         Some(Err(format!("Open {url} in your browser to download it.")));
                 }
             }
+            Some("github") => {
+                let url = self
+                    .release
+                    .as_ref()
+                    .map(|r| r.page.clone())
+                    .unwrap_or_else(|| sparksmith_update::RELEASES_PAGE.to_string());
+                let _ = crate::online_library::open_in_browser(&url);
+            }
             Some("page") => {
                 let _ = crate::online_library::open_in_browser(sparksmith_update::RELEASES_PAGE);
             }
@@ -510,6 +570,9 @@ impl Updater {
             }
             Some("later") => {
                 memo.remind_later(unix_now());
+                self.open = false;
+            }
+            Some("close") => {
                 self.open = false;
             }
             Some("restart") => action = Some(WindowAction::Restart),
@@ -538,20 +601,459 @@ impl Updater {
     }
 }
 
-/// "Downloading Sparksmith 0.1.0-alpha.3: 12 of 80 MB" and the like.
-fn progress_line(name: &str, version: &str, progress: &Progress) -> String {
-    let mb = |b: u64| b / 1_000_000;
-    match progress.step() {
-        Step::Checking => format!("Checking {name} {version}…"),
-        Step::Downloading => format!(
-            "Downloading {name} {version}: {} of {} MB",
-            mb(progress.done.load(Ordering::Relaxed)),
-            mb(progress.total.load(Ordering::Relaxed)).max(1)
-        ),
-        Step::Verifying => format!("Verifying {name} {version}…"),
-        Step::Unpacking => format!("Unpacking {name} {version}…"),
-        Step::Installing => format!("Installing {name} {version}…"),
+/// Whether `version` is on the pre-release channel (has a SemVer pre-release tag).
+pub(crate) fn is_prerelease_version(version: &str) -> bool {
+    release::parse_version(version).is_some_and(|v| !v.pre.is_empty())
+}
+
+/// Human-readable relative "Last checked" timestamp for Settings › Updates
+/// (`"Just now"`, `"12 min ago"`, `"3 hours ago"`, `"Never"`).
+pub(crate) fn format_last_checked(last_check: f64, now: f64) -> String {
+    if last_check <= 0.0 {
+        return "Never".into();
     }
+    let s = (now - last_check).max(0.0) as u64;
+    match s {
+        0..=59 => "Just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => {
+            let hours = s / 3600;
+            if hours == 1 {
+                "1 hour ago".into()
+            } else {
+                format!("{hours} hours ago")
+            }
+        }
+        _ => {
+            let days = s / 86_400;
+            if days == 1 {
+                "1 day ago".into()
+            } else {
+                format!("{days} days ago")
+            }
+        }
+    }
+}
+
+/// Relative "Last checked" timestamp against current wall clock.
+pub(crate) fn relative_last_checked(last_check: f64) -> String {
+    format_last_checked(last_check, unix_now())
+}
+
+/// Theme-aware surface card fill and border colours matching the Beta 3 chrome.
+fn card_colors(t: &Tokens) -> (egui::Color32, egui::Color32) {
+    if theme::is_dark() {
+        (t.dialog_footer, t.dialog_rule)
+    } else {
+        (t.dialog_body, t.dialog_border)
+    }
+}
+
+/// Subtle bordered card container with generous breathing room.
+fn surface_card<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = Tokens::get();
+    let (fill, border) = card_colors(&t);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(t.radius_lg)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui)
+        })
+        .inner
+}
+
+/// Package size for this platform's asset on `release`, when known (> 0 bytes).
+fn package_size_for_release(release: &Release) -> Option<u64> {
+    install::asset_name(&release.version_text())
+        .and_then(|name| release.asset(&name))
+        .map(|asset| asset.size)
+        .filter(|&size| size > 0)
+}
+
+/// Format a byte count for release metadata (`"42.6 MB"`, `"850 KB"`, `"512 B"`).
+fn format_bytes_mb(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format downloaded/total progress (`"12.4 / 80.0 MB"` or `"12.4 MB downloaded"`).
+fn format_transfer_progress(done: u64, total: u64) -> String {
+    if total > 0 {
+        format!(
+            "{:.1} / {:.1} MB",
+            done as f64 / 1_000_000.0,
+            total as f64 / 1_000_000.0
+        )
+    } else {
+        format!("{:.1} MB downloaded", done as f64 / 1_000_000.0)
+    }
+}
+
+/// Format transfer rate (`"14.2 MB/s"`, `"640 KB/s"`, `"512 B/s"`).
+fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec >= 1_000_000 {
+        format!("{:.1} MB/s", bytes_per_sec as f64 / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000 {
+        format!("{:.0} KB/s", bytes_per_sec as f64 / 1_000.0)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+/// Format remaining ETA (`"~18 s remaining"`, `"~2 min 10 s remaining"`, `"Finishing…"`).
+fn format_eta(secs: u64) -> String {
+    match secs {
+        0 => "Finishing…".into(),
+        1..=59 => format!("~{secs} s remaining"),
+        60..=3599 => {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            if rem == 0 {
+                format!("~{mins} min remaining")
+            } else {
+                format!("~{mins} min {rem} s remaining")
+            }
+        }
+        _ => {
+            let hours = secs / 3600;
+            let mins = (secs % 3600) / 60;
+            if mins == 0 {
+                format!("~{hours} h remaining")
+            } else {
+                format!("~{hours} h {mins} min remaining")
+            }
+        }
+    }
+}
+
+/// Map the active install [`Step`] onto the 4-step visual progress rail
+/// (`Download → Verify → Unpack → Install`).
+fn install_stage_segments(step: Step) -> [StageSegment<'static>; 4] {
+    let active = match step {
+        Step::Checking | Step::Downloading => 0,
+        Step::Verifying => 1,
+        Step::Unpacking => 2,
+        Step::Installing => 3,
+    };
+    let labels = ["Download", "Verify", "Unpack", "Install"];
+    std::array::from_fn(|index| {
+        let state = if index < active {
+            StepState::Done
+        } else if index == active {
+            StepState::Running
+        } else {
+            StepState::Pending
+        };
+        StageSegment {
+            label: labels[index],
+            state,
+        }
+    })
+}
+
+/// Release header card: version badge, Pre-release/Stable chip, Current → New
+/// transition row, release date, package size, and "View on GitHub" link.
+/// Returns `true` if "View on GitHub" was clicked.
+fn render_release_header(ui: &mut egui::Ui, name: &str, current: &str, release: &Release) -> bool {
+    let t = Tokens::get();
+    let version = release.version_text();
+    let mut open_github = false;
+    surface_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            ui.label(
+                egui::RichText::new(name)
+                    .font(type_face::semibold(t.font_heading))
+                    .color(t.form_ink),
+            );
+            chip(ui, &version, ChipTone::Accent);
+            if release.prerelease {
+                chip(ui, "Pre-release", ChipTone::Warning);
+            } else {
+                chip(ui, "Stable", ChipTone::Success);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let link = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("View on GitHub")
+                            .size(t.font_small)
+                            .color(t.form_primary)
+                            .underline(),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if link.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if link.on_hover_text(&release.page).clicked() {
+                    open_github = true;
+                }
+            });
+        });
+
+        ui.add_space(t.space_6);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            ui.label(
+                egui::RichText::new(format!("{current} → {version}"))
+                    .font(type_face::medium(t.font_small))
+                    .color(t.form_ink),
+            );
+            if let Some(date) = release.published_at.as_deref() {
+                ui.label(
+                    egui::RichText::new(format!("· Released {date}"))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+            if let Some(size) = package_size_for_release(release) {
+                ui.label(
+                    egui::RichText::new(format!("· {}", format_bytes_mb(size)))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+        });
+    });
+    open_github
+}
+
+/// Structured Markdown changelog inside a subtle bordered scrollable card, with
+/// a clean fallback when no notes were published.
+fn render_changelog_card(ui: &mut egui::Ui, release: &Release) {
+    let t = Tokens::get();
+    ui.label(
+        egui::RichText::new("Release notes")
+            .font(type_face::semibold(t.font_small))
+            .color(t.form_dim),
+    );
+    ui.add_space(t.space_4);
+    let well_fill = if theme::is_dark() {
+        t.panel
+    } else {
+        t.dialog_body
+    };
+    let border = if theme::is_dark() {
+        t.dialog_rule
+    } else {
+        t.dialog_border
+    };
+    egui::Frame::NONE
+        .fill(well_fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(t.radius_md)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("update-changelog-scroll")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if release.notes.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No release notes were published for this release.",
+                            )
+                            .size(t.font_label)
+                            .color(t.form_dim),
+                        );
+                    } else {
+                        crate::assistant::markdown(ui, &release.notes);
+                    }
+                });
+        });
+}
+
+/// Crisp determinate (or indeterminate pulse) horizontal progress bar.
+fn render_progress_bar(ui: &mut egui::Ui, fraction: Option<f32>) {
+    let t = Tokens::get();
+    let width = ui.available_width().max(60.0);
+    let height = 8.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let radius = 4u8;
+    ui.painter().rect(
+        rect,
+        radius,
+        t.pref_well,
+        egui::Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+    match fraction {
+        Some(frac) => {
+            let clamped = frac.clamp(0.0, 1.0);
+            if clamped > 0.0 {
+                let fill_w = (rect.width() * clamped).max(6.0).min(rect.width());
+                let fill_rect =
+                    egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                ui.painter().rect_filled(fill_rect, radius, t.form_primary);
+            }
+            let pct = (clamped * 100.0).round() as u32;
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{pct}%"))
+            });
+        }
+        None => {
+            // Smooth indeterminate sweeping pulse.
+            let time = ui.input(|i| i.time);
+            let cycle = ((time * 0.75) % 1.0) as f32;
+            let bar_w = (rect.width() * 0.28).max(24.0);
+            let travel = (rect.width() - bar_w).max(0.0);
+            // Smooth ease in/out back-and-forth sweep.
+            let wave = 0.5 - 0.5 * (cycle * std::f32::consts::TAU).cos();
+            let left = rect.left() + travel * wave;
+            let pulse = egui::Rect::from_min_size(
+                egui::pos2(left, rect.top()),
+                egui::vec2(bar_w, rect.height()),
+            );
+            ui.painter().rect_filled(pulse, radius, t.form_primary);
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "In progress")
+            });
+        }
+    }
+}
+
+/// 4-step install progress card: `stage_progress_bar_with_states` rail,
+/// determinate/indeterminate bar, MB progress, percentage, transfer speed, and ETA.
+fn render_install_progress(ui: &mut egui::Ui, name: &str, version: &str, progress: &Progress) {
+    let t = Tokens::get();
+    let step = progress.step();
+    let segments = install_stage_segments(step);
+
+    surface_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            ui.label(
+                egui::RichText::new(format!("Updating {name}"))
+                    .font(type_face::semibold(t.font_heading))
+                    .color(t.form_ink),
+            );
+            if !version.is_empty() {
+                chip(ui, version, ChipTone::Accent);
+            }
+        });
+
+        ui.add_space(t.space_10);
+        let _ = stage_progress_bar_with_states(ui, &segments);
+        ui.add_space(t.space_10);
+
+        let bar_fraction = if step == Step::Downloading {
+            progress.fraction()
+        } else {
+            None
+        };
+        render_progress_bar(ui, bar_fraction);
+        ui.add_space(t.space_6);
+
+        match step {
+            Step::Downloading => {
+                let done = progress.done.load(Ordering::Relaxed);
+                let total = progress.total.load(Ordering::Relaxed);
+                let transfer_text = format_transfer_progress(done, total);
+                let pct_text = bar_fraction.map(|f| format!("{}%", (f * 100.0).round() as u32));
+                let telemetry_right = match (progress.speed_bytes_per_sec(), progress.eta_secs()) {
+                    (Some(bps), Some(eta)) => {
+                        format!("{} · {}", format_speed(bps), format_eta(eta))
+                    }
+                    (Some(bps), None) => format_speed(bps),
+                    (None, Some(eta)) => format_eta(eta),
+                    (None, None) => String::new(),
+                };
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    ui.label(
+                        egui::RichText::new(&transfer_text)
+                            .font(type_face::medium(t.font_small))
+                            .color(t.form_ink),
+                    );
+                    if let Some(pct) = &pct_text {
+                        ui.label(
+                            egui::RichText::new(pct)
+                                .font(type_face::semibold(t.font_small))
+                                .color(t.form_primary),
+                        );
+                    }
+                    if !telemetry_right.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(&telemetry_right)
+                                    .size(t.font_small)
+                                    .color(t.form_dim),
+                            );
+                        });
+                    }
+                });
+            }
+            Step::Checking => {
+                ui.label(
+                    egui::RichText::new(format!("Checking {name} {version}…"))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+            Step::Verifying => {
+                ui.label(
+                    egui::RichText::new(format!("Verifying {name} {version} checksum…"))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+            Step::Unpacking => {
+                ui.label(
+                    egui::RichText::new(format!("Unpacking {name} {version}…"))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+            Step::Installing => {
+                ui.label(
+                    egui::RichText::new(format!("Installing {name} {version}…"))
+                        .size(t.font_small)
+                        .color(t.form_dim),
+                );
+            }
+        }
+    });
+}
+
+/// Ready-to-restart confirmation card shown once in-place installation finishes.
+fn render_installed_card(ui: &mut egui::Ui, name: &str, outcome: &Outcome) {
+    let t = Tokens::get();
+    surface_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            chip(ui, "Ready to restart", ChipTone::Success);
+            chip(ui, &outcome.version, ChipTone::Accent);
+        });
+        ui.add_space(t.space_8);
+        ui.label(
+            egui::RichText::new(format!(
+                "{name} {} is installed. Restart to use it.",
+                outcome.version
+            ))
+            .font(type_face::semibold(t.font_label))
+            .color(t.form_ink),
+        );
+        ui.add_space(t.space_4);
+        ui.label(
+            egui::RichText::new(
+                "Unsaved work will ask to save before Sparksmith closes and relaunches.",
+            )
+            .size(t.font_small)
+            .color(t.form_dim),
+        );
+    });
 }
 
 /// A span of seconds as people say it: "just now", "5 minutes ago".
@@ -583,5 +1085,35 @@ impl Updater {
     pub fn installed_for_test(&mut self, outcome: Outcome) {
         self.installed = Some(Ok(outcome));
         self.open = true;
+    }
+
+    /// Seed an offered release for UI / Settings tests.
+    pub fn release_for_test(&mut self, release: Release) {
+        self.started = true;
+        self.feed = Some(PathBuf::from("/test-feed"));
+        self.release = Some(release);
+        self.open = true;
+    }
+
+    /// Seed an active install job with shared [`Progress`] for UI tests.
+    /// Keep the returned sender alive while rendering frames so `poll_install`
+    /// sees an in-flight job.
+    pub fn install_job_for_test(
+        &mut self,
+        release: Release,
+        progress: Arc<Progress>,
+    ) -> std::sync::mpsc::Sender<InstallResult> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.started = true;
+        self.feed = Some(PathBuf::from("/test-feed"));
+        self.release = Some(release);
+        self.job = Some((rx, progress));
+        self.open = true;
+        tx
+    }
+
+    /// Override the detected installation shape for UI tests.
+    pub fn set_shape_for_test(&mut self, shape: Shape) {
+        self.shape = Some(shape);
     }
 }
