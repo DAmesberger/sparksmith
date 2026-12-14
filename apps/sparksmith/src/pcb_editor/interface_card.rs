@@ -1226,61 +1226,88 @@ impl PcbEditor {
         let mut publish = false;
         let mut update = false;
         let mut link = false;
-        let count = shown.list.datums.len();
+        let user_count = shown
+            .list
+            .datums
+            .iter()
+            .filter(|d| d.source == DatumSource::User)
+            .count();
+        let auto_count = shown
+            .list
+            .datums
+            .iter()
+            .filter(|d| matches!(d.source, DatumSource::Auto { .. }))
+            .count();
+        let only_auto_board = user_count == 0
+            && auto_count > 0
+            && shown.candidates.is_empty()
+            && shown.keys.iter().all(|k| Group::of(k) == Group::Board);
         let linking = self.interface.linking.is_some();
-        kit::section(ui, "pcb-interface", "Interface", true, Some(count), |ui| {
-            kit::row(ui, "Status", |ui| {
-                kit::state_chip(ui, state.level(), &state.words());
-            });
-            kit::row(ui, "Published", |ui| {
-                let summary = match (&design, shown.list.published) {
-                    (Some(d), Some(_)) => file_name(&d.to_string_lossy()),
-                    (_, None) => "Not yet".into(),
-                    (None, Some(_)) => "Save the project to choose a file".into(),
-                };
-                publish = kit::summary_row(ui, &summary, Some("Publish…"));
-            });
-            kit::row(ui, "Linked design", |ui| {
-                match project.assembly_link.as_deref() {
-                    Some(l) => {
-                        let status_tail = if self.interface.reloading.is_some() {
-                            "Reloading…"
-                        } else if self.interface.watch.is_paused() {
-                            "Auto-reload paused"
-                        } else {
-                            shown.assembly_link.words.as_str()
-                        };
-                        let summary = format!("{} · {}", file_name(&l.assembly_hint), status_tail);
-                        update = kit::summary_row(ui, &summary, Some("Update…"));
+        kit::section(
+            ui,
+            "pcb-interface",
+            "Interface",
+            true,
+            (user_count > 0).then_some(user_count),
+            |ui| {
+                kit::row(ui, "Status", |ui| {
+                    kit::state_chip(ui, state.level(), &state.words());
+                });
+                kit::row(ui, "Published", |ui| {
+                    let summary = match (&design, shown.list.published) {
+                        (Some(d), Some(_)) => file_name(&d.to_string_lossy()),
+                        (_, None) => "Not yet".into(),
+                        (None, Some(_)) => "Save the project to choose a file".into(),
+                    };
+                    publish = kit::summary_row(ui, &summary, Some("Publish…"));
+                });
+                kit::row(ui, "Linked design", |ui| {
+                    match project.assembly_link.as_deref() {
+                        Some(l) => {
+                            let status_tail = if self.interface.reloading.is_some() {
+                                "Reloading…"
+                            } else if self.interface.watch.is_paused() {
+                                "Auto-reload paused"
+                            } else {
+                                shown.assembly_link.words.as_str()
+                            };
+                            let summary =
+                                format!("{} · {}", file_name(&l.assembly_hint), status_tail);
+                            update = kit::summary_row(ui, &summary, Some("Update…"));
+                        }
+                        None if linking => {
+                            kit::summary_row(ui, "Reading the linked design…", None);
+                        }
+                        None if shown.list.published.is_none() => {
+                            kit::summary_row(ui, "Publish first to link a design", None);
+                        }
+                        None => link = kit::summary_row(ui, "No linked design", Some("Link…")),
                     }
-                    None if linking => {
-                        kit::summary_row(ui, "Reading the linked design…", None);
-                    }
-                    None if shown.list.published.is_none() => {
-                        kit::summary_row(ui, "Publish first to link a design", None);
-                    }
-                    None => link = kit::summary_row(ui, "No linked design", Some("Link…")),
-                }
-            });
-            if project.assembly_link.is_some() {
-                let mut auto_reload = !self.interface.watch.is_paused();
-                if kit::check_row(ui, "Auto-reload linked design", &mut auto_reload) {
-                    self.interface.watch.set_paused(!auto_reload);
-                }
-            }
-            operation = self.datum_list(ui, project, &shown);
-            kit::section(ui, "pcb-interface-auto", "Automatic", false, None, |ui| {
-                for rule in shown.list.rules {
-                    let mut on = rule.on;
-                    if kit::check_row(ui, rule_words(rule.rule), &mut on) {
-                        operation = Some(Operation::Interface(InterfaceCommand::Auto {
-                            rule: rule.rule,
-                            on,
-                        }));
+                });
+                if project.assembly_link.is_some() {
+                    let mut auto_reload = !self.interface.watch.is_paused();
+                    if kit::check_row(ui, "Auto-reload linked design", &mut auto_reload) {
+                        self.interface.watch.set_paused(!auto_reload);
                     }
                 }
-            });
-        });
+                if only_auto_board {
+                    kit::value_row(ui, "Datums", &format!("{auto_count} automatic"));
+                } else {
+                    operation = self.datum_list(ui, project, &shown);
+                }
+                kit::section(ui, "pcb-interface-auto", "Automatic", false, None, |ui| {
+                    for rule in shown.list.rules {
+                        let mut on = rule.on;
+                        if kit::check_row(ui, rule_words(rule.rule), &mut on) {
+                            operation = Some(Operation::Interface(InterfaceCommand::Auto {
+                                rule: rule.rule,
+                                on,
+                            }));
+                        }
+                    }
+                });
+            },
+        );
         if publish {
             self.open_publish(&ctx, engine);
         }
@@ -1948,4 +1975,52 @@ fn waiting_panel(
         }
         inputs(ui);
     })
+}
+
+#[cfg(test)]
+mod empty_board_interface_tests {
+    use super::*;
+
+    #[test]
+    fn empty_board_shows_automatic_datum_summary_without_noisy_board_group_or_badge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let (engine, _) = crate::file_ui::new_project()?;
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut editor = PcbEditor::default();
+        let out = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                editor.interface_section(ui, &engine);
+            },
+        );
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "INTERFACE"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "7 automatic"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "7"),
+            "Interface badge must not count automatic datums: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "BOARD"),
+            "Redundant single nested BOARD group must be dropped on empty board: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "AUTOMATIC"), "{texts:?}");
+        Ok(())
+    }
 }

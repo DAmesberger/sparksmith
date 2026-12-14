@@ -254,7 +254,7 @@ fn a_field_commits_one_override_and_reset_clears_it() -> TestResult {
     let mut editor = PcbEditor::default();
     let (output, _) = frame(&mut editor, &engine, &ctx, vec![]);
     assert!(texts(&output).iter().any(|t| t == "Test prototype"));
-    assert!(click(&mut editor, &engine, &ctx, "Rules…")?.is_none());
+    assert!(click(&mut editor, &engine, &ctx, "Rules")?.is_none());
     assert_eq!(editor.subject(), Subject::Dialog);
     let (dir, library) = library()?;
     editor.rules = Some(RulesPanel::new(Some(library), None));
@@ -719,7 +719,7 @@ fn the_rule_rows_do_not_overlap_in_the_properties_column() -> TestResult {
     let ctx = context();
     sparksmith_ui::theme::apply(&ctx);
     let mut editor = PcbEditor::default();
-    click(&mut editor, &engine, &ctx, "Rules…")?;
+    click(&mut editor, &engine, &ctx, "Rules")?;
     assert_eq!(editor.subject(), Subject::Dialog);
     let mut output = None;
     for _ in 0..3 {
@@ -974,7 +974,7 @@ fn the_value_fields_show_their_whole_value_in_the_properties_column() -> TestRes
     let ctx = context();
     sparksmith_ui::theme::apply(&ctx);
     let mut editor = PcbEditor::default();
-    click(&mut editor, &engine, &ctx, "Rules…")?;
+    click(&mut editor, &engine, &ctx, "Rules")?;
     let mut output = None;
     for _ in 0..3 {
         let out = crate::test_frame::run(

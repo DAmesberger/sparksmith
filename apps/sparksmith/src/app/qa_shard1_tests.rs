@@ -83,8 +83,8 @@ fn settings_check_now_shows_the_updates_window() -> Fallible {
     ax.app.welcome = Some(ax.app.engine.revision());
     ax.settle();
     assert!(
-        ax.has(Role::Button, "Blank Board"),
-        "the welcome card shows"
+        ax.has(Role::Button, "Blank board"),
+        "the Home start surface shows"
     );
     ax.app.settings_window.toggle();
     ax.settle();
@@ -124,15 +124,12 @@ fn settings_check_now_shows_the_updates_window() -> Fallible {
         "the Updates window is drawn: {}",
         ax.dump()
     );
-    // Nothing is drawn over it: the welcome card waits until it closes.
-    assert!(!ax.has(Role::Button, "Blank Board"), "{}", ax.dump());
+    // Nothing is drawn over it: Home waits until it closes.
+    assert!(!ax.has(Role::Button, "Blank board"), "{}", ax.dump());
     ax.key(Key::Escape);
     ax.settle();
     assert!(!ax.app.updater.is_open());
-    assert!(
-        ax.has(Role::Button, "Blank Board"),
-        "the welcome card comes back"
-    );
+    assert!(ax.has(Role::Button, "Blank board"), "Home comes back");
     Ok(())
 }
 

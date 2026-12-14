@@ -1,47 +1,48 @@
-//! First-launch studio landing screen and bundled example lookup.
+//! Home start screen (`WorkspaceStage::Home`) and bundled example lookup.
 //!
-//! Shown centered over the empty canvas on a plain startup (no file argument,
-//! no crash recovery, no edits yet): clean brand header with truthful online /
-//! offline status, hero AI prompt bar with `Guided` / `Full Auto` mode toggle,
-//! 3 structured visual action cards, recent projects list, and compact footer.
+//! Rendered directly as the full workspace surface when Sparksmith starts
+//! interactively without a CLI file argument or pending `sparksmith://` deep
+//! link. Provides a calm centered hero composer (shared `Guided | Full auto`
+//! control with tooltips, active AI mode label, starter chips), a two-column
+//! `START` / `RECENT` grid with inline crash-recovery rows and async cached
+//! project thumbnails (with a stylized PCB vector graphic fallback).
+use crate::app::project_thumbnails::{self, ProjectThumbnails};
 use crate::assistant::AssistantMode;
-use crate::shell;
-use egui::{Rect, RichText, Stroke, vec2};
+use crate::file_ui::RecoverySummary;
+use crate::recent_projects::{self, RecentItem};
+use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::ui_kit::{self, Button, Container, type_face};
+use sparksmith_ui::ui_kit::file_view::RecentRow;
+use sparksmith_ui::ui_kit::{
+    self, Button, Container, ModeTooltips, mode_segmented_control, type_face,
+};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Relative path from the shipped library's parent folder (`<repo>/`,
 /// `<prefix>/share/sparksmith/`, `<dir>/`, or `Contents/Resources/`).
 const EXAMPLE_REL: &str = "examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith";
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/sparksmith-icon.png");
-const LOGO_SIZE: f32 = 44.0;
+const LOGO_SIZE: f32 = 28.0;
 const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
 const PROMPT_DATA_ID: &str = "sparksmith-welcome-prompt-text";
 const PROMPT_EDIT_ID: &str = "sparksmith-welcome-prompt-edit";
-const FIT_DATA_ID: &str = "sparksmith-welcome-fit";
-/// The most recent projects the card lists.
-const MAX_RECENT: usize = 4;
+const SHOW_ALL_RECENT_ID: &str = "sparksmith-home-show-all-recent";
+/// Default number of recent project cards shown before "Show all".
+const DEFAULT_RECENT_CARDS: usize = 2;
+/// Maximum number of recent project cards shown when expanded.
+const EXPANDED_RECENT_CARDS: usize = 6;
 
-/// The card's body as the last frame laid it out: everything but the
-/// recent list, the list's heading and one row's height.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Fit {
-    fixed: f32,
-    head: f32,
-    row: f32,
-}
-
-/// Starter prompt chips shown beneath the hero prompt bar.
+/// Starter prompt chips shown beneath the hero composer.
 const STARTER_PROMPTS: [(&str, &str); 3] = [
     (
         "ESP32-S3 USB-C sensor node",
         "Design a 4-layer ESP32-S3 USB-C sensor node with 3.3V buck regulator, ESD protection on USB_D+/D-, I2C BME280 header, and mounting holes.",
     ),
     (
-        "USB-C PD 20V supply",
+        "USB-C PD 20 V supply",
         "Design a compact 2-layer USB-C PD 20V/3A sink power supply with buck-boost regulation, TVS protection, current sense, and terminal block output.",
     ),
     (
@@ -84,380 +85,207 @@ pub(crate) fn example_board_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Account & balance state shown in the landing screen header.
+/// Data rendered on the Home surface (all read from cached app state — zero OS
+/// keyring probes or synchronous disk IO during paint).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct AccountState {
-    /// Handle (e.g. `"@alice"`) when connected and signed in; `None` when signed out.
-    pub signed_in_handle: Option<String>,
-    /// Formatted Sparksmith AI credit balance (e.g. `"€18.42"`), when fetched.
-    pub balance_label: Option<String>,
-    /// Recent projects to show in the compact recent list (up to 4).
-    pub recent: Vec<crate::recent_projects::RecentItem>,
+pub(super) struct HomeState {
+    /// Whether the user is currently signed in to Sparksmith Hub.
+    pub signed_in: bool,
+    /// Active AI mode or provider label shown quietly beside `Start building →`
+    /// (e.g. `"EU Hybrid"`, `"EU Sovereign"`, `"Frontier"`, `"Anthropic"`, or
+    /// `"Set up AI…"`). Never hardcoded to a model ID.
+    pub ai_mode_label: String,
+    /// Recent projects, newest first.
+    pub recent: Vec<RecentItem>,
+    /// Unsaved crash-recovery snapshots displayed as the first highlighted row(s)
+    /// of `RECENT`.
+    pub recoveries: Vec<RecoverySummary>,
+    /// Additional older recovery snapshots past the listing cap.
+    pub older_recovery_count: usize,
+    /// True while a file/recovery operation is currently running.
+    pub file_busy: bool,
 }
 
-/// What the user chose on the welcome landing screen.
+/// What the user chose on the Home screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     /// Start `build-board` with an optional pre-filled board description.
-    BuildBoardWithAi {
-        prompt: String,
-    },
+    BuildBoardWithAi { prompt: String },
+    /// Attach a reference file / datasheet and open the assistant workflow.
+    AttachReference { prompt: String },
+    /// Enter `WorkspaceStage::Project` with a fresh blank board.
+    BlankBoard,
+    /// Open the bundled ESP32-S31 example as an untitled copy.
     OpenExample,
+    /// Open the 5-step onboarding guide in Schematic workspace.
     FirstBoardGuide,
+    /// Open a local project file via the file picker.
     OpenProject,
+    /// Open a recent project by path.
     OpenRecent(PathBuf),
-    SignInAccount,
+    /// Restore a pending crash-recovery session from the inline `RECENT` row.
+    RestoreRecovery(usize),
+    /// Discard a pending crash-recovery session from the inline `RECENT` row.
+    DiscardRecovery(usize),
+    /// Discard older crash-recovery sessions beyond the listing cap.
+    DiscardOlderRecoveries,
+    /// Browse Sparksmith Hub projects (or open sign-in if signed out).
     BrowseHub,
+    /// Open Settings › AI to configure or change the AI mode/provider.
     ConnectAi,
+    /// Toggle `Guided | Full auto` on the shared composer.
     SetMode(AssistantMode),
-    Dismiss,
 }
 
-/// Render the centered studio landing screen over `canvas`.
+/// Render the full-area Home start screen inside `ui`.
 pub(super) fn show(
-    ctx: &egui::Context,
-    canvas: Rect,
+    ui: &mut Ui,
     has_example: bool,
-    account: &AccountState,
+    state: &HomeState,
     mode: AssistantMode,
+    thumbnails: &mut ProjectThumbnails,
 ) -> Option<Choice> {
-    if canvas.width() < 320.0 || canvas.height() < 260.0 {
+    let ctx = ui.ctx().clone();
+    let t = Tokens::get();
+    let avail = ui.available_size();
+    if avail.x < 240.0 || avail.y < 180.0 {
         return None;
     }
-    let width = (canvas.width() - 40.0).clamp(320.0, 720.0);
-    let t = Tokens::get();
-    // The card fits its content as the last frame measured it; the recent
-    // list gives up rows before the footer is cut (beta.2 QA S1-02).
-    let fit_id = egui::Id::unique(FIT_DATA_ID);
-    let fit = ctx.data(|d| d.get_temp::<Fit>(fit_id));
-    let room = (canvas.height() - 32.0).max(260.0);
-    let available = account.recent.iter().filter(|item| item.available).count();
-    let (recent_rows, height) = fit_card(fit, room, available.min(MAX_RECENT), card_overhead());
-    let rect = Rect::from_center_size(canvas.center(), vec2(width, height));
-    let mut choice = None;
-    let mut measured = Fit::default();
 
     let prompt_data_id = egui::Id::unique(PROMPT_DATA_ID);
     let mut prompt_text: String = ctx
         .data(|d| d.get_temp::<String>(prompt_data_id))
         .unwrap_or_default();
+    let show_all_id = egui::Id::unique(SHOW_ALL_RECENT_ID);
+    let mut show_all_recent = ctx
+        .data(|d| d.get_temp::<bool>(show_all_id))
+        .unwrap_or(false);
 
-    shell::card(
-        ctx,
-        "welcome-start",
-        rect,
-        None,
-        |_| {},
-        |ui| {
-            let top = ui.min_rect().top();
-            let inner_w = ui.available_width().max(240.0);
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
 
-            // 1. Clean Studio Header: logo + brand on left, truthful status on right.
+    let mut choice = None;
+    let content_w = (avail.x - 2.0 * t.space_24).clamp(240.0, 860.0);
+    let top_pad = ((avail.y - 560.0) * 0.28).clamp(t.space_16, 72.0);
+    let side_pad = ((avail.x - content_w) * 0.5).max(t.space_12);
+
+    egui::ScrollArea::vertical()
+        .id_salt("home-start-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(top_pad);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(t.space_12, t.space_4);
-                if let Some(texture) = logo_texture(ctx) {
-                    ui.add(
-                        egui::Image::new((texture.id(), vec2(LOGO_SIZE, LOGO_SIZE)))
-                            .alt_text("Sparksmith logo"),
-                    );
-                }
+                ui.add_space(side_pad);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = t.space_2;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Sparksmith")
-                                .font(type_face::semibold(t.font_title))
-                                .color(t.text),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Parametric 3D-native PCB design")
-                                .size(t.font_small)
-                                .color(t.text_dim),
-                        )
-                        .truncate(),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(handle) = &account.signed_in_handle {
-                        let status = match &account.balance_label {
-                            Some(bal) => format!("{handle} · Sparksmith AI {bal}"),
-                            None => format!("{handle} · Connected"),
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status)
-                                    .font(type_face::medium(t.font_small))
-                                    .color(t.accent),
-                            )
-                            .truncate(),
-                        );
-                    } else {
-                        if ui_kit::button(ui, "Sign in", Button::Small).clicked() {
-                            choice = Some(Choice::SignInAccount);
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+
+                    // 1. Hero heading: subtle Sparksmith emblem + "What are you building?"
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_10;
+                        if let Some(texture) = logo_texture(&ctx) {
+                            ui.add(
+                                egui::Image::new((texture.id(), vec2(LOGO_SIZE, LOGO_SIZE)))
+                                    .alt_text("Sparksmith logo"),
+                            );
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Works 100% offline")
-                                    .size(t.font_small)
-                                    .color(t.text_dim),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            });
-
-            ui.add_space(t.space_12);
-
-            // 2. Hero Direct Prompt Bar + Guided / Full Auto mode selector + Starter Chips.
-            let hero_frame = egui::Frame::NONE
-                .fill(t.input_fill())
-                .stroke(Stroke::new(1.0, t.border))
-                .corner_radius(t.radius_md)
-                .inner_margin(egui::Margin::same(t.space_10 as i8));
-            Container::show_backing(ui, hero_frame, |ui| {
-                let hero_w = (ui.available_width()).max(200.0);
-                ui.set_width(hero_w);
-                ui.set_max_width(hero_w);
-                ui.spacing_mut().item_spacing.y = t.space_8;
-
-                let edit_id = egui::Id::unique(PROMPT_EDIT_ID);
-                let edit = egui::TextEdit::singleline(&mut prompt_text)
-                    .id(edit_id)
-                    .hint_text("Describe the board you want to design…")
-                    .desired_width(ui.available_width())
-                    .char_limit(1024);
-                let resp = ui.add(edit);
-                let enter_pressed = resp.lost_focus()
-                    && ui.input(|i| {
-                        i.events.iter().any(|ev| {
-                            matches!(
-                                ev,
-                                egui::Event::Key {
-                                    key: egui::Key::Enter,
-                                    pressed: true,
-                                    modifiers,
-                                    ..
-                                } if !modifiers.any()
-                            )
-                        })
-                    });
-
-                if enter_pressed {
-                    choice = Some(Choice::BuildBoardWithAi {
-                        prompt: prompt_text.trim().to_owned(),
-                    });
-                }
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = t.space_6;
-                    for option in AssistantMode::ALL {
-                        let active = mode == option;
-                        let style = if active {
-                            Button::SmallSelected
-                        } else {
-                            Button::Small
-                        };
-                        if ui_kit::button(ui, option.label(), style).clicked() && !active {
-                            choice = Some(Choice::SetMode(option));
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::button(ui, "Start building →", Button::Primary)
-                            .on_hover_text(
-                                "Open the 6-stage AI board workflow: requirements, schematic, floorplan, placement, SparkRoute, and fab",
-                            )
-                            .clicked()
-                        {
-                            choice = Some(Choice::BuildBoardWithAi {
-                                prompt: prompt_text.trim().to_owned(),
-                            });
-                        }
-                    });
-                });
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(t.space_6, t.space_4);
-                    for (chip_label, full_prompt) in STARTER_PROMPTS {
-                        if ui_kit::button(ui, chip_label, Button::Small).clicked() {
-                            prompt_text = full_prompt.to_owned();
-                            choice = Some(Choice::BuildBoardWithAi {
-                                prompt: full_prompt.to_owned(),
-                            });
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(t.space_12);
-
-            // 3. Clean 3-Column Visual Action Cards (Blank Board, ESP32-S31 Example, Open & Hub).
-            let gap = t.space_8;
-            let cols = if inner_w >= 520.0 { 3usize } else { 1usize };
-            let card_w = if cols == 3 {
-                ((inner_w - gap * 2.0) / 3.0).floor().max(120.0)
-            } else {
-                inner_w
-            };
-            let card_h = 92.0;
-
-            let draw_cards = |ui: &mut egui::Ui, choice: &mut Option<Choice>| {
-                if action_surface_card(
-                    ui,
-                    card_w,
-                    card_h,
-                    "Blank Board",
-                    "Start an empty schematic & PCB",
-                    true,
-                )
-                .clicked()
-                {
-                    *choice = Some(Choice::Dismiss);
-                }
-
-                if action_surface_card(
-                    ui,
-                    card_w,
-                    card_h,
-                    "ESP32-S31 Example",
-                    "4-layer USB-C board · Floorplan & 3D ready",
-                    has_example,
-                )
-                .clicked()
-                    && has_example
-                {
-                    *choice = Some(Choice::OpenExample);
-                }
-
-                // Card 3: Open & Hub (with crisp compact actions inside a matching surface card).
-                let frame = egui::Frame::NONE
-                    .fill(t.panel_header)
-                    .stroke(Stroke::new(1.0, t.border))
-                    .corner_radius(t.radius_md)
-                    .inner_margin(egui::Margin::same(t.space_8 as i8));
-                Container::show_backing(ui, frame, |ui| {
-                    let inner = (card_w - 2.0 * t.space_8 - 2.0).max(80.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner);
-                        ui.set_max_width(inner);
-                        ui.set_min_height((card_h - 2.0 * t.space_8 - 2.0).max(40.0));
-                        ui.spacing_mut().item_spacing.y = t.space_4;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Open & Hub")
-                                    .font(type_face::semibold(t.font_label))
+                                RichText::new("What are you building?")
+                                    .font(type_face::semibold((t.font_title * 1.45).round()))
                                     .color(t.text),
                             )
                             .truncate(),
                         );
+                    });
+
+                    ui.add_space(t.space_16);
+
+                    // 2. Shared multi-line composer card
+                    render_composer(
+                        ui,
+                        content_w,
+                        &mut prompt_text,
+                        mode,
+                        &state.ai_mode_label,
+                        &mut choice,
+                    );
+
+                    ui.add_space(t.space_12);
+
+                    // 3. Quick starter prompt chips ("Try  [ESP32-S3...] [USB-C PD...] [RP2040...]")
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(t.space_8, t.space_6);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Local project, Hub, or 5-step guide")
-                                    .size(t.font_small)
-                                    .color(t.text_dim),
+                                RichText::new("Try").size(t.font_small).color(t.text_dim),
                             )
-                            .wrap(),
+                            .selectable(false),
                         );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
-                            if ui_kit::button(ui, "Open…", Button::Small).clicked() {
-                                *choice = Some(Choice::OpenProject);
+                        for (chip_label, full_prompt) in STARTER_PROMPTS {
+                            if starter_chip(ui, chip_label).clicked() {
+                                prompt_text = full_prompt.to_owned();
+                                choice = Some(Choice::BuildBoardWithAi {
+                                    prompt: full_prompt.to_owned(),
+                                });
                             }
-                            if account.signed_in_handle.is_some()
-                                && ui_kit::button(ui, "Browse Hub…", Button::Small).clicked()
-                            {
-                                *choice = Some(Choice::BrowseHub);
-                            }
-                            if ui_kit::button(ui, "5-step guide", Button::Small).clicked() {
-                                *choice = Some(Choice::FirstBoardGuide);
-                            }
-                        });
+                        }
                     });
-                });
-            };
 
-            if cols == 3 {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    draw_cards(ui, &mut choice);
-                });
-            } else {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = gap;
-                    draw_cards(ui, &mut choice);
-                });
-            }
+                    ui.add_space(t.space_24 + t.space_4);
 
-            // 4. Compact Recent Projects list (when any recent projects exist).
-            let recent_visible: Vec<&crate::recent_projects::RecentItem> = account
-                .recent
-                .iter()
-                .filter(|item| item.available)
-                .take(recent_rows)
-                .collect();
-            let before_recent = ui.cursor().top();
-            if !recent_visible.is_empty() {
-                ui.add_space(t.space_10);
-                ui.add(egui::Label::new(
-                    RichText::new("Recent projects")
-                        .font(type_face::semibold(t.font_small))
-                        .color(t.text_dim),
-                ));
-                ui.add_space(t.space_4);
-                let head_end = ui.cursor().top();
-                measured.head = head_end - before_recent;
-                for item in &recent_visible {
-                    let row = recent_row(ui, &item.label, &item.path);
-                    if row.clicked() {
-                        choice = Some(Choice::OpenRecent(item.path.clone()));
+                    // 4. Two-column lower section: START (left) + RECENT (right)
+                    let gap = t.space_24;
+                    let two_col = content_w >= 640.0;
+                    if two_col {
+                        let start_w = 248.0_f32.min(content_w * 0.34);
+                        let recent_w = (content_w - start_w - gap).max(260.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(start_w);
+                                ui.set_max_width(start_w);
+                                render_start_column(ui, has_example, &mut choice);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(recent_w);
+                                ui.set_max_width(recent_w);
+                                render_recent_column(
+                                    ui,
+                                    recent_w,
+                                    state,
+                                    now_ms,
+                                    &mut show_all_recent,
+                                    thumbnails,
+                                    &mut choice,
+                                );
+                            });
+                        });
+                    } else {
+                        render_start_column(ui, has_example, &mut choice);
+                        ui.add_space(t.space_16);
+                        render_recent_column(
+                            ui,
+                            content_w,
+                            state,
+                            now_ms,
+                            &mut show_all_recent,
+                            thumbnails,
+                            &mut choice,
+                        );
                     }
-                }
-                measured.row = (ui.cursor().top() - head_end) / recent_visible.len() as f32;
-            }
-            let recent_h = ui.cursor().top() - before_recent;
 
-            // 5. Subtle footer shortcuts + AI provider link.
-            ui.add_space(t.space_10);
-            let palette_key = if cfg!(target_os = "macos") {
-                "⌘P"
-            } else {
-                "Ctrl+P"
-            };
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{palette_key} Commands  ·  F1 Help"))
-                            .size(t.font_small)
-                            .color(t.text_dim),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_kit::button(ui, "AI Provider…", Button::Ghost).clicked() {
-                        choice = Some(Choice::ConnectAi);
-                    }
+                    ui.add_space(t.space_24);
                 });
             });
-            measured.fixed = ui.min_rect().bottom() - top - recent_h;
-        },
-    );
-    if measured.fixed > 0.0 {
-        if measured.row <= 0.0 {
-            measured.head = fit.map_or(0.0, |f| f.head);
-            measured.row = fit.map_or(0.0, |f| f.row);
-        }
-        if fit != Some(measured) {
-            ctx.request_repaint();
-        }
-        ctx.data_mut(|d| d.insert_temp(fit_id, measured));
-    }
+        });
 
-    if matches!(choice, Some(Choice::BuildBoardWithAi { .. })) {
+    ctx.data_mut(|d| d.insert_temp(show_all_id, show_all_recent));
+    if matches!(
+        choice,
+        Some(Choice::BuildBoardWithAi { .. } | Choice::AttachReference { .. })
+    ) {
         ctx.data_mut(|d| d.remove_temp::<String>(prompt_data_id));
     } else {
         ctx.data_mut(|d| d.insert_temp(prompt_data_id, prompt_text));
@@ -466,64 +294,410 @@ pub(super) fn show(
     choice
 }
 
-/// The card's own height around its body: the frame's margins and the
-/// scroll area's reserve in [`shell::card`] (it keeps room for a header).
-fn card_overhead() -> f32 {
-    let t = Tokens::get();
-    8.0 + t.form_header_height + t.space_8 + t.space_16 + t.space_4 + t.space_8 + t.space_4
-}
-
-/// How many recent rows show and how tall the card is: every row while the
-/// card fits in `room`, else as many as fit with the footer still shown. A
-/// card not measured yet takes the most rows and the most room.
-fn fit_card(fit: Option<Fit>, room: f32, recent: usize, overhead: f32) -> (usize, f32) {
-    let Some(fit) = fit else {
-        return (recent, room);
-    };
-    let total = |rows: usize| {
-        let list = if rows == 0 {
-            0.0
-        } else {
-            fit.head + fit.row * rows as f32
-        };
-        fit.fixed + list + overhead
-    };
-    let rows = (0..=recent)
-        .rev()
-        .find(|rows| total(*rows) <= room)
-        .unwrap_or(0);
-    (rows, total(rows).clamp(260.0_f32.min(room), room))
-}
-
-/// Bordered clickable visual action card with title + concise 1-line subtitle.
-fn action_surface_card(
-    ui: &mut egui::Ui,
+fn render_composer(
+    ui: &mut Ui,
     width: f32,
-    height: f32,
-    title: &str,
-    subtitle: &str,
-    enabled: bool,
+    prompt_text: &mut String,
+    mode: AssistantMode,
+    ai_mode_label: &str,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    let frame = egui::Frame::NONE
+        .fill(t.panel)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(t.radius_lg)
+        .inner_margin(egui::Margin::symmetric(t.space_14 as i8, t.space_12 as i8));
+
+    Container::show_backing(ui, frame, |ui| {
+        let inner_w = (width - 2.0 * t.space_14 - 2.0).max(180.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.spacing_mut().item_spacing.y = t.space_10;
+
+        let edit_id = egui::Id::unique(PROMPT_EDIT_ID);
+        let submit_hotkey = ui.input(|i| {
+            i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.shift && (!modifiers.any() || modifiers.command || modifiers.ctrl)
+                )
+            })
+        });
+        let had_focus = ui.memory(|m| m.has_focus(edit_id));
+
+        let edit = egui::TextEdit::multiline(prompt_text)
+            .id(edit_id)
+            .frame(egui::Frame::NONE)
+            .desired_rows(3)
+            .desired_width(inner_w)
+            .hint_text("Describe the board: function, connectors, power, layers, size…")
+            .char_limit(4000);
+        let resp = ui.add(edit);
+
+        if had_focus && submit_hotkey && !prompt_text.trim().is_empty() {
+            *choice = Some(Choice::BuildBoardWithAi {
+                prompt: prompt_text.trim().to_owned(),
+            });
+        }
+        let _ = resp;
+
+        // Bottom control bar inside the composer card.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_8;
+
+            // Attach reference file button.
+            if attach_icon_button(ui).clicked() {
+                *choice = Some(Choice::AttachReference {
+                    prompt: prompt_text.trim().to_owned(),
+                });
+            }
+
+            // Shared Guided | Full auto segmented control with hover tooltips.
+            let mut guided = mode == AssistantMode::Guided;
+            if mode_segmented_control(ui, &mut guided, ModeTooltips::default()).changed() {
+                *choice = Some(Choice::SetMode(if guided {
+                    AssistantMode::Guided
+                } else {
+                    AssistantMode::FullAuto
+                }));
+            }
+
+            let mode_hint = if guided {
+                "Stops for your review after each stage"
+            } else {
+                "Runs all stages without pausing for review"
+            };
+            if inner_w >= 580.0 {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(mode_hint)
+                            .size(t.font_small)
+                            .color(t.text_dim),
+                    )
+                    .selectable(false)
+                    .truncate(),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_10;
+                if ui_kit::button(ui, "Start building →", Button::Primary)
+                    .on_hover_text(
+                        "Open the 6-stage AI board workflow: requirements, schematic, floorplan, placement, SparkRoute, and fab",
+                    )
+                    .clicked()
+                {
+                    *choice = Some(Choice::BuildBoardWithAi {
+                        prompt: prompt_text.trim().to_owned(),
+                    });
+                }
+
+                if !ai_mode_label.is_empty() {
+                    let mode_link = quiet_link_button(ui, ai_mode_label)
+                        .on_hover_text("Change AI mode or provider in Settings › AI");
+                    if mode_link.clicked() {
+                        *choice = Some(Choice::ConnectAi);
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn render_start_column(ui: &mut Ui, has_example: bool, choice: &mut Option<Choice>) {
+    let t = Tokens::get();
+    section_caption(ui, "START");
+    ui.add_space(t.space_8);
+    ui.spacing_mut().item_spacing.y = t.space_4;
+
+    let new_key = if cfg!(target_os = "macos") {
+        "⌘N"
+    } else {
+        "Ctrl+N"
+    };
+    let open_key = if cfg!(target_os = "macos") {
+        "⌘O"
+    } else {
+        "Ctrl+O"
+    };
+
+    if start_action_row(ui, "add", "Blank board", Some(new_key), true).clicked() {
+        *choice = Some(Choice::BlankBoard);
+    }
+    if start_action_row(ui, "open", "Open project…", Some(open_key), true).clicked() {
+        *choice = Some(Choice::OpenProject);
+    }
+    if start_action_row(ui, "library", "Browse Hub…", None, true).clicked() {
+        *choice = Some(Choice::BrowseHub);
+    }
+    if start_action_row(ui, "help", "First board in 5 steps", None, true).clicked() {
+        *choice = Some(Choice::FirstBoardGuide);
+    }
+    if start_action_row(
+        ui,
+        "component",
+        "Open the ESP32-S31 example",
+        None,
+        has_example,
+    )
+    .clicked()
+        && has_example
+    {
+        *choice = Some(Choice::OpenExample);
+    }
+}
+
+fn render_recent_column(
+    ui: &mut Ui,
+    width: f32,
+    state: &HomeState,
+    now_ms: u64,
+    show_all: &mut bool,
+    thumbnails: &mut ProjectThumbnails,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    let available: Vec<&RecentItem> = state.recent.iter().filter(|item| item.available).collect();
+    let has_more = available.len() > DEFAULT_RECENT_CARDS;
+
+    ui.horizontal(|ui| {
+        section_caption(ui, "RECENT");
+        if has_more {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if *show_all { "Show fewer" } else { "Show all" };
+                if quiet_accent_link(ui, label).clicked() {
+                    *show_all = !*show_all;
+                }
+            });
+        }
+    });
+    ui.add_space(t.space_8);
+
+    // 1. Highlighted Crash Recovery row(s) FIRST when an unsaved recovery snapshot exists.
+    if !state.recoveries.is_empty() {
+        for recovery in state.recoveries.iter().take(3) {
+            render_recovery_row(ui, width, recovery, state.file_busy, choice);
+            ui.add_space(t.space_8);
+        }
+        if state.older_recovery_count > 0 {
+            ui.horizontal(|ui| {
+                let n = state.older_recovery_count;
+                let noun = if n == 1 { "session" } else { "sessions" };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{n} older unsaved {noun} not listed"))
+                            .size(t.font_small)
+                            .color(t.text_dim),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !state.file_busy && quiet_link_button(ui, "Discard older").clicked() {
+                        *choice = Some(Choice::DiscardOlderRecoveries);
+                    }
+                });
+            });
+            ui.add_space(t.space_8);
+        }
+    }
+
+    // 2. Recent project cards grid + "Open another project…" dashed card.
+    let limit = if *show_all {
+        EXPANDED_RECENT_CARDS
+    } else {
+        DEFAULT_RECENT_CARDS
+    };
+    let visible: Vec<&RecentItem> = available.into_iter().take(limit).collect();
+
+    let gap = t.space_12;
+    let cols = if width >= 460.0 {
+        3usize.min(visible.len() + 1).max(2)
+    } else if width >= 300.0 {
+        2usize
+    } else {
+        1usize
+    };
+    let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(140.0);
+
+    let total_cards = visible.len() + 1; // +1 for "Open another project…"
+    let mut index = 0usize;
+    while index < total_cards {
+        let row_end = (index + cols).min(total_cards);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for slot in index..row_end {
+                if let Some(item) = visible.get(slot) {
+                    let age = recent_projects::relative_age(item.modified_unix_ms, now_ms);
+                    let thumb = thumbnails.texture_for(ui.ctx(), &item.path, item.mtime_ns);
+                    if recent_project_card(ui, card_w, item, &age, thumb, slot).clicked() {
+                        *choice = Some(Choice::OpenRecent(item.path.clone()));
+                    }
+                } else if open_another_project_card(ui, card_w).clicked() {
+                    *choice = Some(Choice::OpenProject);
+                }
+            }
+        });
+        index = row_end;
+        if index < total_cards {
+            ui.add_space(gap);
+        }
+    }
+}
+
+fn render_recovery_row(
+    ui: &mut Ui,
+    width: f32,
+    recovery: &RecoverySummary,
+    busy: bool,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    let frame = egui::Frame::NONE
+        .fill(t.panel_header)
+        .stroke(Stroke::new(1.0, t.warning))
+        .corner_radius(t.radius_md)
+        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
+
+    Container::show_backing(ui, frame, |ui| {
+        let inner_w = (width - 2.0 * t.space_12 - 2.0).max(160.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, "status_warning", 1.0);
+
+            let title = if recovery.project_name.is_empty()
+                || recovery.project_name.eq_ignore_ascii_case("Untitled")
+            {
+                "Unsaved session".to_owned()
+            } else {
+                format!("Unsaved session · {}", recovery.project_name)
+            };
+            let detail = if recovery.error.is_some() {
+                format!("{} · Unreadable snapshot", recovery.age)
+            } else {
+                let parts = if recovery.instances == 1 {
+                    "1 instance".to_owned()
+                } else {
+                    format!("{} instances", recovery.instances)
+                };
+                format!("{} · {parts}", recovery.age)
+            };
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = t.space_2;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(type_face::semibold(t.font_label))
+                            .color(t.text),
+                    )
+                    .truncate(),
+                );
+                let detail_lbl = ui.add(
+                    egui::Label::new(RichText::new(detail).size(t.font_small).color(t.text_dim))
+                        .truncate(),
+                );
+                if let Some(err) = &recovery.error {
+                    detail_lbl.on_hover_text(err);
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui_kit::button(ui, "Discard", Button::Small).clicked() {
+                        *choice = Some(Choice::DiscardRecovery(recovery.index));
+                    }
+                    let can_restore = recovery.error.is_none();
+                    ui.add_enabled_ui(can_restore, |ui| {
+                        if ui_kit::button(ui, "Restore", Button::Primary).clicked() {
+                            *choice = Some(Choice::RestoreRecovery(recovery.index));
+                        }
+                    });
+                });
+            });
+        });
+    });
+}
+
+fn recent_project_card(
+    ui: &mut Ui,
+    width: f32,
+    item: &RecentItem,
+    age: &str,
+    thumbnail: Option<(egui::TextureId, egui::Vec2)>,
+    seed: usize,
 ) -> egui::Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(width, height),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let fill = if !enabled {
-        t.panel
-    } else if response.hovered() || response.has_focus() {
-        t.hover
+    if thumbnail.is_some() {
+        let mut resp = None;
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            let row = RecentRow {
+                title: &item.title,
+                path: &item.folder,
+                when: age,
+                workspace: "",
+                thumbnail,
+                thumbnail_failed: false,
+            };
+            resp = Some(row.show(ui));
+        });
+        if let Some(response) = resp {
+            return response;
+        }
+    }
+
+    // Matching card layout with stylized dark-green PCB vector graphic when no
+    // cached PNG thumbnail exists on disk yet.
+    let thumb_h = t.file_sample_image_height;
+    let pad_x = t.space_10;
+    let pad_y = t.space_8;
+    let title_font = type_face::semibold(t.font_label);
+    let sub_font = egui::FontId::proportional(t.font_small);
+    let title_h = ui
+        .painter()
+        .layout_no_wrap(item.title.clone(), title_font.clone(), t.form_ink)
+        .size()
+        .y;
+    let meta = if age.is_empty() {
+        item.folder.clone()
     } else {
-        t.panel_header
+        format!("{} · {age}", item.folder)
     };
-    let border = if enabled && (response.hovered() || response.has_focus()) {
+    let meta_h = if meta.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(meta.clone(), sub_font.clone(), t.form_dim)
+            .size()
+            .y
+            + t.space_2
+    };
+    let total_h = thumb_h + 2.0 * pad_y + title_h + meta_h;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
+    let hovered = response.hovered();
+    let border = if hovered || response.has_focus() {
         t.form_primary
     } else {
-        t.border
+        t.file_border
+    };
+    let fill = if hovered {
+        t.panel_header
+    } else {
+        t.file_surface
     };
     ui.painter().rect(
         rect,
@@ -533,96 +707,367 @@ fn action_surface_card(
         egui::StrokeKind::Inside,
     );
 
-    let inner = rect.shrink(t.space_10);
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
+    let thumb_rect = Rect::from_min_size(rect.min, vec2(width, thumb_h));
+    let top_corners = CornerRadius {
+        nw: t.radius_md,
+        ne: t.radius_md,
+        sw: 0,
+        se: 0,
+    };
+    project_thumbnails::paint_pcb_placeholder(ui.painter(), thumb_rect, top_corners, seed);
+    ui.painter().line_segment(
+        [
+            pos2(rect.left() + 1.0, thumb_rect.bottom()),
+            pos2(rect.right() - 1.0, thumb_rect.bottom()),
+        ],
+        Stroke::new(1.0, t.border),
     );
-    child.spacing_mut().item_spacing.y = t.space_4;
-    let title_ink = if enabled { t.text } else { t.text_dim };
-    child.add(
-        egui::Label::new(
-            RichText::new(title)
-                .font(type_face::semibold(t.font_label))
-                .color(title_ink),
-        )
-        .selectable(false)
-        .truncate(),
+
+    let text_left = rect.left() + pad_x;
+    let text_w = (width - 2.0 * pad_x).max(1.0);
+    let title_rect = Rect::from_min_size(
+        pos2(text_left, thumb_rect.bottom() + pad_y),
+        vec2(text_w, title_h),
     );
-    child.add(
-        egui::Label::new(RichText::new(subtitle).size(t.font_small).color(t.text_dim))
-            .selectable(false)
-            .wrap(),
+    let title_galley = crate::kit::text::one_line(ui, &item.title, title_font, t.form_ink, text_w);
+    ui.painter()
+        .galley(title_rect.min, title_galley, t.form_ink);
+    if !meta.is_empty() {
+        let meta_top = title_rect.bottom() + t.space_2;
+        let meta_galley = crate::kit::text::one_line(ui, &meta, sub_font, t.form_dim, text_w);
+        ui.painter()
+            .galley(pos2(text_left, meta_top), meta_galley, t.form_dim);
+    }
+
+    let accessible = item.title.clone();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(item.path.display().to_string())
+}
+
+fn open_another_project_card(ui: &mut Ui, width: f32) -> egui::Response {
+    let t = Tokens::get();
+    let title_font = type_face::semibold(t.font_label);
+    let sub_font = egui::FontId::proportional(t.font_small);
+    let title_h = ui
+        .painter()
+        .layout_no_wrap("Sample".to_owned(), title_font, t.form_ink)
+        .size()
+        .y;
+    let meta_h = ui
+        .painter()
+        .layout_no_wrap("Sample".to_owned(), sub_font.clone(), t.form_dim)
+        .size()
+        .y
+        + t.space_2;
+    let total_h = t.file_sample_image_height + 2.0 * t.space_8 + title_h + meta_h;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
+    let hovered = response.hovered();
+    let border = if hovered || response.has_focus() {
+        t.form_primary
+    } else {
+        t.border
+    };
+    let fill = if hovered {
+        t.panel_header
+    } else {
+        t.viewport_bottom
+    };
+    ui.painter().rect(
+        rect,
+        t.radius_md,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
+
+    let center = rect.center();
+    let icon_rect = Rect::from_center_size(pos2(center.x, center.y - 12.0), vec2(18.0, 18.0));
+    let ink = if hovered { t.text } else { t.text_dim };
+    sparksmith_ui::icons::paint_icon(
+        ui.painter(),
+        icon_rect,
+        "open",
+        if hovered { 1.0 } else { 0.7 },
+    );
+
+    let label = "Open another project…";
+    let galley = crate::kit::text::one_line(
+        ui,
+        label,
+        sub_font,
+        ink,
+        (width - 2.0 * t.space_10).max(40.0),
+    );
+    ui.painter().galley(
+        pos2(center.x - galley.size().x * 0.5, center.y + 6.0),
+        galley,
+        ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     response
 }
 
-fn recent_row(ui: &mut egui::Ui, label: &str, path: &std::path::Path) -> egui::Response {
+fn section_caption(ui: &mut Ui, label: &str) {
     let t = Tokens::get();
-    let width = ui.available_width().max(120.0);
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
-    }
-    let inner = rect.shrink2(vec2(t.space_8, 0.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.add(
+    ui.add(
         egui::Label::new(
             RichText::new(label)
-                .font(type_face::medium(t.font_small))
-                .color(t.text),
+                .font(type_face::semibold(t.font_small))
+                .color(t.text_dim),
         )
-        .selectable(false)
-        .truncate(),
+        .selectable(false),
     );
-    if let Some(parent) = path.parent() {
-        let dir = parent.display().to_string();
-        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(dir).size(t.font_small).color(t.text_dim))
-                    .selectable(false)
-                    .truncate(),
-            );
-        });
+}
+
+fn start_action_row(
+    ui: &mut Ui,
+    icon: &str,
+    title: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+) -> egui::Response {
+    let t = Tokens::get();
+    let width = ui.available_width().max(120.0);
+    let height = (t.control_height + t.space_6).max(32.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    if hovered {
+        ui.painter().rect(
+            rect,
+            t.radius_md,
+            t.panel_header,
+            Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
     }
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + t.space_10 + 7.5, rect.center().y),
+        vec2(15.0, 15.0),
+    );
+    let icon_opacity = if !enabled {
+        0.35
+    } else if hovered {
+        1.0
+    } else {
+        0.75
+    };
+    sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, icon, icon_opacity);
+
+    let mut text_right = rect.right() - t.space_10;
+    if let Some(key) = shortcut {
+        let key_galley = ui.painter().layout_no_wrap(
+            key.to_owned(),
+            egui::FontId::proportional(t.font_small),
+            t.text_dim,
+        );
+        let key_pos = pos2(
+            text_right - key_galley.size().x,
+            rect.center().y - key_galley.size().y * 0.5,
+        );
+        text_right = key_pos.x - t.space_8;
+        ui.painter().galley(key_pos, key_galley, t.text_dim);
+    }
+
+    let text_left = icon_rect.right() + t.space_10;
+    let text_ink = if enabled { t.text } else { t.text_dim };
+    let title_galley = crate::kit::text::one_line(
+        ui,
+        title,
+        type_face::medium(t.font_label),
+        text_ink,
+        (text_right - text_left).max(20.0),
+    );
+    ui.painter().galley(
+        pos2(text_left, rect.center().y - title_galley.size().y * 0.5),
+        title_galley,
+        text_ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn starter_chip(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_small);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.text);
+    let size = vec2(galley.size().x + t.space_16 + t.space_4, t.control_height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered { t.panel_header } else { t.panel };
+    let border = if hovered { t.form_primary } else { t.border };
+    ui.painter().rect(
+        rect,
+        t.radius_xl,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if hovered { t.text } else { t.text_dim };
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, ink);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn attach_icon_button(ui: &mut Ui) -> egui::Response {
+    let t = Tokens::get();
+    let size = vec2(t.control_height, t.control_height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered {
+        t.panel_header
+    } else {
+        t.input_fill()
+    };
+    let border = if hovered { t.form_primary } else { t.border };
+    ui.painter().rect(
+        rect,
+        t.control_radius,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    sparksmith_ui::icons::paint_icon(
+        ui.painter(),
+        rect.shrink(6.0),
+        "open",
+        if hovered { 1.0 } else { 0.75 },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Attach file"));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text("Attach a schematic, PDF datasheet, or reference file")
+}
+
+fn quiet_link_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_small);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, t.text_dim);
+    let size = vec2(galley.size().x + t.space_10, t.control_height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    if hovered {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let ink = if hovered { t.text } else { t.text_dim };
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn quiet_accent_link(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let font = type_face::medium(t.font_small);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, t.form_primary);
+    let size = vec2(galley.size().x + t.space_6, t.font_small + t.space_6);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    if hovered {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, t.form_primary);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::WorkspaceStage;
     use crate::app::ax_harness::{Ax, Fallible};
     use crate::file_ui;
     use crate::shell::Workspace;
     use egui::accesskit::Role;
 
     #[test]
-    fn welcome_card_opens_bundled_example_as_untitled_copy() -> Fallible {
+    fn home_hides_browser_properties_issues_and_blank_board_enters_project() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.enter_home();
+        ax.settle();
+
+        assert_eq!(ax.app.stage, WorkspaceStage::Home);
+        assert!(ax.find(Role::Label, "What are you building?").is_ok());
+        assert!(ax.find(Role::Button, "Blank board").is_ok());
+        assert!(ax.find(Role::Button, "Start building →").is_ok());
+        // No empty Browser, Board card, Issues bar, or PCB ribbon clutter while in Home.
+        assert!(
+            !ax.texts.iter().any(|t| t == "Browser"),
+            "Home must not render Browser: {:?}",
+            ax.texts
+        );
+        assert!(
+            !ax.texts.iter().any(|t| t == "60 × 40 mm"),
+            "Home must not render empty Board card: {:?}",
+            ax.texts
+        );
+        assert!(
+            !ax.texts.iter().any(|t| t == "Issues"),
+            "Home must not render Issues bar: {:?}",
+            ax.texts
+        );
+        assert!(
+            !ax.texts.iter().any(|t| t == "claude-opus-5-5"),
+            "Home must never show hardcoded model label"
+        );
+
+        ax.click(Role::Button, "Blank board")?;
+        ax.settle();
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
+        assert!(ax.find(Role::Button, "Blank board").is_err());
+        assert!(
+            ax.texts.iter().any(|t| t == "Browser"),
+            "Project stage restores Browser"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn home_opens_bundled_example_as_untitled_copy() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         assert!(
             example_board_path().is_some(),
             "bundled ESP32-S31 example should be found alongside the shipped library"
         );
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.enter_home();
         ax.settle();
-        assert!(ax.find(Role::Button, "ESP32-S31 Example").is_ok());
-        ax.click(Role::Button, "ESP32-S31 Example")?;
+        assert!(ax.find(Role::Button, "Open the ESP32-S31 example").is_ok());
+        ax.click(Role::Button, "Open the ESP32-S31 example")?;
         ax.until("the example board loaded", |ax| {
             ax.app.engine.project().instances.len() >= 10
         })?;
-        assert!(
-            ax.app.welcome.is_none(),
-            "welcome card dismisses after opening example"
-        );
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
         assert!(
             ax.app.files.path().is_none(),
             "example opens as an untitled copy so saving prompts Save As"
@@ -631,47 +1076,35 @@ mod tests {
     }
 
     #[test]
-    fn welcome_card_build_board_opens_assistant_with_workflow_card() -> Fallible {
+    fn home_build_board_enters_project_and_opens_assistant() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.enter_home();
         ax.settle();
         assert!(ax.find(Role::Button, "Start building →").is_ok());
         ax.click(Role::Button, "Start building →")?;
         ax.settle();
-        assert!(ax.app.welcome.is_none());
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
         assert!(ax.app.assistant.open);
         assert!(!ax.app.assistant.folded);
         Ok(())
     }
 
     #[test]
-    fn welcome_card_first_board_guide_switches_to_schematic_and_opens_help() -> Fallible {
+    fn home_first_board_guide_switches_to_schematic_and_opens_help() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.enter_home();
         ax.settle();
-        ax.click(Role::Button, "5-step guide")?;
-        assert!(ax.app.welcome.is_none());
+        ax.click(Role::Button, "First board in 5 steps")?;
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
         assert_eq!(ax.app.workspace, Workspace::Schematic);
         assert!(ax.app.help.open);
         Ok(())
     }
 
     #[test]
-    fn welcome_card_dismisses_to_empty_board() -> Fallible {
-        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
-        ax.app.welcome = Some(ax.app.engine.revision());
-        ax.settle();
-        ax.click(Role::Button, "Blank Board")?;
-        assert!(ax.app.welcome.is_none());
-        assert!(ax.find(Role::Button, "Blank Board").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn welcome_logo_decodes_with_transparent_corners_and_renders() -> Fallible {
+    fn home_logo_decodes_with_transparent_corners_and_renders() -> Fallible {
         let Some(image) = decoded_logo() else {
             return Err("welcome logo PNG failed to decode".into());
         };
@@ -691,152 +1124,174 @@ mod tests {
 
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.enter_home();
         ax.settle();
         assert!(
             ax.find(Role::Image, "Sparksmith logo").is_ok(),
-            "welcome card should render the Sparksmith logo image"
+            "Home should render the Sparksmith logo image"
         );
         assert!(
-            ax.all(Role::Label, "Sparksmith").len() >= 2,
-            "welcome card should render the Sparksmith heading alongside the app bar"
-        );
-        assert!(
-            ax.find(Role::Label, "Parametric 3D-native PCB design")
-                .is_ok(),
-            "welcome card should show the Parametric 3D-native PCB design subtitle"
+            ax.find(Role::Label, "What are you building?").is_ok(),
+            "Home should render the hero heading"
         );
         Ok(())
     }
 
     #[test]
-    fn welcome_card_signed_out_shows_offline_status_and_sign_in() -> Fallible {
+    fn home_app_bar_shows_account_chip_when_signed_in_or_sign_in_when_signed_out() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
         ax.app.project_sync.set_test_signed_in_handle(None);
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.enter_home();
         ax.settle();
 
-        assert!(
-            ax.find(Role::Label, "Works 100% offline").is_ok(),
-            "signed-out landing screen should show Works 100% offline"
+        // Top app bar shows Sign in; Home card itself does not duplicate Sign in.
+        let sign_in_buttons = ax.all(Role::Button, "Sign in");
+        assert_eq!(
+            sign_in_buttons.len(),
+            1,
+            "Sign in should appear once in the top app bar"
         );
-        let welcome_sign_in = ax
-            .all(Role::Button, "Sign in")
-            .into_iter()
-            .find(|node| node.rect.top() > 50.0)
-            .map(|node| node.center());
-        let Some(pos) = welcome_sign_in else {
-            return Err("signed-out landing screen should offer Sign in".into());
-        };
         assert!(
-            ax.find(Role::Button, "Browse Hub…").is_err(),
-            "Browse Hub should only show when signed in"
+            sign_in_buttons[0].rect.top() < 50.0,
+            "Sign in chip must live in the top app bar"
         );
 
-        ax.click_at(pos);
-        assert!(ax.app.welcome.is_none());
-        assert!(
-            ax.app.project_sync.is_open(),
-            "clicking Sign in should open the sign-in flow"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn welcome_card_signed_in_shows_handle_without_offline_contradiction() -> Fallible {
-        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
         ax.app
             .project_sync
             .set_test_signed_in_handle(Some("@alice".into()));
-        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.app.assistant.account_ai = Some(sparksmith_assist::model::account::AccountAi {
+            balance_neur: 17_000_000_000,
+            available_neur: 17_000_000_000,
+            allowed: true,
+            ..Default::default()
+        });
         ax.settle();
-
         assert!(
-            ax.find(Role::Label, "Works 100% offline").is_err(),
-            "signed-in landing screen must not contradict handle status with offline badge"
+            ax.find_prefix(Role::Button, "@alice · €17.00").is_ok(),
+            "Signed-in top-bar chip should show @handle · balance: {}",
+            ax.dump()
         );
-        assert!(
-            ax.find_prefix(Role::Label, "@alice ·").is_ok(),
-            "signed-in landing screen should show @alice status badge"
-        );
-        assert!(
-            ax.find(Role::Button, "Browse Hub…").is_ok(),
-            "signed-in landing screen should offer Browse Hub…"
-        );
-        assert!(
-            ax.find(Role::Button, "Sign in").is_err(),
-            "signed-in landing screen should not show Sign in button"
-        );
+        assert!(ax.find(Role::Button, "Sign in").is_err());
 
         ax.click(Role::Button, "Browse Hub…")?;
-        assert!(ax.app.welcome.is_none());
         assert!(ax.app.project_sync.is_open());
         assert!(ax.app.project_sync.is_browsing_hub());
         Ok(())
     }
-    /// Beta.2 QA S1-02: with Recent populated, the footer and its "AI
-    /// Provider…" button stay inside the card; on a short canvas the recent
-    /// list shows fewer rows instead of pushing the footer out of view.
+
     #[test]
-    fn welcome_footer_stays_inside_the_card_with_recent_projects() -> Fallible {
+    fn home_recent_cards_never_duplicate_folder_and_render_dark_and_light() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        let recent: Vec<crate::recent_projects::RecentItem> = (0..6)
-            .map(|i| crate::recent_projects::RecentItem {
-                path: PathBuf::from(format!("/tmp/qa-recent/board-{i}.sparksmith")),
-                label: format!("board-{i} · /tmp/qa-recent"),
-                available: true,
-            })
-            .collect();
-        let account = AccountState {
-            recent,
-            ..AccountState::default()
-        };
-        for canvas_h in [596.0_f32, 520.0, 900.0] {
-            let ctx = egui::Context::default();
-            ctx.enable_accesskit();
-            let canvas = Rect::from_min_size(egui::pos2(300.0, 160.0), vec2(900.0, canvas_h));
-            let mut last = None;
-            for _ in 0..4 {
-                let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1100.0))),
-                    ..Default::default()
-                };
-                last = Some(crate::test_frame::run(&ctx, input, |ui| {
-                    show(ui.ctx(), canvas, true, &account, AssistantMode::Guided);
-                }));
-            }
-            let update = last
-                .and_then(|out| out.platform_output.accesskit_update)
-                .ok_or("no accessibility tree")?;
-            let nodes = crate::app::ax_harness::nodes(&update);
-            let button = nodes
-                .iter()
-                .find(|n| n.role == Role::Button && n.name == "AI Provider…")
-                .ok_or("no AI Provider… button")?;
-            let card = ctx
-                .memory(|m| m.area_rect(egui::Id::unique("welcome-start")))
-                .ok_or("no welcome card")?;
-            assert!(
-                button.rect.bottom() <= card.bottom() - 4.0,
-                "canvas {canvas_h}: AI Provider… {:?} is cut by the card {card:?}",
-                button.rect
-            );
-            assert!(
-                card.bottom() <= canvas.bottom(),
-                "canvas {canvas_h}: card {card:?}"
-            );
-            let rows = nodes
-                .iter()
-                .filter(|n| n.role == Role::Button && n.name.starts_with("board-"))
-                .count();
-            if canvas_h >= 900.0 {
-                assert_eq!(rows, MAX_RECENT, "a tall canvas lists every recent row");
-            } else {
-                assert!(rows >= 1, "canvas {canvas_h}: some recent rows still show");
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("V4px-MAIN.sparksmith");
+        std::fs::write(&board_path, "{}")?;
+
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+            ax.theme = Some(theme);
+            ax.app.sources.remember_project(&board_path);
+            ax.app.enter_home();
+            ax.settle();
+
+            assert!(ax.find(Role::Button, "V4px-MAIN").is_ok());
+            let dir_str = dir.path().display().to_string();
+            for text in &ax.texts {
+                let occurrences = text.matches(&dir_str).count();
+                assert!(
+                    occurrences <= 1,
+                    "folder path must not be printed twice in {text:?}"
+                );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_file_launch_bypasses_home_and_records_recent_projects() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let example = example_board_path().ok_or("missing bundled ESP32-S31 example")?;
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        // Simulate CLI file argument launch: starts directly in Project, requests OpenPath.
+        ax.app.enter_project();
+        ax.app
+            .files
+            .request(crate::open_documents::action(example.clone()));
+        ax.until("example opened and recorded in recent projects", |ax| {
+            ax.app.files.path() == Some(example.as_path())
+                && ax.app.sources.recent_projects().contains(&example)
+        })?;
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
+        assert!(ax.find(Role::Label, "What are you building?").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn home_shows_crash_recovery_inline_and_supports_restore_and_discard() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let mut unsaved_engine = sparksmith_core::Engine::demo()?;
+        let rev = unsaved_engine.revision();
+        unsaved_engine.apply(
+            rev,
+            sparksmith_core::Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Recovered Sensor".to_owned(),
+                },
+            ),
+        )?;
+        let file = sparksmith_core::format::EditorFile::from_document(unsaved_engine.document());
+        sparksmith_io::recovery::RecoveryStore::new(dir.path())?.write(&file, None)?;
+
+        // 1. Discard path: recovery row renders inline on Home without a blocking modal.
+        let mut ax = Ax::in_dir(
+            dir,
+            file_ui::new_project()?.0,
+            Workspace::Pcb,
+            crate::library_sources::LibrarySources::new(None),
+        )?;
+        ax.app.enter_home();
+        ax.until("inline recovery row appears on Home", |ax| {
+            !ax.app.files.recovery_summaries().is_empty()
+        })?;
+        ax.settle();
+        assert!(
+            ax.find(Role::Label, "What are you building?").is_ok(),
+            "Home stays visible behind inline recovery row"
+        );
+        assert!(
+            ax.texts.iter().any(|t| t.contains("Recovered Sensor")),
+            "inline recovery row shows project name: {:?}",
+            ax.texts
+        );
+        assert!(
+            ax.find(Role::Button, "Restore").is_ok() && ax.find(Role::Button, "Discard").is_ok()
+        );
+        ax.click(Role::Button, "Discard")?;
+        ax.until("recovery discarded", |ax| {
+            ax.app.files.recovery_summaries().is_empty()
+        })?;
+        assert_eq!(ax.app.stage, WorkspaceStage::Home);
+
+        // 2. Restore path: clicking Restore opens the recovered document in Project stage.
+        let dir2 = tempfile::tempdir()?;
+        sparksmith_io::recovery::RecoveryStore::new(dir2.path())?.write(&file, None)?;
+        let mut ax2 = Ax::in_dir(
+            dir2,
+            file_ui::new_project()?.0,
+            Workspace::Pcb,
+            crate::library_sources::LibrarySources::new(None),
+        )?;
+        ax2.app.enter_home();
+        ax2.until("inline recovery row appears", |ax| {
+            !ax.app.files.recovery_summaries().is_empty()
+        })?;
+        ax2.settle();
+        ax2.click(Role::Button, "Restore")?;
+        ax2.until("recovered project adopted", |ax| {
+            ax.app.engine.project().name == "Recovered Sensor"
+        })?;
+        assert_eq!(ax2.app.stage, WorkspaceStage::Project);
         Ok(())
     }
 }

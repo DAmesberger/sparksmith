@@ -180,20 +180,21 @@ impl App {
                     );
                     ui.add_space(t.space_8);
                     self.file_menu(ui);
+                    let in_home = self.in_home();
                     let save = self.with_shortcut("Save project", AppCommand::Save);
-                    let button = bar_icon(ui, "save", &save, !self.files.busy());
+                    let button = bar_icon(ui, "save", &save, !in_home && !self.files.busy());
                     reveal::register(&ctx, Target::App(AppCommand::Save), button.rect);
                     if button.clicked() {
                         self.files.request(Action::Save);
                     }
                     let undo = self.with_shortcut("Undo", AppCommand::Undo);
-                    let button = bar_icon(ui, "undo", &undo, self.engine.can_undo());
+                    let button = bar_icon(ui, "undo", &undo, !in_home && self.engine.can_undo());
                     reveal::register(&ctx, Target::App(AppCommand::Undo), button.rect);
                     if button.clicked() {
                         self.history(false);
                     }
                     let redo = self.with_shortcut("Redo", AppCommand::Redo);
-                    let button = bar_icon(ui, "redo", &redo, self.engine.can_redo());
+                    let button = bar_icon(ui, "redo", &redo, !in_home && self.engine.can_redo());
                     reveal::register(&ctx, Target::App(AppCommand::Redo), button.rect);
                     if button.clicked() {
                         self.history(true);
@@ -206,7 +207,7 @@ impl App {
                         },
                         AppCommand::ToggleBrowser,
                     );
-                    let button = bar_icon(ui, "list", &browser, true);
+                    let button = bar_icon(ui, "list", &browser, !in_home);
                     reveal::register(&ctx, Target::App(AppCommand::ToggleBrowser), button.rect);
                     if button.clicked() {
                         self.toggle_browser();
@@ -251,7 +252,7 @@ impl App {
                                 None,
                             );
                         }
-                        self.hub_status_chip(ui);
+                        self.account_status_chip(ui);
                         self.collab_presence_bar(ui);
                         self.update_pill(ui);
                         self.live_indicator(ui);
@@ -271,7 +272,9 @@ impl App {
                             }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            self.document_tab(ui);
+                            if !in_home {
+                                self.document_tab(ui);
+                            }
                             let drag_w = ui.available_width().max(0.0);
                             if drag_w > 4.0 {
                                 let (_, drag) = ui.allocate_exact_size(
@@ -286,6 +289,59 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Quiet, consistent Account/Credit chip in the top app bar right cluster
+    /// (`@handle · €17.00` when balance is cached, `@handle` when signed in
+    /// without cached balance, or `Sign in`).
+    ///
+    /// Reads ONLY cached in-memory state on `App` — never invokes OS keyring
+    /// probes during paint.
+    fn account_status_chip(&mut self, ui: &mut egui::Ui) {
+        let Some(handle) = self.signed_in_handle() else {
+            self.hub_status_chip(ui);
+            return;
+        };
+        let Some(balance) = self
+            .assistant
+            .account_ai
+            .as_ref()
+            .map(|ai| sparksmith_assist::model::account::format_eur(ai.available_neur))
+        else {
+            self.hub_status_chip(ui);
+            return;
+        };
+        let label = format!("{handle} · {balance}");
+        let t = Tokens::get();
+        let galley = ui.painter().layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(t.font_small),
+            t.app_bar_text,
+        );
+        let size = vec2(galley.size().x + t.space_16, t.control_height);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let bg = if response.hovered() || response.has_focus() {
+            t.app_bar_hover
+        } else {
+            t.app_bar_tab_active
+        };
+        ui.painter().rect(
+            rect.shrink2(vec2(0.0, 2.0)),
+            t.radius_sm,
+            bg,
+            egui::Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        if response
+            .on_hover_text("Sparksmith Hub, Account & AI credit balance")
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.open_project_sync(&ctx);
+        }
     }
 
     /// The open document as an application-bar tab, with the unsaved dot.
@@ -355,9 +411,16 @@ impl App {
                 chosen = chosen.or(menu_bar::show_rows(ui, &tail));
             });
         if let Some(path) = open {
+            if self.in_home() {
+                self.files.keep_recoveries_for_later();
+                self.enter_project();
+            }
             self.open_recent(path);
         }
         if let Some(id) = chosen {
+            if self.in_home() && id.starts_with("file.") {
+                self.files.keep_recoveries_for_later();
+            }
             self.run_command(&ctx, id);
         }
     }
@@ -387,6 +450,11 @@ impl App {
             .central()
             .frame(egui::Frame::NONE.fill(t.viewport_bottom))
             .show(ui, |ui| {
+                if self.in_home() {
+                    self.browser_visible = false;
+                    self.home_surface(ui);
+                    return;
+                }
                 let mut layout = layout(ui.max_rect(), self.browser, self.browser_width);
                 self.browser_visible = layout.browser.is_some();
                 // The cross-highlight slot starts empty each frame.
@@ -447,95 +515,6 @@ impl App {
                             blocks.show_larger(ui, engine);
                         },
                     );
-                } else if self.welcome == Some(self.engine.revision())
-                    && !self.files.prompting()
-                    && !self.files.busy()
-                    && !self.palette.is_open()
-                    && !self.settings_window.is_open()
-                    && !self.project_sync.is_open()
-                    && !self.firmware_export.is_open()
-                    && !self.hub_part_publish.is_open()
-                    && !self.window_over_canvas()
-                {
-                    let has_example = super::welcome::example_board_path().is_some();
-                    let balance_label = self.assistant.account_ai.as_ref().map(|ai| {
-                        sparksmith_assist::model::account::format_eur(ai.available_neur)
-                    });
-                    let account = super::welcome::AccountState {
-                        signed_in_handle: self.signed_in_handle(),
-                        balance_label,
-                        recent: self.recent_items(),
-                    };
-                    let mode = self.assistant.conversation.mode;
-                    if let Some(choice) =
-                        super::welcome::show(&ctx, layout.canvas, has_example, &account, mode)
-                    {
-                        if let super::welcome::Choice::SetMode(next_mode) = choice {
-                            self.assistant.conversation.mode = next_mode;
-                        } else {
-                            self.welcome = None;
-                            match choice {
-                                super::welcome::Choice::BuildBoardWithAi { prompt } => {
-                                    self.assistant.open = true;
-                                    self.assistant.folded = false;
-                                    let mut inputs = serde_json::Map::new();
-                                    if !prompt.is_empty() {
-                                        inputs.insert(
-                                            "brief".to_owned(),
-                                            serde_json::Value::String(prompt),
-                                        );
-                                    }
-                                    if let Err(why) =
-                                        self.workflow_cards.offer("build-board", inputs, "")
-                                    {
-                                        self.messages.push(
-                                            crate::kit::severity::Level::Error,
-                                            &why,
-                                            self.now,
-                                        );
-                                    }
-                                    if self.signed_in_handle().is_none()
-                                        && self.assistant.model.is_none()
-                                        && !matches!(
-                                            self.assistant.conversation.state,
-                                            crate::assistant::State::NotSetUp(_)
-                                        )
-                                    {
-                                        self.assistant.conversation.state =
-                                            crate::assistant::State::NotSetUp(
-                                                "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
-                                                    .to_owned(),
-                                            );
-                                    }
-                                }
-                                super::welcome::Choice::OpenExample => self.open_example_board(),
-                                super::welcome::Choice::FirstBoardGuide => {
-                                    self.window().show_workspace(Workspace::Schematic);
-                                    self.help.open_topic("guide/first-board");
-                                }
-                                super::welcome::Choice::OpenProject => {
-                                    self.files.request(crate::file_ui::Action::Open);
-                                }
-                                super::welcome::Choice::OpenRecent(path) => {
-                                    self.files.request(crate::file_ui::Action::OpenPath(path));
-                                }
-                                super::welcome::Choice::SignInAccount => {
-                                    self.open_sign_in_flow();
-                                }
-                                super::welcome::Choice::BrowseHub => {
-                                    self.open_hub_browser(&ctx);
-                                }
-                                super::welcome::Choice::ConnectAi => {
-                                    self.settings_window.ai.focus_connection();
-                                    if !self.settings_window.is_open() {
-                                        self.settings_window.toggle();
-                                    }
-                                }
-                                super::welcome::Choice::SetMode(_)
-                                | super::welcome::Choice::Dismiss => {}
-                            }
-                        }
-                    }
                 }
                 if let Some(rect) = layout.browser {
                     let summary = if self.workspace == Workspace::Part {
@@ -608,6 +587,117 @@ impl App {
                 }
                 self.column(&ctx, layout.inspector);
             });
+    }
+
+    /// Full-area Home start screen (`WorkspaceStage::Home`): renders only the
+    /// centered Home surface with inline crash recovery and cached project
+    /// thumbnails — no Browser, empty 60×40 canvas, Properties card, or Issues.
+    fn home_surface(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let area = ui.max_rect();
+        if self.window_over_canvas()
+            || self.palette.is_open()
+            || self.settings_window.is_open()
+            || self.project_sync.is_open()
+            || self.firmware_export.is_open()
+            || self.hub_part_publish.is_open()
+            || self.files.has_blocking_prompt()
+        {
+            self.toasts_above_navigation(ui, area);
+            return;
+        }
+        let has_example = super::welcome::example_board_path().is_some();
+        let home_state = super::welcome::HomeState {
+            signed_in: self.signed_in_handle().is_some(),
+            ai_mode_label: self.home_ai_mode_label(),
+            recent: self.recent_items(),
+            recoveries: self.files.recovery_summaries(),
+            older_recovery_count: self.files.older_recovery_count(),
+            file_busy: self.files.busy(),
+        };
+        let mode = self.assistant.conversation.mode;
+        if let Some(choice) =
+            super::welcome::show(ui, has_example, &home_state, mode, &mut self.thumbnails)
+        {
+            match choice {
+                super::welcome::Choice::SetMode(next_mode) => {
+                    self.assistant.conversation.mode = next_mode;
+                }
+                super::welcome::Choice::RestoreRecovery(index) => {
+                    self.files.restore_recovery(index);
+                }
+                super::welcome::Choice::DiscardRecovery(index) => {
+                    self.files.discard_recovery(index);
+                }
+                super::welcome::Choice::DiscardOlderRecoveries => {
+                    self.files.discard_older_recoveries();
+                }
+                super::welcome::Choice::ConnectAi => {
+                    self.settings_window.ai.focus_connection();
+                    if !self.settings_window.is_open() {
+                        self.settings_window.toggle();
+                    }
+                }
+                super::welcome::Choice::BrowseHub => {
+                    if self.signed_in_handle().is_some() {
+                        self.open_hub_browser(&ctx);
+                    } else {
+                        self.open_sign_in_flow();
+                    }
+                }
+                super::welcome::Choice::BlankBoard => {
+                    self.files.keep_recoveries_for_later();
+                    self.enter_project();
+                }
+                super::welcome::Choice::BuildBoardWithAi { prompt }
+                | super::welcome::Choice::AttachReference { prompt } => {
+                    self.files.keep_recoveries_for_later();
+                    self.enter_project();
+                    self.assistant.open = true;
+                    self.assistant.folded = false;
+                    let mut inputs = serde_json::Map::new();
+                    if !prompt.is_empty() {
+                        inputs.insert("brief".to_owned(), serde_json::Value::String(prompt));
+                    }
+                    if let Err(why) = self.workflow_cards.offer("build-board", inputs, "") {
+                        self.messages
+                            .push(crate::kit::severity::Level::Error, &why, self.now);
+                    }
+                    if self.signed_in_handle().is_none()
+                        && self.assistant.model.is_none()
+                        && !matches!(
+                            self.assistant.conversation.state,
+                            crate::assistant::State::NotSetUp(_)
+                        )
+                    {
+                        self.assistant.conversation.state = crate::assistant::State::NotSetUp(
+                            "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
+                                .to_owned(),
+                        );
+                    }
+                }
+                super::welcome::Choice::OpenExample => {
+                    self.files.keep_recoveries_for_later();
+                    self.enter_project();
+                    self.open_example_board();
+                }
+                super::welcome::Choice::FirstBoardGuide => {
+                    self.files.keep_recoveries_for_later();
+                    self.enter_project();
+                    self.window().show_workspace(Workspace::Schematic);
+                    self.help.open_topic("guide/first-board");
+                }
+                super::welcome::Choice::OpenProject => {
+                    self.files.keep_recoveries_for_later();
+                    self.files.request(crate::file_ui::Action::Open);
+                }
+                super::welcome::Choice::OpenRecent(path) => {
+                    self.files.keep_recoveries_for_later();
+                    self.open_recent(path);
+                }
+            }
+        }
+        self.toasts_above_navigation(ui, area);
     }
 
     /// The Parts and Vias band under the PCB canvas; its top edge drags
