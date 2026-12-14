@@ -897,7 +897,7 @@ impl ProjectList {
     }
 }
 
-/// How `GET /v1/projects` orders public showcase projects (1.7).
+/// How `GET /v1/projects` orders public showcase projects (1.7, extended 1.14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectSort {
@@ -906,6 +906,8 @@ pub enum ProjectSort {
     Updated,
     /// Most remixed first (`remixes`).
     Remixes,
+    /// Curated featured examples first (`featured`: `featured_rank ASC, updated_at DESC`, 1.14).
+    Featured,
 }
 
 impl ProjectSort {
@@ -913,6 +915,7 @@ impl ProjectSort {
         match self {
             Self::Updated => "updated",
             Self::Remixes => "remixes",
+            Self::Featured => "featured",
         }
     }
 
@@ -920,22 +923,38 @@ impl ProjectSort {
         match word {
             "updated" => Some(Self::Updated),
             "remixes" => Some(Self::Remixes),
+            "featured" => Some(Self::Featured),
             _ => None,
         }
     }
 }
 
-/// Query parameters for `GET /v1/projects` (1.7).
+/// Query parameters for `GET /v1/projects` (1.7, extended 1.14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PublicProjectsQuery {
     pub page: Page,
     pub sort: ProjectSort,
+    /// Restrict results to curated featured example projects (`?featured=true`, 1.14).
+    pub featured: bool,
 }
 
-/// One public project in the Hub showcase (`GET /v1/projects`, 1.7).
+impl PublicProjectsQuery {
+    /// Convenience query for Desktop Home & Open Example: featured public
+    /// examples in curated rank order (`?featured=true&sort=featured`).
+    pub fn featured_examples(limit: u64) -> Self {
+        Self {
+            page: Page { limit, offset: 0 },
+            sort: ProjectSort::Featured,
+            featured: true,
+        }
+    }
+}
+
+/// One public project in the Hub showcase (`GET /v1/projects`, 1.7, extended 1.14).
 /// Clients derive its top render preview URL from [`ShareFile::Top`]
-/// (`Route::ShareFile(project, ShareFile::Top)`) rather than carrying absolute
-/// URLs on the wire.
+/// (`Route::ShareFile(project, ShareFile::Top)`) and 1-click download URL from
+/// [`ShareFile::Project`] (`Route::ShareFile(project, ShareFile::Project)`)
+/// rather than carrying absolute URLs on the wire.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublicProjectRow {
     pub project: ProjectRef,
@@ -955,12 +974,32 @@ pub struct PublicProjectRow {
     /// Original project if this is a remix of a public project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remix_of: Option<RemixOf>,
+    /// Whether this public project is curated as a featured example (1.14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub featured: bool,
+    /// Optional curated ordering rank for featured examples (`featured_rank ASC`, 1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured_order: Option<u32>,
+    /// Short human-readable summary for showcase / example cards (1.14).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional copper layer count badge (1..=64, 1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<u8>,
+    /// Optional placed part count badge (1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_count: Option<u32>,
 }
 
 impl PublicProjectRow {
     /// Route for this project's `top.png` preview image.
     pub fn top_preview_route(&self) -> crate::route::Route {
         crate::route::Route::ShareFile(self.project.clone(), ShareFile::Top)
+    }
+
+    /// Route for anonymous 1-click `.sparksmith` download (`ShareFile::Project`).
+    pub fn project_download_route(&self) -> crate::route::Route {
+        crate::route::Route::ShareFile(self.project.clone(), ShareFile::Project)
     }
 }
 
@@ -973,7 +1012,28 @@ pub struct PublicProjectsReply {
 
 impl PublicProjectsReply {
     pub fn check(&self) -> Result<()> {
-        rows(self.rows.len())
+        rows(self.rows.len())?;
+        for row in &self.rows {
+            if row.description.chars().count() > crate::limits::MAX_SUMMARY {
+                return Err(Error::TooLarge(format!(
+                    "public project description exceeds {} characters",
+                    crate::limits::MAX_SUMMARY
+                )));
+            }
+            if row.description.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "public project description must not contain control characters".into(),
+                ));
+            }
+            if let Some(layers) = row.layers
+                && !(1..=64).contains(&layers)
+            {
+                return Err(Error::Invalid(format!(
+                    "public project layers {layers} must be 1..=64"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

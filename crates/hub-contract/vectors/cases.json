@@ -377,7 +377,7 @@
     ],
     [
       "GET",
-      "/v1/examples"
+      "/v1/projects?limit=20&offset=0&sort=featured&featured=true"
     ],
     [
       "POST",
@@ -570,8 +570,8 @@
       "/v1/fab-providers.json"
     ],
     [
-      "POST",
-      "/v1/examples"
+      "GET",
+      "/v1/projects?featured=maybe"
     ],
     [
       "POST",

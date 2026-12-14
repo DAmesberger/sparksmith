@@ -418,11 +418,6 @@ pub enum Route {
     /// `GET /v1/fab-providers.json`:
     /// [`crate::fab_order::FabProvidersManifest`] (`Auth::Public`, `max-age=300`, 1.13).
     FabProvidersManifest,
-
-    // Featured public example boards (1.14).
-    /// `GET /v1/examples`:
-    /// [`crate::examples::FeaturedExamplesReply`] (`Auth::Public`, `max-age=300`, 1.14).
-    FeaturedExamples,
 }
 
 /// Constant alias for [`Route::CreateFeedbackIssue`] (`POST /v1/feedback/issues`, 1.11).
@@ -542,8 +537,7 @@ impl Route {
             | Self::BoardE2eeBlob(..)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..)
-            | Self::FabProvidersManifest
-            | Self::FeaturedExamples => Method::Get,
+            | Self::FabProvidersManifest => Method::Get,
         }
     }
 
@@ -683,7 +677,6 @@ impl Route {
             }
             Self::CreateFeedbackIssue => "/v1/feedback/issues".into(),
             Self::FabProvidersManifest => FAB_PROVIDERS_MANIFEST_PATH.into(),
-            Self::FeaturedExamples => crate::examples::FEATURED_EXAMPLES_PATH.into(),
         }
     }
 
@@ -699,12 +692,23 @@ impl Route {
                 query.limit,
                 query.offset
             ),
-            Self::PublicProjects(q) => format!(
-                "/v1/projects?limit={}&offset={}&sort={}",
-                q.page.limit,
-                q.page.offset,
-                q.sort.as_str()
-            ),
+            Self::PublicProjects(q) => {
+                if q.featured {
+                    format!(
+                        "/v1/projects?limit={}&offset={}&sort={}&featured=true",
+                        q.page.limit,
+                        q.page.offset,
+                        q.sort.as_str()
+                    )
+                } else {
+                    format!(
+                        "/v1/projects?limit={}&offset={}&sort={}",
+                        q.page.limit,
+                        q.page.offset,
+                        q.sort.as_str()
+                    )
+                }
+            }
             Self::MyParts(p)
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
@@ -780,8 +784,7 @@ impl Route {
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Notice
-            | Self::FabProvidersManifest
-            | Self::FeaturedExamples => Auth::Public,
+            | Self::FabProvidersManifest => Auth::Public,
             Self::Account
             | Self::Revoke
             | Self::AccountAi
@@ -911,7 +914,6 @@ impl Route {
             Self::Manifest(_) => MAX_MANIFEST_BYTES,
             Self::CreateFeedbackIssue => MAX_FEEDBACK_REPLY_BYTES,
             Self::FabProvidersManifest => MAX_FAB_PROVIDERS_BYTES,
-            Self::FeaturedExamples => MAX_LIST_BYTES,
             Self::DeviceCode
             | Self::DeviceToken
             | Self::Account
@@ -1002,7 +1004,7 @@ impl Route {
             | Self::Manifest(_)
             | Self::EntryIssues(..) => Caching::Revalidate,
             Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
-            Self::FabProvidersManifest | Self::FeaturedExamples => Caching::ShortPublic,
+            Self::FabProvidersManifest => Caching::ShortPublic,
             Self::Bundle(_)
             | Self::BoardRevision(..)
             | Self::BoardFile(..)
@@ -1086,7 +1088,6 @@ impl Route {
             "reports/data" => Self::DataReport,
             "feedback/issues" => Self::CreateFeedbackIssue,
             "fab-providers.json" => Self::FabProvidersManifest,
-            "examples" => Self::FeaturedExamples,
             "account/export" => Self::Export,
             other => item(method, other, query)?.ok_or(Refused::NotFound)?,
         };
@@ -1469,17 +1470,34 @@ fn project_reviews_query(query: &str) -> std::result::Result<ProjectReviewsQuery
     Ok(out)
 }
 
-/// Public showcase query: pagination (`limit`, `offset`) and optional `sort`.
+/// Public showcase query: pagination (`limit`, `offset`), optional `sort`,
+/// and optional `featured` boolean filter (1.14).
 fn public_projects_query(query: &str) -> std::result::Result<PublicProjectsQuery, Refused> {
     let page = page(query)?;
     let mut sort = ProjectSort::default();
+    let mut featured = false;
     for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
-        if name == "sort" {
-            sort = ProjectSort::parse(value)
-                .ok_or_else(|| Refused::Invalid("sort must be updated or remixes".into()))?;
+        match name {
+            "sort" => {
+                sort = ProjectSort::parse(value).ok_or_else(|| {
+                    Refused::Invalid("sort must be updated, remixes, or featured".into())
+                })?;
+            }
+            "featured" => {
+                featured = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(Refused::Invalid("featured must be true or false".into())),
+                };
+            }
+            _ => {}
         }
     }
-    Ok(PublicProjectsQuery { page, sort })
+    Ok(PublicProjectsQuery {
+        page,
+        sort,
+        featured,
+    })
 }
 
 fn search_query(query: &str) -> std::result::Result<SearchQuery, Refused> {

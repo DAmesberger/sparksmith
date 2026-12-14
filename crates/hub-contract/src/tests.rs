@@ -2798,46 +2798,44 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
         policy_with_expected
     );
 
-    // Featured public examples (GET /v1/examples, 1.14).
-    let examples_route = Route::FeaturedExamples;
-    assert_eq!(examples_route.method(), Method::Get);
+    // Featured public example projects filter & sort on GET /v1/projects (1.14).
+    let featured_query = crate::project::PublicProjectsQuery::featured_examples(12);
+    let featured_route = Route::PublicProjects(featured_query);
+    assert_eq!(featured_route.method(), Method::Get);
+    assert_eq!(featured_route.auth(), Auth::Public);
     assert_eq!(
-        examples_route.path(),
-        crate::examples::FEATURED_EXAMPLES_PATH
+        featured_route.target(),
+        "/v1/projects?limit=12&offset=0&sort=featured&featured=true"
     );
-    assert_eq!(examples_route.auth(), Auth::Public);
-    assert_eq!(examples_route.caching(), Caching::ShortPublic);
-    assert_eq!(examples_route.max_request(), 0);
-    assert_eq!(examples_route.max_reply(), MAX_LIST_BYTES);
     assert_eq!(
-        Route::parse("GET", "/v1/examples").map_err(|e| format!("{e:?}"))?,
-        examples_route
+        Route::parse("GET", &featured_route.target()).map_err(|e| format!("{e:?}"))?,
+        featured_route
     );
-    assert!(Route::parse("POST", "/v1/examples").is_err());
+    assert!(Route::parse("GET", "/v1/projects?featured=yes").is_err());
+    assert!(Route::parse("GET", "/v1/projects?sort=bogus").is_err());
 
-    round_trips::<crate::examples::FeaturedExamplesReply>(vectors::FEATURED_EXAMPLES)?;
-    let reply: crate::examples::FeaturedExamplesReply =
-        serde_json::from_slice(vectors::FEATURED_EXAMPLES)?;
-    reply.check().map_err(Error::Invalid)?;
-    assert_eq!(reply.examples.len(), 1);
-    assert_eq!(reply.examples[0].slug.as_str(), "esp32-s31-devboard");
-
-    // Reject unsafe URLs and duplicate (owner, slug) entries.
-    let mut bad_url = reply.clone();
-    bad_url.examples[0].download_url = "http://example.com/board.sparksmith".into();
-    assert!(bad_url.check().is_err());
-
-    let mut bad_rel = reply.clone();
-    bad_rel.examples[0].download_url = "//evil.example/board.sparksmith".into();
-    assert!(bad_rel.check().is_err());
-
-    let mut bad_trav = reply.clone();
-    bad_trav.examples[0].thumbnail_url = Some("/v1/share/../secret.png".into());
-    assert!(bad_trav.check().is_err());
-
-    let mut dup = reply.clone();
-    dup.examples.push(reply.examples[0].clone());
-    assert!(dup.check().is_err());
+    let mut featured_reply: crate::project::PublicProjectsReply =
+        serde_json::from_slice(vectors::PUBLIC_PROJECTS)?;
+    featured_reply.check()?;
+    assert!(!featured_reply.rows[0].featured);
+    assert!(featured_reply.rows[0].description.is_empty());
+    featured_reply.rows[0].featured = true;
+    featured_reply.rows[0].featured_order = Some(0);
+    featured_reply.rows[0].description =
+        "4-layer ESP32-S31 dev board with USB-C 90 ohm differential pair.".into();
+    featured_reply.rows[0].layers = Some(4);
+    featured_reply.rows[0].part_count = Some(20);
+    featured_reply.check()?;
+    assert_eq!(
+        featured_reply.rows[0].project_download_route().path(),
+        format!(
+            "/v1/share/{}/{}/project.sparksmith",
+            featured_reply.rows[0].project.publisher, featured_reply.rows[0].project.project
+        )
+    );
+    let rt_featured: crate::project::PublicProjectsReply =
+        serde_json::from_slice(&serde_json::to_vec(&featured_reply)?)?;
+    assert_eq!(rt_featured, featured_reply);
 
     Ok(())
 }
