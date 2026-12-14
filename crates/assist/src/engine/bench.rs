@@ -437,16 +437,11 @@ impl<'a> Oracle<'a> {
     pub fn answering(case: &'a Case, answers: Answers, bundle: &Bundle) -> Self {
         let primary = bundle
             .data
-            .iter()
-            .filter_map(|(path, bytes)| {
+            .keys()
+            .filter_map(|path| {
                 let name = path.strip_prefix(ITEM_LAYOUTS)?.strip_suffix(".json")?;
-                let layout: Value = serde_json::from_slice(bytes).ok()?;
-                let actions = layout["actions"].as_array()?;
-                let action = actions
-                    .iter()
-                    .find(|a| a["primary"] == true)
-                    .or(actions.first())?;
-                Some((name.to_owned(), action["id"].as_str()?.to_owned()))
+                let action = layout_primary_action(bundle, name)?;
+                Some((name.to_owned(), action))
             })
             .collect();
         Self {
@@ -479,7 +474,19 @@ impl<'a> Oracle<'a> {
 }
 
 /// Where a bundle keeps its item layouts, one `<name>.json` each.
-const ITEM_LAYOUTS: &str = "data/items/";
+pub(crate) const ITEM_LAYOUTS: &str = "data/items/";
+
+/// Primary (or first) action id of `layout` in `bundle`, if declared.
+pub(crate) fn layout_primary_action(bundle: &Bundle, layout: &str) -> Option<String> {
+    let bytes = bundle.data.get(&format!("{ITEM_LAYOUTS}{layout}.json"))?;
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let actions = parsed["actions"].as_array()?;
+    let action = actions
+        .iter()
+        .find(|a| a["primary"] == true)
+        .or(actions.first())?;
+    action["id"].as_str().map(str::to_owned)
+}
 
 impl Person for Oracle<'_> {
     fn show(&mut self, shown: &Shown<'_>) {

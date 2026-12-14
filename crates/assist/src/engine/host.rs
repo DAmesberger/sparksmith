@@ -132,7 +132,7 @@ pub struct PluginOutcome {
     pub facts: RunFacts,
 }
 
-fn refused(code: &str, message: impl Into<String>) -> Refusal {
+pub(crate) fn refused(code: &str, message: impl Into<String>) -> Refusal {
     Refusal {
         code: code.into(),
         message: message.into(),
@@ -183,7 +183,7 @@ impl Desk for Only<'_> {
 /// the answer is given under, and `{{fields}}` with the answer's fields as
 /// the schema describes them. A placeholder nothing fills stays, so a
 /// missing value shows.
-fn fill(prompt: &str, values: &Value, step: &str, output: &Output) -> String {
+pub(crate) fn fill(prompt: &str, values: &Value, step: &str, output: &Output) -> String {
     let mut fields = String::new();
     for (name, field) in &output.fields {
         fields.push_str(&format!(
@@ -208,7 +208,7 @@ fn fill(prompt: &str, values: &Value, step: &str, output: &Output) -> String {
 }
 
 /// What the model is given of something the run holds.
-fn shown(value: &Value) -> String {
+pub(crate) fn shown(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
@@ -654,7 +654,7 @@ impl AppHost<'_> {
 }
 
 /// The result of a transport envelope, or its error.
-fn envelope(reply: Value) -> std::result::Result<Value, Refusal> {
+pub(crate) fn envelope(reply: Value) -> std::result::Result<Value, Refusal> {
     if reply["ok"] == true {
         return Ok(reply["result"].clone());
     }
@@ -995,7 +995,7 @@ impl Person for ChildPerson<'_> {
 
 /// The undo step's label: the plugin's title and its first required text
 /// input.
-fn label(bundle: &Bundle, inputs: &Map<String, Value>) -> String {
+pub(crate) fn label(bundle: &Bundle, inputs: &Map<String, Value>) -> String {
     let workflow = &bundle.loaded.workflow;
     let subject = workflow
         .inputs
@@ -1320,7 +1320,7 @@ fn go(
 }
 
 /// An outcome as the record writes it.
-fn outcome_word(outcome: Outcome) -> &'static str {
+pub(crate) fn outcome_word(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Made => "made",
         Outcome::Partial => "partial",
@@ -1390,7 +1390,10 @@ const PROJECT_DEPTH: usize = 3;
 /// it is not followed), hidden folders left out, at most
 /// [`MAX_PROJECT_PDFS`], in path order. Nothing is fetched; nothing is
 /// written.
-fn add_project_documents(workflow: &crate::workflow::Workflow, inputs: &mut Map<String, Value>) {
+pub(crate) fn add_project_documents(
+    workflow: &crate::workflow::Workflow,
+    inputs: &mut Map<String, Value>,
+) {
     let Some(files) = workflow
         .inputs
         .iter()
@@ -1491,7 +1494,7 @@ pub fn project_pdfs(folder: &Path) -> Vec<PathBuf> {
 
 /// Projects a run was given, by title, and where each is: what
 /// `kicad.read` reads (the session's [`KicadSources`]).
-struct Projects(Vec<(String, PathBuf)>);
+pub(crate) struct Projects(pub(crate) Vec<(String, PathBuf)>);
 
 impl sparksmith_automation::session::kicad::KicadSources for Projects {
     fn titles(&self) -> Vec<String> {
@@ -1506,14 +1509,12 @@ impl sparksmith_automation::session::kicad::KicadSources for Projects {
     }
 }
 
-/// Attach every `project` input to the session for `kicad.read`, and give
-/// the plugin each as `{title}`, never as a path. The title is the
-/// project's file stem (a folder's name for a folder).
-fn attach_projects(
-    host: &mut AppHost<'_>,
+/// Collect every `project` input as `(title, path)` and replace each input
+/// value with `{"title": title}` so the plugin never sees a path.
+pub(crate) fn collect_projects(
+    workflow: &crate::workflow::Workflow,
     inputs: &mut Map<String, Value>,
-) -> std::result::Result<bool, String> {
-    let workflow = &host.bundle.loaded.workflow;
+) -> std::result::Result<Vec<(String, PathBuf)>, String> {
     let names: Vec<String> = workflow
         .inputs
         .iter()
@@ -1541,6 +1542,17 @@ fn attach_projects(
         inputs.insert(name, json!({"title": title}));
         projects.push((title, path));
     }
+    Ok(projects)
+}
+
+/// Attach every `project` input to the session for `kicad.read`, and give
+/// the plugin each as `{title}`, never as a path. The title is the
+/// project's file stem (a folder's name for a folder).
+fn attach_projects(
+    host: &mut AppHost<'_>,
+    inputs: &mut Map<String, Value>,
+) -> std::result::Result<bool, String> {
+    let projects = collect_projects(&host.bundle.loaded.workflow, inputs)?;
     if projects.is_empty() {
         return Ok(false);
     }
@@ -1553,17 +1565,22 @@ fn attach_projects(
     .ok_or_else(|| "the project could not be attached".to_owned())
 }
 
-/// Attach every `files` input: each PDF (or URL) as the session's
-/// documents, their text read on this computer, given to the plugin as
-/// `{title, pages}`; any other file read into the run's `blobs`
-/// ([`super::held`]), given as `{title, handle, media_type, bytes}`. Never
-/// a path. `blobs` is None for a resumed run, which holds its files.
-fn attach(
-    host: &mut AppHost<'_>,
+/// Documents and held files prepared from a run's `files` inputs.
+pub(crate) struct AttachedFiles {
+    pub(crate) documents: Vec<(String, String)>,
+    pub(crate) facts: Vec<documents::DocumentFacts>,
+    pub(crate) pages: Option<documents::PageStore>,
+}
+
+/// Prepare every `files` input: PDFs become a [`documents::PageStore`] and
+/// `{title, pages}` input entries; other accepted files are read into `blobs`
+/// (when `Some`) and become `{title, handle, media_type, bytes}` entries.
+pub(crate) fn prepare_files(
+    workflow: &crate::workflow::Workflow,
     inputs: &mut Map<String, Value>,
     mut blobs: Option<&mut super::store::Blobs>,
-) -> std::result::Result<(), String> {
-    let workflow = &host.bundle.loaded.workflow;
+    capabilities: &crate::model::Capabilities,
+) -> std::result::Result<AttachedFiles, String> {
     let names: Vec<(String, Vec<String>)> = workflow
         .inputs
         .iter()
@@ -1618,12 +1635,15 @@ fn attach(
         }
     }
     if sheets.is_empty() {
-        return Ok(());
+        return Ok(AttachedFiles {
+            documents: Vec::new(),
+            facts: Vec::new(),
+            pages: None,
+        });
     }
     // Read on this computer: assist.document_text serves the text, by
     // title.
-    let mut prepared = documents::prepare(&sheets, &host.config.profile.capabilities)
-        .map_err(|e| e.to_string())?;
+    let prepared = documents::prepare(&sheets, capabilities).map_err(|e| e.to_string())?;
     let mut attached: Map<String, Value> = Map::new();
     for (owner, fact) in owners.iter().zip(&prepared.facts) {
         if let Value::Array(list) = attached
@@ -1645,15 +1665,42 @@ fn attach(
         }
         inputs.insert(name, documents);
     }
-    host.documents = prepared
+    let documents = prepared
         .facts
         .iter()
         .zip(paths)
         .map(|(fact, path)| (fact.title.clone(), path))
         .collect();
-    host.document_facts = std::mem::take(&mut prepared.facts);
-    host.pages = Some(prepared.pages.renderer());
-    let store: Box<dyn Documents> = Box::new(std::mem::take(&mut prepared.pages));
+    Ok(AttachedFiles {
+        documents,
+        facts: prepared.facts,
+        pages: Some(prepared.pages),
+    })
+}
+
+/// Attach every `files` input: each PDF (or URL) as the session's
+/// documents, their text read on this computer, given to the plugin as
+/// `{title, pages}`; any other file read into the run's `blobs`
+/// ([`super::held`]), given as `{title, handle, media_type, bytes}`. Never
+/// a path. `blobs` is None for a resumed run, which holds its files.
+fn attach(
+    host: &mut AppHost<'_>,
+    inputs: &mut Map<String, Value>,
+    blobs: Option<&mut super::store::Blobs>,
+) -> std::result::Result<(), String> {
+    let attached = prepare_files(
+        &host.bundle.loaded.workflow,
+        inputs,
+        blobs,
+        &host.config.profile.capabilities,
+    )?;
+    host.documents = attached.documents;
+    host.document_facts = attached.facts;
+    let Some(pages) = attached.pages else {
+        return Ok(());
+    };
+    host.pages = Some(pages.renderer());
+    let store: Box<dyn Documents> = Box::new(pages);
     desk::with(host.desk, move |session| {
         session.attach_documents(Some(store));
     })

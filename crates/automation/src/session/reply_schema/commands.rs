@@ -393,6 +393,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         HelpTopic => cx.typed::<crate::session::help::TopicReply>(),
         Workflows => assistant::workflows(cx),
         StepResult => assistant::step_result(cx),
+        WorkflowStart | WorkflowSubmit | WorkflowStatus => assistant::workflow_step(cx),
         Offer => assistant::offer(cx),
         AskPerson => assistant::ask_person(cx),
         ViewContext | ViewOpen => assistant::view_context(cx),

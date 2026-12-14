@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes of an event beside its view or its answers: the names, the
 /// handles and the envelope.
-const EVENT_OVERHEAD: usize = 1024;
+pub(crate) const EVENT_OVERHEAD: usize = 1024;
 
 /// What a call through the front door answered.
 #[derive(Clone, Debug, PartialEq)]

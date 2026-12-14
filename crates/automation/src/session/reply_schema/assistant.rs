@@ -40,6 +40,21 @@ pub(super) fn step_result(cx: &mut Builder) -> Value {
     cx.typed::<StepResultReply>()
 }
 
+pub(super) fn workflow_step(_cx: &mut Builder) -> Value {
+    json!({
+        "type": "object",
+        "required": ["status", "run_id"],
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["needs_model", "needs_decision", "needs_item", "done", "failed"]
+            },
+            "run_id": { "type": "string" }
+        },
+        "additionalProperties": true
+    })
+}
+
 pub(super) fn offer(cx: &mut Builder) -> Value {
     cx.typed::<OfferReply>()
 }

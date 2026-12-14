@@ -17,6 +17,7 @@
 //! have given.
 pub mod account;
 pub mod anthropic;
+pub mod cli;
 pub mod context;
 pub mod endpoint;
 pub mod keys;
