@@ -123,14 +123,14 @@ impl Tokens {
             sketch_mode_tint: 0.12,
             sketch_footer_icon_size: 15.0,
             font_section_tracking: 0.04,
-            app_bar: Color32::from_rgb(52, 56, 64),
-            app_bar_separator: Color32::from_rgb(136, 145, 160),
+            app_bar: Color32::from_rgb(236, 239, 244),
+            app_bar_separator: Color32::from_rgb(195, 202, 214),
             toolbar: Color32::from_rgb(246, 247, 249),
             panel: Color32::from_rgb(250, 251, 252),
             panel_header: Color32::from_rgb(236, 238, 242),
             border: Color32::from_rgb(208, 212, 220),
             text: Color32::from_rgb(38, 42, 50),
-            text_dim: Color32::from_rgb(110, 116, 128),
+            text_dim: Color32::from_rgb(88, 96, 110),
             accent: Color32::from_rgb(38, 120, 218),
             accent_soft: Color32::from_rgb(214, 230, 250),
             sketch_accent: icon_primary(strokes::SKETCH_PRIMARY[0]),
@@ -161,7 +161,7 @@ impl Tokens {
             agent_ok: Color32::from_rgb(76, 194, 122),
             agent_busy: Color32::from_rgb(108, 180, 240),
             error: Color32::from_rgb(214, 54, 54),
-            warning: Color32::from_rgb(222, 150, 30),
+            warning: Color32::from_rgb(154, 90, 0),
             icon: Color32::from_rgb(70, 78, 92),
             timeline: Color32::from_rgb(232, 235, 240),
             hover: Color32::from_rgb(226, 234, 246),
@@ -232,12 +232,12 @@ impl Tokens {
             glyph_text: icon_primary(strokes::CONSTRAINT_PRIMARY[0]),
             overlay: Color32::from_rgba_unmultiplied_const(255, 255, 255, 235),
             rubber_band: Color32::from_rgb(30, 120, 230),
-            app_bar_text: Color32::from_rgb(230, 234, 242),
-            app_bar_hover: Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
-            app_bar_hover_subtle: Color32::from_rgba_unmultiplied_const(255, 255, 255, 18),
-            app_bar_hover_button: Color32::from_rgba_unmultiplied_const(255, 255, 255, 30),
-            app_bar_hover_strong: Color32::from_rgba_unmultiplied_const(255, 255, 255, 40),
-            app_bar_tab_active: Color32::from_rgb(53, 59, 71),
+            app_bar_text: Color32::from_rgb(32, 38, 48),
+            app_bar_hover: Color32::from_rgba_unmultiplied_const(0, 0, 0, 18),
+            app_bar_hover_subtle: Color32::from_rgba_unmultiplied_const(0, 0, 0, 12),
+            app_bar_hover_button: Color32::from_rgba_unmultiplied_const(0, 0, 0, 22),
+            app_bar_hover_strong: Color32::from_rgba_unmultiplied_const(0, 0, 0, 32),
+            app_bar_tab_active: Color32::from_rgb(255, 255, 255),
             dialog_body: Color32::from_rgb(255, 255, 255),
             dialog_footer: Color32::from_rgb(244, 246, 249),
             dialog_rule: Color32::from_rgb(230, 234, 240),
@@ -270,7 +270,7 @@ impl Tokens {
             pref_on_accent: Color32::from_rgb(255, 255, 255),
             pref_ok: Color32::from_rgb(39, 107, 44),
             pref_ok_fill: Color32::from_rgb(229, 242, 230),
-            pref_disabled: Color32::from_rgb(138, 148, 163),
+            pref_disabled: Color32::from_rgb(96, 106, 120),
             timeline_item: Color32::WHITE,
             timeline_item_error: Color32::from_rgb(250, 220, 220),
             timeline_marker: Color32::from_rgb(70, 76, 88),
@@ -345,6 +345,13 @@ impl Tokens {
         t.file_recovery_ink = Color32::from_rgb(245, 204, 137);
         t.file_recovery_border = Color32::from_rgb(115, 88, 43);
         t.app_bar = Color32::from_rgb(28, 31, 38);
+        t.app_bar_separator = Color32::from_rgb(136, 145, 160);
+        t.app_bar_text = Color32::from_rgb(230, 234, 242);
+        t.app_bar_hover = Color32::from_rgba_unmultiplied_const(255, 255, 255, 28);
+        t.app_bar_hover_subtle = Color32::from_rgba_unmultiplied_const(255, 255, 255, 18);
+        t.app_bar_hover_button = Color32::from_rgba_unmultiplied_const(255, 255, 255, 30);
+        t.app_bar_hover_strong = Color32::from_rgba_unmultiplied_const(255, 255, 255, 40);
+        t.app_bar_tab_active = Color32::from_rgb(53, 59, 71);
         t.toolbar = Color32::from_rgb(39, 43, 52);
         t.panel = Color32::from_rgb(39, 43, 52);
         t.panel_header = Color32::from_rgb(47, 52, 62);
@@ -409,7 +416,7 @@ impl Tokens {
         t.pref_well = Color32::from_rgb(47, 52, 62);
         t.pref_note = Color32::from_rgb(240, 162, 122);
         t.pref_note_fill = Color32::from_rgb(74, 51, 38);
-        t.pref_on_accent = Color32::from_rgb(15, 22, 32);
+        t.pref_on_accent = Color32::WHITE;
         t.pref_ok = Color32::from_rgb(127, 209, 174);
         t.pref_ok_fill = Color32::from_rgb(31, 58, 49);
         t.pref_disabled = Color32::from_rgb(138, 148, 163);
@@ -460,7 +467,7 @@ impl Tokens {
         t.form_ink = t.text;
         t.form_dim = Color32::from_rgb(180, 187, 200);
         t.form_primary = t.accent;
-        t.form_primary_fill = t.form_primary;
+        t.form_primary_fill = Color32::from_rgb(37, 99, 214);
         t.form_error = t.error;
         t.form_error_fill = t.timeline_item_error;
         t.form_success = Color32::from_rgb(143, 219, 154);

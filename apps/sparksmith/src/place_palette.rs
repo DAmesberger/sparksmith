@@ -1980,6 +1980,28 @@ impl PlacePalette {
                 }
             });
         });
+        if let Some((comp, choice)) = picked_physical.take() {
+            self.set_selected_physical(comp, choice);
+            ctx.request_repaint();
+        }
+        let preview = self.preview_key(engine);
+        let preview_footer = match (
+            preview_source.as_deref(),
+            highlighted_multi_component
+                .as_ref()
+                .and_then(|(comp, choices)| {
+                    let active = self.selected_physical.get(comp).copied()?;
+                    choices
+                        .iter()
+                        .find(|(c, _)| *c == active)
+                        .map(|(_, label)| label.as_str())
+                }),
+        ) {
+            (Some(src), Some(pkg)) if !src.is_empty() => format!("{src} · {pkg}"),
+            (_, Some(pkg)) => pkg.to_owned(),
+            (Some(src), None) => src.to_owned(),
+            (None, None) => String::new(),
+        };
         if beside && let Some(key) = preview {
             // Settings › Lists' reduced motion holds the body still.
             self.previews
@@ -1991,7 +2013,7 @@ impl PlacePalette {
                 "place-palette-preview",
                 pos2(sheet.right() + t.space_8, sheet.top()),
                 pane,
-                preview_source.as_deref().unwrap_or_default(),
+                &preview_footer,
                 |ui| {
                     self.previews.pane(ui, &key, size);
                 },
@@ -2027,9 +2049,6 @@ impl PlacePalette {
         }
         if focused {
             self.focus = false;
-        }
-        if let Some((comp, choice)) = picked_physical {
-            self.set_selected_physical(comp, choice);
         }
         if let Some((comp, choice)) = place_selected_now {
             self.set_selected_physical(comp, choice);
@@ -2225,15 +2244,34 @@ impl PlacePalette {
             }
             let top = ui.cursor().min;
             let width = ui.available_width();
+            // Hide structural scope tokens (`kind:part`, `implements:<id>/<rev>`) from the
+            // user's visible filter box while preserving them in `query` for search/matching.
+            let mut hidden_tokens: Vec<String> = Vec::new();
+            let mut visible_tokens: Vec<String> = Vec::new();
+            for tok in query.split_whitespace() {
+                if tok == "kind:part" || tok.starts_with("implements:") {
+                    hidden_tokens.push(tok.to_owned());
+                } else {
+                    visible_tokens.push(tok.to_owned());
+                }
+            }
+            let mut visible_query = visible_tokens.join(" ");
             changed = kit::filter_field(
                 ui,
                 field,
-                query,
-                "kind:part res=10k",
+                &mut visible_query,
+                "Filter by MPN, manufacturer, or value…",
                 invalid.is_some(),
                 MAX_QUERY,
             )
             .changed;
+            if changed {
+                let mut combined = hidden_tokens;
+                if !visible_query.trim().is_empty() {
+                    combined.push(visible_query.trim().to_owned());
+                }
+                *query = combined.join(" ");
+            }
             if let Some(message) = &invalid {
                 let ring = ui.interact(
                     Rect::from_min_size(top, egui::vec2(width, t.control_height)),
@@ -2267,6 +2305,7 @@ impl PlacePalette {
                         };
                         let selected = index == highlighted;
                         let open = selected && !folded;
+                        let primary = choose_primary_label(&hit.entry);
                         let secondary = choose_secondary(&hit.entry, &targets);
                         let response = kit::tree_row(
                             ui,
@@ -2274,7 +2313,7 @@ impl PlacePalette {
                             &kit::Row {
                                 fold: Some(open),
                                 icon: "library",
-                                label: &hit.entry.name,
+                                label: &primary,
                                 secondary: &secondary,
                                 selected,
                                 ..Default::default()
@@ -2349,7 +2388,33 @@ impl PlacePalette {
                     Some(mismatches.len()),
                     |ui| {
                         for (hit, reason) in &mismatches {
-                            kit::value_row(ui, &hit.entry.name, reason);
+                            let primary = choose_primary_label(&hit.entry);
+                            let sub = hit
+                                .entry
+                                .manufacturer
+                                .as_deref()
+                                .map(|m| format!("{primary} · {m}"))
+                                .unwrap_or(primary);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = t.space_2;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(sub)
+                                            .font(sparksmith_ui::ui_kit::type_face::semibold(t.font_label))
+                                            .color(t.form_ink),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(reason)
+                                            .size(t.font_small)
+                                            .color(t.form_dim),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(t.space_4);
+                            });
                         }
                     },
                 );
@@ -2870,6 +2935,32 @@ fn part_of(entry: &CatalogEntry) -> Option<PartRef> {
         .map(|r| PartRef::new(entry.lineage, r))
 }
 
+/// Primary label for a Part row in `Choose part`: show MPN first (or strip a
+/// duplicated manufacturer prefix) so the MPN is never elided behind the maker.
+fn choose_primary_label(entry: &CatalogEntry) -> String {
+    if let Some(mpn) = entry
+        .mpn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return mpn.to_owned();
+    }
+    if let Some(maker) = entry
+        .manufacturer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(rest) = entry.name.strip_prefix(maker)
+    {
+        let trimmed = rest.trim_start_matches([' ', '·', '-', '–', ':']);
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    entry.name.clone()
+}
+
 /// A fitting Part's dim trailing text: the revision it needs first, or
 /// its maker and revision.
 fn choose_secondary(entry: &CatalogEntry, targets: &[ComponentRef]) -> String {
@@ -3379,6 +3470,40 @@ fn component_section(
                 && let Some(chosen) = current
             {
                 picked_physical = Some(chosen);
+            }
+            if let Some(active) = current
+                && let Some(implementation) = report
+                    .implementations
+                    .iter()
+                    .find(|imp| imp.binding.id == active.binding)
+            {
+                let [l, w, h] = implementation.envelope;
+                kit::value_row(
+                    ui,
+                    "Dimensions",
+                    &format!(
+                        "{} · {} × {} × {} mm",
+                        implementation.package_name,
+                        kit::number_text(l),
+                        kit::number_text(w),
+                        kit::number_text(h)
+                    ),
+                );
+                if let Some(footprint) = implementation
+                    .footprints
+                    .iter()
+                    .find(|fp| fp.footprint.id == active.footprint)
+                {
+                    kit::value_row(
+                        ui,
+                        "Footprint",
+                        &format!(
+                            "{} · {}",
+                            footprint.name,
+                            kit::counted(footprint.pads, "pad", "pads")
+                        ),
+                    );
+                }
             }
         } else {
             for implementation in &report.implementations {

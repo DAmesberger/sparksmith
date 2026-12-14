@@ -948,7 +948,7 @@ impl Tokens {
 
     /// Subtle shell elevation, derived from the semantic application-bar colour.
     pub fn shell_shadow(self) -> egui::Shadow {
-        egui::Shadow { offset: [0, self.space_2 as i8], blur: self.space_8 as u8, spread: 0, color: self.app_bar.gamma_multiply(0.18) }
+        egui::Shadow { offset: [0, self.space_2 as i8], blur: self.space_8 as u8, spread: 0, color: self.figure_shadow.gamma_multiply(0.18) }
     }
 
     /// The X, Y and Z axis colours, in that order.
@@ -1244,6 +1244,9 @@ pub fn set_dark(dark: bool) {
 fn visuals(dark: bool) -> egui::Visuals {
     let t = Tokens::themed(dark, vision());
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    if !dark {
+        v.disabled_alpha = 0.72;
+    }
     v.panel_fill = t.panel;
     v.window_fill = t.panel;
     v.window_stroke = t.primary_border(t.border);

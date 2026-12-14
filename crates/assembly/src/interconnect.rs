@@ -271,7 +271,7 @@ impl InterconnectModel for FfcRibbonLink {
                     res.min_required_length_mm
                 ),
                 hint: Some(format!(
-                    "Increase nominal_length_nm to at least {:.1} mm.",
+                    "Increase the FFC nominal length to at least {:.1} mm.",
                     res.min_required_length_mm.ceil()
                 )),
                 boards: vec![self.board_a.clone(), self.board_b.clone()],
@@ -286,20 +286,17 @@ impl InterconnectModel for FfcRibbonLink {
                 code: "assembly.ffc_pin_reversal".into(),
                 severity: FindingSeverity::Error,
                 message: format!(
-                    "FFC '{}' ({}:{} {:?} -> {}:{} {:?}, {:?}) reverses pin order (pin 1 <-> pin {}): {}",
+                    "FFC '{}' ({}:{} → {}:{}) reverses pin order (Pin 1 → Pin {}) — {}",
                     self.id,
                     self.board_a,
                     self.connector_a,
-                    self.contact_side_a,
                     self.board_b,
                     self.connector_b,
-                    self.contact_side_b,
-                    self.cable_type,
                     self.pin_count,
                     res.explanation
                 ),
                 hint: Some(
-                    "Switch cable_type between same_side_type_a and opposite_side_type_d, or change one connector between top_contact and bottom_contact."
+                    "Switch cable type between Type-A (same-side) and Type-D (opposite-side), or change one connector between top and bottom contact."
                         .into(),
                 ),
                 boards: vec![self.board_a.clone(), self.board_b.clone()],
@@ -626,6 +623,8 @@ pub(crate) fn connector_pins_silent(
     let mut ordered = Vec::new();
     let mut by_key: BTreeMap<String, Option<String>> = BTreeMap::new();
 
+    let mut net_by_terminal: BTreeMap<sparksmith_core::ids::TerminalId, Option<String>> =
+        BTreeMap::new();
     for (idx, term) in comp
         .definition
         .terminals
@@ -644,7 +643,25 @@ pub(crate) fn connector_pins_silent(
         let pos_key = (idx + 1).to_string();
         ordered.push((pos_key.clone(), net_name.clone()));
         by_key.insert(pos_key, net_name.clone());
-        by_key.insert(term.name.to_ascii_uppercase(), net_name);
+        by_key.insert(term.name.to_ascii_uppercase(), net_name.clone());
+        net_by_terminal.insert(term.id, net_name);
+    }
+    if let Ok(resolved) = sparksmith_core::instances::resolve(&project.library, inst)
+        && let Some(phys) = resolved.physical
+    {
+        for pad in &phys.footprint.definition.pads {
+            if pad.number.is_empty() {
+                continue;
+            }
+            if let Some(pkg_term) = pad.terminal
+                && let Some(comp_term) = phys.binding.definition.terminal_of(pkg_term)
+                && let Some(net_name) = net_by_terminal.get(&comp_term)
+            {
+                by_key
+                    .entry(pad.number.to_ascii_uppercase())
+                    .or_insert_with(|| net_name.clone());
+            }
+        }
     }
     Some(ConnectorPins { ordered, by_key })
 }

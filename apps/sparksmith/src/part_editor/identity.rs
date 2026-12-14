@@ -665,6 +665,15 @@ impl PartEditor {
 /// project's, or a read-only preview's scratch engine. A preview never
 /// sends an operation to the project.
 impl PartEditor {
+    /// The engine currently driving the Component Editor: either the
+    /// read-only local/online preview's scratch engine or the open project's.
+    pub fn active_engine<'a>(&'a self, project_engine: &'a Engine) -> &'a Engine {
+        self.identity
+            .preview
+            .as_deref()
+            .map_or(project_engine, |p| &p.engine)
+    }
+
     /// Run `f` with the subject's engine.
     fn scoped<R>(&mut self, engine: &Engine, f: impl FnOnce(&mut Self, &Engine) -> R) -> R {
         let Some(preview) = self.identity.preview.take() else {
@@ -714,6 +723,7 @@ impl PartEditor {
         let read_only = self.is_read_only();
         let out = self.scoped(engine, |this, engine| {
             if read_only {
+                ui.visuals_mut().disabled_alpha = 0.92;
                 ui.disable();
             }
             this.inspector_region_inner(ui, engine, region)
@@ -730,6 +740,7 @@ impl PartEditor {
         let read_only = self.is_read_only();
         let mut response = self.scoped(engine, |this, engine| {
             if read_only {
+                ui.visuals_mut().disabled_alpha = 0.92;
                 ui.disable();
             }
             this.subject_slot_inner(ui, engine)

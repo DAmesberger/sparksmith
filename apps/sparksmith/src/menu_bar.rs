@@ -445,6 +445,7 @@ pub fn show_rows(ui: &mut egui::Ui, rows: &[Option<Row>]) -> Option<&'static str
             && let Some(row) = row
         {
             chosen = Some(row.id);
+            ui.close();
         }
     }
     chosen

@@ -2064,7 +2064,7 @@ impl Assistant {
     /// The scroll-area height of the `/` and `@` popup lists (four rows).
     fn menu_list_height() -> f32 {
         let t = Tokens::get();
-        4.0 * (t.control_height + t.font_small + t.space_4)
+        4.0 * (t.control_height + t.font_small + t.space_4) + 4.0 * t.space_4
     }
 
     /// The composer's cursor, as a character index (its end when unknown).

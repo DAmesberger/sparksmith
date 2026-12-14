@@ -198,14 +198,32 @@ impl ResolvedFfc {
             .nominal_length_nm
             .map_or(min_required_length_mm, |l| l.to_mm_f64());
 
+        let cable_label = match link.cable_type {
+            FfcCableType::SameSideTypeA => "Type-A (same-side)",
+            FfcCableType::OppositeSideTypeD => "Type-D (opposite-side)",
+        };
+        let side_label = |s: ContactSide| match s {
+            ContactSide::TopContact => "top contact",
+            ContactSide::BottomContact => "bottom contact",
+        };
+        let fold_label = match fold_topology {
+            FfcFoldTopology::UFold180 => "180° U-fold",
+            FfcFoldTopology::LBend90 => "90° L-bend",
+            FfcFoldTopology::StraightOrSBend => "straight / S-bend",
+        };
+        let order_label = match pin_order {
+            FfcPinOrder::Straight => "Straight (Pin 1 → Pin 1)".to_owned(),
+            FfcPinOrder::Flipped => format!("Reversed (Pin 1 → Pin {n})"),
+        };
+        let twist_note = if contact_roll_required {
+            ", twist required"
+        } else {
+            ""
+        };
         let explanation = format!(
-            "{:?} ({:?} -> {:?}, {:?}, roll={}): resolved {:?}",
-            link.cable_type,
-            link.contact_side_a,
-            link.contact_side_b,
-            fold_topology,
-            contact_roll_required,
-            pin_order
+            "{cable_label} · {} → {}, {fold_label}{twist_note} · {order_label}",
+            side_label(link.contact_side_a),
+            side_label(link.contact_side_b),
         );
 
         Ok(Self {

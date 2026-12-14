@@ -61,7 +61,7 @@ fn sheet_frame() -> egui::Frame {
             offset: [0, t.space_14 as i8],
             blur: (t.space_24 + t.space_12) as u8,
             spread: 0,
-            color: t.app_bar.gamma_multiply(0.18),
+            color: t.figure_shadow.gamma_multiply(0.18),
         })
 }
 
@@ -571,16 +571,22 @@ pub fn search_row_marked(
     // Badges right to left.
     let mut right = r.right() - t.space_8;
     for badge in row.badges.iter().rev() {
-        let (text, ink, fill) = if badge.present {
-            (badge.label.to_owned(), t.form_ink, t.dialog_footer)
+        let (text, ink, fill, font) = if badge.present {
+            (
+                badge.label.to_owned(),
+                t.selected_ink,
+                t.selected_bg,
+                type_face::semibold(t.font_small),
+            )
         } else {
             (
                 format!("—{}", badge.label),
-                t.form_dim.gamma_multiply(0.7),
+                t.text_dim.gamma_multiply(0.55),
                 egui::Color32::TRANSPARENT,
+                egui::FontId::proportional(t.font_small),
             )
         };
-        let galley = painter.layout_no_wrap(text, type_face::semibold(t.font_small), ink);
+        let galley = painter.layout_no_wrap(text, font, ink);
         let size = galley.size() + vec2(t.space_10, t.space_4);
         let rect = Rect::from_min_size(pos2(right - size.x, r.center().y - size.y / 2.0), size);
         if badge.present {
@@ -589,7 +595,7 @@ pub fn search_row_marked(
             painter.rect_stroke(
                 rect,
                 inner_radius(),
-                t.container_border(t.dialog_rule),
+                t.container_border(t.dialog_rule.gamma_multiply(0.55)),
                 egui::StrokeKind::Inside,
             );
         }

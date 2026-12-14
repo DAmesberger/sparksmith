@@ -730,7 +730,11 @@ impl ResolveParts {
                 }
             }
             let summary_text = rollup_summary(supply, self.build_qty);
-            kit::summary_row(ui, &summary_text, None);
+            ui.label(
+                egui::RichText::new(&summary_text)
+                    .font(egui::FontId::proportional(t.font_label))
+                    .color(t.form_ink),
+            );
             let (chip_level, chip_text) = supply_mode_chip(supply);
             kit::state_chip(ui, chip_level, &chip_text);
             if ui_kit::button(ui, "Refresh quotes", Button::Small)

@@ -517,6 +517,9 @@ impl<'a> Window<'a> {
                 ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
             let action = if self.ok.is_empty() && self.cancel.is_empty() && self.apply.is_none() && !self.left_slot {
+                if self.closeable && self.escape_closes && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    close = true;
+                }
                 super::Action::None
             } else {
                 super::actions::footer_with_left(
@@ -630,7 +633,12 @@ impl<'a> Window<'a> {
         let window = match (self.anchor, self.placed) {
             (Some((align, offset)), _) => window.anchor(align, offset),
             (None, Some((pivot, pos))) => window.pivot(pivot).default_pos(pos),
-            (None, None) => window.pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() - vec2(0.0, row_height() * 2.5)),
+            (None, None) => {
+                let top_bar = Tokens::get().control_height + Tokens::get().space_12;
+                let rect = ctx.content_rect();
+                let center = egui::pos2(rect.center().x, (rect.top() + top_bar + rect.bottom()) * 0.5);
+                window.pivot(egui::Align2::CENTER_CENTER).default_pos(center)
+            }
         };
         let shown = super::container::FeatureWindow::new(window, self.id, frame).show(ctx, |ui| {
             let result = add(ui);

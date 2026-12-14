@@ -561,33 +561,40 @@ fn render_recent_column(
                 .ctx()
                 .data(|d| d.get_temp::<bool>(older_confirm_id))
                 .unwrap_or(false);
-            ui.horizontal(|ui| {
-                let n = state.older_recovery_count;
-                let noun = if n == 1 { "session" } else { "sessions" };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{n} older unsaved {noun} not listed"))
-                            .size(t.font_small)
-                            .color(t.text_dim),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !state.file_busy {
-                        if confirming_older {
-                            if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
-                                confirming_older = false;
-                            }
-                            if ui_kit::button(ui, "Confirm discard older", Button::Small).clicked()
-                            {
-                                confirming_older = false;
-                                *choice = Some(Choice::DiscardOlderRecoveries);
-                            }
-                        } else if quiet_link_button(ui, "Discard older").clicked() {
-                            confirming_older = true;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                if !state.file_busy {
+                    if confirming_older {
+                        if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                            confirming_older = false;
                         }
+                        if ui_kit::button(ui, "Confirm discard older", Button::DangerOutlined)
+                            .clicked()
+                        {
+                            confirming_older = false;
+                            *choice = Some(Choice::DiscardOlderRecoveries);
+                        }
+                    } else if quiet_link_button(ui, "Discard older").clicked() {
+                        confirming_older = true;
                     }
-                });
+                }
+                let left_w = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, t.control_height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let n = state.older_recovery_count;
+                        let noun = if n == 1 { "session" } else { "sessions" };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{n} older unsaved {noun} not listed"))
+                                    .size(t.font_small)
+                                    .color(t.text_dim),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
             });
             ui.ctx()
                 .data_mut(|d| d.insert_temp(older_confirm_id, confirming_older));
@@ -669,108 +676,125 @@ fn render_recovery_row(
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = t.space_8;
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, "status_warning", 1.0);
-
-                let title = if recovery.project_name.is_empty()
-                    || recovery.project_name.eq_ignore_ascii_case("Untitled")
-                {
-                    "Unsaved session".to_owned()
-                } else {
-                    format!("Unsaved session · {}", recovery.project_name)
-                };
-                let mut detail_parts = vec![recovery.age.clone()];
-                if !recovery.saved_timestamp.is_empty() {
-                    detail_parts.push(recovery.saved_timestamp.clone());
-                }
-                if recovery.error.is_some() {
-                    detail_parts.push("Unreadable snapshot".to_owned());
-                } else {
-                    detail_parts.push(if recovery.instances == 1 {
-                        "1 instance".to_owned()
+            let is_confirming = *confirming_idx == Some(recovery.index);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                ui.add_enabled_ui(!busy, |ui| {
+                    if is_confirming {
+                        let cancel_btn = ui_kit::button(ui, "Cancel", Button::Small);
+                        if cancel_btn.clicked() {
+                            *confirming_idx = None;
+                        }
+                        let confirm_btn =
+                            ui_kit::button(ui, "Confirm discard", Button::DangerOutlined);
+                        confirm_btn.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("Confirm discard {label_tag}"),
+                            )
+                        });
+                        if confirm_btn.clicked() {
+                            *confirming_idx = None;
+                            *choice = Some(Choice::DiscardRecovery(recovery.index));
+                        }
                     } else {
-                        format!("{} instances", recovery.instances)
-                    });
-                }
-                if let Some(orig) = &recovery.original_path {
-                    detail_parts.push(orig.display().to_string());
-                }
-                let detail = detail_parts.join(" · ");
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = t.space_2;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title)
-                                .font(type_face::semibold(t.font_label))
-                                .color(t.text),
-                        )
-                        .truncate(),
-                    );
-                    let detail_lbl = ui.add(
-                        egui::Label::new(
-                            RichText::new(detail).size(t.font_small).color(t.text_dim),
-                        )
-                        .truncate(),
-                    );
-                    if let Some(err) = &recovery.error {
-                        detail_lbl.on_hover_text(err);
+                        let discard_btn = ui_kit::button(ui, "Discard", Button::Small);
+                        discard_btn.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("Discard {label_tag}"),
+                            )
+                        });
+                        if discard_btn.clicked() {
+                            *confirming_idx = Some(recovery.index);
+                        }
+                        let can_restore = recovery.error.is_none();
+                        ui.add_enabled_ui(can_restore, |ui| {
+                            let restore_btn = ui_kit::button(ui, "Restore", Button::Primary);
+                            restore_btn.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    can_restore,
+                                    format!("Restore {label_tag}"),
+                                )
+                            });
+                            if restore_btn.clicked() {
+                                *confirming_idx = None;
+                                *choice = Some(Choice::RestoreRecovery(recovery.index));
+                            }
+                        });
                     }
                 });
 
-                let is_confirming = *confirming_idx == Some(recovery.index);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = t.space_6;
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if is_confirming {
-                            let cancel_btn = ui_kit::button(ui, "Cancel", Button::Small);
-                            if cancel_btn.clicked() {
-                                *confirming_idx = None;
-                            }
-                            let confirm_btn = ui_kit::button(ui, "Confirm discard", Button::Small);
-                            confirm_btn.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    true,
-                                    format!("Confirm discard {label_tag}"),
-                                )
-                            });
-                            if confirm_btn.clicked() {
-                                *confirming_idx = None;
-                                *choice = Some(Choice::DiscardRecovery(recovery.index));
-                            }
+                let left_w = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        ui.spacing_mut().item_spacing.x = t.space_8;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        sparksmith_ui::icons::paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            "status_warning",
+                            1.0,
+                        );
+
+                        let title = if recovery.project_name.is_empty()
+                            || recovery.project_name.eq_ignore_ascii_case("Untitled")
+                        {
+                            "Unsaved session".to_owned()
                         } else {
-                            let discard_btn = ui_kit::button(ui, "Discard", Button::Small);
-                            discard_btn.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    true,
-                                    format!("Discard {label_tag}"),
-                                )
-                            });
-                            if discard_btn.clicked() {
-                                *confirming_idx = Some(recovery.index);
-                            }
-                            let can_restore = recovery.error.is_none();
-                            ui.add_enabled_ui(can_restore, |ui| {
-                                let restore_btn = ui_kit::button(ui, "Restore", Button::Primary);
-                                restore_btn.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        can_restore,
-                                        format!("Restore {label_tag}"),
-                                    )
-                                });
-                                if restore_btn.clicked() {
-                                    *confirming_idx = None;
-                                    *choice = Some(Choice::RestoreRecovery(recovery.index));
-                                }
+                            format!("Unsaved session · {}", recovery.project_name)
+                        };
+                        let mut detail_parts = vec![recovery.age.clone()];
+                        if !recovery.saved_timestamp.is_empty() {
+                            detail_parts.push(recovery.saved_timestamp.clone());
+                        }
+                        if recovery.error.is_some() {
+                            detail_parts.push("Unreadable snapshot".to_owned());
+                        } else {
+                            detail_parts.push(if recovery.instances == 1 {
+                                "1 instance".to_owned()
+                            } else {
+                                format!("{} instances", recovery.instances)
                             });
                         }
-                    });
-                });
+                        if let Some(orig) = &recovery.original_path {
+                            detail_parts.push(orig.display().to_string());
+                        }
+                        let detail = detail_parts.join(" · ");
+
+                        let text_w = (left_w - 16.0 - t.space_8).max(0.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(text_w);
+                            ui.spacing_mut().item_spacing.y = t.space_2;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .font(type_face::semibold(t.font_label))
+                                        .color(t.text),
+                                )
+                                .truncate(),
+                            );
+                            let detail_lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&detail).size(t.font_small).color(t.text_dim),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(err) = &recovery.error {
+                                detail_lbl.on_hover_text(err);
+                            } else {
+                                detail_lbl.on_hover_text(&detail);
+                            }
+                        });
+                    },
+                );
             });
         });
     });

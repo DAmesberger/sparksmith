@@ -1049,7 +1049,7 @@ impl Container {
                 offset: [0, t.space_14 as i8],
                 blur: (t.space_24 + t.space_12) as u8,
                 spread: 0,
-                color: t.app_bar.gamma_multiply(0.18),
+                color: t.figure_shadow.gamma_multiply(0.18),
             })
     }
 
@@ -1096,6 +1096,10 @@ impl Container {
             egui::Popup::close_id(ctx, open_id);
         }
         open
+    }
+
+    pub fn close_all_popups(ctx: &Context) {
+        egui::Popup::close_all(ctx);
     }
 
     pub fn tooltip_frame(self, ctx: &Context) -> Frame {

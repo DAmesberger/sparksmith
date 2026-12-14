@@ -449,7 +449,7 @@ fn chip(ui: &mut Ui, level: Option<Level>, spin_when_none: bool, text: &str) {
             }
             ui.add(
                 egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim))
-                    .truncate(),
+                    .wrap_mode(egui::TextWrapMode::Extend),
             )
             .on_hover_text(text);
         });

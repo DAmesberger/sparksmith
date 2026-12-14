@@ -2291,8 +2291,12 @@ impl FileUi {
                         ui.add_enabled_ui(!busy, |ui| {
                             crate::kit::actions(ui, |ui| {
                                 if confirm_discard_older {
-                                    if ui_kit::button(ui, "Confirm discard older", Button::Normal)
-                                        .clicked()
+                                    if ui_kit::button(
+                                        ui,
+                                        "Confirm discard older",
+                                        Button::DangerOutlined,
+                                    )
+                                    .clicked()
                                     {
                                         discard_older = true;
                                         confirm_discard_older = false;
@@ -2308,16 +2312,23 @@ impl FileUi {
                             });
                         });
                     }
-                    for (at, candidate) in self.recoveries.iter().enumerate() {
-                        let mut on = at == selected;
-                        let label = recovery_label(candidate, now);
-                        if crate::kit::check_row(ui, &label, &mut on) && on {
-                            if selected != at {
-                                confirm_discard_recovery = false;
+                    let max_list_h = (ctx.content_rect().height() * 0.4).clamp(160.0, 320.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("startup-recovery-sessions")
+                        .max_height(max_list_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (at, candidate) in self.recoveries.iter().enumerate() {
+                                let mut on = at == selected;
+                                let label = recovery_label(candidate, now);
+                                if crate::kit::check_row(ui, &label, &mut on) && on {
+                                    if selected != at {
+                                        confirm_discard_recovery = false;
+                                    }
+                                    selected = at;
+                                }
                             }
-                            selected = at;
-                        }
-                    }
+                        });
                     if let Some(path) = &entry.original_path {
                         crate::kit::value_row(ui, "File", &path.display().to_string());
                     }
@@ -2342,7 +2353,9 @@ impl FileUi {
                                 choice = Some(Choice::Cancel);
                             }
                             if confirm_discard_recovery {
-                                if ui_kit::button(ui, "Confirm discard", Button::Normal).clicked() {
+                                if ui_kit::button(ui, "Confirm discard", Button::DangerOutlined)
+                                    .clicked()
+                                {
                                     confirm_discard_recovery = false;
                                     choice = Some(Choice::Discard);
                                 }

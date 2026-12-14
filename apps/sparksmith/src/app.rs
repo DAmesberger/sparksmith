@@ -2566,7 +2566,7 @@ impl App {
                 self.scene.package_subject(self.part.shown_component());
             }
             let package = self.part.preview_package();
-            let engine = &self.engine;
+            let engine = self.part.active_engine(&self.engine);
             self.scene
                 .request(key, package.as_ref(), || match &package {
                     Some(package) => crate::scene::library_asset(engine, package),

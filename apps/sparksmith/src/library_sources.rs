@@ -1839,7 +1839,7 @@ fn scrim(ctx: &egui::Context, card: egui::Id) -> bool {
         .show(ctx, |ui| {
             let (r, response) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
             ui.painter()
-                .rect_filled(r, 0.0, t.app_bar.gamma_multiply(0.55));
+                .rect_filled(r, 0.0, t.figure_shadow.gamma_multiply(0.55));
             response.clicked()
         })
         .inner;

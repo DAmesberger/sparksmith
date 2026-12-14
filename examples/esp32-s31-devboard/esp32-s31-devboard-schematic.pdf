@@ -36,7 +36,7 @@ endobj
 
 7 0 obj
 <<
-  /Length 19362
+  /Length 19352
 >>
 stream
 1 J
@@ -260,7 +260,7 @@ ET
 BT
 /F1 7.895949 Tf
 1 0 0 1 505.98425 73.13386 Tm
-(Sparksmith example) Tj
+(Sparksmith) Tj
 ET
 BT
 /F1 4.7375693 Tf
@@ -270,7 +270,7 @@ ET
 BT
 /F1 7.895949 Tf
 1 0 0 1 661.8898 73.13386 Tm
-(Sparksmith e2e run (agent)) Tj
+(Sparksmith Hardware Team) Tj
 ET
 BT
 /F1 4.7375693 Tf
@@ -1466,7 +1466,7 @@ endobj
 
 9 0 obj
 <<
-  /Length 67876
+  /Length 67866
 >>
 stream
 1 J
@@ -1754,7 +1754,7 @@ ET
 BT
 /F1 7.895949 Tf
 1 0 0 1 854.6457 73.13386 Tm
-(Sparksmith example) Tj
+(Sparksmith) Tj
 ET
 BT
 /F1 4.7375693 Tf
@@ -1764,7 +1764,7 @@ ET
 BT
 /F1 7.895949 Tf
 1 0 0 1 1010.5512 73.13386 Tm
-(Sparksmith e2e run (agent)) Tj
+(Sparksmith Hardware Team) Tj
 ET
 BT
 /F1 4.7375693 Tf
@@ -6188,15 +6188,15 @@ endobj
 xref
 0 10
 0000000000 65535 f
-0000088012 00000 n
-0000087942 00000 n
+0000087992 00000 n
+0000087922 00000 n
 0000000016 00000 n
 0000000122 00000 n
-0000088066 00000 n
+0000088046 00000 n
 0000000233 00000 n
 0000000412 00000 n
-0000019830 00000 n
-0000020010 00000 n
+0000019820 00000 n
+0000020000 00000 n
 trailer
 <<
   /Size 10
@@ -6204,5 +6204,5 @@ trailer
   /Info 5 0 R
 >>
 startxref
-88143
+88123
 %%EOF

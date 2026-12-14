@@ -339,11 +339,18 @@ pub fn button(
         .align_alternatives(&[])
         .gap(0.0)
         .show(|ui| {
+            let show_studio_export = studio.as_ref().is_some_and(|s| s.realistic);
+            let footer_h = if show_studio_export {
+                t.control_height + t.space_12
+            } else {
+                0.0
+            };
+            let scroll_max_h = (max_height - footer_h).max(t.control_height * 4.0);
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical()
                 .id_salt("layer-popover")
-                .min_scrolled_height(max_height)
-                .max_height(max_height)
+                .max_height(scroll_max_h)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     crate::kit::form(ui, |ui| {
                         let inner_w = POPOVER_WIDTH - t.space_8;
@@ -361,6 +368,24 @@ pub fn button(
                         ui.add_space(t.space_8);
                     });
                 });
+            if let Some(studio_controls) = studio.as_mut()
+                && studio_controls.realistic
+            {
+                crate::kit::rule(ui);
+                ui.add_space(t.space_4);
+                ui.horizontal(|ui| {
+                    if sparksmith_ui::ui_kit::button(
+                        ui,
+                        "Export Studio Render…",
+                        sparksmith_ui::ui_kit::Button::Normal,
+                    )
+                    .clicked()
+                    {
+                        *studio_controls.export_studio_render = true;
+                        ui.close();
+                    }
+                });
+            }
         });
     changed
 }
@@ -401,7 +426,8 @@ fn explode_row(ui: &mut Ui, explode: &mut f32) -> bool {
 /// whether it was toggled.
 fn follow_row(ui: &mut Ui, follow: &mut bool, label: &str) -> bool {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + t.space_4, rect.center().y),
         Align2::LEFT_CENTER,
@@ -464,7 +490,8 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
     use crate::lighting::StudioBackdrop;
     use crate::pcb_renderer::StudioPreset;
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + t.space_4, rect.center().y),
         Align2::LEFT_CENTER,
@@ -504,20 +531,6 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
                 }
             });
         }
-        ui.add_space(t.space_4);
-        ui.horizontal(|ui| {
-            if sparksmith_ui::ui_kit::button(
-                ui,
-                "Export Studio Render…",
-                sparksmith_ui::ui_kit::Button::Normal,
-            )
-            .clicked()
-            {
-                *studio.export_studio_render = true;
-                ui.close();
-            }
-            ui.add_space(t.space_8);
-        });
     }
     crate::kit::hint(
         ui,
@@ -533,7 +546,8 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
 fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
     use crate::pdn_heatmap::PdnOverlayMode;
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + t.space_4, rect.center().y),
         Align2::LEFT_CENTER,
@@ -647,7 +661,8 @@ fn popover_with_plan(
     mut plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
 ) -> bool {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + t.space_4, rect.center().y),
         Align2::LEFT_CENTER,

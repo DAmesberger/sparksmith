@@ -1739,12 +1739,25 @@ fn connector_pin_numbers(project: Option<&Project>, designator: &str) -> Vec<Str
     if let Ok(resolved) = sparksmith_core::instances::resolve(&project.library, inst)
         && let Some(phys) = resolved.physical
     {
+        let electrical_terms: std::collections::BTreeSet<_> = resolved
+            .component
+            .definition
+            .terminals
+            .iter()
+            .filter(|t| t.is_electrical())
+            .map(|t| t.id)
+            .collect();
         let mut pads: Vec<String> = phys
             .footprint
             .definition
             .pads
             .iter()
             .filter(|p| !p.number.is_empty())
+            .filter(|p| {
+                p.terminal
+                    .and_then(|pkg_term| phys.binding.definition.terminal_of(pkg_term))
+                    .is_some_and(|comp_term| electrical_terms.contains(&comp_term))
+            })
             .map(|p| p.number.clone())
             .collect();
         pads.dedup();
@@ -1993,15 +2006,16 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
             }
         });
 
-        let tab_h = 360.0;
+        let has_ic_editor = state.tab == AssemblyTab::Interconnects && state.ic_editor.is_some();
+        let footer_reserve = if has_ic_editor { 48.0 } else { 0.0 };
+        let tab_h = (ctx.content_rect().height() - 340.0 - footer_reserve).clamp(220.0, 420.0);
         ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+        let mut ic_footer_action: Option<bool> = None;
         egui::ScrollArea::vertical()
             .id_salt("asm-tab-scroll")
-            .min_scrolled_height(tab_h)
             .max_height(tab_h)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.set_min_height(tab_h);
                 let inner_w = (ui.available_width() - 12.0).max(200.0);
                 ui.set_max_width(inner_w);
                 match state.tab {
@@ -2020,8 +2034,36 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                         render_bom_panel_tab(ctx, ui, state);
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(12.0);
             });
+        if state.tab == AssemblyTab::Interconnects && state.ic_editor.is_some() {
+            kit::rule(ui);
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Save interconnect", Button::Primary).clicked() {
+                    ic_footer_action = Some(true);
+                }
+                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                    ic_footer_action = Some(false);
+                }
+            });
+        }
+        match ic_footer_action {
+            Some(true) => {
+                if let Some(draft) = state.ic_editor.clone() {
+                    match draft
+                        .build_interconnect()
+                        .and_then(|ic| state.upsert_interconnect(draft.editing_id.as_deref(), ic))
+                    {
+                        Ok(()) => state.ic_editor = None,
+                        Err(e) => state.error = Some(e),
+                    }
+                }
+            }
+            Some(false) => {
+                state.ic_editor = None;
+            }
+            None => {}
+        }
     });
 
     if closed {
@@ -2486,7 +2528,7 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                         };
                         kit::value_row(ui, id, &summary);
                         for f in &ric.mechanical_findings {
-                            kit::warning_row(ui, &format!("[{}] {}", f.code, f.message));
+                            kit::warning_row(ui, &f.message);
                         }
                         for line in &ric.detail_lines {
                             kit::note(ui, line);
@@ -2724,16 +2766,11 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                 }
             }
 
-            kit::actions(ui, |ui| {
-                if ui_kit::button(ui, "Save interconnect", Button::Primary).clicked() {
-                    save_ic = Some((draft.editing_id.clone(), draft.build_interconnect()));
-                }
-                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
-                    close_ic = true;
-                }
-            });
+            // Save/Cancel actions are pinned below the tab scroll area so they are never clipped.
         });
     }
+
+    let _ = (&mut save_ic, &mut close_ic);
 
     if let Some((editing_id, built)) = save_ic {
         match built.and_then(|ic| state.upsert_interconnect(editing_id.as_deref(), ic)) {
@@ -2760,7 +2797,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
                 kit::note(ui, "No cross-board ERC or 3D collision errors.");
             } else {
                 for f in errors {
-                    let mut text = format!("[{}] {}", f.code, f.message);
+                    let mut text = f.message.clone();
                     if let Some(at) = f.at_mm {
                         text.push_str(&format!(" @ ({:.2}, {:.2}, {:.2}) mm", at[0], at[1], at[2]));
                     }
@@ -2784,7 +2821,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
                 kit::note(ui, "No warnings.");
             } else {
                 for f in warnings {
-                    let mut text = format!("[{}] {}", f.code, f.message);
+                    let mut text = f.message.clone();
                     if let Some(at) = f.at_mm {
                         text.push_str(&format!(" @ ({:.2}, {:.2}, {:.2}) mm", at[0], at[1], at[2]));
                     }

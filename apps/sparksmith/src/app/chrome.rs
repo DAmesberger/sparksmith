@@ -399,12 +399,18 @@ impl App {
                         "open",
                         |ui| {
                             open = recent_menu(ui, &projects);
+                            if open.is_some() {
+                                ui.close();
+                            }
                             chosen = chosen.or(menu_bar::show_rows(ui, &clear));
                         },
                     );
                 }
                 chosen = chosen.or(menu_bar::show_rows(ui, &tail));
             });
+        if open.is_some() || chosen.is_some() {
+            Container::close_all_popups(&ctx);
+        }
         if let Some(path) = open {
             if self.in_home() {
                 self.files.keep_recoveries_for_later();
@@ -1391,7 +1397,7 @@ fn bar_icon(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> egui::
         ui.painter(),
         rect.shrink(t.space_4),
         icon,
-        Some(true),
+        Some(sparksmith_ui::theme::is_dark()),
         if enabled { 1.0 } else { 0.35 },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));

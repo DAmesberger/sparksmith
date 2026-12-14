@@ -186,11 +186,20 @@ impl Default for StudioRenderOptions {
 }
 
 /// Thread-safe progress and cancellation handle for an offscreen Studio Render.
-#[derive(Default)]
 pub struct StudioRenderWatch {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     done_steps: AtomicU32,
     total_steps: AtomicU32,
+}
+
+impl Default for StudioRenderWatch {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            done_steps: AtomicU32::new(0),
+            total_steps: AtomicU32::new(0),
+        }
+    }
 }
 
 impl StudioRenderWatch {
@@ -204,6 +213,10 @@ impl StudioRenderWatch {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     pub fn set_total(&self, total: u32) {
@@ -469,12 +482,25 @@ pub fn render_studio_png(
     let samples = options.samples.clamp(1, MAX_STUDIO_SAMPLES);
     let aspect = f64::from(full_w) / f64::from(full_h);
 
-    let model = sparksmith_solidcraft::project::build(project)
-        .map_err(|e| format!("failed to build 3D board model: {e}"))?;
+    let sources = sparksmith_solidcraft::models::imported::SourceCache::default();
+    let cancel = watch.map(StudioRenderWatch::cancel_flag);
+    let model = sparksmith_solidcraft::project::build_flat(
+        project,
+        &sources,
+        cancel,
+        sparksmith_solidcraft::project::Flat::Meshed,
+    )
+    .map_err(|e| match e {
+        sparksmith_solidcraft::Error::Cancelled => "Studio render cancelled".to_owned(),
+        other => format!("failed to build 3D board model: {other}"),
+    })?;
     if watch.is_some_and(StudioRenderWatch::is_cancelled) {
         return Err("Studio render cancelled".into());
     }
-    let scene = crate::model_scene::build(model.geometry, &model.stack)?;
+    let mut geometry = model.geometry;
+    let mut markings = sparksmith_solidcraft::marking::board::BoardMarkings::default();
+    geometry.extend(markings.decals(project, &geometry, &model.sources));
+    let scene = crate::model_scene::build(geometry, &model.stack)?;
 
     let mut viewport = Viewport::detached();
     viewport.set_model(scene);
