@@ -403,7 +403,7 @@ mod tests {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut engine = Engine::demo()?;
         let net = engine.project().nets.first().ok_or("no net")?.id;
-        let [w, h] = engine.project().board_size;
+        let [w, h] = engine.project().board_size.to_mm_f64();
         for y in [h - 2.0, h - 4.0] {
             engine.apply(
                 engine.revision(),

@@ -18,7 +18,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// over copper by design hidden.
 fn bare(engine: &Engine) -> PcbEditor {
     let mut editor = PcbEditor::default();
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
     (editor.zoom, editor.pan) = frame_view(rect, board, [[0.0, 0.0], board], false);
     editor.layers.silk_top = false;
@@ -36,10 +36,9 @@ fn near_drilled(editor: &PcbEditor, project: &Project, p: Point, margin: f64) ->
         .board_pads
         .iter()
         .any(|b| b.outline.distance(p, true) < margin)
-        || project
-            .vias
-            .iter()
-            .any(|v| sparksmith_core::geometry::distance(v.position, p) < v.diameter / 2.0 + margin)
+        || project.vias.iter().any(|v| {
+            sparksmith_core::geometry::distance(v.position_mm(), p) < v.diameter_mm() / 2.0 + margin
+        })
 }
 
 /// Every shape of a frame, flattened, in paint order.
@@ -118,14 +117,16 @@ fn no_other_layer_covers_the_active_layers_copper() -> TestResult {
             let mut checked = 0;
             for track in project.tracks.iter().filter(|t| t.layer == layer) {
                 // Only tracks whose middle is a clear pixel inside.
-                if track.width / 2.0 * scale < 1.6 {
+                if track.width_mm() / 2.0 * scale < 1.6 {
                     continue;
                 }
+                let start = track.start_mm();
+                let end = track.end_mm();
                 for k in 1..20 {
                     let s = f64::from(k) / 20.0;
                     let p = [
-                        track.start[0] + (track.end[0] - track.start[0]) * s,
-                        track.start[1] + (track.end[1] - track.start[1]) * s,
+                        start[0] + (end[0] - start[0]) * s,
+                        start[1] + (end[1] - start[1]) * s,
                     ];
                     if near_drilled(&editor, project, p, 0.3) {
                         continue;
@@ -153,10 +154,11 @@ fn no_other_layer_covers_the_active_layers_copper() -> TestResult {
                 let Some(mesh) = editor.fill_meshes.mesh(fill.id) else {
                     continue;
                 };
+                let board_size = project.board_size.to_mm_f64();
                 let mut x = 0.0;
-                while x < project.board_size[0] {
+                while x < board_size[0] {
                     let mut y = 0.0;
-                    while y < project.board_size[1] {
+                    while y < board_size[1] {
                         let p = [x, y];
                         let inside = [
                             [0.0, 0.0],
@@ -258,10 +260,9 @@ fn each_focus_mode_paints_what_it_says() -> TestResult {
         .iter()
         .find(|t| t.layer == CopperLayer::Bottom)
         .ok_or("a bottom track")?;
-    let mid = [
-        (track.start[0] + track.end[0]) / 2.0,
-        (track.start[1] + track.end[1]) / 2.0,
-    ];
+    let start = track.start_mm();
+    let end = track.end_mm();
+    let mid = [(start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0];
     let metric = TextMetric::default();
     editor.select_at(project, mid, 0.0, metric);
     assert_eq!(editor.track, Some(track.id), "picked under Dim others");
@@ -298,14 +299,17 @@ fn each_focus_mode_paints_what_it_says() -> TestResult {
     Ok(())
 }
 
-fn rectangle(lo: Point, hi: Point) -> Outline {
-    Outline {
-        start: lo,
-        segments: [[hi[0], lo[1]], hi, [lo[0], hi[1]], lo]
-            .into_iter()
-            .map(|to| Segment::Line { to })
-            .collect(),
-    }
+fn rectangle(lo: Point, hi: Point) -> sparksmith_core::Result<Outline> {
+    let start = sparksmith_core::units::PointNm::from_mm_f64_rounded(lo)?;
+    let segments = [[hi[0], lo[1]], hi, [lo[0], hi[1]], lo]
+        .into_iter()
+        .map(|to| {
+            Ok(Segment::Line {
+                to: sparksmith_core::units::PointNm::from_mm_f64_rounded(to)?,
+            })
+        })
+        .collect::<sparksmith_core::Result<Vec<_>>>()?;
+    Ok(Outline { start, segments })
 }
 
 /// Keepouts draw over all copper, hatched, with the layers they apply to,
@@ -327,7 +331,7 @@ fn keepouts_show_over_all_copper_in_every_mode() -> TestResult {
         project.keepouts.push(Keepout {
             id,
             name: name.into(),
-            outline: rectangle(lo, hi),
+            outline: rectangle(lo, hi)?,
             layers,
             forbid: KeepoutRules::default(),
         });
@@ -388,7 +392,8 @@ fn keepouts_show_over_all_copper_in_every_mode() -> TestResult {
 fn clear_of_copper(editor: &PcbEditor, project: &Project, p: Point, margin: f64) -> bool {
     !near_drilled(editor, project, p, margin)
         && project.tracks.iter().all(|t| {
-            sparksmith_core::geometry::segment_distance(p, t.start, t.end) > t.width / 2.0 + margin
+            sparksmith_core::geometry::segment_distance(p, t.start_mm(), t.end_mm())
+                > t.width_mm() / 2.0 + margin
         })
 }
 
@@ -398,7 +403,7 @@ fn open_pour(
     project: &Project,
     mesh: &super::fill_paint::FillMesh,
 ) -> Option<Point> {
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size.to_mm_f64();
     (1..40)
         .flat_map(|i| (1..40).map(move |j| [w * f64::from(i) / 40.0, h * f64::from(j) / 40.0]))
         .find(|p| {
@@ -445,7 +450,8 @@ fn a_far_active_pour_lets_the_near_side_read() -> TestResult {
         let at = [b.min[0] + 0.2 * (b.max[0] - b.min[0]), b.center()[1]];
         // Off the active layer's tracks, which lie on top by design.
         let on_track = project.tracks.iter().any(|t| {
-            sparksmith_core::geometry::segment_distance(at, t.start, t.end) < t.width / 2.0 + 0.2
+            sparksmith_core::geometry::segment_distance(at, t.start_mm(), t.end_mm())
+                < t.width_mm() / 2.0 + 0.2
         });
         if on_track
             || !pad.contains(at)

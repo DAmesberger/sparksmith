@@ -397,8 +397,15 @@ pub struct SchematicEditor {
     /// revision: the app joins it to the create, one undo step.
     template_join: Option<u64>,
     /// A component the palette, opened from the PCB workspace, chose for
-    /// the board, and whether the palette has just made it.
-    board_pick: Option<(ComponentRef, bool)>,
+    /// the board, its explicit package/footprint choice (if any), and whether
+    /// the palette has just made it.
+    board_pick: Option<(
+        ComponentRef,
+        Option<sparksmith_core::model::PhysicalChoice>,
+        bool,
+    )>,
+    /// Explicit package/footprint choice armed alongside `self.component`.
+    physical: Option<sparksmith_core::model::PhysicalChoice>,
     /// The Resolve parts card.
     resolve: ResolveParts,
     /// New Part… was chosen: the app opens the component's Parts editor.
@@ -501,6 +508,7 @@ impl Default for SchematicEditor {
             template_form: None,
             making: None,
             board_pick: None,
+            physical: None,
             template_armed: None,
             place_values: Vec::new(),
             template_undo: None,
@@ -557,10 +565,13 @@ fn ghost_unit(project: &Project, component: ComponentRef) -> Option<PlacedUnit> 
 }
 
 /// What placing `component` creates: its first representation and unit and
-/// its first offered implementation, if any (the core's
-/// `instances::first_choices`, which `component.place` uses when they are
-/// left out).
-fn first_choices(project: &Project, component: ComponentRef) -> Option<(NewInstance, &Unit)> {
+/// either the explicitly chosen `physical` implementation/footprint or (when
+/// unambiguous / omitted) its first offered implementation.
+fn choices_for(
+    project: &Project,
+    component: ComponentRef,
+    physical: Option<sparksmith_core::model::PhysicalChoice>,
+) -> Option<(NewInstance, &Unit)> {
     let first = sparksmith_core::instances::first_choices(project, component)?;
     let library = &project.library;
     let published = library.component(component)?;
@@ -570,6 +581,22 @@ fn first_choices(project: &Project, component: ComponentRef) -> Option<(NewInsta
         .iter()
         .find(|r| r.id == first.representation)?;
     let unit = library.symbol(symbol_ref)?.definition.unit(first.unit)?;
+    let chosen_physical = match physical {
+        Some(choice) => {
+            let b_ref = published.definition.implementation(choice.binding)?;
+            let binding = library.binding(b_ref)?;
+            if !binding
+                .definition
+                .footprints
+                .iter()
+                .any(|f| f.id == choice.footprint)
+            {
+                return None;
+            }
+            Some(choice)
+        }
+        None => first.physical,
+    };
     Some((
         NewInstance {
             sheet: None,
@@ -579,10 +606,15 @@ fn first_choices(project: &Project, component: ComponentRef) -> Option<(NewInsta
             representation: Some(first.representation),
             unit: Some(first.unit),
             position: Some(PointNm::ORIGIN),
-            physical: first.physical,
+            physical: chosen_physical,
         },
         unit,
     ))
+}
+
+/// What placing `component` creates when no explicit package choice is given.
+fn first_choices(project: &Project, component: ComponentRef) -> Option<(NewInstance, &Unit)> {
+    choices_for(project, component, None)
 }
 
 /// A component lineage and the values a new Part of it is rated at.
@@ -691,7 +723,7 @@ impl SchematicEditor {
     /// A component just created from a template: arm placement of it.
     pub fn arm_created(&mut self, ctx: &egui::Context, engine: &Engine, component: ComponentRef) {
         if self.palette.for_board() {
-            self.board_pick = Some((component, true));
+            self.board_pick = Some((component, None, true));
             return;
         }
         let project = engine.project();
@@ -706,6 +738,7 @@ impl SchematicEditor {
         }
         self.select(None, None, project);
         self.component = Some(component);
+        self.physical = None;
         self.tool = Tool::Place;
         self.wire = None;
         self.template_armed = Some(engine.revision());
@@ -733,9 +766,10 @@ impl SchematicEditor {
                     sparksmith_core::catalog::generic::generators::component_of(standing)
                 {
                     if self.palette.for_board() {
-                        self.board_pick = Some((component, false));
+                        self.board_pick = Some((component, None, false));
                     } else {
                         self.component = Some(component);
+                        self.physical = None;
                         self.tool = Tool::Place;
                     }
                 }
@@ -841,11 +875,21 @@ impl SchematicEditor {
     ) -> Option<Operation> {
         let made = self.settle_template(ui.ctx(), engine);
         let project = engine.project();
-        let placeable = |c: ComponentRef| crate::pcb_editor::board_part(project, c).is_some();
+        let placeable = |c: ComponentRef| crate::pcb_editor::board_part(project, c, None).is_some();
         match self.palette.show(ui, area, engine, &placeable) {
-            Some(PaletteAction::Place { component, .. } | PaletteAction::Pick(component)) => {
+            Some(
+                PaletteAction::Place {
+                    component,
+                    physical,
+                    ..
+                }
+                | PaletteAction::Pick {
+                    component,
+                    physical,
+                },
+            ) => {
                 self.palette.close();
-                self.board_pick = Some((component, false));
+                self.board_pick = Some((component, physical, false));
             }
             Some(PaletteAction::FromTemplate { hit, query }) => {
                 let request = crate::generators::MakeRequest::of_preset(&hit);
@@ -864,9 +908,15 @@ impl SchematicEditor {
         made
     }
 
-    /// The component chosen for the board, once, and whether the palette
-    /// has just made it.
-    pub fn take_board_pick(&mut self) -> Option<(ComponentRef, bool)> {
+    /// The component chosen for the board, once, its explicit physical choice
+    /// (if any), and whether the palette has just made it.
+    pub fn take_board_pick(
+        &mut self,
+    ) -> Option<(
+        ComponentRef,
+        Option<sparksmith_core::model::PhysicalChoice>,
+        bool,
+    )> {
         self.board_pick.take()
     }
 
@@ -1783,7 +1833,8 @@ impl SchematicEditor {
         if self.draft_id != id {
             if let Some(instance) = id.and_then(|id| project.instance(id)) {
                 self.draft_reference = instance.designator.clone();
-                self.draft_companion = instance.companion_of.clone().unwrap_or_default();
+                self.draft_companion =
+                    instance_card::format_companion_target(project, instance.companion_of);
                 self.draft_fields = shown_fields(project, instance);
             }
             self.draft_id = id;
@@ -2158,9 +2209,10 @@ impl SchematicEditor {
         match chosen {
             Some(PaletteAction::Place {
                 component,
+                physical,
                 keep_open,
             }) => {
-                if let Some((request, unit)) = first_choices(project, component)
+                if let Some((request, unit)) = choices_for(project, component, physical)
                     && let Some(position) = sheet_nm(self.drop_point(
                         project,
                         unit,
@@ -2175,12 +2227,17 @@ impl SchematicEditor {
                     })));
                 }
                 self.component = Some(component);
+                self.physical = physical;
                 if !keep_open {
                     self.tool = Tool::Select;
                 }
             }
-            Some(PaletteAction::Pick(component)) => {
+            Some(PaletteAction::Pick {
+                component,
+                physical,
+            }) => {
                 self.component = Some(component);
+                self.physical = physical;
                 self.tool = Tool::Place;
             }
             Some(PaletteAction::Assign { instances, part }) => {
@@ -2830,8 +2887,9 @@ impl SchematicEditor {
                     self.tool = Tool::Select;
                 }
                 Tool::Place => {
-                    if let Some((request, _)) =
-                        self.component.and_then(|c| first_choices(project, c))
+                    if let Some((request, _)) = self
+                        .component
+                        .and_then(|c| choices_for(project, c, self.physical))
                         && let Some(position) = sheet_nm(world(pointer))
                     {
                         // The first placement finishes the create.

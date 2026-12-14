@@ -952,11 +952,8 @@ fn tree(
         || lit.block.is_some()
         || lit.fill.is_some();
     if folder(ui, menu, "pcb", 1, "PCB", "", pcb_lit, true) {
-        let size = format!(
-            "{} × {} mm",
-            kit::number_text(project.board_size[0]),
-            kit::number_text(project.board_size[1])
-        );
+        let [bw, bh] = project.board_size_mm();
+        let size = format!("{} × {} mm", kit::number_text(bw), kit::number_text(bh));
         let (issue, tip) = issue_mark(badges.board.as_ref(), "");
         if kit::tree_row(
             ui,

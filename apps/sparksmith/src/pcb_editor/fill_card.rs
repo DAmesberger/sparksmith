@@ -123,17 +123,37 @@ impl PcbEditor {
         ui.add_enabled_ui(!locked, |ui| {
             kit::section(ui, "pcb-fill-rules", "Clearance", true, None, |ui| {
                 let s = &mut d.settings;
-                let mut own = s.clearance.is_some();
-                rule_or_own(ui, "Clearance", &mut own, &rule(mm(rules.clearance)));
-                s.clearance = own.then(|| s.clearance.unwrap_or(rules.clearance));
-                if let Some(v) = &mut s.clearance {
-                    kit::number_row(ui, "Gap", v, "mm", MM_RANGE);
+                let mut own = s.clearance_nm.is_some();
+                rule_or_own(
+                    ui,
+                    "Clearance",
+                    &mut own,
+                    &rule(mm(rules.clearance_nm.to_mm_f64())),
+                );
+                s.clearance_nm = own.then(|| s.clearance_nm.unwrap_or(rules.clearance_nm));
+                if let Some(v) = &mut s.clearance_nm {
+                    let mut mv = v.to_mm_f64();
+                    if kit::number_row(ui, "Gap", &mut mv, "mm", MM_RANGE)
+                        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(mv)
+                    {
+                        *v = nm;
+                    }
                 }
-                let mut own = s.width_min.is_some();
-                rule_or_own(ui, "Min width", &mut own, &rule(mm(rules.width_min)));
-                s.width_min = own.then(|| s.width_min.unwrap_or(rules.width_min));
-                if let Some(v) = &mut s.width_min {
-                    kit::number_row(ui, "Width", v, "mm", MM_RANGE);
+                let mut own = s.width_min_nm.is_some();
+                rule_or_own(
+                    ui,
+                    "Min width",
+                    &mut own,
+                    &rule(mm(rules.width_min_nm.to_mm_f64())),
+                );
+                s.width_min_nm = own.then(|| s.width_min_nm.unwrap_or(rules.width_min_nm));
+                if let Some(v) = &mut s.width_min_nm {
+                    let mut mv = v.to_mm_f64();
+                    if kit::number_row(ui, "Width", &mut mv, "mm", MM_RANGE)
+                        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(mv)
+                    {
+                        *v = nm;
+                    }
                 }
             });
             kit::section(ui, "pcb-fill-connect", "Connections", true, None, |ui| {
@@ -162,7 +182,7 @@ impl PcbEditor {
                 let thermal = rule(format!(
                     "{} × {}",
                     rules.thermal.spoke_count,
-                    mm(rules.thermal.spoke_width)
+                    mm(rules.thermal.spoke_width_mm())
                 ));
                 rule_or_own(ui, "Thermals", &mut own, &thermal);
                 s.thermal = own.then(|| s.thermal.unwrap_or(rules.thermal));
@@ -177,17 +197,35 @@ impl PcbEditor {
                 kit::choice_row(ui, "Copper", &mut hatched, &options);
                 s.hatch = hatched.then(|| {
                     s.hatch.unwrap_or(Hatch {
-                        width: 0.25,
-                        gap: 0.5,
-                        angle_deg: 45.0,
+                        width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.25)
+                            .unwrap_or(sparksmith_core::units::Nm::ZERO),
+                        gap_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.5)
+                            .unwrap_or(sparksmith_core::units::Nm::ZERO),
+                        angle_mdeg: sparksmith_core::units::Angle::from_degrees_f64_rounded(45.0)
+                            .unwrap_or(sparksmith_core::units::Angle::ZERO),
                     })
                 });
                 if let Some(h) = &mut s.hatch {
-                    kit::number_row(ui, "Line width", &mut h.width, "mm", HATCH_RANGE);
-                    kit::number_row(ui, "Opening", &mut h.gap, "mm", HATCH_RANGE);
-                    kit::number_row(ui, "Angle", &mut h.angle_deg, "°", ANGLE_RANGE);
+                    let mut w = h.width_mm();
+                    if kit::number_row(ui, "Line width", &mut w, "mm", HATCH_RANGE)
+                        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(w)
+                    {
+                        h.width_nm = nm;
+                    }
+                    let mut g = h.gap_mm();
+                    if kit::number_row(ui, "Opening", &mut g, "mm", HATCH_RANGE)
+                        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(g)
+                    {
+                        h.gap_nm = nm;
+                    }
+                    let mut a = h.angle_deg();
+                    if kit::number_row(ui, "Angle", &mut a, "°", ANGLE_RANGE)
+                        && let Ok(ang) = sparksmith_core::units::Angle::from_degrees_f64_rounded(a)
+                    {
+                        h.angle_mdeg = ang;
+                    }
                 }
-                island_rows(ui, &mut s.islands, rules.island_area_min);
+                island_rows(ui, &mut s.islands, rules.island_area_min_um2);
             });
         })
         .response
@@ -238,15 +276,30 @@ impl PcbEditor {
 }
 
 fn thermal_rows(ui: &mut Ui, t: &mut ThermalRelief) {
-    kit::number_row(ui, "Spoke width", &mut t.spoke_width, "mm", MM_RANGE);
-    kit::number_row(ui, "Relief gap", &mut t.gap, "mm", MM_RANGE);
+    let mut spoke_w = t.spoke_width_mm();
+    if kit::number_row(ui, "Spoke width", &mut spoke_w, "mm", MM_RANGE)
+        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(spoke_w)
+    {
+        t.spoke_width_nm = nm;
+    }
+    let mut gap = t.gap_nm.to_mm_f64();
+    if kit::number_row(ui, "Relief gap", &mut gap, "mm", MM_RANGE)
+        && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(gap)
+    {
+        t.gap_nm = nm;
+    }
     let mut count = f64::from(t.spoke_count);
     kit::number_row(ui, "Spokes", &mut count, "", SPOKES_RANGE);
     t.spoke_count = count.round().clamp(1.0, 8.0) as u32;
-    kit::number_row(ui, "Spoke angle", &mut t.angle_deg, "°", ANGLE_RANGE);
+    let mut angle = t.angle_deg();
+    if kit::number_row(ui, "Spoke angle", &mut angle, "°", ANGLE_RANGE)
+        && let Ok(ang) = sparksmith_core::units::Angle::from_degrees_f64_rounded(angle)
+    {
+        t.angle_mdeg = ang;
+    }
 }
 
-fn island_rows(ui: &mut Ui, islands: &mut IslandRemoval, rule_area: f64) {
+fn island_rows(ui: &mut Ui, islands: &mut IslandRemoval, rule_area_um2: u64) {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Never,
@@ -268,10 +321,13 @@ fn island_rows(ui: &mut Ui, islands: &mut IslandRemoval, rule_area: f64) {
         (Kind::Never, _) => IslandRemoval::Never,
         (Kind::Unconnected, _) => IslandRemoval::Unconnected,
         (Kind::Below, IslandRemoval::BelowArea(a)) => IslandRemoval::BelowArea(a),
-        (Kind::Below, _) => IslandRemoval::BelowArea(rule_area.max(1.0)),
+        (Kind::Below, _) => IslandRemoval::BelowArea(rule_area_um2.max(1_000_000)),
     };
-    if let IslandRemoval::BelowArea(area) = islands {
-        kit::number_row(ui, "Below", area, "mm²", AREA_RANGE);
+    if let IslandRemoval::BelowArea(area_um2) = islands {
+        let mut area_mm2 = (*area_um2 as f64) / 1_000_000.0;
+        if kit::number_row(ui, "Below", &mut area_mm2, "mm²", AREA_RANGE) {
+            *area_um2 = (area_mm2.max(0.0) * 1_000_000.0).round() as u64;
+        }
     }
 }
 

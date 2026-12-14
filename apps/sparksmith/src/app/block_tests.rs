@@ -24,11 +24,14 @@ fn layout() -> Fallible<(Ax, [Id; 2])> {
             .id;
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
         parts.push(instance);
@@ -99,7 +102,7 @@ fn place(ax: &Ax, id: Id) -> Fallible<Point> {
         .project()
         .placement_of(id)
         .ok_or("not placed")?
-        .position)
+        .position_mm())
 }
 
 fn said(ax: &Ax, text: &str) -> bool {

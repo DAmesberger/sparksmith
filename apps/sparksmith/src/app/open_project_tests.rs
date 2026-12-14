@@ -279,7 +279,9 @@ fn a_dialog_never_overwrites_what_changed_under_it() -> Fallible {
         let mut fabrication = project.fabrication;
         fabrication.mask_colour = sparksmith_core::MaskColour::Yellow;
         let mut stackup = project.stackup.clone();
-        stackup.dielectrics[0].thickness_mm += 0.3;
+        let next_thickness = stackup.dielectrics[0].thickness_mm() + 0.3;
+        stackup.dielectrics[0].thickness_nm =
+            sparksmith_core::units::Nm::from_mm_f64_rounded(next_thickness)?;
         use sparksmith_core::layout::{LayoutCommand, restack::StackupEdit};
         for operation in [
             LayoutCommand::SetFabrication(fabrication),

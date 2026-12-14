@@ -25,7 +25,7 @@ impl PcbEditor {
         let rect = crate::shell::canvas_clear(ctx, surface);
         super::super::board_view(
             rect,
-            project.board_size,
+            project.board_size.to_mm_f64(),
             self.zoom,
             self.pan,
             self.from_bottom,
@@ -59,11 +59,14 @@ fn canvas() -> Fallible<Canvas> {
     for (instance, position) in parts.into_iter().zip([[10.0, 10.0], [25.0, 10.0]]) {
         run(
             &mut engine,
-            LayoutCommand::Move {
-                instance,
-                position,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             },
         )?;
     }
@@ -248,7 +251,7 @@ impl Canvas {
             .project()
             .placement_of(self.parts[part])
             .ok_or("not placed")?
-            .position)
+            .position_mm())
     }
 }
 
@@ -319,8 +322,11 @@ fn the_level_of_detail_changes_only_what_is_drawn() -> Fallible {
     let mut c = canvas()?;
     let track = c.engine.project().tracks.first().ok_or("no track")?.id;
     // A locked part's mark goes with the part.
-    c.layout(LayoutCommand::SetPlacementLock {
-        instance: c.parts[1],
+    c.layout(LayoutCommand::LockObjects {
+        objects: sparksmith_core::layout::several::Objects {
+            parts: vec![c.parts[1]],
+            ..Default::default()
+        },
         locked: true,
     })?;
     let before = c.engine.document().clone();
@@ -457,7 +463,8 @@ fn dragging_the_border_moves_the_block() -> Fallible {
     assert!(
         matches!(
             alone,
-            Some(Operation::Layout(LayoutCommand::Move { instance, .. })) if instance == c.parts[0]
+            Some(Operation::Layout(LayoutCommand::MoveParts { ref moves, .. }))
+                if moves.len() == 1 && moves[0].instance == c.parts[0]
         ),
         "{alone:?}"
     );
@@ -506,15 +513,21 @@ fn what_holds_a_block_is_named() -> Fallible {
         ids: vec![block],
         locked: false,
     })?;
-    c.layout(LayoutCommand::SetPlacementLock {
-        instance: r2,
+    c.layout(LayoutCommand::LockObjects {
+        objects: sparksmith_core::layout::several::Objects {
+            parts: vec![r2],
+            ..Default::default()
+        },
         locked: true,
     })?;
     assert!(c.drag(border, to, Modifiers::NONE).is_none());
     let said = c.toasts();
     assert!(said.iter().any(|t| t.contains("R2 is locked")), "{said:?}");
-    c.layout(LayoutCommand::SetPlacementLock {
-        instance: r2,
+    c.layout(LayoutCommand::LockObjects {
+        objects: sparksmith_core::layout::several::Objects {
+            parts: vec![r2],
+            ..Default::default()
+        },
         locked: false,
     })?;
     // R1 held from two edges.
@@ -697,7 +710,8 @@ fn example() -> Fallible<(Engine, Id)> {
             .iter()
             .filter(|p| !taken.contains(&p.instance))
             .map(|p| {
-                let d = (p.position[0] - at[0]).hypot(p.position[1] - at[1]);
+                let pos = p.position_mm();
+                let d = (pos[0] - at[0]).hypot(pos[1] - at[1]);
                 (d, p.instance)
             })
             .collect();
@@ -706,7 +720,7 @@ fn example() -> Fallible<(Engine, Id)> {
         taken.extend(parts.iter().copied());
         parts
     };
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let blocks = [
         ("Supply", near([board[0] * 0.2, board[1] * 0.3], 6)),
         ("USB", near([board[0] * 0.8, board[1] * 0.3], 5)),

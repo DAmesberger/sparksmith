@@ -72,7 +72,7 @@ fn on_screen(editor: &PcbEditor, engine: &Engine, board: Point) -> Pos2 {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
     board_view(
         rect,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         false,
@@ -177,24 +177,30 @@ fn a_part_offers_its_placement_actions() -> TestResult {
     let before = engine.project().placements[0].clone();
     assert_op!(
         editor.menu_act(&engine, Act::Rotate(r1)),
-        Some(Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: before.position,
-            rotation_deg: (before.rotation_deg + 90.0).rem_euclid(360.0),
-            layer: before.layer,
+        Some(Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r1,
+                position: before.position_mm(),
+                rotation_deg: (before.rotation_deg() + 90.0).rem_euclid(360.0),
+                layer: before.layer,
+            }],
+            copper: None,
         }))
     );
     assert_op!(
         editor.menu_act(&engine, Act::Flip(r1)),
-        Some(Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: before.position,
-            rotation_deg: before.rotation_deg,
-            layer: if before.layer == Layer::Top {
-                Layer::Bottom
-            } else {
-                Layer::Top
-            },
+        Some(Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: r1,
+                position: before.position_mm(),
+                rotation_deg: before.rotation_deg(),
+                layer: if before.layer == Layer::Top {
+                    Layer::Bottom
+                } else {
+                    Layer::Top
+                },
+            }],
+            copper: None,
         }))
     );
     let lock = editor
@@ -202,8 +208,11 @@ fn a_part_offers_its_placement_actions() -> TestResult {
         .ok_or("lock")?;
     assert_op!(
         lock,
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r1,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         })
     );
@@ -246,11 +255,21 @@ fn a_track_or_via_offers_delete_and_its_net() -> TestResult {
     assert!(delete.key.as_ref().is_some_and(|k| !k.contains(", ")));
     assert_op!(
         editor.menu_act(&engine, Act::DeleteTrack(track)),
-        Some(Operation::Layout(LayoutCommand::DeleteTrack { id: track }))
+        Some(Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
+        }))
     );
     assert_op!(
         editor.menu_act(&engine, Act::DeleteVia(via)),
-        Some(Operation::Layout(LayoutCommand::DeleteVia { id: via }))
+        Some(Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                vias: vec![via],
+                ..Default::default()
+            },
+        }))
     );
     // The toggle has no net to light until something selected one.
     assert_eq!(enabled(&rows, "Highlight net"), Some(false));
@@ -303,7 +322,7 @@ fn a_right_click_selects_and_a_row_runs_its_command() -> TestResult {
     let mut editor = PcbEditor::default();
     frame(&mut editor, &engine, &ctx, vec![]);
     let placement = engine.project().placements[0].clone();
-    let at = on_screen(&editor, &engine, placement.position);
+    let at = on_screen(&editor, &engine, placement.position_mm());
     assert!(click(&mut editor, &engine, &ctx, at, PointerButton::Secondary).is_empty());
     assert_eq!(editor.selected_instance(), Some(placement.instance));
     assert_eq!(
@@ -315,8 +334,11 @@ fn a_right_click_selects_and_a_row_runs_its_command() -> TestResult {
     let sent = click(&mut editor, &engine, &ctx, lock, PointerButton::Primary);
     assert_op!(
         sent.first(),
-        Some(&Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: placement.instance,
+        Some(&Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![placement.instance],
+                ..Default::default()
+            },
             locked: true,
         }))
     );
@@ -379,8 +401,11 @@ fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> Te
         .id;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: locked_track,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![locked_track],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;

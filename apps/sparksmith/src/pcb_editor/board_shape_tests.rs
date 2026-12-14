@@ -90,9 +90,9 @@ fn board_of(size: Point, parameters: Vec<FootprintParam>) -> Result<BoardSketch>
         edges,
         next_feature: 1,
         solve: Default::default(),
-        solved: SolvedBoard::rectangle(size),
+        solved: SolvedBoard::rectangle(sparksmith_core::units::PointNm::from_mm_f64_rounded(size)?),
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: sparksmith_core::units::Nm::const_new(10_000),
         fault: None,
         idle: Vec::new(),
     };
@@ -456,7 +456,7 @@ fn deleting_a_named_curve_unnames_it_first() -> Fallible {
 
 fn sketch_engine(parameters: Vec<FootprintParam>) -> Fallible<Engine> {
     let mut file = Engine::demo()?.to_file();
-    let size = file.project.board_size;
+    let size = file.project.board_size.to_mm_f64();
     file.project.board_shape = BoardShape::Sketch(Box::new(board_of(size, parameters)?));
     Ok(Engine::from_file(file)?)
 }
@@ -489,7 +489,7 @@ fn edge_values_evaluate_board_parameters() -> Fallible {
     // solve does, before Shape mode ever made it a sketch.
     let demo = Engine::demo()?;
     assert!(matches!(demo.project().board_shape, BoardShape::Rectangle));
-    let [_, h] = demo.project().board_size;
+    let [_, h] = demo.project().board_size.to_mm_f64();
     assert!(edge_card::expression_error(demo.project(), "height / 2").is_none());
     let v = edge_card::evaluate(demo.project(), &Expr("height / 2".into()))
         .ok_or("height / 2 did not evaluate on a rectangle board")?;
@@ -673,7 +673,7 @@ fn the_shape_mode_draws_the_sketch_and_a_rectangle_commits_one_board_edit() -> F
     // R arms Rectangle; two clicks draw a cutout-free rectangle.
     let view = board_view(
         rect,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         1.0,
         egui::Vec2::ZERO,
         false,
@@ -845,10 +845,12 @@ fn the_placement_card_moves_and_resets_the_designator_in_one_step_each() -> Fall
     engine.apply(revision, op)?;
     assert_eq!(engine.revision(), revision + 1);
     let stored = |engine: &Engine| {
-        engine
-            .project()
-            .instance(id)
-            .map(|i| i.text_placements.values().next().map(|p| p.offset))
+        engine.project().instance(id).map(|i| {
+            i.text_placements
+                .values()
+                .next()
+                .map(|p| p.offset.to_mm_f64())
+        })
     };
     assert_eq!(stored(&engine), Some(Some([1.5, -0.5])));
     // The card shows the stored value and offers Reset.
@@ -1075,7 +1077,7 @@ impl Drawn {
         let (_, _, rect) = canvas(&mut editor, &engine, &ctx, vec![]);
         let view = board_view(
             rect,
-            engine.project().board_size,
+            engine.project().board_size.to_mm_f64(),
             1.0,
             egui::Vec2::ZERO,
             false,
@@ -1090,7 +1092,7 @@ impl Drawn {
 
     /// The point `fx`, `fy` of the way across the board, in mm.
     fn at(&self, fx: f64, fy: f64) -> Point {
-        let [w, h] = self.engine.project().board_size;
+        let [w, h] = self.engine.project().board_size.to_mm_f64();
         [w * fx, h * fy]
     }
 
@@ -1297,10 +1299,10 @@ fn an_open_spline_ends_on_enter_or_a_double_click_and_shows_its_open_ends() -> F
     assert_eq!(fault.kind, ShapeFaultKind::Open);
     for end in [a, c] {
         assert!(
-            fault
-                .at
-                .iter()
-                .any(|p| (p[0] - end[0]).hypot(p[1] - end[1]) < 0.01),
+            fault.at.iter().any(|p| {
+                let p = p.to_mm_f64();
+                (p[0] - end[0]).hypot(p[1] - end[1]) < 0.01
+            }),
             "{end:?} in {:?}",
             fault.at
         );
@@ -1348,7 +1350,7 @@ fn an_open_spline_ends_on_enter_or_a_double_click_and_shows_its_open_ends() -> F
 #[test]
 fn an_ellipse_gesture_is_one_step_and_a_cutout() -> Fallible {
     let mut d = Drawn::new()?;
-    let [w, h] = d.engine.project().board_size;
+    let [w, h] = d.engine.project().board_size.to_mm_f64();
     let r = (w.min(h) * 0.1).max(1.0);
     let centre = d.at(0.5, 0.5);
     let major = [centre[0] + 2.0 * r, centre[1]];
@@ -1572,7 +1574,7 @@ fn the_esp32_examples_holes_follow_the_board_width() -> Fallible {
         .board()
         .holes
         .iter()
-        .map(|h| h.at[0])
+        .map(|h| h.at_mm()[0])
         .collect();
     xs.sort_by(f64::total_cmp);
     assert_eq!(xs.len(), 3);
@@ -2031,7 +2033,7 @@ fn seen(from_bottom: bool) -> Fallible<Drawn> {
     let (_, _, rect) = canvas(&mut d.editor, &d.engine, &d.ctx, vec![]);
     d.view = board_view(
         rect,
-        d.engine.project().board_size,
+        d.engine.project().board_size.to_mm_f64(),
         1.0,
         egui::Vec2::ZERO,
         from_bottom,

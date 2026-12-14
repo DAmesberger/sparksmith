@@ -16,14 +16,13 @@ use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
 use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
 use sparksmith_assist::collab_client::{
-    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabRoomClient, CollabToken,
+    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabSessionHandle, CollabToken,
 };
 use sparksmith_assist::e2ee::{
-    AccountKeypair, DekRecipient, E2EE_REVISION_SCOPE, HubE2eeClient, HubE2eeEnvelope,
-    HubMilestoneTag, HubProjectE2eePolicy, HubRecipientKind, MilestoneStage, ProjectDek,
-    encrypt_project_bundle, keychain_load_keypair, keychain_store_keypair, project_aad_id,
-    unwrap_project_dek, wrap_dek_for_recipients,
+    AccountKeypair, HubE2eeClient, HubE2eeEnvelope, HubMilestoneTag, HubProjectE2eePolicy,
+    MilestoneStage, keychain_load_keypair, keychain_store_keypair,
 };
+use sparksmith_assist::fab_order::{FabProvidersManifest, fetch_fab_providers_manifest};
 use sparksmith_assist::hub_org::{
     HubOrgClient, OrgDetailReply, OrgPolicy, OrgSlug, OrgSummary, ProjectDetail, RolledUpBom,
 };
@@ -33,21 +32,21 @@ use sparksmith_assist::hub_review::{
     ResearchDocSummary, WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
-    DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
-    SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
-    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncVisibility,
-    UploadInput, build_contract_bom, build_upload_with_e2ee, default_hub_downloads_dir,
-    default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
-    format_bytes, suggest_project_slug,
+    DownloadedRemix, InitialProjectSettings, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore,
+    PublicFabContext, PushRevisionRequest, SyncBoardSlug, SyncEntryName, SyncError, SyncHash,
+    SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow, SyncProjectSort,
+    SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncSpdx, SyncUpdateProjectRequest,
+    SyncVisibility, build_contract_bom, default_hub_downloads_dir, default_remix_dir,
+    download_public_project, fetch_public_projects, fetch_share_top_preview, format_bytes,
+    suggest_project_slug,
 };
-use sparksmith_core::collab::{CollabPresence, CollabRole};
+use sparksmith_core::collab::CollabPresence;
 use sparksmith_core::format::EditorFile;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
 
 /// Standardized `sparksmith://` deep-link parser and arrival queue.
 pub(crate) mod deep_link {
@@ -547,28 +546,14 @@ impl VisibilityChoice {
 
 const MAX_PREVIEW_TEXTURES: usize = 48;
 
-/// Control commands sent from the UI thread to the background Co-op Room worker.
-enum CoopWorkerCmd {
-    Leave,
-}
-
-/// Live events delivered from the background Co-op Room worker back to [`App`].
-enum CoopWorkerEvent {
+/// Result sent back from the off-thread Co-op Room connection task.
+enum CoopConnectResult {
     Connected {
-        room_id: String,
-        session_id: String,
-        role: CollabRole,
-        server_seq: u64,
-        peers: Vec<CollabPresence>,
+        handle: Box<CollabSessionHandle>,
         invite_url: String,
     },
-    PeersUpdated {
-        peers: Vec<CollabPresence>,
-        server_seq: u64,
-        pending_ops: usize,
-    },
     PlanRequired(String),
-    Disconnected(Option<String>),
+    Failed(String),
 }
 
 /// UI actions emitted by the `Co-op Room` section inside `Project Sync…`.
@@ -593,11 +578,15 @@ pub(super) struct CoopRoomState {
     pub(super) error: Option<String>,
     pub(super) note: Option<String>,
     pub(super) busy: bool,
-    cmd_tx: Option<Sender<CoopWorkerCmd>>,
-    evt_rx: Option<Receiver<CoopWorkerEvent>>,
+    connecting: Option<Receiver<CoopConnectResult>>,
+    handle: Option<CollabSessionHandle>,
 }
 
 impl CoopRoomState {
+    pub(super) fn is_editing_live(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.role().can_edit())
+    }
+
     fn sync_canvas(&self) {
         if matches!(self.status, LiveSessionStatus::Connected { .. }) {
             collab_ui::sync_canvas_presence(self.local_session_id.clone(), self.peers.clone());
@@ -607,10 +596,10 @@ impl CoopRoomState {
     }
 
     fn reset(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(CoopWorkerCmd::Leave);
+        self.connecting = None;
+        if let Some(handle) = self.handle.take() {
+            handle.disconnect();
         }
-        self.evt_rx = None;
         self.status = LiveSessionStatus::Offline;
         self.local_session_id.clear();
         self.peers.clear();
@@ -755,6 +744,8 @@ fn show_coop_room_section(
     action
 }
 
+type ExampleDownloadJob = (String, Receiver<Result<(String, PathBuf), String>>);
+
 /// State of the Project Sync & Sparksmith Hub window (`project.sync`).
 #[derive(Default)]
 pub(super) struct ProjectSyncWindow {
@@ -804,10 +795,23 @@ pub(super) struct ProjectSyncWindow {
     hub_error: Option<String>,
     /// Active background Hub list/open/remix job.
     hub_job: Option<(String, Receiver<HubJobDone>)>,
-    /// Cached `top.png` thumbnails for Community Boards, keyed by `"publisher/project"`.
-    preview_textures: BTreeMap<String, egui::TextureHandle>,
-    /// Background thumbnail bytes stream for Community Boards.
+    /// Cached `top.png` thumbnails for Community Boards and Featured Examples,
+    /// keyed by `"publisher/project"`.
+    pub(super) preview_textures: BTreeMap<String, egui::TextureHandle>,
+    /// Background thumbnail bytes stream for Community Boards & Featured Examples.
     preview_rx: Option<Receiver<(String, Vec<u8>)>>,
+    /// Curated featured public examples fetched anonymously from Hub (`GET /v1/projects?featured=true&sort=featured`).
+    pub(super) featured_examples: Vec<SyncPublicProjectRow>,
+    /// Whether the anonymous featured examples fetch has been started at least once.
+    featured_loaded: bool,
+    /// Whether the featured examples fetch is currently in flight.
+    pub(super) featured_loading: bool,
+    /// Offline / error hint when featured examples could not be loaded.
+    pub(super) featured_error: Option<String>,
+    /// Background anonymous featured examples fetch channel.
+    featured_job: Option<Receiver<Result<Vec<SyncPublicProjectRow>, String>>>,
+    /// Background download channel when opening a featured example as an untitled copy.
+    example_download_job: Option<ExampleDownloadJob>,
     /// Pending spatial review jump target from a `sparksmith://open/project` link.
     pending_spatial_jump: Option<SpatialJumpTarget>,
     /// Phase B board review workspace state (notes, discipline sign-offs, docs).
@@ -2241,6 +2245,7 @@ impl App {
                 SyncPublicProjectsQuery {
                     page: SyncPage::default(),
                     sort,
+                    featured: false,
                 },
             ) {
                 Ok(reply) => reply.rows,
@@ -2617,6 +2622,81 @@ impl App {
         });
     }
 
+    /// Automatically fetch curated featured public examples anonymously from Hub
+    /// (`GET /v1/projects?featured=true&sort=featured`), requiring ZERO login.
+    pub(super) fn ensure_featured_examples(&mut self, ctx: &egui::Context) {
+        if self.project_sync.featured_loaded {
+            return;
+        }
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            self.project_sync.featured_loaded = true;
+            return;
+        }
+        self.start_featured_examples_refresh(ctx);
+    }
+
+    pub(super) fn start_featured_examples_refresh(&mut self, ctx: &egui::Context) {
+        if self.project_sync.featured_job.is_some() {
+            return;
+        }
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.featured_loaded = true;
+        self.project_sync.featured_loading = true;
+        self.project_sync.featured_error = None;
+        self.project_sync.featured_job = Some(rx);
+        std::thread::spawn(move || {
+            let result = fetch_public_projects(
+                &registry_url,
+                SyncPublicProjectsQuery::featured_examples(12),
+            )
+            .map(|reply| reply.rows)
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+    }
+
+    /// Download (or reuse SHA-256-verified local cache) a curated featured public
+    /// example and open it as an editable untitled copy (`Action::OpenCopy`).
+    pub(super) fn start_open_featured_example(
+        &mut self,
+        ctx: &egui::Context,
+        row: SyncPublicProjectRow,
+    ) {
+        if self.project_sync.example_download_job.is_some() {
+            self.say(Level::Info, "Already opening a featured example…");
+            return;
+        }
+        let title = row.title.as_str().to_owned();
+        let expected_sha = row.revision.sha256;
+        if let Ok(cache_path) = featured_example_cache_path(&row.project, expected_sha)
+            && let Ok(bytes) = std::fs::read(&cache_path)
+            && sparksmith_hub_contract::hash::bytes_hash(&bytes) == expected_sha
+        {
+            self.files.keep_recoveries_for_later();
+            self.enter_project();
+            self.files
+                .request(crate::file_ui::Action::OpenCopy(cache_path));
+            self.say(Level::Ok, format!("Opened featured example “{title}”"));
+            return;
+        }
+
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.example_download_job = Some((title.clone(), rx));
+        self.say(Level::Info, format!("Downloading “{title}”…"));
+        std::thread::spawn(move || {
+            let result =
+                download_featured_example_cached(&registry_url, &row).map(|path| (title, path));
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+    }
+
     fn start_sync_visibility(
         &mut self,
         ctx: &egui::Context,
@@ -2625,32 +2705,51 @@ impl App {
     ) {
         let registry_url = self.sources.registry_setting().url;
         let local_path = self.project_sync.for_path.clone();
+        let licence_text = self.project_sync.licence.trim().to_owned();
+        let download = self.project_sync.download;
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
         self.project_sync.status = None;
-        self.project_sync.job = Some(("Updating visibility…".into(), rx));
+        self.project_sync.job = Some(("Updating project settings…".into(), rx));
         std::thread::spawn(move || {
             let done = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => match client.set_visibility(&rec.project, visibility) {
-                    Ok(()) => {
-                        rec.visibility = visibility;
-                        if let Some(p) = &local_path
-                            && let Ok(sp) = ProjectSyncStore::default_path()
-                            && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
-                        {
-                            store.set(p, rec.clone());
-                            let _ = store.save_to(&sp);
+                Ok(client) => {
+                    let licence = if visibility == SyncVisibility::Private {
+                        None
+                    } else {
+                        SyncSpdx::parse(&licence_text)
+                    };
+                    let req = SyncUpdateProjectRequest {
+                        title: None,
+                        description: None,
+                        visibility: Some(visibility),
+                        licence,
+                        download: Some(visibility != SyncVisibility::Private && download),
+                        org_slug: None,
+                    };
+                    match client.update_project_settings(&rec.project, &req) {
+                        Ok(detail) => {
+                            rec.visibility = detail.visibility;
+                            rec.licence = detail.licence.map(|l| l.as_str().to_owned());
+                            rec.download = detail.visibility != SyncVisibility::Private && download;
+                            if let Some(p) = &local_path
+                                && let Ok(sp) = ProjectSyncStore::default_path()
+                                && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
+                            {
+                                store.set(p, rec.clone());
+                                let _ = store.save_to(&sp);
+                            }
+                            let share_url = (detail.visibility != SyncVisibility::Private)
+                                .then(|| client.share_url(&rec.project));
+                            JobDone::VisibilityChanged {
+                                visibility: detail.visibility,
+                                share_url,
+                            }
                         }
-                        let share_url = (visibility != SyncVisibility::Private)
-                            .then(|| client.share_url(&rec.project));
-                        JobDone::VisibilityChanged {
-                            visibility,
-                            share_url,
-                        }
+                        Err(e) => JobDone::Failed(e.to_string()),
                     }
-                    Err(e) => JobDone::Failed(e.to_string()),
-                },
+                }
                 Err(e) => JobDone::Failed(e.to_string()),
             };
             let _ = tx.send(done);
@@ -2925,11 +3024,51 @@ impl App {
             }
         }
 
+        // Poll anonymous featured examples fetch for Home.
+        if let Some(rx) = &self.project_sync.featured_job
+            && let Ok(result) = rx.try_recv()
+        {
+            self.project_sync.featured_job = None;
+            self.project_sync.featured_loading = false;
+            match result {
+                Ok(rows) => {
+                    let for_previews = rows.clone();
+                    self.project_sync.featured_examples = rows;
+                    self.project_sync.featured_error = None;
+                    self.start_hub_previews(ctx, for_previews);
+                }
+                Err(err) => {
+                    self.project_sync.featured_error = Some(err);
+                }
+            }
+        }
+
+        // Poll featured example download -> open as editable untitled copy.
+        if let Some((_, rx)) = &self.project_sync.example_download_job
+            && let Ok(result) = rx.try_recv()
+        {
+            self.project_sync.example_download_job = None;
+            match result {
+                Ok((title, path)) => {
+                    self.files.keep_recoveries_for_later();
+                    self.enter_project();
+                    self.files.request(crate::file_ui::Action::OpenCopy(path));
+                    self.say(Level::Ok, format!("Opened featured example “{title}”"));
+                }
+                Err(err) => {
+                    self.say(
+                        Level::Error,
+                        format!("Could not open featured example: {err}"),
+                    );
+                }
+            }
+        }
+
         // Drain interactive review pin actions triggered directly on the canvas overlay.
         for action in review_pins_ui::drain_canvas_actions() {
             self.dispatch_review_action(ctx, action);
         }
-        self.poll_coop_room();
+        self.poll_coop_room(ctx);
 
         if let Some(rx) = &self.project_sync.review_job
             && let Ok(done) = rx.try_recv()
@@ -3156,7 +3295,8 @@ impl App {
         }
     }
 
-    /// Start or join a Co-op Room off the UI thread via `CollabRoomClient`.
+    /// Start or join a Co-op Room off the UI thread via [`CollabSessionHandle`]
+    /// (C1: live WebSocket frame relay bridged directly onto the visible `Engine`).
     fn start_coop_room(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
@@ -3187,168 +3327,93 @@ impl App {
             invite_token,
             client_name,
         };
-        let file_snapshot = self.engine.to_file();
-        let dk_snapshot = self.engine.project().stackup.dk_estimates.0.clone();
-        let engine_snapshot =
-            match sparksmith_core::Engine::from_file_with(file_snapshot, &dk_snapshot) {
-                Ok(e) => e,
-                Err(err) => {
-                    self.project_sync.coop.error =
-                        Some(format!("Could not prepare document for Co-op Room: {err}"));
-                    return;
-                }
-            };
-        let (cmd_tx, cmd_rx) = mpsc::channel::<CoopWorkerCmd>();
-        let (evt_tx, evt_rx) = mpsc::channel::<CoopWorkerEvent>();
+        let (tx, rx) = mpsc::channel::<CoopConnectResult>();
         let wake = ctx.clone();
 
         self.project_sync.coop.reset();
         self.project_sync.coop.busy = true;
-        self.project_sync.coop.cmd_tx = Some(cmd_tx);
-        self.project_sync.coop.evt_rx = Some(evt_rx);
+        self.project_sync.coop.connecting = Some(rx);
 
         let spawned = std::thread::Builder::new()
-            .name("sparksmith-collab".into())
+            .name("sparksmith-collab-connect".into())
             .spawn(move || {
                 let http = match CollabHttpClient::from_keychain(&registry_url) {
                     Ok(c) => c,
                     Err(err) => {
-                        let _ = evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
+                        let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
                         wake.request_repaint();
                         return;
                     }
                 };
-                let mut client = match CollabRoomClient::connect(
+                match CollabSessionHandle::connect(
                     http,
                     rec.project.clone(),
-                    engine_snapshot,
+                    SyncBoardSlug::main(),
                     join_req,
                 ) {
-                    Ok(c) => c,
+                    Ok(handle) => {
+                        let invite_url = format!(
+                            "sparksmith://open/project/{}/{}?room={}",
+                            rec.project.publisher.as_str(),
+                            rec.project.project.as_str(),
+                            handle.room_id(),
+                        );
+                        let _ = tx.send(CoopConnectResult::Connected {
+                            handle: Box::new(handle),
+                            invite_url,
+                        });
+                    }
                     Err(CollabError::PlanRequired { message }) => {
-                        let _ = evt_tx.send(CoopWorkerEvent::PlanRequired(message));
-                        wake.request_repaint();
-                        return;
+                        let _ = tx.send(CoopConnectResult::PlanRequired(message));
                     }
                     Err(err) => {
-                        let _ = evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
-                        wake.request_repaint();
-                        return;
-                    }
-                };
-
-                let room_id = client.session().room_id().to_owned();
-                let session_id = client.session().session_id().to_owned();
-                let role = client.role();
-                let server_seq = client.session().last_server_seq();
-                let peers: Vec<CollabPresence> = client.peers().values().cloned().collect();
-                let invite_url = format!(
-                    "sparksmith://open/project/{}/{}?room={room_id}",
-                    rec.project.publisher.as_str(),
-                    rec.project.project.as_str(),
-                );
-                let _ = evt_tx.send(CoopWorkerEvent::Connected {
-                    room_id,
-                    session_id,
-                    role,
-                    server_seq,
-                    peers,
-                    invite_url,
-                });
-                wake.request_repaint();
-
-                loop {
-                    match cmd_rx.try_recv() {
-                        Ok(CoopWorkerCmd::Leave) | Err(mpsc::TryRecvError::Disconnected) => break,
-                        Err(mpsc::TryRecvError::Empty) => {}
-                    }
-                    match client.poll_incoming(Duration::from_millis(40)) {
-                        Ok(events) => {
-                            let mut changed = false;
-                            let mut closed_reason = None;
-                            for event in events {
-                                match event {
-                                    CollabEvent::PresenceUpdated(_) | CollabEvent::OpApplied(_) => {
-                                        changed = true;
-                                    }
-                                    CollabEvent::Closed { reason, .. } => {
-                                        closed_reason = Some(reason);
-                                    }
-                                    CollabEvent::LeaseRenewed(_)
-                                    | CollabEvent::ServerError { .. } => {}
-                                }
-                            }
-                            if let Some(reason) = closed_reason {
-                                let msg = (!reason.is_empty()).then_some(reason);
-                                let _ = evt_tx.send(CoopWorkerEvent::Disconnected(msg));
-                                wake.request_repaint();
-                                break;
-                            }
-                            if changed {
-                                let peers: Vec<CollabPresence> =
-                                    client.peers().values().cloned().collect();
-                                let _ = evt_tx.send(CoopWorkerEvent::PeersUpdated {
-                                    peers,
-                                    server_seq: client.session().last_server_seq(),
-                                    pending_ops: client.session().pending_count(),
-                                });
-                                wake.request_repaint();
-                            }
-                        }
-                        Err(err) => {
-                            let _ =
-                                evt_tx.send(CoopWorkerEvent::Disconnected(Some(err.to_string())));
-                            wake.request_repaint();
-                            break;
-                        }
+                        let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
                     }
                 }
+                wake.request_repaint();
             });
 
         if let Err(err) = spawned {
             self.project_sync.coop.busy = false;
-            self.project_sync.coop.cmd_tx = None;
-            self.project_sync.coop.evt_rx = None;
+            self.project_sync.coop.connecting = None;
             self.project_sync.coop.error =
-                Some(format!("Could not start Co-op Room worker: {err}"));
+                Some(format!("Could not start Co-op Room connection: {err}"));
         }
     }
 
-    /// Poll non-blocking Co-op Room worker events and sync canvas overlays.
-    fn poll_coop_room(&mut self) {
-        let mut drained = Vec::new();
-        let mut disconnected = false;
-        if let Some(rx) = &self.project_sync.coop.evt_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(ev) => drained.push(ev),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
+    /// Forward a locally committed user [`sparksmith_core::Operation`] to the
+    /// live Co-op Room via [`CollabSessionHandle::send_op`].
+    pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
+        let Some(handle) = &self.project_sync.coop.handle else {
+            return;
+        };
+        if !handle.role().can_edit() {
+            return;
         }
-        if disconnected {
-            self.project_sync.coop.evt_rx = None;
-            self.project_sync.coop.cmd_tx = None;
-            self.project_sync.coop.busy = false;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Err(err) = handle.send_op(operation, Vec::new(), now_unix) {
+            self.project_sync.coop.error = Some(err.to_string());
         }
-        for ev in drained {
-            match ev {
-                CoopWorkerEvent::Connected {
-                    room_id,
-                    session_id,
-                    role,
-                    server_seq,
-                    peers,
-                    invite_url,
-                } => {
+    }
+
+    /// Poll non-blocking Co-op Room connection, remote peer ops (applying them
+    /// directly onto the visible `self.engine`), and presence/lifecycle events.
+    fn poll_coop_room(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.project_sync.coop.connecting {
+            match rx.try_recv() {
+                Ok(CoopConnectResult::Connected { handle, invite_url }) => {
+                    self.project_sync.coop.connecting = None;
                     self.project_sync.coop.busy = false;
                     self.project_sync.coop.error = None;
-                    self.project_sync.coop.local_session_id = session_id;
+                    let room_id = handle.room_id().to_owned();
+                    let session_id = handle.session_id().to_owned();
+                    let role = handle.role();
+                    let server_seq = handle.last_server_seq();
+                    let peers: Vec<CollabPresence> = handle.peers().into_values().collect();
                     let peer_count = peers.len().max(1);
+                    self.project_sync.coop.local_session_id = session_id;
                     self.project_sync.coop.peers = peers;
                     self.project_sync.coop.invite_url = Some(invite_url);
                     self.project_sync.coop.status = LiveSessionStatus::Connected {
@@ -3358,43 +3423,102 @@ impl App {
                         pending_ops: 0,
                         server_seq,
                     };
+                    self.project_sync.coop.handle = Some(*handle);
                     self.project_sync.coop.sync_canvas();
                     self.say(Level::Ok, "Joined Co-op Room");
                 }
-                CoopWorkerEvent::PeersUpdated {
-                    peers,
-                    server_seq,
-                    pending_ops,
-                } => {
-                    let count = peers.len().max(1);
-                    self.project_sync.coop.peers = peers;
-                    if let LiveSessionStatus::Connected {
-                        peer_count,
-                        pending_ops: p,
-                        server_seq: s,
-                        ..
-                    } = &mut self.project_sync.coop.status
-                    {
-                        *peer_count = count;
-                        *p = pending_ops;
-                        *s = server_seq;
-                    }
-                    self.project_sync.coop.sync_canvas();
-                }
-                CoopWorkerEvent::PlanRequired(message) => {
+                Ok(CoopConnectResult::PlanRequired(message)) => {
+                    self.project_sync.coop.connecting = None;
                     self.project_sync.coop.busy = false;
-                    self.project_sync.coop.cmd_tx = None;
-                    self.project_sync.coop.evt_rx = None;
                     self.project_sync.coop.status = LiveSessionStatus::PlanNotice { message };
                     self.project_sync.coop.sync_canvas();
                 }
-                CoopWorkerEvent::Disconnected(why) => {
+                Ok(CoopConnectResult::Failed(why)) => {
                     self.project_sync.coop.reset();
-                    if let Some(msg) = why {
-                        self.project_sync.coop.error = Some(msg);
-                    }
+                    self.project_sync.coop.error = Some(why);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.project_sync.coop.connecting = None;
+                    self.project_sync.coop.busy = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let (incoming_ops, events, latest_peers, latest_seq) = {
+            let Some(handle) = &self.project_sync.coop.handle else {
+                return;
+            };
+            let ops = handle.poll_incoming_ops();
+            let evts = handle.poll_events();
+            let peers = handle.peers().into_values().collect::<Vec<_>>();
+            let seq = handle.last_server_seq();
+            (ops, evts, peers, seq)
+        };
+
+        // Keep polling smoothly while connected to a live room.
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+
+        // Apply incoming remote peer operations directly onto the visible Engine.
+        if !incoming_ops.is_empty() {
+            let evaluators = sparksmith_core::Evaluators {
+                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            };
+            for incoming in incoming_ops {
+                let rev = self.engine.revision();
+                if let Err(err) = self
+                    .engine
+                    .apply_hosted(rev, incoming.operation, evaluators)
+                {
+                    self.project_sync.coop.note =
+                        Some(format!("Remote op seq {} skipped: {err}", incoming.seq));
                 }
             }
+            self.files.observe(&self.engine, self.now);
+        }
+
+        let mut closed_reason: Option<Option<String>> = None;
+        let mut updated = false;
+        for event in events {
+            match event {
+                CollabEvent::PresenceUpdated(_)
+                | CollabEvent::PeerLeft { .. }
+                | CollabEvent::OpApplied(_)
+                | CollabEvent::RemoteOp(_) => {
+                    updated = true;
+                }
+                CollabEvent::LeaseRenewed(_) => {}
+                CollabEvent::ServerError { code, message } => {
+                    self.project_sync.coop.error = Some(format!("{code}: {message}"));
+                }
+                CollabEvent::Closed { reason, .. } => {
+                    closed_reason = Some((!reason.is_empty()).then_some(reason));
+                }
+            }
+        }
+
+        if let Some(reason) = closed_reason {
+            self.project_sync.coop.reset();
+            if let Some(msg) = reason {
+                self.project_sync.coop.error = Some(msg);
+            }
+            return;
+        }
+
+        if updated || self.project_sync.coop.peers != latest_peers {
+            let count = latest_peers.len().max(1);
+            self.project_sync.coop.peers = latest_peers;
+            if let LiveSessionStatus::Connected {
+                peer_count,
+                server_seq,
+                ..
+            } = &mut self.project_sync.coop.status
+            {
+                *peer_count = count;
+                *server_seq = latest_seq;
+            }
+            self.project_sync.coop.sync_canvas();
         }
     }
 }
@@ -3701,14 +3825,15 @@ fn run_upload_job(
     licence: Option<String>,
     download: bool,
     e2ee_requested: bool,
-    mut org_escrow_pubkey: Option<String>,
+    _org_escrow_pubkey: Option<String>,
 ) -> JobDone {
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
         Err(e) => return JobDone::Failed(e.to_string()),
     };
-    let (pref, parent) = match existing {
-        Some(rec) => (rec.project, Some(rec.last_sha256)),
+    let is_new_project = existing.is_none();
+    let (pref, parent) = match existing.as_ref() {
+        Some(rec) => (rec.project.clone(), Some(rec.last_sha256)),
         None => {
             let account = match client.fetch_account() {
                 Ok(a) => a,
@@ -3728,26 +3853,6 @@ fn run_upload_job(
             (SyncProjectRef { publisher, project }, None)
         }
     };
-
-    // Respect Org policy (`GET /v1/orgs/{org}/policy`) when publisher is an org slug.
-    let mut use_e2ee = e2ee_requested && visibility == SyncVisibility::Private;
-    if let Some(org_slug) = OrgSlug::parse(pref.publisher.as_str())
-        && let Some(org_client) = HubOrgClient::from_keychain_optional(registry_url)
-    {
-        let org_policy = org_client.get_org_policy_or_default(&org_slug);
-        if org_policy.require_e2ee {
-            if visibility != SyncVisibility::Private {
-                return JobDone::Failed(
-                    "This organization requires End-to-End Encryption (private visibility only)."
-                        .into(),
-                );
-            }
-            use_e2ee = true;
-        }
-        if org_escrow_pubkey.is_none() {
-            org_escrow_pubkey = org_policy.escrow_pubkey_b64;
-        }
-    }
 
     let file_bytes = match sparksmith_io::encode_container_bytes(editor_file) {
         Ok(b) => b,
@@ -3775,14 +3880,12 @@ fn run_upload_job(
         None
     };
 
+    // Provision a local E2EE account keypair once if requested and missing, so
+    // the copy-once Recovery Key modal is surfaced cleanly to the user.
     let mut generated_recovery: Option<RecoveryKeyModal> = None;
-    let upload = if use_e2ee {
-        let e2ee_client = match HubE2eeClient::from_keychain(registry_url) {
-            Ok(c) => c,
-            Err(e) => return JobDone::Failed(e.to_string()),
-        };
-        let keypair = match keychain_load_keypair(registry_url) {
-            Ok(Some(kp)) => kp,
+    let provisioned_keypair: Option<AccountKeypair> = if e2ee_requested {
+        match keychain_load_keypair(registry_url) {
+            Ok(Some(kp)) => Some(kp),
             Ok(None) => {
                 let kp = match AccountKeypair::generate() {
                     Ok(k) => k,
@@ -3798,132 +3901,65 @@ fn run_upload_job(
                     hex_key: rk.to_hex_key(),
                     copied_note: None,
                 });
-                kp
+                Some(kp)
             }
-            Err(e) => return JobDone::Failed(e.to_string()),
-        };
-        let _ = e2ee_client.put_account_keys(&keypair.to_wire_public_keys(None));
-
-        let project_id = project_aad_id(&pref);
-        let existing_policy = e2ee_client.get_project_policy(&pref).unwrap_or_default();
-        let (key_epoch, dek) = if existing_policy.enabled && existing_policy.key_epoch > 0 {
-            let deks = match e2ee_client.get_project_deks(&pref) {
-                Ok(d) => d,
-                Err(e) => return JobDone::Failed(format!("Could not fetch project DEKs: {e}")),
-            };
-            match unwrap_project_dek(&keypair, &deks, &project_id, existing_policy.key_epoch) {
-                Ok(dek) => (existing_policy.key_epoch, dek),
-                Err(e) => {
-                    return JobDone::Failed(format!(
-                        "Could not unwrap existing project DEK (import your Recovery Key under Settings › Libraries): {e}"
-                    ));
-                }
-            }
-        } else {
-            let epoch = existing_policy.key_epoch.max(1);
-            let dek = match ProjectDek::generate() {
-                Ok(d) => d,
-                Err(e) => return JobDone::Failed(e.to_string()),
-            };
-            let mut recipients = vec![DekRecipient {
-                kind: HubRecipientKind::Account,
-                id: pref.publisher.as_str().to_owned(),
-                x25519_pub_b64: keypair.public_key_b64(),
-            }];
-            let escrow = org_escrow_pubkey
-                .clone()
-                .or(existing_policy.org_escrow_pubkey_b64.clone());
-            if let Some(escrow_pub) = &escrow {
-                recipients.push(DekRecipient {
-                    kind: HubRecipientKind::OrgEscrow,
-                    id: pref.publisher.as_str().to_owned(),
-                    x25519_pub_b64: escrow_pub.clone(),
-                });
-            }
-            let wrapped = match wrap_dek_for_recipients(&dek, &project_id, epoch, &recipients) {
-                Ok(w) => w,
-                Err(e) => return JobDone::Failed(format!("Could not wrap project DEK: {e}")),
-            };
-            if let Err(e) = e2ee_client.put_project_deks(&pref, &wrapped) {
-                return JobDone::Failed(format!("Could not store wrapped project DEKs: {e}"));
-            }
-            let new_policy = HubProjectE2eePolicy {
-                enabled: true,
-                allow_browser_preview: false,
-                key_epoch: epoch,
-                org_escrow_pubkey_b64: escrow,
-            };
-            if let Err(e) = e2ee_client.put_project_policy(&pref, &new_policy) {
-                return JobDone::Failed(format!("Could not enable project E2EE policy: {e}"));
-            }
-            (epoch, dek)
-        };
-
-        let bom_json = serde_json::to_vec(&bom).unwrap_or_default();
-        let encrypted = match encrypt_project_bundle(
-            &dek,
-            &project_id,
-            E2EE_REVISION_SCOPE,
-            key_epoch,
-            &file_bytes,
-            &previews.model_glb,
-            &previews.top_png,
-            &previews.bottom_png,
-            &bom_json,
-        ) {
-            Ok(b) => b,
-            Err(e) => return JobDone::Failed(format!("Local E2EE encryption failed: {e}")),
-        };
-        let redacted_bom = sparksmith_assist::project_sync::empty_redacted_bom();
-        match build_upload_with_e2ee(
-            UploadInput {
-                parent,
-                visibility,
-                licence: licence.as_deref(),
-                download: false,
-                file_bytes: &encrypted.project_ciphertext,
-                model_glb: &encrypted.model_glb_ciphertext,
-                top_png: &encrypted.top_png_ciphertext,
-                bottom_png: &encrypted.bottom_png_ciphertext,
-                bom: redacted_bom,
-            },
-            remix_of,
-            Some(encrypted.project_envelope),
-        ) {
-            Ok(u) => u,
             Err(e) => return JobDone::Failed(e.to_string()),
         }
     } else {
-        match build_upload_with_e2ee(
-            UploadInput {
-                parent,
-                visibility,
-                licence: licence.as_deref(),
-                download,
-                file_bytes: &file_bytes,
-                model_glb: &previews.model_glb,
-                top_png: &previews.top_png,
-                bottom_png: &previews.bottom_png,
-                bom,
-            },
-            remix_of,
-            None,
-        ) {
-            Ok(u) => u,
-            Err(e) => return JobDone::Failed(e.to_string()),
-        }
+        None
     };
 
-    match client.upload_revision(&pref, &upload) {
-        Ok(rev) => {
+    let shipped_profiles = sparksmith_io::rule_profiles::shipped_from_env().unwrap_or_default();
+    let fab_manifest: FabProvidersManifest = fetch_fab_providers_manifest(Some(registry_url));
+    let title = if editor_file.project.name.trim().is_empty()
+        || editor_file.project.name == sparksmith_core::UNTITLED
+    {
+        pref.project.as_str()
+    } else {
+        editor_file.project.name.as_str()
+    };
+    let initial_settings = is_new_project.then_some(InitialProjectSettings {
+        visibility,
+        licence: licence.as_deref(),
+        download,
+    });
+
+    let push_req = PushRevisionRequest {
+        project_ref: pref.clone(),
+        board: SyncBoardSlug::main(),
+        title,
+        parent,
+        local_record: existing.as_ref(),
+        initial_settings,
+        request_e2ee: e2ee_requested,
+        allow_browser_preview: false,
+        file_bytes: &file_bytes,
+        model_glb: &previews.model_glb,
+        top_png: &previews.top_png,
+        bottom_png: &previews.bottom_png,
+        bom,
+        remix_of,
+        eco: None,
+        public_fab: Some(PublicFabContext {
+            project: &editor_file.project,
+            board_name: title,
+            shipped_profiles: &shipped_profiles,
+            manifest: &fab_manifest,
+        }),
+        keypair: provisioned_keypair.as_ref(),
+        recipient_id: None,
+    };
+
+    match client.push_revision(push_req) {
+        Ok(pushed) => {
             let record = LocalSyncRecord {
                 project: pref.clone(),
-                last_sha256: rev.revision.sha256,
-                visibility,
-                licence,
-                download,
-                uploaded_at: rev.revision.uploaded_at,
-                e2ee_enabled: use_e2ee,
+                last_sha256: pushed.revision.revision.sha256,
+                visibility: pushed.visibility,
+                licence: pushed.licence.clone(),
+                download: pushed.download,
+                uploaded_at: pushed.revision.revision.uploaded_at,
+                e2ee_enabled: pushed.e2ee_enabled,
             };
             if let Ok(sp) = ProjectSyncStore::default_path()
                 && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
@@ -3935,9 +3971,9 @@ fn run_upload_job(
             let revisions = client
                 .list_revisions(&pref, SyncPage::default())
                 .map(|l| l.revisions)
-                .unwrap_or_else(|_| vec![rev]);
+                .unwrap_or_else(|_| vec![pushed.revision]);
             let share_url =
-                (visibility != SyncVisibility::Private).then(|| client.share_url(&pref));
+                (pushed.visibility != SyncVisibility::Private).then(|| client.share_url(&pref));
             JobDone::Uploaded {
                 record,
                 revisions,
@@ -3969,6 +4005,48 @@ fn run_upload_job(
         }
         Err(e) => JobDone::Failed(e.to_string()),
     }
+}
+
+/// Local cache file path for a curated featured example (`<data>/featured-examples/<pub>-<proj>-<sha12>.sparksmith`).
+fn featured_example_cache_path(
+    project: &SyncProjectRef,
+    sha256: SyncHash,
+) -> Result<PathBuf, String> {
+    let data_dir = sparksmith_io::settings::UserDirs::data_from_env()
+        .map_err(|e| format!("cannot locate app data directory: {e}"))?;
+    let sha_str = sha256.to_string();
+    let short = sha_str.get(..12).unwrap_or(&sha_str);
+    Ok(data_dir.join("featured-examples").join(format!(
+        "{}-{}-{short}.sparksmith",
+        project.publisher.as_str(),
+        project.project.as_str()
+    )))
+}
+
+/// Download a curated featured public example into the local cache folder,
+/// reusing an existing verified copy if its SHA-256 matches `row.revision.sha256`.
+fn download_featured_example_cached(
+    registry_url: &str,
+    row: &SyncPublicProjectRow,
+) -> Result<PathBuf, String> {
+    let expected = row.revision.sha256;
+    let cache_path = featured_example_cache_path(&row.project, expected)?;
+    if let Ok(bytes) = std::fs::read(&cache_path)
+        && sparksmith_hub_contract::hash::bytes_hash(&bytes) == expected
+    {
+        return Ok(cache_path);
+    }
+    let cache_dir = cache_path
+        .parent()
+        .ok_or_else(|| "invalid featured examples cache path".to_owned())?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("cannot create featured examples cache: {e}"))?;
+    let downloaded = download_public_project(registry_url, &row.project, Some(expected), cache_dir)
+        .map_err(|e| e.to_string())?;
+    if downloaded.path != cache_path && std::fs::rename(&downloaded.path, &cache_path).is_ok() {
+        return Ok(cache_path);
+    }
+    Ok(downloaded.path)
 }
 
 /// The Hub contract's AI mode as the assistant's model names it.
@@ -4281,7 +4359,7 @@ mod tests {
         let peer = CollabPresence {
             session_id: "sess-bob".into(),
             display_name: "bob".into(),
-            role: CollabRole::Editor,
+            role: sparksmith_core::collab::CollabRole::Editor,
             workspace: Some("layout".into()),
             cursor_nm: Some([10_000_000, 10_000_000]),
             selection: vec!["R1".into()],
@@ -4292,7 +4370,7 @@ mod tests {
         ax.app.project_sync.set_test_coop_session(
             LiveSessionStatus::Connected {
                 room_id: "room-demo".into(),
-                role: CollabRole::Owner,
+                role: sparksmith_core::collab::CollabRole::Owner,
                 peer_count: 2,
                 pending_ops: 0,
                 server_seq: 9,

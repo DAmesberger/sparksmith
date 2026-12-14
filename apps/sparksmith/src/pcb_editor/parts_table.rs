@@ -195,7 +195,7 @@ impl Model {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                let placed = placement.map(|p| (p.layer, p.position, p.rotation_deg));
+                let placed = placement.map(|p| (p.layer, p.position_mm(), p.rotation_deg()));
                 let (x, y, rot) = match placed {
                     Some((_, at, rot)) => (mm(at[0]), mm(at[1]), format!("{rot:.0}\u{b0}")),
                     None => Default::default(),
@@ -246,11 +246,11 @@ impl Model {
                         net_id: v.net,
                         net: net.to_owned(),
                         layer,
-                        at: v.position,
-                        drill_mm: v.drill,
-                        x: mm(v.position[0]),
-                        y: mm(v.position[1]),
-                        drill: mm(v.drill),
+                        at: v.position_mm(),
+                        drill_mm: v.drill_mm(),
+                        x: mm(v.position_mm()[0]),
+                        y: mm(v.position_mm()[1]),
+                        drill: mm(v.drill_mm()),
                         span,
                         fill,
                         search,
@@ -853,12 +853,12 @@ impl PcbEditor {
         let at = match pick {
             Pick::Part(id) => {
                 self.set_selection(Some(id), None, None);
-                project.placement_of(id).map(|p| p.position)
+                project.placement_of(id).map(|p| p.position_mm())
             }
             Pick::Via(id) => {
                 let via = project.via(id);
                 self.select_via(id, via.map(|v| v.net));
-                via.map(|v| v.position)
+                via.map(|v| v.position_mm())
             }
             Pick::Track(_) | Pick::Fill(_) | Pick::Block(_) => None,
         };

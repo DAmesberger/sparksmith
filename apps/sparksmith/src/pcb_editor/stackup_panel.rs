@@ -129,8 +129,11 @@ impl PcbEditor {
         self.open_stackup(project);
         if let Some(setup) = &mut self.stackup
             && let Some(dielectric) = setup.draft.stackup.dielectrics.first_mut()
+            && let Ok(next) = dielectric
+                .thickness_nm
+                .checked_add(sparksmith_core::units::Nm::const_new(100_000))
         {
-            dielectric.thickness_mm += 0.1;
+            dielectric.thickness_nm = next;
         }
     }
 
@@ -415,7 +418,7 @@ fn table(ui: &mut Ui, draft: &StackupDraft, selected: Option<DraftRow>) -> Optio
                     };
                     match column {
                         0 => layer.name(),
-                        1 => format!("{} µm", kit::number_text(foil.thickness_um)),
+                        1 => format!("{} µm", kit::number_text(foil.thickness_um())),
                         _ => if foil.plane { "Plane" } else { "Signal" }.to_owned(),
                     }
                 }
@@ -425,7 +428,7 @@ fn table(ui: &mut Ui, draft: &StackupDraft, selected: Option<DraftRow>) -> Optio
                     };
                     match column {
                         0 => format!("  {}", kind_label(d.kind)),
-                        1 => format!("{} mm", kit::number_text(d.thickness_mm)),
+                        1 => format!("{} mm", kit::number_text(d.thickness_mm())),
                         _ => glass_label(d.glass).to_owned(),
                     }
                 }
@@ -443,6 +446,10 @@ fn kind_label(kind: DielectricKind) -> &'static str {
     match kind {
         DielectricKind::Core => "Core",
         DielectricKind::Prepreg => "Prepreg",
+        DielectricKind::FlexCore => "Flex core",
+        DielectricKind::Coverlay => "Coverlay",
+        DielectricKind::Adhesive => "Adhesive",
+        DielectricKind::Stiffener => "Stiffener",
     }
 }
 
@@ -460,7 +467,8 @@ fn row_editor(ui: &mut Ui, draft: &mut StackupDraft, row: DraftRow) -> Option<Ro
             let layer = layers.get(i).copied()?;
             let origin = draft.origin(i);
             let foil = draft.stackup.copper.get_mut(i)?;
-            let ounces = kit::number_text((foil.thickness_um / OUNCE_UM * 10.0).round() / 10.0);
+            let mut thickness_um = foil.thickness_um();
+            let ounces = kit::number_text((thickness_um / OUNCE_UM * 10.0).round() / 10.0);
             let title = match origin {
                 None => format!("{} · new · {ounces} oz", layer.name()),
                 Some(o) if o != layer => {
@@ -469,7 +477,12 @@ fn row_editor(ui: &mut Ui, draft: &mut StackupDraft, row: DraftRow) -> Option<Ro
                 Some(_) => format!("{} · {ounces} oz", layer.name()),
             };
             kit::value_row(ui, "Foil", &title);
-            kit::number_row(ui, "Copper", &mut foil.thickness_um, "µm", COPPER_UM_RANGE);
+            if kit::number_row(ui, "Copper", &mut thickness_um, "µm", COPPER_UM_RANGE)
+                && let Ok(nm) =
+                    sparksmith_core::units::Nm::from_mm_f64_rounded(thickness_um / 1000.0)
+            {
+                foil.thickness_nm = nm;
+            }
             let roles = [(false, "Signal".to_owned()), (true, "Plane".to_owned())];
             kit::choice_row(ui, "Use", &mut foil.plane, &roles);
             let inner = i > 0 && i + 1 < foils;
@@ -482,13 +495,17 @@ fn row_editor(ui: &mut Ui, draft: &mut StackupDraft, row: DraftRow) -> Option<Ro
             let kinds = [DielectricKind::Core, DielectricKind::Prepreg]
                 .map(|k| (k, kind_label(k).to_owned()));
             kit::choice_row(ui, "Material", &mut d.kind, &kinds);
-            kit::number_row(
+            let mut thickness_mm = d.thickness_mm();
+            if kit::number_row(
                 ui,
                 "Thickness",
-                &mut d.thickness_mm,
+                &mut thickness_mm,
                 "mm",
                 DIELECTRIC_MM_RANGE,
-            );
+            ) && let Ok(nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(thickness_mm)
+            {
+                d.thickness_nm = nm;
+            }
             let glasses = GlassStyle::ALL.map(|g| (g, glass_label(g).to_owned()));
             kit::choice_row(ui, "Glass", &mut d.glass, &glasses);
             // No entered Dk and no estimate for the glass: the field

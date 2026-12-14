@@ -290,25 +290,30 @@ fn via_showcase(count: usize) -> Result<Project, Box<dyn std::error::Error>> {
     let net = project.nets.first().map(|n| n.id).ok_or("no net")?;
     let columns = 100usize;
     let rows = count.div_ceil(columns);
-    let [width, depth] = project.board_size;
-    project.board_size = [
+    let [width, depth] = project.board_size.to_mm_f64();
+    project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
         width.max(columns as f64 * 1.27 + 6.0),
         depth + rows as f64 * 1.27 + 4.0,
-    ];
+    ])?;
     for k in 0..count {
         let id = project.allocate()?;
         project.vias.push(sparksmith_core::Via {
             id,
             net,
-            position: [
+            position: sparksmith_core::units::PointNm::from_mm_f64_rounded([
                 3.0 + (k % columns) as f64 * 1.27,
                 depth + 2.0 + (k / columns) as f64 * 1.27,
-            ],
-            drill: 0.3,
-            diameter: 0.6,
+            ])?,
+            drill_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+            diameter_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.6)?,
             span: sparksmith_core::ViaSpan::Through,
-            tented: k % 2 == 0,
+            tenting: if k % 2 == 0 {
+                sparksmith_core::ViaTenting::Both
+            } else {
+                sparksmith_core::ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
     }

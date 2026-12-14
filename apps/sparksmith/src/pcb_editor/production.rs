@@ -30,22 +30,30 @@ use crate::kit::{
 };
 use crate::refusal::{self, Origin};
 use egui::Ui;
-use sparksmith_core::fabrication::mixed_panel::{
-    self, MixedBoardInput, MixedPanelSuggestRequest, MixedPanelSuggestion,
+use sparksmith_assist::fab_order::{
+    FabGateStatus, FabOrderReceipt, FabProfileGateReport, FabProviderConfig, FabProviderId,
+    FabProvidersManifest, FabUploadOptions, build_verified_fab_zip,
+    check_fab_profile_compatibility, fetch_fab_providers_manifest, get_aisler_project_id,
+    read_project_aisler_id, set_aisler_project_id, upload_fab_order, validate_provider_url,
 };
+use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::{self, DepanelPreference, PanelSuggestRequest};
 use sparksmith_core::fabrication::{
     self, BottomRotation, FabricationCommand, FabricationOptions, PlacementOrigin, PreflightItem,
     PreflightReport, ProfileChoice,
 };
 use sparksmith_core::issues::Severity;
+use sparksmith_core::library::Drafts;
 use sparksmith_core::model::Document;
 use sparksmith_core::model::panel::{DepanelMethod, MAX_PANEL_DIM, PanelLayout, PanelSpec};
 use sparksmith_core::model::production::waiver_words;
 use sparksmith_core::rules::RuleProfile;
 use sparksmith_core::units::Nm;
 use sparksmith_core::{Engine, Operation, ReportKey};
-use sparksmith_io::fabrication::{ExportReport, ExportRequest, Progress};
+use sparksmith_io::fabrication::{
+    ExportReport, ExportRequest, MixedPanelBoard, MixedPanelExportRequest, MixedPanelPlan,
+    Progress, export_mixed_panel_staged, mixed_panel_input_fingerprint, plan_mixed_panel,
+};
 use sparksmith_io::rule_profiles::ProfileLibrary;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
@@ -164,6 +172,7 @@ pub(super) struct MixedBoardEntry {
     pub(super) title: String,
     pub(super) count: String,
     pub(super) project: sparksmith_core::Project,
+    pub(super) drafts: Drafts,
 }
 
 /// Editable mixed-board panelization state inside [`PanelDraft`].
@@ -176,7 +185,7 @@ pub(super) struct MixedPanelDraft {
     pub(super) prefer: MixedDepanelChoice,
     pub(super) max_x_mm: String,
     pub(super) max_y_mm: String,
-    pub(super) suggestion: Option<MixedPanelSuggestion>,
+    pub(super) plan: Option<MixedPanelPlan>,
     picking_board: Option<Receiver<Option<PathBuf>>>,
 }
 
@@ -190,7 +199,7 @@ impl MixedPanelDraft {
             prefer: MixedDepanelChoice::Auto,
             max_x_mm: "250.0".into(),
             max_y_mm: "250.0".into(),
-            suggestion: None,
+            plan: None,
             picking_board: None,
         }
     }
@@ -217,8 +226,9 @@ impl MixedPanelDraft {
             title,
             count: "1".into(),
             project: editor_file.project,
+            drafts: editor_file.drafts,
         });
-        self.suggestion = None;
+        self.plan = None;
         Ok(())
     }
 
@@ -425,6 +435,8 @@ pub(super) struct ProductionDialog {
     pub(super) options: FabricationOptions,
     /// Editable panelization fields synced to `project.production.panel`.
     pub(super) panel: PanelDraft,
+    /// Floating "Order PCB…" modal state (direct workstation → fab upload).
+    pub(super) order_pcb: Option<OrderPcbDialog>,
     /// Set when the person clicks "Firmware pinmap…".
     firmware_requested: bool,
     /// The current report and what it was computed for.
@@ -487,6 +499,7 @@ impl ProductionDialog {
             location_input,
             options: FabricationOptions::default(),
             panel: PanelDraft::default(),
+            order_pcb: None,
             firmware_requested: false,
             report: None,
             checking: None,
@@ -1394,13 +1407,13 @@ impl PcbEditor {
                 close = true;
             }
             Some(DialogAction::Primary) => {
-                if let (Some(output), Some(stem)) = (output, stem) {
+                if let (Some(output), Some(stem_val)) = (output, stem.clone()) {
                     dialog.start_export(
                         &ctx,
                         engine.document().clone(),
                         *engine.check_settings(),
                         output,
-                        stem,
+                        stem_val,
                     );
                 }
             }
@@ -1409,6 +1422,11 @@ impl PcbEditor {
         if dialog.firmware_requested {
             dialog.firmware_requested = false;
             self.firmware_export_requested = true;
+        }
+        if let Some(order_op) =
+            dialog.show_order_window(&ctx, engine, self.project_path.as_deref(), stem.as_deref())
+        {
+            op = Some(order_op);
         }
         if op.is_some() {
             refusal::mark(&ctx, Origin::Dialog(dialog_id()));
@@ -1659,6 +1677,15 @@ fn body(
     if let Some(panel_op) = panelization_section(dialog, ui, engine, stem) {
         op = Some(panel_op);
     }
+    kit::section(ui, "pcb-production-order", "Order PCB", true, None, |ui| {
+        if kit::action_row(
+            ui,
+            "Order PCB…",
+            "Check compatibility and upload a verified fabrication ZIP directly to AISLER, PCBWay, or OSH Park",
+        ) {
+            dialog.open_order_pcb(ui.ctx(), engine.project());
+        }
+    });
     kit::section(
         ui,
         "pcb-production-firmware",
@@ -1810,7 +1837,7 @@ fn panelization_section(
                     });
                 }
                 PanelMode::Mixed => {
-                    mixed_panel_body(dialog, ui, project, stem);
+                    mixed_panel_body(dialog, ui, engine, stem);
                 }
             }
         },
@@ -1818,13 +1845,14 @@ fn panelization_section(
     op
 }
 
-/// Mixed-board panelization controls, live suggestion preview, and merged export.
+/// Mixed-board panelization controls, live suggestion preview, and atomic staged export.
 fn mixed_panel_body(
     dialog: &mut ProductionDialog,
     ui: &mut Ui,
-    current_project: &sparksmith_core::Project,
+    engine: &Engine,
     stem: Option<&str>,
 ) {
+    let current_project = engine.project();
     let board_name = if current_project.name.trim().is_empty() {
         "Current board"
     } else {
@@ -1857,7 +1885,7 @@ fn mixed_panel_body(
     }
     if let Some(idx) = remove_idx {
         dialog.panel.mixed.extra_boards.remove(idx);
-        dialog.panel.mixed.suggestion = None;
+        dialog.panel.mixed.plan = None;
     }
 
     kit::row(ui, "Add board", |ui| {
@@ -1908,7 +1936,16 @@ fn mixed_panel_body(
         kit::refusal_wrapped(ui, error);
     }
 
-    if let Some(s) = &dialog.panel.mixed.suggestion {
+    let plan_stale = mixed_panel_plan_is_stale(dialog, current_project, &engine.document().drafts);
+    if plan_stale {
+        kit::warning_row(
+            ui,
+            "Mixed-panel inputs or board revision changed since the last suggestion. Run Suggest mixed panel again before exporting.",
+        );
+    }
+
+    if let Some(plan) = &dialog.panel.mixed.plan {
+        let s = &plan.suggestion;
         let util_pct = f64::from(s.utilization_ppm) / 10_000.0;
         kit::value_row(
             ui,
@@ -1963,17 +2000,18 @@ fn mixed_panel_body(
         });
     }
 
-    let can_export_mixed = dialog.panel.mixed.suggestion.is_some()
+    let can_export_mixed = dialog.panel.mixed.plan.is_some()
+        && !plan_stale
         && stem.and_then(|s| dialog.mixed_panel_output(s)).is_some();
     kit::actions(ui, |ui| {
         if ui_kit::button(ui, "Suggest mixed panel", Button::Primary)
             .on_hover_text("Pack all listed boards onto one shared fabrication panel")
             .clicked()
         {
-            match run_mixed_panel_suggest(dialog, current_project) {
-                Ok(suggestion) => {
+            match run_mixed_panel_suggest(dialog, current_project, &engine.document().drafts) {
+                Ok(plan) => {
                     dialog.panel.error = None;
-                    dialog.panel.mixed.suggestion = Some(suggestion);
+                    dialog.panel.mixed.plan = Some(plan);
                 }
                 Err(err) => {
                     dialog.panel.error = Some(err);
@@ -1983,13 +2021,13 @@ fn mixed_panel_body(
         ui.add_enabled_ui(can_export_mixed, |ui| {
             if ui_kit::button(ui, "Export mixed panel", Button::Normal)
                 .on_hover_text(
-                    "Export merged Gerber X2, Excellon, ODB++ STEP-REPEAT, and unified CPL/BOM",
+                    "Atomically stage, verify, and export merged Gerber X2, Excellon, ODB++ STEP-REPEAT, and unified CPL/BOM",
                 )
                 .clicked()
                 && let Some(s) = stem
                 && let Some(out_dir) = dialog.mixed_panel_output(s)
             {
-                match export_mixed_panel_to_dir(dialog, current_project, &out_dir, s) {
+                match export_mixed_panel_to_dir(dialog, engine, &out_dir, s) {
                     Ok(report) => {
                         dialog.panel.error = None;
                         toast::post(
@@ -2009,11 +2047,11 @@ fn mixed_panel_body(
     });
 }
 
-/// Run [`mixed_panel::suggest_mixed`] from the current dialog draft.
-pub(super) fn run_mixed_panel_suggest(
-    dialog: &ProductionDialog,
-    current_project: &sparksmith_core::Project,
-) -> Result<MixedPanelSuggestion, String> {
+fn build_mixed_panel_request_and_boards<'a>(
+    dialog: &'a ProductionDialog,
+    current_project: &'a sparksmith_core::Project,
+    current_drafts: &'a Drafts,
+) -> Result<(Vec<MixedPanelBoard<'a>>, MixedPanelSuggestRequest), String> {
     let parse_count = |raw: &str, label: &str| -> Result<u32, String> {
         let n: u32 = raw
             .trim()
@@ -2041,12 +2079,13 @@ pub(super) fn run_mixed_panel_suggest(
     let max_y_nm = parse_mm(&dialog.panel.mixed.max_y_mm, "Max panel Y", false)?;
 
     let b1_count = parse_count(&dialog.panel.mixed.this_board_count, "Board 1")?;
-    let mut inputs: Vec<MixedBoardInput<'_>> = vec![MixedBoardInput {
+    let mut boards: Vec<MixedPanelBoard<'a>> = vec![MixedPanelBoard {
         id: dialog.panel.mixed.this_board_prefix.as_str(),
         prefix: dialog.panel.mixed.this_board_prefix.as_str(),
         title: Some(current_project.name.as_str()),
         project_path: None,
         project: current_project,
+        drafts: current_drafts,
         count: b1_count,
     }];
     let mut extra_counts = Vec::with_capacity(dialog.panel.mixed.extra_boards.len());
@@ -2054,12 +2093,13 @@ pub(super) fn run_mixed_panel_suggest(
         extra_counts.push(parse_count(&entry.count, &entry.prefix)?);
     }
     for (entry, count) in dialog.panel.mixed.extra_boards.iter().zip(extra_counts) {
-        inputs.push(MixedBoardInput {
+        boards.push(MixedPanelBoard {
             id: entry.id.as_str(),
             prefix: entry.prefix.as_str(),
             title: Some(entry.title.as_str()),
             project_path: entry.path.to_str(),
             project: &entry.project,
+            drafts: &entry.drafts,
             count,
         });
     }
@@ -2071,69 +2111,664 @@ pub(super) fn run_mixed_panel_suggest(
         prefer_method: dialog.panel.mixed.prefer.preference(),
         ..Default::default()
     };
-    mixed_panel::suggest_mixed(&inputs, &request).map_err(|e| refusal::shown_error(&e))
+    Ok((boards, request))
 }
 
-/// Export the previewed mixed-board panel (merged Gerber X2 + Excellon +
-/// optional ODB++ `STEP-REPEAT` + unified CPL/BOM + panel spec JSON) into `out_dir`.
-pub(super) fn export_mixed_panel_to_dir(
+/// Whether the stored [`MixedPanelPlan`] no longer matches the current board
+/// contents, copy counts, extra boards, depanel preference, rail width, or
+/// panel limits (`M2`).
+pub(super) fn mixed_panel_plan_is_stale(
     dialog: &ProductionDialog,
     current_project: &sparksmith_core::Project,
+    current_drafts: &Drafts,
+) -> bool {
+    let Some(plan) = &dialog.panel.mixed.plan else {
+        return false;
+    };
+    let Ok((boards, request)) =
+        build_mixed_panel_request_and_boards(dialog, current_project, current_drafts)
+    else {
+        return true;
+    };
+    let Ok(actual) = mixed_panel_input_fingerprint(&boards, &request) else {
+        return true;
+    };
+    actual != plan.input_fingerprint
+}
+
+/// Compute a revision-bound [`MixedPanelPlan`] via [`plan_mixed_panel`].
+pub(super) fn run_mixed_panel_suggest(
+    dialog: &ProductionDialog,
+    current_project: &sparksmith_core::Project,
+    current_drafts: &Drafts,
+) -> Result<MixedPanelPlan, String> {
+    let (boards, request) =
+        build_mixed_panel_request_and_boards(dialog, current_project, current_drafts)?;
+    plan_mixed_panel(&boards, &request).map_err(|e| format!("{e}"))
+}
+
+/// Atomically stage, preflight-check, readback-verify, and publish the previewed
+/// mixed-board panel into `out_dir` via [`export_mixed_panel_staged`].
+pub(super) fn export_mixed_panel_to_dir(
+    dialog: &ProductionDialog,
+    engine: &Engine,
     out_dir: &std::path::Path,
     stem: &str,
 ) -> Result<ExportReport, String> {
-    let suggestion = dialog
+    if mixed_panel_plan_is_stale(dialog, engine.project(), &engine.document().drafts) {
+        return Err(
+            "Mixed-panel inputs or board revision changed; run Suggest mixed panel again before exporting."
+                .into(),
+        );
+    }
+    let plan = dialog
         .panel
         .mixed
-        .suggestion
+        .plan
         .as_ref()
         .ok_or_else(|| "Run Suggest mixed panel first".to_owned())?;
-    let mut project_refs: std::collections::BTreeMap<String, &sparksmith_core::Project> =
-        std::collections::BTreeMap::new();
-    project_refs.insert(
-        dialog.panel.mixed.this_board_prefix.clone(),
-        current_project,
-    );
-    for entry in &dialog.panel.mixed.extra_boards {
-        project_refs.insert(entry.id.clone(), &entry.project);
-    }
+    let (boards, _request) =
+        build_mixed_panel_request_and_boards(dialog, engine.project(), &engine.document().drafts)?;
+    let profile = dialog.profile()?;
     let opts = FabricationOptions {
         base_name: Some(stem.to_owned()),
         creation_date: dialog.options.creation_date.clone().or_else(export_date),
         ..dialog.options.clone()
     };
-    let files = mixed_panel::generate_mixed_panel(&project_refs, &suggestion.resolved, &opts, stem)
-        .map_err(|e| refusal::shown_error(&e))?;
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Could not create '{}': {e}", out_dir.display()))?;
-    let mut written = Vec::with_capacity(files.len() + 1);
-    for f in &files {
-        std::fs::write(out_dir.join(&f.name), &f.bytes)
-            .map_err(|e| format!("Could not write '{}': {e}", f.name))?;
-        written.push(sparksmith_io::fabrication::WrittenFile {
-            name: f.name.clone(),
-            group: f.group,
-            description: f.description.clone(),
-            bytes: f.bytes.len(),
-        });
-    }
-    let spec_name = format!("{stem}-panel-spec.json");
-    let spec_bytes = serde_json::to_vec_pretty(&suggestion.spec)
-        .map_err(|e| format!("Could not serialize panel spec: {e}"))?;
-    std::fs::write(out_dir.join(&spec_name), &spec_bytes)
-        .map_err(|e| format!("Could not write '{spec_name}': {e}"))?;
-    written.push(sparksmith_io::fabrication::WrittenFile {
-        name: spec_name,
-        group: sparksmith_core::fabrication::FileGroup::Job,
-        description: "Mixed-board panel specification".into(),
-        bytes: spec_bytes.len(),
-    });
-    Ok(ExportReport {
-        preflight: PreflightReport::default(),
-        output: out_dir.display().to_string(),
-        files: written,
-        timings: Vec::new(),
+    let req = MixedPanelExportRequest {
+        output: out_dir.to_path_buf(),
+        zip: dialog.format == Format::Zip,
+        stem: stem.to_owned(),
+        profile,
+        options: opts,
+        boards: &boards,
+        plan,
+    };
+    let result = export_mixed_panel_staged(&req, engine.check_settings(), &mut |_| {
+        ControlFlow::Continue(())
     })
+    .map_err(|e| format!("{e}"))?;
+    Ok(result.report)
+}
+
+// ---------------------------------------------------------------------------
+// Desktop "Order PCB…" Direct Workstation → Fab Ordering Dialog
+// ---------------------------------------------------------------------------
+
+pub(super) fn order_dialog_id() -> egui::Id {
+    egui::Id::unique("pcb-order-dialog")
+}
+
+enum OrderUploadEvent {
+    Progress { text: String, percent: Option<u8> },
+    Done(Result<FabOrderReceipt, String>),
+}
+
+/// State for the floating "Order PCB…" window (AISLER / PCBWay / OSH Park).
+pub(super) struct OrderPcbDialog {
+    pub(super) manifest: FabProvidersManifest,
+    manifest_rx: Option<Receiver<FabProvidersManifest>>,
+    pub(super) selected_provider: FabProviderId,
+    /// Cached compatibility gate evaluation for `(report_key, provider, profile_count)`.
+    gate_cache: Option<(ReportKey, FabProviderId, usize, FabProfileGateReport)>,
+    /// Saved AISLER project ID loaded from project extensions or local fab-order store.
+    pub(super) saved_aisler_project_id: Option<String>,
+    aisler_loaded_for: Option<String>,
+    /// When true, ignores `saved_aisler_project_id` and creates a fresh AISLER project.
+    pub(super) force_new_project: bool,
+    /// Active background packaging + upload job.
+    uploading: Option<Receiver<OrderUploadEvent>>,
+    cancel: Arc<AtomicBool>,
+    pub(super) progress_text: Option<String>,
+    pub(super) progress_pct: Option<u8>,
+    pub(super) receipt: Option<FabOrderReceipt>,
+    pub(super) error: Option<String>,
+}
+
+impl OrderPcbDialog {
+    pub(super) fn new(ctx: &egui::Context, project: &sparksmith_core::Project) -> Self {
+        let manifest = FabProvidersManifest::builtin_defaults();
+        let selected_provider = manifest
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.supports_direct_upload)
+            .map_or(FabProviderId::Aisler, |p| p.id);
+        let manifest_rx = spawn_manifest_fetch(ctx);
+        let mut dialog = Self {
+            manifest,
+            manifest_rx,
+            selected_provider,
+            gate_cache: None,
+            saved_aisler_project_id: None,
+            aisler_loaded_for: None,
+            force_new_project: false,
+            uploading: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress_text: None,
+            progress_pct: None,
+            receipt: None,
+            error: None,
+        };
+        dialog.refresh_aisler_id(None, project);
+        dialog
+    }
+
+    fn selected_config(&self) -> Option<&FabProviderConfig> {
+        self.manifest
+            .providers
+            .iter()
+            .find(|p| p.id == self.selected_provider && p.enabled && p.supports_direct_upload)
+    }
+
+    fn enabled_providers(&self) -> Vec<(FabProviderId, String)> {
+        self.manifest
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.supports_direct_upload)
+            .map(|p| (p.id, format!("{} ({})", p.name, p.region)))
+            .collect()
+    }
+
+    fn refresh_aisler_id(
+        &mut self,
+        project_path: Option<&std::path::Path>,
+        project: &sparksmith_core::Project,
+    ) {
+        let key = fab_order_project_key(project_path, project);
+        if self.aisler_loaded_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.aisler_loaded_for = Some(key.clone());
+        self.saved_aisler_project_id = load_saved_aisler_project_id(project_path, &key);
+    }
+
+    fn poll_manifest(&mut self) {
+        let Some(rx) = &self.manifest_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(fresh) => {
+                self.manifest_rx = None;
+                self.manifest = fresh;
+                if self.selected_config().is_none()
+                    && let Some(first) = self
+                        .manifest
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled && p.supports_direct_upload)
+                {
+                    self.selected_provider = first.id;
+                    self.gate_cache = None;
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.manifest_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_upload(
+        &mut self,
+        ctx: &egui::Context,
+        project_path: Option<&std::path::Path>,
+        project: &sparksmith_core::Project,
+    ) {
+        let Some(rx) = &self.uploading else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(OrderUploadEvent::Progress { text, percent }) => {
+                    self.progress_text = Some(text);
+                    self.progress_pct = percent;
+                }
+                Ok(OrderUploadEvent::Done(result)) => {
+                    self.uploading = None;
+                    self.progress_text = None;
+                    self.progress_pct = None;
+                    match result {
+                        Ok(receipt) => {
+                            self.error = None;
+                            if let Some(pid) = receipt.aisler_project_id.as_deref() {
+                                let key = fab_order_project_key(project_path, project);
+                                let _ = save_aisler_project_id(&key, pid);
+                                self.saved_aisler_project_id = Some(pid.to_owned());
+                                self.force_new_project = false;
+                            }
+                            if validate_provider_url(receipt.provider, &receipt.checkout_url)
+                                .is_ok()
+                            {
+                                let _ =
+                                    crate::online_library::open_in_browser(&receipt.checkout_url);
+                            }
+                            toast::post(
+                                ctx,
+                                Level::Ok,
+                                format!("Uploaded verified package to {}", receipt.provider),
+                                Vec::new(),
+                            );
+                            self.receipt = Some(receipt);
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.uploading = None;
+                    self.progress_text = None;
+                    self.progress_pct = None;
+                    self.error = Some("Fab upload stopped unexpectedly".into());
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    fn gate_report<'a>(
+        &'a mut self,
+        engine: &Engine,
+        fabricator_id: &str,
+        profiles: &[RuleProfile],
+    ) -> &'a FabProfileGateReport {
+        let key = engine.report_key();
+        let needs_recompute = match &self.gate_cache {
+            Some((k, prov, count, _)) => {
+                *k != key || *prov != self.selected_provider || *count != profiles.len()
+            }
+            None => true,
+        };
+        if needs_recompute {
+            let report = check_fab_profile_compatibility(engine.project(), fabricator_id, profiles);
+            self.gate_cache = Some((key, self.selected_provider, profiles.len(), report));
+        }
+        // `gate_cache` was just populated above.
+        match &self.gate_cache {
+            Some((_, _, _, report)) => report,
+            None => {
+                // Fallback cannot occur because we populate `gate_cache` immediately above.
+                static EMPTY: std::sync::OnceLock<FabProfileGateReport> =
+                    std::sync::OnceLock::new();
+                EMPTY.get_or_init(|| FabProfileGateReport {
+                    fabricator_id: String::new(),
+                    layer_count: 0,
+                    matched_profile_id: None,
+                    matched_profile_name: None,
+                    active_profile_matches_fab: false,
+                    status: FabGateStatus::NoMatchingProfile,
+                    violations: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            }
+        }
+    }
+
+    fn start_upload(
+        &mut self,
+        ctx: &egui::Context,
+        cfg: FabProviderConfig,
+        project: sparksmith_core::Project,
+        board_name: String,
+    ) {
+        if self.uploading.is_some() {
+            return;
+        }
+        self.error = None;
+        self.receipt = None;
+        self.progress_text = Some(format!("Building and verifying {} package…", cfg.name));
+        self.progress_pct = Some(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
+        let existing_aisler_id = self.saved_aisler_project_id.clone();
+        let force_new = self.force_new_project;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-fab-order".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let outcome = (|| -> Result<FabOrderReceipt, String> {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Order cancelled".into());
+                    }
+                    let package = build_verified_fab_zip(&project, cfg.id, &board_name)
+                        .map_err(|e| e.to_string())?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Order cancelled".into());
+                    }
+                    let opts = FabUploadOptions {
+                        force_new_project: force_new,
+                        ..FabUploadOptions::default()
+                    };
+                    let mut on_progress = |text: &str, percent: Option<u8>| {
+                        let _ = tx.send(OrderUploadEvent::Progress {
+                            text: text.to_owned(),
+                            percent,
+                        });
+                        repaint.request_repaint();
+                    };
+                    upload_fab_order(
+                        &cfg,
+                        &package,
+                        existing_aisler_id.as_deref(),
+                        &opts,
+                        Some(&cancel),
+                        &mut on_progress,
+                    )
+                    .map_err(|e| e.to_string())
+                })();
+                let _ = tx.send(OrderUploadEvent::Done(outcome));
+                repaint.request_repaint();
+            }));
+        match spawned {
+            Ok(_) => self.uploading = Some(rx),
+            Err(err) => {
+                self.progress_text = None;
+                self.progress_pct = None;
+                self.error = Some(format!("Could not start upload worker: {err}"));
+            }
+        }
+    }
+
+    fn cancel_upload(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn effective_hub_base() -> String {
+    let configured = sparksmith_io::settings::UserDirs::from_env()
+        .ok()
+        .and_then(|dirs| {
+            sparksmith_io::settings::read_settings(&dirs.config.join("settings.json")).ok()
+        })
+        .and_then(|s| s.registries.into_iter().next().map(|r| r.url))
+        .unwrap_or_default();
+    sparksmith_io::settings::effective_registry_url(&configured)
+}
+
+fn spawn_manifest_fetch(ctx: &egui::Context) -> Option<Receiver<FabProvidersManifest>> {
+    let hub_base = effective_hub_base();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let repaint = ctx.clone();
+    std::thread::Builder::new()
+        .name("sparksmith-fab-manifest".into())
+        .spawn(move || {
+            let manifest = fetch_fab_providers_manifest(Some(&hub_base));
+            let _ = tx.send(manifest);
+            repaint.request_repaint();
+        })
+        .ok()?;
+    Some(rx)
+}
+
+fn fab_order_project_key(
+    project_path: Option<&std::path::Path>,
+    project: &sparksmith_core::Project,
+) -> String {
+    if let Some(path) = project_path {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return format!("path:{}", canonical.display());
+    }
+    if let Some(board_id) = project.production.effective_board_id() {
+        return format!("board:{board_id}");
+    }
+    format!("name:{}", project.name)
+}
+
+fn fab_order_store_path() -> Option<PathBuf> {
+    let dirs = sparksmith_io::settings::UserDirs::from_env().ok()?;
+    Some(dirs.config.join("fab-orders.json"))
+}
+
+fn load_saved_aisler_project_id(
+    project_path: Option<&std::path::Path>,
+    key: &str,
+) -> Option<String> {
+    if let Some(path) = project_path
+        && let Ok(Some(pid)) = read_project_aisler_id(path)
+    {
+        return Some(pid);
+    }
+    let store_path = fab_order_store_path()?;
+    let bytes = std::fs::read(store_path).ok()?;
+    let map: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    > = serde_json::from_slice(&bytes).ok()?;
+    map.get(key).and_then(get_aisler_project_id)
+}
+
+fn save_aisler_project_id(key: &str, project_id: &str) -> Result<(), String> {
+    let Some(store_path) = fab_order_store_path() else {
+        return Ok(());
+    };
+    let mut store: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    > = std::fs::read(&store_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let entry = store.entry(key.to_owned()).or_default();
+    set_aisler_project_id(entry, project_id)?;
+    let bytes = serde_json::to_vec_pretty(&store).map_err(|e| e.to_string())?;
+    sparksmith_io::persistence::atomic_write(&store_path, &bytes).map_err(|e| e.to_string())
+}
+
+fn fab_gate_status_label(status: FabGateStatus) -> &'static str {
+    match status {
+        FabGateStatus::Compatible => "Compatible — ready to order",
+        FabGateStatus::CompatibleWithWarnings => "Compatible (with warnings)",
+        FabGateStatus::Incompatible => "Incompatible — action required",
+        FabGateStatus::NoMatchingProfile => "No matching profile for this layer count",
+    }
+}
+
+impl ProductionDialog {
+    pub(super) fn open_order_pcb(
+        &mut self,
+        ctx: &egui::Context,
+        project: &sparksmith_core::Project,
+    ) {
+        if self.order_pcb.is_none() {
+            self.order_pcb = Some(OrderPcbDialog::new(ctx, project));
+        }
+    }
+
+    pub(super) fn show_order_window(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+        project_path: Option<&std::path::Path>,
+        stem: Option<&str>,
+    ) -> Option<Operation> {
+        let mut order = self.order_pcb.take()?;
+        order.poll_manifest();
+        order.refresh_aisler_id(project_path, engine.project());
+        order.poll_upload(ctx, project_path, engine.project());
+
+        let mut op: Option<Operation> = None;
+        let mut close_clicked = false;
+        let profiles = &self.user_profiles;
+
+        let closed = ui_kit::Window::new(order_dialog_id(), "export", "Order PCB")
+            .cards(2.0)
+            .show_body(ctx, |ui| {
+                kit::form(ui, |ui| {
+                    let choices = order.enabled_providers();
+                    if choices.is_empty() {
+                        kit::refusal_wrapped(
+                            ui,
+                            "No enabled direct-upload fabricator providers are available.",
+                        );
+                    } else {
+                        let mut picked = order.selected_provider;
+                        if kit::choice_row(ui, "Fabricator", &mut picked, &choices)
+                            && picked != order.selected_provider
+                        {
+                            order.selected_provider = picked;
+                            order.gate_cache = None;
+                            order.error = None;
+                            order.receipt = None;
+                        }
+                    }
+
+                    if let Some(cfg) = order.selected_config().cloned() {
+                        kit::note(
+                            ui,
+                            &format!(
+                                "Uploads your verified fabrication ZIP directly from your computer to {} — Sparksmith servers never see your design files.",
+                                cfg.name
+                            ),
+                        );
+
+                        let report = order
+                            .gate_report(engine, &cfg.fabricator_id, profiles)
+                            .clone();
+
+                        kit::section(
+                            ui,
+                            "pcb-order-compatibility",
+                            "Compatibility check",
+                            true,
+                            None,
+                            |ui| {
+                                kit::value_row(
+                                    ui,
+                                    "Status",
+                                    fab_gate_status_label(report.status),
+                                );
+                                if let Some(name) = &report.matched_profile_name {
+                                    kit::value_row(ui, "Target profile", name);
+                                }
+                                for v in &report.violations {
+                                    let text = match &v.detail {
+                                        Some(detail) => format!("{} — {detail}", v.message),
+                                        None => v.message.clone(),
+                                    };
+                                    kit::refusal_wrapped(ui, &text);
+                                }
+                                for w in &report.warnings {
+                                    kit::warning_row(ui, &w.message);
+                                }
+                                if report.status == FabGateStatus::Incompatible
+                                    && let Some(profile_id) = &report.matched_profile_id
+                                    && let Some(profile) =
+                                        profiles.iter().find(|p| p.id == *profile_id)
+                                {
+                                    let label = format!("Switch to {} profile to fix", cfg.name);
+                                    kit::actions(ui, |ui| {
+                                        if ui_kit::button(ui, &label, Button::Normal).clicked() {
+                                            match sparksmith_core::fabrication::snapshot::switch(
+                                                engine.project(),
+                                                profile,
+                                            ) {
+                                                Ok(rules_cmd) => {
+                                                    op = Some(Operation::Rules(rules_cmd));
+                                                    self.pick = Pick::Board;
+                                                    self.waiving = Waiving::default();
+                                                    order.gate_cache = None;
+                                                    order.error = None;
+                                                }
+                                                Err(err) => {
+                                                    order.error = Some(refusal::shown_error(&err));
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                        );
+
+                        if cfg.id == FabProviderId::Aisler
+                            && let Some(saved_id) = order.saved_aisler_project_id.clone()
+                        {
+                            kit::value_row(ui, "AISLER project", &saved_id);
+                            kit::check_row(
+                                ui,
+                                "Start new AISLER project",
+                                &mut order.force_new_project,
+                            );
+                        }
+
+                        if let Some(progress_text) = &order.progress_text {
+                            kit::note(ui, progress_text);
+                            if let Some(pct) = order.progress_pct {
+                                ui.add(
+                                    egui::ProgressBar::new(f32::from(pct) / 100.0)
+                                        .show_percentage(),
+                                );
+                            } else {
+                                ui.add(egui::Spinner::new().size(Tokens::get().font_small));
+                            }
+                        }
+
+                        if let Some(err) = &order.error {
+                            kit::refusal_wrapped(ui, err);
+                        }
+
+                        if let Some(receipt) = &order.receipt {
+                            kit::value_row(ui, "Checkout", &receipt.checkout_url);
+                            kit::actions(ui, |ui| {
+                                if ui_kit::button(ui, "Open in browser", Button::Normal).clicked()
+                                    && validate_provider_url(
+                                        receipt.provider,
+                                        &receipt.checkout_url,
+                                    )
+                                    .is_ok()
+                                {
+                                    let _ = crate::online_library::open_in_browser(
+                                        &receipt.checkout_url,
+                                    );
+                                }
+                            });
+                        }
+
+                        let busy = order.uploading.is_some();
+                        let can_order = report.is_orderable() && !busy;
+                        let order_label = format!("Order at {}", cfg.name);
+                        kit::actions(ui, |ui| {
+                            if busy {
+                                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                                    order.cancel_upload();
+                                }
+                            } else {
+                                if kit::primary(ui, &order_label, can_order)
+                                    .on_disabled_hover_text(
+                                        "Resolve compatibility violations before ordering",
+                                    )
+                                    .clicked()
+                                {
+                                    let board_name = stem
+                                        .map(str::to_owned)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| engine.project().name.clone());
+                                    order.start_upload(
+                                        ctx,
+                                        cfg.clone(),
+                                        engine.project().clone(),
+                                        board_name,
+                                    );
+                                }
+                                if ui_kit::button(ui, "Close", Button::Normal).clicked() {
+                                    close_clicked = true;
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+        if closed || close_clicked {
+            order.cancel_upload();
+        } else {
+            self.order_pcb = Some(order);
+        }
+        op
+    }
 }
 
 /// Where the reason form opens: under a finding's row (its key) or a

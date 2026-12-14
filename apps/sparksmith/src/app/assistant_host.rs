@@ -1182,15 +1182,15 @@ impl App {
                 .find(|i| i.designator == *name)
             {
                 ops.push((
-                    "layout.placement_lock".to_owned(),
-                    json!({"instance": inst.id, "locked": true}),
+                    "layout.lock_objects".to_owned(),
+                    json!({"objects": {"parts": [inst.id]}, "locked": true}),
                 ));
             }
         }
         if !edge_ids.is_empty() {
             ops.push((
                 "plan.edge_lock".to_owned(),
-                json!({"layer": "Top", "edges": edge_ids, "locked": true}),
+                json!({"layer": "top", "edges": edge_ids, "locked": true}),
             ));
         }
         let locked_count = refdes.len() + edge_ids.len();
@@ -1250,20 +1250,29 @@ impl App {
                 .into_iter()
                 .map(|part| {
                     let [x_mm, y_mm] = part.position.to_mm_f64();
-                    let verb = if part.relocated || existing.contains(&part.instance) {
-                        "layout.move"
+                    if part.relocated || existing.contains(&part.instance) {
+                        (
+                            "layout.move_parts".to_owned(),
+                            json!({
+                                "moves": [{
+                                    "instance": part.instance,
+                                    "position": [x_mm, y_mm],
+                                    "rotation_deg": part.rotation.to_degrees_f64(),
+                                    "layer": part.side,
+                                }],
+                            }),
+                        )
                     } else {
-                        "layout.place"
-                    };
-                    (
-                        verb.to_owned(),
-                        json!({
-                            "instance": part.instance,
-                            "position": [x_mm, y_mm],
-                            "rotation_deg": part.rotation.to_degrees_f64(),
-                            "layer": part.side,
-                        }),
-                    )
+                        (
+                            "layout.place".to_owned(),
+                            json!({
+                                "instance": part.instance,
+                                "position": [x_mm, y_mm],
+                                "rotation_deg": part.rotation.to_degrees_f64(),
+                                "layer": part.side,
+                            }),
+                        )
+                    }
                 })
                 .collect()
         } else {
@@ -3714,7 +3723,7 @@ mod tests {
         inst.text_placements.insert(
             sparksmith_core::ids::GraphicId(1),
             sparksmith_core::model::TextPlacement {
-                offset: [2.0, 1.0],
+                offset: sparksmith_core::units::PointNm::from_mm_f64_rounded([2.0, 1.0])?,
                 turn: Default::default(),
                 hidden: false,
             },

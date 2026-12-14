@@ -2592,7 +2592,9 @@ mod tests {
         let (w, h) = (1500.0, 800.0);
         let built = |grow: f64| -> Result<ModelScene, Box<dyn std::error::Error>> {
             let mut project = crate::model_scene::tests::demo_project()?;
-            project.board_size[0] *= grow;
+            let [bw, bh] = project.board_size.to_mm_f64();
+            project.board_size =
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([bw * grow, bh])?;
             let model = sparksmith_solidcraft::project::build(&project)?;
             Ok(crate::model_scene::build(model.geometry, &model.stack)?)
         };
@@ -2911,8 +2913,10 @@ mod top_view_tests {
             for preset in StudioPreset::ALL {
                 viewport.set_backdrop(backdrop);
                 viewport.set_studio_preset(preset);
-                let mut settings = UserSettings::default();
-                settings.viewport_3d = viewport.viewport_3d_settings();
+                let settings = UserSettings {
+                    viewport_3d: viewport.viewport_3d_settings(),
+                    ..UserSettings::default()
+                };
                 write_settings(&path, &settings)?;
                 let loaded = read_settings(&path)?;
                 assert_eq!(

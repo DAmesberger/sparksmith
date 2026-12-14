@@ -440,6 +440,11 @@ fn class_section(
                 ..class.clone()
             });
         }
+        let opt_mm =
+            |nm: Option<sparksmith_core::units::Nm>| nm.map(sparksmith_core::units::Nm::to_mm_f64);
+        let to_opt_nm = |v: Option<f64>| {
+            v.and_then(|mm| sparksmith_core::units::Nm::from_mm_f64_rounded(mm).ok())
+        };
         let fill_rule = effective.copper.clearance.get(
             sparksmith_core::rules::CopperObject::Fill,
             sparksmith_core::rules::CopperObject::Track,
@@ -447,44 +452,63 @@ fn class_section(
         let fields: [(&str, Option<f64>, f64, SetMm); 6] = [
             (
                 "Width",
-                class.track_width,
-                effective.copper.track_width_default,
-                |c, v| c.track_width = v,
+                opt_mm(class.track_width_nm),
+                effective.copper.track_width_default_nm.to_mm_f64(),
+                |c, v| {
+                    c.track_width_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
             (
                 "Min width",
-                class.track_width_min,
-                effective.copper.track_width_min,
-                |c, v| c.track_width_min = v,
+                opt_mm(class.track_width_min_nm),
+                effective.copper.track_width_min_nm.to_mm_f64(),
+                |c, v| {
+                    c.track_width_min_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
             (
                 "Clearance",
-                class.clearance,
+                opt_mm(class.clearance_nm),
                 effective.copper.clearance.get(
                     sparksmith_core::rules::CopperObject::Track,
                     sparksmith_core::rules::CopperObject::Track,
                 ),
-                |c, v| c.clearance = v,
+                |c, v| {
+                    c.clearance_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
             (
                 "Fill clearance",
-                class.fill_clearance,
-                class.clearance.unwrap_or(0.0).max(fill_rule),
-                |c, v| c.fill_clearance = v,
+                opt_mm(class.fill_clearance_nm),
+                opt_mm(class.clearance_nm).unwrap_or(0.0).max(fill_rule),
+                |c, v| {
+                    c.fill_clearance_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
             (
                 "Via drill",
-                class.via_drill,
-                effective.holes.via_drill_default,
-                |c, v| c.via_drill = v,
+                opt_mm(class.via_drill_nm),
+                effective.holes.via_drill_default_nm.to_mm_f64(),
+                |c, v| {
+                    c.via_drill_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
             (
                 "Via pad",
-                class.via_diameter,
-                effective.holes.via_diameter_default,
-                |c, v| c.via_diameter = v,
+                opt_mm(class.via_diameter_nm),
+                effective.holes.via_diameter_default_nm.to_mm_f64(),
+                |c, v| {
+                    c.via_diameter_nm =
+                        v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok())
+                },
             ),
         ];
+        let _ = to_opt_nm;
         for (label, value, inherited, set) in fields {
             let inherited = inherited_mm(project, inherited);
             if let Some(value) = optional_mm(ui, card, label, value, &inherited) {
@@ -666,11 +690,15 @@ fn signal_section(
                 ),
                 (
                     "Max skew",
-                    s.pair_max_skew,
+                    s.pair_max_skew_nm
+                        .map(sparksmith_core::units::Nm::to_mm_f64),
                     "mm",
                     "Not checked",
                     "Enter a length in mm, or leave it empty",
-                    |c, v| c.signal.pair_max_skew = v,
+                    |c, v| {
+                        c.signal.pair_max_skew_nm =
+                            v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok());
+                    },
                 ),
             ];
             for (label, value, unit, hint, error, set) in rows {
@@ -683,18 +711,35 @@ fn signal_section(
             let rows: [(&str, Option<f64>, &str, Set); 3] = [
                 (
                     "Pair width",
-                    class.diff_pair_width,
+                    class
+                        .diff_pair_width_nm
+                        .map(sparksmith_core::units::Nm::to_mm_f64),
                     "From target",
-                    |c, v| c.diff_pair_width = v,
+                    |c, v| {
+                        c.diff_pair_width_nm =
+                            v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok());
+                    },
                 ),
-                ("Pair gap", class.diff_pair_gap, "From target", |c, v| {
-                    c.diff_pair_gap = v
-                }),
+                (
+                    "Pair gap",
+                    class
+                        .diff_pair_gap_nm
+                        .map(sparksmith_core::units::Nm::to_mm_f64),
+                    "From target",
+                    |c, v| {
+                        c.diff_pair_gap_nm =
+                            v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok());
+                    },
+                ),
                 (
                     "Max uncoupled",
-                    s.pair_max_uncoupled,
+                    s.pair_max_uncoupled_nm
+                        .map(sparksmith_core::units::Nm::to_mm_f64),
                     "Not checked",
-                    |c, v| c.signal.pair_max_uncoupled = v,
+                    |c, v| {
+                        c.signal.pair_max_uncoupled_nm =
+                            v.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok());
+                    },
                 ),
             ];
             for (label, value, hint, set) in rows {
@@ -753,7 +798,7 @@ fn clearance_section(
                     .class_clearances
                     .iter()
                     .find(|p| p.is(class.id, other.id));
-                let pair = found.map(|p| p.mm);
+                let pair = found.map(|p| p.mm());
                 let isolation = found.is_some_and(|p| p.isolation);
                 let label = format!("To {}", other.name);
                 if let Some(mm) = ui
@@ -763,10 +808,12 @@ fn clearance_section(
                     })
                     .inner
                 {
+                    let nm =
+                        mm.and_then(|m| sparksmith_core::units::Nm::from_mm_f64_rounded(m).ok());
                     operation = Some(Operation::Rules(RulesCommand::SetClassClearance {
                         a: class.id,
                         b: other.id,
-                        mm,
+                        nm,
                         isolation,
                     }));
                 }
@@ -944,9 +991,9 @@ mod tests {
             Operation::Rules(RulesCommand::AddNetClass {
                 class: NetClassSpec {
                     name: "Power".into(),
-                    track_width: Some(0.5),
-                    via_drill: Some(0.4),
-                    via_diameter: Some(0.8),
+                    track_width_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.5)?),
+                    via_drill_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?),
+                    via_diameter_nm: Some(sparksmith_core::units::Nm::from_mm_f64_rounded(0.8)?),
                     ..Default::default()
                 },
             }),
@@ -1010,7 +1057,10 @@ mod tests {
         let Operation::Layout(LayoutCommand::AddVia { via }) = operation else {
             return Err("not a via".into());
         };
-        assert_eq!((via.drill, via.diameter, via.tented), (0.4, 0.8, true));
+        assert_eq!(
+            (via.drill, via.diameter, via.tenting),
+            (0.4, 0.8, sparksmith_core::model::ViaTenting::Both)
+        );
         Ok(())
     }
 

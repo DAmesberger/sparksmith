@@ -222,7 +222,7 @@ pub(super) fn words(
             "Board · mounting hole".into()
         }
         BoardRef::Board(_) => "Board · point".into(),
-        BoardRef::FollowedFace(_) => "the linked design".into(),
+        BoardRef::FollowedFace { .. } => "the linked design".into(),
         BoardRef::Part(f) if f.is_model() => {
             dimensions::model_feature_words_with(project, f, local, outer)
         }
@@ -299,8 +299,8 @@ pub(super) fn label(value: f64, d: Option<&PartDimension>) -> String {
 /// The middle of the board outline's bounds (board mm).
 pub(super) fn board_centre(project: &Project) -> [f64; 2] {
     let board = project.board();
-    let points =
-        std::iter::once(board.outer.start).chain(board.outer.segments.iter().map(|s| s.to()));
+    let points = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()));
     let (lo, hi) = points.fold(
         ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
         |(lo, hi), p| {

@@ -302,6 +302,10 @@ fn details(ui: &mut Ui, report: &StackupReport) {
                 let kind = match row.kind {
                     DielectricKind::Core => "Core",
                     DielectricKind::Prepreg => "Prepreg",
+                    DielectricKind::FlexCore => "Flex core",
+                    DielectricKind::Coverlay => "Coverlay",
+                    DielectricKind::Adhesive => "Adhesive",
+                    DielectricKind::Stiffener => "Stiffener",
                 };
                 kit::value_row(
                     ui,

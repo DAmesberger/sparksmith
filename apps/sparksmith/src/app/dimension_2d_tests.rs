@@ -248,8 +248,8 @@ fn part(project: &Project, designator: &str) -> Fallible<Id> {
 /// The board's lowest y and x (mm).
 fn bottom_left(project: &Project) -> (f64, f64) {
     let board = project.board();
-    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start)
-        .chain(board.outer.segments.iter().map(|s| s.to()))
+    let outline: Vec<[f64; 2]> = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()))
         .collect();
     (
         outline.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
@@ -268,14 +268,15 @@ fn along_bottom_edge(project: &Project) -> Fallible<Vec<[f64; 2]>> {
         .iter()
         .find(|e| e.name.0 == "bottom")
         .ok_or("the bottom edge")?;
-    let (dx, dy) = (edge.b[0] - edge.a[0], edge.b[1] - edge.a[1]);
+    let (ea, eb) = (edge.a.to_mm_f64(), edge.b.to_mm_f64());
+    let (dx, dy) = (eb[0] - ea[0], eb[1] - ea[1]);
     let length = dx.hypot(dy);
     let at = |from: [f64; 2], sign: f64, k: u32| {
         let d = sign * 0.05 * f64::from(k);
         [from[0] + dx / length * d, from[1] + dy / length * d]
     };
     Ok((1..=12)
-        .flat_map(|k| [at(edge.a, 1.0, k), at(edge.b, -1.0, k)])
+        .flat_map(|k| [at(ea, 1.0, k), at(eb, -1.0, k)])
         .collect())
 }
 
@@ -306,7 +307,7 @@ fn j1_face(project: &Project, j1: Id) -> Fallible<(Id, [f64; 2], [f64; 2])> {
     let FeatureGeometry::Line { a, b } = trace else {
         return Err("the face traces a line".into());
     };
-    Ok((id, a, b))
+    Ok((id, a.to_mm_f64(), b.to_mm_f64()))
 }
 
 /// The middle of a line trace, moved into the board by `placement`.
@@ -315,6 +316,7 @@ fn board_mid(placement: &sparksmith_core::Placement, g: &FeatureGeometry) -> Fal
     else {
         return Err(format!("{g:?} is not a line").into());
     };
+    let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
     Ok([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])
 }
 
@@ -342,7 +344,7 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_layout() -> Fallible {
     let revision = h.app.engine.revision();
 
     // A click on J1 selects it: both its dimensions are drawn.
-    let at = h.screen(placement.position)?;
+    let at = h.screen(placement.position_mm())?;
     h.click(at);
     assert_eq!(h.app.pcb.selected_instance(), Some(j1));
     let drawn = h.app.pcb.dimensions_drawn();
@@ -367,10 +369,10 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_layout() -> Fallible {
     h.frame(vec![]);
     let moved = h.app.engine.project().placement_of(j1).ok_or("J1")?.clone();
     assert!(
-        (moved.position[1] - placement.position[1] - 1.0).abs() < 1e-6,
+        (moved.position_mm()[1] - placement.position_mm()[1] - 1.0).abs() < 1e-6,
         "{} -> {}",
-        placement.position[1],
-        moved.position[1]
+        placement.position_mm()[1],
+        moved.position_mm()[1]
     );
     assert_eq!(h.app.pcb.dimension_in_place(), None, "committed and closed");
     let (fa, fb) = face_at(&moved);
@@ -395,7 +397,10 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_layout() -> Fallible {
 fn r5_end_face(project: &Project, r5: Id) -> Fallible<BodyFace> {
     let listed = model::body_faces(project, &SketchBoardEvaluator, r5)?;
     let mid_x = |f: &BodyFace| match f.trace {
-        FeatureGeometry::Line { a, b } => Some(((a[0] + b[0]) / 2.0).abs()),
+        FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            Some(((a[0] + b[0]) / 2.0).abs())
+        }
         _ => None,
     };
     listed
@@ -494,11 +499,14 @@ fn a_layout_pick_on_r5s_body_trace_is_the_reference_a_3d_pick_makes() -> Fallibl
     assert_eq!(&in_3d, chosen);
     // Anywhere else on the face, a 3D pick names the same face.
     let elsewhere = match picked_face.trace {
-        FeatureGeometry::Line { a, b } => [
-            a[0] * 0.3 + b[0] * 0.7,
-            a[1] * 0.3 + b[1] * 0.7,
-            (picked_face.z[0] + picked_face.z[1]) / 2.0,
-        ],
+        FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            [
+                a[0] * 0.3 + b[0] * 0.7,
+                a[1] * 0.3 + b[1] * 0.7,
+                (picked_face.z[0] + picked_face.z[1]) / 2.0,
+            ]
+        }
         _ => return Err("a line trace".into()),
     };
     let at = model::board_point(project, &placement, elsewhere);
@@ -528,32 +536,39 @@ fn a_pointer_hit_past_4096_faces_keeps_the_nearest_and_its_parallel_neighbor() -
     h.arm()?;
     let at = h.screen(transform.apply([2.0, 0.0]))?;
     let mm_per_point = 1.0 / f64::from(at.distance(h.screen(transform.apply([3.0, 0.0]))?));
-    let face = |n: usize, body: &str, a: [f64; 2], b: [f64; 2]| BodyFace {
-        face: ModelFaceRef {
-            body: BodyName(body.into()),
-            face: FaceName(format!("Face {n}")),
-            pick: [a[0], a[1], 0.0],
-        },
-        at: [a[0], a[1], 0.0],
-        trace: FeatureGeometry::Line { a, b },
-        outer: true,
-        z: [0.0, 1.0],
+    let nm = sparksmith_core::units::Nm::from_mm_f64_rounded;
+    let pt = sparksmith_core::units::PointNm::from_mm_f64_rounded;
+    let face = |n: usize, body: &str, a: [f64; 2], b: [f64; 2]| -> Fallible<BodyFace> {
+        Ok(BodyFace {
+            face: ModelFaceRef {
+                body: BodyName(body.into()),
+                face: FaceName(format!("Face {n}")),
+                pick: [nm(a[0])?, nm(a[1])?, nm(0.0)?],
+            },
+            at: [a[0], a[1], 0.0],
+            trace: FeatureGeometry::Line {
+                a: pt(a)?,
+                b: pt(b)?,
+            },
+            outer: true,
+            z: [0.0, 1.0],
+        })
     };
     let mut faces: Vec<_> = (0..4094)
         .map(|n| {
             let y = 30.0 + n as f64 / 1000.0;
             face(n, "Distant", [0.0, y], [1.0, y])
         })
-        .collect();
+        .collect::<Fallible<Vec<_>>>()?;
     faces.push(face(
         4094,
         "Crossing",
         [1.0, mm_per_point],
         [3.0, mm_per_point],
-    ));
+    )?);
     let nearby = 2.0 + 3.0 * mm_per_point;
-    faces.push(face(4095, "Parallel", [nearby, -1.0], [nearby, 1.0]));
-    faces.push(face(4096, "Last", [2.0, -1.0], [2.0, 1.0]));
+    faces.push(face(4095, "Parallel", [nearby, -1.0], [nearby, 1.0])?);
+    faces.push(face(4096, "Last", [2.0, -1.0], [2.0, 1.0])?);
     h.app.pcb.set_listed_body_faces(package, faces);
     h.click(at);
     let rows = h
@@ -582,7 +597,10 @@ fn stacked_traces_on_j1_open_the_chooser() -> Fallible {
     // The back faces: lines across the part where the shell's back is
     // (the tails reach further back, beside it).
     let back_y = |f: &BodyFace| match f.trace {
-        FeatureGeometry::Line { a, b } if (a[1] - b[1]).abs() < 1e-9 => Some(a[1]),
+        FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            ((a[1] - b[1]).abs() < 1e-9).then_some(a[1])
+        }
         _ => None,
     };
     let top = listed
@@ -797,6 +815,7 @@ fn a_headers_pad_is_offered_first_and_its_hole_walls_are_no_end_faces() -> Falli
         let FeatureGeometry::Line { a, b } = f.trace else {
             continue;
         };
+        let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
         let axis = usize::from((b[0] - a[0]).abs() >= (b[1] - a[1]).abs());
         let reach = |pick: fn(f64, f64) -> f64, from: f64| {
             listed
@@ -804,7 +823,9 @@ fn a_headers_pad_is_offered_first_and_its_hole_walls_are_no_end_faces() -> Falli
                 .iter()
                 .filter(|o| o.face.body == f.face.body)
                 .filter_map(|o| match o.trace {
-                    FeatureGeometry::Line { a, b } => Some([a[axis], b[axis]]),
+                    FeatureGeometry::Line { a, b } => {
+                        Some([a.to_mm_f64()[axis], b.to_mm_f64()[axis]])
+                    }
                     _ => None,
                 })
                 .flatten()
@@ -824,8 +845,8 @@ fn a_headers_pad_is_offered_first_and_its_hole_walls_are_no_end_faces() -> Falli
     let pad = sparksmith_core::layout::placed_pad_centres(project, j2)
         .into_iter()
         .max_by(|p, q| {
-            let d =
-                |c: [f64; 2]| (c[0] - placement.position[0]).hypot(c[1] - placement.position[1]);
+            let ppos = placement.position_mm();
+            let d = |c: [f64; 2]| (c[0] - ppos[0]).hypot(c[1] - ppos[1]);
             d(p.position).total_cmp(&d(q.position))
         })
         .ok_or("a pad")?
@@ -864,7 +885,7 @@ fn a_definition_in_the_dimension_field_makes_the_parameter() -> Fallible {
     let _serial = serial();
     let engine = esp32()?;
     let r5 = part(engine.project(), "R5")?;
-    let origin = engine.project().placement_of(r5).ok_or("R5")?.position;
+    let origin = engine.project().placement_of(r5).ok_or("R5")?.position_mm();
     let mut h = Harness::new(engine)?;
     h.arm()?;
     h.click(h.screen(origin)?);
@@ -965,7 +986,7 @@ fn a_layout_pick_on_a_mounting_hole_dimensions_a_part_to_its_centre() -> Fallibl
         .project()
         .placement_of(free)
         .ok_or("R5 placed")?
-        .position;
+        .position_mm();
     let mut h = Harness::new(engine)?;
     h.arm()?;
     let revision = h.app.engine.revision();
@@ -1004,7 +1025,12 @@ fn a_layout_pick_on_a_mounting_hole_dimensions_a_part_to_its_centre() -> Fallibl
             )
         })?;
     let (geometry, _) = view::reference_geometry(project, None, &hole).ok_or("drawn")?;
-    assert_eq!(geometry, FeatureGeometry::Point { at: centre });
+    assert_eq!(
+        geometry,
+        FeatureGeometry::Point {
+            at: sparksmith_core::units::PointNm::from_mm_f64_rounded(centre)?
+        }
+    );
     assert!(
         added
             .refs

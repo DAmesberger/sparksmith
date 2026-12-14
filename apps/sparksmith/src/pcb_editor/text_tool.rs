@@ -99,7 +99,12 @@ impl PcbEditor {
     /// The tool's text at its height when none is set yet: the rules'
     /// minimum silkscreen text height, else the library's smallest.
     fn text_height_default(project: &Project) -> f64 {
-        let min = project.rules.effective().silkscreen.text_height_min;
+        let min = project
+            .rules
+            .effective()
+            .silkscreen
+            .text_height_min_nm
+            .to_mm_f64();
         min.max(*TEXT_HEIGHT_MM.start())
     }
 

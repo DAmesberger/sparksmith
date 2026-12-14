@@ -626,7 +626,23 @@ impl App {
             self.toasts_above_navigation(ui, area);
             return;
         }
-        let has_example = super::welcome::example_board_path().is_some();
+        self.ensure_featured_examples(&ctx);
+        let featured_examples: Vec<super::welcome::FeaturedExampleCard> = self
+            .project_sync
+            .featured_examples
+            .iter()
+            .map(|row| super::welcome::FeaturedExampleCard {
+                title: row.title.as_str().to_owned(),
+                description: row.description.clone(),
+                layers: row.layers,
+                part_count: row.part_count,
+                thumbnail_key: format!(
+                    "{}/{}",
+                    row.project.publisher.as_str(),
+                    row.project.project.as_str()
+                ),
+            })
+            .collect();
         let home_state = super::welcome::HomeState {
             signed_in: self.signed_in_handle().is_some(),
             ai_mode_label: self.home_ai_mode_label(),
@@ -634,11 +650,18 @@ impl App {
             recoveries: self.files.recovery_summaries(),
             older_recovery_count: self.files.older_recovery_count(),
             file_busy: self.files.busy(),
+            featured_examples,
+            featured_loading: self.project_sync.featured_loading,
+            featured_error: self.project_sync.featured_error.clone(),
         };
         let mode = self.assistant.conversation.mode;
-        if let Some(choice) =
-            super::welcome::show(ui, has_example, &home_state, mode, &mut self.thumbnails)
-        {
+        if let Some(choice) = super::welcome::show(
+            ui,
+            &home_state,
+            mode,
+            &mut self.thumbnails,
+            &self.project_sync.preview_textures,
+        ) {
             match choice {
                 super::welcome::Choice::SetMode(next_mode) => {
                     self.assistant.conversation.mode = next_mode;
@@ -703,10 +726,13 @@ impl App {
                         );
                     }
                 }
-                super::welcome::Choice::OpenExample => {
-                    self.files.keep_recoveries_for_later();
-                    self.enter_project();
-                    self.open_example_board();
+                super::welcome::Choice::OpenFeaturedExample(index) => {
+                    if let Some(row) = self.project_sync.featured_examples.get(index).cloned() {
+                        self.start_open_featured_example(&ctx, row);
+                    }
+                }
+                super::welcome::Choice::RetryFeaturedExamples => {
+                    self.start_featured_examples_refresh(&ctx);
                 }
                 super::welcome::Choice::FirstBoardGuide => {
                     self.files.keep_recoveries_for_later();

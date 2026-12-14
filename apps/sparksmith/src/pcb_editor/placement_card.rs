@@ -163,8 +163,11 @@ impl PcbEditor {
             let mut lock = locked;
             if kit::check_row(ui, "Locked", &mut lock) {
                 action = Some((
-                    LayoutCommand::SetPlacementLock {
-                        instance: placement.instance,
+                    LayoutCommand::LockObjects {
+                        objects: sparksmith_core::layout::several::Objects {
+                            parts: vec![placement.instance],
+                            ..Default::default()
+                        },
                         locked: lock,
                     },
                     None,
@@ -181,11 +184,14 @@ impl PcbEditor {
             if !locked && side != placement.layer {
                 self.placement_layer = side;
                 action = Some((
-                    LayoutCommand::Move {
-                        instance: placement.instance,
-                        position: placement.position,
-                        rotation_deg: self.flipped_rotation(project, placement),
-                        layer: side,
+                    LayoutCommand::MoveParts {
+                        moves: vec![sparksmith_core::layout::arrange::PartMove {
+                            instance: placement.instance,
+                            position: placement.position_mm(),
+                            rotation_deg: self.flipped_rotation(project, placement),
+                            layer: side,
+                        }],
+                        copper: None,
                     },
                     Some(Field::Side),
                 ));
@@ -194,8 +200,8 @@ impl PcbEditor {
         // Esc in a field reverts it; leaving it (or Enter) commits it once.
         if escape && focused.is_none() {
             match self.editing {
-                Some(Field::Position) => self.position = placement.position,
-                Some(Field::Rotation) => self.rotation = placement.rotation_deg,
+                Some(Field::Position) => self.position = placement.position_mm(),
+                Some(Field::Rotation) => self.rotation = placement.rotation_deg(),
                 _ => {}
             }
         }
@@ -237,7 +243,7 @@ impl PcbEditor {
             _ => None,
         };
         let board = project.board();
-        let nearest = nearest_edge(&board, placement.position);
+        let nearest = nearest_edge(&board, placement.position_mm());
         let (words, action) = match hold_mark::state_words(project, placement, self.shape.evaluator)
         {
             Some(words) => (words, only.map(|_| "Free part")),
@@ -278,7 +284,7 @@ impl PcbEditor {
         }
         let sketch = dimensions::board_sketch(project, self.shape.evaluator?).ok()?;
         nearest
-            .and_then(|e| spec_at(&sketch, placement.instance, e, placement.position))
+            .and_then(|e| spec_at(&sketch, placement.instance, e, placement.position_mm()))
             .map(|dimension| Operation::Dimension(DimensionCommand::Add { dimension }))
     }
 
@@ -288,32 +294,27 @@ impl PcbEditor {
         &mut self,
         placement: &Placement,
     ) -> Option<(LayoutCommand, Option<Field>)> {
-        let move_to = |position: Point, rotation_deg: f64| LayoutCommand::Move {
-            instance: placement.instance,
-            position,
-            rotation_deg,
-            layer: placement.layer,
+        let move_to = |position: Point, rotation_deg: f64| LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: placement.instance,
+                position,
+                rotation_deg,
+                layer: placement.layer,
+            }],
+            copper: None,
         };
-        if self.position != placement.position
-            && self.sent.get(&Field::Position) != Some(&self.position)
-        {
+        let pos_mm = placement.position_mm();
+        let rot_deg = placement.rotation_deg();
+        if self.position != pos_mm && self.sent.get(&Field::Position) != Some(&self.position) {
             self.sent.insert(Field::Position, self.position);
             self.errors.0.remove(&Field::Position);
-            return Some((
-                move_to(self.position, placement.rotation_deg),
-                Some(Field::Position),
-            ));
+            return Some((move_to(self.position, rot_deg), Some(Field::Position)));
         }
         let rotation = [self.rotation, 0.0];
-        if self.rotation != placement.rotation_deg
-            && self.sent.get(&Field::Rotation) != Some(&rotation)
-        {
+        if self.rotation != rot_deg && self.sent.get(&Field::Rotation) != Some(&rotation) {
             self.sent.insert(Field::Rotation, rotation);
             self.errors.0.remove(&Field::Rotation);
-            return Some((
-                move_to(placement.position, self.rotation),
-                Some(Field::Rotation),
-            ));
+            return Some((move_to(pos_mm, self.rotation), Some(Field::Rotation)));
         }
         None
     }
@@ -421,7 +422,7 @@ impl PcbEditor {
         self.shape
             .evaluator
             .and_then(|e| dimensions::flipped(project, placement.instance, e))
-            .map_or(placement.rotation_deg, |pose| pose.rotation_deg)
+            .map_or(placement.rotation_deg(), |pose| pose.rotation_deg)
     }
 
     /// The placement footer: Rotate 90° and Flip (disabled while locked)
@@ -453,11 +454,14 @@ impl PcbEditor {
                 && !locked
             {
                 refusal::name_action(ui.ctx(), format!("rotate {designator}"));
-                action = Some(LayoutCommand::Move {
-                    instance: placement.instance,
-                    position: placement.position,
-                    rotation_deg: (placement.rotation_deg + 90.0).rem_euclid(360.0),
-                    layer: placement.layer,
+                action = Some(LayoutCommand::MoveParts {
+                    moves: vec![sparksmith_core::layout::arrange::PartMove {
+                        instance: placement.instance,
+                        position: placement.position_mm(),
+                        rotation_deg: (placement.rotation_deg() + 90.0).rem_euclid(360.0),
+                        layer: placement.layer,
+                    }],
+                    copper: None,
                 });
             }
             if ui_kit::button(ui, "Flip", Button::Enabled(!locked))
@@ -467,11 +471,14 @@ impl PcbEditor {
                 && !locked
             {
                 refusal::name_action(ui.ctx(), format!("flip {designator}"));
-                action = Some(LayoutCommand::Move {
-                    instance: placement.instance,
-                    position: placement.position,
-                    rotation_deg: self.flipped_rotation(project, placement),
-                    layer: opposite(placement.layer),
+                action = Some(LayoutCommand::MoveParts {
+                    moves: vec![sparksmith_core::layout::arrange::PartMove {
+                        instance: placement.instance,
+                        position: placement.position_mm(),
+                        rotation_deg: self.flipped_rotation(project, placement),
+                        layer: opposite(placement.layer),
+                    }],
+                    copper: None,
                 });
             }
         });

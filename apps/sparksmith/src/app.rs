@@ -756,6 +756,14 @@ impl App {
             )
         )
         .then(|| Box::new(operation.clone()));
+        let coop_ops: Option<Vec<Operation>> =
+            self.project_sync
+                .coop
+                .is_editing_live()
+                .then(|| match &first {
+                    Some(f) => vec![f.clone(), operation.clone()],
+                    None => vec![operation.clone()],
+                });
         let applied = match first {
             None => self.engine.apply_hosted(revision, operation, evaluators),
             Some(first) => {
@@ -781,6 +789,11 @@ impl App {
                 }
             }
             Ok(outcome) => {
+                if let Some(ops) = coop_ops {
+                    for op in ops {
+                        self.forward_coop_local_op(op);
+                    }
+                }
                 if let sparksmith_core::Outcome::Pasted { report } = &outcome {
                     self.schematic.select_pasted(self.engine.project(), report);
                 }
@@ -867,7 +880,9 @@ impl App {
                 {
                     self.placed(&before, counts, *instance, designator);
                 }
-                if let Some(text) = deleted {
+                if let Some(text) = deleted
+                    && !matches!(outcome, sparksmith_core::Outcome::PartsKept { .. })
+                {
                     self.say_with(Level::Ok, text, vec![ToastAction::Undo]);
                 }
                 // Pads a part move made touch another net's: a short, said
@@ -2630,9 +2645,9 @@ impl App {
         let placed = self
             .schematic
             .take_board_pick()
-            .and_then(|(component, created)| {
+            .and_then(|(component, physical, created)| {
                 self.pcb
-                    .place_board_part(&ctx, &self.engine, component, created)
+                    .place_board_part(&ctx, &self.engine, component, physical, created)
             });
         placed.or(made).or(canvas)
     }
@@ -3748,7 +3763,6 @@ mod theme_tests {
 fn moved_parts(operation: &Operation) -> Option<Vec<sparksmith_core::Id>> {
     use sparksmith_core::layout::LayoutCommand;
     match operation {
-        Operation::Layout(LayoutCommand::Move { instance, .. }) => Some(vec![*instance]),
         Operation::Layout(LayoutCommand::MoveParts { moves, .. }) => {
             Some(moves.iter().map(|m| m.instance).collect())
         }
@@ -3764,8 +3778,19 @@ fn deleted_line(operation: &Operation) -> Option<&'static str> {
     use sparksmith_core::instances::blocks::BlockCommand;
     use sparksmith_core::layout::LayoutCommand;
     Some(match operation {
-        Operation::Layout(LayoutCommand::DeleteTrack { .. }) => "Deleted the track",
-        Operation::Layout(LayoutCommand::DeleteVia { .. }) => "Deleted the via",
+        Operation::Layout(LayoutCommand::DeleteObjects { objects })
+            if objects.parts.is_empty() && objects.tracks.len() == 1 && objects.vias.is_empty() =>
+        {
+            "Deleted the track"
+        }
+        Operation::Layout(LayoutCommand::DeleteObjects { objects })
+            if objects.parts.is_empty() && objects.vias.len() == 1 && objects.tracks.is_empty() =>
+        {
+            "Deleted the via"
+        }
+        Operation::Layout(LayoutCommand::DeleteObjects { objects }) if objects.parts.is_empty() => {
+            "Deleted the copper"
+        }
         Operation::Layout(LayoutCommand::DeleteText { .. }) => "Deleted the text",
         Operation::Fill(FillCommand::Delete { .. }) => "Deleted the fill",
         Operation::Fill(FillCommand::DeleteKeepout { .. }) => "Deleted the keep-out",

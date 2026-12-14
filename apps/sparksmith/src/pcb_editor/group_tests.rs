@@ -117,11 +117,14 @@ fn board(legs: &[(Point, Point)]) -> Fallible<Engine> {
     for (instance, position) in [(r1, [10.0, 10.0]), (r2, [25.0, 10.0])] {
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }
@@ -163,7 +166,7 @@ fn setup(engine: &Engine) -> (PcbEditor, egui::Context) {
 /// The screen point of a part's body centre (its datum).
 fn part_at(editor: &PcbEditor, engine: &Engine, id: Id) -> Fallible<Pos2> {
     let p = engine.project().placement_of(id).ok_or("not placed")?;
-    Ok(view_of(editor, engine).screen(p.position))
+    Ok(view_of(editor, engine).screen(p.position_mm()))
 }
 
 /// ⇧-click and ⌘-click add a part, and take a selected one out; a plain
@@ -364,7 +367,7 @@ fn dragging_the_group_moves_its_parts_and_their_copper() -> Fallible {
     };
     assert_eq!(moves.len(), 2);
     engine.apply(engine.revision(), op.clone())?;
-    let p = |id| engine.project().placement_of(id).map(|p| p.position);
+    let p = |id| engine.project().placement_of(id).map(|p| p.position_mm());
     let (a, b) = (p(r1).ok_or("R1")?, p(r2).ok_or("R2")?);
     assert!((b[0] - a[0] - 15.0).abs() < 1e-9 && (b[1] - a[1]).abs() < 1e-9);
     assert!(
@@ -373,7 +376,7 @@ fn dragging_the_group_moves_its_parts_and_their_copper() -> Fallible {
     );
     let t = engine.project().tracks.first().ok_or("no track")?;
     assert!(
-        (t.start[1] - 13.0).abs() < 1e-9 && (t.end[1] - 13.0).abs() < 1e-9,
+        (t.start_mm()[1] - 13.0).abs() < 1e-9 && (t.end_mm()[1] - 13.0).abs() < 1e-9,
         "{t:?}"
     );
     Ok(())
@@ -407,17 +410,20 @@ fn a_group_drag_slides_the_selected_loose_copper() -> Fallible {
     assert!(
         tracks
             .iter()
-            .any(|t| near(t.start, [13.2, 13.0]) && near(t.end, [25.8, 13.0])),
+            .any(|t| near(t.start_mm(), [13.2, 13.0]) && near(t.end_mm(), [25.8, 13.0])),
         "the routed track carried: {tracks:?}"
     );
     assert!(
         tracks
             .iter()
-            .any(|t| near(t.start, [16.0, 19.0]) && near(t.end, [22.0, 19.0])),
+            .any(|t| near(t.start_mm(), [16.0, 19.0]) && near(t.end_mm(), [22.0, 19.0])),
         "the loose track slid: {tracks:?}"
     );
     let via = engine.project().vias.first().ok_or("no via")?;
-    assert!(near(via.position, [19.0, 22.0]), "the via slid: {via:?}");
+    assert!(
+        near(via.position_mm(), [19.0, 22.0]),
+        "the via slid: {via:?}"
+    );
     engine.undo()?;
     assert_eq!(engine.project(), &before, "one undo step");
     Ok(())
@@ -607,7 +613,12 @@ fn picking_a_bridge_selects_only_its_tie_group_in_both_views() -> Fallible {
     let graph = editor.graph.clone();
     for (id, y) in [(1, 17.0), (2, 20.0)] {
         let region = [FilledRegion {
-            outer: vec![[10., y], [13., y], [13., y + 1.], [10., y + 1.]],
+            outer: vec![
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([10., y])?,
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([13., y])?,
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([13., y + 1.])?,
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([10., y + 1.])?,
+            ],
             holes: vec![],
         }];
         editor.layout_copper.bridges.push(BridgeCopper {
@@ -765,10 +776,10 @@ fn picking_a_washer_inspects_the_board_hole_in_both_views() -> Fallible {
     let mut solved = SolvedBoard::rectangle(project.board_size);
     solved.holes.push(SolvedMountingHole {
         id: hole,
-        at: center,
-        drill: 1.0,
+        at: sparksmith_core::units::PointNm::from_mm_f64_rounded(center)?,
+        drill_nm: sparksmith_core::units::Nm::const_new(1_000_000),
         plated: true,
-        pad_diameter: Some(2.0),
+        pad_diameter_nm: Some(sparksmith_core::units::Nm::const_new(2_000_000)),
     });
     project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
         evaluator: Default::default(),
@@ -781,7 +792,7 @@ fn picking_a_washer_inspects_the_board_hole_in_both_views() -> Fallible {
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: sparksmith_core::units::Nm::const_new(10_000),
         fault: None,
         idle: vec![],
     }));

@@ -1214,11 +1214,19 @@ fn ring_profile(
     p.fabricator = Some(fabricator.into());
     p.set(
         RuleKey::ViaDiameterDefault,
-        RuleEntry::value(RuleValue::Length(0.3 + 2.0 * ring + 0.1), "Invented"),
+        RuleEntry::value(
+            RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(
+                0.3 + 2.0 * ring + 0.1,
+            )?),
+            "Invented",
+        ),
     )?;
     p.set(
         RuleKey::ViaAnnularRingMin,
-        RuleEntry::value(RuleValue::Length(ring), "Invented row: via ring"),
+        RuleEntry::value(
+            RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(ring)?),
+            "Invented row: via ring",
+        ),
     )?;
     Ok(p)
 }

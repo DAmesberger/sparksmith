@@ -116,7 +116,7 @@ fn a_track_drag_shoves_live_springs_back_and_commits_once() -> TestResult {
         .iter()
         .find(|t| t.id == middle)
         .ok_or("kept its identity")?;
-    assert!((dragged.start[1] - 27.0).abs() < 1e-6, "{dragged:?}");
+    assert!((dragged.start_mm()[1] - 27.0).abs() < 1e-6, "{dragged:?}");
     engine.undo()?;
     let mut now = engine.project().tracks.clone();
     let mut was = before;
@@ -161,8 +161,11 @@ fn a_track_drag_that_cannot_move_says_why() -> TestResult {
     let (mut engine, middle, _) = setup()?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: middle,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![middle],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -202,7 +205,9 @@ fn dragging_one_half_of_the_usb_pair_previews_and_moves_both() -> TestResult {
         let p = engine.project();
         let net = p.nets.iter().find(|n| n.name == name).ok_or("no net")?;
         let length = |t: &&sparksmith_core::model::Track| {
-            (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1])
+            let s = t.start_mm();
+            let e = t.end_mm();
+            (e[0] - s[0]).hypot(e[1] - s[1])
         };
         p.tracks
             .iter()
@@ -212,7 +217,7 @@ fn dragging_one_half_of_the_usb_pair_previews_and_moves_both() -> TestResult {
             .ok_or("no run")
     };
     let (dn_run, dp) = (run("USB_DN")?, run("USB_DP")?.id);
-    let (dn, x, y) = (dn_run.id, dn_run.start[0], 21.0);
+    let (dn, x, y) = (dn_run.id, dn_run.start_mm()[0], 21.0);
     let mut canvas = Canvas::new();
     let mut editor = PcbEditor::default();
     let none = egui::Modifiers::NONE;
@@ -253,7 +258,9 @@ fn an_option_drag_moves_one_pair_half_alone() -> TestResult {
         let p = engine.project();
         let net = p.nets.iter().find(|n| n.name == name).ok_or("no net")?;
         let length = |t: &&sparksmith_core::model::Track| {
-            (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1])
+            let s = t.start_mm();
+            let e = t.end_mm();
+            (e[0] - s[0]).hypot(e[1] - s[1])
         };
         p.tracks
             .iter()
@@ -263,7 +270,7 @@ fn an_option_drag_moves_one_pair_half_alone() -> TestResult {
             .ok_or("no run")
     };
     let (dn_run, dp) = (run("USB_DN")?, run("USB_DP")?.id);
-    let (dn, x, y) = (dn_run.id, dn_run.start[0], 21.0);
+    let (dn, x, y) = (dn_run.id, dn_run.start_mm()[0], 21.0);
     let mut canvas = Canvas::new();
     let mut editor = PcbEditor::default();
     let (none, alt) = (egui::Modifiers::NONE, egui::Modifiers::ALT);
@@ -534,8 +541,11 @@ fn a_corner_drag_that_cannot_move_says_why() -> TestResult {
         .ok_or("added obstacle track")?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: blocker,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![blocker],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;

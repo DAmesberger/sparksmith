@@ -214,7 +214,7 @@ pub(crate) fn picture_of(
 pub(super) fn view_of(editor: &PcbEditor, engine: &Engine) -> BoardView {
     board_view(
         Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1])),
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
@@ -243,10 +243,15 @@ fn corner_board(layer: CopperLayer, paths: &[&[Point]], width: f64) -> Result<En
             project.tracks.push(sparksmith_core::Track {
                 id,
                 net,
-                start: leg[0],
-                end: leg[1],
-                width,
+                start: sparksmith_core::units::PointNm::from_mm_f64_rounded(leg[0])
+                    .map_err(|e| e.to_string())?,
+                end: sparksmith_core::units::PointNm::from_mm_f64_rounded(leg[1])
+                    .map_err(|e| e.to_string())?,
+                width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(width)
+                    .map_err(|e| e.to_string())?,
                 layer,
+                arc: None,
+                teardrop: None,
                 locked: false,
             });
         }
@@ -280,8 +285,8 @@ fn assert_copper(
             let depth = tracks
                 .iter()
                 .map(|t| {
-                    sparksmith_core::geometry::segment_distance(world, t.start, t.end)
-                        - t.width / 2.0
+                    sparksmith_core::geometry::segment_distance(world, t.start_mm(), t.end_mm())
+                        - t.width_mm() / 2.0
                 })
                 .fold(f64::INFINITY, f64::min);
             let Some(color) = picture.at(p) else {
@@ -292,8 +297,8 @@ fn assert_copper(
                 checked += 1;
             } else if depth > margin
                 && tracks.iter().any(|t| {
-                    sparksmith_core::geometry::segment_distance(world, t.start, t.end)
-                        < t.width * 2.0
+                    sparksmith_core::geometry::segment_distance(world, t.start_mm(), t.end_mm())
+                        < t.width_mm() * 2.0
                 })
             {
                 assert_ne!(color, inside, "no copper at {world:?}");
@@ -306,7 +311,8 @@ fn assert_copper(
 fn framed(engine: &Engine, bounds: [Point; 2]) -> PcbEditor {
     let mut editor = PcbEditor::default();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
-    (editor.zoom, editor.pan) = frame_view(rect, engine.project().board_size, bounds, false);
+    (editor.zoom, editor.pan) =
+        frame_view(rect, engine.project().board_size.to_mm_f64(), bounds, false);
     editor.layers.assembly = false;
     editor.layers.courtyard = false;
     editor.show_airwires = false;
@@ -392,10 +398,12 @@ fn a_track_over_its_pad_is_one_colour() -> TestResult {
     let track = sparksmith_core::Track {
         id,
         net,
-        start: c,
-        end: [c[0] + 3.0, c[1] + 1.0],
-        width: 0.4,
+        start: sparksmith_core::units::PointNm::from_mm_f64_rounded(c)?,
+        end: sparksmith_core::units::PointNm::from_mm_f64_rounded([c[0] + 3.0, c[1] + 1.0])?,
+        width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?,
         layer: CopperLayer::Top,
+        arc: None,
+        teardrop: None,
         locked: false,
     };
     project.tracks.push(track.clone());
@@ -411,11 +419,13 @@ fn a_track_over_its_pad_is_one_colour() -> TestResult {
     // Inside the track, including where it lies over the pad (away from
     // the pad number drawn at its centre).
     let mut seen = 0;
+    let t_start = track.start_mm();
+    let t_end = track.end_mm();
     for k in 1..20 {
         let t = 0.15 + 0.85 * f64::from(k) / 20.0;
         let at = [
-            track.start[0] + (track.end[0] - track.start[0]) * t * 0.4,
-            track.start[1] + (track.end[1] - track.start[1]) * t * 0.4,
+            t_start[0] + (t_end[0] - t_start[0]) * t * 0.4,
+            t_start[1] + (t_end[1] - t_start[1]) * t * 0.4,
         ];
         if pad_number_near(&engine, view, at) {
             continue;
@@ -454,7 +464,7 @@ fn layout_pictures() -> TestResult {
     std::fs::create_dir_all(&dir)?;
     let engine = Engine::showcase()?;
     let mut editor = PcbEditor::default();
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
     let mut shots: Vec<(&str, PcbEditor)> = Vec::new();
     (editor.zoom, editor.pan) = frame_view(rect, board, [[0.0, 0.0], board], false);
@@ -508,7 +518,7 @@ fn pour_and_staging_pictures() -> TestResult {
         Ok(())
     };
     let engine = Engine::showcase()?;
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let mut editor = PcbEditor::default();
     (editor.zoom, editor.pan) = frame_view(rect, board, [[0.0, 0.0], board], false);
     picture(&mut editor, &engine);
@@ -648,8 +658,8 @@ fn mounting_holes_show_at_every_zoom() -> TestResult {
         let picture = picture(&mut editor, &engine);
         let view = view_of(&editor, &engine);
         for hole in &holes {
-            let centre = view.screen(hole.at);
-            let r = (hole.drill as f32 * view.view.scale / 2.0).max(1.5);
+            let centre = view.screen(hole.at_mm());
+            let r = (hole.drill_mm() as f32 * view.view.scale / 2.0).max(1.5);
             let edged = (0..72)
                 .map(|i| (i as f32 * 5.0).to_radians())
                 .filter(|a| {
@@ -682,7 +692,7 @@ fn fit_view_shows_parts_staged_beside_the_board() -> TestResult {
         staged.revision(),
         sparksmith_core::Operation::Layout(layout::LayoutCommand::Sync),
     )?;
-    let board = staged.project().board_size;
+    let board = staged.project().board_size.to_mm_f64();
     let boxes = layout::staging::part_boxes(staged.project());
     assert!(
         boxes.values().any(|b| b.min[0] > board[0]),
@@ -736,7 +746,7 @@ fn fit_view_keeps_the_board_clear_of_the_docked_cards() -> TestResult {
         staged.revision(),
         sparksmith_core::Operation::Layout(layout::LayoutCommand::Sync),
     )?;
-    let board = staged.project().board_size;
+    let board = staged.project().board_size.to_mm_f64();
     let boxes = layout::staging::part_boxes(staged.project());
     // A Browser on the left and the properties column on the right.
     let clear = Rect::from_min_max(

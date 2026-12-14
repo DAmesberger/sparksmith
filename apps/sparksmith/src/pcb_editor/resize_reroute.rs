@@ -12,7 +12,7 @@ use crate::kit::toast::ToastAction;
 use sparksmith_core::geometry::Point;
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::layout::{self, LayoutCommand};
-use sparksmith_core::library::{Outline, Segment};
+use sparksmith_core::library::Outline;
 use sparksmith_core::model::board::{BoardShape, SolvedBoard};
 use sparksmith_core::{CopperLayer, Engine, Id, ObjectRef, Operation, Project};
 use sparksmith_ui::frame::Side;
@@ -210,14 +210,15 @@ impl ResizeReroute {
 
 /// Board outline bounding box `[min_x, min_y, max_x, max_y]` in mm.
 pub(crate) fn board_bounds(project: &Project) -> [f64; 4] {
+    let [bw, bh] = project.board_size_mm();
     match &project.board_shape {
-        BoardShape::Rectangle => [0.0, 0.0, project.board_size[0], project.board_size[1]],
+        BoardShape::Rectangle => [0.0, 0.0, bw, bh],
         BoardShape::Sketch(sketch) => {
             let b = sketch.solved.bounds();
             if b.min.iter().all(|v| v.is_finite()) && b.max.iter().all(|v| v.is_finite()) {
                 [b.min[0], b.min[1], b.max[0], b.max[1]]
             } else {
-                [0.0, 0.0, project.board_size[0], project.board_size[1]]
+                [0.0, 0.0, bw, bh]
             }
         }
     }
@@ -254,11 +255,9 @@ fn point_distance(a: Point, b: Point) -> f64 {
 
 fn outline_vertices(outline: &Outline) -> Vec<Point> {
     let mut pts = Vec::with_capacity(outline.segments.len() + 1);
-    pts.push(outline.start);
+    pts.push(outline.start.to_mm_f64());
     for seg in &outline.segments {
-        match *seg {
-            Segment::Line { to } | Segment::Arc { to, .. } => pts.push(to),
-        }
+        pts.push(seg.to().to_mm_f64());
     }
     pts
 }
@@ -294,20 +293,20 @@ fn solved_geometry_shift(a: &SolvedBoard, b: &SolvedBoard) -> f64 {
     let edges_b: BTreeMap<&str, (Point, Point)> = b
         .edges
         .iter()
-        .map(|e| (e.name.0.as_str(), (e.a, e.b)))
+        .map(|e| (e.name.0.as_str(), (e.a.to_mm_f64(), e.b.to_mm_f64())))
         .collect();
     for edge in &a.edges {
         if let Some(&(ba, bb)) = edges_b.get(edge.name.0.as_str()) {
             max_shift = max_shift
-                .max(point_distance(edge.a, ba))
-                .max(point_distance(edge.b, bb));
+                .max(point_distance(edge.a.to_mm_f64(), ba))
+                .max(point_distance(edge.b.to_mm_f64(), bb));
         }
     }
 
-    let holes_b: BTreeMap<u32, Point> = b.holes.iter().map(|h| (h.id.0, h.at)).collect();
+    let holes_b: BTreeMap<u32, Point> = b.holes.iter().map(|h| (h.id.0, h.at_mm())).collect();
     for hole in &a.holes {
         if let Some(&bat) = holes_b.get(&hole.id.0) {
-            max_shift = max_shift.max(point_distance(hole.at, bat));
+            max_shift = max_shift.max(point_distance(hole.at_mm(), bat));
         }
     }
 
@@ -371,8 +370,8 @@ fn tracks_by_net(project: &Project) -> BTreeMap<Id, BTreeMap<Id, TrackGeom>> {
         out.entry(track.net).or_default().insert(
             track.id,
             TrackGeom {
-                start: track.start,
-                end: track.end,
+                start: track.start_mm(),
+                end: track.end_mm(),
                 layer: track.layer,
             },
         );
@@ -383,7 +382,9 @@ fn tracks_by_net(project: &Project) -> BTreeMap<Id, BTreeMap<Id, TrackGeom>> {
 fn vias_by_net(project: &Project) -> BTreeMap<Id, BTreeMap<Id, Point>> {
     let mut out: BTreeMap<Id, BTreeMap<Id, Point>> = BTreeMap::new();
     for via in &project.vias {
-        out.entry(via.net).or_default().insert(via.id, via.position);
+        out.entry(via.net)
+            .or_default()
+            .insert(via.id, via.position_mm());
     }
     out
 }
@@ -854,7 +855,7 @@ mod tests {
     fn small_resize_does_not_trigger_banner() -> Fallible {
         let (mut engine, _net) = sketched_demo(true)?;
         let mut observer = ResizeReroute::new(&engine);
-        let w = engine.project().board_size[0];
+        let w = engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -872,7 +873,7 @@ mod tests {
         let (mut engine, _net) = sketched_demo(false)?;
         assert!(engine.project().tracks.is_empty());
         let mut observer = ResizeReroute::new(&engine);
-        let w = engine.project().board_size[0];
+        let w = engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -889,7 +890,7 @@ mod tests {
     fn major_resize_detects_stretched_net_and_auto_dismisses_on_undo_and_switch() -> Fallible {
         let (mut engine, net) = sketched_demo(true)?;
         let mut observer = ResizeReroute::new(&engine);
-        let w = engine.project().board_size[0];
+        let w = engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -933,7 +934,7 @@ mod tests {
             pad_of(engine.project(), r2, 0)?,
         );
         let net = a.net;
-        let [w, h] = engine.project().board_size;
+        let [w, h] = engine.project().board_size.to_mm_f64();
         // Route above both parts with a loop reaching near the right edge,
         // well clear initially.
         let y_clear = a.position[1] + 8.0;
@@ -965,9 +966,11 @@ mod tests {
         // the edge, half-width 0.125 mm), but violates board edge clearance.
         apply(
             &mut engine,
-            Operation::Layout(LayoutCommand::SetBoardSize {
-                size: [w - 3.85, h],
-            }),
+            Operation::Board(
+                sparksmith_core::layout::outline::BoardCommand::SetRectangle {
+                    size: [w - 3.85, h],
+                },
+            ),
         )?;
         assert!(observer.observe(&engine));
         let banner = observer
@@ -984,7 +987,7 @@ mod tests {
         // 1. Small (< 2 mm) edit on a routed board: no banner.
         let (engine, _net) = sketched_demo(true)?;
         let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
-        let w = ax.app.engine.project().board_size[0];
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut ax.app.engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -999,7 +1002,7 @@ mod tests {
         // 2. Major (>= 2 mm) edit on an unrouted board: no banner.
         let (unrouted, _net) = sketched_demo(false)?;
         let mut ax = Ax::with_engine(unrouted, Workspace::Pcb)?;
-        let w = ax.app.engine.project().board_size[0];
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut ax.app.engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -1017,7 +1020,7 @@ mod tests {
     fn ax_major_resize_shows_banner_and_dismiss_leaves_copper_untouched() -> Fallible {
         let (engine, _net) = sketched_demo(true)?;
         let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
-        let w = ax.app.engine.project().board_size[0];
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut ax.app.engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -1055,7 +1058,7 @@ mod tests {
     fn ax_reroute_button_reroutes_in_one_undo_step_and_hides_banner() -> Fallible {
         let (engine, net) = sketched_demo(true)?;
         let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
-        let w = ax.app.engine.project().board_size[0];
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut ax.app.engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(
@@ -1108,7 +1111,7 @@ mod tests {
     fn ax_undo_back_to_pre_resize_outline_auto_dismisses_banner() -> Fallible {
         let (engine, _net) = sketched_demo(true)?;
         let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
-        let w = ax.app.engine.project().board_size[0];
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
         apply(
             &mut ax.app.engine,
             crate::pcb_editor::board_shape::operation(vec![set_param(

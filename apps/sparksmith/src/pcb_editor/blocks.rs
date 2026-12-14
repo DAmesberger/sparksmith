@@ -568,14 +568,14 @@ impl PcbEditor {
                 project
                     .tracks
                     .iter()
-                    .filter(|t| nets.contains(&t.net) && inside(t.start) && inside(t.end))
+                    .filter(|t| nets.contains(&t.net) && inside(t.start_mm()) && inside(t.end_mm()))
                     .map(|t| t.id),
             );
             out.vias.extend(
                 project
                     .vias
                     .iter()
-                    .filter(|v| nets.contains(&v.net) && inside(v.position))
+                    .filter(|v| nets.contains(&v.net) && inside(v.position_mm()))
                     .map(|v| v.id),
             );
         }

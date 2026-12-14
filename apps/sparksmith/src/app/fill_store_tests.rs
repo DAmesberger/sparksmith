@@ -85,7 +85,10 @@ fn a_typed_board_parameter_outlives_a_fill_store() -> Fallible {
         ax.key(Key::Enter);
     }
     ax.key_with(Key::A, Modifiers::COMMAND);
-    let wider = format!("{} mm", ax.app.engine.project().board_size[0] + 2.0);
+    let wider = format!(
+        "{} mm",
+        ax.app.engine.project().board_size.to_mm_f64()[0] + 2.0
+    );
     ax.type_text(&wider);
     store(&mut ax, &held)?;
     assert!(ax.ctx.text_edit_focused(), "the field kept the keyboard");
@@ -155,7 +158,7 @@ fn a_part_drag_outlives_a_fill_store() -> Fallible {
         .ok_or("no R1")?;
     let place = |ax: &Ax| {
         let p = ax.app.engine.project().placement_of(r1);
-        p.map(|p| p.position).ok_or("R1 is not placed")
+        p.map(|p| p.position_mm()).ok_or("R1 is not placed")
     };
     let start = place(&ax)?;
     let screen = |ax: &Ax, at: [f64; 2]| ax.app.pcb.layout_to_screen(at).ok_or("no canvas");

@@ -21,8 +21,9 @@ fn board() -> Fallible<(Ax, Id)> {
                 drill: 0.3,
                 diameter: 0.6,
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: sparksmith_core::model::ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
             },
         }),
     )?;
@@ -44,7 +45,14 @@ fn at(ax: &Ax, p: Point) -> Fallible<egui::Pos2> {
 }
 
 fn place(ax: &Ax, via: Id) -> Fallible<Point> {
-    Ok(ax.app.engine.project().via(via).ok_or("no via")?.position)
+    Ok(ax
+        .app
+        .engine
+        .project()
+        .via(via)
+        .ok_or("no via")?
+        .position
+        .to_mm_f64())
 }
 
 fn drag(ax: &mut Ax, from: Point, to: Point) -> Fallible {

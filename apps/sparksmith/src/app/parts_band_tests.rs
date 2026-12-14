@@ -66,7 +66,7 @@ fn the_band_lists_parts_naturally_filters_and_saves_the_filter() -> Fallible {
         .project()
         .placements
         .iter()
-        .map(|p| p.position[0])
+        .map(|p| p.position_mm()[0])
         .collect();
     xs.sort_by(f64::total_cmp);
     let threshold = xs.get(xs.len() / 2).ok_or("parts")?.floor();
@@ -108,7 +108,7 @@ fn the_band_lists_parts_naturally_filters_and_saves_the_filter() -> Fallible {
             .engine
             .project()
             .placement_of(id)
-            .map_or(f64::NAN, |p| p.position[0]);
+            .map_or(f64::NAN, |p| p.position_mm()[0]);
         assert!(x >= threshold, "{} at x {x}", reference(&row));
     }
     // The star keeps it in the user settings.

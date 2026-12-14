@@ -200,7 +200,7 @@ fn j1s_dimension_rows_edit_delete_and_follow_3d() -> Fallible {
     assert!(ax.app.engine.revision() > revision);
     let moved = project.placement_of(j1).ok_or("J1")?;
     assert!(
-        (moved.position[1] - placement.position[1] - 1.0).abs() < 1e-6,
+        (moved.position_mm()[1] - placement.position_mm()[1] - 1.0).abs() < 1e-6,
         "{:?} -> {:?}",
         placement.position,
         moved.position
@@ -268,11 +268,14 @@ fn the_updating_chip_sits_beside_the_issues_badge() -> Fallible {
     let revision = ax.app.engine.revision();
     ax.app.engine.apply(
         revision,
-        Operation::Layout(sparksmith_core::layout::LayoutCommand::Move {
-            instance: u1,
-            position: [placement.position[0] + 1.0, placement.position[1]],
-            rotation_deg: placement.rotation_deg,
-            layer: placement.layer,
+        Operation::Layout(sparksmith_core::layout::LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: u1,
+                position: [placement.position_mm()[0] + 1.0, placement.position_mm()[1]],
+                rotation_deg: placement.rotation_deg(),
+                layer: placement.layer,
+            }],
+            copper: None,
         }),
     )?;
     ax.frame(vec![]);

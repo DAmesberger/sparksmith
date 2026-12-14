@@ -371,8 +371,9 @@ pub fn render_board_thumbnail_png(
 
     let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(width, height, bg);
 
-    let bw = project.board_size[0].max(1.0);
-    let bh = project.board_size[1].max(1.0);
+    let [raw_bw, raw_bh] = project.board_size_mm();
+    let bw = raw_bw.max(1.0);
+    let bh = raw_bh.max(1.0);
     let margin = 22.0_f64;
     let avail_w = (f64::from(width) - 2.0 * margin).max(16.0);
     let avail_h = (f64::from(height) - 2.0 * margin).max(16.0);
@@ -409,15 +410,18 @@ pub fn render_board_thumbnail_png(
 
     // Copper tracks (up to 400 segments so even huge boards finish in ~1 ms).
     for track in project.tracks.iter().take(400) {
-        let a = to_px(track.start[0], track.start[1]);
-        let b = to_px(track.end[0], track.end[1]);
-        let thick = ((track.width * scale).round() as i32).clamp(1, 3);
+        let start = track.start_mm();
+        let end = track.end_mm();
+        let a = to_px(start[0], start[1]);
+        let b = to_px(end[0], end[1]);
+        let thick = ((track.width_mm() * scale).round() as i32).clamp(1, 3);
         draw_line(&mut img, a, b, thick, trace_col);
     }
 
     // Placed component footprints as crisp IC / passive blocks.
     for placement in project.placements.iter().take(250) {
-        let (cx, cy) = to_px(placement.position[0], placement.position[1]);
+        let pos = placement.position_mm();
+        let (cx, cy) = to_px(pos[0], pos[1]);
         let is_ic = project.instance(placement.instance).is_some_and(|inst| {
             inst.designator.starts_with('U') || inst.designator.starts_with('J')
         });

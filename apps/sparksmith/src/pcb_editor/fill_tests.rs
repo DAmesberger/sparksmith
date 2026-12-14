@@ -12,8 +12,14 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const SCREEN: [f32; 2] = [900.0, 700.0];
 
 /// A counter-clockwise rectangle.
-fn rect(lo: Point, hi: Point) -> Vec<Point> {
-    vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+fn rect(lo: Point, hi: Point) -> Vec<sparksmith_core::units::PointNm> {
+    let pt = |p: Point| {
+        sparksmith_core::units::PointNm::new(
+            sparksmith_core::units::Nm::const_new((p[0] * 1_000_000.0).round() as i64),
+            sparksmith_core::units::Nm::const_new((p[1] * 1_000_000.0).round() as i64),
+        )
+    };
+    vec![pt(lo), pt([hi[0], lo[1]]), pt(hi), pt([lo[0], hi[1]])]
 }
 
 fn copper(regions: Vec<FilledRegion>) -> FilledCopper {
@@ -140,7 +146,7 @@ fn card(
 fn view_of(editor: &PcbEditor, engine: &Engine) -> BoardView {
     board_view(
         Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1])),
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
@@ -216,7 +222,9 @@ fn path_filled(shape: &Shape, color: Color32) -> bool {
 /// mesh picks copper, not holes.
 #[test]
 fn fill_copper_triangulates_with_its_holes() {
-    let hole = |lo: Point, hi: Point| -> Vec<Point> { rect(lo, hi).into_iter().rev().collect() };
+    let hole = |lo: Point, hi: Point| -> Vec<sparksmith_core::units::PointNm> {
+        rect(lo, hi).into_iter().rev().collect()
+    };
     let regions = vec![
         FilledRegion {
             outer: rect([0.0, 0.0], [10.0, 6.0]),
@@ -442,13 +450,14 @@ fn the_fill_tool_draws_lines_and_an_arc_and_adds_the_fill() -> TestResult {
         return Err(format!("expected fill.add, got {op:?}").into());
     };
     assert_eq!((fill.net, fill.layer), (Some(gnd), CopperLayer::Top));
-    assert_eq!(fill.outline.start, [5.0, 2.0]);
+    assert_eq!(fill.outline.start.to_mm_f64(), [5.0, 2.0]);
     assert!(fill.outline.closed());
     assert_eq!(fill.outline.segments.len(), 4);
-    let Segment::Arc { to, bulge } = fill.outline.segments[1] else {
+    let Segment::Arc(arc) = fill.outline.segments[1] else {
         return Err("the second segment is an arc".into());
     };
-    assert_eq!(to, [15.0, 6.0]);
+    let bulge = arc.to_bulge(fill.outline.segments[0].to());
+    assert_eq!(arc.end.to_mm_f64(), [15.0, 6.0]);
     assert!((bulge - 1.0).abs() < 1e-9, "a half circle: {bulge}");
     let fills = engine.project().fills.len();
     engine.apply(engine.revision(), op)?;
@@ -477,7 +486,7 @@ fn dragging_an_outline_handle_moves_the_vertex_in_one_edit() -> TestResult {
         .fill(pour)
         .map(|f| f.outline.clone())
         .ok_or("pour")?;
-    let corner = outline.segments[0].to();
+    let corner = outline.segments[0].to_mm();
     let from = view.screen(corner);
     let to = view.screen([corner[0] - 2.0, corner[1] + 1.0]);
     canvas(
@@ -510,7 +519,7 @@ fn dragging_an_outline_handle_moves_the_vertex_in_one_edit() -> TestResult {
     let Operation::Fill(FillCommand::Edit { fill }) = &op else {
         return Err(format!("expected fill.edit, got {op:?}").into());
     };
-    let moved = fill.outline.segments[0].to();
+    let moved = fill.outline.segments[0].to_mm();
     assert_eq!(moved, snap([corner[0] - 2.0, corner[1] + 1.0]));
     assert_eq!(engine.revision(), revision);
     engine.apply(engine.revision(), op)?;
@@ -518,7 +527,7 @@ fn dragging_an_outline_handle_moves_the_vertex_in_one_edit() -> TestResult {
         engine
             .project()
             .fill(pour)
-            .map(|f| f.outline.segments[0].to()),
+            .map(|f| f.outline.segments[0].to_mm()),
         Some(moved)
     );
     Ok(())

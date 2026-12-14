@@ -772,8 +772,8 @@ fn topic(
                 heading(ui, &profile.name);
                 let value = key.get(profile.rules());
                 match value {
-                    sparksmith_core::rules::RuleValue::Length(mm) => {
-                        quantity(ui, &key.label(), &mm.into(), "mm", unit)
+                    sparksmith_core::rules::RuleValue::Length(nm) => {
+                        quantity(ui, &key.label(), &nm.to_mm_f64().into(), "mm", unit)
                     }
                     other => {
                         kit::value_row(ui, &key.label(), &crate::pcb_editor::rule_text(key, other))

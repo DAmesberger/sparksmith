@@ -6,7 +6,8 @@ use super::{Field, PcbEditor, focus_within};
 use crate::kit::{self, ToolCard};
 use crate::refusal::{self, Origin};
 use egui::Ui;
-use sparksmith_core::model::ViaFill;
+use sparksmith_core::layout::several::Objects;
+use sparksmith_core::model::{ViaFill, ViaTenting};
 use sparksmith_core::rules::drills::{Verdict, through_fill};
 use sparksmith_core::{Operation, Project, Via, ViaSpan, layout::LayoutCommand};
 use sparksmith_ui::ui_kit::{self, Button};
@@ -63,10 +64,10 @@ impl PcbEditor {
             }
             let editing = focus_within(ui, position.rect);
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) && editing {
-                self.via_position = via.position;
+                self.via_position = via.position_mm();
             } else if !editing
                 && !via.locked
-                && self.via_position != via.position
+                && self.via_position != via.position_mm()
                 && self.sent.get(&Field::ViaPosition) != Some(&self.via_position)
             {
                 self.sent.insert(Field::ViaPosition, self.via_position);
@@ -75,8 +76,8 @@ impl PcbEditor {
                     position: self.via_position,
                 });
             }
-            kit::value_row(ui, "Drill", &mm(via.drill));
-            kit::value_row(ui, "Pad", &mm(via.diameter));
+            kit::value_row(ui, "Drill", &mm(via.drill_mm()));
+            kit::value_row(ui, "Pad", &mm(via.diameter_mm()));
             kit::value_row(ui, "Ring", &mm(via.annular_ring()));
             let span = match via.span {
                 ViaSpan::Through => {
@@ -89,27 +90,49 @@ impl PcbEditor {
             let mut fill = via.fill;
             let filled =
                 ui.add_enabled_ui(!via.locked, |ui| fill_row(ui, project, "Fill", &mut fill));
-            crate::app::help_sheet::region(ui, filled.response.rect, "entry/layout.via_set", 3);
+            crate::app::help_sheet::region(ui, filled.response.rect, "entry/layout.via_edit", 3);
             filled.response.on_disabled_hover_text(LOCKED);
             if filled.inner && fill != via.fill {
-                action = Some(LayoutCommand::SetVias {
+                action = Some(LayoutCommand::ViaEdit {
                     ids: vec![via.id],
-                    fill,
+                    drill_nm: None,
+                    diameter_nm: None,
+                    span: None,
+                    tenting: None,
+                    fill: Some(fill),
+                    backdrill: None,
                 });
             }
-            let mut tented = via.tented;
-            let tent =
-                ui.add_enabled_ui(!via.locked, |ui| kit::check_row(ui, "Tented", &mut tented));
-            crate::app::help_sheet::region(ui, tent.response.rect, "entry/layout.via_tent", 3);
+            let mut tenting = via.tenting;
+            let tent_options: [(ViaTenting, String); 4] =
+                ViaTenting::ALL.map(|t| (t, t.label().to_owned()));
+            let tent = ui.add_enabled_ui(!via.locked, |ui| {
+                kit::choice_row(ui, "Tenting", &mut tenting, &tent_options)
+            });
+            crate::app::help_sheet::region(ui, tent.response.rect, "entry/layout.via_edit", 3);
             tent.response.on_disabled_hover_text(LOCKED);
-            if tent.inner && tented != via.tented {
-                action = Some(LayoutCommand::SetViaTented { id: via.id, tented });
+            if tent.inner && tenting != via.tenting {
+                action = Some(LayoutCommand::ViaEdit {
+                    ids: vec![via.id],
+                    drill_nm: None,
+                    diameter_nm: None,
+                    span: None,
+                    tenting: Some(tenting),
+                    fill: None,
+                    backdrill: None,
+                });
             }
             let mut locked = via.locked;
             let lock = ui.scope(|ui| kit::check_row(ui, "Locked", &mut locked));
-            crate::app::help_sheet::region(ui, lock.response.rect, "entry/layout.via_lock", 3);
+            crate::app::help_sheet::region(ui, lock.response.rect, "entry/layout.lock_objects", 3);
             if lock.inner {
-                action = Some(LayoutCommand::SetViaLock { id: via.id, locked });
+                action = Some(LayoutCommand::LockObjects {
+                    objects: Objects {
+                        vias: vec![via.id],
+                        ..Default::default()
+                    },
+                    locked,
+                });
             }
         });
         if open_classes {
@@ -210,5 +233,10 @@ pub(super) fn via_footer(ui: &mut Ui, via: &Via) -> Option<Operation> {
     let clicked = ui_kit::button(ui, "Delete via", Button::Enabled(enabled))
         .on_disabled_hover_text(LOCKED)
         .clicked();
-    (clicked && enabled).then_some(Operation::Layout(LayoutCommand::DeleteVia { id: via.id }))
+    (clicked && enabled).then_some(Operation::Layout(LayoutCommand::DeleteObjects {
+        objects: Objects {
+            vias: vec![via.id],
+            ..Default::default()
+        },
+    }))
 }

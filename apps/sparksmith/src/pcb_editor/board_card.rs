@@ -76,14 +76,11 @@ impl PcbEditor {
 
         kit::section(ui, "pcb-board", "Board", true, None, |ui| {
             renamed = self.project_name_row(ui, project);
+            let [bw, bh] = project.board_size_mm();
             kit::value_row(
                 ui,
                 "Size",
-                &format!(
-                    "{} × {} mm",
-                    kit::number_text(project.board_size[0]),
-                    kit::number_text(project.board_size[1])
-                ),
+                &format!("{} × {} mm", kit::number_text(bw), kit::number_text(bh)),
             );
             stackup = board_action_row(
                 ui,
@@ -731,7 +728,9 @@ mod tests {
         assert!(texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
 
         // Verify parametric Board Parameters remain visible on the ESP32-S31 example.
-        if let Some(example_path) = crate::app::welcome::example_board_path() {
+        let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        if example_path.is_file() {
             let loaded = sparksmith_io::read_project(&example_path)?;
             let example_engine = Engine::from_file(loaded)?;
             let mut ex_editor = PcbEditor::default();

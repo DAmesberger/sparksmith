@@ -56,7 +56,10 @@ fn retype(ax: &mut Ax, name: &str, text: &str) -> Fallible {
 fn command_z_undoes_the_project_once_a_parameter_row_committed() -> Fallible {
     let mut ax = sketched()?;
     let stored = width(&ax)?;
-    let wider = format!("{} mm", ax.app.engine.project().board_size[0] + 2.0);
+    let wider = format!(
+        "{} mm",
+        ax.app.engine.project().board_size.to_mm_f64()[0] + 2.0
+    );
     retype(&mut ax, "width", &wider)?;
     ax.command_key(Key::Z);
     assert_eq!(width(&ax)?, stored, "the field's own undo");
@@ -128,7 +131,7 @@ fn placed(ax: &mut Ax, at: [f64; 2]) -> Fallible {
     ax.settle();
     let _ = ax.app.pcb.on_tool("bs-dimension", &ax.app.engine);
     ax.settle();
-    let [_, h] = ax.app.engine.project().board_size;
+    let [_, h] = ax.app.engine.project().board_size.to_mm_f64();
     for p in [at, [0.0, h * 0.5]] {
         let p = ax.app.pcb.layout_to_screen(p).ok_or("no canvas")?;
         ax.click_at(p);
@@ -164,7 +167,7 @@ fn a_refused_value_leaves_no_dimension() -> Fallible {
     assert_eq!(board(&ax)?, before);
     let refs = [
         [7.0, 9.0],
-        [0.0, ax.app.engine.project().board_size[1] * 0.5],
+        [0.0, ax.app.engine.project().board_size.to_mm_f64()[1] * 0.5],
     ];
     for p in refs {
         let p = ax.app.pcb.layout_to_screen(p).ok_or("no canvas")?;
@@ -212,7 +215,7 @@ fn a_redundant_dimension_is_refused_where_it_is_placed() -> Fallible {
     let _ = ax.app.pcb.on_tool("bs-dimension", &ax.app.engine);
     ax.settle();
     let (before, count) = (board(&ax)?, dimensions(&ax)?);
-    let [w, h] = ax.app.engine.project().board_size;
+    let [w, h] = ax.app.engine.project().board_size.to_mm_f64();
     for p in [[w, h * 0.5], [w + 3.0, h * 0.5]] {
         let p = ax.app.pcb.layout_to_screen(p).ok_or("no canvas")?;
         ax.click_at(p);
@@ -424,7 +427,10 @@ fn pressed(key: Key) -> egui::Event {
 
 /// A whole number near the `name` parameter's, that the board takes.
 fn near(ax: &Ax, axis: usize) -> String {
-    format!("{:.0}", ax.app.engine.project().board_size[axis] + 2.0)
+    format!(
+        "{:.0}",
+        ax.app.engine.project().board_size.to_mm_f64()[axis] + 2.0
+    )
 }
 
 /// GUI run 2, R2-D1: a click on a value and what is typed after it, all in
@@ -495,7 +501,10 @@ fn a_typed_value_outlives_every_other_edit() -> Fallible {
     };
     let wide = near(&ax, 0);
     retype(&mut ax, "width", &wide)?;
-    let other = format!("{:.0} mm", ax.app.engine.project().board_size[0] + 4.0);
+    let other = format!(
+        "{:.0} mm",
+        ax.app.engine.project().board_size.to_mm_f64()[0] + 4.0
+    );
     edit(&mut ax, vec![set("width", &other)])?;
     here(&ax, &wide);
     // A text that does not read, with its reason under the row.

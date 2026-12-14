@@ -80,7 +80,7 @@ fn board() -> Result<Board, Box<dyn std::error::Error>> {
         .project()
         .placements
         .iter()
-        .map(|p| p.position[1])
+        .map(|p| p.position_mm()[1])
         .fold(f64::NEG_INFINITY, f64::max)
         + PITCH;
     let mut placed = Vec::new();
@@ -90,10 +90,11 @@ fn board() -> Result<Board, Box<dyn std::error::Error>> {
     }
     let mut project = session.engine().project().clone();
     project.fabrication = Fabrication::default();
-    project.board_size = [
-        project.board_size[0].max(PITCH * (CASES.len() as f64 + 1.0)),
-        project.board_size[1].max(y + PITCH),
-    ];
+    let [bw, bh] = project.board_size.to_mm_f64();
+    project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
+        bw.max(PITCH * (CASES.len() as f64 + 1.0)),
+        bh.max(y + PITCH),
+    ])?;
     for (case, instance, _) in &placed {
         if let Some(mpn) = case.mpn {
             give_part(&mut project, *instance, mpn)?;

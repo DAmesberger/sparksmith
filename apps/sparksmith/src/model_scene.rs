@@ -2006,10 +2006,12 @@ pub(crate) mod tests {
         project.tracks.push(sparksmith_core::Track {
             id,
             net,
-            start: [5.0, 5.0],
-            end: [25.0, 5.0],
-            width: 0.3,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([5.0, 5.0])?,
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([25.0, 5.0])?,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
             layer: sparksmith_core::CopperLayer::Top,
+            arc: None,
+            teardrop: None,
             locked: false,
         });
         Ok(project)
@@ -2028,25 +2030,30 @@ pub(crate) mod tests {
             .ok_or("demo has no net")?;
         let columns = 32usize;
         let rows = count.div_ceil(columns);
-        let [width, depth] = project.board_size;
-        project.board_size = [
+        let [width, depth] = project.board_size.to_mm_f64();
+        project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
             width.max(columns as f64 * 1.27 + 6.0),
             depth + rows as f64 * 1.27 + 4.0,
-        ];
+        ])?;
         for k in 0..count {
             let id = project.allocate()?;
             project.vias.push(sparksmith_core::Via {
                 id,
                 net,
-                position: [
+                position: sparksmith_core::units::PointNm::from_mm_f64_rounded([
                     3.0 + (k % columns) as f64 * 1.27,
                     depth + 2.0 + (k / columns) as f64 * 1.27,
-                ],
-                drill: 0.3,
-                diameter: 0.6,
+                ])?,
+                drill_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+                diameter_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.6)?,
                 span: sparksmith_core::ViaSpan::Through,
-                tented: k % 2 == 0,
+                tenting: if k % 2 == 0 {
+                    sparksmith_core::ViaTenting::Both
+                } else {
+                    sparksmith_core::ViaTenting::None
+                },
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             });
         }
@@ -2921,10 +2928,9 @@ pub(crate) mod tests {
                     .iter()
                     .find(|t| t.layer == copper)
                     .ok_or("an inner track")?;
-                let mid = [
-                    (track.start[0] + track.end[0]) / 2.0,
-                    (track.start[1] + track.end[1]) / 2.0,
-                ];
+                let start = track.start_mm();
+                let end = track.end_mm();
+                let mid = [(start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0];
                 let hit = first(&view, mid).ok_or("the ray met nothing")?;
                 assert_eq!(ViewLayer::of_body(hit), *layer, "{:?}", hit.kind);
                 let mut through = view.clone();
@@ -3002,7 +3008,10 @@ pub(crate) mod tests {
         // Move one via slightly: all shared via meshes keep their exact keys,
         // unchanged copper chunks are reused, and only that via's instance
         // slots are dirty-patched in place.
-        project.vias[10].position[0] += 0.15;
+        project.vias[10].position.x_nm = project.vias[10]
+            .position
+            .x_nm
+            .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(0.15)?)?;
         let (model_b, how) =
             sparksmith_solidcraft::project::update(model_a, &project, &sources, None)?;
         assert_eq!(how, sparksmith_solidcraft::project::Rebuilt::InPlace);

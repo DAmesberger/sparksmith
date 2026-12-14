@@ -211,7 +211,7 @@ pub(super) fn place(
         session,
         "Layout",
         json!({"command": "layout.place", "params": {"instance": instance,
-            "position": at, "rotation_deg": 0.0, "layer": "Top"}}),
+            "position": at, "rotation_deg": 0.0, "layer": "top"}}),
     )?;
     if let Some(tolerance) = case.tolerance {
         let field = sparksmith_core::library::standards::get()?
@@ -235,7 +235,9 @@ pub(super) fn give_part(
     instance: u64,
     mpn: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let id = sparksmith_core::ids::DefinitionId(project.allocate()?);
+    let raw_id = project.next_definition_id;
+    project.next_definition_id += 1;
+    let id = sparksmith_core::ids::DefinitionId(raw_id);
     let target = project
         .instances
         .iter()
@@ -295,7 +297,7 @@ fn write_marking_rule_pictures() -> Result<(), Box<dyn std::error::Error>> {
     const MARGIN: f64 = 40.0;
     let origin = {
         let p = session.engine().project();
-        let ys: Vec<f64> = p.placements.iter().map(|p| p.position[1]).collect();
+        let ys: Vec<f64> = p.placements.iter().map(|p| p.position_mm()[1]).collect();
         [
             MARGIN,
             ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) + PITCH,
@@ -310,10 +312,11 @@ fn write_marking_rule_pictures() -> Result<(), Box<dyn std::error::Error>> {
     let mut project = session.engine().project().clone();
     project.fabrication = Fabrication::default();
     let row_end = origin[0] + PITCH * (CASES.len() - 1) as f64;
-    project.board_size = [
-        project.board_size[0].max(row_end + MARGIN),
-        project.board_size[1].max(origin[1] + MARGIN),
-    ];
+    let [bw, bh] = project.board_size.to_mm_f64();
+    project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
+        bw.max(row_end + MARGIN),
+        bh.max(origin[1] + MARGIN),
+    ])?;
     eprintln!("board {:?}, row from {origin:?}", project.board_size);
     // A Part gives the ICs and the diode their part numbers (made here as
     // a published Part revision would be; the marking reads its MPN).

@@ -626,13 +626,13 @@ impl PcbEditor {
             if zoom != self.zoom
                 && let Some(p) = response.hover_pos()
             {
-                self.pan = zoom_pan(rect, project.board_size, self.zoom, zoom, self.pan, p);
+                self.pan = zoom_pan(rect, project.board_size_mm(), self.zoom, zoom, self.pan, p);
             }
             self.zoom = zoom;
         }
         let view = board_view(
             rect,
-            project.board_size,
+            project.board_size_mm(),
             self.zoom,
             self.pan,
             self.from_bottom,
@@ -1015,7 +1015,11 @@ impl PcbEditor {
         // Where the curves fail to make a board: the open ends, or where
         // they cross or touch.
         for at in board.fault.iter().flat_map(|f| &f.at) {
-            painter.circle_stroke(view.screen(*at), 6.0, Stroke::new(2.0, t.sketch_conflict));
+            painter.circle_stroke(
+                view.screen(at.to_mm_f64()),
+                6.0,
+                Stroke::new(2.0, t.sketch_conflict),
+            );
         }
         // Dimensions.
         let px = f64::from(1.0 / view.view.scale);
@@ -2484,20 +2488,21 @@ fn dashed(painter: &egui::Painter, points: &[Pos2], stroke: Stroke) {
 
 /// An outline flattened to a ring (no repeated first point).
 pub(super) fn ring(outline: &Outline) -> Vec<Point> {
-    let mut out = vec![outline.start];
+    let mut out = vec![outline.start.to_mm_f64()];
     let mut at = outline.start;
     for segment in &outline.segments {
         match *segment {
             Segment::Line { to } => {
-                out.push(to);
+                out.push(to.to_mm_f64());
                 at = to;
             }
-            Segment::Arc { to, bulge } => {
-                match bulge_arc(at, to, bulge) {
-                    Some(arc) => out.extend(arc.flatten(CHORD_MM).into_iter().skip(1)),
-                    None => out.push(to),
+            Segment::Arc(arc) => {
+                let bulge = arc.to_bulge(at);
+                match bulge_arc(at.to_mm_f64(), arc.end.to_mm_f64(), bulge) {
+                    Some(a) => out.extend(a.flatten(CHORD_MM).into_iter().skip(1)),
+                    None => out.push(arc.end.to_mm_f64()),
                 }
-                at = to;
+                at = arc.end;
             }
         }
     }
@@ -2617,8 +2622,8 @@ pub(super) fn paint_solved(
         painter.add(Shape::line(closed, stroke));
     }
     for hole in &solved.holes {
-        let at = view.screen(hole.at);
-        if let Some(pad) = hole.pad_diameter {
+        let at = view.screen(hole.at_mm());
+        if let Some(pad) = hole.pad_diameter_mm() {
             painter.circle_filled(at, pad as f32 * view.view.scale / 2.0, ink.plated);
         }
         // Outlined like a pad's hole: the drill's fill is close to the
@@ -2628,11 +2633,12 @@ pub(super) fn paint_solved(
         } else {
             ink.unplated
         };
-        let radius = (hole.drill as f32 * view.view.scale / 2.0).max(1.5);
+        let radius = (hole.drill_mm() as f32 * view.view.scale / 2.0).max(1.5);
         painter.circle(at, radius, ink.drill, Stroke::new(1.0, edge));
         if selected == Some(hole.id) {
-            let radius = (hole.pad_diameter.unwrap_or(hole.drill) as f32 * view.view.scale / 2.0)
-                .max(radius);
+            let radius =
+                (hole.pad_diameter_mm().unwrap_or(hole.drill_mm()) as f32 * view.view.scale / 2.0)
+                    .max(radius);
             painter.circle_stroke(
                 at,
                 radius,

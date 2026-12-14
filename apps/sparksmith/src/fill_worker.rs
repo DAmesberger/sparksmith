@@ -265,12 +265,20 @@ mod tests {
             .map(|n| n.id)
             .ok_or("gnd")?;
         let outline = Outline {
-            start: [0.0, 0.0],
+            start: sparksmith_core::units::PointNm::ORIGIN,
             segments: vec![
-                Segment::Line { to: [44.0, 0.0] },
-                Segment::Line { to: [44.0, 28.0] },
-                Segment::Line { to: [0.0, 28.0] },
-                Segment::Line { to: [0.0, 0.0] },
+                Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([44.0, 0.0])?,
+                },
+                Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([44.0, 28.0])?,
+                },
+                Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([0.0, 28.0])?,
+                },
+                Segment::Line {
+                    to: sparksmith_core::units::PointNm::ORIGIN,
+                },
             ],
         };
         let Outcome::FillAdded { fill } = engine.apply(
@@ -347,7 +355,12 @@ mod tests {
         for revision in 1..=4u64 {
             let mut project = engine.project().clone();
             for track in &mut project.tracks {
-                track.width += 0.01 * revision as f64;
+                track.width_nm =
+                    track
+                        .width_nm
+                        .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(
+                            0.01 * revision as f64,
+                        )?)?;
             }
             jobs.send(Job::Stale(revision, Arc::new(project)))?;
         }

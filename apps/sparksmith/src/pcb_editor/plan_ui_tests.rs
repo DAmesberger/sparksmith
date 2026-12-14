@@ -158,7 +158,7 @@ fn floorplan_engine() -> Result<FloorplanFixture, Box<dyn std::error::Error>> {
 
 fn framed_editor(engine: &Engine) -> PcbEditor {
     let mut editor = PcbEditor::default();
-    let board = engine.project().board_size;
+    let board = engine.project().board_size.to_mm_f64();
     let rect = Rect::from_min_size(Pos2::ZERO, SCREEN);
     (editor.zoom, editor.pan) = frame_view(rect, board, [[0.0, 0.0], board], false);
     editor
@@ -186,7 +186,7 @@ fn canvas_step(
     );
     let view = board_view(
         at,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
@@ -911,11 +911,14 @@ fn l_shaped_block_outline_paints_in_floorplan_2d_and_3d_peel_and_supports_vertex
     for (inst, pos) in [(r1, [10.0, 10.0]), (r2, [20.0, 10.0])] {
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance: inst,
-                position: pos,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: inst,
+                    position: pos,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }
@@ -993,7 +996,13 @@ fn l_shaped_block_outline_paints_in_floorplan_2d_and_3d_peel_and_supports_vertex
         },
         |ui| {
             let rect = ui.max_rect();
-            let view = board_view(rect, engine.project().board_size, 1.0, Vec2::ZERO, false);
+            let view = board_view(
+                rect,
+                engine.project().board_size.to_mm_f64(),
+                1.0,
+                Vec2::ZERO,
+                false,
+            );
             let painter = ui.painter_at(rect);
             let mut pctx = FloorplanPaintCtx::new(&view, &painter, 0.8);
             pctx.peel_hatch = true;
@@ -1013,7 +1022,7 @@ fn l_shaped_block_outline_paints_in_floorplan_2d_and_3d_peel_and_supports_vertex
 
     let view = board_view(
         Rect::from_min_size(Pos2::ZERO, SCREEN),
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         false,
@@ -1208,12 +1217,15 @@ fn floorplan_compare_3_options_renders_cards_and_applies_in_one_undo_step() -> T
         .project()
         .placement_of(r1)
         .ok_or("R1 not placed")?
-        .position;
+        .position_mm();
     // Lock R1 so L5 must strictly preserve its pose at 0 mm displacement.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r1,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -1290,7 +1302,7 @@ fn floorplan_compare_3_options_renders_cards_and_applies_in_one_undo_step() -> T
         .project()
         .placement_of(r1)
         .ok_or("R1 missing after apply")?
-        .position;
+        .position_mm();
     assert!(
         (r1_after[0] - r1_before[0]).hypot(r1_after[1] - r1_before[1]) < 1e-6,
         "locked R1 must not move during L5 apply"

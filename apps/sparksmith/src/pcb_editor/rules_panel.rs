@@ -475,9 +475,9 @@ impl RulesPanel {
 /// "0.2 mm", "45°", "4", "10:1", "Not checked", "Thermal relief".
 pub fn value_text(value: RuleValue) -> String {
     match value {
-        RuleValue::Length(mm) => format!("{} mm", kit::number_text(mm)),
-        RuleValue::Area(a) => format!("{} mm²", kit::number_text(a)),
-        RuleValue::Angle(d) => format!("{}°", kit::number_text(d)),
+        RuleValue::Length(nm) => format!("{} mm", kit::number_text(nm.to_mm_f64())),
+        RuleValue::Area(um2) => format!("{} mm²", kit::number_text((um2 as f64) / 1_000_000.0)),
+        RuleValue::Angle(a) => format!("{}°", kit::number_text(a.to_degrees_f64())),
         RuleValue::Fraction(f) => kit::number_text(f),
         RuleValue::Ratio(Some(r)) => format!("{}:1", kit::number_text(r)),
         RuleValue::Ratio(None) => "Not checked".into(),
@@ -485,6 +485,7 @@ pub fn value_text(value: RuleValue) -> String {
         RuleValue::Flag(true) => "Yes".into(),
         RuleValue::Flag(false) => "No".into(),
         RuleValue::Connection(c) => connection_label(c).into(),
+        RuleValue::ViaTenting(t) => t.label().into(),
     }
 }
 
@@ -493,7 +494,12 @@ pub fn value_text(value: RuleValue) -> String {
 pub fn rule_text(key: RuleKey, value: RuleValue) -> String {
     let check = matches!(key, RuleKey::CopperAngleMin | RuleKey::SliverWidthMin);
     match value {
-        RuleValue::Angle(v) | RuleValue::Length(v) if check && v == 0.0 => "Not checked".into(),
+        RuleValue::Angle(a) if check && a == sparksmith_core::units::Angle::ZERO => {
+            "Not checked".into()
+        }
+        RuleValue::Length(nm) if check && nm == sparksmith_core::units::Nm::ZERO => {
+            "Not checked".into()
+        }
         _ => value_text(value),
     }
 }
@@ -512,13 +518,15 @@ fn numeric(
     value: RuleValue,
 ) -> Option<(f64, &'static str, std::ops::RangeInclusive<f64>)> {
     match value {
-        RuleValue::Length(mm) if key == RuleKey::MaskExpansion => {
-            Some((mm, "mm", -1.0..=MAX_RULE_MM))
+        RuleValue::Length(nm) if key == RuleKey::MaskExpansion => {
+            Some((nm.to_mm_f64(), "mm", -1.0..=MAX_RULE_MM))
         }
-        RuleValue::Length(mm) => Some((mm, "mm", 0.0..=MAX_RULE_MM)),
-        RuleValue::Area(a) => Some((a, "mm²", 0.0..=1.0e6)),
-        RuleValue::Angle(d) if key == RuleKey::CopperAngleMin => Some((d, "°", 0.0..=180.0)),
-        RuleValue::Angle(d) => Some((d, "°", -360.0..=360.0)),
+        RuleValue::Length(nm) => Some((nm.to_mm_f64(), "mm", 0.0..=MAX_RULE_MM)),
+        RuleValue::Area(um2) => Some(((um2 as f64) / 1_000_000.0, "mm²", 0.0..=1.0e6)),
+        RuleValue::Angle(a) if key == RuleKey::CopperAngleMin => {
+            Some((a.to_degrees_f64(), "°", 0.0..=180.0))
+        }
+        RuleValue::Angle(a) => Some((a.to_degrees_f64(), "°", -360.0..=360.0)),
         RuleValue::Fraction(f) => Some((f, "", 0.0..=1.0)),
         RuleValue::Count(n) => Some((f64::from(n), "", 1.0..=8.0)),
         _ => None,
@@ -528,24 +536,27 @@ fn numeric(
 /// `number` in the kind of `like`.
 fn with_number(like: RuleValue, number: f64) -> RuleValue {
     match like {
-        RuleValue::Area(_) => RuleValue::Area(number),
-        RuleValue::Angle(_) => RuleValue::Angle(number),
+        RuleValue::Area(_) => RuleValue::Area((number.max(0.0) * 1_000_000.0).round() as u64),
+        RuleValue::Angle(_) => RuleValue::Angle(
+            sparksmith_core::units::Angle::from_degrees_f64_rounded(number)
+                .unwrap_or(sparksmith_core::units::Angle::ZERO),
+        ),
         RuleValue::Fraction(_) => RuleValue::Fraction(number),
         RuleValue::Count(_) => {
             // The field's range is 1–8, so the rounded value fits.
             let n = number.round().clamp(0.0, f64::from(u32::MAX));
             RuleValue::Count(n as u32)
         }
-        _ => RuleValue::Length(number),
+        _ => RuleValue::Length(
+            sparksmith_core::units::Nm::from_mm_f64_rounded(number)
+                .unwrap_or(sparksmith_core::units::Nm::ZERO),
+        ),
     }
 }
 
 fn same(a: RuleValue, b: RuleValue) -> bool {
     match (a, b) {
-        (RuleValue::Length(x), RuleValue::Length(y))
-        | (RuleValue::Area(x), RuleValue::Area(y))
-        | (RuleValue::Angle(x), RuleValue::Angle(y))
-        | (RuleValue::Fraction(x), RuleValue::Fraction(y)) => (x - y).abs() < 1e-9,
+        (RuleValue::Fraction(x), RuleValue::Fraction(y)) => (x - y).abs() < 1e-9,
         (RuleValue::Ratio(Some(x)), RuleValue::Ratio(Some(y))) => (x - y).abs() < 1e-9,
         (a, b) => a == b,
     }
@@ -637,11 +648,15 @@ pub fn impact_groups(impact: &ProfileImpact) -> Vec<ReviewGroup> {
             })
             .collect(),
     }];
-    if let Some((from, to)) = impact.outer_copper_um {
+    if let Some((from, to)) = impact.outer_copper_nm {
         groups.push(ReviewGroup {
             title: "Stackup".into(),
             summary: String::new(),
-            lines: vec![format!("Top and bottom copper: {from} µm → {to} µm")],
+            lines: vec![format!(
+                "Top and bottom copper: {} µm → {} µm",
+                kit::number_text(from.to_mm_f64() * 1000.0),
+                kit::number_text(to.to_mm_f64() * 1000.0),
+            )],
         });
     }
     for (title, notes) in [
@@ -1489,6 +1504,11 @@ fn choice_cell(ui: &mut Ui, key: RuleKey, value: &mut RuleValue) -> bool {
                 PadConnection::None,
             ]
             .map(|c| (RuleValue::Connection(c), connection_label(c).to_owned()));
+            kit::dropdown(ui, id, value, &options)
+        }
+        RuleValue::ViaTenting(_) => {
+            let options = sparksmith_core::model::ViaTenting::ALL
+                .map(|t| (RuleValue::ViaTenting(t), t.label().to_owned()));
             kit::dropdown(ui, id, value, &options)
         }
         _ => false,

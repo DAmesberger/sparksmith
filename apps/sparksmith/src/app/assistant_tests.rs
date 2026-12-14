@@ -117,7 +117,7 @@ fn add_via(ax: &Ax, x: f64) -> Value {
     let net = ax.app.engine.project().nets.first().map_or(0, |n| n.id);
     json!({"expected_revision": ax.app.engine.revision(), "operations": [{"op": "layout.add_via",
         "params": {"via": {"net": net, "position": [x, 1.0], "drill": 0.3, "diameter": 0.6,
-        "span": "through", "tented": true}}}]})
+        "span": "through", "tenting": "both"}}}]})
 }
 
 #[test]
@@ -773,7 +773,7 @@ fn a_read_after_the_persons_edit_does_not_make_it_the_assistants() -> Fallible {
         .project()
         .vias
         .iter()
-        .find(|v| (v.position[0] - 3.0).abs() < 1e-9);
+        .find(|v| (v.position.to_mm_f64()[0] - 3.0).abs() < 1e-9);
     let persons = persons.map(|v| v.id).ok_or("the person's via")?;
     assert!(!summary.show.contains(&persons), "{:?}", summary.show);
     Ok(())

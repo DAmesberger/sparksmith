@@ -249,7 +249,9 @@ impl Layers {
                 self.copper_top || self.copper_bottom || self.inner.iter().any(|v| *v)
             }
             PadKind::NonPlatedHole => self.holes,
-            PadKind::Smd | PadKind::Fiducial | PadKind::Mechanical => self.copper(pad.layer),
+            PadKind::Smd | PadKind::ExposedThermal | PadKind::Fiducial | PadKind::Mechanical => {
+                self.copper(pad.layer)
+            }
         }
     }
     fn drawing(&self, layer: BoardDrawing) -> bool {
@@ -1393,10 +1395,10 @@ impl PcbEditor {
                 .iter()
                 .find(|t| Some(t.id) == self.track)
             {
-                self.track_width = track.width;
+                self.track_width = track.width_mm();
             }
             if let Some(via) = self.via.and_then(|id| engine.project().via(id)) {
-                self.via_position = via.position;
+                self.via_position = via.position_mm();
             }
             if let Some(p) = engine
                 .project()
@@ -1404,20 +1406,23 @@ impl PcbEditor {
                 .iter()
                 .find(|p| Some(p.instance) == self.instance)
             {
-                self.position = p.position;
-                self.rotation = p.rotation_deg;
+                self.position = p.position_mm();
+                self.rotation = p.rotation_deg();
                 self.placement_layer = p.layer;
                 self.text_offset = engine
                     .project()
                     .instance(p.instance)
                     .and_then(|instance| {
                         let text = target_text(engine.project(), p.instance)?;
-                        instance.text_placements.get(&text).map(|t| t.offset)
+                        instance
+                            .text_placements
+                            .get(&text)
+                            .map(|t| t.offset.to_mm_f64())
                     })
                     .unwrap_or_default();
                 self.text_position =
                     Self::designator_board_position(engine.project(), p.instance, self.text_offset)
-                        .unwrap_or(p.position);
+                        .unwrap_or_else(|| p.position_mm());
                 self.text_editing = None;
             }
             self.property_key = Some(key);
@@ -1465,7 +1470,7 @@ impl PcbEditor {
         self.track_ends = project
             .tracks
             .iter()
-            .flat_map(|t| [(t.start, t.net, t.layer), (t.end, t.net, t.layer)])
+            .flat_map(|t| [(t.start_mm(), t.net, t.layer), (t.end_mm(), t.net, t.layer)])
             .collect();
         self.outlined = self
             .graphics
@@ -1548,10 +1553,8 @@ impl PcbEditor {
         {
             return;
         }
-        let delta = [
-            position[0] - placement.position[0],
-            position[1] - placement.position[1],
-        ];
+        let p = placement.position_mm();
+        let delta = [position[0] - p[0], position[1] - p[1]];
         self.drag_airwires = Some(DragAirwires {
             key,
             connections: self.graph.carried_airwires(placement.instance, delta),
@@ -2280,12 +2283,12 @@ impl PcbEditor {
         if self.update.is_open() && self.view_3d {
             self.set_3d(false);
         }
-        let board = engine.project().board_size;
+        let board = engine.project().board_size_mm();
         let ghosts = self.update.marks().map(|m| m.ghosts).unwrap_or_default();
         if !ghosts.is_empty() {
             let reach = sparksmith_core::layout::staging::BOARD_MARGIN_MM;
             let (lo, hi) = ghosts.iter().fold(([0.0_f64, 0.0], board), |(lo, hi), g| {
-                let p = g.position;
+                let p = g.position_mm();
                 (
                     [lo[0].min(p[0] - reach), lo[1].min(p[1] - reach)],
                     [hi[0].max(p[0] + reach), hi[1].max(p[1] + reach)],
@@ -2317,7 +2320,7 @@ impl PcbEditor {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         let project = engine.project();
-        let board = Bounds::point([0.0, 0.0]).including(project.board_size);
+        let board = Bounds::point([0.0, 0.0]).including(project.board_size_mm());
         let all = layout::staging::part_boxes(project)
             .into_values()
             .fold(board, Bounds::union);
@@ -2370,14 +2373,11 @@ impl PcbEditor {
                 let hole = board.holes.iter().find(|h| h.id == id)?;
                 kit::section(ui, "pcb-hole", "Geometry", true, None, |ui| {
                     let mm = |v: f64| format!("{} mm", kit::number_text(v));
-                    kit::value_row(
-                        ui,
-                        "Position",
-                        &format!("{}, {}", mm(hole.at[0]), mm(hole.at[1])),
-                    );
-                    kit::value_row(ui, "Drill", &mm(hole.drill));
+                    let at = hole.at_mm();
+                    kit::value_row(ui, "Position", &format!("{}, {}", mm(at[0]), mm(at[1])));
+                    kit::value_row(ui, "Drill", &mm(hole.drill_mm()));
                     kit::value_row(ui, "Plated", if hole.plated { "Yes" } else { "No" });
-                    if let Some(diameter) = hole.pad_diameter {
+                    if let Some(diameter) = hole.pad_diameter_mm() {
                         kit::value_row(ui, "Washer diameter", &mm(diameter));
                     }
                 });
@@ -2487,8 +2487,18 @@ impl PcbEditor {
             return None;
         }
         let operation = match self.inspected(project) {
-            Inspected::Track(id) => Operation::Layout(LayoutCommand::DeleteTrack { id }),
-            Inspected::Via(id) => Operation::Layout(LayoutCommand::DeleteVia { id }),
+            Inspected::Track(id) => Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    tracks: vec![id],
+                    ..Default::default()
+                },
+            }),
+            Inspected::Via(id) => Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    vias: vec![id],
+                    ..Default::default()
+                },
+            }),
             Inspected::Fill(id) => Operation::Fill(layout::fill::FillCommand::Delete { id }),
             Inspected::Keepout(id) => {
                 Operation::Fill(layout::fill::FillCommand::DeleteKeepout { id })
@@ -2571,6 +2581,7 @@ impl PcbEditor {
         // The wheel, or a pinch (and Cmd/Ctrl+wheel), zooms about the
         // hovered board point: it stays under the cursor. Two fingers pan.
         let wheel = self.trackpad.read(ui, false);
+        let board_size = project.board_size_mm();
         if response.contains_pointer() && wheel.moves() {
             self.pan += wheel.pan;
             let zoom =
@@ -2578,37 +2589,25 @@ impl PcbEditor {
             if zoom != self.zoom
                 && let Some(p) = response.hover_pos()
             {
-                self.pan = zoom_pan(rect, project.board_size, self.zoom, zoom, self.pan, p);
+                self.pan = zoom_pan(rect, board_size, self.zoom, zoom, self.pan, p);
             }
             self.zoom = zoom;
         }
         if let Some(bounds) = self.frame_request.take() {
-            (self.zoom, self.pan) = frame_view(rect, project.board_size, bounds, self.from_bottom);
+            (self.zoom, self.pan) = frame_view(rect, board_size, bounds, self.from_bottom);
         }
         if let Some(bounds) = self.overview_request.take() {
-            (self.zoom, self.pan) = overview(rect, project.board_size, bounds, self.from_bottom);
+            (self.zoom, self.pan) = overview(rect, board_size, bounds, self.from_bottom);
         }
         // A table row's Locate: bring the object into view at this zoom.
         if let Some(at) = self.table.reveal.take() {
-            let seen = board_view(
-                rect,
-                project.board_size,
-                self.zoom,
-                self.pan,
-                self.from_bottom,
-            );
+            let seen = board_view(rect, board_size, self.zoom, self.pan, self.from_bottom);
             let shown = seen.screen(at);
             if !rect.shrink(REVEAL_MARGIN).contains(shown) {
                 self.pan += rect.center() - shown;
             }
         }
-        let view = board_view(
-            rect,
-            project.board_size,
-            self.zoom,
-            self.pan,
-            self.from_bottom,
-        );
+        let view = board_view(rect, board_size, self.zoom, self.pan, self.from_bottom);
         let scale = view.view.scale;
         let screen = |p: Point| view.screen(p);
         let world = |p: Pos2| view.world(p);
@@ -2886,7 +2885,10 @@ impl PcbEditor {
                             "The via is locked; unlock it to move it",
                             Vec::new(),
                         ),
-                        Some(v) => self.via_drag = Some((id, v.position, at, v.position)),
+                        Some(v) => {
+                            let vp = v.position_mm();
+                            self.via_drag = Some((id, vp, at, vp));
+                        }
                         None => {}
                     }
                 } else if let Some(name) = self.grabbed(project, hit, part) {
@@ -2993,10 +2995,8 @@ impl PcbEditor {
             operation = self.finish_corner_drag(ui.ctx(), engine.revision());
         }
         if let (Some((placement, start)), Some(at)) = (&self.drag, cursor) {
-            let to = snap([
-                placement.position[0] + at[0] - start[0],
-                placement.position[1] + at[1] - start[1],
-            ]);
+            let p_mm = placement.position_mm();
+            let to = snap([p_mm[0] + at[0] - start[0], p_mm[1] + at[1] - start[1]]);
             // A dimensioned part slides along what holds it: the preview is
             // where the engine's move will land it.
             let landed = self.shape.evaluator.and_then(|ev| {
@@ -3005,7 +3005,7 @@ impl PcbEditor {
                     placement.instance,
                     layout::dimensions::PartPose {
                         position: to,
-                        rotation_deg: placement.rotation_deg,
+                        rotation_deg: placement.rotation_deg(),
                     },
                     ev,
                 )
@@ -3018,13 +3018,16 @@ impl PcbEditor {
         if response.drag_stopped_by(PointerButton::Primary)
             && let (Some((placement, _)), Some(position)) =
                 (self.drag.take(), self.drag_position.take())
-            && placement.position != position
+            && placement.position_mm() != position
         {
-            operation = Some(Operation::Layout(LayoutCommand::Move {
-                instance: placement.instance,
-                position,
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            operation = Some(Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: placement.instance,
+                    position,
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             }));
         }
         // A right-click with Select opens the menu of what a click there
@@ -3530,8 +3533,8 @@ impl PcbEditor {
                     .find(|t| {
                         layers.copper_layer(t.layer)
                             && (layout::track_contains(t, at, 0.0)
-                                || t.start == position
-                                || t.end == position)
+                                || t.start_mm() == position
+                                || t.end_mm() == position)
                     })
                     .map(|t| t.net)
             });
@@ -3549,7 +3552,11 @@ impl PcbEditor {
         self.route_highlight(Some(net));
         Some(Operation::Layout(LayoutCommand::AddVia {
             via: layout::ViaRequest {
-                tented: self.via_tented(project),
+                tenting: if self.via_tented(project) {
+                    sparksmith_core::model::ViaTenting::Both
+                } else {
+                    sparksmith_core::model::ViaTenting::None
+                },
                 fill: self.via_fill,
                 ..layout::class_via(project, net, position)
             },
@@ -3619,8 +3626,8 @@ impl PcbEditor {
             })
             .min_by(|a, b| {
                 let gap = |t: &sparksmith_core::Track| {
-                    (sparksmith_core::geometry::segment_distance(at, t.start, t.end)
-                        - t.width / 2.0)
+                    (sparksmith_core::geometry::segment_distance(at, t.start_mm(), t.end_mm())
+                        - t.width_mm() / 2.0)
                         .max(0.0)
                 };
                 (a.layer != self.layer)
@@ -3697,8 +3704,8 @@ impl PcbEditor {
                     .holes
                     .iter()
                     .find(|h| {
-                        sparksmith_core::geometry::distance(h.at, at)
-                            <= h.pad_diameter.unwrap_or(h.drill) / 2.0
+                        sparksmith_core::geometry::distance(h.at_mm(), at)
+                            <= h.pad_diameter_mm().unwrap_or(h.drill_mm()) / 2.0
                     })
                     .map(|h| Hit::Hole(h.id))
             })
@@ -3847,10 +3854,10 @@ impl PcbEditor {
             return drag.by;
         }
         match (&self.drag, self.drag_position) {
-            (Some((placement, _)), Some(position)) if placement.instance == instance => [
-                position[0] - placement.position[0],
-                position[1] - placement.position[1],
-            ],
+            (Some((placement, _)), Some(position)) if placement.instance == instance => {
+                let p = placement.position_mm();
+                [position[0] - p[0], position[1] - p[1]]
+            }
             _ => [0.0, 0.0],
         }
     }
@@ -3870,12 +3877,13 @@ impl PcbEditor {
             Layer::Top
         };
         let far = opposite(near);
+        let board_size = project.board_size_mm();
         if project.board_shape.is_rectangle() {
             let board = [
                 [0.0, 0.0],
-                [project.board_size[0], 0.0],
-                project.board_size,
-                [0.0, project.board_size[1]],
+                [board_size[0], 0.0],
+                board_size,
+                [0.0, board_size[1]],
             ];
             painter.add(Shape::convex_polygon(
                 board.map(screen).to_vec(),
@@ -3893,21 +3901,15 @@ impl PcbEditor {
             );
         }
         let grid_step = if scale < 6.0 { 5 } else { 1 };
-        for x in (0..=project.board_size[0] as usize).step_by(grid_step) {
+        for x in (0..=board_size[0] as usize).step_by(grid_step) {
             painter.line_segment(
-                [
-                    screen([x as f64, 0.0]),
-                    screen([x as f64, project.board_size[1]]),
-                ],
+                [screen([x as f64, 0.0]), screen([x as f64, board_size[1]])],
                 Stroke::new(0.5, t.grid),
             );
         }
-        for y in (0..=project.board_size[1] as usize).step_by(grid_step) {
+        for y in (0..=board_size[1] as usize).step_by(grid_step) {
             painter.line_segment(
-                [
-                    screen([0.0, y as f64]),
-                    screen([project.board_size[0], y as f64]),
-                ],
+                [screen([0.0, y as f64]), screen([board_size[0], y as f64])],
                 Stroke::new(0.5, t.grid),
             );
         }
@@ -4014,7 +4016,13 @@ impl PcbEditor {
             let selected = self.is_selected(placement.instance);
             let mut shown = placement.clone();
             let delta = self.drag_delta(placement.instance);
-            shown.position = [shown.position[0] + delta[0], shown.position[1] + delta[1]];
+            let shifted = {
+                let p = shown.position_mm();
+                [p[0] + delta[0], p[1] + delta[1]]
+            };
+            if let Ok(pos_nm) = sparksmith_core::units::PointNm::from_mm_f64_rounded(shifted) {
+                shown.position = pos_nm;
+            }
             let outlined = self.outlined.contains(&placement.instance);
             let labelled = self.labelled.contains(&placement.instance);
             if outlined && labelled && !selected {
@@ -4049,7 +4057,7 @@ impl PcbEditor {
                     .map(|p| screen(*p))
                     .fold(f32::INFINITY, |y, p| y.min(p.y));
                 painter.text(
-                    egui::pos2(screen(shown.position).x, top - 2.0),
+                    egui::pos2(screen(shown.position_mm()).x, top - 2.0),
                     Align2::CENTER_BOTTOM,
                     reference,
                     type_face::semibold(t.font_label),
@@ -4372,8 +4380,10 @@ impl PcbEditor {
             };
             let at = view.screen(center);
             let outer = (radius as f32 * scale).max(2.5);
-            let drill = (via.drill as f32 * scale / 2.0).max(1.0).min(outer - 0.5);
-            if via.tented {
+            let drill = (via.drill_mm() as f32 * scale / 2.0)
+                .max(1.0)
+                .min(outer - 0.5);
+            if via.is_tented_on(near) {
                 painter.circle(
                     at,
                     outer,
@@ -4937,7 +4947,7 @@ fn bounds_of(editor: &PcbEditor, project: &Project, refs: &[ObjectRef]) -> Optio
                 if let Some(placement) = project.placements.iter().find(|p| p.instance == id) {
                     match body_polygon(project, placement) {
                         Some(polygon) => points.extend(polygon),
-                        None => points.push(placement.position),
+                        None => points.push(placement.position_mm()),
                     }
                 }
             }
@@ -5086,7 +5096,7 @@ impl crate::issues::Locate for PcbEditor {
         let Some((instance, track, net)) = locate(refs) else {
             if refs.contains(&ObjectRef::Board) {
                 self.set_selection(None, None, None);
-                self.frame_request = Some([[0.0, 0.0], project.board_size]);
+                self.frame_request = Some([[0.0, 0.0], project.board_size_mm()]);
                 return true;
             }
             // A mounting hole or board slot frames that hole; a side's
@@ -5114,7 +5124,7 @@ impl crate::issues::Locate for PcbEditor {
                 )
             }) {
                 self.set_selection(None, None, None);
-                self.frame_request = Some([[0.0, 0.0], project.board_size]);
+                self.frame_request = Some([[0.0, 0.0], project.board_size_mm()]);
                 return true;
             }
             return false;
@@ -5270,7 +5280,15 @@ mod tests {
         // A locked track stays when its part moves, so the drag opens an
         // airwire (an unlocked one is carried: see below).
         let track = engine.project().tracks[0].id;
-        let lock = |locked| Operation::Layout(LayoutCommand::SetTrackLock { id: track, locked });
+        let lock = |locked| {
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    tracks: vec![track],
+                    ..Default::default()
+                },
+                locked,
+            })
+        };
         engine.apply(engine.revision(), lock(true))?;
         let original = engine.project().clone();
         let revision = engine.revision();
@@ -5284,7 +5302,7 @@ mod tests {
             .find(|p| p.instance == r2)
             .cloned()
             .ok_or_else(|| sparksmith_core::Error::Invalid("fixture placement missing".into()))?;
-        editor.drag = Some((placement.clone(), placement.position));
+        editor.drag = Some((placement.clone(), placement.position_mm()));
         editor.drag_position = Some([20.0, 13.0]);
         editor.refresh_drag_airwires(&engine);
         let first = editor.visible_airwires().to_vec();
@@ -5309,11 +5327,14 @@ mod tests {
 
         engine.apply(
             revision,
-            Operation::Layout(LayoutCommand::Move {
-                instance: r2,
-                position: [22.0, 15.0],
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: r2,
+                    position: [22.0, 15.0],
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             }),
         )?;
         editor.sync(&engine);
@@ -5328,18 +5349,21 @@ mod tests {
         // in the preview as on the moved board.
         engine.apply(engine.revision(), lock(false))?;
         editor.sync(&engine);
-        editor.drag = Some((placement.clone(), placement.position));
+        editor.drag = Some((placement.clone(), placement.position_mm()));
         editor.drag_position = Some([22.0, 15.0]);
         editor.refresh_drag_airwires(&engine);
         assert!(editor.visible_airwires().is_empty());
         editor.cancel_drag();
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance: r2,
-                position: [22.0, 15.0],
-                rotation_deg: placement.rotation_deg,
-                layer: placement.layer,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: r2,
+                    position: [22.0, 15.0],
+                    rotation_deg: placement.rotation_deg(),
+                    layer: placement.layer,
+                }],
+                copper: None,
             }),
         )?;
         editor.sync(&engine);
@@ -5621,9 +5645,13 @@ mod tests {
         let mut engine = Engine::demo()?;
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetStackup(sparksmith_core::Stackup::preset(
-                12,
-            )?)),
+            Operation::Layout(LayoutCommand::EditStackup(
+                sparksmith_core::layout::restack::StackupEdit {
+                    stackup: sparksmith_core::Stackup::preset(12)?,
+                    moves: Vec::new(),
+                    removed: Vec::new(),
+                },
+            )),
         )?;
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
@@ -5813,7 +5841,7 @@ mod tests {
             editor.placement_layer = Layer::Bottom;
         };
         let shown = |editor: &PcbEditor| (editor.position, editor.rotation, editor.placement_layer);
-        let document = (before.position, before.rotation_deg, before.layer);
+        let document = (before.position_mm(), before.rotation_deg(), before.layer);
         editor.set_selection(Some(r1), None, None);
         frame(&mut editor, &engine, &ctx, vec![]);
         for tool in ["route", "select"] {
@@ -5829,7 +5857,7 @@ mod tests {
         let other = placement(r2)?;
         assert_eq!(
             shown(&editor),
-            (other.position, other.rotation_deg, other.layer)
+            (other.position_mm(), other.rotation_deg(), other.layer)
         );
         editor.set_selection(Some(r1), None, None);
         frame(&mut editor, &engine, &ctx, vec![]);
@@ -5882,15 +5910,22 @@ mod tests {
             smd.rotation_mdeg = mdeg(30.0);
             smd.shape = PadShape::Custom {
                 outline: Outline {
-                    start: [-0.6, -0.6],
+                    start: pt([-0.6, -0.6]),
                     segments: vec![
-                        Segment::Line { to: [0.6, -0.6] },
-                        Segment::Arc {
-                            to: [0.6, 0.6],
-                            bulge: 0.6,
+                        Segment::Line {
+                            to: pt([0.6, -0.6]),
                         },
-                        Segment::Line { to: [-0.6, 0.6] },
-                        Segment::Line { to: [-0.6, -0.6] },
+                        Segment::Arc(sparksmith_core::units::ArcNm::from_bulge_mm(
+                            [0.6, -0.6],
+                            [0.6, 0.6],
+                            0.6,
+                        )?),
+                        Segment::Line {
+                            to: pt([-0.6, 0.6]),
+                        },
+                        Segment::Line {
+                            to: pt([-0.6, -0.6]),
+                        },
                     ],
                 },
             };
@@ -5939,11 +5974,14 @@ mod tests {
         ] {
             engine.apply(
                 engine.revision(),
-                Operation::Layout(LayoutCommand::Move {
-                    instance,
-                    position,
-                    rotation_deg: 0.0,
-                    layer,
+                Operation::Layout(LayoutCommand::MoveParts {
+                    moves: vec![sparksmith_core::layout::arrange::PartMove {
+                        instance,
+                        position,
+                        rotation_deg: 0.0,
+                        layer,
+                    }],
+                    copper: None,
                 }),
             )?;
         }
@@ -6222,7 +6260,7 @@ mod tests {
                 origin: Pos2::new(100.0, 600.0),
                 scale: 10.0,
             },
-            project.board_size[0],
+            project.board_size.to_mm_f64()[0],
             true,
         );
         let at = view.screen(pth);
@@ -6486,46 +6524,51 @@ mod tests {
         editor.set_selection(Some(r1), None, None);
         let (_, none) = frame(&mut editor, &engine, &ctx, vec![]);
         assert!(none.is_none(), "an unedited card sends nothing");
-        assert_eq!(editor.position, before.position);
+        assert_eq!(editor.position, before.position_mm());
         // What typing 12 and 9.5 into Position leaves once focus moves on.
         editor.position = [12.0, 9.5];
         let (_, operation) = frame(&mut editor, &engine, &ctx, vec![]);
         let operation = operation.ok_or("the left field did not commit")?;
-        let Operation::Layout(LayoutCommand::Move {
-            instance,
-            position,
-            rotation_deg,
-            layer,
-        }) = &operation
-        else {
+        let Operation::Layout(LayoutCommand::MoveParts { moves, .. }) = &operation else {
             return Err("Position issued another command".into());
         };
+        let [moved] = moves.as_slice() else {
+            return Err("Position issued multiple moves".into());
+        };
         assert_eq!(
-            (*instance, *position, *rotation_deg, *layer),
-            (r1, [12.0, 9.5], before.rotation_deg, before.layer)
+            (
+                moved.instance,
+                moved.position,
+                moved.rotation_deg,
+                moved.layer
+            ),
+            (r1, [12.0, 9.5], before.rotation_deg(), before.layer)
         );
         assert_eq!(marked(&ctx), Some(Origin::Field(Field::Position.id())));
         // Not resent while the document has not caught up.
         assert!(frame(&mut editor, &engine, &ctx, vec![]).1.is_none());
         engine.apply(engine.revision(), operation)?;
-        assert_eq!(placement_of(&engine, r1)?.position, [12.0, 9.5]);
+        assert_eq!(placement_of(&engine, r1)?.position_mm(), [12.0, 9.5]);
         assert!(frame(&mut editor, &engine, &ctx, vec![]).1.is_none());
         // A rotation edit is its own step, keeping the position.
         editor.rotation = 90.0;
-        let Some(Operation::Layout(LayoutCommand::Move {
-            position,
-            rotation_deg,
-            ..
-        })) = frame(&mut editor, &engine, &ctx, vec![]).1
+        let Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. })) =
+            frame(&mut editor, &engine, &ctx, vec![]).1
         else {
             return Err("Rotation did not commit a move".into());
         };
-        assert_eq!((position, rotation_deg), ([12.0, 9.5], 90.0));
+        let [moved] = moves.as_slice() else {
+            return Err("Rotation issued multiple moves".into());
+        };
+        assert_eq!((moved.position, moved.rotation_deg), ([12.0, 9.5], 90.0));
         // Locked: the fields are disabled and nothing commits.
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: r1,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    parts: vec![r1],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -6550,7 +6593,7 @@ mod tests {
         let mut editor = PcbEditor::default();
         editor.set_selection(Some(r1), None, None);
         frame(&mut editor, &engine, &ctx, vec![]);
-        editor.position = [5000.0, 9.0];
+        editor.position = [-1500.0, 9.0];
         let operation = frame(&mut editor, &engine, &ctx, vec![])
             .1
             .ok_or("the field did not commit")?;
@@ -6576,7 +6619,7 @@ mod tests {
                 .any(|t| t == "R1 must stay within -1000 to 2000 mm on each axis"),
             "{shown:?}"
         );
-        assert_eq!(editor.position, [5000.0, 9.0], "the typed value stays");
+        assert_eq!(editor.position, [-1500.0, 9.0], "the typed value stays");
         assert!(refusal::unclaimed(&ctx).is_empty(), "the field claimed it");
         // Another subject drops the edit and its refusal.
         editor.set_selection(None, None, None);
@@ -6602,24 +6645,33 @@ mod tests {
         let mut editor = PcbEditor::default();
         editor.set_selection(Some(r1), None, None);
         assert!(editor.card(&engine).footer);
-        let Some(Operation::Layout(LayoutCommand::Move { rotation_deg, .. })) =
+        let Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. })) =
             click(&mut editor, &engine, &ctx, "Rotate 90°")?
         else {
             return Err("Rotate 90° issued no move".into());
         };
-        assert_eq!(rotation_deg, (before.rotation_deg + 90.0).rem_euclid(360.0));
+        let [moved] = moves.as_slice() else {
+            return Err("Rotate 90° issued multiple moves".into());
+        };
+        assert_eq!(
+            moved.rotation_deg,
+            (before.rotation_deg() + 90.0).rem_euclid(360.0)
+        );
         // A refusal toast names the action and the part (round 4 Q2).
         let action = || {
             ctx.data(|d| d.get_temp::<Option<String>>(egui::Id::unique("test-action")))
                 .flatten()
         };
         assert_eq!(action().as_deref(), Some("rotate R1"));
-        let Some(Operation::Layout(LayoutCommand::Move { layer, .. })) =
+        let Some(Operation::Layout(LayoutCommand::MoveParts { moves, .. })) =
             click(&mut editor, &engine, &ctx, "Flip")?
         else {
             return Err("Flip issued no move".into());
         };
-        assert_eq!(layer, opposite(before.layer));
+        let [moved] = moves.as_slice() else {
+            return Err("Flip issued multiple moves".into());
+        };
+        assert_eq!(moved.layer, opposite(before.layer));
         assert_eq!(action().as_deref(), Some("flip R1"));
         assert!(click(&mut editor, &engine, &ctx, "Schematic ›")?.is_none());
         assert_eq!(editor.take_show_in_schematic(), Some(r1));
@@ -6685,13 +6737,22 @@ mod tests {
         let operation = frame(&mut editor, &engine, &ctx, vec![])
             .1
             .ok_or("Width did not commit")?;
-        let Operation::Layout(LayoutCommand::SetTrack { id, width, layer }) = &operation else {
+        let Operation::Layout(LayoutCommand::SetTrack {
+            id,
+            width,
+            layer,
+            teardrop,
+        }) = &operation
+        else {
             return Err("Width issued another command".into());
         };
-        assert_eq!((*id, *width, *layer), (track.id, Some(0.5), None));
+        assert_eq!(
+            (*id, *width, *layer, *teardrop),
+            (track.id, Some(0.5), None, None)
+        );
         assert_eq!(marked(&ctx), Some(Origin::Field(Field::TrackWidth.id())));
         engine.apply(engine.revision(), operation)?;
-        assert_eq!(engine.project().tracks[0].width, 0.5);
+        assert_eq!(engine.project().tracks[0].width_mm(), 0.5);
         assert_eq!(engine.project().tracks[0].id, track.id);
         // Layer: open the dropdown, choose Bottom.
         assert!(click(&mut editor, &engine, &ctx, "Top")?.is_none());
@@ -6701,12 +6762,12 @@ mod tests {
             return Err("Layer issued no track edit".into());
         };
         assert_eq!((layer, width), (Some(Layer::Bottom.into()), None));
-        let Some(Operation::Layout(LayoutCommand::DeleteTrack { id })) =
+        let Some(Operation::Layout(LayoutCommand::DeleteObjects { objects })) =
             click(&mut editor, &engine, &ctx, "Delete track")?
         else {
             return Err("Delete track did nothing".into());
         };
-        assert_eq!(id, track.id);
+        assert_eq!(objects.tracks, [track.id]);
         Ok(())
     }
 
@@ -6733,8 +6794,9 @@ mod tests {
             let (_, operation) = canvas_frame(&mut editor, &engine, &ctx, vec![press(key)]);
             assert!(
                 matches!(
-                    operation,
-                    Some(Operation::Layout(LayoutCommand::DeleteTrack { id })) if id == track.id
+                    &operation,
+                    Some(Operation::Layout(LayoutCommand::DeleteObjects { objects }))
+                        if objects.tracks == [track.id]
                 ),
                 "{key:?}"
             );
@@ -6758,14 +6820,19 @@ mod tests {
         assert!(
             !matches!(
                 operation,
-                Some(Operation::Layout(LayoutCommand::DeleteTrack { .. }))
+                Some(Operation::Layout(LayoutCommand::DeleteObjects { .. }))
             ),
             "Route keeps Backspace"
         );
         let before = engine.revision();
         engine.apply(
             before,
-            Operation::Layout(LayoutCommand::DeleteTrack { id: track.id }),
+            Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    tracks: vec![track.id],
+                    ..Default::default()
+                },
+            }),
         )?;
         assert!(engine.project().tracks.iter().all(|t| t.id != track.id));
         engine.undo()?;
@@ -6970,7 +7037,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
         let view = board_view(
             rect,
-            engine.project().board_size,
+            engine.project().board_size.to_mm_f64(),
             editor.zoom,
             editor.pan,
             false,

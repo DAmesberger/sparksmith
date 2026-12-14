@@ -693,8 +693,10 @@ fn showcase_project() -> Result<Project, Box<dyn std::error::Error>> {
 fn part_at(project: &Project, designator: &str) -> Option<(Vec3, Layer)> {
     project.placements.iter().find_map(|p| {
         let instance = project.instance(p.instance)?;
-        (instance.designator == designator)
-            .then(|| (Vec3::new(p.position[0], p.position[1], 0.0), p.layer))
+        (instance.designator == designator).then(|| {
+            let pos = p.position_mm();
+            (Vec3::new(pos[0], pos[1], 0.0), p.layer)
+        })
     })
 }
 
@@ -795,13 +797,14 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
     // fan-outs about 1 mm from their parts).
     let model = v.model.as_ref().ok_or("no model")?;
     let clearance = |via: &sparksmith_core::Via| {
+        let pos = via.position_mm();
         model
             .geometry
             .iter()
             .filter(|g| ViewLayer::of_body(g) == ViewLayer::Bodies)
             .map(|g| {
-                let dx = (g.min[0] - via.position[0]).max(via.position[0] - g.max[0]);
-                let dy = (g.min[1] - via.position[1]).max(via.position[1] - g.max[1]);
+                let dx = (g.min[0] - pos[0]).max(pos[0] - g.max[0]);
+                let dy = (g.min[1] - pos[1]).max(pos[1] - g.max[1]);
                 dx.max(dy)
             })
             .fold(f64::INFINITY, f64::min)
@@ -810,7 +813,7 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
         let mut vias: Vec<(f64, &sparksmith_core::Via)> = project
             .vias
             .iter()
-            .filter(|v| v.tented == tented)
+            .filter(|v| (v.tenting != sparksmith_core::ViaTenting::None) == tented)
             .map(|v| (clearance(v), v))
             .filter(|(c, _)| *c > 0.75)
             .collect();
@@ -821,13 +824,14 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
     let tented = ranked(true);
     // A via's pick: that of the plated barrel standing at its position.
     let pick_of = |v: &Viewport, via: &sparksmith_core::Via| {
+        let pos = via.position_mm();
         v.model.as_ref().and_then(|m| {
             m.geometry
                 .iter()
                 .find(|g| {
                     g.kind == BodyKind::ViaCopper
-                        && (g.min[0]..=g.max[0]).contains(&via.position[0])
-                        && (g.min[1]..=g.max[1]).contains(&via.position[1])
+                        && (g.min[0]..=g.max[0]).contains(&pos[0])
+                        && (g.min[1]..=g.max[1]).contains(&pos[1])
                 })
                 .and_then(|g| g.item)
         })
@@ -840,7 +844,8 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
         let Some(via) = via else {
             return Err(format!("{name}: the showcase has no unobstructed via").into());
         };
-        let at = Vec3::new(via.position[0], via.position[1], top);
+        let pos = via.position_mm();
+        let at = Vec3::new(pos[0], pos[1], top);
         aim(&mut v, at, 3.0, 30.0, 55.0);
         // The frame shows the via: it is what the centre pixel picks.
         let centre = v.pick(w / 2.0, h / 2.0, w, h);
@@ -855,18 +860,18 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
         .flat_map(|t| open.iter().map(move |o| (*t, *o)))
         .min_by(|a, b| {
             let d = |(t, o): (&sparksmith_core::Via, &sparksmith_core::Via)| {
-                (t.position[0] - o.position[0]).hypot(t.position[1] - o.position[1])
+                let tp = t.position_mm();
+                let op = o.position_mm();
+                (tp[0] - op[0]).hypot(tp[1] - op[1])
             };
             d(*a).total_cmp(&d(*b))
         })
         .ok_or("no tented and open vias")?;
     let (t, o) = pair;
-    let mid = Vec3::new(
-        (t.position[0] + o.position[0]) / 2.0,
-        (t.position[1] + o.position[1]) / 2.0,
-        top,
-    );
-    let gap = (t.position[0] - o.position[0]).hypot(t.position[1] - o.position[1]);
+    let tp = t.position_mm();
+    let op = o.position_mm();
+    let mid = Vec3::new((tp[0] + op[0]) / 2.0, (tp[1] + op[1]) / 2.0, top);
+    let gap = (tp[0] - op[0]).hypot(tp[1] - op[1]);
     aim(&mut v, mid, 2.2 * gap + 3.0, 20.0, 50.0);
     save(&mut v, "08b-vias-tented-and-open")?;
     // The open via's barrel through the 4-layer stackup, in X-ray: the
@@ -874,7 +879,7 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
     // tracks it joins.
     let stack = v.model.as_ref().ok_or("no model")?.stack.clone();
     show_layers(&mut v, crate::layer_view::LayerView::x_ray(&stack))?;
-    let barrel = Vec3::new(o.position[0], o.position[1], (underside + top) / 2.0);
+    let barrel = Vec3::new(op[0], op[1], (underside + top) / 2.0);
     aim(&mut v, barrel, 6.5, 30.0, 12.0);
     save(&mut v, "09b-via-barrel-x-ray")?;
     show_layers(&mut v, crate::layer_view::LayerView::default())?;
@@ -937,26 +942,31 @@ fn opening_3d_timings() -> Result<(), Box<dyn std::error::Error>> {
         if count > 0 {
             project.stackup = sparksmith_core::Stackup::preset(4)?;
             let net = project.nets[0].id;
-            let [width, depth] = project.board_size;
+            let [width, depth] = project.board_size.to_mm_f64();
             let rows = count.div_ceil(64);
-            project.board_size = [
+            project.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded([
                 width.max(64.0 * 1.27 + 6.0),
                 depth + rows as f64 * 1.27 + 4.0,
-            ];
+            ])?;
             for k in 0..count {
                 let id = project.allocate()?;
                 project.vias.push(sparksmith_core::Via {
                     id,
                     net,
-                    position: [
+                    position: sparksmith_core::units::PointNm::from_mm_f64_rounded([
                         3.0 + (k % 64) as f64 * 1.27,
                         depth + 2.0 + (k / 64) as f64 * 1.27,
-                    ],
-                    drill: 0.3,
-                    diameter: 0.6,
+                    ])?,
+                    drill_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+                    diameter_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.6)?,
                     span: sparksmith_core::ViaSpan::Through,
-                    tented: k % 2 == 0,
+                    tenting: if k % 2 == 0 {
+                        sparksmith_core::ViaTenting::Both
+                    } else {
+                        sparksmith_core::ViaTenting::None
+                    },
                     fill: Default::default(),
+                    backdrill: None,
                     locked: false,
                 });
             }
@@ -1160,11 +1170,8 @@ fn write_wroom_board_pictures() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         };
     let b = v.bounds;
-    let c = Vec3::new(
-        project.board_size[0] / 2.0,
-        project.board_size[1] / 2.0,
-        1.0,
-    );
+    let [bw, bh] = project.board_size.to_mm_f64();
+    let c = Vec3::new(bw / 2.0, bh / 2.0, 1.0);
     aim(&mut v, b.center(), 1.3 * b.diagonal(), 30.0, 40.0);
     save(&mut v, "wroom-board")?;
     aim(&mut v, c, 30.0, 20.0, -35.0);
@@ -1221,7 +1228,7 @@ pub(crate) fn mechanical_board() -> Result<sparksmith_core::Engine, Box<dyn std:
     for (name, at, values) in parts {
         let mut params =
             PlacePartFileParams::new(PartFileSource::Builtin(name.into()), at, engine.revision());
-        params.values = values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        params.source.values = values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         let (operation, _) = place_part_operation(&engine, &params)?;
         engine.apply(engine.revision(), operation)?;
     }
@@ -1700,12 +1707,8 @@ fn pdn_heatmap_overlay_renders_cleanly_and_zero_opacity_preserves_parity()
             values.push((x as f32) / (nx as f32) + 0.25 * (y as f32) / (ny as f32));
         }
     }
-    let bounds_mm = [
-        0.0_f32,
-        0.0_f32,
-        project.board_size[0] as f32,
-        project.board_size[1] as f32,
-    ];
+    let [bw, bh] = project.board_size.to_mm_f64();
+    let bounds_mm = [0.0_f32, 0.0_f32, bw as f32, bh as f32];
     let z_min = v.bounds.min.z as f32 - 0.2;
     let z_max = v.bounds.max.z as f32 + 0.2;
 
@@ -2179,7 +2182,7 @@ fn studio_render_halton_export_writes_valid_8bit_and_16bit_pngs()
 
     let _context = sparksmith_solidcraft::looks::test_context().map(|c| c.enter());
     let project = Project {
-        board_size: [30.0, 20.0],
+        board_size: sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 20.0])?,
         ..Project::default()
     };
 

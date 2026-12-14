@@ -1,11 +1,13 @@
-//! Home start screen (`WorkspaceStage::Home`) and bundled example lookup.
+//! Home start screen (`WorkspaceStage::Home`) with live anonymous featured
+//! examples from Sparksmith Hub (`GET /v1/projects?featured=true&sort=featured`).
 //!
 //! Rendered directly as the full workspace surface when Sparksmith starts
 //! interactively without a CLI file argument or pending `sparksmith://` deep
 //! link. Provides a calm centered hero composer (shared `Guided | Full auto`
 //! control with tooltips, active AI mode label, starter chips), a two-column
 //! `START` / `RECENT` grid with inline crash-recovery rows and async cached
-//! project thumbnails (with a stylized PCB vector graphic fallback).
+//! project thumbnails, and curated **FEATURED EXAMPLES** cards fetched
+//! anonymously from Hub.
 use crate::app::project_thumbnails::{self, ProjectThumbnails};
 use crate::assistant::AssistantMode;
 use crate::file_ui::RecoverySummary;
@@ -16,13 +18,10 @@ use sparksmith_ui::ui_kit::file_view::RecentRow;
 use sparksmith_ui::ui_kit::{
     self, Button, Container, ModeTooltips, mode_segmented_control, type_face,
 };
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Relative path from the shipped library's parent folder (`<repo>/`,
-/// `<prefix>/share/sparksmith/`, `<dir>/`, or `Contents/Resources/`).
-const EXAMPLE_REL: &str = "examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith";
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/sparksmith-icon.png");
 const LOGO_SIZE: f32 = 28.0;
@@ -30,6 +29,8 @@ const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
 const PROMPT_DATA_ID: &str = "sparksmith-welcome-prompt-text";
 const PROMPT_EDIT_ID: &str = "sparksmith-welcome-prompt-edit";
 const PROMPT_FOCUS_ID: &str = "sparksmith-welcome-prompt-focus";
+const CONFIRM_DISCARD_RECOVERY_ID: &str = "sparksmith-home-confirm-discard-recovery";
+const CONFIRM_DISCARD_OLDER_ID: &str = "sparksmith-home-confirm-discard-older";
 
 /// Focusable egui ID of the Home hero composer text field.
 #[cfg(test)]
@@ -90,12 +91,16 @@ fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(handle)
 }
 
-/// Locate the bundled ESP32-S31 example project alongside the shipped library.
-pub(crate) fn example_board_path() -> Option<PathBuf> {
-    let library = sparksmith_io::shipped::ShippedLibrary::locate().ok()?;
-    let root = library.root().parent()?;
-    let path = root.join(EXAMPLE_REL);
-    path.is_file().then_some(path)
+/// One curated public featured example card shown on Home (fetched anonymously
+/// from Hub via `GET /v1/projects?featured=true&sort=featured`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FeaturedExampleCard {
+    pub title: String,
+    pub description: String,
+    pub layers: Option<u8>,
+    pub part_count: Option<u32>,
+    /// Key into `ProjectSyncWindow::preview_textures` (`"{publisher}/{project}"`).
+    pub thumbnail_key: String,
 }
 
 /// Data rendered on the Home surface (all read from cached app state — zero OS
@@ -117,6 +122,12 @@ pub(super) struct HomeState {
     pub older_recovery_count: usize,
     /// True while a file/recovery operation is currently running.
     pub file_busy: bool,
+    /// Curated featured public examples fetched anonymously from Hub.
+    pub featured_examples: Vec<FeaturedExampleCard>,
+    /// True while the anonymous featured examples request is in flight.
+    pub featured_loading: bool,
+    /// Non-blocking offline/error note if featured examples could not be loaded.
+    pub featured_error: Option<String>,
 }
 
 /// What the user chose on the Home screen.
@@ -128,8 +139,10 @@ pub(super) enum Choice {
     AttachReference { prompt: String },
     /// Enter `WorkspaceStage::Project` with a fresh blank board.
     BlankBoard,
-    /// Open the bundled ESP32-S31 example as an untitled copy.
-    OpenExample,
+    /// Open one of the curated featured public examples by index as an untitled copy.
+    OpenFeaturedExample(usize),
+    /// Retry fetching featured public examples from Hub.
+    RetryFeaturedExamples,
     /// Open the 5-step onboarding guide in Schematic workspace.
     FirstBoardGuide,
     /// Open a local project file via the file picker.
@@ -153,10 +166,10 @@ pub(super) enum Choice {
 /// Render the full-area Home start screen inside `ui`.
 pub(super) fn show(
     ui: &mut Ui,
-    has_example: bool,
     state: &HomeState,
     mode: AssistantMode,
     thumbnails: &mut ProjectThumbnails,
+    hub_previews: &BTreeMap<String, egui::TextureHandle>,
 ) -> Option<Choice> {
     let ctx = ui.ctx().clone();
     let t = Tokens::get();
@@ -267,7 +280,7 @@ pub(super) fn show(
                             ui.vertical(|ui| {
                                 ui.set_width(start_w);
                                 ui.set_max_width(start_w);
-                                render_start_column(ui, has_example, &mut choice);
+                                render_start_column(ui, &mut choice);
                             });
                             ui.vertical(|ui| {
                                 ui.set_width(recent_w);
@@ -284,7 +297,7 @@ pub(super) fn show(
                             });
                         });
                     } else {
-                        render_start_column(ui, has_example, &mut choice);
+                        render_start_column(ui, &mut choice);
                         ui.add_space(t.space_16);
                         render_recent_column(
                             ui,
@@ -296,6 +309,17 @@ pub(super) fn show(
                             &mut choice,
                         );
                     }
+
+                    ui.add_space(t.space_24);
+
+                    // 5. Live anonymous Featured Examples fetched from Sparksmith Hub.
+                    render_featured_examples_section(
+                        ui,
+                        content_w,
+                        state,
+                        hub_previews,
+                        &mut choice,
+                    );
 
                     ui.add_space(t.space_24);
                 });
@@ -437,7 +461,7 @@ fn render_composer(
     });
 }
 
-fn render_start_column(ui: &mut Ui, has_example: bool, choice: &mut Option<Choice>) {
+fn render_start_column(ui: &mut Ui, choice: &mut Option<Choice>) {
     let t = Tokens::get();
     let header_h = (t.font_small + t.space_8).max(20.0);
     ui.allocate_ui_with_layout(
@@ -473,18 +497,6 @@ fn render_start_column(ui: &mut Ui, has_example: bool, choice: &mut Option<Choic
     if start_action_row(ui, "help", "First board in 5 steps", None, true).clicked() {
         *choice = Some(Choice::FirstBoardGuide);
     }
-    if start_action_row(
-        ui,
-        "component",
-        "Open the ESP32-S31 example",
-        None,
-        has_example,
-    )
-    .clicked()
-        && has_example
-    {
-        *choice = Some(Choice::OpenExample);
-    }
 }
 
 fn render_recent_column(
@@ -518,13 +530,37 @@ fn render_recent_column(
     );
     ui.add_space(t.space_8);
 
-    // 1. Highlighted Crash Recovery row(s) FIRST when an unsaved recovery snapshot exists.
+    // 1. Highlighted Crash Recovery row(s) FIRST when unsaved recovery snapshots exist.
+    // Show ALL recovery sessions (never silently capping at 3) with two-step discard confirmation.
     if !state.recoveries.is_empty() {
-        for recovery in state.recoveries.iter().take(3) {
-            render_recovery_row(ui, width, recovery, state.file_busy, choice);
+        let confirm_id = egui::Id::unique(CONFIRM_DISCARD_RECOVERY_ID);
+        let mut confirming_idx: Option<usize> = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<usize>>(confirm_id))
+            .flatten();
+        if confirming_idx.is_some_and(|idx| !state.recoveries.iter().any(|r| r.index == idx)) {
+            confirming_idx = None;
+        }
+        for recovery in &state.recoveries {
+            render_recovery_row(
+                ui,
+                width,
+                recovery,
+                state.file_busy,
+                &mut confirming_idx,
+                choice,
+            );
             ui.add_space(t.space_8);
         }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(confirm_id, confirming_idx));
+
         if state.older_recovery_count > 0 {
+            let older_confirm_id = egui::Id::unique(CONFIRM_DISCARD_OLDER_ID);
+            let mut confirming_older = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(older_confirm_id))
+                .unwrap_or(false);
             ui.horizontal(|ui| {
                 let n = state.older_recovery_count;
                 let noun = if n == 1 { "session" } else { "sessions" };
@@ -537,11 +573,24 @@ fn render_recent_column(
                     .truncate(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !state.file_busy && quiet_link_button(ui, "Discard older").clicked() {
-                        *choice = Some(Choice::DiscardOlderRecoveries);
+                    if !state.file_busy {
+                        if confirming_older {
+                            if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                                confirming_older = false;
+                            }
+                            if ui_kit::button(ui, "Confirm discard older", Button::Small).clicked()
+                            {
+                                confirming_older = false;
+                                *choice = Some(Choice::DiscardOlderRecoveries);
+                            }
+                        } else if quiet_link_button(ui, "Discard older").clicked() {
+                            confirming_older = true;
+                        }
                     }
                 });
             });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(older_confirm_id, confirming_older));
             ui.add_space(t.space_8);
         }
     }
@@ -596,6 +645,7 @@ fn render_recovery_row(
     width: f32,
     recovery: &RecoverySummary,
     busy: bool,
+    confirming_idx: &mut Option<usize>,
     choice: &mut Option<Choice>,
 ) {
     let t = Tokens::get();
@@ -605,69 +655,345 @@ fn render_recovery_row(
         .corner_radius(t.radius_md)
         .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
 
-    Container::show_backing(ui, frame, |ui| {
-        let inner_w = (width - 2.0 * t.space_12 - 2.0).max(160.0);
-        ui.set_width(inner_w);
-        ui.set_max_width(inner_w);
+    let label_tag = if recovery.project_name.is_empty()
+        || recovery.project_name.eq_ignore_ascii_case("Untitled")
+    {
+        format!("session {}", recovery.index + 1)
+    } else {
+        recovery.project_name.clone()
+    };
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = t.space_8;
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, "status_warning", 1.0);
+    ui.push_id(("home-recovery-row", recovery.index), |ui| {
+        Container::show_backing(ui, frame, |ui| {
+            let inner_w = (width - 2.0 * t.space_12 - 2.0).max(160.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
 
-            let title = if recovery.project_name.is_empty()
-                || recovery.project_name.eq_ignore_ascii_case("Untitled")
-            {
-                "Unsaved session".to_owned()
-            } else {
-                format!("Unsaved session · {}", recovery.project_name)
-            };
-            let detail = if recovery.error.is_some() {
-                format!("{} · Unreadable snapshot", recovery.age)
-            } else {
-                let parts = if recovery.instances == 1 {
-                    "1 instance".to_owned()
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_8;
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, "status_warning", 1.0);
+
+                let title = if recovery.project_name.is_empty()
+                    || recovery.project_name.eq_ignore_ascii_case("Untitled")
+                {
+                    "Unsaved session".to_owned()
                 } else {
-                    format!("{} instances", recovery.instances)
+                    format!("Unsaved session · {}", recovery.project_name)
                 };
-                format!("{} · {parts}", recovery.age)
-            };
-
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = t.space_2;
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .font(type_face::semibold(t.font_label))
-                            .color(t.text),
-                    )
-                    .truncate(),
-                );
-                let detail_lbl = ui.add(
-                    egui::Label::new(RichText::new(detail).size(t.font_small).color(t.text_dim))
-                        .truncate(),
-                );
-                if let Some(err) = &recovery.error {
-                    detail_lbl.on_hover_text(err);
+                let mut detail_parts = vec![recovery.age.clone()];
+                if !recovery.saved_timestamp.is_empty() {
+                    detail_parts.push(recovery.saved_timestamp.clone());
                 }
-            });
+                if recovery.error.is_some() {
+                    detail_parts.push("Unreadable snapshot".to_owned());
+                } else {
+                    detail_parts.push(if recovery.instances == 1 {
+                        "1 instance".to_owned()
+                    } else {
+                        format!("{} instances", recovery.instances)
+                    });
+                }
+                if let Some(orig) = &recovery.original_path {
+                    detail_parts.push(orig.display().to_string());
+                }
+                let detail = detail_parts.join(" · ");
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_6;
-                ui.add_enabled_ui(!busy, |ui| {
-                    if ui_kit::button(ui, "Discard", Button::Small).clicked() {
-                        *choice = Some(Choice::DiscardRecovery(recovery.index));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = t.space_2;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(type_face::semibold(t.font_label))
+                                .color(t.text),
+                        )
+                        .truncate(),
+                    );
+                    let detail_lbl = ui.add(
+                        egui::Label::new(
+                            RichText::new(detail).size(t.font_small).color(t.text_dim),
+                        )
+                        .truncate(),
+                    );
+                    if let Some(err) = &recovery.error {
+                        detail_lbl.on_hover_text(err);
                     }
-                    let can_restore = recovery.error.is_none();
-                    ui.add_enabled_ui(can_restore, |ui| {
-                        if ui_kit::button(ui, "Restore", Button::Primary).clicked() {
-                            *choice = Some(Choice::RestoreRecovery(recovery.index));
+                });
+
+                let is_confirming = *confirming_idx == Some(recovery.index);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if is_confirming {
+                            let cancel_btn = ui_kit::button(ui, "Cancel", Button::Small);
+                            if cancel_btn.clicked() {
+                                *confirming_idx = None;
+                            }
+                            let confirm_btn = ui_kit::button(ui, "Confirm discard", Button::Small);
+                            confirm_btn.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("Confirm discard {label_tag}"),
+                                )
+                            });
+                            if confirm_btn.clicked() {
+                                *confirming_idx = None;
+                                *choice = Some(Choice::DiscardRecovery(recovery.index));
+                            }
+                        } else {
+                            let discard_btn = ui_kit::button(ui, "Discard", Button::Small);
+                            discard_btn.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("Discard {label_tag}"),
+                                )
+                            });
+                            if discard_btn.clicked() {
+                                *confirming_idx = Some(recovery.index);
+                            }
+                            let can_restore = recovery.error.is_none();
+                            ui.add_enabled_ui(can_restore, |ui| {
+                                let restore_btn = ui_kit::button(ui, "Restore", Button::Primary);
+                                restore_btn.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        can_restore,
+                                        format!("Restore {label_tag}"),
+                                    )
+                                });
+                                if restore_btn.clicked() {
+                                    *confirming_idx = None;
+                                    *choice = Some(Choice::RestoreRecovery(recovery.index));
+                                }
+                            });
                         }
                     });
                 });
             });
         });
     });
+}
+
+fn render_featured_examples_section(
+    ui: &mut Ui,
+    width: f32,
+    state: &HomeState,
+    hub_previews: &BTreeMap<String, egui::TextureHandle>,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    let header_h = (t.font_small + t.space_8).max(20.0);
+    ui.allocate_ui_with_layout(
+        vec2(width, header_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            section_caption(ui, "FEATURED EXAMPLES");
+            if state.featured_loading {
+                ui.add_space(t.space_8);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Loading from Sparksmith Hub…")
+                            .size(t.font_small)
+                            .color(t.text_dim),
+                    )
+                    .selectable(false),
+                );
+            } else if state.featured_error.is_some() || state.featured_examples.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if quiet_accent_link(ui, "Retry").clicked() {
+                        *choice = Some(Choice::RetryFeaturedExamples);
+                    }
+                });
+            }
+        },
+    );
+    ui.add_space(t.space_8);
+
+    if state.featured_examples.is_empty() {
+        let hint = if state.featured_loading {
+            "Fetching curated starter boards from Sparksmith Hub…"
+        } else if state.featured_error.is_some() {
+            "Sparksmith Hub is currently unreachable — you can still create blank boards or open local projects offline."
+        } else {
+            "No featured examples are published on this Hub yet. Local projects and blank boards remain available offline."
+        };
+        ui.add(egui::Label::new(RichText::new(hint).size(t.font_small).color(t.text_dim)).wrap());
+        return;
+    }
+
+    let gap = t.space_12;
+    let cols = if width >= 660.0 {
+        3usize.min(state.featured_examples.len()).max(1)
+    } else if width >= 400.0 {
+        2usize.min(state.featured_examples.len()).max(1)
+    } else {
+        1usize
+    };
+    let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(160.0);
+
+    let mut index = 0usize;
+    while index < state.featured_examples.len() {
+        let row_end = (index + cols).min(state.featured_examples.len());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for slot in index..row_end {
+                let card = &state.featured_examples[slot];
+                let thumb = hub_previews
+                    .get(&card.thumbnail_key)
+                    .map(|tex| (tex.id(), tex.size_vec2()));
+                if featured_example_card(ui, card_w, card, thumb, slot).clicked() {
+                    *choice = Some(Choice::OpenFeaturedExample(slot));
+                }
+            }
+        });
+        index = row_end;
+        if index < state.featured_examples.len() {
+            ui.add_space(gap);
+        }
+    }
+}
+
+fn featured_example_card(
+    ui: &mut Ui,
+    width: f32,
+    card: &FeaturedExampleCard,
+    thumbnail: Option<(egui::TextureId, egui::Vec2)>,
+    seed: usize,
+) -> egui::Response {
+    let t = Tokens::get();
+    let thumb_h = t.file_sample_image_height;
+    let pad_x = t.space_10;
+    let pad_y = t.space_8;
+    let title_font = type_face::semibold(t.font_label);
+    let sub_font = egui::FontId::proportional(t.font_small);
+    let badge = match (card.layers, card.part_count) {
+        (Some(l), Some(p)) => Some(format!("{l}L · {p} parts")),
+        (Some(l), None) => Some(format!("{l}L")),
+        (None, Some(p)) => Some(format!("{p} parts")),
+        (None, None) => None,
+    };
+    let subtitle = if !card.description.trim().is_empty() {
+        card.description.trim().to_owned()
+    } else {
+        badge.clone().unwrap_or_default()
+    };
+    let title_h = ui
+        .painter()
+        .layout_no_wrap(card.title.clone(), title_font.clone(), t.form_ink)
+        .size()
+        .y;
+    let badge_h = if badge.is_some() && !card.description.trim().is_empty() {
+        ui.painter()
+            .layout_no_wrap("4L · 42 parts".to_owned(), sub_font.clone(), t.text_dim)
+            .size()
+            .y
+            + t.space_2
+    } else {
+        0.0
+    };
+    let sub_h = if subtitle.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(subtitle.clone(), sub_font.clone(), t.form_dim)
+            .size()
+            .y
+            + t.space_2
+    };
+    let total_h = thumb_h + 2.0 * pad_y + title_h + badge_h + sub_h;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
+    let hovered = response.hovered();
+    let border = if hovered || response.has_focus() {
+        t.form_primary
+    } else {
+        t.file_border
+    };
+    let fill = if hovered {
+        t.panel_header
+    } else {
+        t.file_surface
+    };
+    ui.painter().rect(
+        rect,
+        t.radius_md,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let thumb_rect = Rect::from_min_size(rect.min, vec2(width, thumb_h));
+    let top_corners = CornerRadius {
+        nw: t.radius_md,
+        ne: t.radius_md,
+        sw: 0,
+        se: 0,
+    };
+    if let Some((tex_id, _)) = thumbnail {
+        ui.painter().image(
+            tex_id,
+            thumb_rect.shrink(1.0),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        project_thumbnails::paint_pcb_placeholder(
+            ui.painter(),
+            thumb_rect,
+            top_corners,
+            seed.wrapping_add(17),
+        );
+    }
+    ui.painter().line_segment(
+        [
+            pos2(rect.left() + 1.0, thumb_rect.bottom()),
+            pos2(rect.right() - 1.0, thumb_rect.bottom()),
+        ],
+        Stroke::new(1.0, t.border),
+    );
+
+    let text_left = rect.left() + pad_x;
+    let text_w = (width - 2.0 * pad_x).max(1.0);
+    let mut y = thumb_rect.bottom() + pad_y;
+    let title_galley = crate::kit::text::one_line(ui, &card.title, title_font, t.form_ink, text_w);
+    ui.painter()
+        .galley(pos2(text_left, y), title_galley, t.form_ink);
+    y += title_h;
+
+    if let Some(badge_text) = &badge
+        && !card.description.trim().is_empty()
+    {
+        y += t.space_2;
+        let badge_galley =
+            crate::kit::text::one_line(ui, badge_text, sub_font.clone(), t.accent, text_w);
+        let h = badge_galley.size().y;
+        ui.painter()
+            .galley(pos2(text_left, y), badge_galley, t.accent);
+        y += h;
+    }
+    if !subtitle.is_empty() {
+        y += t.space_2;
+        let sub_galley = crate::kit::text::one_line(ui, &subtitle, sub_font, t.form_dim, text_w);
+        ui.painter()
+            .galley(pos2(text_left, y), sub_galley, t.form_dim);
+    }
+
+    let accessible = card.title.clone();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let tip = match &badge {
+        Some(b) if !card.description.trim().is_empty() => {
+            format!("{} ({b})\n{}", card.title, card.description.trim())
+        }
+        Some(b) => format!("{} ({b})", card.title),
+        None => card.title.clone(),
+    };
+    response.on_hover_text(tip)
 }
 
 fn recent_project_card(
@@ -1088,24 +1414,69 @@ mod tests {
     }
 
     #[test]
-    fn home_opens_bundled_example_as_untitled_copy() -> Fallible {
+    fn home_renders_featured_examples_and_offline_hint() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        assert!(
-            example_board_path().is_some(),
-            "bundled ESP32-S31 example should be found alongside the shipped library"
-        );
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.project_sync.set_test_signed_in_handle(None);
         ax.app.enter_home();
         ax.settle();
-        assert!(ax.find(Role::Button, "Open the ESP32-S31 example").is_ok());
-        ax.click(Role::Button, "Open the ESP32-S31 example")?;
-        ax.until("the example board loaded", |ax| {
-            ax.app.engine.project().instances.len() >= 10
-        })?;
-        assert_eq!(ax.app.stage, WorkspaceStage::Project);
+
+        // Offline / empty state shows clean helpful hint and never hardcodes bundled example.
+        assert!(ax.find(Role::Button, "Open the ESP32-S31 example").is_err());
+        assert!(ax.find(Role::Label, "FEATURED EXAMPLES").is_ok());
         assert!(
-            ax.app.files.path().is_none(),
-            "example opens as an untitled copy so saving prompts Save As"
+            ax.texts
+                .iter()
+                .any(|t| t.contains("offline") || t.contains("Hub")),
+            "offline hint should be visible when no featured examples loaded: {:?}",
+            ax.texts
+        );
+
+        // Populated featured examples from Hub render cards with title, description, and layer/part badge.
+        let sample_sha = sparksmith_assist::project_sync::SyncHash::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .ok_or("valid sample sha")?;
+        let publisher = sparksmith_assist::project_sync::SyncPublisherSlug::parse("sparksmith")
+            .ok_or("valid publisher")?;
+        let slug = sparksmith_assist::project_sync::SyncEntryName::parse("sensor-node")
+            .ok_or("valid slug")?;
+        let title = sparksmith_hub_contract::publish::Text::new("USB-C Sensor Node")
+            .ok_or("valid title")?;
+        ax.app.project_sync.featured_examples =
+            vec![sparksmith_assist::project_sync::SyncPublicProjectRow {
+                project: sparksmith_assist::project_sync::SyncProjectRef {
+                    publisher,
+                    project: slug,
+                },
+                title,
+                revision: sparksmith_hub_contract::project::RevisionInfo {
+                    sha256: sample_sha,
+                    parent: None,
+                    uploaded_at: 1_700_000_000,
+                    bytes: 1024,
+                    e2ee: None,
+                    e2ee_assets: None,
+                    eco: None,
+                    public_fab_zip_sha256: None,
+                },
+                licence: None,
+                download: true,
+                remix_count: 0,
+                updated_at: 1_700_000_000,
+                remix_of: None,
+                featured: true,
+                featured_order: Some(1),
+                description: "Compact 4-layer I2C environmental sensor board".into(),
+                layers: Some(4),
+                part_count: Some(24),
+            }];
+        ax.settle();
+        assert!(ax.find(Role::Button, "USB-C Sensor Node").is_ok());
+        assert!(
+            ax.texts.iter().any(|t| t.contains("4L · 24 parts")),
+            "featured card should show layer and part count badge: {:?}",
+            ax.texts
         );
         Ok(())
     }
@@ -1245,7 +1616,10 @@ mod tests {
     #[test]
     fn cli_file_launch_bypasses_home_and_records_recent_projects() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        let example = example_board_path().ok_or("missing bundled ESP32-S31 example")?;
+        let dir = tempfile::tempdir()?;
+        let example = dir.path().join("cli-launch-board.sparksmith");
+        let demo = sparksmith_core::Engine::demo()?;
+        sparksmith_io::write_project(&example, &demo.to_file())?;
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
         // Simulate CLI file argument launch: starts directly in Project, requests OpenPath.
         ax.app.enter_project();
@@ -1278,7 +1652,7 @@ mod tests {
         let file = sparksmith_core::format::EditorFile::from_document(unsaved_engine.document());
         sparksmith_io::recovery::RecoveryStore::new(dir.path())?.write(&file, None)?;
 
-        // 1. Discard path: recovery row renders inline on Home without a blocking modal.
+        // 1. Discard path: two-step inline confirmation before deleting recovery snapshot.
         let mut ax = Ax::in_dir(
             dir,
             file_ui::new_project()?.0,
@@ -1300,9 +1674,22 @@ mod tests {
             ax.texts
         );
         assert!(
-            ax.find(Role::Button, "Restore").is_ok() && ax.find(Role::Button, "Discard").is_ok()
+            ax.find(Role::Button, "Restore Recovered Sensor").is_ok()
+                && ax.find(Role::Button, "Discard Recovered Sensor").is_ok()
         );
-        ax.click(Role::Button, "Discard")?;
+        // Step 1: clicking Discard reveals Confirm discard + Cancel without deleting yet.
+        ax.click(Role::Button, "Discard Recovered Sensor")?;
+        ax.settle();
+        assert!(
+            !ax.app.files.recovery_summaries().is_empty(),
+            "first Discard click must ask for confirmation before deleting"
+        );
+        assert!(
+            ax.find(Role::Button, "Confirm discard Recovered Sensor")
+                .is_ok()
+        );
+        // Step 2: clicking Confirm discard deletes the recovery snapshot.
+        ax.click(Role::Button, "Confirm discard Recovered Sensor")?;
         ax.until("recovery discarded", |ax| {
             ax.app.files.recovery_summaries().is_empty()
         })?;
@@ -1322,7 +1709,7 @@ mod tests {
             !ax.app.files.recovery_summaries().is_empty()
         })?;
         ax2.settle();
-        ax2.click(Role::Button, "Restore")?;
+        ax2.click(Role::Button, "Restore Recovered Sensor")?;
         ax2.until("recovered project adopted", |ax| {
             ax.app.engine.project().name == "Recovered Sensor"
         })?;

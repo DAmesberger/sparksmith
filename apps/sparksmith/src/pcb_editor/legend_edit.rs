@@ -111,7 +111,7 @@ impl LegendDrag {
             .get(&hit.graphic)
             .copied()
             .unwrap_or_default();
-        let start_board = frame.board_position(stored.offset);
+        let start_board = frame.board_position(stored.offset.to_mm_f64());
         Some(Self {
             instance: hit.instance,
             graphic: hit.graphic,
@@ -158,13 +158,13 @@ impl LegendDrag {
     /// if the designator stayed where it started.
     pub(super) fn finish(self) -> Option<Operation> {
         let offset = self.frame.clamped_offset_for_board(self.current_board);
-        if (offset[0] - self.stored.offset[0]).abs() < 1e-6
-            && (offset[1] - self.stored.offset[1]).abs() < 1e-6
-        {
+        let stored_mm = self.stored.offset.to_mm_f64();
+        if (offset[0] - stored_mm[0]).abs() < 1e-6 && (offset[1] - stored_mm[1]).abs() < 1e-6 {
             return None;
         }
+        let offset_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(offset).ok()?;
         let next = TextPlacement {
-            offset,
+            offset: offset_nm,
             ..self.stored
         };
         let placement = (next != TextPlacement::default()).then_some(next);
@@ -276,7 +276,7 @@ impl PcbEditor {
             return;
         };
         let color = Tokens::get().body_selected.gamma_multiply(0.75);
-        let from = view.screen(placement.position);
+        let from = view.screen(placement.position_mm());
         let to = view.screen(drag.target_board());
         painter.line_segment([from, to], Stroke::new(1.0, color));
         painter.circle_filled(to, 2.5, color);
@@ -565,11 +565,14 @@ mod tests {
                 let placement = engine.project().placement_of(id).cloned().ok_or("placed")?;
                 engine.apply(
                     engine.revision(),
-                    Operation::Layout(LayoutCommand::Move {
-                        instance: id,
-                        position: placement.position,
-                        rotation_deg: rot,
-                        layer,
+                    Operation::Layout(LayoutCommand::MoveParts {
+                        moves: vec![sparksmith_core::layout::arrange::PartMove {
+                            instance: id,
+                            position: placement.position_mm(),
+                            rotation_deg: rot,
+                            layer,
+                        }],
+                        copper: None,
                     }),
                 )?;
                 let frame = DesignatorFrame::of(engine.project(), id).ok_or("frame")?;
@@ -703,10 +706,10 @@ mod tests {
         let part_pos_before = engine
             .project()
             .placement_of(id)
-            .map(|p| p.position)
+            .map(|p| p.position_mm())
             .ok_or("placed")?;
         let frame = DesignatorFrame::of(engine.project(), id).ok_or("frame")?;
-        let board_size = engine.project().board_size;
+        let board_size = engine.project().board_size.to_mm_f64();
         // Place the designator outside the left board edge so preflight warns.
         let off_board = [-2.5, board_size[1] * 0.5];
         engine.apply(
@@ -715,7 +718,9 @@ mod tests {
                 instance: id,
                 graphic: Some(gid),
                 placement: Some(TextPlacement {
-                    offset: frame.offset_for_board(off_board),
+                    offset: sparksmith_core::units::PointNm::from_mm_f64_rounded(
+                        frame.offset_for_board(off_board),
+                    )?,
                     turn: Rotation::R0,
                     hidden: false,
                 }),
@@ -724,8 +729,11 @@ mod tests {
         // Lock the component itself to prove designator dragging still works.
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: id,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    parts: vec![id],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -758,7 +766,7 @@ mod tests {
         assert_eq!(engine.revision(), rev + 1, "one undo step");
         // The component body itself stayed locked in place.
         assert_eq!(
-            engine.project().placement_of(id).map(|p| p.position),
+            engine.project().placement_of(id).map(|p| p.position_mm()),
             Some(part_pos_before)
         );
         // The designator moved onto the board near the drop target.
@@ -776,8 +784,11 @@ mod tests {
         // Unlocking and dragging a part by its body still moves the part body.
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: id,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: sparksmith_core::layout::several::Objects {
+                    parts: vec![id],
+                    ..Default::default()
+                },
                 locked: false,
             }),
         )?;
@@ -790,7 +801,11 @@ mod tests {
             view.screen([part_pos_before[0] + 4.0, part_pos_before[1] + 2.0]),
         );
         assert!(
-            matches!(body_op, Some(Operation::Layout(LayoutCommand::Move { instance, .. })) if instance == id),
+            matches!(
+                body_op,
+                Some(Operation::Layout(LayoutCommand::MoveParts { ref moves, .. }))
+                    if moves.len() == 1 && moves[0].instance == id
+            ),
             "normal body drag still moves component: {body_op:?}"
         );
         Ok(())

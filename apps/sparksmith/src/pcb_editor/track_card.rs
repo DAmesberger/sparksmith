@@ -73,6 +73,7 @@ impl PcbEditor {
                         id: track.id,
                         width: None,
                         layer: Some(layer),
+                        teardrop: None,
                     },
                     Some(Field::TrackLayer),
                 ));
@@ -100,13 +101,16 @@ impl PcbEditor {
                     kit::number_text(round(p[1]))
                 )
             };
-            kit::value_row(ui, "Start", &at(track.start));
-            kit::value_row(ui, "End", &at(track.end));
+            kit::value_row(ui, "Start", &at(track.start_mm()));
+            kit::value_row(ui, "End", &at(track.end_mm()));
             let mut lock = locked;
             if kit::check_row(ui, "Locked", &mut lock) {
                 action = Some((
-                    LayoutCommand::SetTrackLock {
-                        id: track.id,
+                    LayoutCommand::LockObjects {
+                        objects: sparksmith_core::layout::several::Objects {
+                            tracks: vec![track.id],
+                            ..Default::default()
+                        },
                         locked: lock,
                     },
                     None,
@@ -114,13 +118,13 @@ impl PcbEditor {
             }
         });
         if escape && !focused && self.editing == Some(Field::TrackWidth) {
-            self.track_width = track.width;
+            self.track_width = track.width_mm();
         }
         let staged = [self.track_width, 0.0];
         if action.is_none()
             && !locked
             && !focused
-            && self.track_width != track.width
+            && self.track_width != track.width_mm()
             && self.sent.get(&Field::TrackWidth) != Some(&staged)
         {
             self.sent.insert(Field::TrackWidth, staged);
@@ -130,6 +134,7 @@ impl PcbEditor {
                     id: track.id,
                     width: Some(self.track_width),
                     layer: None,
+                    teardrop: None,
                 },
                 Some(Field::TrackWidth),
             ));
@@ -201,7 +206,7 @@ fn pad_name(project: &Project, instance: Id, number: &str) -> String {
 }
 
 fn length(track: &Track) -> f64 {
-    sparksmith_core::geometry::distance(track.start, track.end)
+    sparksmith_core::geometry::distance(track.start_mm(), track.end_mm())
 }
 
 /// To a hundredth of a millimetre, as shown.
@@ -215,7 +220,10 @@ pub(super) fn track_footer(ui: &mut Ui, track: &Track) -> Option<Operation> {
     let clicked = ui_kit::button(ui, "Delete track", Button::Enabled(enabled))
         .on_disabled_hover_text(LOCKED)
         .clicked();
-    (clicked && enabled).then_some(Operation::Layout(LayoutCommand::DeleteTrack {
-        id: track.id,
+    (clicked && enabled).then_some(Operation::Layout(LayoutCommand::DeleteObjects {
+        objects: sparksmith_core::layout::several::Objects {
+            tracks: vec![track.id],
+            ..Default::default()
+        },
     }))
 }

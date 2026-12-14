@@ -37,16 +37,17 @@ fn a_via_s_fill_is_offered_placed_and_named() -> TestResult {
     use sparksmith_core::rules::RulesCommand;
     let mut engine = Engine::demo()?;
     let net = engine.project().nets.first().ok_or("a net")?.id;
-    let at = [3.0, 3.0];
+    let at = sparksmith_core::units::PointNm::from_mm_f64_rounded([3.0, 3.0])?;
     let via = |fill| Via {
         id: 1,
         net,
         position: at,
-        drill: 0.15,
-        diameter: 0.25,
+        drill_nm: sparksmith_core::units::Nm::const_new(150_000),
+        diameter_nm: sparksmith_core::units::Nm::const_new(250_000),
         span: sparksmith_core::ViaSpan::Through,
-        tented: true,
+        tenting: sparksmith_core::model::ViaTenting::Both,
         fill,
+        backdrill: None,
         locked: false,
     };
     let name = engine.project().net_name(net).to_owned();
@@ -89,7 +90,7 @@ pub(super) fn screen(editor: &PcbEditor, engine: &Engine, p: Point) -> Pos2 {
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
     board_view(
         rect,
-        engine.project().board_size,
+        engine.project().board_size.to_mm_f64(),
         editor.zoom,
         editor.pan,
         editor.from_bottom,
@@ -166,7 +167,16 @@ fn the_showcase_draws_vias_and_inner_tracks_under_their_toggles() -> TestResult 
     let project = engine.project();
     let vias = project.vias.len();
     assert!(vias >= 4, "the showcase has via examples");
-    assert!(project.vias.iter().any(|v| v.tented) && project.vias.iter().any(|v| !v.tented));
+    assert!(
+        project
+            .vias
+            .iter()
+            .any(|v| v.tenting != sparksmith_core::model::ViaTenting::None)
+            && project
+                .vias
+                .iter()
+                .any(|v| v.tenting == sparksmith_core::model::ViaTenting::None)
+    );
     let drill = BoardInk::get().drill;
     assert_eq!(circles(&output, drill), vias, "every via's drill");
     let layers = [
@@ -331,7 +341,9 @@ fn the_via_tool_places_vias_that_pick_and_locate() -> TestResult {
     assert!(matches!(
         &operation,
         Operation::Layout(LayoutCommand::AddVia { via })
-            if via.net == net && via.position == place && via.tented
+            if via.net == net
+                && via.position == place
+                && via.tenting == sparksmith_core::model::ViaTenting::Both
     ));
     engine.apply(engine.revision(), operation)?;
     let via = engine.project().vias.first().cloned().ok_or("via")?;

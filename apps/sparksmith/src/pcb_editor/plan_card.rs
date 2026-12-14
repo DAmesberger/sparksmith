@@ -799,8 +799,11 @@ fn summarize_intent(
             None => format!("Near {}", inst_name(*target_instance)),
         },
         PI::Side { side, .. } => format!("Side: {side:?}"),
-        PI::Orientation { angle, .. } => {
-            format!("Rotate {:.0}°", f64::from(angle.millidegrees()) / 1000.0)
+        PI::Orientation { angle_mdeg, .. } => {
+            format!(
+                "Rotate {:.0}°",
+                f64::from(angle_mdeg.millidegrees()) / 1000.0
+            )
         }
         PI::Block { block, .. } => {
             let name = project
@@ -950,12 +953,10 @@ impl PcbEditor {
         }
         if min[0].is_finite() && min[1].is_finite() {
             let pad = 6.0;
+            let [bw, bh] = project.board_size_mm();
             self.frame_request = Some([
                 [(min[0] - pad).max(0.0), (min[1] - pad).max(0.0)],
-                [
-                    (max[0] + pad).min(project.board_size[0]),
-                    (max[1] + pad).min(project.board_size[1]),
-                ],
+                [(max[0] + pad).min(bw), (max[1] + pad).min(bh)],
             ]);
         }
     }
@@ -1286,7 +1287,7 @@ impl PcbEditor {
                 self.floorplan.drag = Some(FloorplanDrag::RoughPart {
                     instance,
                     side: rp.side,
-                    rotation: rp.rotation,
+                    rotation: rp.rotation_mdeg,
                     grab_mm: at,
                     orig_pos: rp.position,
                     current_mm: rp.position.to_mm_f64(),
@@ -1452,7 +1453,7 @@ impl PcbEditor {
                         instance: *instance,
                         side: *side,
                         position: target_nm,
-                        rotation: *rotation,
+                        rotation_mdeg: *rotation,
                     }],
                 };
                 let mut candidate = project.clone();
@@ -1544,7 +1545,7 @@ impl PcbEditor {
                             instance,
                             side,
                             position: last_valid_pos,
-                            rotation,
+                            rotation_mdeg: rotation,
                         }],
                     }))
                 }

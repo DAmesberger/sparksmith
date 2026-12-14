@@ -174,13 +174,17 @@ enum Found {
 fn screen_distance(view: &BoardView, g: &FeatureGeometry, p: Pos2) -> f32 {
     match *g {
         FeatureGeometry::Point { at } | FeatureGeometry::Circle { center: at, .. } => {
-            view.screen(at).distance(p)
+            view.screen(at.to_mm_f64()).distance(p)
         }
-        FeatureGeometry::Line { a, b } => seg_dist(p, view.screen(a), view.screen(b)),
-        FeatureGeometry::Arc { a, b, bulge } => super::draw::arc_points(a, b, bulge)
-            .windows(2)
-            .map(|w| seg_dist(p, view.screen(w[0]), view.screen(w[1])))
-            .fold(f32::INFINITY, f32::min),
+        FeatureGeometry::Line { a, b } => {
+            seg_dist(p, view.screen(a.to_mm_f64()), view.screen(b.to_mm_f64()))
+        }
+        FeatureGeometry::Arc { start, arc } => {
+            super::draw::arc_points(start.to_mm_f64(), arc.end.to_mm_f64(), arc.to_bulge(start))
+                .windows(2)
+                .map(|w| seg_dist(p, view.screen(w[0]), view.screen(w[1])))
+                .fold(f32::INFINITY, f32::min)
+        }
     }
 }
 
@@ -189,6 +193,8 @@ fn direction(g: &FeatureGeometry) -> Option<[f64; 2]> {
     let FeatureGeometry::Line { a, b } = *g else {
         return None;
     };
+    let a = a.to_mm_f64();
+    let b = b.to_mm_f64();
     let d = [b[0] - a[0], b[1] - a[1]];
     let len = d[0].hypot(d[1]);
     (len > 1e-9).then(|| [d[0] / len, d[1] / len])
@@ -345,7 +351,7 @@ impl PcbEditor {
                 target: ConstraintTarget::Placement(pl.instance),
             };
             (
-                view.screen(at).distance(p),
+                view.screen(at.to_mm_f64()).distance(p),
                 Found::Feature(feature, FeatureGeometry::Point { at }),
             )
         });
@@ -356,22 +362,26 @@ impl PcbEditor {
         // (QA BUG-S3-10).
         let at = view.world(p);
         let mm = f64::from(reach / view.view.scale.max(1e-6));
-        if let Some((point, centre)) = view::board_hole_at(project, at, mm) {
+        if let Some((point, centre)) = view::board_hole_at(project, at, mm)
+            && let Ok(centre_nm) = sparksmith_core::units::PointNm::from_mm_f64_rounded(centre)
+        {
             return Some(Found::Board(
                 SketchRef::Point(point),
-                FeatureGeometry::Point { at: centre },
+                FeatureGeometry::Point { at: centre_nm },
             ));
         }
         // The pad the pointer is in, and at its centre: a point, offered
         // before the faces there.
         let layers = self.seen();
-        let pad = self.pick_pad(at, |pad| layers.pad(pad)).map(|pad| {
+        let pad = self.pick_pad(at, |pad| layers.pad(pad)).and_then(|pad| {
             let feature = FeatureRef::Pad {
                 placement: pad.instance,
                 pad: pad.pad.id,
                 at: PadPoint::Centre,
             };
-            (feature, FeatureGeometry::Point { at: pad.center() })
+            let center_nm =
+                sparksmith_core::units::PointNm::from_mm_f64_rounded(pad.center()).ok()?;
+            Some((feature, FeatureGeometry::Point { at: center_nm }))
         });
         let centred = pad
             .clone()
@@ -607,7 +617,7 @@ impl PcbEditor {
         for &part in &parts {
             self.visit_board_faces(project, part, |_, board| match board {
                 FeatureGeometry::Point { at } => {
-                    painter.circle_stroke(view.screen(at), 2.5, ink);
+                    painter.circle_stroke(view.screen(at.to_mm_f64()), 2.5, ink);
                 }
                 ref g => trace_reference(painter, view, g, 0.0, ink),
             });
