@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/component",
-  "kind": "panel",
-  "title": "Component editor",
-  "summary": "Author a component draft and check its symbol, footprint, mapping and body before publication.",
-  "since": "0.1.0",
   "covers": {
     "entry/component.check_drafts": "5e6b8a03d7e6acfa"
   },
+  "id": "panel/component",
   "keywords": [
     "component authoring",
     "terminals",
@@ -16,11 +12,15 @@
     "draft",
     "publish"
   ],
+  "kind": "panel",
   "related": [
     "guide/libraries",
     "panel/libraries",
     "workflow/part-design"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Author a component draft and check its symbol, footprint, mapping and body before publication.",
+  "title": "Component editor"
 }
 ---
 

@@ -146,6 +146,79 @@
     }
   },
   {
+    "id": "setting/interface",
+    "title": "Interface",
+    "summary": "Interface preferences (Settings › Interface): theme and linked-design auto-reload.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "additionalProperties": false,
+        "description": "Interface preferences (Settings › Interface): theme and linked-design auto-reload.",
+        "properties": {
+          "auto_reload_linked_design": {
+            "default": true,
+            "description": "Watch linked `.solidcraft` files on disk and reload geometry changes automatically.",
+            "type": "boolean"
+          },
+          "theme": {
+            "default": "system",
+            "description": "In-app UI theme preference (`system`, `light`, or `dark`).",
+            "enum": [
+              "system",
+              "light",
+              "dark"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/interface.auto_reload_linked_design",
+    "title": "Auto reload linked design",
+    "summary": "Watch linked `.solidcraft` files on disk and reload geometry changes automatically.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": true,
+        "description": "Watch linked `.solidcraft` files on disk and reload geometry changes automatically.",
+        "type": "boolean"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/interface.theme",
+    "title": "Theme",
+    "summary": "In-app UI theme preference (`system`, `light`, or `dark`).",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": "system",
+        "description": "In-app UI theme preference (`system`, `light`, or `dark`).",
+        "enum": [
+          "system",
+          "light",
+          "dark"
+        ],
+        "type": "string"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
     "id": "setting/keyboard",
     "title": "Keyboard",
     "summary": "The user's keymap and the key-reveal overlays.",
@@ -1333,6 +1406,69 @@
       "schema": {
         "default": "",
         "description": "The version the person skipped.",
+        "type": "string"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/viewport_3d",
+    "title": "Viewport 3d",
+    "summary": "3D studio viewport display preferences (Settings › Interface, 3D toolbar).",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "additionalProperties": false,
+        "description": "3D studio viewport display preferences (Settings › Interface, 3D toolbar).",
+        "properties": {
+          "backdrop": {
+            "default": "studio_light",
+            "description": "Backdrop slug (`dark_cad`, `studio_light`, `studio_dark`).",
+            "type": "string"
+          },
+          "studio_preset": {
+            "default": "macro_tent",
+            "description": "Studio IBL lighting preset slug (`macro_tent`, `contrast`, `product`, `soft`).",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/viewport_3d.backdrop",
+    "title": "Backdrop",
+    "summary": "Backdrop slug (`dark_cad`, `studio_light`, `studio_dark`).",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": "studio_light",
+        "description": "Backdrop slug (`dark_cad`, `studio_light`, `studio_dark`).",
+        "type": "string"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/viewport_3d.studio_preset",
+    "title": "Studio preset",
+    "summary": "Studio IBL lighting preset slug (`macro_tent`, `contrast`, `product`, `soft`).",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": "macro_tent",
+        "description": "Studio IBL lighting preset slug (`macro_tent`, `contrast`, `product`, `soft`).",
         "type": "string"
       },
       "unit": null,

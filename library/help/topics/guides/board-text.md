@@ -1,9 +1,9 @@
 ---
 {
   "covers": {
-    "entry/layout.text_add": "7c971b45d206bbe6",
+    "entry/layout.text_add": "4d9a77f4eb59bc4b",
     "entry/layout.text_delete": "244adef7c3868093",
-    "entry/layout.text_edit": "8412c745919504d0"
+    "entry/layout.text_edit": "798a5d0234960a5d"
   },
   "id": "guide/board-text",
   "keywords": [

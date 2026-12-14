@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/fabrication.preflight": "c7d6bff2d7a01ce2",
+    "entry/fabrication.preflight": "637ca41fa533dccc",
     "entry/project.export_fabrication": "affc62fb58c374f8"
   },
   "id": "guide/fab-output",

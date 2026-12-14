@@ -282,6 +282,10 @@ struct DriverState {
     vision: bool,
     label: String,
     revision: Option<u64>,
+    #[serde(default)]
+    working_pinouts: Value,
+    #[serde(default)]
+    project_sha256: Option<String>,
     queue: VecDeque<Request>,
     shown_items: BTreeMap<u32, ShownItemSnapshot>,
     shown_decisions: BTreeMap<u32, ShownDecisionSnapshot>,
@@ -303,6 +307,14 @@ pub struct ExternalDriver {
     projects: Vec<(String, PathBuf)>,
     turn: Option<String>,
     written_rows: usize,
+    /// Signed offset translating the live reopened `Engine::revision()` back to
+    /// the monotonically consistent logical revision seen by the WASM plugin
+    /// across CLI `workflow submit` restarts (handles both `saved > live` and
+    /// `saved < live`, e.g. `0` on a brand-new project reopened at `1`).
+    revision_offset: i64,
+    /// True when the on-disk `.sparksmith` file changed externally between CLI
+    /// `submit` calls so the next delivered event emits `Event::Changed`.
+    external_change_pending: bool,
 }
 
 /// Metadata persisted in `driver.json`, readable without loading the WASM bundle.
@@ -423,6 +435,8 @@ impl ExternalDriver {
             vision: config.vision,
             label: initial_label,
             revision,
+            working_pinouts: Value::Null,
+            project_sha256: None,
             queue: VecDeque::new(),
             shown_items: BTreeMap::new(),
             shown_decisions: BTreeMap::new(),
@@ -445,6 +459,8 @@ impl ExternalDriver {
             projects,
             turn: None,
             written_rows: 0,
+            revision_offset: 0,
+            external_change_pending: false,
         };
         driver.attach_session_resources(desk);
 
@@ -469,8 +485,19 @@ impl ExternalDriver {
             Err(why) => driver.fail(why),
         }
         driver.close_turn(desk, &narrowed);
+        driver.snapshot_working_pinouts(desk);
         driver.persist()?;
         Ok(driver)
+    }
+
+    /// Record the SHA-256 of the project file just saved to `path` so a later
+    /// [`Self::open`] can tell normal CLI reopen apart from an external edit.
+    pub fn record_saved_project(&mut self, path: &Path) -> Result<(), String> {
+        self.state.project_sha256 = sha256_path(path);
+        if let Some(dir) = &self.run_dir {
+            write_atomic_json(&dir.join(DRIVER_FILE), &self.state)?;
+        }
+        Ok(())
     }
 
     /// Reload a persisted run from `run_dir` against `bundle`, ready for `submit` or `status`.
@@ -520,6 +547,26 @@ impl ExternalDriver {
         let renderer = attached.pages.as_ref().map(PageStore::renderer);
         let pages = attached.pages;
 
+        let live_engine_rev = desk::with(desk, |session| session.engine().revision());
+        let external_change_pending = match (&state.project_path, &state.project_sha256) {
+            (Some(path), Some(saved_hash)) => {
+                sha256_path(Path::new(path)).as_deref() != Some(saved_hash.as_str())
+            }
+            _ => false,
+        };
+        let revision_offset = match (state.revision, live_engine_rev) {
+            (Some(saved_rev), Some(engine_rev)) => {
+                let target_rev = if external_change_pending {
+                    saved_rev.saturating_add(1)
+                } else {
+                    saved_rev
+                };
+                (target_rev as i128 - engine_rev as i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+            }
+            _ => 0,
+        };
+
         let driver = Self {
             bundle,
             run,
@@ -531,8 +578,11 @@ impl ExternalDriver {
             projects,
             turn: None,
             written_rows: 0,
+            revision_offset,
+            external_change_pending,
         };
         driver.attach_session_resources(desk);
+        driver.restore_working_pinouts(desk)?;
         Ok(driver)
     }
 
@@ -668,6 +718,7 @@ impl ExternalDriver {
             self.advance_with_module(&module, desk, &narrowed);
         }
         self.close_turn(desk, &narrowed);
+        self.snapshot_working_pinouts(desk);
         self.persist()?;
         Ok(&self.state.outcome)
     }
@@ -934,6 +985,28 @@ impl ExternalDriver {
         Ok(())
     }
 
+    fn logical_revision(&self, engine_rev: u64) -> u64 {
+        engine_rev.saturating_add_signed(self.revision_offset)
+    }
+
+    fn snapshot_working_pinouts(&mut self, desk: &mut dyn Desk) {
+        if let Some(pinouts) = desk::with(desk, |session| session.export_working_pinouts()) {
+            self.state.working_pinouts = pinouts;
+        }
+    }
+
+    fn restore_working_pinouts(&self, desk: &mut dyn Desk) -> Result<(), String> {
+        if self.state.working_pinouts.is_null() {
+            return Ok(());
+        }
+        let pinouts = self.state.working_pinouts.clone();
+        match desk::with(desk, move |session| session.import_working_pinouts(pinouts)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(why)) => Err(why.to_string()),
+            None => Ok(()),
+        }
+    }
+
     fn deliver_event(
         &mut self,
         module: &sparksmith_generators::Loaded<'_>,
@@ -941,31 +1014,37 @@ impl ExternalDriver {
         event: Event,
     ) -> Result<(), String> {
         if !matches!(event, Event::Start { .. } | Event::Cancel)
-            && let (Some(known), Some(now)) = (
+            && let (Some(known), Some(engine_now)) = (
                 self.state.revision,
                 desk::with(desk, |session| session.engine().revision()),
             )
-            && known != now
         {
-            self.state.revision = Some(now);
-            let (touched, more) =
-                match desk::with(desk, move |session| session.touched_since(known)).flatten() {
-                    Some(mut touched) => {
-                        let more = touched.len() > limits::LIST;
-                        touched.truncate(limits::LIST);
-                        touched.retain(|name| name.len() <= limits::NAME_BYTES);
-                        (touched, more)
+            let now = self.logical_revision(engine_now);
+            let externally_changed = std::mem::take(&mut self.external_change_pending);
+            if known != now || externally_changed {
+                self.state.revision = Some(now);
+                let (touched, more) = if externally_changed || self.revision_offset != 0 {
+                    (Vec::new(), true)
+                } else {
+                    match desk::with(desk, move |session| session.touched_since(known)).flatten() {
+                        Some(mut touched) => {
+                            let more = touched.len() > limits::LIST;
+                            touched.truncate(limits::LIST);
+                            touched.retain(|name| name.len() <= limits::NAME_BYTES);
+                            (touched, more)
+                        }
+                        None => (Vec::new(), true),
                     }
-                    None => (Vec::new(), true),
                 };
-            self.step_module(
-                module,
-                Event::Changed {
-                    revision: now,
-                    touched,
-                    more,
-                },
-            )?;
+                self.step_module(
+                    module,
+                    Event::Changed {
+                        revision: now,
+                        touched,
+                        more,
+                    },
+                )?;
+            }
         }
         self.step_module(module, event)
     }
@@ -1079,11 +1158,25 @@ impl ExternalDriver {
                         let call_result = match view::parse(&params, limits::TEXT_BYTES)
                             .and_then(|parsed| self.run.blobs.resolve(&parsed, &ledger))
                         {
-                            Ok(resolved) => self.open_turn(desk, grant).and_then(|()| {
+                            Ok(mut resolved) => self.open_turn(desk, grant).and_then(|()| {
                                 if entry == documents::DOCUMENT_PAGE
                                     && let Some(renderer) = &self.renderer
                                 {
                                     renderer.prepare(&resolved);
+                                }
+                                // Translate a plugin's logical `expected_revision` back to the
+                                // live reopened `Engine::revision()` so `desk.call` does not
+                                // collide with a duplicate/mismatched `expected_revision`.
+                                if let (Some(map), Some(engine_rev)) = (
+                                    resolved.as_object_mut(),
+                                    desk::with(desk, |session| session.engine().revision()),
+                                ) && let Some(req_rev) =
+                                    map.get("expected_revision").and_then(Value::as_u64)
+                                {
+                                    let logical_now = self.logical_revision(engine_rev);
+                                    if req_rev == logical_now {
+                                        map.remove("expected_revision");
+                                    }
                                 }
                                 let raw = if dry_run {
                                     desk.rehearse(grant, self.turn.as_deref(), &entry, resolved)
@@ -1094,7 +1187,8 @@ impl ExternalDriver {
                             }),
                             Err(why) => Err(refused("malformed_request", why)),
                         };
-                        let revision = desk::with(desk, |session| session.engine().revision());
+                        let revision = desk::with(desk, |session| session.engine().revision())
+                            .map(|r| self.logical_revision(r));
                         let event = match self.reply_event(id, &want, call_result, revision) {
                             Ok(event) => event,
                             Err(why) => {
@@ -2017,4 +2111,11 @@ impl WorkflowDriver for SessionWorkflowDriver {
         })?;
         Ok(serde_json::to_value(driver.outcome())?)
     }
+}
+
+fn sha256_path(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }

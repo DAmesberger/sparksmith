@@ -1,8 +1,8 @@
 ---
 {
   "covers": {
-    "entry/layout.autoroute": "0d13c43a2c49d8a3",
-    "entry/layout.unroute": "ae5936a2a28ab0ad"
+    "entry/layout.autoroute": "9d0d831c1f3cfd3c",
+    "entry/layout.unroute": "fb5ee8923039ebfb"
   },
   "id": "guide/autorouter",
   "keywords": [

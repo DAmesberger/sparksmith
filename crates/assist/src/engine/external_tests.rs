@@ -766,3 +766,169 @@ fn session_workflow_driver_drives_through_front_door_entries() -> Fallible {
     assert_eq!(submitted["result"]["result"]["action"], "apply");
     Ok(())
 }
+
+/// Regression test for Partmaker's CLI reopen bug: saving the `.sparksmith`
+/// project to disk, dropping `Session` and `ExternalDriver`, and reopening a
+/// fresh `Session` (where `Engine::revision()` resets to 1) between every
+/// answer must preserve working pinouts (`pin_1` + preview) and translate
+/// `expected_revision` cleanly so `assist.pinout_apply` succeeds with zero
+/// bogus `Event::Changed` events.
+#[test]
+fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout() -> Fallible {
+    let shipped = sparksmith_io::shipped::ShippedLibrary::at(&repo_root().join("library"))?;
+    let part_design_dir = repo_root().join("library/assist/workflows/part-design");
+    let load_bundle = || -> Fallible<Bundle> {
+        let loaded = workflow::load::load_folder(&part_design_dir, workflow::Source::Shipped)?;
+        Ok(Bundle::load(loaded, None)?)
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pdf_path = dir.path().join("exr6.pdf");
+    std::fs::write(
+        &pdf_path,
+        crate::fixtures::text_pdf(&[
+            "EXR-6 PIN TABLE\nPIN NAME TYPE\n1 IN P\n2 GND P\n3 EN I\n4 NC -\n5 OUT O\n6 FB I/O",
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.4 MM BODY 2.9 MM BY 1.6 MM",
+            "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+        ]),
+    )?;
+    let project_path = dir.path().join("part.sparksmith");
+    let run_dir = dir.path().join("run");
+    let grant = Grant::new(Mode::AllowAll, vec![dir.path().to_path_buf()]);
+
+    let open_fresh_session = |path: &Path| -> Fallible<Session> {
+        let context = sparksmith_io::standards::context(&shipped)?;
+        let mut session = if path.exists() {
+            let (file, _) = sparksmith_io::persistence::open_project(path)?;
+            Session::fixture(sparksmith_core::Engine::from_file(file)?)
+        } else {
+            Session::fixture(sparksmith_io::new_project::engine(&context)?)
+        };
+        session.set_shipped(shipped.clone());
+        Ok(session)
+    };
+    let save_session = |session: &Session, path: &Path| -> Fallible {
+        sparksmith_io::persistence::save_project(path, &session.engine().to_file(), None)?;
+        Ok(())
+    };
+
+    let mut inputs = Map::new();
+    inputs.insert("part".into(), json!("Exemplar EXR-6DBVR"));
+    inputs.insert(
+        "datasheets".into(),
+        json!([pdf_path.to_string_lossy().into_owned()]),
+    );
+
+    let mut outcome = {
+        let mut session = open_fresh_session(&project_path)?;
+        let mut start = ExternalStart::new(load_bundle()?, inputs);
+        start.project_path = Some(project_path.clone());
+        start.run_dir = Some(run_dir.clone());
+        start.accept_recommended = true;
+        let mut driver = ExternalDriver::start(start, &mut session, &grant)?;
+        save_session(&session, &project_path)?;
+        driver.record_saved_project(&project_path)?;
+        driver.outcome().clone()
+    };
+
+    // Drive through every yield, explicitly reopening a fresh Session + Driver
+    // from disk before EVERY submit (mirroring separate CLI `workflow submit` runs).
+    for _ in 0..20 {
+        let submit = match &outcome {
+            StepOutcome::Done { .. } | StepOutcome::Failed { .. } => break,
+            StepOutcome::NeedsModel {
+                prompt_name,
+                samples,
+                ..
+            } => {
+                let answer = match prompt_name.as_str() {
+                    "find-pages" => {
+                        json!({"document": "exr6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3})
+                    }
+                    "package" => json!({"code": "SOT-23-6", "pitch": "0.95mm", "terminals": 6}),
+                    "package-values" => json!({"params": {}, "stated": {"count": 6, "pitch": {"value": "0.95"}}}),
+                    "pin-table" => json!({
+                        "peripherals": [],
+                        "pins": [
+                            {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+                            {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                            {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+                            {"number": "4", "name": "NC", "type": "-", "functions": []},
+                            {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+                            {"number": "6", "name": "FB", "type": "I/O", "functions": [{"label": "FB", "direction": "bidirectional"}]}
+                        ]
+                    }),
+                    "pin-vote" => json!({
+                        "pins": [
+                            {"number": "6", "name": "FB", "type": "I/O", "functions": [{"label": "FB", "direction": "bidirectional"}]}
+                        ]
+                    }),
+                    _ => {
+                        // Stop skipping once pins are applied: explicit refusal finishes remaining optional stages cleanly.
+                        SubmitAnswer {
+                            refusal: Some(Refusal {
+                                code: "agent.skip".into(),
+                                message: "optional stage skipped in reopen test".into(),
+                            }),
+                            ..SubmitAnswer::default()
+                        };
+                        json!(null)
+                    }
+                };
+                if answer.is_null() {
+                    SubmitAnswer {
+                        refusal: Some(Refusal {
+                            code: "agent.skip".into(),
+                            message: "optional stage skipped in reopen test".into(),
+                        }),
+                        ..SubmitAnswer::default()
+                    }
+                } else if *samples > 1 {
+                    SubmitAnswer {
+                        answer: Some(answer),
+                        broadcast: true,
+                        ..SubmitAnswer::default()
+                    }
+                } else {
+                    SubmitAnswer {
+                        answer: Some(answer),
+                        ..SubmitAnswer::default()
+                    }
+                }
+            }
+            StepOutcome::NeedsDecision { .. } | StepOutcome::NeedsItem { .. } => SubmitAnswer {
+                accept_recommended: true,
+                ..SubmitAnswer::default()
+            },
+        };
+
+        // Reopen project in a brand-new Session (engine rev resets to 0/1) and reload Driver!
+        let mut session = open_fresh_session(&project_path)?;
+        let mut driver = ExternalDriver::open(
+            load_bundle()?,
+            &run_dir,
+            PluginLimits::default(),
+            &mut session,
+        )?;
+        outcome = driver.submit(submit, &mut session, &grant)?.clone();
+        save_session(&session, &project_path)?;
+        driver.record_saved_project(&project_path)?;
+    }
+
+    let record = std::fs::read_to_string(run_dir.join(RECORD_FILE))?;
+    assert!(
+        !record.contains("expected_revision is given twice"),
+        "expected_revision collision recurred:\n{record}"
+    );
+    assert!(
+        !record.contains(r#""changed":"#),
+        "bogus Event::Changed fired across normal reopen:\n{record}"
+    );
+    match outcome {
+        StepOutcome::Done { result, .. } => {
+            assert_eq!(result["pins"], "applied", "pins not applied: {result}\n{record}");
+        }
+        other => return Err(format!("expected Done, got {other:?}\n{record}").into()),
+    }
+    Ok(())
+}

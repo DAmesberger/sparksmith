@@ -1880,7 +1880,7 @@ pub enum RulesCommand {
     /// value is kept: it pins the value across profile switches. An
     /// override of a formula's rule replaces the formula; formulas that
     /// name the rule follow the override. Example:
-    /// `{"key":{"rule":"clearance","a":"track","b":"via"},"value":{"kind":"length","value":0.15}}`.
+    /// `{"key":{"rule":"clearance","a":"track","b":"via"},"value":{"kind":"length","value":150000}}`.
     #[serde(rename = "rules.set_override")]
     SetOverride { key: RuleKey, value: RuleValue },
     /// Drop the project override of one rule (back to the profile value).

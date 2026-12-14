@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/kicad.build": "2fd3b2193e73d8da",
+    "entry/kicad.build": "ac0ad3e951b9cefe",
     "entry/kicad.read": "30c1ffa43d51c1c1"
   },
   "id": "guide/kicad-import",

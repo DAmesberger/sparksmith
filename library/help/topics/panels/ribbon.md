@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/ribbon",
-  "kind": "panel",
-  "title": "Ribbon",
-  "summary": "Choose tools and commands for the active workspace.",
-  "since": "0.1.0",
   "covers": {
     "term/command-palette": "45ec7aa808cff26cf3268e8ed3ad2a7c11e189ad23c26bfa1bcead986b967cc0"
   },
+  "id": "panel/ribbon",
   "keywords": [
     "toolbar",
     "tools",
@@ -15,11 +11,15 @@
     "button help",
     "hover"
   ],
+  "kind": "panel",
   "related": [
     "panel/properties",
     "panel/palette",
     "panel/keyboard-shortcuts"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Choose tools and commands for the active workspace.",
+  "title": "Ribbon"
 }
 ---
 

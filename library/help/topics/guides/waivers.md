@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/fabrication.waive": "ece1ad06b6f29ca1"
+    "entry/fabrication.waive": "1b8adb63170876f2"
   },
   "id": "guide/waivers",
   "keywords": [

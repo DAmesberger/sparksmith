@@ -177,6 +177,21 @@ fn run() -> Result<()> {
         call.extend(rest.iter().map(String::as_str));
         return cargo(&call);
     }
+    if let Some((command, rest)) = args.split_first()
+        && command == "plugin-bench"
+    {
+        let mut call = vec![
+            "run",
+            "--locked",
+            "--profile",
+            "ci",
+            "-p",
+            "sparksmith-plugin-bench",
+            "--",
+        ];
+        call.extend(rest.iter().map(String::as_str));
+        return cargo(&call);
+    }
     let command = match args.as_slice() {
         [command] => command.as_str(),
         [command, flag] if command == "licences" && flag == "--check" => "licences --check",

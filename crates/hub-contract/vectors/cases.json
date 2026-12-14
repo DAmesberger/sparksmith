@@ -189,15 +189,7 @@
     ],
     [
       "GET",
-      "/v1/projects/maker/blinky/boards/main/revisions/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
-    ],
-    [
-      "GET",
       "/v1/projects/maker/blinky/boards/main/files/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
-    ],
-    [
-      "GET",
-      "/v1/web/projects/maker/blinky/boards/main/e2ee/blobs/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93/top"
     ],
     [
       "GET",
@@ -374,10 +366,6 @@
     [
       "GET",
       "/v1/fab-providers.json"
-    ],
-    [
-      "GET",
-      "/v1/projects?limit=20&offset=0&sort=featured&featured=true"
     ],
     [
       "POST",
@@ -568,26 +556,6 @@
     [
       "POST",
       "/v1/fab-providers.json"
-    ],
-    [
-      "GET",
-      "/v1/projects?featured=maybe"
-    ],
-    [
-      "POST",
-      "/v1/projects/maker/blinky/boards/main/revisions/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
-    ],
-    [
-      "GET",
-      "/v1/projects/maker/blinky/boards/main/revisions/ABC"
-    ],
-    [
-      "GET",
-      "/v1/web/projects/maker/blinky/boards/main/e2ee/blobs/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93/unknown"
-    ],
-    [
-      "POST",
-      "/v1/web/projects/maker/blinky/boards/main/e2ee/blobs/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93/top"
     ]
   ],
   "manifest": "6e38796ecf300966746dd154e25b19a7df5762605b68fd92ac6fba83980000fd",

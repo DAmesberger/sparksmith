@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/layout.add_via": "480b8f40d2d607e4"
+    "entry/layout.add_via": "30f5c7bd2813e53c"
   },
   "id": "guide/via-types",
   "keywords": [

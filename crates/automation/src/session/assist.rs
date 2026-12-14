@@ -152,7 +152,7 @@ pub struct OpenStep {
 }
 
 /// One working pinout document and what was last previewed from it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Working {
     pinout: Map<String, Value>,
     /// The target, base and document of the last successful preview.
@@ -435,6 +435,23 @@ impl Session {
         driver: Option<Box<dyn WorkflowDriver>>,
     ) -> Option<Box<dyn WorkflowDriver>> {
         std::mem::replace(&mut self.assist.workflow_driver, driver)
+    }
+
+    /// Snapshot working pinout documents (and their last preview state) so a
+    /// persisted CLI workflow run can restore them across process restarts.
+    pub fn export_working_pinouts(&self) -> Value {
+        serde_json::to_value(&self.assist.working).unwrap_or_else(|_| json!({}))
+    }
+
+    /// Restore working pinout documents captured by
+    /// [`Session::export_working_pinouts`].
+    pub fn import_working_pinouts(&mut self, value: Value) -> Result<()> {
+        if value.is_null() {
+            self.assist.working.clear();
+            return Ok(());
+        }
+        self.assist.working = serde_json::from_value(value)?;
+        Ok(())
     }
 
     /// Record the caller's active grant for the duration of one front-door

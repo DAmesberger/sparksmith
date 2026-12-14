@@ -1,24 +1,24 @@
 ---
 {
-  "id": "panel/palette",
-  "kind": "panel",
-  "title": "Command palette",
-  "summary": "Find a command by name, see where it applies, and run it from the keyboard.",
-  "since": "0.1.0",
   "covers": {
     "term/command-palette": "45ec7aa808cff26cf3268e8ed3ad2a7c11e189ad23c26bfa1bcead986b967cc0"
   },
+  "id": "panel/palette",
   "keywords": [
     "search commands",
     "quick open",
     "context",
     "unavailable commands"
   ],
+  "kind": "panel",
   "related": [
     "panel/help",
     "panel/keyboard-shortcuts",
     "panel/ribbon"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Find a command by name, see where it applies, and run it from the keyboard.",
+  "title": "Command palette"
 }
 ---
 

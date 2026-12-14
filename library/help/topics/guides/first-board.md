@@ -2,7 +2,7 @@
 {
   "covers": {
     "entry/component.place": "c33c11f7baa52915",
-    "entry/layout.place": "29400de56d6ae471",
+    "entry/layout.place": "af6bf4de9da5fe9d",
     "entry/layout.sync": "8c0ca73827fa1a28",
     "entry/library.search": "92afe8b7670199ce",
     "entry/project.issues": "c8b7fbd7ea9a1af3",

@@ -287,8 +287,9 @@ fn run_start(args: &[String]) -> Result<()> {
     start.accept_recommended = accept_recommended;
     start.limits = PluginLimits::default();
 
-    let driver = ExternalDriver::start(start, &mut session, &grant)?;
+    let mut driver = ExternalDriver::start(start, &mut session, &grant)?;
     save_project(&session, &project_abs)?;
+    driver.record_saved_project(&project_abs)?;
     super::print(&serde_json::to_value(driver.outcome())?)
 }
 
@@ -363,6 +364,7 @@ fn run_submit(args: &[String]) -> Result<()> {
     let outcome = driver.submit(submit, &mut session, &grant)?.clone();
     if let Some(path) = &project_path {
         save_project(&session, path)?;
+        driver.record_saved_project(path)?;
     }
     super::print(&serde_json::to_value(&outcome)?)
 }

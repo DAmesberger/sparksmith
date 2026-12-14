@@ -1,9 +1,9 @@
 ---
 {
   "covers": {
-    "entry/plan.area_add": "c01dfe2f6e212189",
-    "entry/plan.corridor_add": "3b47140d377e2b79",
-    "entry/plan.power_set": "b1a22fbb6f995399",
+    "entry/plan.area_add": "8668acc8e956d4a3",
+    "entry/plan.corridor_add": "0536d21ba6ffd314",
+    "entry/plan.power_set": "96d47c72c49c42b7",
     "entry/plan.sample_placements": "031d044dcea5622c"
   },
   "id": "guide/floorplan",

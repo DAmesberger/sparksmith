@@ -9,7 +9,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "17fdb7c01b03424b",
+      "schema_digest": "c364678f53e017ae",
       "examples": []
     }
   },
@@ -23,77 +23,77 @@
       "module": "model3d",
       "class": "read",
       "entry_kind": "action",
-      "schema_digest": "d81d9ab4c291ff99",
+      "schema_digest": "ad2f5ca7a3ec1d32",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.record_binding",
     "title": "Bind a board parameter to the assembly",
-    "summary": "Bind a board parameter to a linked design parameter the host read (`assembly.bind`), setting it to the value.",
+    "summary": "Bind a board parameter to a linked design parameter the host read on `link` (`assembly.bind`), setting it to the value.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a5c5d22903ed2827",
+      "schema_digest": "eac87c54f73686bd",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.record_link",
     "title": "Link a linked design",
-    "summary": "Link the linked design the host read (`assembly.link`).",
+    "summary": "Link a mechanical design the host read (`assembly.link`).",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "e815b99d6540aded",
+      "schema_digest": "1ac86412a3538b9c",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.record_reference",
     "title": "Follow assembly geometry",
-    "summary": "Add a followed face the host traced (`assembly.add_reference`): its trace enters the board sketch as fixed geometry it owns.",
+    "summary": "Add a followed face the host traced (`assembly.add_reference`) on `link`: its trace enters the board sketch as fixed geometry it owns.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3b2d48c60d96f04b",
+      "schema_digest": "1840fbdf59514dcc",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.record_update",
     "title": "Update from the linked design",
-    "summary": "Apply what the host read of the linked design.",
+    "summary": "Apply what the host read of the linked design `link`.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dcc26a032797ac8e",
+      "schema_digest": "dd544d00953c5358",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.remove_reference",
     "title": "Stop following assembly geometry",
-    "summary": "Remove a followed face and the geometry it owns, with every board-sketch dimension to it.",
+    "summary": "Remove a followed face from `link` and the geometry it owns, with every board-sketch dimension to it.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3f2391b6cb734ef8",
+      "schema_digest": "b09392e365da4681",
       "examples": []
     }
   },
@@ -114,28 +114,28 @@
   {
     "id": "entry/assembly.unbind",
     "title": "Unbind a board parameter",
-    "summary": "Stop setting a board parameter from the linked design; it keeps its value.",
+    "summary": "Stop setting a board parameter from `link`; it keeps its value.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a095715d5be964a6",
+      "schema_digest": "c948af90713c26e0",
       "examples": []
     }
   },
   {
     "id": "entry/assembly.unlink",
     "title": "Unlink the linked design",
-    "summary": "Forget the link.",
+    "summary": "Forget `link`.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "144198d580686714",
+      "schema_digest": "2ae493ac5f2595df",
       "examples": []
     }
   },
@@ -149,7 +149,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "05e7ddbdc95a5da5",
+      "schema_digest": "dc93ef39384656b8",
       "examples": []
     }
   },
@@ -233,7 +233,7 @@
       "module": "assist",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "091eb7d7cf1cea34",
+      "schema_digest": "7e6815190915c775",
       "examples": []
     }
   },
@@ -290,6 +290,48 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "62d1f9b0c9d2a315",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.workflow_start",
+    "title": "Start an external workflow run",
+    "summary": "Start a WASM workflow run and advance to the first model, decision or item yield.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "9b33ee336b487e68",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.workflow_status",
+    "title": "Inspect an external workflow run",
+    "summary": "Inspect the current yielded step or completion outcome of an active workflow run.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "a22d3e3530ceff2b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.workflow_submit",
+    "title": "Submit a workflow step answer",
+    "summary": "Submit an answer for a yielded workflow step and advance to the next yield or completion.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "8d436bb54a6f3386",
       "examples": []
     }
   },
@@ -471,7 +513,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "38694ecc4e2be625",
+      "schema_digest": "23f2a5a1e7f92d43",
       "examples": []
     }
   },
@@ -541,7 +583,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3824d9b745c89658",
+      "schema_digest": "0789d45f86bb3639",
       "examples": []
     }
   },
@@ -807,7 +849,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5b2fe2e033739b9f",
+      "schema_digest": "c8b9b22a230150f0",
       "examples": []
     }
   },
@@ -947,7 +989,7 @@
       "module": "fab",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a3e44e29a444ea71",
+      "schema_digest": "134a9c29bdef46d0",
       "examples": []
     }
   },
@@ -961,7 +1003,7 @@
       "module": "fab",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "9b6bb4142e81ecdc",
+      "schema_digest": "3428b6f0c3c03d0c",
       "examples": []
     }
   },
@@ -975,7 +1017,7 @@
       "module": "checks",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "c7d6bff2d7a01ce2",
+      "schema_digest": "637ca41fa533dccc",
       "examples": []
     }
   },
@@ -989,7 +1031,7 @@
       "module": "checks",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "42919de56ba5c584",
+      "schema_digest": "0fed4a31d1fa56a9",
       "examples": []
     }
   },
@@ -1017,7 +1059,7 @@
       "module": "checks",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "ece1ad06b6f29ca1",
+      "schema_digest": "1b8adb63170876f2",
       "examples": []
     }
   },
@@ -1031,7 +1073,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dc27fe15e5c1dc6d",
+      "schema_digest": "de7ed08d5a3f5aa6",
       "examples": []
     }
   },
@@ -1059,7 +1101,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b6d4fe97ef9f8fdc",
+      "schema_digest": "7ee7902c9f38a03b",
       "examples": []
     }
   },
@@ -1087,7 +1129,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9932c63ca1b5c5a0",
+      "schema_digest": "283338ae7bf7f550",
       "examples": [
         {
           "entry": "entry/fill.set_pad_override",
@@ -1126,7 +1168,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "54a2d08dbd7fbdc7",
+      "schema_digest": "6cc39ca018d837a4",
       "examples": []
     }
   },
@@ -1140,7 +1182,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "ee0597f8e89d2f43",
+      "schema_digest": "d63edf9814b9fa8c",
       "examples": []
     }
   },
@@ -1252,7 +1294,7 @@
       "module": "rules",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "b2a4e59ec9c55da7",
+      "schema_digest": "30e319986a4b713b",
       "examples": []
     }
   },
@@ -1327,16 +1369,30 @@
     }
   },
   {
+    "id": "entry/instance.set_alternates",
+    "title": "Set alternate manufacturer parts",
+    "summary": "Set the ordered list of approved alternate manufacturer Parts for an instance (AVL / second-source parts).",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "919282dbeb16ac23",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/instance.set_companion",
     "title": "Set a companion target",
-    "summary": "Tag an instance as a decoupling / companion part of another designator (such as `\"U1\"` or `\"U1:VDD\"`), or clear the tag with `None`.",
+    "summary": "Tag an instance as a decoupling / companion part of another instance (and optionally a specific terminal), or clear the tag with `None`.",
     "since": "0.1.0-beta.1",
     "facts": {
       "kind": "entry",
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "22798b86134090a4",
+      "schema_digest": "8780f0924554700d",
       "examples": []
     }
   },
@@ -1434,7 +1490,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "faf8b09b5931cb8d",
+      "schema_digest": "e79aee8c66accf37",
       "examples": []
     }
   },
@@ -1476,7 +1532,7 @@
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "05d7ea349015c3f7",
+      "schema_digest": "175d1b51456400af",
       "examples": []
     }
   },
@@ -1602,7 +1658,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "ecdadc61edde2063",
+      "schema_digest": "36b460335048ee33",
       "examples": []
     }
   },
@@ -1630,7 +1686,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c8578dc526a9cb49",
+      "schema_digest": "d205f50e2afcbf2c",
       "examples": []
     }
   },
@@ -1644,7 +1700,7 @@
       "module": "kicad",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "2fd3b2193e73d8da",
+      "schema_digest": "ac0ad3e951b9cefe",
       "examples": []
     }
   },
@@ -1742,7 +1798,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "480b8f40d2d607e4",
+      "schema_digest": "30f5c7bd2813e53c",
       "examples": []
     }
   },
@@ -1770,7 +1826,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0d13c43a2c49d8a3",
+      "schema_digest": "9d0d831c1f3cfd3c",
       "examples": []
     }
   },
@@ -1798,7 +1854,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3e44b6de33f1ea93",
+      "schema_digest": "010e645719a81a93",
       "examples": []
     }
   },
@@ -1826,7 +1882,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "19f1c7b975aabdcf",
+      "schema_digest": "43cba7b261a8b01f",
       "examples": []
     }
   },
@@ -1868,7 +1924,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "d3bf56d4bc3f3bc4",
+      "schema_digest": "17e3fb1b44f82833",
       "examples": []
     }
   },
@@ -1882,7 +1938,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "39c7d9017db6e0ed",
+      "schema_digest": "e2f86bdd143d998d",
       "examples": []
     }
   },
@@ -1915,20 +1971,6 @@
     }
   },
   {
-    "id": "entry/layout.move",
-    "title": "Move a placed part",
-    "summary": "Move a placed instance to a new `position`, `rotation_deg` and `layer`.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "29400de56d6ae471",
-      "examples": []
-    }
-  },
-  {
     "id": "entry/layout.move_parts",
     "title": "Move several parts together",
     "summary": "Move several placed parts to new poses as one undo step (a group drag or flip).",
@@ -1938,7 +1980,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "e178623f217ad117",
+      "schema_digest": "d1a91cfcb258d96f",
       "examples": []
     }
   },
@@ -1966,7 +2008,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "29400de56d6ae471",
+      "schema_digest": "af6bf4de9da5fe9d",
       "examples": []
     }
   },
@@ -1980,7 +2022,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2ba4f521a54bd792",
+      "schema_digest": "31044af4e9b2c7f2",
       "examples": []
     }
   },
@@ -1994,21 +2036,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "action",
-      "schema_digest": "1dd382c6db40a241",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.placement_lock",
-    "title": "Lock or unlock a placement",
-    "summary": "Lock or unlock an instance's placement.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "57fae435fb9f7c4b",
+      "schema_digest": "646ce042187bb589",
       "examples": []
     }
   },
@@ -2036,7 +2064,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3c87657af8d29399",
+      "schema_digest": "d0575a7762a8ffc1",
       "examples": []
     }
   },
@@ -2050,7 +2078,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "53573de6a3f690ad",
+      "schema_digest": "996da34e68697ec7",
       "examples": []
     }
   },
@@ -2064,7 +2092,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "6ccb6fbdb8d5242d",
+      "schema_digest": "142a555466cb1c6d",
       "examples": []
     }
   },
@@ -2078,7 +2106,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "af9be24d9afed123",
+      "schema_digest": "3070647f668e8944",
       "examples": []
     }
   },
@@ -2092,7 +2120,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "40b1d78f24bcca75",
+      "schema_digest": "2c353202d55d071c",
       "examples": []
     }
   },
@@ -2106,7 +2134,7 @@
       "module": "layout",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "aac1ef1806401fe7",
+      "schema_digest": "914dda6c7c70c97c",
       "examples": []
     }
   },
@@ -2134,7 +2162,7 @@
       "module": "layout",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "2aa8691d4e57e5df",
+      "schema_digest": "f405587a8000eeab",
       "examples": []
     }
   },
@@ -2148,21 +2176,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "aac1ef1806401fe7",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.set_board_size",
-    "title": "Set the board size",
-    "summary": "Resize the rectangular board outline (mm, origin at the lower-left corner).",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "a40811035afccce6",
+      "schema_digest": "914dda6c7c70c97c",
       "examples": []
     }
   },
@@ -2218,21 +2232,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "42af348dada9f3e7",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.set_stackup",
-    "title": "Set the layer stackup",
-    "summary": "Replace the board's stackup as one undo step; copper layers keep their names.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "d8d73dfe39427370",
+      "schema_digest": "74456c071e2c8c23",
       "examples": []
     }
   },
@@ -2246,7 +2246,7 @@
       "module": "layout",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "d6d37321c23228a1",
+      "schema_digest": "a90d9b051a720c18",
       "examples": []
     }
   },
@@ -2274,7 +2274,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "7c971b45d206bbe6",
+      "schema_digest": "4d9a77f4eb59bc4b",
       "examples": [
         {
           "entry": "entry/layout.text_add",
@@ -2285,7 +2285,7 @@
                 "x_nm": 20000000,
                 "y_nm": 5000000
               },
-              "side": "Top",
+              "side": "top",
               "text": "Sensor node rev A"
             }
           }
@@ -2317,21 +2317,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8412c745919504d0",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.track_delete",
-    "title": "Delete a track",
-    "summary": "Delete a track.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "244adef7c3868093",
+      "schema_digest": "798a5d0234960a5d",
       "examples": []
     }
   },
@@ -2364,30 +2350,16 @@
     }
   },
   {
-    "id": "entry/layout.track_lock",
-    "title": "Lock or unlock a track",
-    "summary": "Lock or unlock a track.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "07f4ac02b6cea050",
-      "examples": []
-    }
-  },
-  {
     "id": "entry/layout.track_set",
     "title": "Change a track",
-    "summary": "Change one track's width, copper layer or both, as one undo step.",
+    "summary": "Change one track's width, copper layer, teardrop, or any combination, as one undo step.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "adc104abc5a2a161",
+      "schema_digest": "e302bedc39fdd52f",
       "examples": []
     }
   },
@@ -2443,7 +2415,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "ae5936a2a28ab0ad",
+      "schema_digest": "fb5ee8923039ebfb",
       "examples": []
     }
   },
@@ -2457,35 +2429,21 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "263c8ab4b98598b7",
+      "schema_digest": "d16fd76cc39abcbd",
       "examples": []
     }
   },
   {
-    "id": "entry/layout.via_delete",
-    "title": "Delete a via",
-    "summary": "Delete a via.",
-    "since": "0.1.0",
+    "id": "entry/layout.via_edit",
+    "title": "Edit vias",
+    "summary": "Edit one or more vias' drill, diameter, span, tenting, fill, or backdrill as one undo step, refused whole.",
+    "since": "0.2.0-beta.1",
     "facts": {
       "kind": "entry",
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "244adef7c3868093",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.via_lock",
-    "title": "Lock or unlock a via",
-    "summary": "Lock or unlock a via.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "07f4ac02b6cea050",
+      "schema_digest": "cf618d258a289270",
       "examples": []
     }
   },
@@ -2504,34 +2462,6 @@
     }
   },
   {
-    "id": "entry/layout.via_set",
-    "title": "Fill vias or leave them open",
-    "summary": "Set what closes the holes of vias: `none` leaves them open, `capped` fills and plates them over.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "520dfd3d8ac92989",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/layout.via_tent",
-    "title": "Tent or untent a via",
-    "summary": "Cover a via with solder mask (`tented`) or leave it open.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "layout",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "d8b2a8db428c23ff",
-      "examples": []
-    }
-  },
-  {
     "id": "entry/length_group.add",
     "title": "Add a length group",
     "summary": "Add a length-matching group; the outcome names it (`Outcome::LengthGroupAdded`).",
@@ -2541,7 +2471,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "6b6b285d76a84ec2",
+      "schema_digest": "1f0c35f5c6735bfa",
       "examples": []
     }
   },
@@ -2569,7 +2499,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3bd8eed22d6b3266",
+      "schema_digest": "3c6838cce8808e0d",
       "examples": []
     }
   },
@@ -2640,6 +2570,20 @@
       "class": "read",
       "entry_kind": "action",
       "schema_digest": "e6906bb8a1a9ac06",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.compact",
+    "title": "Compact unreferenced library revisions",
+    "summary": "Prune unreferenced library revisions, origins, generated records, reviews, and packed assets from the project library, as one undo step.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "2c692f52f8c0092b",
       "examples": []
     }
   },
@@ -2760,7 +2704,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "1843aa5c67592d80",
+      "schema_digest": "bb40bb7465afc842",
       "examples": []
     }
   },
@@ -2774,7 +2718,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5f94376d00e2bdf0",
+      "schema_digest": "950e8f1148d712b8",
       "examples": []
     }
   },
@@ -2788,7 +2732,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "e6ba4bf398f24121",
+      "schema_digest": "8f11effe90805bed",
       "examples": []
     }
   },
@@ -2900,7 +2844,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "e6ba4bf398f24121",
+      "schema_digest": "8f11effe90805bed",
       "examples": []
     }
   },
@@ -2956,7 +2900,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5f94376d00e2bdf0",
+      "schema_digest": "950e8f1148d712b8",
       "examples": []
     }
   },
@@ -3096,7 +3040,7 @@
       "module": "generators",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "11152c97b1c55cc3",
+      "schema_digest": "2a611b045d2d36be",
       "examples": []
     }
   },
@@ -3138,7 +3082,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "bc04d7edcda05f46",
+      "schema_digest": "5c2fc3a52a349cb4",
       "examples": []
     }
   },
@@ -3166,7 +3110,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "880ea69cf55de0ca",
+      "schema_digest": "ff619cc0dc3a9b05",
       "examples": []
     }
   },
@@ -3250,7 +3194,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5e520ffb1e3776bd",
+      "schema_digest": "f4d101a1d1d23e4a",
       "examples": []
     }
   },
@@ -3698,7 +3642,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8f8c0b79be3bddae",
+      "schema_digest": "97782214dd489edc",
       "examples": []
     }
   },
@@ -3740,7 +3684,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "273c88f23bd72230",
+      "schema_digest": "64f1bff65b6f4d49",
       "examples": []
     }
   },
@@ -3782,7 +3726,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "e48de1810a0f89ff",
+      "schema_digest": "d79a2bbcc710ee59",
       "examples": []
     }
   },
@@ -3810,7 +3754,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "deda3663dcfd9baa",
+      "schema_digest": "91921e074f57057d",
       "examples": []
     }
   },
@@ -3824,7 +3768,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c01dfe2f6e212189",
+      "schema_digest": "8668acc8e956d4a3",
       "examples": []
     }
   },
@@ -3838,7 +3782,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3d38292acc57cafa",
+      "schema_digest": "3db9049f1465baf5",
       "examples": []
     }
   },
@@ -3852,7 +3796,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5d20e6b152d7b63f",
+      "schema_digest": "4f520099a0ff4334",
       "examples": []
     }
   },
@@ -3866,7 +3810,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "064222fd85aefaf5",
+      "schema_digest": "0a63de68e26ba805",
       "examples": []
     }
   },
@@ -3880,7 +3824,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3b47140d377e2b79",
+      "schema_digest": "0536d21ba6ffd314",
       "examples": []
     }
   },
@@ -3894,7 +3838,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4d28719abd084092",
+      "schema_digest": "af8207e6232a7668",
       "examples": []
     }
   },
@@ -3908,7 +3852,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0570942853fec640",
+      "schema_digest": "fc4d36efd93c5c22",
       "examples": []
     }
   },
@@ -3922,7 +3866,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "cfbc74340812747e",
+      "schema_digest": "d1ba951338f56e42",
       "examples": []
     }
   },
@@ -3964,7 +3908,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "35970a57df4fa21a",
+      "schema_digest": "8c81b215a88b00b7",
       "examples": []
     }
   },
@@ -3978,7 +3922,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "fe8bb45d6f37fc19",
+      "schema_digest": "755aacf4fef4a451",
       "examples": []
     }
   },
@@ -3992,7 +3936,7 @@
       "module": "plan",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "524afc6e59643a02",
+      "schema_digest": "76ed239c4329faf4",
       "examples": []
     }
   },
@@ -4006,7 +3950,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "cf23a257eef98712",
+      "schema_digest": "32584b27ebee85b4",
       "examples": []
     }
   },
@@ -4034,7 +3978,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "04a7b9caae0ebd72",
+      "schema_digest": "d226b01fbfca48be",
       "examples": []
     }
   },
@@ -4048,7 +3992,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b1a22fbb6f995399",
+      "schema_digest": "96d47c72c49c42b7",
       "examples": []
     }
   },
@@ -4062,7 +4006,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "112f9404aae84199",
+      "schema_digest": "07a012cd2791d0cb",
       "examples": []
     }
   },
@@ -4076,7 +4020,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "741135b29c13c3ac",
+      "schema_digest": "2508a3b0cb3572f9",
       "examples": []
     }
   },
@@ -4118,7 +4062,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "d59ebd492fe5ed19",
+      "schema_digest": "7e2ee002b822942b",
       "examples": []
     }
   },
@@ -4132,7 +4076,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "ff18c141db9b4081",
+      "schema_digest": "e9712838de4ac817",
       "examples": []
     }
   },
@@ -4146,7 +4090,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dcdfa79618877f54",
+      "schema_digest": "46efd7b7c083ed5e",
       "examples": []
     }
   },
@@ -4244,7 +4188,7 @@
       "module": "files",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "1702cd6665365dfa",
+      "schema_digest": "0dd38fb1d40dc67a",
       "examples": []
     }
   },
@@ -4314,7 +4258,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "c22a05b8ff4bd3b3",
+      "schema_digest": "a456e7755bf6549f",
       "examples": []
     }
   },
@@ -4328,7 +4272,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "f1732e6af9b5ee01",
+      "schema_digest": "848bc1f8107e7f6a",
       "examples": []
     }
   },
@@ -4412,7 +4356,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b70e7ac8f35fea84",
+      "schema_digest": "8d0e9cd748d809e5",
       "examples": []
     }
   },
@@ -4468,7 +4412,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "29b47b3a7864dbbe",
+      "schema_digest": "4420822ba8af9964",
       "examples": [
         {
           "entry": "entry/rules.clear_override",
@@ -4547,7 +4491,7 @@
       "module": "rules",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "a13c3de4fbf11310",
+      "schema_digest": "a789d651cc18f9f0",
       "examples": []
     }
   },
@@ -4584,7 +4528,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a13c3de4fbf11310",
+      "schema_digest": "a789d651cc18f9f0",
       "examples": [
         {
           "entry": "entry/rules.set_fab_profile",
@@ -4622,7 +4566,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b41586869ff40a9e",
+      "schema_digest": "b87841c7e1b34968",
       "examples": [
         {
           "entry": "entry/rules.set_override",
@@ -4634,7 +4578,7 @@
             },
             "value": {
               "kind": "length",
-              "value": 0.15
+              "value": 150000
             }
           }
         }
@@ -4672,7 +4616,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a1deb1826e75ea81",
+      "schema_digest": "c060b09be6759921",
       "examples": []
     }
   },
@@ -4840,7 +4784,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "37852fcf70151c42",
+      "schema_digest": "0a4816c76a083e6a",
       "examples": []
     }
   },
@@ -5219,20 +5163,6 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "db878a4ccd0f7f85",
-      "examples": []
-    }
-  },
-  {
-    "id": "entry/update",
-    "title": "Apply an update",
-    "summary": "Apply a previewed update at its revision, optionally removing the conflicting tracks its preview listed.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "entry",
-      "module": "library",
-      "class": "edit",
-      "entry_kind": "operation",
-      "schema_digest": "dcdfa79618877f54",
       "examples": []
     }
   },

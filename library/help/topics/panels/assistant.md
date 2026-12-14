@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/assistant",
-  "kind": "panel",
-  "title": "Assistant",
-  "summary": "Work on the open design through chat and review the changes it proposes.",
-  "since": "0.1.0",
   "covers": {
     "entry/assist.workflows": "d2a6eaec77fd86c3"
   },
+  "id": "panel/assistant",
   "keywords": [
     "chat",
     "model",
@@ -15,11 +11,15 @@
     "workflow",
     "datasheet"
   ],
+  "kind": "panel",
   "related": [
     "workflow/part-design",
     "workflow/datasheet-to-body",
     "panel/settings"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Work on the open design through chat and review the changes it proposes.",
+  "title": "Assistant"
 }
 ---
 

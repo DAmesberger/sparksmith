@@ -581,7 +581,7 @@
   },
   {
     "id": "command/file.open-example",
-    "title": "Open example board",
+    "title": "Open featured example…",
     "summary": "Open a .sparksmith project file in place of the document at expected_revision.",
     "since": "0.1.0-alpha.2",
     "facts": {
@@ -592,11 +592,11 @@
     },
     "keywords": [
       "example",
-      "esp32",
       "reference",
       "sample",
       "demo",
-      "starter"
+      "starter",
+      "hub"
     ]
   },
   {

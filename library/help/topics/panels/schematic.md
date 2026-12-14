@@ -1,14 +1,10 @@
 ---
 {
-  "id": "panel/schematic",
-  "kind": "panel",
-  "title": "Schematic editor",
-  "summary": "Place symbols and connect their electrical terminals on a sheet.",
-  "since": "0.1.0",
   "covers": {
     "entry/schematic.net_places": "1cae6f693afb7b2c",
     "entry/schematic.pins": "8649c33cede45de9"
   },
+  "id": "panel/schematic",
   "keywords": [
     "sheet",
     "wire",
@@ -17,11 +13,15 @@
     "pin",
     "place symbol"
   ],
+  "kind": "panel",
   "related": [
     "guide/first-board",
     "guide/libraries",
     "panel/issues"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Place symbols and connect their electrical terminals on a sheet.",
+  "title": "Schematic editor"
 }
 ---
 

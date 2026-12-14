@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/layout.place": "29400de56d6ae471",
+    "entry/layout.place": "af6bf4de9da5fe9d",
     "entry/layout.sync": "8c0ca73827fa1a28"
   },
   "id": "guide/update-pcb",

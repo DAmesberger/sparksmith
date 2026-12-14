@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/settings",
-  "kind": "panel",
-  "title": "Settings",
-  "summary": "Set your personal keyboard, library, display and checking preferences.",
-  "since": "0.1.0",
   "covers": {
     "entry/rules.effective": "2c692f52f8c0092b"
   },
+  "id": "panel/settings",
   "keywords": [
     "preferences",
     "keyboard",
@@ -15,11 +11,15 @@
     "default fab profile",
     "impedance tolerance"
   ],
+  "kind": "panel",
   "related": [
     "panel/keyboard-shortcuts",
     "guide/fab-profiles",
     "panel/libraries"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Set your personal keyboard, library, display and checking preferences.",
+  "title": "Settings"
 }
 ---
 

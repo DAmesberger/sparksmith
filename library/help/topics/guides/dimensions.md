@@ -1,7 +1,7 @@
 ---
 {
   "covers": {
-    "entry/layout.dimension_add": "3e44b6de33f1ea93"
+    "entry/layout.dimension_add": "010e645719a81a93"
   },
   "id": "guide/dimensions",
   "keywords": [

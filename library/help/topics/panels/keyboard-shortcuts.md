@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/keyboard-shortcuts",
-  "kind": "panel",
-  "title": "Keyboard shortcuts",
-  "summary": "Look up the keys that apply to a workspace or an active tool.",
-  "since": "0.1.0",
   "covers": {
     "term/shortcut-context": "09da476e1aae2da6f2ea43e61054f42a62624cecc2efe6acdb6f0bae8e3982da"
   },
+  "id": "panel/keyboard-shortcuts",
   "keywords": [
     "rebind",
     "shortcut sheet",
@@ -15,11 +11,15 @@
     "gesture",
     "commands"
   ],
+  "kind": "panel",
   "related": [
     "panel/settings",
     "panel/palette",
     "guide/routing"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Look up the keys that apply to a workspace or an active tool.",
+  "title": "Keyboard shortcuts"
 }
 ---
 
