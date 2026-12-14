@@ -1,4 +1,4 @@
-//! `plugin-bench`: measure a plugin's harness on a corpus with a
+//! `sparksmith-plugin-bench`: measure a plugin's harness on a corpus with a
 //! configured model (`docs/decision-engine.md`, "The bench").
 //!
 //! Each case of the corpus runs on a project of its own; a decision that
@@ -9,27 +9,104 @@
 //! files changes. Model answers are kept by request in `--cache` (in the
 //! output folder when it is not given), so a run after a change asks the
 //! model only what changed. Nothing is uploaded.
-use super::Result;
-use super::interrupt;
-use super::models::{ModelFlags, connect, installed_workflow};
+use serde_json::Value;
 use sparksmith_assist::engine::Bundle;
 use sparksmith_assist::engine::bench::{
     Answers, CASE_FILE, Corpus, FolderCache, Measured, corpus_digest, results, run_corpus, table,
     write_results,
 };
+use sparksmith_assist::model::cli::{ModelFlags, connect, installed_workflow};
 use sparksmith_assist::workflow;
+use sparksmith_automation::Session;
 use sparksmith_automation::cancel::Cancel;
-use sparksmith_core::product::SHORT_NAME as CLI;
+use sparksmith_automation::session;
+use sparksmith_core::Engine;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-pub const USAGE: &str = "plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR]
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const BIN: &str = "sparksmith-plugin-bench";
+const INTERRUPTED: i32 = 130;
+const STOPPING: &str = "stopping: the run ends now, or at the end of the step it computes, and \
+     what it made is saved. Ctrl-C again quits \
+     without saving";
+
+pub const USAGE: &str = "WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR]
               [--write-results yes|no] [--answers truth|recommended] [--record FILE] [model flags]
                                    run a plugin on every case of a corpus with a configured model,
                                    score each decision against the case's truth, and print the
                                    harness's results; --write-results yes writes them into the harness;
                                    --answers recommended answers every card as it recommends itself
                                    (never with the truth), so a run goes on headless to its end";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() -> String {
+    format!("usage: {BIN} {USAGE}")
+}
+
+fn print(value: &Value) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, value)?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn stop_on_ctrl_c() -> Result<Arc<AtomicBool>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new()
+        .name("ctrl-c".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    return;
+                }
+                flag.store(true, Ordering::Relaxed);
+                let mut again = std::pin::pin!(tokio::signal::ctrl_c());
+                let listening =
+                    std::future::poll_fn(|cx| Poll::Ready(again.as_mut().poll(cx))).await;
+                let quit = match listening {
+                    Poll::Ready(pressed) => pressed,
+                    Poll::Pending => {
+                        eprintln!("{STOPPING}");
+                        again.await
+                    }
+                };
+                if quit.is_ok() {
+                    std::process::exit(INTERRUPTED);
+                }
+            });
+        })?;
+    Ok(cancel)
+}
+
+fn user_session(mut engine: Engine) -> Session {
+    let sources = session::sources::Sources::from_env().unwrap_or_else(|error| {
+        eprintln!("library sources unavailable: {error}");
+        session::sources::Sources::unavailable(error.to_string())
+    });
+    if let Err(error) = sparksmith_io::settings::configure_from_env(&mut engine) {
+        eprintln!("settings unavailable: {error}");
+    }
+    Session::with_sources(engine, sources)
+}
 
 /// The cases of `corpus`: its folders that hold a case file, by name.
 fn cases(corpus: &Path) -> Result<Vec<PathBuf>> {
@@ -50,11 +127,20 @@ fn cases(corpus: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-pub fn run(args: &[String]) -> Result<()> {
-    let usage = || format!("usage: {CLI} {USAGE}");
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{}", usage());
+        return Ok(());
+    }
     let Some((id, rest)) = args.split_first() else {
         return Err(usage().into());
     };
+
+    let shipped = sparksmith_io::standards::shipped_context()?;
+    let _context = shipped.enter();
+    sparksmith_io::new_project::shipped()?;
+
     let (mut corpus, mut out, mut cache) = (PathBuf::new(), PathBuf::new(), None);
     let (mut harness, mut write) = (None, false);
     let mut answering = Answers::Truth;
@@ -100,7 +186,6 @@ pub fn run(args: &[String]) -> Result<()> {
     let record = model.record.clone();
     let (config, connection) = model.configure()?;
     let loaded = installed_workflow(id)?;
-    // The person's own harnesses for this plugin, when they have any.
     let own = sparksmith_io::settings::UserDirs::from_env()
         .ok()
         .map(|dirs| {
@@ -115,8 +200,6 @@ pub fn run(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&out)?;
     let mut answers = FolderCache::new(&cache.unwrap_or_else(|| out.join("answers")))?;
     let (connected, _) = connect(&config, &connection)?;
-    // `--record FILE`: every model request and reply also written there,
-    // for reading what a model actually sent.
     let mut backend: Box<dyn sparksmith_assist::model::ModelBackend> = match record {
         Some(path) => {
             if path.try_exists()? {
@@ -128,16 +211,14 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         None => connected,
     };
-    let cancel = interrupt::stop_on_ctrl_c(interrupt::RUN)?;
-    let mut fresh = || -> sparksmith_assist::Result<sparksmith_automation::Session> {
-        let context =
-            super::context().map_err(|why| sparksmith_assist::Error::Config(why.to_string()))?;
+    let cancel = stop_on_ctrl_c()?;
+    let mut fresh = || -> sparksmith_assist::Result<Session> {
+        let context = sparksmith_core::library::standards::Context::current()
+            .map_err(|why| sparksmith_assist::Error::Config(why.to_string()))?;
         let engine = sparksmith_io::new_project::run_engine(&context)
             .map_err(|why| sparksmith_assist::Error::Config(why.to_string()))?;
-        Ok(super::user_session(engine))
+        Ok(user_session(engine))
     };
-    // Every run is a measurement: the bench's runs log theirs in the
-    // person's data folder too, beside the app's.
     let log = sparksmith_io::settings::UserDirs::data_from_env()
         .ok()
         .map(|data| data.join(sparksmith_assist::engine::measure::LOG_FILE));
@@ -187,7 +268,7 @@ pub fn run(args: &[String]) -> Result<()> {
         },
         &scores,
     );
-    super::print(&serde_json::to_value(&measured)?)?;
+    print(&serde_json::to_value(&measured)?)?;
     if write {
         let folder = match (&own, chosen.harness.own) {
             (Some(own), true) => own.join(&chosen.harness.file.name),

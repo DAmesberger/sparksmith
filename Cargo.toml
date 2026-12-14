@@ -54,6 +54,7 @@ members = [
     "crates/ui",
     "apps/sparksmith",
     "tools/agent-bench",
+    "tools/plugin-bench",
     "xtask",
 ]
 

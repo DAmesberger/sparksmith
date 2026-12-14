@@ -12,13 +12,13 @@ mod panel;
 mod part;
 mod pinout;
 mod plugin;
-mod plugin_bench;
 mod render;
 mod replay;
 mod review_diff;
 mod run_inspect;
 mod stackup;
 mod sync;
+mod workflow_driver;
 
 use serde_json::{Value, json};
 use sparksmith_automation::{Caller, Grant, Mode, Session, lines, live, mcp, session};
@@ -106,7 +106,7 @@ fn usage() -> String {
         review_diff::USAGE,
         part::USAGE,
         plugin::USAGE,
-        plugin_bench::USAGE,
+        workflow_driver::USAGE,
         render::USAGE,
         replay::USAGE,
         run_inspect::USAGE,
@@ -157,7 +157,11 @@ fn user_session(mut engine: Engine) -> Session {
     if let Err(error) = sparksmith_io::settings::configure_from_env(&mut engine) {
         eprintln!("settings unavailable: {error}");
     }
-    Session::with_sources(engine, sources)
+    let mut session = Session::with_sources(engine, sources);
+    session.attach_workflow_driver(Some(Box::new(
+        sparksmith_assist::engine::SessionWorkflowDriver::new(),
+    )));
+    session
 }
 
 /// The new project a session starts with. When the user's default fab
@@ -486,7 +490,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "review-diff" => review_diff::run(rest),
         [command, rest @ ..] if command == "part" => part::run(rest),
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),
-        [command, rest @ ..] if command == "plugin-bench" => plugin_bench::run(rest),
+        [command, rest @ ..] if command == "workflow" => workflow_driver::run(rest),
         [command, rest @ ..] if command == "render" => render::run(rest),
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         [command, rest @ ..] if command == "run-inspect" => run_inspect::inspect(rest),
