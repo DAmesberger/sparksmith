@@ -37,7 +37,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+pub use crate::native::{
+    COMPONENT_METADATA_KEY, DEFAULT_EXTENSION, LEGACY_EXTENSION, WireHarnessScCreated,
+    WireHarnessScSpec, add_wire_harnesses_to_doc, export_wire_harness_sc,
+};
 pub use crate::project::plan::{Check, Difference, Problem, Source};
+pub use crate::project_preview::{
+    AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, export_assembly_glb,
+};
 pub use sparksmith_core::model::interface::Tier;
 
 /// Differences a report keeps whole; the rest are counted.
@@ -53,7 +60,7 @@ pub const NAMED_IN_REFUSAL: usize = 5;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
-    /// The native, parametric `.solidcraft` design.
+    /// The native, parametric `.sc` SolidCraft design.
     #[default]
     Solidcraft,
     /// A STEP (ISO 10303-21) assembly written by Solidcraft's exporter:
@@ -69,7 +76,7 @@ impl Format {
     /// The extension of the file the format writes, without the dot.
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Solidcraft => "solidcraft",
+            Self::Solidcraft => crate::native::DEFAULT_EXTENSION,
             Self::Step => "step",
             Self::Glb => "glb",
         }
@@ -549,9 +556,15 @@ fn board_inner(
     unfit: Unfit,
 ) -> Result<Report> {
     let extension = format.extension();
-    let named = Path::new(output.path())
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+    let named = match format {
+        Format::Solidcraft => Path::new(output.path()).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case(crate::native::DEFAULT_EXTENSION)
+                || ext.eq_ignore_ascii_case(crate::native::LEGACY_EXTENSION)
+        }),
+        Format::Step | Format::Glb => Path::new(output.path())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
+    };
     if output.path().len() > 4095 || !named {
         return Err(Error::Invalid(format!(
             "use a .{extension} path shorter than 4096 bytes"

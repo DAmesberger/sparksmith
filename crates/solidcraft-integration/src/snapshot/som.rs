@@ -332,8 +332,9 @@ fn build_som_annotation(
         }
         let net_tracks = tracks_by_net.get(&v.net).map(Vec::as_slice).unwrap_or(&[]);
         let (from_l, to_l) = via_incident_layers(v, net_tracks, &layers);
+        let v_pos = v.position.to_mm_f64();
         let stitched =
-            match check_via_return_stitching(project, &ref_index, v.position, from_l, to_l, 2.0) {
+            match check_via_return_stitching(project, &ref_index, v_pos, from_l, to_l, 2.0) {
                 ViaReturnStatus::Unstitched { .. } => false,
                 ViaReturnStatus::SameReference | ViaReturnStatus::Stitched => true,
             };
@@ -350,7 +351,7 @@ fn build_som_annotation(
             via_id: v.id,
             net_id: v.net,
             net_name,
-            pos_mm: v.position,
+            pos_mm: v_pos,
             from_layer: from_l,
             to_layer: to_l,
             stitched,
@@ -397,7 +398,10 @@ fn build_som_annotation(
         let is_diff_pair = diff_pair_nets.contains(&net_id) || sc == SignalClass::HighSpeedDiff;
         let is_critical = sc.is_critical() || is_diff_pair;
 
-        let routed_mm: f64 = net_tracks.iter().map(|t| seg_len(t.start, t.end)).sum();
+        let routed_mm: f64 = net_tracks
+            .iter()
+            .map(|t| seg_len(t.start.to_mm_f64(), t.end.to_mm_f64()))
+            .sum();
         let mst_mm = manhattan_mst_length(net_pads);
         let detour_ratio = if routed_mm > 1e-6 && mst_mm >= 0.5 {
             routed_mm / mst_mm
@@ -412,9 +416,14 @@ fn build_som_annotation(
 
         let mut ref_gap_mm = 0.0_f64;
         for t in net_tracks {
-            if let ReturnPathStatus::Gap { uncovered_mm, .. } =
-                ref_index.check_segment(t.layer, t.start, t.end, 0.35, 0.35, 0.60)
-            {
+            if let ReturnPathStatus::Gap { uncovered_mm, .. } = ref_index.check_segment(
+                t.layer,
+                t.start.to_mm_f64(),
+                t.end.to_mm_f64(),
+                0.35,
+                0.35,
+                0.60,
+            ) {
                 ref_gap_mm += uncovered_mm;
             }
         }
@@ -537,10 +546,12 @@ fn via_incident_layers(
     net_tracks: &[&Track],
     stack: &[CopperLayer],
 ) -> (CopperLayer, CopperLayer) {
-    let reach = via.diameter * 0.5 + 0.15;
+    let reach = via.diameter_nm.to_mm_f64() * 0.5 + 0.15;
+    let v_pos = via.position.to_mm_f64();
     let mut found: Vec<CopperLayer> = Vec::new();
     for t in net_tracks {
-        if (seg_len(via.position, t.start) <= reach || seg_len(via.position, t.end) <= reach)
+        if (seg_len(v_pos, t.start.to_mm_f64()) <= reach
+            || seg_len(v_pos, t.end.to_mm_f64()) <= reach)
             && !found.contains(&t.layer)
         {
             found.push(t.layer);
@@ -569,23 +580,24 @@ fn net_midpoint(tracks: &[&Track], pads: &[&WorldPad]) -> Point {
         // Length-weighted midpoint along the longest segment or median-length segment.
         let mut total = 0.0_f64;
         for t in tracks {
-            total += seg_len(t.start, t.end);
+            total += seg_len(t.start.to_mm_f64(), t.end.to_mm_f64());
         }
         let half = 0.5 * total;
         let mut acc = 0.0_f64;
         for t in tracks {
-            let l = seg_len(t.start, t.end);
+            let s = t.start.to_mm_f64();
+            let e = t.end.to_mm_f64();
+            let l = seg_len(s, e);
             if acc + l >= half && l > 1e-9 {
                 let frac = ((half - acc) / l).clamp(0.0, 1.0);
-                return [
-                    t.start[0] + (t.end[0] - t.start[0]) * frac,
-                    t.start[1] + (t.end[1] - t.start[1]) * frac,
-                ];
+                return [s[0] + (e[0] - s[0]) * frac, s[1] + (e[1] - s[1]) * frac];
             }
             acc += l;
         }
         let t = tracks[0];
-        return [0.5 * (t.start[0] + t.end[0]), 0.5 * (t.start[1] + t.end[1])];
+        let s = t.start.to_mm_f64();
+        let e = t.end.to_mm_f64();
+        return [0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])];
     }
     if !pads.is_empty() {
         let mut sx = 0.0;
@@ -722,7 +734,13 @@ fn draw_fills_on_layer(
         }
         if let Some(ref computed) = fill.computed {
             for region in &computed.regions {
-                canvas.fill_polygon_with_holes(vp, &region.outer, &region.holes, col);
+                let outer_mm: Vec<Point> = region.outer.iter().map(|p| p.to_mm_f64()).collect();
+                let holes_mm: Vec<Vec<Point>> = region
+                    .holes
+                    .iter()
+                    .map(|h| h.iter().map(|p| p.to_mm_f64()).collect())
+                    .collect();
+                canvas.fill_polygon_with_holes(vp, &outer_mm, &holes_mm, col);
             }
         } else {
             let outline = match fill.region {
@@ -770,9 +788,9 @@ fn draw_copper_on_layer(
         {
             continue;
         }
-        let (x0, y0) = vp.pt(t.start);
-        let (x1, y1) = vp.pt(t.end);
-        canvas.stroke_line(x0, y0, x1, y1, col, vp.px(t.width).max(1.2));
+        let (x0, y0) = vp.pt(t.start.to_mm_f64());
+        let (x1, y1) = vp.pt(t.end.to_mm_f64());
+        canvas.stroke_line(x0, y0, x1, y1, col, vp.px(t.width_nm.to_mm_f64()).max(1.2));
     }
     let via_col = [
         r.saturating_add(20),
@@ -789,8 +807,13 @@ fn draw_copper_on_layer(
         {
             continue;
         }
-        let (vx, vy) = vp.pt(v.position);
-        canvas.fill_circle(vx, vy, vp.px(0.5 * v.diameter).max(1.6), via_col);
+        let (vx, vy) = vp.pt(v.position.to_mm_f64());
+        canvas.fill_circle(
+            vx,
+            vy,
+            vp.px(0.5 * v.diameter_nm.to_mm_f64()).max(1.6),
+            via_col,
+        );
     }
 }
 
@@ -806,11 +829,12 @@ fn draw_spotlight_net(
         if t.net != net_id {
             continue;
         }
-        let (x0, y0) = vp.pt(t.start);
-        let (x1, y1) = vp.pt(t.end);
-        canvas.stroke_line(x0, y0, x1, y1, halo, (vp.px(t.width) + 3.0).max(3.6));
+        let (x0, y0) = vp.pt(t.start.to_mm_f64());
+        let (x1, y1) = vp.pt(t.end.to_mm_f64());
+        let w = t.width_nm.to_mm_f64();
+        canvas.stroke_line(x0, y0, x1, y1, halo, (vp.px(w) + 3.0).max(3.6));
         let (r, g, b) = layer_rgb(t.layer);
-        canvas.stroke_line(x0, y0, x1, y1, [r, g, b, 255], vp.px(t.width).max(1.8));
+        canvas.stroke_line(x0, y0, x1, y1, [r, g, b, 255], vp.px(w).max(1.8));
     }
     for p in pads {
         if p.net != Some(net_id) {
@@ -831,8 +855,8 @@ fn draw_spotlight_net(
         if v.net != net_id {
             continue;
         }
-        let (vx, vy) = vp.pt(v.position);
-        let r = vp.px(0.5 * v.diameter).max(2.2);
+        let (vx, vy) = vp.pt(v.position.to_mm_f64());
+        let r = vp.px(0.5 * v.diameter_nm.to_mm_f64()).max(2.2);
         canvas.fill_circle(vx, vy, r, [255, 225, 70, 255]);
         canvas.stroke_circle(vx, vy, r + 2.5, halo, 1.8);
     }
@@ -841,8 +865,13 @@ fn draw_spotlight_net(
 fn draw_drills(canvas: &mut Canvas, vp: &Viewport, project: &Project, pads: &[PlacedPad]) {
     let drill_col = [242, 242, 242, 255];
     for v in &project.vias {
-        let (vx, vy) = vp.pt(v.position);
-        canvas.fill_circle(vx, vy, vp.px(0.5 * v.drill).max(1.0), drill_col);
+        let (vx, vy) = vp.pt(v.position.to_mm_f64());
+        canvas.fill_circle(
+            vx,
+            vy,
+            vp.px(0.5 * v.drill_nm.to_mm_f64()).max(1.0),
+            drill_col,
+        );
     }
     for p in pads {
         for hole in p.holes() {
@@ -853,8 +882,13 @@ fn draw_drills(canvas: &mut Canvas, vp: &Viewport, project: &Project, pads: &[Pl
         }
     }
     for mh in &project.board().holes {
-        let (hx, hy) = vp.pt(mh.at);
-        canvas.fill_circle(hx, hy, vp.px(0.5 * mh.drill).max(1.5), drill_col);
+        let (hx, hy) = vp.pt(mh.at.to_mm_f64());
+        canvas.fill_circle(
+            hx,
+            hy,
+            vp.px(0.5 * mh.drill_nm.to_mm_f64()).max(1.5),
+            drill_col,
+        );
     }
 }
 
@@ -1223,12 +1257,10 @@ fn board_outer_bounds(project: &Project) -> Bounds {
         }
         Bounds { min, max }
     } else {
+        let [bw, bd] = project.board_size.to_mm_f64();
         Bounds {
             min: [0.0, 0.0],
-            max: [
-                project.board_size[0].max(1.0),
-                project.board_size[1].max(1.0),
-            ],
+            max: [bw.max(1.0), bd.max(1.0)],
         }
     }
 }

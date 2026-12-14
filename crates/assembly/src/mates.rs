@@ -367,8 +367,9 @@ pub fn board_connector_anchor(
         Layer::Top => Transform3::IDENTITY,
         Layer::Bottom => Transform3::rot_x(180.0),
     };
-    let frame_in_board = Transform3::translation([placement.position[0], placement.position[1], z])
-        .then(&Transform3::rot_z(placement.rotation_deg))
+    let [px, py] = placement.position.to_mm_f64();
+    let frame_in_board = Transform3::translation([px, py, z])
+        .then(&Transform3::rot_z(placement.rotation_deg()))
         .then(&side);
     Ok(ConnectorAnchor {
         frame_in_board,

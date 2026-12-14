@@ -236,18 +236,17 @@ fn key(body: &PlanBody) -> u64 {
             }
             Contour::Outline(outline) => {
                 1u8.hash(&mut h);
-                hash_point(&mut h, outline.start);
+                outline.start.hash(&mut h);
                 outline.segments.len().hash(&mut h);
                 for segment in &outline.segments {
                     match *segment {
                         Segment::Line { to } => {
                             0u8.hash(&mut h);
-                            hash_point(&mut h, to);
+                            to.hash(&mut h);
                         }
-                        Segment::Arc { to, bulge } => {
+                        Segment::Arc(arc) => {
                             1u8.hash(&mut h);
-                            hash_point(&mut h, to);
-                            bulge.to_bits().hash(&mut h);
+                            arc.hash(&mut h);
                         }
                     }
                 }

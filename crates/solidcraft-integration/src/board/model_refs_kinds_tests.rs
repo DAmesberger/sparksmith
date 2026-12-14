@@ -60,7 +60,12 @@ fn r1(engine: &Engine) -> Fallible<Id> {
 }
 
 fn x_of(engine: &Engine, part: Id) -> f64 {
-    engine.project().placement_of(part).unwrap().position[0]
+    engine
+        .project()
+        .placement_of(part)
+        .unwrap()
+        .position
+        .to_mm_f64()[0]
 }
 
 /// The package R1 uses.
@@ -93,7 +98,7 @@ fn plus_x_face(state: &ModelState, body: &str, part: Id) -> Fallible<FeatureRef>
         face: ModelFaceRef {
             body: BodyName(body.into()),
             face: FaceName(names[i].clone()),
-            pick: arr(spots[i].ok_or("spot")?.point),
+            pick: crate::test_units::nm3(arr(spots[i].ok_or("spot")?.point)),
         },
     })
 }
@@ -102,7 +107,11 @@ fn plus_x_face(state: &ModelState, body: &str, part: Id) -> Fallible<FeatureRef>
 fn trace_x(engine: &Engine) -> Fallible<f64> {
     let t = engine.project().model_traces.first().ok_or("no trace")?;
     match t.geometry {
-        Some(FeatureGeometry::Line { a, b }) if (a[0] - b[0]).abs() < 1e-9 => Ok(a[0]),
+        Some(FeatureGeometry::Line { a, b })
+            if (a.to_mm_f64()[0] - b.to_mm_f64()[0]).abs() < 1e-9 =>
+        {
+            Ok(a.to_mm_f64()[0])
+        }
         other => Err(format!("{other:?}").into()),
     }
 }
@@ -121,7 +130,8 @@ fn a_generated_models_end_face_holds_the_part_to_the_edge() -> Fallible<()> {
         .ok_or("placement")?
         .clone();
     assert_eq!(
-        placement.rotation_deg, 0.0,
+        placement.rotation_deg(),
+        0.0,
         "the test reads x in the part frame"
     );
     let package = package_of(engine.project(), part)?;
@@ -131,7 +141,7 @@ fn a_generated_models_end_face_holds_the_part_to_the_edge() -> Fallible<()> {
     );
     let design = named::package(&package)?;
     let face = plus_x_face(design.state(), named::ENVELOPE_BODY, part)?;
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size.to_mm_f64()[0];
     let edge = right(&engine)?;
     apply(
         &mut engine,
@@ -400,7 +410,7 @@ fn a_step_face_is_inexact_after_a_new_file_until_picked_again() -> Fallible<()> 
     else {
         return Err("face".into());
     };
-    picked.pick = at;
+    picked.pick = crate::test_units::nm3(at);
     let dimension: PartDimension = engine.project().part_dimensions[0].clone();
     let mut again = dimension.clone();
     again.refs[0] = BoardRef::Part(FeatureRef::Face {
@@ -441,7 +451,7 @@ fn a_gltf_face_is_refused_with_the_mesh_finding() -> Fallible<()> {
         face: ModelFaceRef {
             body: BodyName("body".into()),
             face: FaceName("F1:top".into()),
-            pick: [0.0, 0.0, 0.5],
+            pick: crate::test_units::nm3([0.0, 0.0, 0.5]),
         },
     };
     let before = engine.to_file();
@@ -500,7 +510,7 @@ fn a_3d_pick_on_a_generated_end_face_holds_r1_to_the_edge() -> Fallible<()> {
     else {
         return Err("face".into());
     };
-    let at = board_point(&engine, part, &package, face.pick)?;
+    let at = board_point(&engine, part, &package, face.pick.map(|n| n.to_mm_f64()))?;
     let (picked, trace) = sparksmith_core::layout::dimensions::model::pick(
         engine.project(),
         &crate::board::SketchBoardEvaluator,
@@ -515,7 +525,7 @@ fn a_3d_pick_on_a_generated_end_face_holds_r1_to_the_edge() -> Fallible<()> {
     let FeatureGeometry::Line { a, .. } = trace else {
         return Err(format!("{trace:?}").into());
     };
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size.to_mm_f64()[0];
     let edge = right(&engine)?;
     apply(
         &mut engine,
@@ -527,12 +537,12 @@ fn a_3d_pick_on_a_generated_end_face_holds_r1_to_the_edge() -> Fallible<()> {
         engine.project().model_traces[0].status,
         ReferenceStatus::Resolved
     );
-    assert!((x_of(&engine, part) + a[0] - width).abs() < 1e-6);
+    assert!((x_of(&engine, part) + a.to_mm_f64()[0] - width).abs() < 1e-6);
     edit(
         &mut engine,
         vec![set("width", &format!("{} mm", width + 10.0))],
     )?;
-    assert!((x_of(&engine, part) + a[0] - (width + 10.0)).abs() < 1e-6);
+    assert!((x_of(&engine, part) + a.to_mm_f64()[0] - (width + 10.0)).abs() < 1e-6);
     Ok(())
 }
 
@@ -546,7 +556,8 @@ fn a_3d_pick_on_a_gltf_model_is_refused_with_the_mesh_finding() -> Fallible<()> 
         .project()
         .placement_of(part)
         .ok_or("placement")?
-        .position;
+        .position
+        .to_mm_f64();
     let refused = sparksmith_core::layout::dimensions::model::pick(
         engine.project(),
         &crate::board::SketchBoardEvaluator,

@@ -5,7 +5,8 @@
 #![allow(dead_code)]
 use sparksmith_core::layout;
 use sparksmith_core::model::{Layer, Placement, Stackup};
-use sparksmith_core::{Engine, Id, Project, Track, Via, ViaSpan};
+use sparksmith_core::units::{Angle, Nm, PointNm};
+use sparksmith_core::{Engine, Id, Project, Track, Via, ViaSpan, ViaTenting};
 
 pub type Fallible<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -31,7 +32,9 @@ pub const BOARD: [f64; 2] = [500.0, 560.0];
 pub fn large_board() -> Fallible<Project> {
     let mut p = Engine::showcase()?.project().clone();
     p.stackup = Stackup::preset(4)?;
-    p.board_size = BOARD;
+    let pt = |xy: [f64; 2]| PointNm::from_mm_f64_rounded(xy).unwrap_or_default();
+    let nm = |mm: f64| Nm::from_mm_f64_rounded(mm).unwrap_or_default();
+    p.board_size = pt(BOARD);
     for fill in p.fills.iter_mut() {
         fill.computed = None;
     }
@@ -43,11 +46,12 @@ pub fn large_board() -> Fallible<Project> {
         .placements
         .iter()
         .filter(|placement| {
+            let pos = placement.position.to_mm_f64();
             pads.iter()
                 .filter(|pad| pad.instance == placement.instance)
                 .all(|pad| {
-                    (pad.position[0] - placement.position[0]).abs() < PART_PITCH * 0.3
-                        && (pad.position[1] - placement.position[1]).abs() < PART_PITCH * 0.3
+                    (pad.position[0] - pos[0]).abs() < PART_PITCH * 0.3
+                        && (pad.position[1] - pos[1]).abs() < PART_PITCH * 0.3
                 })
         })
         .cloned()
@@ -66,11 +70,11 @@ pub fn large_board() -> Fallible<Project> {
         p.instances.push(instance);
         p.placements.push(Placement {
             instance: id,
-            position: [
+            position: pt([
                 PART_ORIGIN[0] + (k % columns) as f64 * PART_PITCH,
                 PART_ORIGIN[1] + (k / columns) as f64 * PART_PITCH,
-            ],
-            rotation_deg: 0.0,
+            ]),
+            rotation_mdeg: Angle::ZERO,
             layer: Layer::Top,
             locked: false,
             fill_override: Default::default(),
@@ -86,15 +90,16 @@ pub fn large_board() -> Fallible<Project> {
             p.vias.push(Via {
                 id,
                 net: if (i + j) % 2 == 0 { a } else { b },
-                position: [
+                position: pt([
                     VIA_ORIGIN[0] + i as f64 * PITCH,
                     VIA_ORIGIN[1] + j as f64 * PITCH,
-                ],
-                drill: 0.3,
-                diameter: 0.6,
+                ]),
+                drill_nm: nm(0.3),
+                diameter_nm: nm(0.6),
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             });
         }
@@ -111,10 +116,11 @@ pub fn large_board() -> Fallible<Project> {
                 p.tracks.push(Track {
                     id,
                     net,
-                    start: [x, y],
-                    end: [x + length, y],
-                    width: TRACK_WIDTH,
+                    start: pt([x, y]),
+                    end: pt([x + length, y]),
+                    width_nm: nm(TRACK_WIDTH),
                     layer: *layer,
+                    teardrop: None,
                     locked: false,
                 });
             }

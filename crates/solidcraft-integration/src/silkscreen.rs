@@ -93,7 +93,7 @@ pub fn films(project: &Project, legend: &Legend<'_>, memo: &Memo) -> Result<(Vec
         let reach = reach.inflated(NEAR_MM);
         let near = sides
             .entry(side)
-            .or_insert_with(|| Near::of(legend, side, silk.pad_clearance));
+            .or_insert_with(|| Near::of(legend, side, silk.pad_clearance_nm.to_mm_f64()));
         // A board text has no pick identity of a part.
         let item = match whose {
             layout::Whose::Part(instance) => legend.picks.get(&instance).copied(),

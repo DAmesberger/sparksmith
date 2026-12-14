@@ -94,13 +94,15 @@ fn the_parity_check_finds_a_dropped_added_or_reshaped_mesh() -> Result<()> {
     // A track meshed 0.1 mm wider than planned.
     let project = showcase()?;
     let track = &project.tracks[0];
-    let length = (track.end[0] - track.start[0]).hypot(track.end[1] - track.start[1]);
+    let s = track.start.to_mm_f64();
+    let e = track.end.to_mm_f64();
+    let length = (e[0] - s[0]).hypot(e[1] - s[1]);
     let mut wider = plan.clone();
     wider.tracks[0].body.loops = vec![
         crate::project::polygon(&crate::project::track_outline(
             [0.0, 0.0],
             [length, 0.0],
-            track.width + 0.1,
+            track.width_nm.to_mm_f64() + 0.1,
         ))
         .ok_or_else(|| Error::Verification("no track".into()))?,
     ];
@@ -152,10 +154,8 @@ fn the_laminate_is_one_body_per_slab() -> Result<()> {
         assert!(g.min[2] >= low - 1e-9 && g.max[2] <= high + 1e-9);
         spans.push([g.min[2], g.max[2]]);
         let via = &project.vias[0];
-        let hit = g.raycast(
-            Vec3::new(via.position[0], via.position[1], 10.0),
-            Vec3::new(0.0, 0.0, -1.0),
-        );
+        let [vx, vy] = via.position.to_mm_f64();
+        let hit = g.raycast(Vec3::new(vx, vy, 10.0), Vec3::new(0.0, 0.0, -1.0));
         assert!(hit.is_none(), "{:?} is drilled at a via", slab.source);
     }
     spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
@@ -177,10 +177,9 @@ fn the_laminate_is_one_body_per_slab() -> Result<()> {
             matches!(s.source, Origin::Laminate(Level::Foil { layer, .. }) if layer == inner.layer)
         })
         .ok_or_else(|| Error::Verification("no foil level".into()))?;
-    let mid = [
-        (inner.start[0] + inner.end[0]) / 2.0,
-        (inner.start[1] + inner.end[1]) / 2.0,
-    ];
+    let is = inner.start.to_mm_f64();
+    let ie = inner.end.to_mm_f64();
+    let mid = [(is[0] + ie[0]) / 2.0, (is[1] + ie[1]) / 2.0];
     let g = &level.geometry;
     let z = (g.min[2] + g.max[2]) / 2.0;
     let up = g.raycast(Vec3::new(mid[0], mid[1], z), Vec3::new(0.0, 0.0, 1.0));
@@ -208,10 +207,10 @@ fn bodies_alike_share_one_mesh() -> Result<()> {
         })
         .collect();
     assert!(barrels.len() > 1);
-    let sizes: std::collections::HashSet<(u64, u64)> = project
+    let sizes: std::collections::HashSet<(i64, i64)> = project
         .vias
         .iter()
-        .map(|v| (v.drill.to_bits(), v.diameter.to_bits()))
+        .map(|v| (v.drill_nm.get(), v.diameter_nm.get()))
         .collect();
     let meshes: std::collections::HashSet<usize> = barrels
         .iter()
@@ -236,7 +235,8 @@ fn an_edit_meshes_only_what_it_changed() -> Result<()> {
     let (_, again) = bodies(&plan, &plan_sources(&plan), &mut memo)?;
     assert_eq!(again.meshed, 0);
     assert_eq!(again.reused, cold.meshed);
-    project.tracks[0].width += 0.05;
+    project.tracks[0].width_nm =
+        crate::test_units::nm(project.tracks[0].width_nm.to_mm_f64() + 0.05);
     let wider = plan::of(&project)?;
     let (bodies, edited) = bodies(&wider, &plan_sources(&wider), &mut memo)?;
     assert_eq!(edited.meshed, 1, "{edited:?}");
@@ -304,10 +304,9 @@ fn a_meshed_model_picks_every_flat_body_as_its_object() -> Result<()> {
     // A ray down onto the middle of each track meets that track first among
     // the flat bodies.
     for track in &project.tracks {
-        let mid = [
-            (track.start[0] + track.end[0]) / 2.0,
-            (track.start[1] + track.end[1]) / 2.0,
-        ];
+        let ts = track.start.to_mm_f64();
+        let te = track.end.to_mm_f64();
+        let mid = [(ts[0] + te[0]) / 2.0, (ts[1] + te[1]) / 2.0];
         let (z, down) = if track.layer == sparksmith_core::CopperLayer::Bottom {
             (-10.0, 1.0)
         } else {
@@ -355,7 +354,8 @@ fn an_update_of_a_meshed_model_stays_meshed() -> Result<()> {
     let sources = SourceCache::default();
     let live = build_flat(&project, &sources, None, Flat::Meshed)?;
     let held = live.meshes.len();
-    project.tracks[0].width += 0.05;
+    project.tracks[0].width_nm =
+        crate::test_units::nm(project.tracks[0].width_nm.to_mm_f64() + 0.05);
     let (updated, how) = crate::project::update(live, &project, &sources, None)?;
     assert_eq!(updated.flat(), Flat::Meshed);
     assert_eq!(how, crate::project::Rebuilt::InPlace);
@@ -393,7 +393,7 @@ fn a_plan_from_the_memo_is_the_plan_made_anew() -> Result<()> {
     let first = plan::of_pads(&project, &pads, &mut memo)?;
     assert_eq!(format!("{first:?}"), format!("{:?}", plan::of(&project)?));
     for track in &mut project.tracks {
-        track.width += 0.05;
+        track.width_nm = crate::test_units::nm(track.width_nm.to_mm_f64() + 0.05);
     }
     let refilled =
         refill(&project, RefillTarget::All).map_err(|e| Error::Verification(e.to_string()))?;
@@ -420,7 +420,7 @@ fn a_plan_from_the_memo_is_the_plan_made_anew() -> Result<()> {
 fn the_meshed_laminate_has_the_board_outlines_edges() -> Result<()> {
     let _context = crate::looks::test_context().map(|c| c.enter());
     let project = showcase()?;
-    let [width, depth] = project.board_size;
+    let [width, depth] = project.board_size.to_mm_f64();
     let (_, bodies, _) = meshed(&project)?;
     let slabs: Vec<&Meshed> = bodies
         .iter()

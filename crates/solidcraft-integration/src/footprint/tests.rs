@@ -836,7 +836,7 @@ fn a_custom_profile_pad_keeps_its_exact_outline() -> Result<()> {
             .iter()
             .all(|s| matches!(s, Segment::Line { .. }))
     );
-    let mut corners: Vec<[f64; 2]> = outline.segments.iter().map(Segment::to).collect();
+    let mut corners: Vec<[f64; 2]> = outline.segments.iter().map(Segment::to_mm).collect();
     corners.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     assert_eq!(
         corners,

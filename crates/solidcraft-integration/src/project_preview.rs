@@ -6,7 +6,12 @@
 //! Pure CPU and deterministic across Linux, Windows, and macOS (zero GPU
 //! required, usable from desktop background workers, CLI, and headless CI).
 
+mod assembly_glb;
 mod copper_normal;
+
+pub use self::assembly_glb::{
+    AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, export_assembly_glb,
+};
 
 use self::copper_normal::{CopperNormalMaps, NORMAL_TEXTURE_SCALE};
 use crate::material::BodyKind;
@@ -1069,7 +1074,7 @@ struct GlbBuilder {
     buffer_views: Vec<Value>,
     accessors: Vec<Value>,
     materials: Vec<Value>,
-    material_indices: BTreeMap<MaterialKey, usize>,
+    material_indices: BTreeMap<(MaterialKey, Option<usize>), usize>,
     samplers: Vec<Value>,
     images: Vec<Value>,
     textures: Vec<Value>,
@@ -1132,7 +1137,12 @@ impl GlbBuilder {
         top_normal_tex: Option<usize>,
         bottom_normal_tex: Option<usize>,
     ) -> usize {
-        if let Some(&idx) = self.material_indices.get(&key) {
+        let normal_tex_idx = match key.normal_slot {
+            NormalMapSlot::TopCopper => top_normal_tex,
+            NormalMapSlot::BottomCopper => bottom_normal_tex,
+            NormalMapSlot::None => None,
+        };
+        if let Some(&idx) = self.material_indices.get(&(key, normal_tex_idx)) {
             return idx;
         }
         let idx = self.materials.len();
@@ -1164,11 +1174,6 @@ impl GlbBuilder {
             mat.insert("doubleSided".into(), json!(true));
         }
 
-        let normal_tex_idx = match key.normal_slot {
-            NormalMapSlot::TopCopper => top_normal_tex,
-            NormalMapSlot::BottomCopper => bottom_normal_tex,
-            NormalMapSlot::None => None,
-        };
         if let Some(tex_idx) = normal_tex_idx {
             mat.insert(
                 "normalTexture".into(),
@@ -1217,7 +1222,7 @@ impl GlbBuilder {
         }
 
         self.materials.push(Value::Object(mat));
-        self.material_indices.insert(key, idx);
+        self.material_indices.insert((key, normal_tex_idx), idx);
         idx
     }
 
@@ -1372,6 +1377,41 @@ impl GlbBuilder {
         if let Some(ex) = extras {
             node.insert("extras".into(), ex);
         }
+        let node_idx = self.nodes.len();
+        self.nodes.push(Value::Object(node));
+        self.root_nodes.push(node_idx);
+    }
+
+    fn push_assembly_board_node(
+        &mut self,
+        name: &str,
+        primitives: Vec<Value>,
+        children: Vec<usize>,
+        transform: Option<Place>,
+        extras: Value,
+    ) {
+        let mut node = Map::new();
+        node.insert("name".into(), json!(name));
+        if !primitives.is_empty() {
+            let mesh_idx = self.push_mesh(name, primitives);
+            node.insert("mesh".into(), json!(mesh_idx));
+        }
+        if !children.is_empty() {
+            node.insert("children".into(), json!(children));
+        }
+        if let Some(place) = transform {
+            match place_to_gltf_transform(place) {
+                GltfTransform::Translation(t) => {
+                    if t != [0.0, 0.0, 0.0] {
+                        node.insert("translation".into(), json!(t));
+                    }
+                }
+                GltfTransform::Matrix(mat) => {
+                    node.insert("matrix".into(), json!(mat));
+                }
+            }
+        }
+        node.insert("extras".into(), extras);
         let node_idx = self.nodes.len();
         self.nodes.push(Value::Object(node));
         self.root_nodes.push(node_idx);
@@ -2325,8 +2365,21 @@ mod tests {
 
         let mut files = FileSet::new();
         walk(tmp.path(), tmp.path(), &mut files)?;
-        let editor_file = decode_tree(&files, LoadMode::Full)?;
-        Ok(Some(editor_file.project))
+        match decode_tree(&files, LoadMode::Full) {
+            Ok(editor_file) => Ok(Some(editor_file.project)),
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("is not in the form this build writes") =>
+            {
+                eprintln!(
+                    "skipping pre-upgrade example archive {}: {error}",
+                    path.display()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[test]

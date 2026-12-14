@@ -6,7 +6,14 @@
 //! function here instead of string literals across the adapter. Tests run the
 //! session with strict parameter checking for the commands that have
 //! contracts.
+#[cfg(test)]
+mod deep_sc_tests;
 pub mod files;
+pub mod harness;
+
+pub use self::harness::{
+    WireHarnessScCreated, WireHarnessScSpec, add_wire_harnesses_to_doc, export_wire_harness_sc,
+};
 
 use crate::material::Material;
 use crate::pad_outline::{Contour, bulge_midpoint};
@@ -17,6 +24,23 @@ use sparksmith_core::Layer;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Default SolidCraft v0.64.0 native container file extension (without dot).
+pub const DEFAULT_EXTENSION: &str = "sc";
+/// Legacy SolidCraft container file extension still accepted when reading or
+/// linking older CAD files (without dot).
+pub const LEGACY_EXTENSION: &str = "solidcraft";
+/// Reverse-DNS component metadata key attaching Sparksmith BOM / placement
+/// identity to placed 3D components inside generated `.sc` documents.
+pub const COMPONENT_METADATA_KEY: &str = "io.sparksmith.component";
+
+/// Container generator metadata stamped into `container.json` on save.
+pub fn generator_metadata() -> Value {
+    json!({
+        "name": "Sparksmith",
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
 
 /// Body names per `appearance.assign` call.
 pub(crate) const APPEARANCE_CHUNK: usize = 1024;
@@ -235,6 +259,7 @@ impl Native {
     pub fn new(name: &str) -> Result<Self> {
         let mut native = Self::with(Session::default());
         native.call("file.new", json!({"name": name}))?;
+        native.session.doc_mut().container_generator = Some(generator_metadata());
         Ok(native)
     }
 
@@ -512,7 +537,7 @@ impl Native {
         use i_overlay::core::overlay::Overlay;
         use i_overlay::core::overlay_rule::OverlayRule;
         use i_overlay::i_float::int::point::IntPoint;
-        use sparksmith_core::library::{Outline as CoreOutline, Segment};
+        use sparksmith_core::library::Outline as CoreOutline;
 
         const UNITS: f64 = 1e6;
         const MAX_UNITS: i64 = 1_000_000_000;
@@ -535,16 +560,12 @@ impl Native {
         let from_grid = |p: IntPoint<i64>| [p.x as f64 / UNITS, p.y as f64 / UNITS];
         let to_contour = |ring: &[IntPoint<i64>]| -> Option<Contour> {
             let points: Vec<[f64; 2]> = ring.iter().map(|p| from_grid(*p)).collect();
-            let (first, rest) = points.split_first()?;
             if points.len() < 3 {
                 return None;
             }
-            let mut segments: Vec<Segment> = rest.iter().map(|&to| Segment::Line { to }).collect();
-            segments.push(Segment::Line { to: *first });
-            Some(Contour::Outline(CoreOutline {
-                start: *first,
-                segments,
-            }))
+            CoreOutline::from_polygon_mm(&points)
+                .ok()
+                .map(Contour::Outline)
         };
         let rect_ring = |x0: i64, y0: i64, x1: i64, y1: i64| {
             vec![
@@ -906,20 +927,23 @@ impl Native {
             .iter()
             .all(|s| matches!(s, Segment::Line { .. }))
         {
-            let mut points = vec![outline.start];
-            points.extend(outline.segments.iter().map(Segment::to));
+            let mut points = vec![outline.start.to_mm_f64()];
+            points.extend(outline.segments.iter().map(Segment::to_mm));
             if points.len() > 2 && points.first() == points.last() {
                 points.pop();
             }
             self.call("sketch.line", json!({"points": points, "closed": true}))?;
             return Ok(());
         }
-        let mut from = outline.start;
+        let mut from_nm = outline.start;
+        let mut from = from_nm.to_mm_f64();
         let mut run: Vec<[f64; 2]> = vec![from];
         for segment in &outline.segments {
             match *segment {
-                Segment::Line { to } => run.push(to),
-                Segment::Arc { to, bulge } => {
+                Segment::Line { to } => run.push(to.to_mm_f64()),
+                Segment::Arc(arc) => {
+                    let to = arc.end.to_mm_f64();
+                    let bulge = arc.to_bulge(from_nm);
                     self.lines(&mut run)?;
                     self.call(
                         "sketch.arc.three_point",
@@ -929,7 +953,8 @@ impl Native {
                     run.push(to);
                 }
             }
-            from = segment.to();
+            from_nm = segment.to();
+            from = from_nm.to_mm_f64();
         }
         self.lines(&mut run)
     }
@@ -1019,13 +1044,19 @@ impl Native {
                 if ids.len() != outline.segments.len() {
                     return Err(Error::Invalid("a named loop has one id per segment".into()));
                 }
-                let mut from = outline.start;
+                let mut from_nm = outline.start;
+                let mut from = from_nm.to_mm_f64();
                 for (segment, id) in outline.segments.iter().zip(ids.iter()) {
                     match *segment {
                         Segment::Line { to } => {
-                            self.call("sketch.line", json!({"points": [from, to], "ids": [id]}))?;
+                            self.call(
+                                "sketch.line",
+                                json!({"points": [from, to.to_mm_f64()], "ids": [id]}),
+                            )?;
                         }
-                        Segment::Arc { to, bulge } => {
+                        Segment::Arc(arc) => {
+                            let to = arc.end.to_mm_f64();
+                            let bulge = arc.to_bulge(from_nm);
                             self.call(
                                 "sketch.arc.three_point",
                                 json!({"start": from, "end": to,
@@ -1033,7 +1064,8 @@ impl Native {
                             )?;
                         }
                     }
-                    from = segment.to();
+                    from_nm = segment.to();
+                    from = from_nm.to_mm_f64();
                 }
             }
         }
@@ -1090,14 +1122,26 @@ impl Native {
     }
 
     /// Create [`Self::board_joint_at`] joints one by one via upstream
+    /// `joint.create`, returning each created joint's SolidCraft ID in order.
+    pub fn board_joints_with_ids(
+        &mut self,
+        joints: &[(BoardJoint, JointFrame, Option<String>)],
+    ) -> Result<Vec<u64>> {
+        let mut ids = Vec::with_capacity(joints.len());
+        for (joint, frame, lift) in joints {
+            let reply = self.call("joint.create", joint_params(joint, frame, lift.as_deref()))?;
+            ids.push(id(&reply, "joint")?);
+        }
+        Ok(ids)
+    }
+
+    /// Create [`Self::board_joint_at`] joints one by one via upstream
     /// `joint.create`.
     pub fn board_joints(
         &mut self,
         joints: &[(BoardJoint, JointFrame, Option<String>)],
     ) -> Result<()> {
-        for (joint, frame, lift) in joints {
-            self.call("joint.create", joint_params(joint, frame, lift.as_deref()))?;
-        }
+        let _ = self.board_joints_with_ids(joints)?;
         Ok(())
     }
 
@@ -1139,6 +1183,81 @@ impl Native {
         Ok(())
     }
 
+    /// Attach a reverse-DNS metadata object (e.g. [`COMPONENT_METADATA_KEY`])
+    /// onto a SolidCraft component definition via `component.metadata.set`.
+    pub fn set_component_metadata(
+        &mut self,
+        component: u64,
+        key: &str,
+        value: Value,
+    ) -> Result<()> {
+        self.call(
+            "component.metadata.set",
+            json!({"component": component, "values": {key: value}}),
+        )?;
+        Ok(())
+    }
+
+    /// Store a raw file under SolidCraft's official `plugins/<plugin-id>/...`
+    /// container slot (`doc.plugin_data`).
+    pub fn set_plugin_file(&mut self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        if !solidcraft_engine::doc::plugin_data::valid_key(key) {
+            return Err(Error::Invalid(format!(
+                "invalid SolidCraft plugin data key `{key}`"
+            )));
+        }
+        self.session
+            .doc_mut()
+            .plugin_data
+            .insert(key.to_owned(), bytes.into());
+        Ok(())
+    }
+
+    /// Read a raw file from SolidCraft's official `plugins/<plugin-id>/...`
+    /// container slot (`doc.plugin_data`).
+    pub fn plugin_file(&self, key: &str) -> Option<&[u8]> {
+        self.session.doc.plugin_data.get(key).map(|b| b.as_bytes())
+    }
+
+    /// Configure SolidCraft's native configuration table (`config.configure`)
+    /// with feature suppressions, joint suppressions, and/or parameters.
+    pub fn configure_table(
+        &mut self,
+        features: &[u64],
+        joints: &[u64],
+        params: &[&str],
+    ) -> Result<Value> {
+        let mut obj = serde_json::Map::new();
+        if !features.is_empty() {
+            obj.insert("features".into(), json!(features));
+        }
+        if !joints.is_empty() {
+            obj.insert("joints".into(), json!(joints));
+        }
+        if !params.is_empty() {
+            obj.insert("params".into(), json!(params));
+        }
+        self.call("config.configure", Value::Object(obj))
+    }
+
+    /// Create or update one row in SolidCraft's native `ConfigTable`
+    /// (`config.row`), which assigns a deterministic FNV-1a row identity.
+    pub fn set_config_row(
+        &mut self,
+        name: &str,
+        values: serde_json::Map<String, Value>,
+    ) -> Result<Value> {
+        self.call(
+            "config.row",
+            json!({"name": name, "values": Value::Object(values)}),
+        )
+    }
+
+    /// Activate a named row in SolidCraft's native `ConfigTable`.
+    pub fn activate_config_row(&mut self, row: &str) -> Result<Value> {
+        self.call("config.activate", json!({"row": row}))
+    }
+
     /// The first failed feature, if evaluation did not succeed.
     pub fn evaluation_error(&self) -> Option<String> {
         self.session
@@ -1164,7 +1283,7 @@ impl Native {
         validate_path(logical_destination)?;
         if Path::new(output.path()).try_exists()? {
             return Err(Error::Invalid(
-                "output exists; choose a new .solidcraft filename".into(),
+                "output exists; choose a new .sc filename".into(),
             ));
         }
         output.writer.write_new(output.path(), &mut |staged| {
@@ -1315,20 +1434,23 @@ fn dxf(contours: &[Contour]) -> Result<String> {
             Contour::Outline(outline) => {
                 // Vertex k carries the bulge of the segment from it to the
                 // next; the closing segment ends at the start again.
-                let mut vertices = vec![(outline.start, 0.0)];
+                let start_mm = outline.start.to_mm_f64();
+                let mut vertices = vec![(start_mm, 0.0)];
+                let mut from_nm = outline.start;
                 for segment in &outline.segments {
                     let (to, bulge) = match *segment {
-                        Segment::Line { to } => (to, 0.0),
-                        Segment::Arc { to, bulge } => (to, bulge),
+                        Segment::Line { to } => (to.to_mm_f64(), 0.0),
+                        Segment::Arc(arc) => (arc.end.to_mm_f64(), arc.to_bulge(from_nm)),
                     };
                     if let Some(last) = vertices.last_mut() {
                         last.1 = bulge;
                     }
                     vertices.push((to, 0.0));
+                    from_nm = segment.to();
                 }
                 // A closed polyline repeats no point: drop a final point
                 // back at the start, keeping the bulge before it.
-                if vertices.len() > 2 && vertices.last().map(|v| v.0) == Some(outline.start) {
+                if vertices.len() > 2 && vertices.last().map(|v| v.0) == Some(start_mm) {
                     vertices.pop();
                 }
                 let _ = write!(out, "0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n1\n", vertices.len());
@@ -1351,12 +1473,13 @@ fn dxf(contours: &[Contour]) -> Result<String> {
 
 pub fn validate_path(path: &str) -> Result<()> {
     if path.len() > 4095
-        || Path::new(path)
-            .extension()
-            .is_none_or(|ext| ext != "solidcraft")
+        || Path::new(path).extension().is_none_or(|ext| {
+            !ext.eq_ignore_ascii_case(DEFAULT_EXTENSION)
+                && !ext.eq_ignore_ascii_case(LEGACY_EXTENSION)
+        })
     {
         return Err(Error::Invalid(
-            "use a .solidcraft path shorter than 4096 bytes".into(),
+            "use a .sc or .solidcraft path shorter than 4096 bytes".into(),
         ));
     }
     Ok(())

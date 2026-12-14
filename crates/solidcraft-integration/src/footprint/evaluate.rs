@@ -14,7 +14,7 @@ use solidcraft_engine::sketch::{
     solve_after_edit_with_analysis,
 };
 use sparksmith_core::diagnostics::{Finding, ObjectRef, Stage};
-use sparksmith_core::geometry::{Point, Shape};
+use sparksmith_core::geometry::Shape;
 use sparksmith_core::ids::PadId;
 use sparksmith_core::library::footprint_source::{
     DerivedGraphic, EvaluatedPad, Evaluation, EvaluationRequest, GenerationKey, GraphicRole,
@@ -395,11 +395,11 @@ fn paste_windows(
                 }
             }
             PadShape::Custom { outline } => {
-                let mut points = vec![outline.start];
+                let mut points = vec![outline.start.to_mm_f64()];
                 for s in &outline.segments {
                     match s {
-                        Segment::Line { to } => points.push(*to),
-                        Segment::Arc { .. } => {
+                        Segment::Line { to } => points.push(to.to_mm_f64()),
+                        Segment::Arc(_) => {
                             return Err(problem(BAD, "a paste window is a circle or a polygon"));
                         }
                     }
@@ -962,10 +962,6 @@ pub(crate) fn q(v: f64) -> Outcome<f64> {
     Ok(k / 1e6 + 0.0)
 }
 
-fn qp(p: Point) -> Outcome<Point> {
-    Ok([q(p[0])?, q(p[1])?])
-}
-
 /// A solved shape stored: rounded to whole nanometres, the 1e-6 mm
 /// quantum ([`ShapeNm::from_mm_rounded`]).
 fn stored_shape(shape: &Shape) -> Outcome<ShapeNm> {
@@ -985,20 +981,11 @@ fn fold(pad: &mut Pad) -> Outcome<()> {
 fn q_pad(pad: &mut Pad) -> Outcome<()> {
     fold(pad)?;
     match &mut pad.shape {
-        PadShape::Rect { .. } | PadShape::Oblong { .. } | PadShape::Circle { .. } => {}
+        PadShape::Rect { .. }
+        | PadShape::Oblong { .. }
+        | PadShape::Circle { .. }
+        | PadShape::Custom { .. } => {}
         PadShape::RoundRect { radius_ratio, .. } => *radius_ratio = q(*radius_ratio)?,
-        PadShape::Custom { outline } => {
-            outline.start = qp(outline.start)?;
-            for s in &mut outline.segments {
-                match s {
-                    Segment::Line { to } => *to = qp(*to)?,
-                    Segment::Arc { to, bulge } => {
-                        *to = qp(*to)?;
-                        *bulge = (*bulge * 1e9).round() / 1e9 + 0.0;
-                    }
-                }
-            }
-        }
     }
     Ok(())
 }

@@ -407,7 +407,11 @@ mod tests {
             at: [5.0, 5.0],
             drill: 0.3,
             diameter: 0.6,
-            tented,
+            tenting: if tented {
+                sparksmith_core::ViaTenting::Both
+            } else {
+                sparksmith_core::ViaTenting::None
+            },
             capped: false,
             mask_opening: 0.7,
         }
@@ -447,7 +451,7 @@ mod tests {
             assert_eq!(dome.layer, Some(CopperLayer::from(side)));
             assert_eq!(dome.item, Some(7));
             // It covers the ring and its skirt, above the copper's crown.
-            let crown = 0.035 + sparksmith_core::Stackup::default().mask_um / 1000.0;
+            let crown = 0.035 + sparksmith_core::Stackup::default().mask_nm.to_mm_f64();
             // The shipped tent skirt.
             let r = 0.3 + 0.08;
             assert!((dome.max[0] - dome.min[0] - 2.0 * r).abs() < 1e-6);

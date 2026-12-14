@@ -111,7 +111,16 @@ fn a_part_held_at_half_the_width_keeps_its_tracks_when_the_width_changes() -> Fa
     edit(&mut engine, vec![set("width", "80 mm")])?;
     let project = engine.project();
     let moved = pad(project, r2, 0)?;
-    assert!((project.placement_of(r2).ok_or("placement")?.position[0] - 40.0).abs() < 1e-6);
+    assert!(
+        (project
+            .placement_of(r2)
+            .ok_or("placement")?
+            .position
+            .to_mm_f64()[0]
+            - 40.0)
+            .abs()
+            < 1e-6
+    );
     let first = project.tracks.first().ok_or("track")?;
     let second = project.tracks.get(1).ok_or("track")?;
     let (was_first, was_second) = (
@@ -119,7 +128,9 @@ fn a_part_held_at_half_the_width_keeps_its_tracks_when_the_width_changes() -> Fa
         tracks.get(1).ok_or("track")?,
     );
     let way = |t: &sparksmith_core::Track| {
-        let (dx, dy) = (t.end[0] - t.start[0], t.end[1] - t.start[1]);
+        let s = t.start.to_mm_f64();
+        let e = t.end.to_mm_f64();
+        let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
         let length = dx.hypot(dy);
         [dx / length, dy / length]
     };
@@ -160,12 +171,13 @@ fn a_route_between_parts_that_slide_two_ways_keeps_its_directions() -> Fallible<
         .find(|e| e.name.0 == "top")
         .map(|e| e.curve.clone())
         .ok_or("no top edge")?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let below = h - engine
         .project()
         .placement_of(r1)
         .ok_or("placement")?
-        .position[1];
+        .position
+        .to_mm_f64()[1];
     apply(
         &mut engine,
         Operation::Dimension(DimensionCommand::Add {
@@ -194,15 +206,25 @@ fn a_route_between_parts_that_slide_two_ways_keeps_its_directions() -> Fallible<
     let project = engine.project();
     let slid = |part: Id| -> Fallible<Point> {
         let (was, now) = (
-            before.placement_of(part).ok_or("placement")?.position,
-            project.placement_of(part).ok_or("placement")?.position,
+            before
+                .placement_of(part)
+                .ok_or("placement")?
+                .position
+                .to_mm_f64(),
+            project
+                .placement_of(part)
+                .ok_or("placement")?
+                .position
+                .to_mm_f64(),
         );
         Ok([now[0] - was[0], now[1] - was[1]])
     };
     assert!(close(slid(r1)?, [0.0, 4.0]), "{:?}", slid(r1)?);
     assert!(close(slid(r2)?, [5.0, 0.0]), "{:?}", slid(r2)?);
     let way = |t: &sparksmith_core::Track| {
-        let (dx, dy) = (t.end[0] - t.start[0], t.end[1] - t.start[1]);
+        let s = t.start.to_mm_f64();
+        let e = t.end.to_mm_f64();
+        let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
         let length = dx.hypot(dy);
         [dx / length, dy / length]
     };
@@ -235,12 +257,12 @@ fn a_route_between_parts_that_slide_two_ways_keeps_its_directions() -> Fallible<
 #[test]
 fn a_narrower_board_takes_the_copper_its_held_part_carries() -> Fallible<()> {
     let (mut engine, r2) = held_and_routed()?;
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size_mm()[0];
     let tracks = engine.project().tracks.clone();
     let reach = |p: &Project| {
         p.tracks
             .iter()
-            .flat_map(|t| [t.start[0], t.end[0]])
+            .flat_map(|t| [t.start.to_mm_f64()[0], t.end.to_mm_f64()[0]])
             .fold(0.0, f64::max)
     };
     edit(
@@ -254,8 +276,12 @@ fn a_narrower_board_takes_the_copper_its_held_part_carries() -> Fallible<()> {
     );
     edit(&mut engine, vec![set("width", &format!("{width} mm"))])?;
     let project = engine.project();
-    assert_eq!(project.board_size[0], width);
-    let at = project.placement_of(r2).ok_or("placement")?.position;
+    assert_eq!(project.board_size_mm()[0], width);
+    let at = project
+        .placement_of(r2)
+        .ok_or("placement")?
+        .position
+        .to_mm_f64();
     assert!((at[0] - width / 2.0).abs() < 1e-6, "{at:?}");
     assert!(reach(project) < width, "{}", reach(project));
     assert_eq!(unrouted(project), 0);
@@ -281,12 +307,13 @@ fn a_turned_part_carries_its_via_and_track_ends_rigidly() -> Fallible<()> {
     with_via.vias.push(Via {
         id,
         net,
-        position: pad_at,
-        drill: 0.3,
-        diameter: 0.6,
+        position: crate::test_units::pt(pad_at),
+        drill_nm: crate::test_units::nm(0.3),
+        diameter_nm: crate::test_units::nm(0.6),
         span: ViaSpan::Through,
-        tented: true,
+        tenting: sparksmith_core::ViaTenting::Both,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     let mut after = with_via.clone();
@@ -295,9 +322,9 @@ fn a_turned_part_carries_its_via_and_track_ends_rigidly() -> Fallible<()> {
         .iter_mut()
         .find(|p| p.instance == r2)
         .ok_or("placement")?;
-    let origin = p.position;
-    p.position = [origin[0] + 3.0, origin[1] + 1.0];
-    p.rotation_deg += 90.0;
+    let origin = p.position.to_mm_f64();
+    p.position = crate::test_units::pt([origin[0] + 3.0, origin[1] + 1.0]);
+    p.rotation_mdeg = crate::test_units::deg(p.rotation_deg() + 90.0);
     carry(
         &with_via,
         &mut after,
@@ -319,7 +346,7 @@ fn a_turned_part_carries_its_via_and_track_ends_rigidly() -> Fallible<()> {
     }
     let mut after = locked.clone();
     if let Some(p) = after.placements.iter_mut().find(|p| p.instance == r2) {
-        p.position = [origin[0] + 3.0, origin[1] + 1.0];
+        p.position = crate::test_units::pt([origin[0] + 3.0, origin[1] + 1.0]);
     }
     carry(&locked, &mut after, &CopperGraph::of(&locked), &[r2], None)?;
     assert_eq!(after.tracks.get(1), locked.tracks.get(1));
@@ -339,8 +366,11 @@ fn a_board_edit_that_detaches_locked_copper_is_atomic() -> Fallible<()> {
     let track = engine.project().tracks.last().ok_or("track")?.id;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: track,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -396,8 +426,11 @@ fn a_board_edit_carries_a_via_or_refuses_when_it_is_locked() -> Fallible<()> {
     assert_eq!(engine.to_file(), before);
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetViaLock {
-            id: via,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                vias: vec![via],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -421,7 +454,7 @@ fn a_board_edit_carries_a_via_or_refuses_when_it_is_locked() -> Fallible<()> {
 #[test]
 fn the_layout_board_size_alias_also_refuses_lost_copper() -> Fallible<()> {
     let (mut engine, _) = held_and_routed()?;
-    let size = engine.project().board_size;
+    let size = engine.project().board_size_mm();
     apply(
         &mut engine,
         Operation::Board(sparksmith_core::layout::outline::BoardCommand::SetRectangle { size }),
@@ -429,8 +462,11 @@ fn the_layout_board_size_alias_also_refuses_lost_copper() -> Fallible<()> {
     let track = engine.project().tracks.last().ok_or("track")?.id;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: track,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -438,9 +474,11 @@ fn the_layout_board_size_alias_also_refuses_lost_copper() -> Fallible<()> {
     let revision = engine.revision();
     let error = apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetBoardSize {
-            size: [80.0, size[1]],
-        }),
+        Operation::Board(
+            sparksmith_core::layout::outline::BoardCommand::SetRectangle {
+                size: [80.0, size[1]],
+            },
+        ),
     )
     .err()
     .ok_or("lost connection committed by layout.set_board_size")?;
@@ -508,7 +546,11 @@ fn a_held_part_and_its_copper_wait_for_a_valid_outline() -> Fallible<()> {
     edit(&mut engine, vec![fix])?;
     let (now, want) = (engine.project(), direct.project());
     assert!(now.board_shape.invalid().is_none());
-    let at = now.placement_of(r2).ok_or("placement")?.position;
+    let at = now
+        .placement_of(r2)
+        .ok_or("placement")?
+        .position
+        .to_mm_f64();
     assert!((at[0] - 40.0).abs() < 1e-6, "{at:?}");
     let pose = |p: &Project| p.placement_of(r2).map(|p| p.position);
     assert!(close(at, pose(want).ok_or("direct")?));
@@ -556,11 +598,15 @@ fn a_dimension_edit_waits_for_a_valid_outline() -> Fallible<()> {
         .ok_or("placement")?
         .clone();
     let moved = || {
-        Operation::Layout(LayoutCommand::Move {
-            instance: at.instance,
-            position: [at.position[0] + 1.0, at.position[1]],
-            rotation_deg: at.rotation_deg,
-            layer: at.layer,
+        let pos = at.position.to_mm_f64();
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: at.instance,
+                position: [pos[0] + 1.0, pos[1]],
+                rotation_deg: at.rotation_deg(),
+                layer: at.layer,
+            }],
+            copper: None,
         })
     };
     for operation in [

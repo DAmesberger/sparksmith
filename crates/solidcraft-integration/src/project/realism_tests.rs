@@ -31,12 +31,17 @@ fn four_layer() -> Result<(Project, [Id; 2], [Id; 2])> {
         project.vias.push(Via {
             id,
             net,
-            position: [x, 20.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: crate::test_units::pt([x, 20.0]),
+            drill_nm: crate::test_units::nm(0.3),
+            diameter_nm: crate::test_units::nm(0.6),
             span: ViaSpan::Through,
-            tented,
+            tenting: if tented {
+                sparksmith_core::ViaTenting::Both
+            } else {
+                sparksmith_core::ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         vias[k] = id;
@@ -50,10 +55,11 @@ fn four_layer() -> Result<(Project, [Id; 2], [Id; 2])> {
         project.tracks.push(Track {
             id,
             net,
-            start: [30.0, y],
-            end: [40.0, y],
-            width: 0.3,
+            start: crate::test_units::pt([30.0, y]),
+            end: crate::test_units::pt([40.0, y]),
+            width_nm: crate::test_units::nm(0.3),
             layer,
+            teardrop: None,
             locked: false,
         });
         tracks[k] = id;
@@ -106,7 +112,11 @@ fn inner_copper_and_via_barrels_are_saved_copper_at_their_stackup_heights() -> R
             .iter()
             .find(|t| t.id == *id)
             .ok_or_else(|| invalid("no track"))?;
-        let outline = track_outline(track.start, track.end, track.width);
+        let outline = track_outline(
+            track.start.to_mm_f64(),
+            track.end.to_mm_f64(),
+            track.width_nm.to_mm_f64(),
+        );
         let n = outline.len();
         let area = (0..n)
             .map(|i| {
@@ -203,18 +213,21 @@ fn baseline_removed(project: &Project) -> Result<f64> {
         .iter()
         .find(|t| t.layer == layer)
         .ok_or_else(|| invalid("no inner track"))?;
-    let length = (track.end[0] - track.start[0]).hypot(track.end[1] - track.start[1]);
-    let h = track.width / 2.0;
+    let s = track.start.to_mm_f64();
+    let e = track.end.to_mm_f64();
+    let w = track.width_nm.to_mm_f64();
+    let length = (e[0] - s[0]).hypot(e[1] - s[1]);
+    let h = w / 2.0;
     let rings: f64 = project
         .vias
         .iter()
         .map(|v| {
-            let r = v.diameter / 2.0;
+            let r = v.diameter_nm.to_mm_f64() / 2.0;
             let strip_half = h * (r * r - h * h).sqrt() + r * r * (h / r).asin();
             std::f64::consts::PI * r * r - strip_half
         })
         .sum();
-    Ok(length * track.width + rings)
+    Ok(length * w + rings)
 }
 
 #[test]
@@ -330,7 +343,7 @@ fn tented_vias_dome_under_the_mask_and_open_ones_show_rings_and_a_dark_bore() ->
         .ok_or_else(|| invalid("no dome"))?;
     near(
         dome.max[2],
-        t + 0.035 + sparksmith_core::Stackup::default().mask_um / 1000.0,
+        t + 0.035 + sparksmith_core::Stackup::default().mask_nm.to_mm_f64(),
     );
     Ok(())
 }
@@ -345,7 +358,7 @@ fn an_open_via_s_mask_opening_follows_the_mask_expansion_rule() -> Result<()> {
     project.rules = sparksmith_core::rules::fixtures::rules().map_err(invalid)?;
     project.rules.overrides.push(RuleOverride {
         key: RuleKey::MaskExpansion,
-        value: RuleValue::Length(0.2),
+        value: RuleValue::Length(crate::test_units::nm(0.2)),
     });
     let model = build(&project)?;
     let top = |at: [f64; 2]| -> Option<BodyKind> {
@@ -574,12 +587,12 @@ fn native_heights_agree_with_the_stack() -> Result<()> {
     let (mut project, _, _) = four_layer()?;
     let mut stackup = Stackup::preset(4).map_err(invalid)?;
     for (foil, um) in stackup.copper.iter_mut().zip([70.0, 18.0, 50.0, 105.0]) {
-        foil.thickness_um = um;
+        foil.thickness_nm = crate::test_units::nm(um / 1000.0);
     }
     for (d, mm) in stackup.dielectrics.iter_mut().zip([0.18, 0.9, 0.25]) {
-        d.thickness_mm = mm;
+        d.thickness_nm = crate::test_units::nm(mm);
     }
-    stackup.mask_um = 22.0;
+    stackup.mask_nm = crate::test_units::nm(0.022);
     project.stackup = stackup.clone();
     let model = build(&project)?;
     let stack = Stack::of(&stackup, project.fabrication.pad_finish)?;

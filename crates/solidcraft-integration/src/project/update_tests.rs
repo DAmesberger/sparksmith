@@ -29,7 +29,7 @@ fn an_exact_model_is_built_anew_never_updated() -> Result<()> {
     let mut project = board()?;
     let model = build(&project)?;
     if let Some(track) = project.tracks.first_mut() {
-        track.width += 0.05;
+        track.width_nm = crate::test_units::nm(track.width_nm.to_mm_f64() + 0.05);
     }
     let (model, how) = update(model, &project, &SourceCache::default(), None)?;
     assert!(matches!(how, Rebuilt::Anew(Some(_))), "{how:?}");
@@ -56,7 +56,8 @@ fn a_meshed_model_is_updated_from_what_it_kept() -> Result<()> {
     let sources = SourceCache::default();
     let live = build_flat(&project, &sources, None, Flat::Meshed)?;
     if let Some(via) = project.vias.get_mut(3) {
-        via.position[0] += 0.3;
+        let [x, y] = via.position.to_mm_f64();
+        via.position = crate::test_units::pt([x + 0.3, y]);
     }
     let (model, how) = update(live, &project, &sources, None)?;
     assert_eq!(how, Rebuilt::InPlace);
@@ -80,7 +81,7 @@ fn the_saved_laminate_follows_the_board_size_parameters() -> Result<()> {
         .into_owned();
     model.save(crate::native::files::test_file(&path))?;
     let mut reopened = Native::open(&path)?;
-    let [w, d] = project.board_size;
+    let [w, d] = project.board_size.to_mm_f64();
     reopened.change_parameters(
         json!({"board_width": format!("{} mm", w + 5.0), "board_depth": format!("{} mm", d + 3.0)}),
     )?;

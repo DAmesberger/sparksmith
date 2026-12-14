@@ -82,7 +82,7 @@ fn values_stay_with_the_last_valid_shape() -> Fallible<()> {
     assert_eq!(listed(&engine, "width")?, Some(60.0));
     open_outline(&mut engine)?;
     edit(&mut engine, vec![set("width", "75 mm")])?;
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [60.0, 40.0]);
     assert_eq!(listed(&engine, "width")?, Some(60.0));
     Ok(())
 }
@@ -145,16 +145,16 @@ fn shape_and_values_are_replaced_together() -> Fallible<()> {
         vec![set("width", "75 mm"), set("half", "width / 2")],
     )?;
     let wide = pairs(&[("width", 75.0), ("height", 40.0), ("half", 37.5)]);
-    assert_eq!(engine.project().board_size, [75.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [75.0, 40.0]);
     assert_eq!(stored(&engine)?, wide);
     engine.undo()?;
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [60.0, 40.0]);
     assert_eq!(
         stored(&engine)?,
         pairs(&[("width", 60.0), ("height", 40.0)])
     );
     engine.redo()?;
-    assert_eq!(engine.project().board_size, [75.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [75.0, 40.0]);
     assert_eq!(stored(&engine)?, wide);
     // Renamed (the old one removed, the new one added), then removed.
     edit(
@@ -211,12 +211,18 @@ fn an_invalid_outline_keeps_the_solved_board_whole() -> Fallible<()> {
     assert_eq!(engine.project().board().into_owned(), valid);
     assert_eq!(typed(&engine)?, now);
 
-    let mut reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let mut reopened = Engine::from_file(format::decode_tree(
+        &format::encode_tree(&engine.to_file())?,
+        format::LoadMode::Full,
+    )?)?;
     assert_eq!(reopened.project().board().into_owned(), valid);
     assert_eq!(typed(&reopened)?, now);
     close_outline(&mut reopened, 75.0)?;
     assert!(sketch(&reopened)?.invalid().is_none());
-    assert!(close(reopened.project().board_size, [75.0, 40.0]));
+    assert!(close(
+        reopened.project().board_size.to_mm_f64(),
+        [75.0, 40.0]
+    ));
     assert_eq!(
         stored(&reopened)?,
         pairs(&[("width", 75.0), ("height", 40.0), ("other", 25.0)])
@@ -243,7 +249,7 @@ fn a_stray_open_line_keeps_the_solve_current() -> Fallible<()> {
     edit(&mut engine, vec![set("width", "75 mm")])?;
     let now = sketch(&engine)?;
     assert!(now.current && now.fault.is_some() && now.invalid().is_none());
-    assert_eq!(engine.project().board_size, [75.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [75.0, 40.0]);
     assert_eq!(
         stored(&engine)?,
         pairs(&[("width", 75.0), ("height", 40.0)])
@@ -291,7 +297,7 @@ fn a_stray_open_line_keeps_the_solve_current() -> Fallible<()> {
             },
         }],
     )?;
-    assert_eq!(engine.project().board_size, [75.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [75.0, 40.0]);
     assert_eq!(
         stored(&engine)?,
         pairs(&[("width", 75.0), ("height", 40.0)])

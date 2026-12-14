@@ -976,7 +976,7 @@ impl PlacedPad<'_> {
     fn local(&self, contour: &Contour) -> Contour {
         let t = self.placed.transform;
         let bottom = self.placed.layer == Layer::Bottom;
-        let (c, s) = cos_sin(-self.placement.rotation_deg);
+        let (c, s) = cos_sin(-self.placement.rotation_deg());
         contour.mapped(
             |q| {
                 let b = t.apply_vector(self.turn(q));
@@ -990,9 +990,9 @@ impl PlacedPad<'_> {
     /// The pad origin relative to the placement, in the placement's turned
     /// frame (what the joint's expressions rotate by the placement angle).
     fn offset(&self) -> Point {
-        let p = self.placement.position;
+        let p = self.placement.position.to_mm_f64();
         let d = [self.origin[0] - p[0], self.origin[1] - p[1]];
-        let (c, s) = cos_sin(-self.placement.rotation_deg);
+        let (c, s) = cos_sin(-self.placement.rotation_deg());
         [c * d[0] - s * d[1], s * d[0] + c * d[1]]
     }
 
@@ -1080,7 +1080,7 @@ fn placed_pads(project: &Project) -> Result<Vec<PlacedPad<'_>>> {
             *slot = Some(instance);
         }
     }
-    let mask_expansion = project.rules.effective().mask.expansion;
+    let mask_expansion = project.rules.effective().mask.expansion_nm.to_mm_f64();
     placed
         .into_iter()
         .map(|placed| {
@@ -1329,29 +1329,30 @@ fn stackup_params(b: &mut Builder, project: &Project) -> Result<()> {
         "org.sparksmith.electronics.barrel_plating",
         serde_json::to_value(&stackup.barrel_plating)?,
     )?;
-    b.param("board_width", project.board_size[0], "mm")?;
-    b.param("board_depth", project.board_size[1], "mm")?;
+    let [bw, bd] = project.board_size.to_mm_f64();
+    b.param("board_width", bw, "mm")?;
+    b.param("board_depth", bd, "mm")?;
     if let [only] = stackup.dielectrics.as_slice() {
-        b.param("board_thickness", only.thickness_mm, "mm")?;
+        b.param("board_thickness", only.thickness_mm(), "mm")?;
     } else {
         for (index, dielectric) in stackup.dielectrics.iter().enumerate() {
-            b.param(&dielectric_param(index), dielectric.thickness_mm, "mm")?;
+            b.param(&dielectric_param(index), dielectric.thickness_mm(), "mm")?;
         }
     }
     let layers = stackup.layers();
     let top = stackup
         .copper
         .first()
-        .map(|c| c.thickness_um)
+        .map(|c| c.thickness_um())
         .ok_or_else(|| Error::Invalid("the stackup has no copper".into()))?;
     for (layer, foil) in layers.iter().zip(&stackup.copper) {
         let name = copper_param(*layer);
         if *layer == CopperLayer::Top {
             b.param(&name, top / 1000.0, "mm")?;
-        } else if foil.thickness_um == top {
+        } else if foil.thickness_um() == top {
             b.native.parameter(&name, "copper_thickness")?;
         } else {
-            b.param(&name, foil.thickness_um / 1000.0, "mm")?;
+            b.param(&name, foil.thickness_um() / 1000.0, "mm")?;
         }
     }
     if stackup.dielectrics.len() > 1 {
@@ -1373,14 +1374,12 @@ fn stackup_params(b: &mut Builder, project: &Project) -> Result<()> {
 
 /// A closed polyline as a sketch contour.
 fn polygon(points: &[Point]) -> Option<Contour> {
-    use sparksmith_core::library::{Outline, Segment};
-    let (first, rest) = points.split_first()?;
-    let mut segments: Vec<Segment> = rest.iter().map(|&to| Segment::Line { to }).collect();
-    segments.push(Segment::Line { to: *first });
-    Some(Contour::Outline(Outline {
-        start: *first,
-        segments,
-    }))
+    if points.len() < 3 {
+        return None;
+    }
+    sparksmith_core::library::Outline::from_polygon_mm(points)
+        .ok()
+        .map(Contour::Outline)
 }
 
 /// Points sampled on each circle's boundary when testing whether it lies
@@ -1903,17 +1902,18 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
         &mut sources,
         &mut joints,
     )?;
+    let mut part_records: Vec<PlacedPartRecord<'_>> = Vec::with_capacity(placed.len());
     for part in placed {
         let prefix = format!("instance_{}", part.instance.id);
-        let (created, occurrence) = match part.model {
+        let (created, occurrence, own_component) = match part.model {
             PartModel::Library(library) => {
                 let created = b.library_model(&part.stem, library)?;
-                (created, Some(created.occurrence))
+                (created, Some(created.occurrence), false)
             }
             PartModel::PartFile(use_, bytes) => {
                 let stem = b.define_part(&part.stem, use_, bytes, Some(part.package))?;
                 let created = b.model_occurrence(&stem)?;
-                (created, Some(created.occurrence))
+                (created, Some(created.occurrence), false)
             }
             PartModel::Envelope => {
                 let created = b.native.component(&part.label(), false)?;
@@ -1935,9 +1935,10 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
                         ],
                     },
                 )?;
-                (created, None)
+                (created, None, true)
             }
         };
+        let joint_index = joints.len();
         joints.push((
             BoardJoint {
                 board,
@@ -1953,7 +1954,14 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
         let pick = next_pick(&sources);
         parts.extend(part.display(pick));
         sources.push(part.source(pick, created.component, occurrence));
+        part_records.push(PlacedPartRecord {
+            part,
+            component: created.component,
+            joint_index,
+            own_component,
+        });
     }
+    attach_component_metadata(&mut b.native, project, &part_records)?;
     let mut lands = Vec::with_capacity(pads.len());
     if plan.pads.len() != pads.len() {
         return Err(Error::Verification(
@@ -2153,7 +2161,8 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
         // Every joint goes in once the parts are built, solved together (one
         // by one, each would solve all the joints made before it); a copy of
         // a shared definition starts where its first occurrence stands.
-        b.native.board_joints(&joints)?;
+        let joint_ids = b.native.board_joints_with_ids(&joints)?;
+        emit_assembly_variants_config_table(&mut b.native, project, &part_records, &joint_ids)?;
         b.finish(sources)
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -2175,6 +2184,199 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
     model.plans = plans;
     model.stack = crate::stack::Stack::of(stackup, project.fabrication.pad_finish)?;
     Ok(model)
+}
+
+struct PlacedPartRecord<'a> {
+    part: PlacedPart<'a>,
+    component: u64,
+    joint_index: usize,
+    own_component: bool,
+}
+
+/// Build the `io.sparksmith.component` metadata payload for one placed part.
+pub fn sparksmith_component_metadata(
+    project: &Project,
+    instance: &sparksmith_core::ComponentInstance,
+    placement: &Placement,
+) -> serde_json::Value {
+    let fitted = instances::variants::fitted(project, instance);
+    let value = instances::variants::fitted_value(project, instance, &fitted)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mpn = fitted
+        .part
+        .and_then(|part_ref| project.library.part(part_ref))
+        .map(|part| part.definition.mpn.trim().to_owned())
+        .unwrap_or_default();
+    let footprint = fitted
+        .physical
+        .map(|phys| phys.footprint.meta.name.clone())
+        .unwrap_or_default();
+    let side = match placement.layer {
+        Layer::Top => "top",
+        Layer::Bottom => "bottom",
+    };
+    serde_json::json!({
+        "refdes": instance.designator,
+        "value": value,
+        "mpn": mpn,
+        "footprint": footprint,
+        "side": side,
+        "dnp": !fitted.populated(),
+    })
+}
+
+/// Attach `metadata["io.sparksmith.component"]` onto every placed SolidCraft
+/// component definition so downstream SolidCraft assemblies inherit Sparksmith
+/// BOM metadata natively.
+fn attach_component_metadata(
+    native: &mut Native,
+    project: &Project,
+    records: &[PlacedPartRecord<'_>],
+) -> Result<()> {
+    let mut by_component: BTreeMap<u64, Vec<&PlacedPart<'_>>> = BTreeMap::new();
+    for rec in records {
+        by_component
+            .entry(rec.component)
+            .or_default()
+            .push(&rec.part);
+    }
+    for (component, parts) in by_component {
+        let Some(first) = parts.first() else {
+            continue;
+        };
+        let mut meta = sparksmith_component_metadata(project, first.instance, first.placement);
+        if parts.len() > 1
+            && let Some(obj) = meta.as_object_mut()
+        {
+            let refdes_list: Vec<&str> = parts
+                .iter()
+                .map(|p| p.instance.designator.as_str())
+                .collect();
+            obj.insert("refdes".into(), serde_json::json!(refdes_list.join(", ")));
+            obj.insert("refdes_list".into(), serde_json::json!(refdes_list));
+        }
+        native.set_component_metadata(component, crate::native::COMPONENT_METADATA_KEY, meta)?;
+    }
+    Ok(())
+}
+
+/// Emit native SolidCraft `ConfigTable` rows for `project.variants` (with
+/// deterministic FNV-1a row identities generated by SolidCraft's `ConfigTable`),
+/// mapping variant DNP (`Population::NotPopulated`) toggles to native joint
+/// and feature suppression columns.
+fn emit_assembly_variants_config_table(
+    native: &mut Native,
+    project: &Project,
+    records: &[PlacedPartRecord<'_>],
+    joint_ids: &[u64],
+) -> Result<()> {
+    if project.variants.list.is_empty() {
+        return Ok(());
+    }
+
+    struct ControlledPart {
+        instance_id: Id,
+        joint_id: u64,
+        feature_ids: Vec<u64>,
+    }
+
+    let mut controlled: Vec<ControlledPart> = Vec::new();
+    let mut config_joints: Vec<u64> = Vec::new();
+    let mut config_features: Vec<u64> = Vec::new();
+
+    for rec in records {
+        let Some(&joint_id) = joint_ids.get(rec.joint_index) else {
+            continue;
+        };
+        let default_pop = instances::variants::population(rec.part.instance, None);
+        let varies = project.variants.list.iter().any(|variant| {
+            instances::variants::population(rec.part.instance, Some(variant)) != default_pop
+        });
+        if !varies {
+            continue;
+        }
+        config_joints.push(joint_id);
+        let feature_ids: Vec<u64> = if rec.own_component {
+            native
+                .session()
+                .doc
+                .features
+                .iter()
+                .filter(|f| f.component == rec.component)
+                .map(|f| f.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        config_features.extend_from_slice(&feature_ids);
+        controlled.push(ControlledPart {
+            instance_id: rec.part.instance.id,
+            joint_id,
+            feature_ids,
+        });
+    }
+
+    let params: &[&str] = if config_joints.is_empty() && config_features.is_empty() {
+        &["board_thickness"]
+    } else {
+        &[]
+    };
+    native.configure_table(&config_features, &config_joints, params)?;
+
+    // Resolve each column's exact SolidCraft config key.
+    let joint_keys: BTreeMap<u64, String> = {
+        let doc = &native.session().doc;
+        config_joints
+            .iter()
+            .map(|&jid| {
+                (
+                    jid,
+                    doc.config_key(&solidcraft_engine::doc::config::Column::SuppressJoint(jid)),
+                )
+            })
+            .collect()
+    };
+    let feature_keys: BTreeMap<u64, String> = {
+        let doc = &native.session().doc;
+        config_features
+            .iter()
+            .map(|&fid| {
+                (
+                    fid,
+                    doc.config_key(&solidcraft_engine::doc::config::Column::Suppress(fid)),
+                )
+            })
+            .collect()
+    };
+
+    for variant in &project.variants.list {
+        let mut values = serde_json::Map::new();
+        for part in &controlled {
+            let Some(instance) = project.instance(part.instance_id) else {
+                continue;
+            };
+            let pop = instances::variants::population(instance, Some(variant));
+            let suppressed = if pop.is_populated() { "false" } else { "true" };
+            if let Some(key) = joint_keys.get(&part.joint_id) {
+                values.insert(
+                    key.clone(),
+                    serde_json::Value::String(suppressed.to_owned()),
+                );
+            }
+            for fid in &part.feature_ids {
+                if let Some(key) = feature_keys.get(fid) {
+                    values.insert(
+                        key.clone(),
+                        serde_json::Value::String(suppressed.to_owned()),
+                    );
+                }
+            }
+        }
+        native.set_config_row(&variant.name, values)?;
+    }
+    Ok(())
 }
 
 /// A placed pad's display lands (its copper, bore and mask openings on
@@ -2262,9 +2464,9 @@ fn track_source(
     if let Some(side) = track.layer.side() {
         paths.push(Path {
             pick,
-            start: track.start,
-            end: track.end,
-            width: track.width,
+            start: track.start.to_mm_f64(),
+            end: track.end.to_mm_f64(),
+            width: track.width_nm.to_mm_f64(),
             layer: side,
         });
     }
@@ -2538,7 +2740,11 @@ fn via_name(via: &sparksmith_core::Via) -> String {
     } else {
         format!("_{}", via.fill.id())
     };
-    format!("via_{}_{}{fill}", mm_slug(via.drill), mm_slug(via.diameter))
+    format!(
+        "via_{}_{}{fill}",
+        mm_slug(via.drill_nm.to_mm_f64()),
+        mm_slug(via.diameter_nm.to_mm_f64())
+    )
 }
 
 /// One definition per via size and fill ([`via_style`]), built before the laminate.
@@ -2554,7 +2760,11 @@ fn via_styles(
     }
     let mut styles: BTreeMap<ViaKey, ViaStyle> = BTreeMap::new();
     for (via, planned) in project.vias.iter().zip(planned) {
-        let key = (via.drill.to_bits(), via.diameter.to_bits(), via.fill);
+        let key = (
+            via.drill_nm.to_mm_f64().to_bits(),
+            via.diameter_nm.to_mm_f64().to_bits(),
+            via.fill,
+        );
         if let std::collections::btree_map::Entry::Vacant(slot) = styles.entry(key) {
             slot.insert(via_style(b, project, via, planned)?);
         }
@@ -2642,11 +2852,16 @@ fn vias(
     let mut copies: BTreeMap<ViaKey, Vec<(usize, [f64; 3])>> = BTreeMap::new();
     let mut occurrences: Vec<Option<u64>> = vec![None; project.vias.len()];
     for (index, via) in project.vias.iter().enumerate() {
-        let key = (via.drill.to_bits(), via.diameter.to_bits(), via.fill);
+        let key = (
+            via.drill_nm.to_mm_f64().to_bits(),
+            via.diameter_nm.to_mm_f64().to_bits(),
+            via.fill,
+        );
         let style = styles
             .get_mut(&key)
             .ok_or_else(|| Error::Verification("via definition missing".into()))?;
-        let [x, y] = via.position;
+        let pos = via.position.to_mm_f64();
+        let [x, y] = pos;
         match style.origin {
             None => {
                 b.native.activate_root()?;
@@ -2654,7 +2869,7 @@ fn vias(
                     style.first,
                     [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, 0.0]],
                 )?;
-                style.origin = Some(via.position);
+                style.origin = Some(pos);
                 occurrences[index] = Some(style.first);
             }
             Some([x0, y0]) => copies
@@ -2693,7 +2908,7 @@ fn marks(
     sources: &mut Vec<Source>,
 ) -> Result<Vec<ViaMark>> {
     let mut marks = Vec::with_capacity(project.vias.len());
-    let expansion = project.rules.effective().mask.expansion;
+    let expansion = project.rules.effective().mask.expansion_nm.to_mm_f64();
     for ((via, component), occurrence) in project.vias.iter().zip(components).zip(occurrences) {
         let (component, occurrence) =
             match component {
@@ -2723,10 +2938,10 @@ fn marks(
         });
         marks.push(ViaMark {
             pick,
-            at: via.position,
-            drill: via.drill,
-            diameter: via.diameter,
-            tented: via.tented,
+            at: via.position.to_mm_f64(),
+            drill: via.drill_nm.to_mm_f64(),
+            diameter: via.diameter_nm.to_mm_f64(),
+            tenting: via.tenting,
             capped: !via.fill.is_none(),
             mask_opening: via.mask_opening(expansion),
         });
@@ -2763,9 +2978,10 @@ fn object_params(
             .instance(placement.instance)
             .ok_or_else(|| Error::Invalid("missing instance".into()))?;
         let prefix = format!("instance_{}", instance.id);
-        out.push((format!("{prefix}_x"), placement.position[0], "mm"));
-        out.push((format!("{prefix}_y"), placement.position[1], "mm"));
-        out.push((format!("{prefix}_angle"), placement.rotation_deg, "deg"));
+        let [px, py] = placement.position.to_mm_f64();
+        out.push((format!("{prefix}_x"), px, "mm"));
+        out.push((format!("{prefix}_y"), py, "mm"));
+        out.push((format!("{prefix}_angle"), placement.rotation_deg(), "deg"));
         if let Some(part) = fitted.get(&instance.id) {
             for (axis, value) in ["length", "width", "height"]
                 .into_iter()
@@ -2790,12 +3006,9 @@ fn object_params(
     }
     for track in &project.tracks {
         let prefix = format!("trace_{}", track.id);
-        for (suffix, value) in [
-            ("x0", track.start[0]),
-            ("y0", track.start[1]),
-            ("x1", track.end[0]),
-            ("y1", track.end[1]),
-        ] {
+        let [x0, y0] = track.start.to_mm_f64();
+        let [x1, y1] = track.end.to_mm_f64();
+        for (suffix, value) in [("x0", x0), ("y0", y0), ("x1", x1), ("y1", y1)] {
             out.push((format!("{prefix}_{suffix}"), value, "mm"));
         }
     }

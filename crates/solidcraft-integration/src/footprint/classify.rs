@@ -352,8 +352,13 @@ fn point(v: Vec2) -> [f64; 2] {
     [v.x, v.y]
 }
 
-/// An exact outline: arcs over a half turn are split so every bulge stays
-/// finite.
+fn point_nm(v: Vec2) -> Outcome<sparksmith_core::units::PointNm> {
+    sparksmith_core::units::PointNm::from_mm_f64_rounded(point(v))
+        .map_err(|e| problem(UNCLASSIFIED, e.to_string()))
+}
+
+/// An exact outline: arcs over a half turn are split so every segment spans at
+/// most a half turn.
 fn outline(frame: &[Piece]) -> Outcome<Outline> {
     let first = frame
         .first()
@@ -361,15 +366,22 @@ fn outline(frame: &[Piece]) -> Outcome<Outline> {
     let mut segments = Vec::new();
     for p in frame {
         match *p {
-            Piece::Line { b, .. } => segments.push(Segment::Line { to: point(b) }),
+            Piece::Line { b, .. } => segments.push(Segment::Line { to: point_nm(b)? }),
             Piece::Arc { c, r, start, sweep } => {
                 let parts = if sweep.abs() > PI { 2 } else { 1 };
+                let centre = point_nm(c)?;
+                let direction = if sweep > 0.0 {
+                    sparksmith_core::units::ArcDirection::CounterClockwise
+                } else {
+                    sparksmith_core::units::ArcDirection::Clockwise
+                };
                 for k in 1..=parts {
                     let t = start + sweep * f64::from(k) / f64::from(parts);
-                    segments.push(Segment::Arc {
-                        to: point(at_angle(c, r, t)),
-                        bulge: (sweep / f64::from(parts) / 4.0).tan(),
-                    });
+                    segments.push(Segment::Arc(sparksmith_core::units::ArcNm {
+                        end: point_nm(at_angle(c, r, t))?,
+                        centre,
+                        direction,
+                    }));
                 }
             }
         }
@@ -378,7 +390,7 @@ fn outline(frame: &[Piece]) -> Outcome<Outline> {
         return Err(problem(UNCLASSIFIED, "the outline has too many segments"));
     }
     Ok(Outline {
-        start: point(first.start()),
+        start: point_nm(first.start())?,
         segments,
     })
 }

@@ -71,16 +71,17 @@ fn large_board_timings() -> Fallible {
     let mut file = Engine::showcase()?.to_file();
     file.project = board;
     let start = Instant::now();
-    let encoded = format::encode(&file);
+    let encoded = format::encode_tree(&file);
     let saved = ms(start);
     let start = Instant::now();
     let opened = match encoded {
-        Ok(bytes) => {
+        Ok(tree) => {
+            let total_bytes: usize = tree.iter().map(|(_, b)| b.as_slice().len()).sum();
             eprintln!(
                 "save (encode): {saved:.0} ms, {:.1} MiB",
-                bytes.len() as f64 / f64::from(1 << 20)
+                total_bytes as f64 / f64::from(1 << 20)
             );
-            let decoded = format::decode(&bytes)?;
+            let decoded = format::decode_tree(&tree, format::LoadMode::Full)?;
             Engine::from_file(decoded)?
         }
         Err(error) => {
@@ -188,9 +189,14 @@ fn large_board_timings() -> Fallible {
     let edits = [
         (
             "via_tent",
-            Operation::Layout(LayoutCommand::SetViaTented {
-                id: via.id,
-                tented: false,
+            Operation::Layout(LayoutCommand::ViaEdit {
+                ids: vec![via.id],
+                drill_nm: None,
+                diameter_nm: None,
+                span: None,
+                tenting: Some(sparksmith_core::ViaTenting::None),
+                fill: None,
+                backdrill: None,
             }),
         ),
         (
@@ -198,8 +204,8 @@ fn large_board_timings() -> Fallible {
             Operation::Layout(LayoutCommand::Route {
                 request: RouteRequest {
                     net: track.net,
-                    start: track.end,
-                    end: [track.end[0] - 0.6, track.end[1]],
+                    start: track.end.to_mm_f64(),
+                    end: [track.end.to_mm_f64()[0] - 0.6, track.end.to_mm_f64()[1]],
                     width: TRACK_WIDTH,
                     layer: track.layer,
                 },
@@ -211,15 +217,19 @@ fn large_board_timings() -> Fallible {
                 id: track.id,
                 width: Some(0.16),
                 layer: None,
+                teardrop: None,
             }),
         ),
         (
             "move a part",
-            Operation::Layout(LayoutCommand::Move {
-                instance: engine.project().placements.last().ok_or("part")?.instance,
-                position: [BOARD[0] - 20.0, BOARD[1] - 20.0],
-                rotation_deg: 90.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: engine.project().placements.last().ok_or("part")?.instance,
+                    position: [BOARD[0] - 20.0, BOARD[1] - 20.0],
+                    rotation_deg: 90.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         ),
     ];
@@ -247,9 +257,18 @@ fn large_board_timings() -> Fallible {
         let start = Instant::now();
         engine.apply(
             at,
-            Operation::Layout(LayoutCommand::SetViaTented {
-                id: via.id,
-                tented: k % 2 == 1,
+            Operation::Layout(LayoutCommand::ViaEdit {
+                ids: vec![via.id],
+                drill_nm: None,
+                diameter_nm: None,
+                span: None,
+                tenting: Some(if k % 2 == 1 {
+                    sparksmith_core::ViaTenting::Both
+                } else {
+                    sparksmith_core::ViaTenting::None
+                }),
+                fill: None,
+                backdrill: None,
             }),
         )?;
         times.push(ms(start));
@@ -284,9 +303,14 @@ fn large_board_timings() -> Fallible {
     let at = engine.revision();
     engine.apply(
         at,
-        Operation::Layout(LayoutCommand::SetViaTented {
-            id: via.id,
-            tented: true,
+        Operation::Layout(LayoutCommand::ViaEdit {
+            ids: vec![via.id],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(sparksmith_core::ViaTenting::Both),
+            fill: None,
+            backdrill: None,
         }),
     )?;
     let start = Instant::now();
@@ -335,14 +359,21 @@ fn ten_thousand_via_3d_speed() -> Fallible {
 
     // Edit 1: toggle tenting on one via in the middle of the 10k-via field.
     let mid = project.vias.len() / 2;
-    project.vias[mid].tented = !project.vias[mid].tented;
+    project.vias[mid].tenting = if project.vias[mid].tenting.is_none() {
+        sparksmith_core::ViaTenting::Both
+    } else {
+        sparksmith_core::ViaTenting::None
+    };
     let t1 = Instant::now();
     let (model, how_tent) = project::update(model, &project, &sources, None)?;
     let tent_edit_ms = ms(t1);
     assert_eq!(how_tent, project::Rebuilt::InPlace);
 
     // Edit 2: move one via locally by 0.1 mm (touches only 1-4 laminate/mask tiles).
-    project.vias[mid].position[0] += 0.1;
+    let pos = project.vias[mid].position.to_mm_f64();
+    project.vias[mid].position =
+        sparksmith_core::units::PointNm::from_mm_f64_rounded([pos[0] + 0.1, pos[1]])
+            .map_err(|e| e.to_string())?;
     let t2 = Instant::now();
     let (model, how_move) = project::update(model, &project, &sources, None)?;
     let move_edit_ms = ms(t2);

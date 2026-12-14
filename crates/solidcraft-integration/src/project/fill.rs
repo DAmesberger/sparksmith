@@ -75,16 +75,27 @@ pub(super) fn simplified_regions(fill: &Fill) -> Vec<FilledRegion> {
 /// radius).
 pub(super) const MODEL_CHORD_MM: f64 = 0.01;
 
+fn to_mm_ring(points: &[sparksmith_core::units::PointNm]) -> Vec<Point> {
+    points.iter().map(|p| p.to_mm_f64()).collect()
+}
+
+fn to_nm_ring(points: &[Point]) -> Vec<sparksmith_core::units::PointNm> {
+    points
+        .iter()
+        .map(|p| sparksmith_core::units::PointNm::from_mm_f64_rounded(*p).unwrap_or_default())
+        .collect()
+}
+
 /// `region` with every loop simplified to [`MODEL_CHORD_MM`]: collinear
 /// and near-collinear points dropped (Douglas–Peucker), each loop kept
 /// when simplifying would leave fewer than three points.
 fn simplified(region: &FilledRegion) -> FilledRegion {
     FilledRegion {
-        outer: simplify_loop(&region.outer, MODEL_CHORD_MM),
+        outer: to_nm_ring(&simplify_loop(&to_mm_ring(&region.outer), MODEL_CHORD_MM)),
         holes: region
             .holes
             .iter()
-            .map(|h| simplify_loop(h, MODEL_CHORD_MM))
+            .map(|h| to_nm_ring(&simplify_loop(&to_mm_ring(h), MODEL_CHORD_MM)))
             .collect(),
     }
 }
@@ -158,17 +169,17 @@ fn douglas_peucker(points: &[Point], a: usize, b: usize, tolerance: f64, keep: &
 
 /// A region's outer boundary and holes, or nothing for a region of
 /// fewer than three points.
-pub(super) fn loops(region: &FilledRegion) -> Vec<&[Point]> {
+pub(super) fn loops(region: &FilledRegion) -> Vec<Vec<Point>> {
     if region.outer.len() < 3 {
         return Vec::new();
     }
-    std::iter::once(region.outer.as_slice())
+    std::iter::once(to_mm_ring(&region.outer))
         .chain(
             region
                 .holes
                 .iter()
                 .filter(|h| h.len() >= 3)
-                .map(Vec::as_slice),
+                .map(|h| to_mm_ring(h)),
         )
         .collect()
 }
@@ -351,29 +362,33 @@ pub(super) fn foil_level(
     // the contour the laminate cuts it by, and its outline in a union.
     let mut items: Vec<Item> = Vec::new();
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
-        let ring = track_outline(track.start, track.end, track.width);
+        let start = track.start.to_mm_f64();
+        let end = track.end.to_mm_f64();
+        let width = track.width_nm.to_mm_f64();
+        let ring = track_outline(start, end, width);
         let Some(contour) = polygon(&ring) else {
             continue;
         };
         items.push(Item {
-            a: track.start,
-            b: track.end,
-            radius: track.width / 2.0,
+            a: start,
+            b: end,
+            radius: width / 2.0,
             contour,
             ring,
         });
     }
     for via in project.vias.iter().filter(|v| v.on(layer, &layers)) {
-        let radius = via.diameter / 2.0;
+        let pos = via.position.to_mm_f64();
+        let radius = via.diameter_nm.to_mm_f64() / 2.0;
         items.push(Item {
-            a: via.position,
-            b: via.position,
+            a: pos,
+            b: pos,
             radius,
             contour: Contour::Circle {
-                center: via.position,
+                center: pos,
                 radius,
             },
-            ring: circumscribed(via.position, radius),
+            ring: circumscribed(pos, radius),
         });
     }
     items.extend(holes.iter().map(Item::of_hole));
@@ -391,8 +406,8 @@ pub(super) fn foil_level(
         .collect();
     let mut level: Vec<Contour> = Vec::new();
     for region in copper_union(&regions, &rings) {
-        level.extend(polygon(&region.outer));
-        level.extend(region.holes.iter().filter_map(|h| polygon(h)));
+        level.extend(polygon(&to_mm_ring(&region.outer)));
+        level.extend(region.holes.iter().filter_map(|h| polygon(&to_mm_ring(h))));
     }
     let rest: Vec<Contour> = items
         .into_iter()
@@ -571,13 +586,14 @@ pub(super) fn films_with(
             .collect();
         let (z0, z1) = board.span(side, 0.0, board.crown(side));
         for region in mark.regions.iter().filter(|r| r.outer.len() >= 3) {
-            let bounds = bounds(&region.outer);
+            let outer_mm = to_mm_ring(&region.outer);
+            let bounds = bounds(&outer_mm);
             let region = Region {
-                fills: vec![region.outer.clone()],
+                fills: vec![outer_mm],
                 cuts: region
                     .holes
                     .iter()
-                    .cloned()
+                    .map(|h| to_mm_ring(h))
                     .chain(
                         openings
                             .iter()
@@ -634,7 +650,11 @@ pub(super) fn outlines(fills: &[FillMark]) -> Vec<(Layer, Vec<Point>)> {
     fills
         .iter()
         .filter_map(|mark| mark.layer.side().map(|side| (side, mark)))
-        .flat_map(|(side, mark)| mark.regions.iter().map(move |r| (side, r.outer.clone())))
+        .flat_map(|(side, mark)| {
+            mark.regions
+                .iter()
+                .map(move |r| (side, to_mm_ring(&r.outer)))
+        })
         .collect()
 }
 
@@ -645,7 +665,8 @@ pub(super) fn regions(fills: &[FillMark]) -> Vec<(Layer, Vec<Vec<Point>>)> {
         .filter_map(|mark| mark.layer.side().map(|side| (side, mark)))
         .flat_map(|(side, mark)| {
             mark.regions.iter().map(move |r| {
-                let loops = std::iter::once(&r.outer).chain(&r.holes).cloned();
+                let loops = std::iter::once(to_mm_ring(&r.outer))
+                    .chain(r.holes.iter().map(|h| to_mm_ring(h)));
                 (side, loops.collect())
             })
         })

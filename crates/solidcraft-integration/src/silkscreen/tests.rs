@@ -158,10 +158,11 @@ fn legend_over_a_track_stands_on_its_mask_cap() -> Result<()> {
     project.tracks.push(Track {
         id,
         net,
-        start: [5.0, 9.6],
-        end: [11.0, 9.6],
-        width: 0.25,
+        start: crate::test_units::pt([5.0, 9.6]),
+        end: crate::test_units::pt([11.0, 9.6]),
+        width_nm: crate::test_units::nm(0.25),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     });
     let model = crate::project::build(&project)?;
@@ -170,7 +171,7 @@ fn legend_over_a_track_stands_on_its_mask_cap() -> Result<()> {
         .iter()
         .filter(|g| g.kind == BodyKind::Silkscreen)
         .collect();
-    let crown = project.stackup.laminate_mm() + 0.035 + project.stackup.mask_um / 1000.0;
+    let crown = project.stackup.laminate_mm() + 0.035 + project.stackup.mask_nm.to_mm_f64();
     let raised: Vec<&&Geometry> = films
         .iter()
         // 15 µm of legend ink (the shipped finishes).
@@ -208,7 +209,7 @@ fn the_legend_clears_mask_openings_by_the_rule() -> Result<()> {
     let close = ink(&project)?;
     project.rules.overrides.push(RuleOverride {
         key: RuleKey::SilkPadClearance,
-        value: RuleValue::Length(0.3),
+        value: RuleValue::Length(crate::test_units::nm(0.3)),
     });
     let clear = ink(&project)?;
     assert!(clear < close - 1e-6, "{clear} vs {close}");
@@ -252,11 +253,14 @@ fn a_moved_part_never_fails_the_build_through_its_legend() -> Result<()> {
     engine
         .apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance: u2,
-                position: [30.0, 12.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: u2,
+                    position: [30.0, 12.0],
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )
         .map_err(fail)?;
@@ -291,7 +295,7 @@ fn a_moved_designator_moves_its_legend_film() -> Result<()> {
     let fail = |e: sparksmith_core::Error| crate::Error::Verification(e.to_string());
     let mut engine = Engine::demo().map_err(fail)?;
     let project = engine.project();
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size.to_mm_f64();
     let instance = project
         .placements
         .iter()
@@ -302,11 +306,14 @@ fn a_moved_designator_moves_its_legend_film() -> Result<()> {
     engine
         .apply(
             revision,
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position: [w / 2.0, h / 2.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance,
+                    position: [w / 2.0, h / 2.0],
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )
         .map_err(fail)?;
@@ -331,7 +338,7 @@ fn a_moved_designator_moves_its_legend_film() -> Result<()> {
                 instance,
                 graphic: None,
                 placement: Some(TextPlacement {
-                    offset: [0.0, dy],
+                    offset: crate::test_units::pt([0.0, dy]),
                     ..Default::default()
                 }),
             }),
@@ -359,7 +366,7 @@ fn a_designator_over_a_pour_stands_on_its_mask() -> Result<()> {
         .map_err(|e| crate::Error::Verification(e.to_string()))?
         .project()
         .clone();
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size.to_mm_f64();
     // No track caps or via domes to stand on: only the pour lifts the ink.
     project.tracks.clear();
     project.vias.clear();
@@ -370,10 +377,11 @@ fn a_designator_over_a_pour_stands_on_its_mask() -> Result<()> {
         .ok_or_else(|| crate::Error::Verification("no pour".into()))?;
     fill.layer = CopperLayer::Top;
     let fill_id = fill.id;
+    let pt = crate::test_units::pt;
     fill.computed = Some(FilledCopper {
         key: "test".into(),
         regions: vec![FilledRegion {
-            outer: vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
+            outer: vec![pt([0.0, 0.0]), pt([w, 0.0]), pt([w, h]), pt([0.0, h])],
             holes: Vec::new(),
         }],
         removed_islands: 0,
@@ -428,7 +436,7 @@ fn a_board_text_prints_its_own_film_on_its_side() -> Result<()> {
     use sparksmith_core::{Layer, Operation};
     let fail = |e: sparksmith_core::Error| crate::Error::Verification(e.to_string());
     let engine = Engine::demo().map_err(fail)?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size.to_mm_f64();
     let films = |project: &sparksmith_core::Project| -> Result<Vec<([f64; 3], [f64; 3])>> {
         Ok(crate::project::build(project)?
             .geometry

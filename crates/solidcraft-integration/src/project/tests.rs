@@ -80,8 +80,8 @@ fn fixture() -> Result<Project> {
         .iter_mut()
         .zip([([10.0, 12.0], Layer::Top), ([30.0, 12.0], Layer::Bottom)])
     {
-        placement.position = position;
-        placement.rotation_deg = 90.0;
+        placement.position = pt(position);
+        placement.rotation_mdeg = deg(90.0);
         placement.layer = layer;
     }
     let shared = project
@@ -98,10 +98,11 @@ fn fixture() -> Result<Project> {
         project.tracks.push(Track {
             id,
             net: shared,
-            start: [5.0, y],
-            end: [15.0, y],
-            width: 0.4,
+            start: pt([5.0, y]),
+            end: pt([15.0, y]),
+            width_nm: nm(0.4),
             layer: layer.into(),
+            teardrop: None,
             locked: false,
         });
     }
@@ -257,13 +258,15 @@ fn native_project_has_analytic_board_copper_and_rigid_top_bottom_placements() ->
         } else {
             [-0.035, 0.0]
         };
+        let start = track.start.to_mm_f64();
+        let end = track.end.to_mm_f64();
         // Round caps reach half the width past both ends.
         bounds(
             geometry,
-            [4.8, track.start[1] - 0.2, z[0]],
-            [15.2, track.start[1] + 0.2, z[1]],
+            [4.8, start[1] - 0.2, z[0]],
+            [15.2, start[1] + 0.2, z[1]],
         );
-        let (_, _, area) = track_plan(track.start, track.end, track.width);
+        let (_, _, area) = track_plan(start, end, track.width_mm());
         near(geometry.volume(), area * 0.035);
         let source = model
             .sources
@@ -312,8 +315,8 @@ fn diagonal_traces_have_round_caps_on_both_copper_layers() -> Result<()> {
     let _context = crate::looks::test_context().map(|c| c.enter());
     let mut project = fixture()?;
     for track in &mut project.tracks {
-        track.start = [5.0, 25.0];
-        track.end = [9.0, 28.0];
+        track.start = pt([5.0, 25.0]);
+        track.end = pt([9.0, 28.0]);
     }
     let model = build(&project)?;
     for track in &project.tracks {
@@ -327,7 +330,11 @@ fn diagonal_traces_have_round_caps_on_both_copper_layers() -> Result<()> {
         } else {
             [-0.035, 0.0]
         };
-        let (min, max, area) = track_plan(track.start, track.end, track.width);
+        let (min, max, area) = track_plan(
+            track.start.to_mm_f64(),
+            track.end.to_mm_f64(),
+            track.width_mm(),
+        );
         for k in 0..2 {
             assert!(min[k] < [5.0, 25.0][k] - 0.19 && max[k] > [9.0, 28.0][k] + 0.19);
         }
@@ -545,14 +552,15 @@ fn build_timings() -> Result<()> {
         tracks.tracks.push(Track {
             id,
             net,
-            start: [x, y],
-            end: [x + 12.0, y],
-            width: 0.15,
+            start: pt([x, y]),
+            end: pt([x + 12.0, y]),
+            width_nm: nm(0.15),
             layer: if k % 2 == 0 {
                 CopperLayer::Top
             } else {
                 CopperLayer::Bottom
             },
+            teardrop: None,
             locked: false,
         });
     }
@@ -574,12 +582,17 @@ fn build_timings() -> Result<()> {
         vias.vias.push(sparksmith_core::Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(position),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: sparksmith_core::ViaSpan::Through,
-            tented: k % 2 == 0,
+            tenting: if k % 2 == 0 {
+                sparksmith_core::ViaTenting::Both
+            } else {
+                sparksmith_core::ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         if k % 2 == 0 {
@@ -589,10 +602,11 @@ fn build_timings() -> Result<()> {
             vias.tracks.push(Track {
                 id,
                 net,
-                start: position,
-                end: [position[0] + 2.5, position[1]],
-                width: 0.15,
+                start: pt(position),
+                end: pt([position[0] + 2.5, position[1]]),
+                width_nm: nm(0.15),
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
+                teardrop: None,
                 locked: false,
             });
         }
@@ -656,7 +670,7 @@ fn with_tracks(count: usize, total: usize) -> Result<Project> {
         .len()
         .checked_sub(count)
         .and_then(|first| project.vias.get(first))
-        .map(|v| v.position)
+        .map(|v| v.position.to_mm_f64())
         .ok_or_else(|| Error::Verification("a via board has vias".into()))?;
     let mut k = 0usize;
     while project.tracks.len() < total {
@@ -670,14 +684,15 @@ fn with_tracks(count: usize, total: usize) -> Result<Project> {
         project.tracks.push(Track {
             id,
             net,
-            start,
-            end: [start[0] + 1.0, start[1]],
-            width: 0.15,
+            start: pt(start),
+            end: pt([start[0] + 1.0, start[1]]),
+            width_nm: nm(0.15),
             layer: if k.is_multiple_of(2) {
                 CopperLayer::Top
             } else {
                 CopperLayer::Bottom
             },
+            teardrop: None,
             locked: false,
         });
         k += 1;
@@ -960,10 +975,9 @@ fn exposed_pads_stand_above_the_mask_and_tracks_are_capped() -> Result<()> {
             .iter()
             .find(|s| s.track == Some(track.id))
             .ok_or_else(|| Error::Verification("missing trace source".into()))?;
-        let middle = [
-            (track.start[0] + track.end[0]) / 2.0,
-            (track.start[1] + track.end[1]) / 2.0,
-        ];
+        let s = track.start.to_mm_f64();
+        let e = track.end.to_mm_f64();
+        let middle = [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0];
         let hit = first_hit(&model, middle, track.layer == Layer::Top)
             .ok_or_else(|| Error::Verification("ray missed the track".into()))?;
         assert_eq!(
@@ -1033,10 +1047,11 @@ fn mask_caps_stop_at_mask_openings_and_exposed_track_copper_is_plated() -> Resul
         project.tracks.push(Track {
             id,
             net,
-            start,
-            end,
-            width: 0.3,
+            start: pt(start),
+            end: pt(end),
+            width_nm: nm(0.3),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         Ok(id)
@@ -1101,10 +1116,11 @@ fn native_bodies_are_disjoint_except_where_copper_joins_copper() -> Result<()> {
     project.tracks.push(Track {
         id,
         net: pad.net,
-        start: pad.position,
-        end: [pad.position[0] + 6.0, pad.position[1]],
-        width: 0.25,
+        start: pt(pad.position),
+        end: pt([pad.position[0] + 6.0, pad.position[1]]),
+        width_nm: nm(0.25),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     });
     let model = build(&project)?;
@@ -1481,10 +1497,10 @@ pub(super) fn shaped() -> Result<Project> {
     let [first, second] = &mut footprint.pads[..] else {
         return Err(Error::Verification("demo footprint has two pads".into()));
     };
-    let l = |x: f64, y: f64| Segment::Line { to: [x, y] };
+    let l = |x: f64, y: f64| Segment::Line { to: pt([x, y]) };
     first.shape = PadShape::Custom {
         outline: Outline {
-            start: [-0.5, -0.4],
+            start: pt([-0.5, -0.4]),
             segments: vec![
                 l(0.5, -0.4),
                 l(0.5, 0.0),
@@ -1809,7 +1825,7 @@ fn an_envelope_follows_its_turned_placement_and_datum_like_its_2d_outline() -> R
     };
     project.library.footprints[0].definition.datum = datum;
     for placement in &mut project.placements {
-        placement.rotation_deg = 30.0;
+        placement.rotation_mdeg = deg(30.0);
     }
     let model = build(&project)?;
     for placement in &project.placements {
@@ -1873,11 +1889,11 @@ pub(super) fn via_board(count: usize) -> Result<Project> {
     let columns = 64usize;
     let rows = count.div_ceil(columns);
     let stride = (count / 200).max(2);
-    let [width, depth] = project.board_size;
-    project.board_size = [
+    let [width, depth] = project.board_size_mm();
+    project.board_size = pt([
         width.max(columns as f64 * 1.27 + 6.0),
         depth + rows as f64 * 1.27 + 4.0,
-    ];
+    ]);
     for k in 0..count {
         let position = [
             3.0 + (k % columns) as f64 * 1.27,
@@ -1889,12 +1905,17 @@ pub(super) fn via_board(count: usize) -> Result<Project> {
         project.vias.push(sparksmith_core::Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(position),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: sparksmith_core::ViaSpan::Through,
-            tented: k % 2 == 0,
+            tenting: if k % 2 == 0 {
+                sparksmith_core::ViaTenting::Both
+            } else {
+                sparksmith_core::ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         if k % stride == 0 && k % columns != columns - 1 {
@@ -1904,10 +1925,11 @@ pub(super) fn via_board(count: usize) -> Result<Project> {
             project.tracks.push(Track {
                 id,
                 net,
-                start: position,
-                end: [position[0] + 1.27, position[1]],
-                width: 0.15,
+                start: pt(position),
+                end: pt([position[0] + 1.27, position[1]]),
+                width_nm: nm(0.15),
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
+                teardrop: None,
                 locked: false,
             });
         }
@@ -1925,8 +1947,8 @@ fn many_vias_are_placements_of_one_definition_and_survive_reopening() -> Result<
     let mut project = via_board(600)?;
     // A second via size gets a definition of its own.
     if let Some(via) = project.vias.last_mut() {
-        via.drill = 0.4;
-        via.diameter = 0.8;
+        via.drill_nm = nm(0.4);
+        via.diameter_nm = nm(0.8);
     }
     let model = build(&project)?;
     let vias: Vec<&Source> = model.sources.iter().filter(|s| s.via.is_some()).collect();
@@ -1955,8 +1977,8 @@ fn many_vias_are_placements_of_one_definition_and_survive_reopening() -> Result<
             .collect();
         assert_eq!(copper.len(), 5, "via {}", via.id);
         let (low, high) = extent(&copper);
-        let r = via.diameter / 2.0;
-        for (axis, centre) in via.position.iter().enumerate() {
+        let r = via.diameter_mm() / 2.0;
+        for (axis, centre) in via.position.to_mm_f64().iter().enumerate() {
             assert!(
                 (low[axis] - (centre - r)).abs() < 1e-6,
                 "via {} {low:?}",
@@ -2057,8 +2079,9 @@ fn ten_thousand_vias_and_many_tracks_survive_reopening() -> Result<()> {
             net,
             start: a,
             end: b,
-            width: 0.15,
+            width_nm: nm(0.15),
             layer: CopperLayer::Inner(1 + u8::from(k.is_multiple_of(2))),
+            teardrop: None,
             locked: false,
         });
         k += 1;
@@ -2327,7 +2350,7 @@ fn a_capped_via_is_filled_and_closed_in_the_plan_the_build_and_the_meshes() -> R
         .last_mut()
         .ok_or_else(|| Error::Verification("a via".into()))?;
     via.fill = sparksmith_core::model::ViaFill::Capped;
-    let (id, bore, ring) = (via.id, via.drill / 2.0, via.diameter / 2.0);
+    let (id, bore, ring) = (via.id, via.drill_mm() / 2.0, via.diameter_mm() / 2.0);
     let plan = plan::of(&project)?;
     let capped = plan
         .vias
@@ -2403,10 +2426,16 @@ fn the_parity_check_finds_a_dropped_added_or_reshaped_body() -> Result<()> {
     let mut wider = plan;
     let track = &project.tracks[0];
     let body = &mut wider.tracks[0].body;
-    let length = (track.end[0] - track.start[0]).hypot(track.end[1] - track.start[1]);
+    let s = track.start.to_mm_f64();
+    let e = track.end.to_mm_f64();
+    let length = (e[0] - s[0]).hypot(e[1] - s[1]);
     body.loops = vec![
-        polygon(&track_outline([0.0, 0.0], [length, 0.0], track.width + 0.1))
-            .ok_or_else(|| Error::Verification("no track".into()))?,
+        polygon(&track_outline(
+            [0.0, 0.0],
+            [length, 0.0],
+            track.width_mm() + 0.1,
+        ))
+        .ok_or_else(|| Error::Verification("no track".into()))?,
     ];
     let differences = plan::parity(&wider, &model)?;
     assert_eq!(differences.len(), 2, "{differences:#?}");
@@ -2507,22 +2536,24 @@ pub(super) fn four_layer_shaped() -> Result<Project> {
         project.tracks.push(Track {
             id: base + k as u64,
             net,
-            start: [4.0, y],
-            end: [12.0, y + 1.0],
-            width: 0.25,
+            start: pt([4.0, y]),
+            end: pt([12.0, y + 1.0]),
+            width_nm: nm(0.25),
             layer,
+            teardrop: None,
             locked: false,
         });
     }
     project.vias.push(sparksmith_core::Via {
         id: base + 2,
         net,
-        position: [16.0, 4.0],
-        drill: 0.3,
-        diameter: 0.6,
+        position: pt([16.0, 4.0]),
+        drill_nm: nm(0.3),
+        diameter_nm: nm(0.6),
         span: sparksmith_core::ViaSpan::Through,
-        tented: false,
+        tenting: sparksmith_core::ViaTenting::None,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     Ok(project)
@@ -2564,14 +2595,14 @@ fn with_washer(mut project: Project) -> Project {
     use sparksmith_core::model::board::{
         BoardFeatureId, BoardShape, BoardSketch, SolvedBoard, SolvedMountingHole,
     };
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let mut solved = SolvedBoard::rectangle(project.board_size);
     solved.holes.push(SolvedMountingHole {
         id: BoardFeatureId(1),
-        at: [w - 6.0, h - 6.0],
-        drill: 3.0,
+        at: pt([w - 6.0, h - 6.0]),
+        drill_nm: nm(3.0),
         plated: true,
-        pad_diameter: Some(6.0),
+        pad_diameter_nm: Some(nm(6.0)),
     });
     project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
         evaluator: Default::default(),
@@ -2584,7 +2615,7 @@ fn with_washer(mut project: Project) -> Project {
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -2604,7 +2635,7 @@ fn mounting_hole_picks_survive_native_reopening() -> Result<()> {
     let first = sketch.solved.holes[0];
     let mut second = first;
     second.id = BoardFeatureId(17);
-    second.at = [6.0, 6.0];
+    second.at = pt([6.0, 6.0]);
     sketch.solved.holes.push(second);
     sketch.next_feature = 18;
     let plan = plan::of(&project)?;
@@ -2651,7 +2682,7 @@ fn mounting_hole_picks_survive_native_reopening() -> Result<()> {
                 )));
             };
             let mut layers = Vec::new();
-            let [x, y] = hole.at;
+            let [x, y] = hole.at.to_mm_f64();
             for g in model
                 .geometry
                 .iter()
@@ -2758,10 +2789,10 @@ fn every_plated_hole_of_the_inventory_has_its_wall_in_the_exact_model() -> Resul
             .holes
             .push(sparksmith_core::model::board::SolvedMountingHole {
                 id: sparksmith_core::model::board::BoardFeatureId(2),
-                at: [6.0, 6.0],
-                drill: 2.2,
+                at: pt([6.0, 6.0]),
+                drill_nm: nm(2.2),
                 plated: true,
-                pad_diameter: None,
+                pad_diameter_nm: None,
             });
         sketch.next_feature = 3;
     }
@@ -2824,7 +2855,7 @@ fn the_copper_measure_finds_missing_and_reshaped_copper() -> Result<()> {
     assert_eq!(bad[0].layer, CopperLayer::Inner(1));
     let mut wider = project.clone();
     for track in &mut wider.tracks {
-        track.width += 0.05;
+        track.width_nm = nm(track.width_mm() + 0.05);
     }
     let differing = copper_agree::agreement(&wider, &plan)?;
     assert!(differing.iter().any(|l| !l.agrees()), "{differing:#?}");
@@ -3086,7 +3117,7 @@ fn bridge_group_and_both_nets_survive_the_live_and_exact_board() -> Result<()> {
         outline: FootprintKeepout::rect("", [a.min(b), -0.1], [a.max(b), 0.1]).outline,
     });
     for placement in &mut project.placements {
-        placement.rotation_deg = 90.0;
+        placement.rotation_mdeg = deg(90.0);
         placement.layer = if placement.instance == first {
             Layer::Top
         } else {
@@ -3188,7 +3219,7 @@ fn the_stackup_sets_the_barrel_wall_independently_of_drill_allowance() -> Result
         .as_mut()
         .ok_or_else(|| Error::Verification("missing profile".into()))?;
     profile.drill_files = sparksmith_core::rules::profile::DrillFiles::Drilled {
-        pth_allowance: 0.1,
+        pth_allowance_nm: nm(0.1),
         source: "Test drill process".into(),
     };
     let drills = sparksmith_core::fabrication::excellon::files(
