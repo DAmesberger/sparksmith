@@ -169,8 +169,12 @@ fn a_24_layer_drawing_prints_every_stackup_row_and_note() -> Fallible<()> {
     )?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetStackup(
-            sparksmith_core::model::Stackup::preset(24)?,
+        Operation::Layout(LayoutCommand::EditStackup(
+            sparksmith_core::layout::restack::StackupEdit {
+                stackup: sparksmith_core::model::Stackup::preset(24)?,
+                moves: Vec::new(),
+                removed: Vec::new(),
+            },
         )),
     )?;
     let mut project = engine.project().clone();

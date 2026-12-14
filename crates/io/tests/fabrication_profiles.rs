@@ -8,6 +8,7 @@
 use sparksmith_core::Engine;
 use sparksmith_core::fabrication::{FabricationCommand, FabricationOptions, preflight};
 use sparksmith_core::rules::{DrillFiles, RuleEntry, RuleKey, RuleProfile, RuleValue, fixtures};
+use sparksmith_core::units::Nm;
 use sparksmith_io::fabrication::{ExportRequest, export};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,8 +21,8 @@ const ID: &str = "3b1f0c2e-9d84-8a6b-b7c5-0e2d4f6a8c13";
 /// minimum track 0.05 mm, drill files at finished sizes).
 fn own() -> Fallible<RuleProfile> {
     let p = fixtures::prototype()?;
-    assert_eq!(p.rules().mask.expansion, 0.05);
-    assert_eq!(p.rules().copper.track_width_min, 0.05);
+    assert_eq!(p.rules().mask.expansion_nm.to_mm_f64(), 0.05);
+    assert_eq!(p.rules().copper.track_width_min_nm.to_mm_f64(), 0.05);
     assert!(matches!(p.drill_files, DrillFiles::Finished { .. }));
     Ok(p)
 }
@@ -33,16 +34,22 @@ fn other() -> Fallible<RuleProfile> {
     p.id = "test-other".into();
     p.name = "Test other fabricator".into();
     p.drill_files = DrillFiles::Drilled {
-        pth_allowance: 0.1,
+        pth_allowance_nm: Nm::from_mm_f64_rounded(0.1)?,
         source: "Test fixture.".into(),
     };
     p.set(
         RuleKey::MaskExpansion,
-        RuleEntry::value(RuleValue::Length(0.1), "Test fixture."),
+        RuleEntry::value(
+            RuleValue::Length(Nm::from_mm_f64_rounded(0.1)?),
+            "Test fixture.",
+        ),
     )?;
     p.set(
         RuleKey::TrackWidthMin,
-        RuleEntry::value(RuleValue::Length(0.15), "Test fixture."),
+        RuleEntry::value(
+            RuleValue::Length(Nm::from_mm_f64_rounded(0.15)?),
+            "Test fixture.",
+        ),
     )?;
     Ok(p)
 }

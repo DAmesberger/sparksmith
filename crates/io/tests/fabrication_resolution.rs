@@ -177,9 +177,19 @@ fn a_valid_alternate_keeps_the_foils_and_takes_the_matching_weight() -> Fallible
         assert_eq!(report.preflight.blocking, 0);
         let (foils, width) = job(&out)?;
         assert_eq!(foils, [0.07, 0.07], "{own} → {other}");
-        assert_eq!(width, expected.rules().copper.track_width_min);
+        assert_eq!(
+            width,
+            expected.rules().copper.track_width_min_nm.to_mm_f64()
+        );
         // Against the file: 2 oz has its own minimum, wider than 1 oz's.
-        assert!(width > weighed(&alternate, "1oz")?.rules().copper.track_width_min);
+        assert!(
+            width
+                > weighed(&alternate, "1oz")?
+                    .rules()
+                    .copper
+                    .track_width_min_nm
+                    .to_mm_f64()
+        );
 
         let set = fabrication::generate(
             &snapshot,
@@ -235,7 +245,7 @@ fn a_conflicting_kept_override_is_refused_and_cannot_be_waived() -> Fallible<()>
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::TrackWidthDefault,
-            value: RuleValue::Length(0.22),
+            value: RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(0.22)?),
         }),
     )?;
     let mut strict = shipped("jlcpcb-2-layer")?;
@@ -247,7 +257,10 @@ fn a_conflicting_kept_override_is_refused_and_cannot_be_waived() -> Fallible<()>
     ] {
         strict.set(
             key,
-            RuleEntry::value(RuleValue::Length(mm), "Test fixture."),
+            RuleEntry::value(
+                RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(mm)?),
+                "Test fixture.",
+            ),
         )?;
     }
     assert_refused(&engine, &strict, "default track width")?;
@@ -325,11 +338,12 @@ fn an_incomplete_graph_preserves_open_pads_and_blocks_release() -> Fallible<()> 
         p.tracks.push(Track {
             id,
             net,
-            start: [25.0, 15.0],
-            end: [30.0, 15.0],
-            width: 0.3,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([25.0, 15.0])?,
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 15.0])?,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
             locked: false,
             layer: CopperLayer::Top,
+            teardrop: Default::default(),
         });
     }
     let mut engine = Engine::from_file(file)?;

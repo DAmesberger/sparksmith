@@ -60,7 +60,7 @@ fn the_showcase_board_imports_through_the_engine() -> Fallible<()> {
     for (placement, fp) in project.placements.iter().zip(&board.footprints) {
         let at = kicad_world(origin, fp.at, [0.0, 0.0]);
         assert!(
-            near(placement.position, at),
+            near(placement.position.to_mm_f64(), at),
             "{:?} {at:?}",
             placement.position
         );
@@ -145,7 +145,7 @@ fn back_side_custom_pads_keep_their_board_shape() -> Fallible<()> {
     let t = ours.pad_transform();
     let ring: Vec<[f64; 2]> = std::iter::once(outline.start)
         .chain(outline.segments.iter().map(|s| s.to()))
-        .map(|p| t.apply(p))
+        .map(|p| t.apply(p.to_mm_f64()))
         .collect();
     // KiCad draws pad-local points turned by the pad's board angle, with
     // no reflection: the stored data is already as seen from the top.

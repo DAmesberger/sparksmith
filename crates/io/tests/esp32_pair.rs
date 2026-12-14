@@ -132,8 +132,9 @@ fn real_skew_on_the_path_is_still_reported() -> Fallible {
         .iter()
         .filter(|t| t.net == dp)
         .max_by(|a, b| {
-            sparksmith_core::geometry::distance(a.start, a.end)
-                .total_cmp(&sparksmith_core::geometry::distance(b.start, b.end))
+            sparksmith_core::geometry::distance(a.start.to_mm_f64(), a.end.to_mm_f64()).total_cmp(
+                &sparksmith_core::geometry::distance(b.start.to_mm_f64(), b.end.to_mm_f64()),
+            )
         })
         .map(|t| t.id)
         .ok_or("no track")?;

@@ -2041,8 +2041,10 @@ mod tests {
                 studio_preset: "macro_tent".to_owned(),
             },
         ] {
-            let mut settings = UserSettings::default();
-            settings.viewport_3d = bad;
+            let settings = UserSettings {
+                viewport_3d: bad,
+                ..UserSettings::default()
+            };
             assert!(settings.check().is_err());
         }
         Ok(())

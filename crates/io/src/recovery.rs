@@ -8,7 +8,7 @@
 use crate::persistence::container::{self, Load, Method, Role};
 use crate::{DiskIdentity, Error, Result};
 use serde::{Deserialize, Serialize};
-use sparksmith_core::format::{EditorFile, encode_bounded};
+use sparksmith_core::format::EditorFile;
 use sparksmith_core::ids::ContentHash;
 use std::{
     fs::File,
@@ -178,12 +178,8 @@ impl RecoveryStore {
             original_path: original_path.map(Path::to_path_buf),
             saved_unix_ms,
         };
-        container::write(
-            path,
-            document,
-            Some(&encode_bounded(&meta)?),
-            Method::Stored,
-        )
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        container::write(path, document, Some(&meta_bytes), Method::Stored)
     }
     pub fn remove_own(&mut self) -> Result<()> {
         if let Some(owner) = &self.owner {

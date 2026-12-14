@@ -70,12 +70,18 @@ fn a_zone_becomes_a_fill_per_layer_filled_by_our_engine() -> Fallible<()> {
     for fill in project.fills.iter() {
         assert_eq!(fill.net, Some(gnd));
         assert_eq!(fill.priority, 2);
-        assert_eq!(fill.settings.clearance, Some(0.3));
-        assert_eq!(fill.settings.width_min, Some(0.25));
+        assert_eq!(fill.settings.clearance_nm.map(|v| v.to_mm_f64()), Some(0.3));
+        assert_eq!(
+            fill.settings.width_min_nm.map(|v| v.to_mm_f64()),
+            Some(0.25)
+        );
         assert_eq!(fill.settings.connections.smd, Some(PadConnection::Solid));
         assert_eq!(fill.settings.islands, IslandRemoval::Never);
         let thermal = fill.settings.thermal.ok_or("thermal")?;
-        assert!((thermal.gap - 0.5).abs() < 1e-9 && (thermal.spoke_width - 0.4).abs() < 1e-9);
+        assert!(
+            (thermal.gap_nm.to_mm_f64() - 0.5).abs() < 1e-9
+                && (thermal.spoke_width_nm.to_mm_f64() - 0.4).abs() < 1e-9
+        );
         // Our engine filled it: copper of the 28 × 18 mm outline.
         let copper = fill.computed.as_ref().ok_or("not filled")?;
         assert!(!copper.regions.is_empty());
@@ -319,12 +325,15 @@ fn sot_pour(
     };
     let centre = middle.pad_transform().apply([0.0, 0.0]);
     let mut fill = project.fills.first().ok_or("no fill")?.clone();
-    fill.settings.thermal = angle.map(|angle_deg| ThermalRelief {
-        spoke_width: 0.3,
-        spoke_count: 4,
-        gap: 0.25,
-        angle_deg,
-    });
+    fill.settings.thermal = match angle {
+        Some(angle_deg) => Some(ThermalRelief {
+            spoke_width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+            spoke_count: 4,
+            gap_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.25)?,
+            angle_mdeg: sparksmith_core::units::Angle::from_degrees_f64_rounded(angle_deg)?,
+        }),
+        None => None,
+    };
     let id = fill.id;
     if angle.is_none() {
         engine.apply(
@@ -359,7 +368,12 @@ fn sot_pour(
 fn island_at(copper: &sparksmith_core::model::fill::FilledCopper, p: [f64; 2]) -> Option<usize> {
     use sparksmith_core::geometry::polygon_contains;
     copper.regions.iter().position(|r| {
-        polygon_contains(&r.outer, p) && !r.holes.iter().any(|h| polygon_contains(h, p))
+        let outer: Vec<[f64; 2]> = r.outer.iter().map(|pt| pt.to_mm_f64()).collect();
+        polygon_contains(&outer, p)
+            && !r.holes.iter().any(|h| {
+                let hole: Vec<[f64; 2]> = h.iter().map(|pt| pt.to_mm_f64()).collect();
+                polygon_contains(&hole, p)
+            })
     })
 }
 
@@ -436,8 +450,15 @@ fn spokes_that_end_in_a_clearance_are_still_removed() -> Fallible<()> {
 #[test]
 fn a_sot_23_5_middle_pin_joins_the_pour_with_spokes_along_its_axes() -> Fallible<()> {
     let profile = sparksmith_core::rules::fixtures::jlcpcb_example()?;
-    assert_eq!(profile.rules().fill.thermal.angle_deg, 0.0);
-    assert_eq!(profile.rules().fill.thermal_angle_round, Some(45.0));
+    assert_eq!(profile.rules().fill.thermal.angle_deg(), 0.0);
+    assert_eq!(
+        profile
+            .rules()
+            .fill
+            .thermal_angle_round_mdeg
+            .map(|a| a.to_degrees_f64()),
+        Some(45.0)
+    );
     let (copper, centre, me) = sot_pour("rect", None)?;
     assert_eq!(spokes_removed(&copper, me), Some(2));
     let pour = island_at(&copper, [2.0, 2.0]).ok_or("no pour")?;

@@ -133,7 +133,7 @@ fn esp32_panel_suggest_forbids_vscore_on_overhanging_usbc_edge_and_2x3_step_repe
             .find(|p| p.instance == j1)
     {
         // Place J1 so its connector body extends past the south (-Y) board edge.
-        place.position[1] = unit_bounds.min[1];
+        place.position.y_nm = sparksmith_core::units::Nm::from_mm_f64_rounded(unit_bounds.min[1])?;
     }
 
     let overhangs = panel::unit_overhangs(&file.project);

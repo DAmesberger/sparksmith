@@ -105,10 +105,11 @@ fn without_a_sketch_engine_the_outline_is_its_box_and_parts_follow_the_origin() 
     let imported = import(outlined().text().as_bytes())?;
     let project = imported.engine.project();
     assert_eq!(imported.report.count(Case::OutlineRectangle), 1);
-    assert_eq!(project.board_size, [30.0, 20.0]);
+    assert_eq!(project.board_size.to_mm_f64(), [30.0, 20.0]);
     // R1 at KiCad (110, 60): 10 right of and 10 above the corner (100, 70).
     let placement = project.placements.first().ok_or("R1")?;
-    assert!(close(placement.position[0], 10.0) && close(placement.position[1], 10.0));
+    let pos = placement.position.to_mm_f64();
+    assert!(close(pos[0], 10.0) && close(pos[1], 10.0));
     // KiCad's plot about the auxiliary origin (95, 75) moves onto ours by
     // (95 − 100, 70 − 75) mm.
     assert_eq!(imported.plot_shift_nm(), [-5_000_000, -5_000_000]);
@@ -120,7 +121,7 @@ fn the_stackup_takes_the_files_thicknesses_kinds_and_dk() -> Fallible<()> {
     let imported = import(outlined().text().as_bytes())?;
     let stackup = &imported.engine.project().stackup;
     assert_eq!(imported.report.count(Case::StackupImported), 1);
-    let copper: Vec<f64> = stackup.copper.iter().map(|c| c.thickness_um).collect();
+    let copper: Vec<f64> = stackup.copper.iter().map(|c| c.thickness_um()).collect();
     assert!(
         copper
             .iter()
@@ -138,11 +139,11 @@ fn the_stackup_takes_the_files_thicknesses_kinds_and_dk() -> Fallible<()> {
         ]
     );
     // The core's two sublayers add up; the first Dk stands.
-    assert!(close(stackup.dielectrics[1].thickness_mm, 1.0));
+    assert!(close(stackup.dielectrics[1].thickness_mm(), 1.0));
     assert_eq!(imported.report.count(Case::StackupSublayers), 1);
     assert_eq!(stackup.dielectrics[0].dk, Some(4.1));
     assert_eq!(stackup.dielectrics[1].dk, Some(4.5));
-    assert!(close(stackup.mask_um, 20.0));
+    assert!(close(stackup.mask_nm.to_um_f64(), 20.0));
     Ok(())
 }
 
@@ -166,7 +167,10 @@ fn unequal_mask_sides_keep_the_top_and_name_the_dropped_bottom() -> Fallible<()>
         );
     let imported = import(board.text().as_bytes())?;
     let report = &imported.report;
-    assert!(close(imported.engine.project().stackup.mask_um, 10.0));
+    assert!(close(
+        imported.engine.project().stackup.mask_nm.to_um_f64(),
+        10.0
+    ));
     assert_eq!(report.count(Case::StackupImported), 1);
     assert_eq!(report.count(Case::StackupMaskSides), 1);
     assert_eq!(

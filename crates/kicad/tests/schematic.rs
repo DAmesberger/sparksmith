@@ -758,8 +758,9 @@ fn a_symbol_without_a_footprint_is_kept_as_a_part_without_one() -> Fallible<()> 
     assert_eq!(report.count(Case::BoardSplitsNet), 0);
     // Saved and reopened, Issues names it as having no footprint.
     let file = sparksmith_core::format::EditorFile::from_document(imported.engine.document());
-    let bytes = sparksmith_core::format::encode(&file)?;
-    let reopened = sparksmith_core::format::decode(&bytes)?;
+    let tree = sparksmith_core::format::encode_tree(&file)?;
+    let reopened =
+        sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)?;
     let rows = issue_rows(&reopened.project)?;
     let row = rows
         .iter()

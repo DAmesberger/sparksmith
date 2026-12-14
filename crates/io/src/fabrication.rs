@@ -1154,9 +1154,10 @@ mod tests {
         use sparksmith_core::Operation;
         use sparksmith_core::fabrication::{FabricationCommand, preflight};
         use sparksmith_core::model::{CopperLayer, Track};
+        use sparksmith_core::units::{Nm, PointNm};
         let mut file = sparksmith_core::Engine::showcase()?.to_file();
         let net = file.project.tracks[0].net;
-        let [width, height] = file.project.board_size;
+        let [width, height] = file.project.board_size.to_mm_f64();
         for (start, end) in [
             ([width - 1.0, height + 2.0], [width + 8.0, height + 5.0]),
             ([-9.0, -4.0], [-3.0, -4.0]),
@@ -1166,11 +1167,12 @@ mod tests {
             file.project.tracks.push(Track {
                 id,
                 net,
-                start,
-                end,
-                width: 0.4,
+                start: PointNm::from_mm_f64_rounded(start)?,
+                end: PointNm::from_mm_f64_rounded(end)?,
+                width_nm: Nm::from_mm_f64_rounded(0.4)?,
                 layer: CopperLayer::Top,
                 locked: false,
+                teardrop: Default::default(),
             });
         }
         let mut engine = sparksmith_core::Engine::from_file(file)?;
@@ -1242,7 +1244,7 @@ mod tests {
             },
             solved: SolvedBoard::rectangle(project.board_size),
             current: false,
-            outline_fit: 0.01,
+            outline_fit_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.01)?,
             fault: Some(ShapeFault {
                 kind: ShapeFaultKind::Open,
                 message: "The outline is open".into(),

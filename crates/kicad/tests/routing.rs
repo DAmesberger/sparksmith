@@ -128,21 +128,25 @@ fn tracks_and_vias_land_on_their_nets_and_layers() -> Fallible<()> {
     assert_eq!((on(CopperLayer::Top), on(CopperLayer::Bottom)), (1, 1));
     let via = project.vias.first().ok_or("no via")?;
     assert_eq!((via.net, via.span), (sig, ViaSpan::Through));
-    assert!((via.drill - 0.3).abs() < 1e-9 && (via.diameter - 0.6).abs() < 1e-9);
+    assert!(
+        (via.drill_nm.to_mm_f64() - 0.3).abs() < 1e-9
+            && (via.diameter_nm.to_mm_f64() - 0.6).abs() < 1e-9
+    );
     // The outline's lower-left corner, KiCad's (0, 20), is our origin:
     // KiCad's (20, 10) is (20, 20 − 10) here.
-    assert!((via.position[0] - 20.0).abs() < 1e-9 && (via.position[1] - 10.0).abs() < 1e-9);
+    let vpos = via.position.to_mm_f64();
+    assert!((vpos[0] - 20.0).abs() < 1e-9 && (vpos[1] - 10.0).abs() < 1e-9);
     // The arc became chords from (9, 10) over (8, 11) to (7, 10).
     assert_eq!(report.count(Case::ArcTrack), 1);
     let chords: Vec<_> = project
         .tracks
         .iter()
-        .filter(|t| t.net != sig && (t.width - 0.2).abs() < 1e-9)
+        .filter(|t| t.net != sig && (t.width_nm.to_mm_f64() - 0.2).abs() < 1e-9)
         .collect();
     assert!(chords.len() > 8, "{}", chords.len());
     let top = chords
         .iter()
-        .flat_map(|t| [t.start[1], t.end[1]])
+        .flat_map(|t| [t.start.y_nm.to_mm_f64(), t.end.y_nm.to_mm_f64()])
         .fold(f64::MIN, f64::max);
     assert!((top - 11.0).abs() < 1e-3, "{top}");
     // The 4 µm piece is below the engine's least length and is cleaned
@@ -207,7 +211,7 @@ fn a_board_finer_than_the_profile_imports_whole_and_is_checked() -> Fallible<()>
     let fine = project
         .tracks
         .iter()
-        .filter(|t| (t.width - 0.1).abs() < 1e-9)
+        .filter(|t| (t.width_nm.to_mm_f64() - 0.1).abs() < 1e-9)
         .count();
     assert_eq!(fine, 3);
     assert_eq!(
@@ -331,12 +335,20 @@ fn an_imported_short_blocks_until_it_is_fixed() -> Fallible<()> {
         .project()
         .tracks
         .iter()
-        .find(|t| (t.start[1] - 4.0).abs() < 1e-6 && (t.end[1] - 4.0).abs() < 1e-6)
+        .find(|t| {
+            (t.start.y_nm.to_mm_f64() - 4.0).abs() < 1e-6
+                && (t.end.y_nm.to_mm_f64() - 4.0).abs() < 1e-6
+        })
         .ok_or("the track across R3")?
         .id;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::DeleteTrack { id: track }),
+        Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
+        }),
     )?;
     let fixed = check(&engine)?;
     assert!(
@@ -474,9 +486,14 @@ fn copper_outside_the_outline_is_imported_and_told() -> Fallible<()> {
     assert_eq!(report.count(Case::CopperOutside), 3);
     let project = imported.engine.project();
     // The outline is the file's own, and nothing moved.
-    assert_eq!(project.board_size, [40.0, 20.0]);
+    assert_eq!(project.board_size.to_mm_f64(), [40.0, 20.0]);
     assert!(project.refused_import_tracks.is_empty());
-    assert!(project.vias.iter().any(|v| v.position == [45.0, -5.0]));
+    assert!(
+        project
+            .vias
+            .iter()
+            .any(|v| v.position.to_mm_f64() == [45.0, -5.0])
+    );
     let outside: std::collections::BTreeSet<_> = findings(project)?
         .into_iter()
         .filter(|(code, _)| code == "board.outside_outline")
@@ -500,19 +517,24 @@ fn copper_outside_the_outline_is_imported_and_told() -> Fallible<()> {
         .project()
         .tracks
         .iter()
-        .find(|t| t.start[0] < 0.0)
+        .find(|t| t.start.x_nm.to_mm_f64() < 0.0)
         .map(|t| t.id)
         .ok_or("the stray")?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::DeleteTrack { id: stray }),
+        Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![stray],
+                ..Default::default()
+            },
+        }),
     )?;
     // No edit puts copper there.
     let via = engine
         .project()
         .vias
         .iter()
-        .find(|v| v.position[0] < 40.0)
+        .find(|v| v.position.x_nm.to_mm_f64() < 40.0)
         .map(|v| v.id)
         .ok_or("the via on the board")?;
     let moved = engine.apply(
@@ -553,8 +575,8 @@ fn the_project_files_rules_become_the_projects_own_rule_set() -> Fallible<()> {
     assert_eq!(rules.net_classes.len(), 1);
     let power = &rules.net_classes[0];
     assert_eq!(power.name, "Power");
-    assert_eq!(power.track_width, Some(0.5));
-    assert_eq!(power.diff_pair_gap, Some(0.2));
+    assert_eq!(power.track_width_nm.map(|v| v.to_mm_f64()), Some(0.5));
+    assert_eq!(power.diff_pair_gap_nm.map(|v| v.to_mm_f64()), Some(0.2));
     assert_eq!(report.count(Case::NetClass), 1);
     // The pattern carries over; "my net" is "my_net" here, so it is
     // assigned explicitly.
@@ -577,8 +599,8 @@ fn the_project_files_rules_become_the_projects_own_rule_set() -> Fallible<()> {
     let effective = rules.effective();
     use sparksmith_core::rules::CopperObject::{BoardEdge, Track};
     assert!((effective.copper.clearance.get(Track, BoardEdge) - 0.4).abs() < 1e-9);
-    assert!((effective.holes.drill_min - 0.1).abs() < 1e-9);
-    assert!((effective.copper.track_width_default - 0.25).abs() < 1e-9);
+    assert!((effective.holes.drill_min_nm.to_mm_f64() - 0.1).abs() < 1e-9);
+    assert!((effective.copper.track_width_default_nm.to_mm_f64() - 0.25).abs() < 1e-9);
     assert_eq!(report.count(Case::RuleLooserThanFab), 1);
     // The rule not taken is named with the KiCad and the profile's value,
     // in the summary for the person and in the detail file.

@@ -389,7 +389,7 @@ pub(crate) fn copper(
             });
         }
     }
-    let tented = session.engine.project().rules.effective().mask.tent_vias;
+    let default_tenting = session.engine.project().rules.effective().mask.via_tenting;
     let via_points: Vec<(Id, Point)> = board
         .items
         .vias
@@ -425,19 +425,43 @@ pub(crate) fn copper(
             (CopperLayer::Top, CopperLayer::Bottom) | (CopperLayer::Bottom, CopperLayer::Top) => {
                 ViaSpan::Through
             }
-            (from, to) => ViaSpan::Between { from, to },
+            (start_layer, end_layer) if via.kind.as_deref() == Some("micro") => ViaSpan::Microvia {
+                start_layer,
+                end_layer,
+            },
+            (start_layer, end_layer)
+                if matches!(start_layer, CopperLayer::Top | CopperLayer::Bottom)
+                    || matches!(end_layer, CopperLayer::Top | CopperLayer::Bottom) =>
+            {
+                ViaSpan::Blind {
+                    start_layer,
+                    end_layer,
+                }
+            }
+            (start_layer, end_layer) => ViaSpan::Buried {
+                start_layer,
+                end_layer,
+            },
         };
         if via.remove_unused_layers {
             report.add(Case::ViaUnusedLayers);
         }
+        let tenting = match via.tenting {
+            Some((true, true)) => sparksmith_core::model::ViaTenting::Both,
+            Some((true, false)) => sparksmith_core::model::ViaTenting::Top,
+            Some((false, true)) => sparksmith_core::model::ViaTenting::Bottom,
+            Some((false, false)) => sparksmith_core::model::ViaTenting::None,
+            None => default_tenting,
+        };
         vias.push(ViaRequest {
             net: *net,
             position: board_point(board, via.at),
             drill: mm(via.drill),
             diameter: mm(via.size),
             span,
-            tented: via.tenting.map_or(tented, |(front, back)| front && back),
+            tenting,
             fill: Default::default(),
+            backdrill: None,
         });
     }
     let refused = add(session, tracks, vias, report)?;

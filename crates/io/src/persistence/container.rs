@@ -2,17 +2,22 @@
 //!
 //! A container holds the exact project tree produced by
 //! [`sparksmith_core::format::encode_tree`]:
-//! - `sparksmith-project.json`, `properties.json`, `circuit/*.jsonl`,
-//!   `schematic/*`, `board/*`, `rules/*`, `library/*`, `drafts/*`
+//! - `sparksmith-project.json`, `properties.json`, `boards/main/**`,
+//!   `rules/*`, `library/*`, `drafts/*`
+//! - optional `assemblies/*.json`, `mechanical/*.sc`, and disposable
+//!   `cache/thumbnail.{json,png}` (excluded from `FileSet::digest`)
 //! - `assets/sha256/<hash>`: the raw bytes of each packed asset
 //! - in a recovery snapshot only, `recovery.json`: the recovery metadata
 //!
 //! Entries are written in UTF-8 byte-sorted path order with fixed `1980-01-01`
 //! timestamps, `0644` permissions and `Unix` host system so unchanged re-saves
-//! are byte-for-byte deterministic across platforms. Legacy `project.json`
+//! are byte-for-byte deterministic across platforms. On re-save over an
+//! existing ZIP container, unchanged packed assets under `assets/sha256/` are
+//! raw-copied without decompression or re-deflation. Legacy `project.json`
 //! containers and any unknown, duplicate, directory, link or encrypted entries
 //! are refused by name. Every read is bounded by the format limits measured on
 //! actual decompressed bytes.
+use super::{DiskIdentity, ProjectThumbnail, THUMBNAIL_JSON_PATH, THUMBNAIL_PNG_PATH};
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use sparksmith_core::format::files::{
@@ -21,7 +26,8 @@ use sparksmith_core::format::files::{
 use sparksmith_core::format::{
     self, CONTAINER_ASSET_PREFIX, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES,
     CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, CONTAINER_MAX_ENTRIES,
-    CONTAINER_MAX_RECOVERY_BYTES, CONTAINER_RECOVERY, EditorFile, LoadMode, MANIFEST_PATH,
+    CONTAINER_MAX_RECOVERY_BYTES, CONTAINER_RECOVERY, DecodedTree, EditorFile, LoadMode,
+    MANIFEST_PATH,
 };
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::bundle::AssetBytes;
@@ -29,6 +35,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
+use zip::read::{ArchiveOffset, Config as ZipReadConfig};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -40,6 +47,13 @@ pub fn read_container(path: &Path) -> Result<EditorFile> {
     Ok(read(path, Role::Project, Load::Everything)?.file)
 }
 
+/// Read a project container with forward-compatibility fallback
+/// (`decode_tree_compat`), preserving newer fields/files and returning warnings
+/// instead of refusing newer format versions or `format_pending` tags.
+pub fn read_container_compat(path: &Path) -> Result<DecodedTree> {
+    read_file_compat(File::open(path)?)
+}
+
 /// [`read_container`] without making its generated parts again
 /// ([`Load::Unverified`]).
 pub(crate) fn read_unverified(path: &Path) -> Result<EditorFile> {
@@ -49,6 +63,115 @@ pub(crate) fn read_unverified(path: &Path) -> Result<EditorFile> {
 /// [`read_container`] from a file already open.
 pub(crate) fn read_open(file: File) -> Result<EditorFile> {
     Ok(read_file(file, Role::Project, Load::Everything)?.file)
+}
+
+/// [`read_container_compat`] from a file already open.
+pub(crate) fn read_open_compat(file: File) -> Result<DecodedTree> {
+    read_file_compat(file)
+}
+
+/// Read disposable `cache/thumbnail.{json,png}` from an F3 ZIP container using
+/// seekable central-directory lookup (without decompressing the whole project).
+pub(crate) fn read_thumbnail(path: &Path) -> Result<Option<ProjectThumbnail>> {
+    let mut archive = open_verified_archive(File::open(path)?)?;
+    let json_bytes = read_optional_cache_entry(&mut archive, THUMBNAIL_JSON_PATH)?;
+    let png_bytes = read_optional_cache_entry(&mut archive, THUMBNAIL_PNG_PATH)?;
+    match (json_bytes, png_bytes) {
+        (Some(metadata_json), Some(png_bytes)) => Ok(Some(ProjectThumbnail {
+            metadata_json,
+            png_bytes,
+        })),
+        (None, None) => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+/// Atomically write or update `cache/thumbnail.{json,png}` inside an existing
+/// F3 ZIP container, raw-copying every other entry without re-deflation.
+pub(crate) fn write_thumbnail(path: &Path, thumbnail: &ProjectThumbnail) -> Result<DiskIdentity> {
+    validate_thumbnail_bounds(thumbnail)?;
+    let mut existing = open_verified_archive(File::open(path)?)?;
+    let mut names: Vec<String> = Vec::with_capacity(existing.len());
+    for i in 0..existing.len() {
+        let entry = existing.by_index(i).map_err(malformed)?;
+        let name = entry.name().map_err(malformed)?.into_owned();
+        if name != THUMBNAIL_JSON_PATH && name != THUMBNAIL_PNG_PATH {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let total_entries = names.len().saturating_add(2);
+    if total_entries > CONTAINER_MAX_ENTRIES {
+        return Err(Error::TooLarge(format!(
+            "project container would hold more than {CONTAINER_MAX_ENTRIES} entries"
+        )));
+    }
+
+    let staged = super::staged_with(path, super::Access::Shared, |target| {
+        let mut zip = ZipWriter::new(target);
+        let deflated = options(CompressionMethod::Deflated);
+        let stored = options(CompressionMethod::Stored);
+        let cache_entries: [(&str, &[u8], SimpleFileOptions); 2] = [
+            (THUMBNAIL_JSON_PATH, &thumbnail.metadata_json, deflated),
+            (THUMBNAIL_PNG_PATH, &thumbnail.png_bytes, stored),
+        ];
+        let mut cache_idx = 0usize;
+        for name in &names {
+            while cache_idx < cache_entries.len() && cache_entries[cache_idx].0 < name.as_str() {
+                let (cpath, cbytes, copts) = cache_entries[cache_idx];
+                zip.start_file(cpath, copts).map_err(malformed)?;
+                zip.write_all(cbytes)?;
+                cache_idx += 1;
+            }
+            let entry = existing.by_name(name).map_err(malformed)?;
+            zip.raw_copy_file(entry).map_err(malformed)?;
+        }
+        while cache_idx < cache_entries.len() {
+            let (cpath, cbytes, copts) = cache_entries[cache_idx];
+            zip.start_file(cpath, copts).map_err(malformed)?;
+            zip.write_all(cbytes)?;
+            cache_idx += 1;
+        }
+        zip.finish().map_err(malformed)?;
+        Ok(())
+    })?;
+    drop(existing);
+    super::replace_checked(staged, path, None)
+}
+
+pub(crate) fn validate_thumbnail_bounds(thumbnail: &ProjectThumbnail) -> Result<()> {
+    if thumbnail.metadata_json.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::TooLarge(format!(
+            "{THUMBNAIL_JSON_PATH} exceeds {MAX_DOCUMENT_BYTES} bytes"
+        )));
+    }
+    if thumbnail.png_bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::TooLarge(format!(
+            "{THUMBNAIL_PNG_PATH} exceeds {MAX_DOCUMENT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn read_optional_cache_entry(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(err) => return Err(malformed(err)),
+    };
+    if entry.is_dir() || entry.is_symlink() || entry.encrypted() {
+        return Err(entry_error(name, "is not a readable cache file"));
+    }
+    let limit = MAX_DOCUMENT_BYTES as u64;
+    if entry.size() > limit {
+        return Err(Error::TooLarge(format!(
+            "container entry {name} exceeds {limit} bytes"
+        )));
+    }
+    Ok(Some(read_bounded(&mut entry, limit, name)?))
 }
 
 /// Encode `file` (tree + assets as raw entries) and atomically replace `path`.
@@ -66,12 +189,14 @@ pub(crate) fn save_container(
     super::replace_checked(stage(path, file)?, path, expected)
 }
 
-/// Encode `file` in a temporary file beside `path`.
+/// Encode `file` in a temporary file beside `path`, raw-copying unchanged
+/// packed assets when `path` is already a valid `.sparksmith` ZIP container.
 pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTempFile> {
     let tree = format::encode_tree(file)?;
     check_total(&tree, None)?;
+    let mut existing = try_open_existing_archive(path);
     super::staged_with(path, super::Access::Shared, |target| {
-        fill(target, &tree, None, Method::Deflated)
+        fill_reusing(target, &tree, None, Method::Deflated, existing.as_mut()).map(|_| ())
     })
 }
 
@@ -126,7 +251,7 @@ pub(crate) fn read(path: &Path, role: Role, load: Load) -> Result<Contents> {
     read_file(File::open(path)?, role, load)
 }
 
-pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Contents> {
+fn open_verified_archive(mut file: File) -> Result<ZipArchive<File>> {
     let length = file.metadata()?.len();
     if length > CONTAINER_MAX_BYTES {
         return Err(Error::TooLarge(format!(
@@ -149,7 +274,10 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
         ));
     }
     file.rewind()?;
-    let mut archive = ZipArchive::new(file).map_err(malformed)?;
+    let config = ZipReadConfig {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let archive = ZipArchive::with_config(config, file).map_err(malformed)?;
     if archive.len() > CONTAINER_MAX_ENTRIES {
         return Err(Error::TooLarge(format!(
             "project container holds more than {CONTAINER_MAX_ENTRIES} entries"
@@ -160,6 +288,24 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             "container.entry: the container names one entry twice".into(),
         ));
     }
+    Ok(archive)
+}
+
+fn try_open_existing_archive(path: &Path) -> Option<ZipArchive<File>> {
+    let file = File::open(path).ok()?;
+    open_verified_archive(file).ok()
+}
+
+struct ReadRawTree {
+    tree: FileSet,
+    recovery: Option<Vec<u8>>,
+    declared_assets: BTreeSet<ContentHash>,
+    mismatch: Option<(String, ContentHash, ContentHash)>,
+    read_bytes: u64,
+}
+
+fn read_raw_tree(file: File, role: Role, load: Load) -> Result<ReadRawTree> {
+    let mut archive = open_verified_archive(file)?;
 
     let mut tree = FileSet::new();
     let mut recovery: Option<Vec<u8>> = None;
@@ -215,8 +361,8 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             .map_err(|_| entry_error(&name, "is not part of the project format"))?;
         let limit = match kind {
             FileKind::Collection => MAX_COLLECTION_BYTES as u64,
-            FileKind::Document => MAX_DOCUMENT_BYTES as u64,
-            FileKind::Asset => CONTAINER_MAX_ASSET_BYTES,
+            FileKind::Document | FileKind::Cache => MAX_DOCUMENT_BYTES as u64,
+            FileKind::Asset | FileKind::Mechanical => CONTAINER_MAX_ASSET_BYTES,
         };
         if entry.size() > limit {
             return Err(Error::TooLarge(format!(
@@ -262,6 +408,24 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             "container.entry: the recovery snapshot has no {CONTAINER_RECOVERY}"
         )));
     }
+
+    Ok(ReadRawTree {
+        tree,
+        recovery,
+        declared_assets,
+        mismatch,
+        read_bytes,
+    })
+}
+
+pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> {
+    let ReadRawTree {
+        tree,
+        recovery,
+        mut declared_assets,
+        mismatch,
+        read_bytes,
+    } = read_raw_tree(file, role, load)?;
 
     if let Some((name, recorded, actual)) = mismatch {
         let decoded = format::decode_tree(&tree, LoadMode::Summary).ok();
@@ -314,12 +478,29 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
     })
 }
 
-/// Digest of only the text entries (`.json` and `.jsonl`) in `tree`, so
-/// `Load::Summary` (which skips binary assets) and `Load::Everything` compute
-/// the exact same recovery identity.
+pub(crate) fn read_file_compat(file: File) -> Result<DecodedTree> {
+    let ReadRawTree { tree, mismatch, .. } = read_raw_tree(file, Role::Project, Load::Everything)?;
+    if let Some((name, recorded, actual)) = mismatch {
+        let decoded = format::decode_tree_compat(&tree, LoadMode::Summary)
+            .ok()
+            .map(|d| d.file);
+        return Err(changed_asset(decoded.as_ref(), &name, recorded, actual));
+    }
+    let decoded = format::decode_tree_compat(&tree, LoadMode::Full)?;
+    crate::generated::verify(&decoded.file)?;
+    admit(&decoded.file, CONTAINER_MAX_DOCUMENT_BYTES)?;
+    Ok(decoded)
+}
+
+/// Digest of only the non-cache text entries (`.json` and `.jsonl`) in `tree`,
+/// so `Load::Summary` (which skips binary assets) and `Load::Everything`
+/// compute the exact same recovery identity.
 fn text_tree_digest(tree: &FileSet) -> String {
     let mut listing = Vec::new();
     for (path, bytes) in tree.iter() {
+        if path.starts_with("cache/") {
+            continue;
+        }
         if let FileBytes::Text(slice) = bytes {
             let hex = ContentHash(Sha256::digest(slice).into()).to_string();
             listing.extend_from_slice(hex.as_bytes());
@@ -372,9 +553,16 @@ fn write_with_mode(
     } else {
         super::Access::Shared
     };
-    super::write_with(path, replace, access, |target| {
-        fill(target, &tree, recovery, assets)
-    })
+    let mut existing = if replace {
+        try_open_existing_archive(path)
+    } else {
+        None
+    };
+    let temporary = super::staged_with(path, access, |target| {
+        fill_reusing(target, &tree, recovery, assets, existing.as_mut()).map(|_| ())
+    })?;
+    drop(existing);
+    super::persist(temporary.into_temp_path(), path, replace)
 }
 
 /// The container's size and entry-count bounds, checked before anything is written.
@@ -413,6 +601,20 @@ fn fill<W: Write + Seek>(
     recovery: Option<&[u8]>,
     assets: Method,
 ) -> Result<()> {
+    fill_reusing(target, tree, recovery, assets, None).map(|_| ())
+}
+
+/// Write the container's entries to `target`, raw-copying unchanged packed
+/// asset entries (`assets/sha256/*`) from `existing` when their compression
+/// method, size, deterministic metadata, and CRC-32 match. Returns the number
+/// of asset blobs raw-copied without re-deflation.
+pub(crate) fn fill_reusing<W: Write + Seek>(
+    target: &mut W,
+    tree: &FileSet,
+    recovery: Option<&[u8]>,
+    assets: Method,
+    mut existing: Option<&mut ZipArchive<File>>,
+) -> Result<usize> {
     let mut zip = ZipWriter::new(target);
     let deflated = options(CompressionMethod::Deflated);
     let asset_method = match assets {
@@ -420,6 +622,7 @@ fn fill<W: Write + Seek>(
         Method::Stored => CompressionMethod::Stored,
     };
     let asset_opts = options(asset_method);
+    let mut reused_assets = 0usize;
 
     let mut recovery_written = recovery.is_none();
     for (path, bytes) in tree.iter() {
@@ -430,6 +633,13 @@ fn fill<W: Write + Seek>(
                 zip.write_all(meta)?;
             }
             recovery_written = true;
+        }
+        if matches!(bytes, FileBytes::Asset(_))
+            && let Some(archive) = existing.as_deref_mut()
+            && try_raw_copy_asset(&mut zip, archive, path, bytes.as_slice(), asset_method)?
+        {
+            reused_assets += 1;
+            continue;
         }
         let opts = match bytes {
             FileBytes::Text(_) => deflated,
@@ -444,7 +654,61 @@ fn fill<W: Write + Seek>(
         zip.write_all(meta)?;
     }
     zip.finish().map_err(malformed)?;
-    Ok(())
+    Ok(reused_assets)
+}
+
+fn try_raw_copy_asset<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    archive: &mut ZipArchive<File>,
+    path: &str,
+    expected_bytes: &[u8],
+    expected_method: CompressionMethod,
+) -> Result<bool> {
+    let entry = match archive.by_name(path) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(false),
+        Err(_) => return Ok(false),
+    };
+    let reusable = entry.is_file()
+        && !entry.encrypted()
+        && entry.compression() == expected_method
+        && entry.size() == expected_bytes.len() as u64
+        && entry.last_modified() == Some(zip::DateTime::default())
+        && entry.unix_mode().is_some_and(|m| (m & 0o777) == 0o644)
+        && entry.crc32() == crc32_ieee(expected_bytes);
+    if !reusable {
+        return Ok(false);
+    }
+    zip.raw_copy_file(entry).map_err(malformed)?;
+    Ok(true)
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
 }
 
 /// The entry name of the asset with content hash `hash`.

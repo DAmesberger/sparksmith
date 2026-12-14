@@ -316,7 +316,7 @@ fn pad_or_refusal(
         // A custom pad's grown or shrunk opening is rounded at its
         // vertices (a true offset); KiCad draws those joins as chords.
         for v in std::iter::once(outline.start).chain(outline.segments.iter().map(Segment::to)) {
-            let at = t.apply(v);
+            let at = t.apply(v.to_mm_f64());
             for reach in [grow.abs(), shrink.abs()] {
                 if reach > 0.0 {
                     arcs.push((at, reach));
@@ -615,11 +615,13 @@ fn polygon_outline(ring: &[Point]) -> Outline {
     if area < 0.0 {
         ring.reverse();
     }
-    let start = ring.first().copied().unwrap_or_default();
+    let to_nm =
+        |p: Point| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default();
+    let start = to_nm(ring.first().copied().unwrap_or_default());
     let mut segments: Vec<Segment> = ring
         .iter()
         .skip(1)
-        .map(|p| Segment::Line { to: *p })
+        .map(|p| Segment::Line { to: to_nm(*p) })
         .collect();
     segments.push(Segment::Line { to: start });
     Outline { start, segments }
@@ -668,15 +670,22 @@ fn chamfered_outline(kpad: &KPad, size: Point, map: Local) -> Outline {
         .iter()
         .map(|(p, b)| (snap_point(map.point(*p)), map.bulge(*b)))
         .collect();
-    let (start, _) = mapped.first().copied().unwrap_or_default();
+    let to_nm =
+        |p: Point| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default();
+    let (start_mm, _) = mapped.first().copied().unwrap_or_default();
+    let start = to_nm(start_mm);
     let mut segments = Vec::new();
     for k in 0..mapped.len() {
-        let (_, bulge) = mapped[k];
+        let (from, bulge) = mapped[k];
         let to = mapped[(k + 1) % mapped.len()].0;
+        let to_pt = to_nm(to);
         segments.push(if bulge != 0.0 {
-            Segment::Arc { to, bulge }
+            match sparksmith_core::units::ArcNm::from_bulge_mm(from, to, bulge) {
+                Ok(arc) => Segment::Arc(arc),
+                Err(_) => Segment::Line { to: to_pt },
+            }
         } else {
-            Segment::Line { to }
+            Segment::Line { to: to_pt }
         });
     }
     let mut outline = Outline { start, segments };
@@ -689,6 +698,7 @@ fn chamfered_outline(kpad: &KPad, size: Point, map: Local) -> Outline {
 
 /// The same outline run the other way.
 fn reversed(outline: &Outline) -> Outline {
+    use sparksmith_core::units::{ArcDirection, ArcNm};
     let mut points = vec![outline.start];
     points.extend(outline.segments.iter().map(Segment::to));
     let n = outline.segments.len();
@@ -697,7 +707,14 @@ fn reversed(outline: &Outline) -> Outline {
         let to = points[k];
         segments.push(match outline.segments[k] {
             Segment::Line { .. } => Segment::Line { to },
-            Segment::Arc { bulge, .. } => Segment::Arc { to, bulge: -bulge },
+            Segment::Arc(arc) => Segment::Arc(ArcNm {
+                end: to,
+                centre: arc.centre,
+                direction: match arc.direction {
+                    ArcDirection::CounterClockwise => ArcDirection::Clockwise,
+                    ArcDirection::Clockwise => ArcDirection::CounterClockwise,
+                },
+            }),
         });
     }
     Outline {
@@ -1341,12 +1358,16 @@ mod tests {
             [4.0, 2.0],
         )?;
         let mut window = land.clone();
+        let pts: Vec<sparksmith_core::units::PointNm> = points
+            .iter()
+            .map(|p| sparksmith_core::units::PointNm::from_mm_f64_rounded(*p))
+            .collect::<sparksmith_core::diagnostics::Result<_>>()?;
         window.shape = PadShape::Custom {
             outline: Outline {
-                start: points[0],
-                segments: points[1..]
+                start: pts[0],
+                segments: pts[1..]
                     .iter()
-                    .chain(&points[..1])
+                    .chain(&pts[..1])
                     .map(|p| Segment::Line { to: *p })
                     .collect(),
             },
@@ -1389,12 +1410,16 @@ mod tests {
             [-0.03, 1.0],
             [-1.5, 1.0],
         ];
+        let pts: Vec<sparksmith_core::units::PointNm> = points
+            .iter()
+            .map(|p| sparksmith_core::units::PointNm::from_mm_f64_rounded(*p))
+            .collect::<sparksmith_core::diagnostics::Result<_>>()?;
         let cavity = PadShape::Custom {
             outline: Outline {
-                start: points[0],
-                segments: points[1..]
+                start: pts[0],
+                segments: pts[1..]
                     .iter()
-                    .chain(&points[..1])
+                    .chain(&pts[..1])
                     .map(|p| Segment::Line { to: *p })
                     .collect(),
             },

@@ -106,10 +106,10 @@ fn polyline(p: &Project, net: u64, from: Point) -> Vec<Point> {
         let next = p.tracks.iter().enumerate().find_map(|(i, t)| {
             if used.get(i).copied().unwrap_or(true) || t.net != net {
                 None
-            } else if close(t.start, at) {
-                Some((i, t.end))
-            } else if close(t.end, at) {
-                Some((i, t.start))
+            } else if close(t.start.to_mm_f64(), at) {
+                Some((i, t.end.to_mm_f64()))
+            } else if close(t.end.to_mm_f64(), at) {
+                Some((i, t.start.to_mm_f64()))
             } else {
                 None
             }

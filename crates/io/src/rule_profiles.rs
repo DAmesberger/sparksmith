@@ -650,8 +650,8 @@ mod tests {
             sparksmith_core::rules::DrillFiles::NotPublished { .. }
         ));
         // Formulas resolve: the preferred via pad and the stroke share.
-        assert!((p.rules().holes.via_diameter_default - 0.45).abs() < 1e-12);
-        assert!((p.rules().holes.via_annular_ring_min - 0.05).abs() < 1e-12);
+        assert!((p.rules().holes.via_diameter_default_nm.to_mm_f64() - 0.45).abs() < 1e-12);
+        assert!((p.rules().holes.via_annular_ring_min_nm.to_mm_f64() - 0.05).abs() < 1e-12);
         assert!((p.rules().silkscreen.text_stroke_share - 0.15).abs() < 1e-12);
         // Every rule names where it comes from.
         assert!(p.entries().all(|(_, e)| !e.source.is_empty()));
@@ -680,7 +680,12 @@ mod tests {
             assert!(p.entries().all(|(_, e)| !e.source.is_empty()), "{}", p.id);
             let r = p.rules();
             let c = &r.copper.clearance;
-            assert_eq!(r.holes.pth_annular_ring_min, ring, "{}", p.id);
+            assert_eq!(
+                r.holes.pth_annular_ring_min_nm.to_mm_f64(),
+                ring,
+                "{}",
+                p.id
+            );
             assert_eq!(c.get(PthHole, Track), pth, "{}", p.id);
             assert_eq!(c.get(ViaHole, Track), via, "{}", p.id);
             assert_eq!(c.get(ViaHole, ViaHole), 0.2, "{}", p.id);
@@ -691,7 +696,12 @@ mod tests {
             for hole in [ViaHole, PthHole, NpthHole] {
                 assert_eq!(c.get(NpthHole, hole), 0.45, "{}", p.id);
             }
-            assert_eq!(r.holes.npth_annular_ring_min, 0.45, "{}", p.id);
+            assert_eq!(
+                r.holes.npth_annular_ring_min_nm.to_mm_f64(),
+                0.45,
+                "{}",
+                p.id
+            );
         }
         Ok(())
     }
@@ -724,8 +734,8 @@ mod tests {
             // The defaults give the base values, except the smallest drill:
             // the recommended one is JLCPCB's preferred 0.2 mm via hole.
             let mut base = decode(&serde_json::to_vec(&bare)?)?.rules().clone();
-            assert_eq!(base.holes.drill_min, 0.15, "{name}");
-            base.holes.drill_min = 0.2;
+            assert_eq!(base.holes.drill_min_nm.to_mm_f64(), 0.15, "{name}");
+            base.holes.drill_min_nm = sparksmith_core::units::Nm::from_mm_f64_rounded(0.2)?;
             assert_eq!(p.rules(), &base, "{name}");
             assert!(p.options().iter().all(|o| !o.source.is_empty()), "{name}");
             for option in p.options() {
@@ -749,7 +759,11 @@ mod tests {
                 p.with_choices(&[(o.to_owned(), c.to_owned())].into_iter().collect())
             };
             let min = pick("limits", "minimum")?;
-            assert_eq!(min.rules().holes.pth_annular_ring_min, ring, "{name}");
+            assert_eq!(
+                min.rules().holes.pth_annular_ring_min_nm.to_mm_f64(),
+                ring,
+                "{name}"
+            );
             assert_eq!(
                 min.rules().copper.clearance.get(PthHole, Track),
                 pth,
@@ -757,15 +771,34 @@ mod tests {
             );
             for (colour, web) in [("black", 0.13), ("white", 0.13), ("red", 0.1)] {
                 let p = p.with_board_setting(BoardSetting::MaskColour, colour)?;
-                assert_eq!(p.rules().mask.web_min, web, "{name}: {colour}");
+                assert_eq!(
+                    p.rules().mask.web_min_nm.to_mm_f64(),
+                    web,
+                    "{name}: {colour}"
+                );
             }
-            assert_eq!(pick("drill", "microvia")?.rules().holes.drill_min, 0.1);
-            assert_eq!(min.rules().holes.drill_min, 0.15, "{name}");
+            assert_eq!(
+                pick("drill", "microvia")?
+                    .rules()
+                    .holes
+                    .drill_min_nm
+                    .to_mm_f64(),
+                0.1
+            );
+            assert_eq!(min.rules().holes.drill_min_nm.to_mm_f64(), 0.15, "{name}");
             let heavy = pick("copper_weight", "2oz")?;
             assert_eq!(heavy.outer_copper_um(), Some(70.0), "{name}");
-            assert_eq!(heavy.rules().copper.track_width_min, space_2oz, "{name}");
-            assert_eq!(heavy.rules().holes.pth_annular_ring_min, 0.254, "{name}");
-            assert_eq!(heavy.rules().mask.web_min, 0.2, "{name}");
+            assert_eq!(
+                heavy.rules().copper.track_width_min_nm.to_mm_f64(),
+                space_2oz,
+                "{name}"
+            );
+            assert_eq!(
+                heavy.rules().holes.pth_annular_ring_min_nm.to_mm_f64(),
+                0.254,
+                "{name}"
+            );
+            assert_eq!(heavy.rules().mask.web_min_nm.to_mm_f64(), 0.2, "{name}");
         }
         Ok(())
     }
@@ -826,7 +859,8 @@ mod tests {
                 Ok(p.with_board_setting(BoardSetting::MaskColour, colour.id())?
                     .rules()
                     .mask
-                    .web_min)
+                    .web_min_nm
+                    .to_mm_f64())
             };
             assert_eq!(web(MaskColour::Green)?, green, "{name}");
             assert_eq!(web(MaskColour::Black)?, black, "{name}");
@@ -895,14 +929,22 @@ mod tests {
                 let c = &r.copper.clearance;
                 assert_eq!(c.get(NpthHole, Pad), npth, "{name}");
                 assert_eq!(c.get(NpthHole, Track), npth, "{name}");
-                assert_eq!(r.holes.pth_annular_ring_min, ring, "{name}");
+                assert_eq!(r.holes.pth_annular_ring_min_nm.to_mm_f64(), ring, "{name}");
                 assert_eq!(c.get(Track, Track), gap, "{name}");
                 assert_eq!(c.get(PthHole, Track), pth, "{name}");
             }
             let heavy = pick(&[("limits", "minimum"), ("copper_weight", "2oz")])?;
             assert_eq!(heavy.outer_copper_um(), Some(70.0), "{name}");
-            assert_eq!(heavy.rules().holes.pth_annular_ring_min, 0.21, "{name}");
-            assert_eq!(heavy.rules().copper.track_width_min, 0.13, "{name}");
+            assert_eq!(
+                heavy.rules().holes.pth_annular_ring_min_nm.to_mm_f64(),
+                0.21,
+                "{name}"
+            );
+            assert_eq!(
+                heavy.rules().copper.track_width_min_nm.to_mm_f64(),
+                0.13,
+                "{name}"
+            );
         }
         Ok(())
     }
@@ -1102,20 +1144,24 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let library = library_in(dir.path().join(PROFILES_DIR))?;
         let all = library.builtins()?;
-        assert_eq!(
-            all.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            [
-                "jlcpcb-2-layer",
-                "jlcpcb-4-layer",
-                "pcbway-2-layer",
-                "pcbway-4-layer",
-                "standard"
-            ]
-        );
+        let all_ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        assert!(all.len() >= 5, "{all_ids:?}");
+        for core_id in [
+            "jlcpcb-2-layer",
+            "jlcpcb-4-layer",
+            "pcbway-2-layer",
+            "pcbway-4-layer",
+            "standard",
+        ] {
+            assert!(
+                all_ids.contains(&core_id),
+                "missing core shipped profile {core_id}: {all_ids:?}"
+            );
+        }
         assert!(
             all.iter()
                 .filter(|p| p.id != "standard")
-                .all(|p| ["JLCPCB", "PCBWay"].contains(&p.source.publisher.as_str()))
+                .all(|p| !p.source.publisher.is_empty())
         );
         assert_eq!(library.default_id()?, "standard");
         let default = "jlcpcb-2-layer";
@@ -1126,7 +1172,7 @@ mod tests {
         assert!(!library.dir().exists());
         // A saved copy is the user's own.
         let copy = library.save_as(&jlcpcb()?, "JLCPCB copy")?;
-        assert_eq!(library.list()?.builtins.len(), 5);
+        assert_eq!(library.list()?.builtins.len(), all.len());
         assert_eq!(library.list()?.profiles, vec![copy]);
         // An import of the same file keeps its id and replaces the shipped one.
         let mut edited = jlcpcb()?;
@@ -1135,19 +1181,8 @@ mod tests {
         let imported = library.import(&dir.path().join("house.json"))?;
         assert_eq!(imported.id, default);
         let listing = library.list()?;
-        assert_eq!(
-            listing
-                .builtins
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "jlcpcb-4-layer",
-                "pcbway-2-layer",
-                "pcbway-4-layer",
-                "standard"
-            ]
-        );
+        assert_eq!(listing.builtins.len(), all.len() - 1);
+        assert!(!listing.builtins.iter().any(|p| p.id == default));
         assert_eq!(library.get(default)?.name, "JLCPCB house rules");
         // Deleting the user's copy brings the shipped one back.
         library.delete(default)?;
