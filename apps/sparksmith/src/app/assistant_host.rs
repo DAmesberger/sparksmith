@@ -833,6 +833,10 @@ impl App {
 
     /// ⇧⌘A, View › Assistant, the palette and the application bar's button.
     pub(super) fn toggle_assistant(&mut self, ctx: &egui::Context) {
+        if self.in_home() {
+            super::welcome::request_composer_focus(ctx);
+            return;
+        }
         self.assistant.toggle();
         if self.assistant.shown() {
             self.assistant.setup_checked = false;

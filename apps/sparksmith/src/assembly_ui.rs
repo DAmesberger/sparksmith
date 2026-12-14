@@ -352,6 +352,7 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
         "component",
         "Multi-Board Assembly",
     )
+    .cards(2.0)
     .show_body(ctx, |ui| {
         if let Some(err) = &state.error {
             kit::refusal_wrapped(ui, err);
@@ -369,8 +370,13 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 false,
             );
         });
+        let open_style = if state.loaded.is_some() {
+            Button::Normal
+        } else {
+            Button::Primary
+        };
         kit::actions(ui, |ui| {
-            if ui_kit::button(ui, "Open assembly…", Button::Primary).clicked() {
+            if ui_kit::button(ui, "Open assembly…", open_style).clicked() {
                 state.start_pick_manifest(ctx);
             }
             if ui_kit::button(ui, "Load path", Button::Normal).clicked() {
@@ -421,21 +427,22 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
         }
         kit::value_row(ui, "Verification", &status_text);
 
-        // 4 clean tabs with live counts.
-        ui.horizontal_wrapped(|ui| {
-            let tab_btn = |ui: &mut egui::Ui, current: AssemblyTab, target: AssemblyTab, label: &str| {
-                let style = if current == target {
-                    Button::Primary
-                } else {
-                    Button::Normal
+        // 4 compact tabs on a single stable row.
+        ui.horizontal(|ui| {
+            let tab_btn =
+                |ui: &mut egui::Ui, current: AssemblyTab, target: AssemblyTab, label: &str| {
+                    let style = if current == target {
+                        Button::SmallSelected
+                    } else {
+                        Button::Small
+                    };
+                    ui_kit::button(ui, label, style).clicked()
                 };
-                ui_kit::button(ui, label, style).clicked()
-            };
             if tab_btn(
                 ui,
                 state.tab,
                 AssemblyTab::BoardsMates,
-                &format!("Boards & Mates ({board_count})"),
+                &format!("Boards ({board_count})"),
             ) {
                 state.tab = AssemblyTab::BoardsMates;
             }
@@ -451,36 +458,47 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 ui,
                 state.tab,
                 AssemblyTab::Erc3d,
-                &format!("ERC & 3D ({err_count}E / {warn_count}W)"),
+                &format!("ERC & 3D ({err_count}E/{warn_count}W)"),
             ) {
                 state.tab = AssemblyTab::Erc3d;
             }
-            if tab_btn(ui, state.tab, AssemblyTab::BomPanel, "BOM & Mixed Panel") {
+            if tab_btn(ui, state.tab, AssemblyTab::BomPanel, "BOM & Panel") {
                 state.tab = AssemblyTab::BomPanel;
             }
         });
 
+        let tab_h = 340.0;
+        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical()
-            .max_height(340.0)
-            .show(ui, |ui| match state.tab {
-                AssemblyTab::BoardsMates => {
-                    if let Some(loaded) = &state.loaded {
-                        render_boards_tab(ui, loaded);
+            .id_salt("asm-tab-scroll")
+            .min_scrolled_height(tab_h)
+            .max_height(tab_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_height(tab_h);
+                let inner_w = (ui.available_width() - 12.0).max(200.0);
+                ui.set_max_width(inner_w);
+                match state.tab {
+                    AssemblyTab::BoardsMates => {
+                        if let Some(loaded) = &state.loaded {
+                            render_boards_tab(ui, loaded);
+                        }
+                    }
+                    AssemblyTab::Interconnects => {
+                        if let Some(loaded) = &state.loaded {
+                            render_interconnects_tab(ui, loaded);
+                        }
+                    }
+                    AssemblyTab::Erc3d => {
+                        if let Some(loaded) = &state.loaded {
+                            render_erc_tab(ui, loaded);
+                        }
+                    }
+                    AssemblyTab::BomPanel => {
+                        render_bom_panel_tab(ctx, ui, state);
                     }
                 }
-                AssemblyTab::Interconnects => {
-                    if let Some(loaded) = &state.loaded {
-                        render_interconnects_tab(ui, loaded);
-                    }
-                }
-                AssemblyTab::Erc3d => {
-                    if let Some(loaded) = &state.loaded {
-                        render_erc_tab(ui, loaded);
-                    }
-                }
-                AssemblyTab::BomPanel => {
-                    render_bom_panel_tab(ctx, ui, state);
-                }
+                ui.add_space(8.0);
             });
     });
 
@@ -836,21 +854,31 @@ fn render_bom_panel_tab(
                 );
                 kit::list_frame(ui, loaded.unified_bom.lines.len(), 6, |ui, idx| {
                     if let Some(line) = loaded.unified_bom.lines.get(idx) {
-                        kit::summary_row(
-                            ui,
-                            &format!(
-                                "{}× {} ({}) · {}",
-                                line.quantity,
-                                if line.mpn.is_empty() {
-                                    line.value.as_str()
-                                } else {
-                                    line.mpn.as_str()
-                                },
-                                line.package,
-                                line.designators.join(" "),
-                            ),
-                            None,
+                        let t = sparksmith_ui::theme::Tokens::get();
+                        let part = if line.mpn.is_empty() {
+                            line.value.as_str()
+                        } else {
+                            line.mpn.as_str()
+                        };
+                        let refs = line.designators.join(", ");
+                        let summary =
+                            format!("{}× {} ({}) · {}", line.quantity, part, line.package, refs);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&summary)
+                                    .font(egui::FontId::proportional(t.font_small))
+                                    .color(t.form_ink),
+                            )
+                            .truncate(),
                         );
+                        resp.on_hover_text(format!(
+                            "{}× {} ({})\nDesignators ({}): {}",
+                            line.quantity,
+                            part,
+                            line.package,
+                            line.designators.len(),
+                            refs
+                        ));
                     }
                 });
             },
@@ -858,7 +886,7 @@ fn render_bom_panel_tab(
     }
 
     kit::actions(ui, |ui| {
-        if ui_kit::button(ui, "Export Unified BOM & Cut-List", Button::Primary).clicked() {
+        if ui_kit::button(ui, "Export Unified BOM & Cut-List", Button::Normal).clicked() {
             let out_dir = PathBuf::from(state.export_dir_input.trim());
             if out_dir.as_os_str().is_empty() {
                 state.error = Some("Choose an output folder first".into());

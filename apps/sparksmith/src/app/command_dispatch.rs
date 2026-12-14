@@ -107,16 +107,24 @@ pub(super) fn presses(ctx: &egui::Context) -> Vec<Chord> {
             .filter_map(|event| match event {
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed: true,
-                    repeat: false,
+                    repeat,
                     modifiers,
-                    ..
-                } => Some(Chord {
-                    key: *key,
-                    command: modifiers.command,
-                    shift: modifiers.shift,
-                    alt: modifiers.alt,
-                }),
+                } if !*repeat
+                    || crate::commands::is_function_key(*key)
+                    || physical_key.is_some_and(crate::commands::is_function_key) =>
+                {
+                    let resolved = physical_key
+                        .filter(|k| crate::commands::is_function_key(*k))
+                        .unwrap_or(*key);
+                    Some(Chord {
+                        key: resolved,
+                        command: modifiers.command,
+                        shift: modifiers.shift,
+                        alt: modifiers.alt,
+                    })
+                }
                 other => crate::menu_bar::clipboard_chord(other),
             })
             .collect()
@@ -217,7 +225,9 @@ impl App {
                     Err("No recent projects".into())
                 }
 
-                AppCommand::New
+                AppCommand::Home if self.in_home() => Err("Already on the Home screen".into()),
+                AppCommand::Home
+                | AppCommand::New
                 | AppCommand::Open
                 | AppCommand::OpenExample
                 | AppCommand::ImportKicad
@@ -358,6 +368,7 @@ impl App {
                 self.palette.close();
                 self.help.shortcuts();
             }
+            AppCommand::Home => self.enter_home(),
             AppCommand::New => self.files.request(file_ui::Action::New),
             AppCommand::Open => self.files.request(file_ui::Action::Open),
             AppCommand::OpenExample => self.open_example_board(),

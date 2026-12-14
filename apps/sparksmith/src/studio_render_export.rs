@@ -309,11 +309,7 @@ impl StudioRenderExport {
                     crate::kit::choice_row(ui, "Resolution", &mut resolution, &res_choices);
 
                     let backdrop_choices = StudioBackdrop::ALL.map(|b| (b, b.label().to_owned()));
-                    let prev_backdrop = backdrop;
                     crate::kit::choice_row(ui, "Backdrop", &mut backdrop, &backdrop_choices);
-                    if backdrop != prev_backdrop {
-                        studio_preset = backdrop.default_studio();
-                    }
 
                     let studio_choices = StudioPreset::ALL.map(|p| (p, p.label().to_owned()));
                     crate::kit::choice_row(ui, "Lighting", &mut studio_preset, &studio_choices);

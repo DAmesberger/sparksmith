@@ -1541,6 +1541,77 @@ fn gui12_f1_opens_offline_help_directly_on_pcb_schematic_and_part_canvases() -> 
     Ok(())
 }
 
+/// P1-4: Pressing F1 with either `physical_key: None` or `physical_key: Some(Key::F1)`
+/// must open Offline Help reliably on Home, over Settings rows, and on the PCB canvas.
+#[test]
+fn gui12_f1_opens_help_with_logical_or_physical_key_on_home_settings_and_pcb() -> Fallible {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let send_f1 = |ax: &mut Ax, physical_key: Option<Key>| {
+        ax.frame(vec![egui::Event::Key {
+            key: Key::F1,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        ax.settle();
+    };
+
+    for physical_key in [None, Some(Key::F1)] {
+        // 1. On Home
+        let mut ax = Ax::with_engine(crate::file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
+        ax.app.enter_home();
+        ax.settle();
+        send_f1(&mut ax, physical_key);
+        assert!(
+            ax.app.help.open && ax.has(Role::Button, "Close help"),
+            "F1 (physical={physical_key:?}) failed to open Help on Home: {}",
+            ax.dump()
+        );
+        assert_eq!(
+            ax.app.stage,
+            WorkspaceStage::Home,
+            "Opening Help on Home must keep Home active"
+        );
+
+        // 2. Over a Settings row
+        ax.app.help.close();
+        ax.app.settings_window.open();
+        ax.settle();
+        let imp_rect = ax
+            .seen
+            .iter()
+            .find(|(text, _)| text.contains("Impedance tolerance"))
+            .map(|(_, rect)| *rect)
+            .ok_or_else(|| format!("Impedance tolerance row not found: {}", ax.dump()))?;
+        ax.hover(imp_rect.center());
+        send_f1(&mut ax, physical_key);
+        assert!(
+            ax.app.help.open && ax.has(Role::Heading, "Default source"),
+            "F1 (physical={physical_key:?}) over Settings row failed: {}",
+            ax.dump()
+        );
+
+        // 3. On the PCB canvas
+        let mut pcb_ax = Ax::new(Workspace::Pcb)?;
+        pcb_ax
+            .app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
+        pcb_ax.hover(egui::pos2(600.0, 500.0));
+        send_f1(&mut pcb_ax, physical_key);
+        assert!(
+            pcb_ax.app.help.open && pcb_ax.has(Role::Button, "Close help"),
+            "F1 (physical={physical_key:?}) failed on PCB: {}",
+            pcb_ax.dump()
+        );
+    }
+    Ok(())
+}
+
 /// GUI-13: Clicking an Offline Help search result while the search box is
 /// focused must open the clicked topic on the very first click (including
 /// clicking the right side of the row, not only the narrow title text).

@@ -159,7 +159,8 @@ impl App {
                 // The window carries these out when they are chosen.
                 CardAction::Show { .. }
                 | CardAction::PickFiles { .. }
-                | CardAction::PickProject { .. } => {}
+                | CardAction::PickProject { .. }
+                | CardAction::ConnectModel => {}
             }
         }
         self.workflow_cards.outbox.extend(waiting);
@@ -171,17 +172,23 @@ impl App {
     /// never left at "Accepted" with nothing happening (Beta.2 QA
     /// BUG-S2-09).
     fn run_not_started(&mut self, card: &str) {
-        let why = match &self.assistant.conversation.state {
-            State::NotSetUp(why) => format!(
-                "it needs an AI model ({}). Connect one (Connect a model… in the Assistant, or Settings › AI), then choose Accept and continue again",
-                why.trim_end_matches('.')
+        let (why, inline_error) = match &self.assistant.conversation.state {
+            State::NotSetUp(why) => (
+                format!(
+                    "it needs an AI model ({}). Connect one (Connect a model… in the Assistant, or Settings › AI), then choose Accept and continue again",
+                    why.trim_end_matches('.')
+                ),
+                Some(format!(
+                    "Cannot start without an AI model ({}). Connect a model in Settings › AI or sign in with Sparksmith, then try again.",
+                    why.trim_end_matches('.')
+                )),
             ),
-            State::Error(why) => why.clone(),
+            State::Error(why) => (why.clone(), Some(why.clone())),
             _ => return,
         };
         let title = self
             .workflow_cards
-            .reopen(card)
+            .reopen_with_error(card, inline_error)
             .unwrap_or_else(|| "The workflow".to_owned());
         let line = format!("{title} did not start: {why}");
         self.messages.push(Level::Warning, &line, self.now);
