@@ -156,6 +156,15 @@ pub mod codes {
 
     /// 429: anonymous or signed-in feedback submission rate limit reached.
     pub const FEEDBACK_RATE_LIMITED: &str = "feedback.rate_limited";
+
+    // Zero-Knowledge E2EE epoch concurrency & enforcement (contract 1.14).
+
+    /// 409: `expected_epoch` did not match the project's current active E2EE
+    /// key epoch (stale or raced key initialization / rotation).
+    pub const E2EE_EPOCH_CONFLICT: &str = "e2ee.epoch_conflict";
+    /// 409: plaintext revision upload refused because the project or
+    /// organization requires Zero-Knowledge E2EE.
+    pub const E2EE_REQUIRED: &str = "e2ee.required";
 }
 
 impl ErrorBody {

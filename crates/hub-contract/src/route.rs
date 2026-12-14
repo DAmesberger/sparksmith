@@ -2,6 +2,7 @@
 //! limits and what may be kept of its reply.
 use crate::account::Role;
 use crate::assembly::AssemblyRev;
+use crate::e2ee::E2eeBlobAsset;
 use crate::fab_order::FAB_PROVIDERS_MANIFEST_PATH;
 use crate::ids::{BoardSlug, ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
@@ -214,6 +215,10 @@ pub enum Route {
     /// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions?limit=&offset=`:
     /// [`crate::project::RevisionList`] (1.12).
     BoardRevisions(ProjectRef, BoardSlug, Page),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions/{sha256}`:
+    /// direct board-scoped single-revision metadata lookup
+    /// ([`crate::project::OwnerRevision`], 1.14).
+    BoardRevision(ProjectRef, BoardSlug, ContentHash),
     /// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions`:
     /// [`crate::project::ProjectUpload`], replies [`crate::project::OwnerRevision`] (1.12).
     UploadBoardRevision(ProjectRef, BoardSlug),
@@ -234,8 +239,9 @@ pub enum Route {
     /// [`crate::collab::CollabJoinReply`] (1.12).
     BoardCollabJoin(ProjectRef, BoardSlug),
     /// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/ws`: WebSocket
-    /// cooperative editing stream carrying [`crate::collab::CollabOpEnvelope`]
-    /// and [`crate::collab::CollabPresence`] (1.12).
+    /// cooperative editing stream authenticated via
+    /// [`crate::collab::COLLAB_WS_TOKEN_HEADER`] and carrying tagged
+    /// [`crate::collab::CollabWsFrame`] messages (1.12, unified frame contract 1.14).
     BoardCollabWs(ProjectRef, BoardSlug),
     /// `PUT /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}`:
     /// store a content-addressed binary asset for a board's co-op room (1.12).
@@ -378,6 +384,10 @@ pub enum Route {
     /// `PUT /v1/projects/{publisher}/{project}/e2ee/deks`:
     /// [`crate::e2ee::WrappedDekList`].
     PutProjectWrappedDeks(ProjectRef),
+    /// `GET /v1/web/projects/{publisher}/{project}/boards/{board}/e2ee/blobs/{sha256}/{asset}`:
+    /// board-scoped opaque encrypted asset bytes for opt-in browser WebCrypto
+    /// previews, carrying [`crate::e2ee::E2EE_ENVELOPE_HEADER`] (1.14).
+    BoardE2eeBlob(ProjectRef, BoardSlug, ContentHash, E2eeBlobAsset),
     /// `POST /v1/telemetry/sparkroute-reproducer`:
     /// [`crate::sparkroute_repro::StuckRouteReproducer`], replies
     /// [`crate::sparkroute_repro::ReproducerReceipt`].
@@ -497,6 +507,7 @@ impl Route {
             | Self::ProjectMembers(_)
             | Self::ListBoards(_)
             | Self::BoardRevisions(..)
+            | Self::BoardRevision(..)
             | Self::BoardFile(..)
             | Self::BoardDiff(..)
             | Self::BoardMilestones(..)
@@ -523,6 +534,7 @@ impl Route {
             | Self::AccountE2eeKeys
             | Self::ProjectE2eePolicy(_)
             | Self::ProjectWrappedDeks(_)
+            | Self::BoardE2eeBlob(..)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..)
             | Self::FabProvidersManifest => Method::Get,
@@ -587,6 +599,7 @@ impl Route {
             Self::BoardRevisions(p, b, _) | Self::UploadBoardRevision(p, b) => {
                 format!("{}/revisions", board(p, b))
             }
+            Self::BoardRevision(p, b, hash) => format!("{}/revisions/{hash}", board(p, b)),
             Self::BoardFile(p, b, hash) => format!("{}/files/{hash}", board(p, b)),
             Self::BoardDiff(p, b, _) => format!("{}/diff", board(p, b)),
             Self::BoardMilestones(p, b) | Self::CreateBoardMilestone(p, b) => {
@@ -649,6 +662,10 @@ impl Route {
             Self::ProjectWrappedDeks(p) | Self::PutProjectWrappedDeks(p) => {
                 format!("{}/e2ee/deks", project(p))
             }
+            Self::BoardE2eeBlob(p, b, hash, asset) => format!(
+                "/v1/web/projects/{}/{}/boards/{b}/e2ee/blobs/{hash}/{asset}",
+                p.publisher, p.project
+            ),
             Self::SparkrouteReproducers => "/v1/telemetry/sparkroute-reproducer".into(),
             Self::TelemetryTurnMetrics => "/v1/telemetry/turn-metrics".into(),
             Self::GeneratorBundle(e) => format!(
@@ -738,6 +755,7 @@ impl Route {
             | Self::ProjectBom(..)
             | Self::ListBoards(_)
             | Self::BoardRevisions(..)
+            | Self::BoardRevision(..)
             | Self::BoardFile(..)
             | Self::BoardDiff(..)
             | Self::BoardMilestones(..)
@@ -824,6 +842,7 @@ impl Route {
             | Self::UpdateProjectE2eePolicy(_)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
+            | Self::BoardE2eeBlob(..)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_) => Auth::Required,
@@ -872,6 +891,7 @@ impl Route {
             | Self::PutProjectWrappedDeks(_)
             | Self::EntryIssues(..) => MAX_LIST_BYTES,
             Self::BoardFile(..) => MAX_PROJECT_BYTES as u64,
+            Self::BoardE2eeBlob(_, _, _, asset) => asset.max_bytes(),
             Self::BoardCollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
             Self::AssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
             Self::CreateAssembly(_) | Self::AssemblyDetail(..) => MAX_ASSEMBLY_REQUEST_BYTES,
@@ -905,6 +925,7 @@ impl Route {
             | Self::RemoveProjectMember(..)
             | Self::UpsertBoard(..)
             | Self::DeleteBoard(..)
+            | Self::BoardRevision(..)
             | Self::UploadBoardRevision(..)
             | Self::CreateBoardMilestone(..)
             | Self::BoardCollabJoin(..)
@@ -951,7 +972,7 @@ impl Route {
             Self::CreateAssembly(_) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::UpsertProjectDoc(..) => MAX_RESEARCH_DOC_BYTES,
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
-            Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
+            Self::CreateProject | Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
             Self::SparkrouteReproducers => MAX_REPRO_BYTES,
             Self::CreateFeedbackIssue => MAX_FEEDBACK_REQUEST_BYTES,
             Self::Notice | Self::DataReport | Self::CreateEntryIssue(_) => MAX_REPORT_BYTES,
@@ -974,6 +995,7 @@ impl Route {
             Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
             Self::FabProvidersManifest => Caching::ShortPublic,
             Self::Bundle(_)
+            | Self::BoardRevision(..)
             | Self::BoardFile(..)
             | Self::BoardDiff(..)
             | Self::BoardCollabAssetGet(..)
@@ -987,6 +1009,7 @@ impl Route {
     pub fn reply_media_type(&self) -> &'static str {
         match self {
             Self::BoardFile(..)
+            | Self::BoardE2eeBlob(..)
             | Self::BoardCollabAssetGet(..)
             | Self::AssemblyBlob(..)
             | Self::DownloadProjectDocAsset(..) => ShareFile::Project.media_type(),
@@ -1154,6 +1177,10 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
                 None => None,
             }
         }
+        ["projects", p, n, "boards", b, "revisions", hash] => project(p, n)
+            .zip(BoardSlug::parse(b))
+            .zip(ContentHash::parse(hash))
+            .map(|((r, b), h)| Route::BoardRevision(r, b, h)),
         ["projects", p, n, "boards", b, "files", hash] => project(p, n)
             .zip(BoardSlug::parse(b))
             .zip(ContentHash::parse(hash))
@@ -1270,6 +1297,22 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
                 Route::ProjectWrappedDeks(r)
             }
         }),
+        [
+            "web",
+            "projects",
+            p,
+            n,
+            "boards",
+            b,
+            "e2ee",
+            "blobs",
+            hash,
+            asset,
+        ] => project(p, n)
+            .zip(BoardSlug::parse(b))
+            .zip(ContentHash::parse(hash))
+            .zip(E2eeBlobAsset::parse(asset))
+            .map(|(((r, b), h), a)| Route::BoardE2eeBlob(r, b, h, a)),
 
         // Organizations (zero `Program*` routes).
         ["orgs", org] => OrgSlug::parse(org).map(|o| {
