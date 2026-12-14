@@ -114,11 +114,16 @@ pub const MAX_DESIGNATOR: usize = 32;
 pub const MAX_BOM_BYTES: u64 = 8 * 1024 * 1024;
 /// Characters of the machine name a revision was uploaded from.
 pub const MAX_MACHINE: usize = 80;
-/// Bytes of a project revision upload: the file, the previews as base64
-/// and the BOM.
+/// Bytes of a verified public fabrication ZIP (`fab.zip`) attached to a public, non-E2EE board (16 MiB, contract 1.13).
+pub const MAX_FAB_ZIP_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes of the public fab providers manifest (`GET /v1/fab-providers.json`, 64 KiB, contract 1.13).
+pub const MAX_FAB_PROVIDERS_BYTES: u64 = 64 * 1024;
+/// Bytes of a project revision upload: the file, the previews as base64,
+/// the optional public fabrication ZIP as base64, and the BOM.
 pub const MAX_PROJECT_UPLOAD_BYTES: u64 = (MAX_PROJECT_BYTES.div_ceil(3) * 4
     + MAX_PREVIEW_MODEL_BYTES.div_ceil(3) * 4
-    + 2 * MAX_RENDER_BYTES.div_ceil(3) * 4) as u64
+    + 2 * MAX_RENDER_BYTES.div_ceil(3) * 4
+    + MAX_FAB_ZIP_BYTES.div_ceil(3) * 4) as u64
     + MAX_BOM_BYTES
     + 64 * 1024;
 /// Bytes of a share page's data.

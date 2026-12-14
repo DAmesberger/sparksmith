@@ -8,7 +8,7 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 12 (this crate's, never on the wire; 12 introduces the clean-break holistic `Project` → `Boards + Assemblies + Mechanical 3D + Unified 2D/3D Review Notes` model, `BoardSlug`, `/boards/{board}/...`, `/assemblies/...`, `/bom`, and removes legacy `Program*` types and routes), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 13 (this crate's, never on the wire; 13 adds 1-click PCB fab ordering via `fab_order`, `GET /v1/fab-providers.json`, `ShareFile::FabZip` (`fab.zip`), `MAX_FAB_ZIP_BYTES`, and public-only `fab_zip`/`public_fab_zip_sha256` fields), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards (with optional `category` and `aliases` on `ShardEntry` since 1.7), search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
 | `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data; since 1.7 `collab_rooms`, `collab_editors`, `collab_guest_links`, `nl_search_per_month`), publisher and usage, bearer headers |
@@ -20,6 +20,7 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
 | `project` | holistic project detail & CRUD, boards (`BoardSummary`, `UpsertBoardRequest`), board revision uploads with previews, ECO metadata (`RevisionEco`, `EngineeringScorecard`), signed release milestones (`MilestoneTag`), optional E2EE headers, rolled-up BOM JSON/CSV, the share page and its files |
 | `e2ee` | Zero-Knowledge E2EE envelopes (`E2eeEnvelope`), canonical AAD builder, per-recipient wrapped DEKs (`WrappedDek`), project E2EE policy (`ProjectE2eePolicy`), and account E2EE keys (`AccountE2eeKeys`, since 1.9) |
+| `fab_order` | 1-click PCB fab ordering manifest (`FabProvidersManifest`, `FabProviderConfig`, `FabProviderId`), compiled-in offline defaults, strict HTTPS domain allowlist validation, and pure URL builders (`GET /v1/fab-providers.json`, since 1.13) |
 | `sparkroute_repro` | structurally anonymized SparkRoute stuck-route reproducers (`StuckRouteReproducer`, zero free-text PII/net names) and opt-in post-turn client timing metrics (`TurnMetrics`, since 1.9) |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
 | `library` | the library id of every part a registry publishes, from its host |
@@ -105,12 +106,19 @@ AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request 
 | `GET/POST /v1/projects/{pub}/{proj}/notes` (+ replies, status, delete) | Unified 2D board pins & 3D assembly pins (`ProjectNote`, `CreateNoteRequest`) | when signed in / always | never kept |
 | `GET/POST /v1/projects/{pub}/{proj}/reviews` | Discipline sign-offs targeting `board + revision_sha` or `assembly_rev` (`ProjectReview`, `CreateReviewRequest`) | when signed in / always | never kept |
 | `POST /v1/projects/{pub}/{proj}/visibility` | `VisibilityRequest`, replies 204 | always | never kept |
-| `GET /v1/share/{pub}/{proj}` | `SharePage` | never | revalidate |
-| `GET /v1/share/{pub}/{proj}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
+| `GET /v1/share/{pub}/{proj}` | `SharePage` (includes optional `fab_zip_bytes` and `fab_order_links` for public non-E2EE boards) | never | revalidate |
+| `GET /v1/share/{pub}/{proj}/{model.glb,top.png,bottom.png,project.sparksmith,fab.zip}` | the file's bytes, of its own media type (`fab.zip` is `application/zip`, up to 16 MiB, public non-E2EE boards only) | never | revalidate |
+| `GET /v1/fab-providers.json` | `FabProvidersManifest` (public 1-click PCB fab provider manifest; since 1.13) | never | `public, max-age=300` |
 
 A revision is named by the SHA-256 of the file and names its parent; an upload whose parent is not the latest revision is refused with 409 `project.diverged`, and nothing is overwritten. The project takes the visibility, licence and download choice of its latest upload. The machine name is the owner's alone: it is only in `OwnerRevision`, which only the owner's routes send; `RevisionInfo`, which a share page carries, has no field for it.
 
 Since 1.6 a project may be a remix: `ProjectUpload.remix_of` (`RemixOf`, a `ProjectRef` and a revision's SHA-256) names the project and revision it was made from. A server takes it with the project's first upload, only from an original that exists, has that revision and is public or the uploader's own, and refuses anything else with 400 `request.invalid`, in the same words whether the original is missing or private, so a private project is not revealed. It stays fixed: later uploads omit it or name the same. A share page names the original in `SharePage.remix_of` only while the original is public, and lists the project's own remixes in `remixes`: `total` counts the public and link ones, `public` names the public ones, newest first. A client of an older server reads no original and no remixes.
+
+### 1-Click PCB fab ordering (since 1.13)
+
+`GET /v1/fab-providers.json` serves `FabProvidersManifest` (`Auth::Public`, `Cache-Control: public, max-age=300`, 64 KiB bound) serialized directly from `fab_order::FabProvidersManifest::builtin_defaults()` (with optional server config override for live endpoint or referral code updates). Desktop and CLI ship `builtin_defaults()` compiled in so offline and private/NDA boards never need Hub, and validate any fetched manifest or dynamic fab callback/redirect URL through `fab_order::validate_provider_url` against each provider's strict HTTPS domain allowlist (`aisler.net`, `pcbway.com`, `oshpark.com`).
+
+For **public, non-E2EE boards only**, `ProjectUpload` may attach an optional verified `fab_zip` (standard padded base64, up to `MAX_FAB_ZIP_BYTES` = 16 MiB), `public_fab_zip_sha256` (`ContentHash`, also carried on `RevisionInfo`), and `compatible_fab_providers` (unique `FabProviderId`s whose `RuleProfile::fabricator` rules passed locally, matched via `FabProviderConfig::fabricator_id`). Both `ProjectUpload::check()` and `RevisionInfo::check()` refuse fab ZIP / compatibility fields whenever `e2ee` is present (and `ProjectUpload::check()` refuses `fab_zip` / `public_fab_zip_sha256` on non-public visibility), ensuring zero private or encrypted bytes ever populate the public `GET /v1/share/{pub}/{proj}/fab.zip` slot. `SharePage` exposes optional `fab_zip_bytes`, `fab_order_links` (built via `fab_order::build_public_order_url`), and `compatible_fab_providers`, likewise refused on E2EE share pages by `SharePage::check()`.
 
 ### Reports and the account's data
 

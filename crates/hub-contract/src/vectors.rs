@@ -80,6 +80,8 @@ pub const REVISION_ECO: &[u8] = include_bytes!("../vectors/revision-eco.json");
 pub const MILESTONE_TAG: &[u8] = include_bytes!("../vectors/milestone-tag.json");
 pub const STUCK_ROUTE_REPRODUCER: &[u8] = include_bytes!("../vectors/stuck-route-reproducer.json");
 pub const TURN_METRICS: &[u8] = include_bytes!("../vectors/turn-metrics.json");
+/// Public 1-click fab providers manifest (`GET /v1/fab-providers.json`, 1.13).
+pub const FAB_PROVIDERS: &[u8] = include_bytes!("../vectors/fab-providers.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

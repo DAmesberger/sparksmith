@@ -22,6 +22,7 @@
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | holistic projects, boards, revisions, ECO metadata, signed milestones, rolled-up BOM, share page |
 //! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys |
+//! | [`fab_order`] | 1-click PCB fab ordering manifest (`GET /v1/fab-providers.json`), HTTPS allowlist & URL builders (contract 1.13) |
 //! | [`feedback`] | unified in-app feedback & bug reporting (`POST /v1/feedback/issues`, contract 1.11) |
 //! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
@@ -37,6 +38,7 @@ pub mod assembly;
 pub mod collab;
 pub mod documents;
 pub mod e2ee;
+pub mod fab_order;
 pub mod feedback;
 pub mod hash;
 pub mod ids;

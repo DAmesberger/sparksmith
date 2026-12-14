@@ -403,6 +403,7 @@ impl Registry {
                                 uploaded_at: 1_765_200_000,
                                 eco: None,
                                 e2ee: None,
+                                public_fab_zip_sha256: None,
                             },
                             licence: sparksmith_hub_contract::publish::Spdx::parse("CC0-1.0"),
                             download: true,
@@ -746,6 +747,7 @@ fn publishing_vectors(
         uploaded_at: 1_765_000_000,
         eco: None,
         e2ee: None,
+        public_fab_zip_sha256: None,
     };
     let latest = RevisionInfo {
         sha256: bytes_hash(&file),
@@ -754,6 +756,7 @@ fn publishing_vectors(
         uploaded_at: 1_765_200_000,
         eco: None,
         e2ee: None,
+        public_fab_zip_sha256: None,
     };
     let owned = |revision: &RevisionInfo| -> std::result::Result<OwnerRevision, String> {
         Ok(OwnerRevision {
@@ -796,6 +799,9 @@ fn publishing_vectors(
         remix_of: Some(remix_of.clone()),
         eco: None,
         e2ee: None,
+        fab_zip: None,
+        public_fab_zip_sha256: None,
+        compatible_fab_providers: Vec::new(),
     };
     let history = vec![owned(&latest)?, owned(&first)?];
     let notice = Notice {
@@ -909,7 +915,14 @@ fn publishing_vectors(
                     }],
                 },
                 e2ee: None,
+                fab_zip_bytes: None,
+                fab_order_links: Vec::new(),
+                compatible_fab_providers: Vec::new(),
             }),
+        ),
+        (
+            "fab-providers.json",
+            json(&sparksmith_hub_contract::fab_order::FabProvidersManifest::builtin_defaults()),
         ),
         ("notice.json", json(&notice)),
         ("data-report.json", json(&data_report)),
@@ -1481,7 +1494,9 @@ fn publishing_vectors(
         Route::UpdateOrgPolicy(org_slug),
         Route::Share(project.clone()),
         Route::ShareFile(project.clone(), ShareFile::Model),
-        Route::ShareFile(project, ShareFile::Project),
+        Route::ShareFile(project.clone(), ShareFile::Project),
+        Route::ShareFile(project, ShareFile::FabZip),
+        Route::FabProvidersManifest,
         Route::Notice,
         Route::DataReport,
         Route::Export,
@@ -1534,6 +1549,7 @@ fn publishing_vectors(
         line("GET", "/v1/share/maker/blinky/model.gltf"),
         line("GET", "/v1/share/m/blinky"),
         line("DELETE", "/v1/share/maker/blinky"),
+        line("POST", "/v1/fab-providers.json"),
     ];
     Ok(Publishing {
         files,

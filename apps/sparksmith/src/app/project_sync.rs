@@ -420,7 +420,7 @@ struct SpatialJumpTarget {
 /// Result of a background Phase B review workspace job.
 enum ReviewJobDone {
     LoadedWorkspace {
-        summary: WorkspaceSummary,
+        summary: Box<WorkspaceSummary>,
         notes: Vec<ProjectNote>,
         reviews: Option<ProjectReviewsReply>,
         docs: Vec<ResearchDocSummary>,
@@ -2942,7 +2942,7 @@ impl App {
                     reviews,
                     docs,
                 } => {
-                    self.project_sync.review_state.summary = Some(summary);
+                    self.project_sync.review_state.summary = Some(*summary);
                     self.project_sync.review_state.notes = notes;
                     if let Some(rev) = reviews {
                         self.project_sync.review_state.approved_count = rev.approved;
@@ -3423,7 +3423,7 @@ fn run_review_action_job(
             let reviews = client.list_revision_reviews(project, latest_sha).ok();
             let docs = client.list_docs(project).unwrap_or_default();
             ReviewJobDone::LoadedWorkspace {
-                summary,
+                summary: Box::new(summary),
                 notes,
                 reviews,
                 docs,

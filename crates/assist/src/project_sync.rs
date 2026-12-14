@@ -406,6 +406,9 @@ pub fn build_upload_with_e2ee(
         },
         eco: None,
         e2ee: e2ee.map(Box::new),
+        fab_zip: None,
+        public_fab_zip_sha256: None,
+        compatible_fab_providers: Vec::new(),
     };
     upload
         .decode()
