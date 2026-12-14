@@ -319,7 +319,7 @@ pub enum AnchorLockAction {
 
 /// Interactive Mechanical Anchor & Lock checkpoint card: lists connectors,
 /// mounting holes, and fixed board edges with toggle checkboxes and a one-click
-/// **"Lock selected & continue"** action (emitting `layout.placement_lock` +
+/// **"Lock selected & continue"** action (emitting `layout.lock_objects` +
 /// `plan.edge_lock` intents).
 pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, selected: &mut Vec<String>, active: bool) -> Option<AnchorLockAction> {
     let t = Tokens::get();
