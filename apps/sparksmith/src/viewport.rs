@@ -233,7 +233,11 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    pub fn new(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> Self {
+    pub fn new(
+        rs: &egui_wgpu::RenderState,
+        ctx: &egui::Context,
+        settings: &sparksmith_io::settings::Viewport3dSettings,
+    ) -> Self {
         let window = GpuTarget {
             format: rs.target_format,
             depth: None,
@@ -258,11 +262,11 @@ impl Viewport {
                 &rs.queue,
                 rs.target_format,
             ));
-        let prefs = load_viewport_3d_prefs();
-        Self::bake_studio(rs, ctx, prefs.studio_preset);
+        let (backdrop, studio_preset) = resolve_viewport_3d_settings(settings);
+        Self::bake_studio(rs, ctx, studio_preset);
         let mut viewport = Self::detached();
-        viewport.backdrop = prefs.backdrop;
-        viewport.studio_preset = prefs.studio_preset;
+        viewport.backdrop = backdrop;
+        viewport.studio_preset = studio_preset;
         viewport
     }
 
@@ -328,13 +332,13 @@ impl Viewport {
         self.studio_preset = preset;
     }
 
-    /// Persist the current `(backdrop, studio_preset)` preference to the user's
-    /// config directory (`viewport-3d.json`).
-    pub fn save_studio_prefs(&self) {
-        save_viewport_3d_prefs(Viewport3dPrefs {
-            backdrop: self.backdrop,
-            studio_preset: self.studio_preset,
-        });
+    /// Active `(backdrop, studio_preset)` encoded for `UserSettings::viewport_3d`
+    /// (`settings.json`).
+    pub fn viewport_3d_settings(&self) -> sparksmith_io::settings::Viewport3dSettings {
+        sparksmith_io::settings::Viewport3dSettings {
+            backdrop: self.backdrop.slug().to_owned(),
+            studio_preset: self.studio_preset.slug().to_owned(),
+        }
     }
 
     /// Set the HDR tone mapper (defaults to [`ToneMapMode::AgXStudio`]).
@@ -1420,75 +1424,15 @@ impl Viewport {
     }
 }
 
-/// Persisted 3D studio viewport display preferences (`<config>/viewport-3d.json`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Viewport3dPrefs {
-    backdrop: StudioBackdrop,
-    studio_preset: StudioPreset,
-}
-
-impl Default for Viewport3dPrefs {
-    fn default() -> Self {
-        let backdrop = StudioBackdrop::StudioLight;
-        Self {
-            backdrop,
-            studio_preset: backdrop.default_studio(),
-        }
-    }
-}
-
-fn viewport_3d_prefs_path() -> Option<std::path::PathBuf> {
-    let dirs = sparksmith_io::settings::UserDirs::from_env().ok()?;
-    Some(dirs.settings_path().parent()?.join("viewport-3d.json"))
-}
-
-fn load_viewport_3d_prefs_at(path: &std::path::Path) -> Viewport3dPrefs {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Viewport3dPrefs::default();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Viewport3dPrefs::default();
-    };
-    let backdrop = value
-        .get("backdrop")
-        .and_then(|v| v.as_str())
-        .and_then(StudioBackdrop::from_slug)
-        .unwrap_or_default();
-    let studio_preset = value
-        .get("studio_preset")
-        .and_then(|v| v.as_str())
-        .and_then(StudioPreset::from_slug)
+/// Resolve persisted `UserSettings::viewport_3d` slugs into live 3D studio
+/// display choices, falling back cleanly to defaults for unknown slugs.
+pub(crate) fn resolve_viewport_3d_settings(
+    settings: &sparksmith_io::settings::Viewport3dSettings,
+) -> (StudioBackdrop, StudioPreset) {
+    let backdrop = StudioBackdrop::from_slug(&settings.backdrop).unwrap_or_default();
+    let studio_preset = StudioPreset::from_slug(&settings.studio_preset)
         .unwrap_or_else(|| backdrop.default_studio());
-    Viewport3dPrefs {
-        backdrop,
-        studio_preset,
-    }
-}
-
-fn save_viewport_3d_prefs_at(
-    path: &std::path::Path,
-    prefs: Viewport3dPrefs,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::json!({
-        "backdrop": prefs.backdrop.slug(),
-        "studio_preset": prefs.studio_preset.slug(),
-    });
-    std::fs::write(path, format!("{body}\n"))
-}
-
-fn load_viewport_3d_prefs() -> Viewport3dPrefs {
-    viewport_3d_prefs_path()
-        .map(|p| load_viewport_3d_prefs_at(&p))
-        .unwrap_or_default()
-}
-
-fn save_viewport_3d_prefs(prefs: Viewport3dPrefs) {
-    if let Some(path) = viewport_3d_prefs_path() {
-        let _ = save_viewport_3d_prefs_at(&path, prefs);
-    }
+    (backdrop, studio_preset)
 }
 
 /// What a camera drag does.
@@ -2944,32 +2888,55 @@ mod top_view_tests {
     }
 
     #[test]
-    fn studio_prefs_roundtrip_and_invalid_json_falls_back_cleanly()
+    fn studio_prefs_roundtrip_via_settings_json_without_sidecar()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("sparksmith-vp3d-prefs-{}", std::process::id()));
-        let path = dir.join("viewport-3d.json");
-        let _ = std::fs::remove_dir_all(&dir);
+        use sparksmith_io::settings::{
+            SETTINGS_FILE, UserSettings, Viewport3dSettings, read_settings, write_settings,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(SETTINGS_FILE);
 
-        // Missing file -> default StudioLight + MacroTent.
-        assert_eq!(load_viewport_3d_prefs_at(&path), Viewport3dPrefs::default());
+        // Missing settings.json -> default StudioLight + MacroTent.
+        let initial = read_settings(&path)?;
+        assert_eq!(
+            resolve_viewport_3d_settings(&initial.viewport_3d),
+            (
+                StudioBackdrop::StudioLight,
+                StudioBackdrop::StudioLight.default_studio()
+            )
+        );
 
+        let mut viewport = Viewport::detached();
         for backdrop in StudioBackdrop::ALL {
             for preset in StudioPreset::ALL {
-                let want = Viewport3dPrefs {
-                    backdrop,
-                    studio_preset: preset,
-                };
-                save_viewport_3d_prefs_at(&path, want)?;
-                assert_eq!(load_viewport_3d_prefs_at(&path), want);
+                viewport.set_backdrop(backdrop);
+                viewport.set_studio_preset(preset);
+                let mut settings = UserSettings::default();
+                settings.viewport_3d = viewport.viewport_3d_settings();
+                write_settings(&path, &settings)?;
+                let loaded = read_settings(&path)?;
+                assert_eq!(
+                    resolve_viewport_3d_settings(&loaded.viewport_3d),
+                    (backdrop, preset)
+                );
             }
         }
 
-        // Corrupted file -> graceful default fallback.
-        std::fs::write(&path, "not valid json")?;
-        assert_eq!(load_viewport_3d_prefs_at(&path), Viewport3dPrefs::default());
+        // Unknown slugs fall back gracefully to defaults.
+        assert_eq!(
+            resolve_viewport_3d_settings(&Viewport3dSettings {
+                backdrop: "unknown_backdrop".to_owned(),
+                studio_preset: "unknown_preset".to_owned(),
+            }),
+            (
+                StudioBackdrop::StudioLight,
+                StudioBackdrop::StudioLight.default_studio()
+            )
+        );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // No legacy sidecar files created.
+        assert!(!dir.path().join("viewport-3d.json").exists());
+        assert!(!dir.path().join("interface-prefs.json").exists());
         Ok(())
     }
 

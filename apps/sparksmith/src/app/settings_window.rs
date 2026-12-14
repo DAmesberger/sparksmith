@@ -22,7 +22,7 @@ use crate::kit;
 use crate::lighting::StudioBackdrop;
 use crate::online_library::AccountAction;
 use crate::pcb_renderer::StudioPreset;
-use sparksmith_io::settings::{HOLD_MS_RANGE, RevealSettings};
+use sparksmith_io::settings::{HOLD_MS_RANGE, InterfaceSettings, RevealSettings, ThemePreference};
 use sparksmith_ui::chat_cards::{ChipTone, chip};
 use sparksmith_ui::theme::{self, Tokens};
 use sparksmith_ui::ui_kit::{self, Button, settings_search, type_face};
@@ -38,60 +38,6 @@ use settings_cards as sc;
 const _: fn(&mut egui::Ui, &str, &str, fn(&mut egui::Ui)) = super::help_sheet::setting;
 
 const MAX_FILTER: usize = 128;
-
-/// In-app UI theme preference persisted in `interface-prefs.json`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ThemePreference {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemePreference {
-    pub(crate) const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-
-    pub(crate) const fn slug(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub(crate) fn from_slug(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" => Some(Self::System),
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            _ => None,
-        }
-    }
-}
-
-/// Interface preferences persisted in `<config>/interface-prefs.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InterfacePrefs {
-    pub(crate) auto_reload_linked_design: bool,
-    pub(crate) theme: ThemePreference,
-}
-
-impl Default for InterfacePrefs {
-    fn default() -> Self {
-        Self {
-            auto_reload_linked_design: true,
-            theme: ThemePreference::System,
-        }
-    }
-}
 
 /// Category rail group heading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -738,17 +684,16 @@ pub(crate) struct SettingsWindow {
     pub impedance_changed: bool,
     /// A network wait changed this frame.
     pub network_changed: bool,
-    /// 3D studio viewport backdrop & lighting defaults (`viewport-3d.json`).
+    /// 3D studio viewport backdrop & lighting defaults (`UserSettings::viewport_3d`).
     pub studio_backdrop: StudioBackdrop,
     pub studio_preset: StudioPreset,
     pub studio_changed: bool,
-    /// Linked SolidCraft design auto-reload default (`interface-prefs.json`).
+    /// Linked SolidCraft design auto-reload default (`UserSettings::interface`).
     pub auto_reload_linked_design: bool,
     pub auto_reload_changed: bool,
-    /// In-app UI theme preference (`interface-prefs.json`).
+    /// In-app UI theme preference (`UserSettings::interface`).
     pub theme_preference: ThemePreference,
     pub theme_changed: bool,
-    interface_prefs_loaded: bool,
     /// The AI section (Settings › AI), read when the window opens.
     pub ai: super::settings_ai::AiPage,
     /// The Libraries section: the app sets it before [`Self::show`] and
@@ -888,7 +833,6 @@ impl Default for SettingsWindow {
             auto_reload_changed: false,
             theme_preference: ThemePreference::System,
             theme_changed: false,
-            interface_prefs_loaded: false,
             ai: Default::default(),
             libraries: LibrariesPage::default(),
             updates: UpdatesPage::default(),
@@ -2032,51 +1976,6 @@ fn reveal_rows(ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
     changed
 }
 
-fn interface_prefs_path(config_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    if let Some(dir) = config_dir {
-        return Some(dir.join("interface-prefs.json"));
-    }
-    let dirs = sparksmith_io::settings::UserDirs::from_env().ok()?;
-    Some(dirs.settings_path().parent()?.join("interface-prefs.json"))
-}
-
-pub(crate) fn load_interface_prefs(config_dir: Option<&std::path::Path>) -> InterfacePrefs {
-    let Some(path) = interface_prefs_path(config_dir) else {
-        return InterfacePrefs::default();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return InterfacePrefs::default();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return InterfacePrefs::default();
-    };
-    InterfacePrefs {
-        auto_reload_linked_design: value
-            .get("auto_reload_linked_design")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        theme: value
-            .get("theme")
-            .and_then(|v| v.as_str())
-            .and_then(ThemePreference::from_slug)
-            .unwrap_or_default(),
-    }
-}
-
-pub(crate) fn save_interface_prefs(config_dir: Option<&std::path::Path>, prefs: InterfacePrefs) {
-    let Some(path) = interface_prefs_path(config_dir) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let body = serde_json::json!({
-        "auto_reload_linked_design": prefs.auto_reload_linked_design,
-        "theme": prefs.theme.slug(),
-    });
-    let _ = std::fs::write(path, format!("{body}\n"));
-}
-
 impl super::App {
     /// A key being recorded in Settings: taken before anything else reads
     /// keys, then set or held for Swap.
@@ -2313,15 +2212,9 @@ impl super::App {
         self.settings_window.studio_backdrop = self.scene.viewport.backdrop();
         self.settings_window.studio_preset = self.scene.viewport.studio_preset();
         self.settings_window.studio_changed = false;
-        if self.settings_window.open && !self.settings_window.interface_prefs_loaded {
-            let cfg = self.settings_window.ai.config_dir();
-            let prefs = load_interface_prefs(cfg.as_deref());
-            self.settings_window.auto_reload_linked_design = prefs.auto_reload_linked_design;
-            self.settings_window.theme_preference = self.theme_preference;
-            self.settings_window.interface_prefs_loaded = true;
-        } else {
-            self.settings_window.theme_preference = self.theme_preference;
-        }
+        self.settings_window.auto_reload_linked_design =
+            self.sources.interface_settings().auto_reload_linked_design;
+        self.settings_window.theme_preference = self.theme_preference;
         self.settings_window.auto_reload_changed = false;
         self.settings_window.theme_changed = false;
         self.libraries_page();
@@ -2350,21 +2243,18 @@ impl super::App {
             self.scene
                 .viewport
                 .set_studio_preset(self.settings_window.studio_preset);
-            self.scene.viewport.save_studio_prefs();
+            self.sources
+                .set_viewport_3d_settings(self.scene.viewport.viewport_3d_settings());
         }
         if self.settings_window.theme_changed {
             self.theme_preference = self.settings_window.theme_preference;
             super::follow_system_theme(ctx, self.theme_preference, true);
         }
         if self.settings_window.auto_reload_changed || self.settings_window.theme_changed {
-            let cfg = self.settings_window.ai.config_dir();
-            save_interface_prefs(
-                cfg.as_deref(),
-                InterfacePrefs {
-                    auto_reload_linked_design: self.settings_window.auto_reload_linked_design,
-                    theme: self.theme_preference,
-                },
-            );
+            self.sources.set_interface_settings(InterfaceSettings {
+                auto_reload_linked_design: self.settings_window.auto_reload_linked_design,
+                theme: self.theme_preference,
+            });
         }
         if let Some(mode) = self.settings_window.ai.take_default_mode_change() {
             self.assistant.conversation.mode = mode;
@@ -3944,6 +3834,46 @@ mod tests {
                 "Pre-release chip height {h:.1} px stretched too tall (heights={chip_heights:?})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interface_and_viewport_3d_persist_in_settings_json_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::library_sources::LibrarySources;
+        use sparksmith_io::settings::{
+            InterfaceSettings, ThemePreference, UserDirs, Viewport3dSettings, read_settings,
+        };
+        let dir = tempfile::tempdir()?;
+        let dirs = UserDirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        };
+        let mut sources = LibrarySources::new(Some(dirs.clone()));
+        let want_interface = InterfaceSettings {
+            auto_reload_linked_design: false,
+            theme: ThemePreference::Light,
+        };
+        let want_viewport = Viewport3dSettings {
+            backdrop: StudioBackdrop::DarkCad.slug().to_owned(),
+            studio_preset: StudioPreset::Contrast.slug().to_owned(),
+        };
+        sources.set_interface_settings(want_interface);
+        sources.set_viewport_3d_settings(want_viewport.clone());
+        sources.wait()?;
+        assert_eq!(sources.problem(), None);
+
+        let reloaded = LibrarySources::new(Some(dirs.clone()));
+        assert_eq!(reloaded.interface_settings(), want_interface);
+        assert_eq!(reloaded.viewport_3d_settings(), &want_viewport);
+
+        let on_disk = read_settings(&dirs.settings_path())?;
+        assert_eq!(on_disk.interface, want_interface);
+        assert_eq!(on_disk.viewport_3d, want_viewport);
+
+        // Zero legacy sidecar files created.
+        assert!(!dirs.config.join("interface-prefs.json").exists());
+        assert!(!dirs.config.join("viewport-3d.json").exists());
         Ok(())
     }
 }
