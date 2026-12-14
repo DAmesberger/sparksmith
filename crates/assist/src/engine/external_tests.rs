@@ -865,17 +865,7 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
                             {"number": "6", "name": "FB", "type": "I/O", "functions": [{"label": "FB", "direction": "bidirectional"}]}
                         ]
                     }),
-                    _ => {
-                        // Stop skipping once pins are applied: explicit refusal finishes remaining optional stages cleanly.
-                        SubmitAnswer {
-                            refusal: Some(Refusal {
-                                code: "agent.skip".into(),
-                                message: "optional stage skipped in reopen test".into(),
-                            }),
-                            ..SubmitAnswer::default()
-                        };
-                        json!(null)
-                    }
+                    _ => json!(null),
                 };
                 if answer.is_null() {
                     SubmitAnswer {
