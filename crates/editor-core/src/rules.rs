@@ -44,7 +44,7 @@ pub use profile::{
 };
 
 pub use netclass::{
-    ClassClearance, ClassLayer, ClassSpan, ClassVias, ConfirmedElectrical, NetClass,
+    ClassClearance, ClassLayer, ClassSpan, ClassVias, ConfirmedElectrical, CopperLayer, NetClass,
     NetClassAssignment, NetClassId, NetClassPattern, NetClassSpec, NetProfileOverride,
     glob_matches,
 };

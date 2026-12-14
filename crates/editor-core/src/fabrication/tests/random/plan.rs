@@ -748,10 +748,10 @@ fn pad_fill(rng: &mut Rng) -> PadFillOverride {
             2 => Some(PadConnection::None),
             _ => None,
         },
-        spoke_width: mm(rng, 0.25, 0.6),
-        spoke_angle: None,
-        thermal_gap: mm(rng, 0.2, 0.5),
-        clearance: mm(rng, 0.1, 0.8),
+        spoke_width_nm: mm(rng, 0.25, 0.6),
+        spoke_angle_mdeg: None,
+        thermal_gap_nm: mm(rng, 0.2, 0.5),
+        clearance_nm: mm(rng, 0.1, 0.8),
     }
 }
 

@@ -923,7 +923,7 @@ mod tests {
                 instance: rough_inst,
                 side: Layer::Top,
                 position: pnm(45.0, 20.0)?,
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             }],
         )?;
 

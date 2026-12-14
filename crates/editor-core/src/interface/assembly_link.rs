@@ -649,7 +649,7 @@ pub fn apply(
                     "assembly.bind: a board parameter and a linked design parameter",
                 ));
             }
-            if binding.value.abs().get() > MAX_VALUE_NM {
+            if binding.value_nm.abs().get() > MAX_VALUE_NM {
                 return Err(bad("assembly.bind: the value is out of range"));
             }
             if project.assembly_links.iter().any(|l| {
@@ -669,7 +669,7 @@ pub fn apply(
                 )));
             }
             target.bindings.push(binding.clone());
-            set_parameter(project, &binding.board_param, binding.value.to_mm_f64())?;
+            set_parameter(project, &binding.board_param, binding.value_nm.to_mm_f64())?;
             resolve_board(project, board)?;
             Ok(None)
         }
@@ -911,7 +911,7 @@ pub fn conflicts(project: &Project, link_id: AssemblyLinkId, read: &AssemblyRead
         else {
             continue;
         };
-        if value == binding.value || param.expr == bound_expr(binding.value.to_mm_f64()) {
+        if value == binding.value_nm || param.expr == bound_expr(binding.value_nm.to_mm_f64()) {
             continue;
         }
         let name = format!("Board parameter {}", binding.board_param.0);
@@ -1049,8 +1049,8 @@ fn update(
                     binding.assembly_param, binding.board_param.0
                 ))
             })?;
-        binding.value = Nm::from_mm_f64_rounded(value)?;
-        set.push((binding.board_param.clone(), binding.value.to_mm_f64()));
+        binding.value_nm = Nm::from_mm_f64_rounded(value)?;
+        set.push((binding.board_param.clone(), binding.value_nm.to_mm_f64()));
     }
     if !read.label.is_empty() {
         next.label = read.label;
@@ -1990,7 +1990,7 @@ pub fn check_link(link: &AssemblyLink) -> Result<()> {
     for b in &link.bindings {
         if !params.insert(&b.board_param)
             || !name_ok(&b.assembly_param)
-            || b.value.abs().get() > MAX_VALUE_NM
+            || b.value_nm.abs().get() > MAX_VALUE_NM
         {
             return Err(bad(
                 "assembly.bind: bindings name each board parameter once",

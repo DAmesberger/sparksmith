@@ -605,10 +605,13 @@ fn intent_summary(intent: &PlacementIntent) -> String {
         PlacementIntent::Side { instance, side } => {
             format!("side(instance={instance}, side={})", side_label(*side))
         }
-        PlacementIntent::Orientation { instance, angle } => {
+        PlacementIntent::Orientation {
+            instance,
+            angle_mdeg,
+        } => {
             format!(
                 "orientation(instance={instance}, deg={:.3})",
-                angle.to_degrees_f64()
+                angle_mdeg.to_degrees_f64()
             )
         }
     }
@@ -684,8 +687,8 @@ fn diff_rough_positions(
                 if br.position != ar.position {
                     fields.push("position".into());
                 }
-                if br.rotation != ar.rotation {
-                    fields.push("rotation".into());
+                if br.rotation_mdeg != ar.rotation_mdeg {
+                    fields.push("rotation_mdeg".into());
                 }
                 rows.push(PlanDiffRow {
                     change: PlanChangeKind::Modified,

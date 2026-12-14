@@ -1061,7 +1061,7 @@ fn the_queries_reach_the_calculator_suggestions_and_table() -> Result<()> {
     // The wire form CLI and MCP send.
     let query: Query = serde_json::from_value(serde_json::json!({
         "query": "impedance.calculate",
-        "params": {"request": {"on": "layer", "layer": "Top", "width": 0.2, "gap": 0.2}}
+        "params": {"request": {"on": "layer", "layer": "top", "width": 0.2, "gap": 0.2}}
     }))?;
     let QueryResult::Impedance(z) = usb.engine.query(query)? else {
         return Err(Error::Invalid("calculate".into()));
@@ -1514,6 +1514,7 @@ fn shallow_diverging_tracks_couple_out_to_three_pair_gaps_in_either_direction() 
             end: pt(end),
             width_nm: nm(width),
             layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });

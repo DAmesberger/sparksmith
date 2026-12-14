@@ -573,7 +573,7 @@ fn placing_a_part_removes_its_rough_position() -> crate::Result<()> {
             instance: inst_id,
             side: Layer::Top,
             position: pt(30.0, 20.0)?.0,
-            rotation: Angle::ZERO,
+            rotation_mdeg: Angle::ZERO,
         });
         validate(&proj)?;
         let file = crate::format::EditorFile {

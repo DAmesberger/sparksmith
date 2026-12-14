@@ -81,7 +81,7 @@ pub(crate) fn part_bundle(
         .references
         .first_mut()
         .ok_or_else(|| Error::Invalid("the synthetic Part has no reference".into()))?;
-    reference.asset = Some(packed.hash.to_string());
+    reference.asset = Some(packed.hash);
     let root = sparksmith_core::ids::DefinitionRef {
         kind: DefinitionKind::Part,
         id: part.id,

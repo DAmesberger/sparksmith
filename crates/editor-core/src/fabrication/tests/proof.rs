@@ -515,6 +515,7 @@ pub(super) fn board() -> Fallible<Project> {
             end: pt(end),
             width_nm: nm(0.25),
             layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -1572,7 +1573,7 @@ fn retained_copper_keeps_the_fills_own_and_a_pads_own_clearance() -> Fallible<()
     let Some(placement) = project.placements.first_mut() else {
         return Err("R1".into());
     };
-    placement.fill_override.clearance = Some(nm(0.7));
+    placement.fill_override.clearance_nm = Some(nm(0.7));
     keep(&mut project)?;
     let own = found(&project);
     assert!(
@@ -1614,7 +1615,7 @@ fn retained_copper_keeps_one_pads_and_the_rules_fill_clearance() -> Fallible<()>
         placement.pad_fill_overrides = vec![PadFillOverrideEntry {
             pad: PadId(pad),
             settings: PadFillOverride {
-                clearance: Some(nm(mm)),
+                clearance_nm: Some(nm(mm)),
                 ..PadFillOverride::default()
             },
         }];

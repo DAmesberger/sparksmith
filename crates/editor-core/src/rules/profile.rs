@@ -294,21 +294,21 @@ pub struct ProfileBoards {
 #[serde(deny_unknown_fields)]
 pub struct PanelProfileLimits {
     /// Minimum breakaway conveyor rail width (nm).
-    pub min_rail_width_nm: i64,
+    pub min_rail_width_nm: Nm,
     /// Maximum panel X dimension (nm).
-    pub max_panel_x_nm: i64,
+    pub max_panel_x_nm: Nm,
     /// Maximum panel Y dimension (nm).
-    pub max_panel_y_nm: i64,
+    pub max_panel_y_nm: Nm,
     /// Minimum copper clearance to a V-score cut line (nm).
-    pub vscore_copper_clearance_nm: i64,
+    pub vscore_copper_clearance_nm: Nm,
     /// Standard internal routing bit diameter for tab-routed panels (nm).
-    pub router_bit_dia_nm: i64,
+    pub router_bit_dia_nm: Nm,
     /// Optional minimum panel X dimension (nm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_panel_x_nm: Option<i64>,
+    pub min_panel_x_nm: Option<Nm>,
     /// Optional minimum panel Y dimension (nm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_panel_y_nm: Option<i64>,
+    pub min_panel_y_nm: Option<Nm>,
     /// Where these limits come from ("" means the profile's source).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
@@ -988,17 +988,17 @@ impl RuleProfile {
             }
         }
         if let Some(panel) = &self.panel
-            && (panel.min_rail_width_nm <= 0
-                || panel.max_panel_x_nm <= 0
-                || panel.max_panel_y_nm <= 0
-                || panel.vscore_copper_clearance_nm < 0
-                || panel.router_bit_dia_nm <= 0
+            && (panel.min_rail_width_nm <= Nm::ZERO
+                || panel.max_panel_x_nm <= Nm::ZERO
+                || panel.max_panel_y_nm <= Nm::ZERO
+                || panel.vscore_copper_clearance_nm < Nm::ZERO
+                || panel.router_bit_dia_nm <= Nm::ZERO
                 || panel
                     .min_panel_x_nm
-                    .is_some_and(|v| v <= 0 || v > panel.max_panel_x_nm)
+                    .is_some_and(|v| v <= Nm::ZERO || v > panel.max_panel_x_nm)
                 || panel
                     .min_panel_y_nm
-                    .is_some_and(|v| v <= 0 || v > panel.max_panel_y_nm)
+                    .is_some_and(|v| v <= Nm::ZERO || v > panel.max_panel_y_nm)
                 || panel.source.len() > MAX_PROFILE_NOTES
                 || !printable(&panel.source))
         {

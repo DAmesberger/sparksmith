@@ -343,6 +343,7 @@ fn an_incomplete_graph_preserves_open_pads_and_blocks_release() -> Fallible<()> 
             width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
             locked: false,
             layer: CopperLayer::Top,
+            arc: None,
             teardrop: Default::default(),
         });
     }

@@ -387,16 +387,6 @@ fn part_publication_checks_specs_records_and_pins() -> Result<()> {
             },
         ),
         (
-            "part.hash",
-            PartDefinition {
-                references: vec![Reference {
-                    asset: Some(ASSET.to_uppercase()),
-                    ..good.references[0].clone()
-                }],
-                ..good.clone()
-            },
-        ),
-        (
             "part.offer_text",
             PartDefinition {
                 offers: vec![DistributorOffer {
@@ -607,7 +597,9 @@ fn ce02_a_25_v_part_meets_a_16_v_requirement_and_the_reverse_is_refused() -> Res
 fn ce07_a_reference_without_a_url_keeps_its_identity_and_attached_copy() -> Result<()> {
     let mut s = setup()?;
     let mut body = resistor("EX-R0603-10K0-F", &s, 10e3);
-    body.references[0].asset = Some(ASSET.into());
+    let asset_hash =
+        crate::ids::ContentHash::parse(ASSET).ok_or_else(|| Error::Invalid("asset hash".into()))?;
+    body.references[0].asset = Some(asset_hash);
     let r1 = publish_part(&mut s.engine, body)?;
     // The link goes away in a new revision; the record and its copy stay.
     // A published draft stays open on its new revision.
@@ -631,7 +623,7 @@ fn ce07_a_reference_without_a_url_keeps_its_identity_and_attached_copy() -> Resu
     assert_eq!(after.url, None);
     assert_eq!((after.id, after.kind), (before.id, before.kind));
     assert_eq!(after.title, before.title);
-    assert_eq!(after.asset.as_deref(), Some(ASSET));
+    assert_eq!(after.asset, Some(asset_hash));
     Ok(())
 }
 

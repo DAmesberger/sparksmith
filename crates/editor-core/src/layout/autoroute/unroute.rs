@@ -266,6 +266,7 @@ mod tests {
             end: pt([14.0, 10.0]),
             width_nm: Nm::from_mm_f64_rounded(0.25)?,
             layer: CopperLayer::Top,
+            arc: None,
             teardrop: None,
             locked: false,
         });

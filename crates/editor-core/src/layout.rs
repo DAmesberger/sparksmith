@@ -1284,6 +1284,7 @@ pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result
             end: PointNm::from_mm_f64_rounded(request.end)?,
             width_nm: Nm::from_mm_f64_rounded(request.width)?,
             layer: request.layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -1359,6 +1360,7 @@ pub fn import_copper(
             end: PointNm::from_mm_f64_rounded(request.end)?,
             width_nm: Nm::from_mm_f64_rounded(request.width)?,
             layer: request.layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -1434,6 +1436,7 @@ fn check_track_inside(project: &Project, request: &RouteRequest) -> Result<()> {
         end: PointNm::from_mm_f64_rounded(request.end)?,
         width_nm: Nm::from_mm_f64_rounded(request.width)?,
         layer: request.layer,
+        arc: None,
         teardrop: None,
         locked: false,
     };

@@ -397,6 +397,7 @@ fn a_pad_hole_is_checked_again_when_its_island_is_cut_far_away() -> Fallible {
             end: pt(end),
             width_nm: nm(0.25),
             layer: CopperLayer::Top,
+            arc: None,
             teardrop: None,
             locked: false,
         });

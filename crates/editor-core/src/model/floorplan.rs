@@ -539,7 +539,7 @@ pub enum PlacementIntent {
     /// Constrain `instance` to a board side (`Top` or `Bottom`).
     Side { instance: Id, side: Layer },
     /// Constrain `instance` to a specific rotation angle.
-    Orientation { instance: Id, angle: Angle },
+    Orientation { instance: Id, angle_mdeg: Angle },
 }
 
 /// Rough position for a part that is NOT placed on the board yet (Decision 33).
@@ -550,7 +550,7 @@ pub struct RoughPosition {
     pub instance: Id,
     pub side: Layer,
     pub position: PointNm,
-    pub rotation: Angle,
+    pub rotation_mdeg: Angle,
 }
 
 /// A reference to a fact that supports a [`Rationale`].
@@ -625,7 +625,7 @@ pub enum ProposalOp {
     MovePart {
         instance: Id,
         position: PointNm,
-        rotation: Angle,
+        rotation_mdeg: Angle,
         side: Layer,
     },
     /// Reshape an unlocked floorplan edge's intermediate bend points.

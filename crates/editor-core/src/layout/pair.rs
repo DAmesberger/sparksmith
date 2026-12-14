@@ -855,6 +855,7 @@ pub fn route(project: &Project, request: &PairRouteRequest) -> Result<RouteEditS
                         width_nm: crate::units::Nm::from_mm_f64_rounded(t.width)
                             .unwrap_or_default(),
                         layer: t.layer,
+                        arc: None,
                         teardrop: None,
                         locked: false,
                     })

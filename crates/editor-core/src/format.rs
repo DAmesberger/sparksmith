@@ -2,10 +2,10 @@
 //! tree encoding. This module is pure; reading and writing files belongs to
 //! `sparksmith-io`.
 //!
-//! Versions: the format is version 1 ([`FILE_VERSION`]). When `version == 1`
-//! and `format_pending` is empty, [`decode_tree`] enforces strict canonical
-//! validation; newer files can be opened with warnings via
-//! [`decode_tree_compat`].
+//! Versions: the format is version 1 ([`FILE_VERSION`]). When `version == 1`,
+//! `min_reader_version <= 1`, and `required_features` is empty, [`decode_tree`]
+//! enforces strict canonical validation; files with newer optional fields or
+//! extra files can be opened with warnings via [`decode_tree_compat`].
 //!
 //! The project tree format is built from [`files`] (the tree in memory),
 //! [`layout`] (the two file layouts), [`records`] (declared field order and
@@ -21,9 +21,15 @@ pub mod room;
 pub mod table;
 pub mod tree;
 
-pub use newer::{DecodedTree, LoadWarnings, PreservedNewer, decode_tree_compat};
+pub use newer::{
+    DecodedTree, LoadWarnings, PreservedNewer, StrippedField, decode_board_compat,
+    decode_tree_compat, merge_preserved_newer,
+};
 pub use tree::{
-    BoardManifestEntry, LoadMode, MANIFEST_PATH, ProjectKind, decode_tree, encode_tree,
+    AssemblyManifestEntry, BoardManifestEntry, DEFAULT_BOARD_ID, LoadMode, MANIFEST_PATH,
+    MechanicalManifestEntry, ProjectKind, SUPPORTED_REQUIRED_FEATURES, decode_board_from_tree,
+    decode_tree, encode_tree, encode_tree_with_board_id, referenced_asset_hashes,
+    validate_board_path, validate_board_slug,
 };
 
 use crate::diagnostics::{Error, Result};
@@ -326,8 +332,8 @@ mod tests {
     }
 
     /// Forward-compatibility: `decode_tree_compat` opens a newer tree with
-    /// unknown `format_pending`, unknown manifest fields, and unknown files,
-    /// preserving them and returning clear warnings.
+    /// unknown manifest fields and unknown files, preserving them and returning
+    /// clear warnings.
     #[test]
     fn compat_loader_preserves_newer_files_and_fields() -> Result<()> {
         let file = EditorFile::from_document(&Document::default());
@@ -338,7 +344,6 @@ mod tests {
             .as_slice();
         let mut manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
         manifest["version"] = serde_json::json!(FILE_VERSION + 1);
-        manifest["format_pending"] = serde_json::json!(["rigid_flex_v2"]);
         manifest["future_flag"] = serde_json::json!(true);
         tree.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&manifest)?)?;
         tree.insert_text("future/section.json", b"{\"hello\":1}\n".to_vec())?;
@@ -349,8 +354,9 @@ mod tests {
         // Forward-compatible decode loads the project and preserves unknown data.
         let decoded = decode_tree_compat(&tree, LoadMode::Full)?;
         assert_eq!(decoded.file, as_saved(file));
+        assert!(decoded.has_preserved_newer());
+        assert!(decoded.preserved.requires_save_as_or_readonly());
         assert_eq!(decoded.warnings.file_version, FILE_VERSION + 1);
-        assert_eq!(decoded.warnings.unknown_pending, vec!["rigid_flex_v2"]);
         assert_eq!(decoded.warnings.unknown_files, vec!["future/section.json"]);
         assert!(
             decoded
@@ -392,14 +398,14 @@ mod tests {
         }];
         let tree = encode_tree(&file)?;
         let fills_text = std::str::from_utf8(
-            tree.get(records::FILLS.path)
+            tree.get(&records::FILLS.resolve_path("boards/main"))
                 .ok_or_else(|| Error::Invalid("missing fills".into()))?
                 .as_slice(),
         )
         .map_err(|e| Error::Invalid(e.to_string()))?;
         assert!(!fills_text.contains("\"computed\""));
         let waivers_text = std::str::from_utf8(
-            tree.get(records::WAIVERS.path)
+            tree.get(&records::WAIVERS.resolve_path("boards/main"))
                 .ok_or_else(|| Error::Invalid("missing waivers".into()))?
                 .as_slice(),
         )

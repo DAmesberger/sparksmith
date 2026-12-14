@@ -144,7 +144,7 @@ fn apply_single_op(
         ProposalOp::MovePart {
             instance,
             position,
-            rotation,
+            rotation_mdeg: rotation,
             side,
         } => {
             if candidate.instance(*instance).is_none() {
@@ -179,7 +179,7 @@ fn apply_single_op(
                     instance: *instance,
                     side: *side,
                     position: *position,
-                    rotation: *rotation,
+                    rotation_mdeg: *rotation,
                 };
                 apply_rough_positions(candidate, &[rp])?;
                 outcome.plan_commands_applied += 1;
@@ -809,15 +809,15 @@ fn collect_part_metrics(before: &Project, after: &Project, out: &mut Vec<Proposa
                 out.push(ProposalMetric {
                     label: format!("Part {} rough position", part_label(after, inst)),
                     before: "unplaced".into(),
-                    after: fmt_pose_nm(ar.position, ar.rotation, ar.side),
+                    after: fmt_pose_nm(ar.position, ar.rotation_mdeg, ar.side),
                     improved: None,
                 });
             }
             Some(&br) if br != ar => {
                 out.push(ProposalMetric {
                     label: format!("Part {} rough position", part_label(after, inst)),
-                    before: fmt_pose_nm(br.position, br.rotation, br.side),
-                    after: fmt_pose_nm(ar.position, ar.rotation, ar.side),
+                    before: fmt_pose_nm(br.position, br.rotation_mdeg, br.side),
+                    after: fmt_pose_nm(ar.position, ar.rotation_mdeg, ar.side),
                     improved: None,
                 });
             }
@@ -1320,7 +1320,7 @@ pub fn suggest_proposals_with_diagnostics(
                 project,
                 rp.instance,
                 rp.position.to_mm_f64(),
-                rp.rotation.to_degrees_f64(),
+                rp.rotation_mdeg.to_degrees_f64(),
                 rp.side,
             );
             if rough_rings.is_empty() {
@@ -1347,7 +1347,9 @@ pub fn suggest_proposals_with_diagnostics(
             let Some(best) = plan.placed.iter().find(|p| p.instance == rp.instance) else {
                 continue;
             };
-            if best.position == rp.position && best.rotation == rp.rotation && best.side == rp.side
+            if best.position == rp.position
+                && best.rotation == rp.rotation_mdeg
+                && best.side == rp.side
             {
                 continue;
             }
@@ -1365,7 +1367,7 @@ pub fn suggest_proposals_with_diagnostics(
                 operations: vec![ProposalOp::MovePart {
                     instance: rp.instance,
                     position: best.position,
-                    rotation: best.rotation,
+                    rotation_mdeg: best.rotation,
                     side: best.side,
                 }],
                 notes_answered: vec![format!("rough_overlap:{}", rp.instance)],
@@ -1508,7 +1510,7 @@ pub fn suggest_proposals_with_diagnostics(
                         operations: vec![ProposalOp::MovePart {
                             instance: *instance,
                             position: pos_nm,
-                            rotation: rot,
+                            rotation_mdeg: rot,
                             side: placement.layer,
                         }],
                         notes_answered: vec![format!("bottleneck_rotation:{}", instance)],
@@ -1554,7 +1556,7 @@ pub fn suggest_proposals_with_diagnostics(
                         operations: vec![ProposalOp::MovePart {
                             instance: *instance,
                             position: pos_nm,
-                            rotation: rot,
+                            rotation_mdeg: rot,
                             side: placement.layer,
                         }],
                         notes_answered: vec![format!("bottleneck_cut:{}", instance)],

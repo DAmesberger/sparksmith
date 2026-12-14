@@ -572,6 +572,7 @@ pub(crate) fn via_board(count: usize, tracks: usize) -> Result<Project> {
                 end: pt([position[0] + 1.27, position[1]]),
                 width_nm: nm(0.15),
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
+                arc: None,
                 teardrop: None,
                 locked: false,
             });

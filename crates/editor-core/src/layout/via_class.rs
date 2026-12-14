@@ -327,12 +327,7 @@ pub fn findings(project: &Project) -> Vec<Finding> {
 
 /// The layers a class names that a stackup edit moved or the board lacks.
 fn layers_named(project: &Project, out: &mut Vec<Finding>) {
-    let stack: Vec<ClassLayer> = project
-        .stackup
-        .layers()
-        .into_iter()
-        .map(ClassLayer::from)
-        .collect();
+    let stack: Vec<ClassLayer> = project.stackup.layers();
     for class in &project.rules.net_classes {
         for layer in class.layers.iter().flatten() {
             let what = if !stack.contains(layer) {

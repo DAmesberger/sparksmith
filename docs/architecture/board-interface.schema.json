@@ -41,15 +41,15 @@
           "board_param": {
             "$ref": "#/$defs/ParamName"
           },
-          "value": {
+          "value_nm": {
             "$ref": "#/$defs/Nm",
-            "description": "The snapshot: its value when last read."
+            "description": "The snapshot: its value when last read, in integer nanometres."
           }
         },
         "required": [
           "board_param",
           "assembly_param",
-          "value"
+          "value_nm"
         ],
         "type": "object"
       },
@@ -920,15 +920,15 @@
           "board_param": {
             "$ref": "#/$defs/ParamName"
           },
-          "value": {
+          "value_nm": {
             "$ref": "#/$defs/Nm",
-            "description": "The snapshot: its value when last read."
+            "description": "The snapshot: its value when last read, in integer nanometres."
           }
         },
         "required": [
           "board_param",
           "assembly_param",
-          "value"
+          "value_nm"
         ],
         "type": "object"
       },

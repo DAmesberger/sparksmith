@@ -74,8 +74,8 @@ fn legacy_single_board_panel_spec_serde_backwards_compatible() -> Fallible<()> {
         "layout": {
             "kind": "mixed",
             "slots": [
-                { "origin": [0, 0], "rotation_deg": 0, "label": "A1" },
-                { "origin": [60000000, 0], "rotation_deg": 90 }
+                { "origin": {"x_nm": 0, "y_nm": 0}, "rotation_mdeg": 0, "label": "A1" },
+                { "origin": {"x_nm": 60000000, "y_nm": 0}, "rotation_mdeg": 90000 }
             ]
         },
         "depanel": { "kind": "hybrid" }
@@ -98,14 +98,14 @@ fn heterogeneous_panel_spec_serde_and_array_validation() -> Fallible<()> {
                 PanelSlot {
                     board_id: Some("main".into()),
                     origin: PointNm::new(Nm::new(0)?, Nm::new(5_000_000)?),
-                    rotation_deg: 0,
+                    rotation_mdeg: crate::units::Angle::ZERO,
                     array: None,
                     label: Some("B1".into()),
                 },
                 PanelSlot {
                     board_id: Some("ui".into()),
                     origin: PointNm::new(Nm::new(62_000_000)?, Nm::new(5_000_000)?),
-                    rotation_deg: 0,
+                    rotation_mdeg: crate::units::Angle::ZERO,
                     array: Some(SlotArray {
                         cols: 1,
                         rows: 2,

@@ -600,6 +600,9 @@ pub fn remove_drawing(project: &mut Project, id: Id) -> Result<()> {
 /// Longest title-block field, in bytes.
 pub const MAX_PROPERTY: usize = 256;
 
+/// Maximum custom title-block properties on one board.
+pub const MAX_CUSTOM_PROPERTIES: usize = 64;
+
 /// Validate title-block fields (shared by mutation and document validation).
 pub fn check_properties(properties: &ProjectProperties) -> Result<()> {
     for field in [
@@ -612,6 +615,23 @@ pub fn check_properties(properties: &ProjectProperties) -> Result<()> {
         if field.len() > MAX_PROPERTY || field.chars().any(char::is_control) {
             return Err(invalid(
                 "Title-block fields are at most 256 bytes without control characters.",
+            ));
+        }
+    }
+    if properties.custom.len() > MAX_CUSTOM_PROPERTIES {
+        return Err(invalid(
+            "Title-block custom properties may hold at most 64 entries.",
+        ));
+    }
+    for (k, v) in &properties.custom {
+        if k.trim().is_empty()
+            || k.len() > MAX_PROPERTY
+            || k.chars().any(char::is_control)
+            || v.len() > MAX_PROPERTY
+            || v.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "Title-block custom keys must be non-empty and keys/values at most 256 bytes without control characters.",
             ));
         }
     }

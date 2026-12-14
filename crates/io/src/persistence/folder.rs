@@ -217,27 +217,34 @@ pub fn save_folder(
         return Err(keep_conflict_folder(path, &tree, new_identity));
     }
 
+    let active_board_prefix = container::active_board_prefix(&tree);
     let mut to_write: Vec<(&str, &FileBytes, String)> = Vec::new();
+    let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
     for (rel, bytes) in tree.iter() {
         let hash = sha256_hex(bytes.as_slice());
         if current_files.get(rel).map(String::as_str) != Some(hash.as_str()) {
-            to_write.push((rel, bytes, hash));
+            to_write.push((rel, bytes, hash.clone()));
+        }
+        final_hashes.insert(rel.to_owned(), hash);
+    }
+    let mut to_delete: Vec<String> = Vec::new();
+    for (rel, hex) in &current_files {
+        if tree.get(rel).is_some() {
+            continue;
+        }
+        if container::is_preserved_container_entry(rel, &active_board_prefix) {
+            // Preserved on disk: include in final_hashes so the returned
+            // DiskIdentity matches `scan_hashes(path)` on subsequent saves!
+            final_hashes.insert(rel.clone(), hex.clone());
+        } else {
+            to_delete.push(rel.clone());
         }
     }
-    let to_delete: Vec<String> = current_files
-        .keys()
-        .filter(|rel| {
-            tree.get(rel).is_none()
-                && !rel.starts_with("cache/")
-                && !rel.starts_with("assemblies/")
-                && !rel.starts_with("mechanical/")
-        })
-        .cloned()
-        .collect();
+    let final_identity = identity_from_hashes(&final_hashes);
 
     // Unchanged save: touch zero files on disk.
     if to_write.is_empty() && to_delete.is_empty() {
-        return Ok(new_identity);
+        return Ok(final_identity);
     }
 
     // Stage every changed or added file inside `.sparksmith-stage/`.
@@ -280,7 +287,7 @@ pub fn save_folder(
 
     // Apply the committed journal.
     replay_journal(path)?;
-    Ok(new_identity)
+    Ok(final_identity)
 }
 
 fn read_folder(path: &Path, load: Load) -> Result<(EditorFile, DiskIdentity)> {
@@ -644,6 +651,12 @@ fn read_fileset(root: &Path) -> Result<(FileSet, Option<AssetMismatch>)> {
                 }
                 tree.insert(&rel, FileBytes::Asset(asset))?;
             }
+            FileKind::Mechanical if !rel.ends_with(".interface.json") => {
+                tree.insert_binary(&rel, bytes)?;
+            }
+            FileKind::Cache if !rel.ends_with(".json") => {
+                tree.insert_binary(&rel, bytes)?;
+            }
             FileKind::Collection | FileKind::Document | FileKind::Mechanical | FileKind::Cache => {
                 tree.insert_text(&rel, bytes)?;
             }
@@ -655,19 +668,26 @@ fn read_fileset(root: &Path) -> Result<(FileSet, Option<AssetMismatch>)> {
 fn scan_hashes(root: &Path) -> Result<(BTreeMap<String, String>, DiskIdentity)> {
     let entries = walk_files(root)?;
     let mut map = BTreeMap::new();
-    let mut listing = Vec::new();
     for (rel, full) in entries {
         let hex = hash_file(&full)?;
+        map.insert(rel, hex);
+    }
+    let identity = identity_from_hashes(&map);
+    Ok((map, identity))
+}
+
+fn identity_from_hashes(map: &BTreeMap<String, String>) -> DiskIdentity {
+    let mut listing = Vec::new();
+    for (rel, hex) in map {
         if !rel.starts_with("cache/") {
             listing.extend_from_slice(hex.as_bytes());
             listing.push(b' ');
             listing.extend_from_slice(rel.as_bytes());
             listing.push(b'\n');
         }
-        map.insert(rel, hex);
     }
     let digest = ContentHash(Sha256::digest(&listing).into());
-    Ok((map, DiskIdentity(digest)))
+    DiskIdentity(digest)
 }
 
 fn read_file_bounded(path: &Path, limit: u64, rel: &str) -> Result<Vec<u8>> {

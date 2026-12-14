@@ -40,9 +40,11 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// Metadata key inside `sparksmith-project.json`'s `metadata` map used to
+/// Extension key inside `sparksmith-project.json`'s `extensions` map used to
 /// persist a board's AISLER project ID across revisions (Rev 2, Rev 3, ...).
-pub const AISLER_PROJECT_ID_METADATA_KEY: &str = "io.sparksmith.fab.aisler_project_id";
+pub const AISLER_PROJECT_ID_EXTENSION_KEY: &str = "io.sparksmith.fab.aisler_project_id";
+/// Alias kept for callers referencing the previous constant name.
+pub const AISLER_PROJECT_ID_METADATA_KEY: &str = AISLER_PROJECT_ID_EXTENSION_KEY;
 
 const MIN_AISLER_PROJECT_ID_LEN: usize = 4;
 const MAX_AISLER_PROJECT_ID_LEN: usize = 32;
@@ -914,7 +916,7 @@ pub fn clear_aisler_project_id(metadata: &mut BTreeMap<String, Value>) -> Option
 }
 
 /// Read the saved AISLER `project_id` (if any) directly from a `.sparksmith`
-/// ZIP container or folder project's `sparksmith-project.json` `metadata` map.
+/// ZIP container or folder project's `sparksmith-project.json` `extensions` map.
 pub fn read_project_aisler_id(path: &Path) -> crate::Result<Option<String>> {
     crate::persistence::check_project_path(path)?;
     let manifest_bytes = if folder::is_folder(path) {
@@ -932,10 +934,10 @@ pub fn read_project_aisler_id(path: &Path) -> crate::Result<Option<String>> {
         buf
     };
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-    let Some(meta_obj) = manifest.get("metadata").and_then(Value::as_object) else {
+    let Some(ext_obj) = manifest.get("extensions").and_then(Value::as_object) else {
         return Ok(None);
     };
-    let map: BTreeMap<String, Value> = meta_obj
+    let map: BTreeMap<String, Value> = ext_obj
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -1378,6 +1380,7 @@ mod tests {
             width_nm: Nm::from_mm_f64_rounded(0.25)?,
             layer: CopperLayer::Top,
             locked: false,
+            arc: None,
             teardrop: Default::default(),
         });
         let err = build_verified_fab_zip(&project, FabProviderId::OshPark, "Broken")

@@ -15,9 +15,8 @@ use crate::library::import::{self, OtherRevision, PlaceSource, PromotePlan};
 use crate::library::{Definition, Library};
 use crate::updates::Change;
 use crate::{
-    ComponentRef, ContentHash, DefinitionId, DefinitionKind, DefinitionRef, Engine, Error,
-    LibraryCommand, LibraryId, Operation, Outcome, Query, QueryResult, Result, Revision,
-    SourceLineageId, format,
+    ComponentRef, DefinitionId, DefinitionKind, DefinitionRef, Engine, Error, LibraryCommand,
+    LibraryId, Operation, Outcome, Query, QueryResult, Result, Revision, SourceLineageId, format,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -192,7 +191,7 @@ fn generated(seed: u64) -> Result<Library> {
             let bytes: Vec<u8> = (0..1 + rng.below(64)).map(|_| rng.next() as u8).collect();
             let hash = bundle::asset_hash(&bytes);
             if let Some(reference) = part.definition.references.first_mut() {
-                reference.asset = Some(hash.to_string());
+                reference.asset = Some(hash);
             }
             if !library.assets.iter().any(|a| a.hash == hash) {
                 library.assets.push(PackedAsset {
@@ -788,7 +787,8 @@ fn packed_assets_travel_by_hash_and_unpacked_ones_are_reported() -> Result<()> {
         revision: part.revision,
     };
     let plan = plan_of(&library, root)?;
-    let hash = ContentHash::parse(part.definition.references[0].asset.as_deref().unwrap_or(""))
+    let hash = part.definition.references[0]
+        .asset
         .ok_or_else(|| Error::Invalid("hash".into()))?;
     assert!(plan.bundle.assets.iter().any(|a| a.hash == hash));
     let mut target = Library::default();
@@ -1634,7 +1634,7 @@ fn part_with_asset(library: &Library, index: usize, data: Vec<u8>) -> Result<Bun
         .references
         .first_mut()
         .ok_or_else(|| Error::NotFound("a reference".into()))?;
-    reference.asset = Some(asset.hash.to_string());
+    reference.asset = Some(asset.hash);
     record.assets = bundle::named_assets(&record.definition)?;
     let mut named = BTreeSet::new();
     for r in &plan.bundle.records {

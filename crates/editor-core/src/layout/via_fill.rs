@@ -138,8 +138,8 @@ pub fn given_for(
         .filter(concerned)
         .map(|v| GivenVia {
             fill: v.fill,
-            drill_nm: v.drill_nm.get(),
-            diameter_nm: v.diameter_nm.get(),
+            drill_nm: v.drill_nm,
+            diameter_nm: v.diameter_nm,
         })
         .collect();
     if unclear.is_none() && vias.is_empty() {

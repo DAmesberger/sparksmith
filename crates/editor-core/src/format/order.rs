@@ -10,6 +10,7 @@
 //! touched, so a shared section stays shared.
 use crate::library::Published;
 use crate::model::Project;
+use crate::model::dimension::ModelTrace;
 use crate::model::sheet::SheetUse;
 use std::ops::DerefMut;
 
@@ -32,6 +33,32 @@ pub fn sort(project: &mut Project) {
 pub(crate) fn by_path(uses: &mut impl DerefMut<Target = Vec<SheetUse>>) {
     if !uses.is_sorted_by(|a, b| a.path <= b.path) {
         uses.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+}
+
+/// Model traces sorted stably by their canonical `feature` JSON text (the
+/// exact sort key of `records::MODEL_TRACES`).
+pub(crate) fn model_traces(traces: &mut impl DerefMut<Target = Vec<ModelTrace>>) {
+    let key = |t: &ModelTrace| {
+        serde_json::to_value(&t.feature)
+            .ok()
+            .and_then(|mut v| {
+                strip_nulls(&mut v);
+                serde_json::to_string(&v).ok()
+            })
+            .unwrap_or_default()
+    };
+    by_key(traces, key);
+}
+
+fn strip_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            map.values_mut().for_each(strip_nulls);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nulls),
+        _ => {}
     }
 }
 

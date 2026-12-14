@@ -56,6 +56,9 @@ fn saved_project_reopens_offline_with_exact_revisions_and_drafts() -> Result<()>
 fn the_golden_project_opens_and_saves_byte_for_byte() -> Result<()> {
     let golden =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/demo.sparksmith");
+    if std::env::var_os("SPARKSMITH_BLESS").is_some() {
+        write_project(&golden, &Engine::demo()?.to_file())?;
+    }
     let file = read_project(&golden)?;
     assert_eq!(file.version, format::FILE_VERSION);
     Engine::from_file(file.clone())?;
@@ -531,7 +534,7 @@ fn with_tracks(count: usize) -> Result<format::EditorFile> {
 /// snapshot and reopens unchanged.
 #[test]
 fn a_project_that_opens_from_a_compact_file_saves_and_recovers() -> Result<()> {
-    let file = with_tracks(120_000)?;
+    let file = with_tracks(140_000)?;
     let indented = format::tree_document_len(&file, usize::MAX)?;
     assert!(indented > OLD_SAVE_CAP, "indented {indented}");
     let dir = tempfile::tempdir()?;
@@ -1168,5 +1171,181 @@ fn folder_reports_git_lfs_pointer_with_pull_guidance() -> Result<()> {
         .map(|e| e.to_string())
         .unwrap_or_default();
     assert!(err.contains("git lfs pull"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn zip_resave_preserves_assemblies_mechanical_and_cache_entries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("unified.sparksmith");
+    let file = Engine::demo()?.to_file();
+    let tree = format::encode_tree(&file)?;
+
+    // Build an initial ZIP containing board files plus assemblies/, mechanical/, and cache/.
+    let assembly_bytes = br#"{"format":"sparksmith/assembly","version":1}"#.to_vec();
+    let shell_bytes = vec![0x00, 0xFF, b'S', b'C', 0x89, 0xAB, 0xCD, 0xEF];
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+    let mut entries: Vec<(String, Vec<u8>, zip::CompressionMethod)> = tree
+        .iter()
+        .map(|(p, b)| {
+            (
+                p.to_owned(),
+                b.as_slice().to_vec(),
+                zip::CompressionMethod::Deflated,
+            )
+        })
+        .collect();
+    entries.push((
+        "assemblies/system.json".to_owned(),
+        assembly_bytes.clone(),
+        zip::CompressionMethod::Deflated,
+    ));
+    entries.push((
+        "mechanical/shell.sc".to_owned(),
+        shell_bytes.clone(),
+        zip::CompressionMethod::Stored,
+    ));
+    entries.push((
+        "cache/thumbnail.png".to_owned(),
+        png_bytes.clone(),
+        zip::CompressionMethod::Stored,
+    ));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let raw_entries: Vec<(&str, &[u8], zip::CompressionMethod)> = entries
+        .iter()
+        .map(|(p, b, m)| (p.as_str(), b.as_slice(), *m))
+        .collect();
+    container::tests::raw_zip(&path, &raw_entries)?;
+
+    let (opened, id) = open_project(&path)?;
+    assert_eq!(opened, file);
+
+    // Modify the board and re-save into the same ZIP.
+    let mut edited = file.clone();
+    edited.project.name = "Updated Unified Project".into();
+    let _id2 = save_project(&path, &edited, Some(id))?;
+    assert_eq!(read_project(&path)?, edited);
+
+    // Verify all three non-board entries survived unchanged.
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path)?)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    for (name, expected) in [
+        ("assemblies/system.json", assembly_bytes.as_slice()),
+        ("mechanical/shell.sc", shell_bytes.as_slice()),
+        ("cache/thumbnail.png", png_bytes.as_slice()),
+    ] {
+        let mut entry = archive
+            .by_name(name)
+            .map_err(|e| Error::Invalid(format!("missing {name}: {e}")))?;
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut got)?;
+        assert_eq!(got.as_slice(), expected, "preserved bytes for {name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn folder_second_save_with_assemblies_and_mechanical_has_no_false_conflict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder_path = dir.path().join("unified-folder.sparksmith");
+    let file = Engine::demo()?.to_file();
+    write_project_folder(&folder_path, &file)?;
+
+    std::fs::create_dir_all(folder_path.join("assemblies"))?;
+    std::fs::write(
+        folder_path.join("assemblies/system.json"),
+        b"{\"format\":\"sparksmith/assembly\",\"version\":1}\n",
+    )?;
+    std::fs::create_dir_all(folder_path.join("mechanical"))?;
+    std::fs::write(
+        folder_path.join("mechanical/shell.sc"),
+        [0x00, 0xFF, b'S', b'C', 0x01, 0x02],
+    )?;
+
+    let (_opened, id0) = open_project(&folder_path)?;
+
+    // First save returns a DiskIdentity that must include assemblies/ and mechanical/.
+    let mut first_edit = file.clone();
+    first_edit.project.name = "First Save".into();
+    let id1 = save_project(&folder_path, &first_edit, Some(id0))?;
+
+    // Second save using id1 must succeed with NO false Error::Conflict.
+    let mut second_edit = first_edit.clone();
+    second_edit.project.name = "Second Save".into();
+    let id2 = save_project(&folder_path, &second_edit, Some(id1))?;
+    assert_eq!(open_project(&folder_path)?.1, id2);
+    assert_eq!(read_project(&folder_path)?, second_edit);
+    assert!(folder_path.join("assemblies/system.json").is_file());
+    assert!(folder_path.join("mechanical/shell.sc").is_file());
+    Ok(())
+}
+
+#[test]
+fn mechanical_binary_cad_files_accepted_in_folder_and_zip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = Engine::demo()?.to_file();
+    let binary_payload: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x80, 0x81, 0xAA, 0xBB, 0xCC];
+    let cad_files = [
+        "mechanical/body.solidcraft",
+        "mechanical/shell.sc",
+        "mechanical/bracket.step",
+        "mechanical/preview.glb",
+    ];
+
+    // Folder form: non-UTF-8 binary CAD files open and survive re-save cleanly.
+    let folder_path = dir.path().join("mech-folder.sparksmith");
+    write_project_folder(&folder_path, &file)?;
+    std::fs::create_dir_all(folder_path.join("mechanical"))?;
+    for rel in &cad_files {
+        std::fs::write(folder_path.join(rel), &binary_payload)?;
+    }
+    let (opened_folder, fid) = open_project(&folder_path)?;
+    assert_eq!(opened_folder, file);
+    let mut edited = file.clone();
+    edited.project.name = "Mech Folder".into();
+    save_project(&folder_path, &edited, Some(fid))?;
+    for rel in &cad_files {
+        assert_eq!(std::fs::read(folder_path.join(rel))?, binary_payload);
+    }
+
+    // ZIP form: non-UTF-8 binary CAD files open and survive re-save cleanly.
+    let zip_path = dir.path().join("mech-zip.sparksmith");
+    let tree = format::encode_tree(&file)?;
+    let mut entries: Vec<(String, Vec<u8>, zip::CompressionMethod)> = tree
+        .iter()
+        .map(|(p, b)| {
+            (
+                p.to_owned(),
+                b.as_slice().to_vec(),
+                zip::CompressionMethod::Deflated,
+            )
+        })
+        .collect();
+    for rel in &cad_files {
+        entries.push((
+            (*rel).to_owned(),
+            binary_payload.clone(),
+            zip::CompressionMethod::Stored,
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let raw_entries: Vec<(&str, &[u8], zip::CompressionMethod)> = entries
+        .iter()
+        .map(|(p, b, m)| (p.as_str(), b.as_slice(), *m))
+        .collect();
+    container::tests::raw_zip(&zip_path, &raw_entries)?;
+    let (opened_zip, zid) = open_project(&zip_path)?;
+    assert_eq!(opened_zip, file);
+    save_project(&zip_path, &edited, Some(zid))?;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path)?)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    for rel in &cad_files {
+        let mut entry = archive
+            .by_name(rel)
+            .map_err(|e| Error::Invalid(format!("missing {rel}: {e}")))?;
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut got)?;
+        assert_eq!(got, binary_payload, "zip binary CAD file {rel}");
+    }
     Ok(())
 }

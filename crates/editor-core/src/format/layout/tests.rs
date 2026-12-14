@@ -6,8 +6,8 @@ use crate::format::FILE_VERSION;
 use crate::format::records::{self, COLLECTIONS, DOCUMENTS};
 use crate::model::production::Waiver;
 use crate::model::{
-    Block, ComponentInstance, Fill, Junction, Keepout, Label, Net, PartDimension, Placement,
-    ProjectProperties, SheetDrawing, SheetSymbol, SymbolOccurrence, Track, Via, Wire,
+    Block, ComponentInstance, Fill, Junction, Keepout, Label, Net, Placement, ProjectProperties,
+    SheetDrawing, SheetSymbol, SymbolOccurrence, Track, Via, Wire,
 };
 use crate::{Engine, Project};
 use serde_json::json;
@@ -98,11 +98,6 @@ fn the_showcase_board_round_trips_collection_by_collection() -> Fallible {
     round_trip(&records::VIAS, &no_header(), &project.vias[..])?;
     round_trip(&records::KEEPOUTS, &no_header(), &project.keepouts[..])?;
     round_trip(&records::BLOCKS, &no_header(), &project.blocks[..])?;
-    round_trip(
-        &records::DIMENSIONS,
-        &no_header(),
-        &project.part_dimensions[..],
-    )?;
     let fills: Vec<Fill> = project
         .fills
         .iter()
@@ -224,7 +219,7 @@ fn tracks_are_written_id_first_and_sorted_by_net() -> Fallible {
             "start": {"x_nm": x_nm, "y_nm": 7_355_000},
             "end": {"x_nm": x_nm, "y_nm": 8_600_000},
             "width_nm": 300_000,
-            "layer": "Top",
+            "layer": "top",
             "locked": false
         }))?)
     };
@@ -238,9 +233,9 @@ fn tracks_are_written_id_first_and_sorted_by_net() -> Fallible {
         String::from_utf8(bytes).map_err(|e| e.to_string())?,
         format!(
             "{{\"format\":\"sparksmith/tracks\",\"version\":{FILE_VERSION}}}\n\
-             {{\"id\":394,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":19750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":19750000,\"y_nm\":8600000}},\"locked\":false}}\n\
-             {{\"id\":396,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":20750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":20750000,\"y_nm\":8600000}},\"locked\":false}}\n\
-             {{\"id\":12,\"net\":9,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":1000000,\"y_nm\":8600000}},\"locked\":false}}\n"
+             {{\"id\":394,\"net\":6,\"layer\":\"top\",\"width_nm\":300000,\"start\":{{\"x_nm\":19750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":19750000,\"y_nm\":8600000}}}}\n\
+             {{\"id\":396,\"net\":6,\"layer\":\"top\",\"width_nm\":300000,\"start\":{{\"x_nm\":20750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":20750000,\"y_nm\":8600000}}}}\n\
+             {{\"id\":12,\"net\":9,\"layer\":\"top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":1000000,\"y_nm\":8600000}}}}\n"
         )
     );
     Ok(())
@@ -256,7 +251,7 @@ fn the_declared_orders_are_pinned() {
             &records::TRACKS,
             None,
             &[
-                "id", "net", "layer", "width_nm", "start", "end", "teardrop", "locked",
+                "id", "net", "layer", "width_nm", "start", "end", "arc", "teardrop", "locked",
             ],
         ),
         (
@@ -337,14 +332,13 @@ fn the_declared_orders_are_pinned() {
             ("fills", &["id"]),
             ("keepouts", &["id"]),
             ("blocks", &["id"]),
-            ("dimensions", &["id"]),
             ("waivers", &["key"]),
             ("occurrence_parts", &["id"]),
             ("sheet_uses", &["path"]),
             ("sheet_locals", &["id"]),
             ("harnesses", &["name"]),
             ("board_texts", &["id"]),
-            ("model_traces", &["index"]),
+            ("model_traces", &["feature"]),
             ("interface", &["slot"]),
             ("assembly_links", &["id"]),
             ("origins", &["local", "origin"]),
@@ -407,7 +401,6 @@ fn declarations_cover_every_stored_field() -> Fallible {
     check::<Fill>(&records::FILLS, None, &[])?;
     check::<Keepout>(&records::KEEPOUTS, None, &[])?;
     check::<Block>(&records::BLOCKS, None, &[])?;
-    check::<PartDimension>(&records::DIMENSIONS, None, &[])?;
     check::<Waiver>(&records::WAIVERS, None, &[])?;
     check::<SymbolOccurrence>(&records::SHEET, Some("occurrence"), &["sheet"])?;
     check::<Wire>(&records::SHEET, Some("wire"), &["sheet"])?;
@@ -447,8 +440,8 @@ fn declarations_cover_every_stored_field() -> Fallible {
 fn track_file() -> Result<Vec<u8>> {
     Ok(format!(
         "{{\"format\":\"sparksmith/tracks\",\"version\":{FILE_VERSION}}}\n\
-         {{\"id\":4,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":0,\"y_nm\":0}},\"end\":{{\"x_nm\":1000000,\"y_nm\":0}},\"locked\":false}}\n\
-         {{\"id\":5,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":0}},\"end\":{{\"x_nm\":2000000,\"y_nm\":0}},\"locked\":false}}\n"
+         {{\"id\":4,\"net\":6,\"layer\":\"top\",\"width_nm\":300000,\"start\":{{\"x_nm\":0,\"y_nm\":0}},\"end\":{{\"x_nm\":1000000,\"y_nm\":0}},\"locked\":true}}\n\
+         {{\"id\":5,\"net\":6,\"layer\":\"top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":0}},\"end\":{{\"x_nm\":2000000,\"y_nm\":0}},\"locked\":true}}\n"
     )
     .into_bytes())
 }
@@ -477,13 +470,13 @@ fn malformed_lines_are_refused_with_their_number() -> Fallible {
     assert_eq!(refusal(&track_file()?), "accepted");
     let cases: &[(&str, &str, &str)] = &[
         (
-            "\"locked\":false}\n{\"id\":5",
-            "\"locked\":false}\r\n{\"id\":5",
+            "\"locked\":true}\n{\"id\":5",
+            "\"locked\":true}\r\n{\"id\":5",
             "line 2: has a CR",
         ),
         (
-            "\"locked\":false}\n{\"id\":5",
-            "\"locked\":false}\n\n{\"id\":5",
+            "\"locked\":true}\n{\"id\":5",
+            "\"locked\":true}\n\n{\"id\":5",
             "line 3: is empty",
         ),
         ("{\"id\":5,", "{\"id\":5,,", "line 3: not valid JSON"),
@@ -493,8 +486,8 @@ fn malformed_lines_are_refused_with_their_number() -> Fallible {
             "line 3: the field \"id\" comes after \"net\"",
         ),
         (
-            "\"locked\":false}\n{\"id\":5",
-            "\"locked\":false,\"colour\":1}\n{\"id\":5",
+            "\"locked\":true}\n{\"id\":5",
+            "\"locked\":true,\"colour\":1}\n{\"id\":5",
             "line 2: unknown field \"colour\"",
         ),
         (
@@ -610,8 +603,8 @@ fn values_follow_the_value_rules() -> Fallible {
         )
     );
     // Two records with one id are refused, even on different nets.
-    let a = json!({"id": 1, "net": 1, "layer": "Top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}, "locked": false});
-    let b = json!({"id": 1, "net": 2, "layer": "Top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}, "locked": false});
+    let a = json!({"id": 1, "net": 1, "layer": "top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}});
+    let b = json!({"id": 1, "net": 2, "layer": "top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}});
     let refused = write_collection(&records::TRACKS, FILE_VERSION, &no_header(), &[a, b]);
     assert!(refused.is_err_and(|e| e.to_string().contains("two records have id 1")));
     Ok(())
@@ -625,13 +618,14 @@ fn documents_are_laid_out_one_member_per_line() -> Fallible {
         date: String::new(),
         author: "A. Person".into(),
         company: String::new(),
+        custom: Default::default(),
     };
     let bytes = write_document(&records::PROPERTIES, FILE_VERSION, &properties)?;
     let text = String::from_utf8(bytes.clone())?;
     assert_eq!(
         text,
         format!(
-            "{{\n  \"format\":\"sparksmith/properties\",\n  \"version\":{FILE_VERSION},\n  \"title\":\"Dev board\",\n  \"revision\":\"B\",\n  \"date\":\"\",\n  \"author\":\"A. Person\",\n  \"company\":\"\"\n}}\n"
+            "{{\n  \"format\":\"sparksmith/properties\",\n  \"version\":{FILE_VERSION},\n  \"title\":\"Dev board\",\n  \"revision\":\"B\",\n  \"author\":\"A. Person\"\n}}\n"
         )
     );
     let read: ProjectProperties = read_document(
@@ -664,6 +658,8 @@ fn documents_are_laid_out_one_member_per_line() -> Fallible {
 fn malformed_documents_are_refused_with_their_line() -> Fallible {
     let properties = ProjectProperties {
         title: "T".into(),
+        revision: "A".into(),
+        company: "Acme".into(),
         ..Default::default()
     };
     let bytes = write_document(&records::PROPERTIES, FILE_VERSION, &properties)?;
@@ -679,8 +675,8 @@ fn malformed_documents_are_refused_with_their_line() -> Fallible {
     };
     assert_eq!(refusal(&text), "accepted");
     let swapped = text.replace(
-        "  \"title\":\"T\",\n  \"revision\":\"\",",
-        "  \"revision\":\"\",\n  \"title\":\"T\",",
+        "  \"title\":\"T\",\n  \"revision\":\"A\",",
+        "  \"revision\":\"A\",\n  \"title\":\"T\",",
     );
     assert!(
         refusal(&swapped).contains("properties.json, line 4: is not in the form"),
@@ -688,11 +684,11 @@ fn malformed_documents_are_refused_with_their_line() -> Fallible {
         refusal(&swapped)
     );
     let unknown = text.replace(
-        "  \"company\":\"\"\n",
-        "  \"company\":\"\",\n  \"colour\":\"red\"\n",
+        "  \"company\":\"Acme\"\n",
+        "  \"company\":\"Acme\",\n  \"colour\":\"red\"\n",
     );
     assert!(
-        refusal(&unknown).contains("line 9: unknown member \"colour\""),
+        refusal(&unknown).contains("line 7: unknown member \"colour\""),
         "{}",
         refusal(&unknown)
     );
@@ -718,7 +714,7 @@ fn generated_tracks_round_trip_in_any_order() -> Fallible {
     let mut tracks = Vec::new();
     for id in 1..=500_u64 {
         let x_nm = (next(100_000) * 1_000) as i64;
-        let layer = if next(2) == 0 { "Top" } else { "Bottom" };
+        let layer = if next(2) == 0 { "top" } else { "bottom" };
         tracks.push(serde_json::from_value::<Track>(json!({
             "id": id * 7,
             "net": next(12) + 1,

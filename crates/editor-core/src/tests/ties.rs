@@ -321,6 +321,7 @@ fn kelvin_contact_allows_the_land_and_reports_a_track_at_the_same_land() -> Resu
         start: pt([land.position[0], land.position[1] - 2.]),
         end: pt(land.position),
         width_nm: nm(0.1),
+        arc: None,
         teardrop: None,
         locked: false,
     };
@@ -343,6 +344,7 @@ fn kelvin_contact_allows_the_land_and_reports_a_track_at_the_same_land() -> Resu
         start: pt(land.position),
         end: pt([land.position[0], land.position[1] + 2.]),
         width_nm: nm(0.1),
+        arc: None,
         teardrop: None,
         locked: false,
     };

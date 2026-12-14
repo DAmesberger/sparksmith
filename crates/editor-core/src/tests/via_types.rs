@@ -323,7 +323,7 @@ fn a_not_stated_waiver_is_for_its_profile_and_its_vias() -> Fallible<()> {
     let given = given.ok_or("what it was given for")?;
     assert_eq!(given.profile, "test-filling");
     assert_eq!(given.vias.len(), 1);
-    assert!(given.vias.iter().all(|v| v.drill_nm == 300_000));
+    assert!(given.vias.iter().all(|v| v.drill_nm.get() == 300_000));
     assert!(waivers.iter().all(|w| w.accepted.is_empty()));
 
     let lapsed = |profile: RuleProfile, vias: &[(f64, ViaFill)]| -> Fallible<Option<String>> {

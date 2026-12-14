@@ -8235,6 +8235,7 @@ mod tests {
             end: crate::units::PointNm::from_mm_f64_rounded([0.8, 22.0])?,
             width_nm: crate::units::Nm::from_mm_f64_rounded(0.25)?,
             layer: CopperLayer::Bottom,
+            arc: None,
             teardrop: None,
             locked: false,
         });

@@ -8,7 +8,7 @@
 //! geometry, overhanging component bodies, keepouts and fabricator limits.
 use crate::diagnostics::{Error, Result};
 use crate::model::Layer;
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -156,15 +156,22 @@ pub struct PanelSlot {
     pub board_id: Option<String>,
     /// Lower-left corner of the slot's unit bounding box in panel coordinates.
     pub origin: PointNm,
-    /// Counter-clockwise rotation in whole degrees: `0`, `90`, `180`, or `270`.
+    /// Counter-clockwise rotation in millidegrees: `0`, `90_000`, `180_000`, or `270_000`.
     #[serde(default)]
-    pub rotation_deg: u16,
+    pub rotation_mdeg: Angle,
     /// Optional sub-array repetition (`cols × rows`) starting at `origin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array: Option<SlotArray>,
     /// Optional human-readable slot label (e.g. `"A1"`, `"B1_1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+impl PanelSlot {
+    /// Counter-clockwise rotation in whole degrees (`0`, `90`, `180`, `270`).
+    pub const fn rotation_deg(&self) -> u16 {
+        (self.rotation_mdeg.millidegrees() / 1_000) as u16
+    }
 }
 
 /// Mouse-bite perforation parameters used by [`DepanelMethod::MouseBite`] and
@@ -447,10 +454,13 @@ impl PanelSpec {
             }
             PanelLayout::Mixed { slots } => {
                 for slot in slots {
-                    if !matches!(slot.rotation_deg, 0 | 90 | 180 | 270) {
+                    if !matches!(
+                        slot.rotation_mdeg.millidegrees(),
+                        0 | 90_000 | 180_000 | 270_000
+                    ) {
                         return Err(Error::Invalid(format!(
                             "fabrication.panel_bounds: slot rotation {}° must be 0, 90, 180 or 270",
-                            slot.rotation_deg
+                            slot.rotation_mdeg.to_degrees_f64()
                         )));
                     }
                     if let Some(board_id) = &slot.board_id {

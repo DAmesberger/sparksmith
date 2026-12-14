@@ -172,7 +172,7 @@ fn footprint_and_pad_zone_overrides_become_fill_overrides() -> Fallible<()> {
         placement.fill_override,
         PadFillOverride {
             connection: Some(PadConnection::None),
-            spoke_width: sparksmith_core::units::Nm::try_new(300_000),
+            spoke_width_nm: sparksmith_core::units::Nm::try_new(300_000),
             ..Default::default()
         }
     );
@@ -180,13 +180,13 @@ fn footprint_and_pad_zone_overrides_become_fill_overrides() -> Fallible<()> {
     let pad = placement.pad_fill_overrides[0];
     assert_eq!(pad.settings.connection, Some(PadConnection::Thermal));
     assert_eq!(
-        pad.settings.spoke_angle.map(|a| a.to_degrees_f64()),
+        pad.settings.spoke_angle_mdeg.map(|a| a.to_degrees_f64()),
         Some(45.0)
     );
     assert_eq!(pad.settings.clearance_mm(), Some(0.4));
     // Pad 2 keeps the footprint's spoke width.
     assert_eq!(
-        placement.fill_override_of(pad.pad).spoke_width,
+        placement.fill_override_of(pad.pad).spoke_width_nm,
         sparksmith_core::units::Nm::try_new(300_000)
     );
     assert_eq!(imported.report.count(Case::PadZoneOverrides), 1);
@@ -220,7 +220,7 @@ fn a_round_pad_without_its_own_spoke_angle_gets_spokes_at_45_degrees() -> Fallib
     let angles: Vec<_> = sparksmith_core::layout::placed_pads(project)
         .into_iter()
         .filter(|p| p.instance == r1.id)
-        .map(|p| p.fill_override.spoke_angle.map(|a| a.to_degrees_f64()))
+        .map(|p| p.fill_override.spoke_angle_mdeg.map(|a| a.to_degrees_f64()))
         .collect();
     assert_eq!(angles, [Some(45.0), Some(0.0), None]);
     // Only the pad that states a zone override counts as one.

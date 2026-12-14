@@ -235,8 +235,8 @@ pub struct AssemblyBinding {
     pub board_param: ParamName,
     /// The linked design's parameter, by its name there.
     pub assembly_param: String,
-    /// The snapshot: its value when last read.
-    pub value: Nm,
+    /// The snapshot: its value when last read, in integer nanometres.
+    pub value_nm: Nm,
 }
 
 /// A linked design feature that uses one of the board's published datums

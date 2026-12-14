@@ -6,7 +6,7 @@ pub use crate::geometry::Point;
 use crate::ids::{ComponentRef, DefinitionId, Endpoint, Id, PartRef, SheetId, TerminalId, UnitId};
 use crate::library::{Drafts, Library, Rotation};
 use crate::shared::Shared;
-use crate::units::{Angle, Nm, PointNm};
+use crate::units::{Angle, ArcNm, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -487,6 +487,7 @@ pub struct Net {
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
+#[serde(rename_all = "snake_case")]
 pub enum Layer {
     Top,
     Bottom,
@@ -499,6 +500,7 @@ pub struct Placement {
     pub position: PointNm,
     pub rotation_mdeg: Angle,
     pub layer: Layer,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
     /// How fills join this part's pads, over each fill's settings
     /// (`fill.set_pad_override`).
@@ -553,8 +555,13 @@ pub struct Track {
     pub end: PointNm,
     pub width_nm: Nm,
     pub layer: CopperLayer,
+    /// Optional circular arc between `start` and `end` (curved-track hook;
+    /// `None` is a straight copper segment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<ArcNm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teardrop: Option<TrackTeardrop>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
 }
 
@@ -758,8 +765,11 @@ impl LocalIdLease {
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub name: String,
-    /// Object and definition-lineage identities share this allocator.
+    /// Board-local object identity allocator.
     pub next_id: Id,
+    /// Shared project-level definition-lineage allocator (`library/` and `drafts/`).
+    #[serde(default = "first_definition_id")]
+    pub next_definition_id: Id,
     /// Every published revision this project can reference.
     pub library: Library,
     pub instances: Shared<Vec<ComponentInstance>>,
@@ -901,6 +911,10 @@ pub(crate) fn first_assembly_link_id() -> u32 {
     1
 }
 
+pub(crate) fn first_definition_id() -> Id {
+    1
+}
+
 /// The name of a new project, and the stem of the file name proposed for
 /// a project without one.
 pub const UNTITLED: &str = "Untitled";
@@ -967,6 +981,7 @@ impl Project {
         Self {
             name: UNTITLED.into(),
             next_id: 1,
+            next_definition_id: 1,
             library: Library::default(),
             instances: Shared::default(),
             occurrences: Shared::default(),
@@ -1048,6 +1063,15 @@ impl Project {
             .checked_add(1)
             .ok_or_else(|| crate::Error::Limit("object identity space exhausted".into()))?;
         Ok(id)
+    }
+
+    /// Allocate a fresh shared project-level definition lineage ID (`library/` + `drafts/`).
+    pub fn allocate_definition(&mut self) -> crate::Result<DefinitionId> {
+        let id = self.next_definition_id;
+        self.next_definition_id = id
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::Limit("definition identity space exhausted".into()))?;
+        Ok(DefinitionId(id))
     }
     pub fn allocate_net(&mut self) -> crate::Result<Id> {
         if let Some(lease) = &mut self.id_lease.0 {

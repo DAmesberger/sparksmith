@@ -10,7 +10,8 @@
 //! holds only the build logic and the input bounds.
 use super::Layer;
 use crate::diagnostics::{Error, Result};
-use crate::units::{Nm, PointNm};
+pub use crate::rules::CopperLayer;
+use crate::units::{Nm, PointNm, SignedAngle};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,30 +42,6 @@ pub const MASK_UM_RANGE: std::ops::RangeInclusive<f64> = 5.0..=100.0;
 pub const MASK_NM_RANGE: std::ops::RangeInclusive<i64> = 5_000..=100_000;
 /// Dielectric loss tangent (Df) values [`Dielectric::df`] accepts.
 pub const DF_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
-
-/// A named copper layer of the board, top to bottom. Its identity is its
-/// name: `Inner(1)` is the first inner layer below the top, whatever the
-/// stackup's count. Serialised as `"Top"`, `{"Inner": n}` and `"Bottom"`,
-/// so outer layers read as the board sides they are.
-#[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
-)]
-pub enum CopperLayer {
-    Top,
-    /// Inner layer `n`, counted from 1 below the top.
-    Inner(u8),
-    Bottom,
-}
-
-impl From<CopperLayer> for crate::rules::ClassLayer {
-    fn from(layer: CopperLayer) -> Self {
-        match layer {
-            CopperLayer::Top => Self::Top,
-            CopperLayer::Inner(n) => Self::Inner(n),
-            CopperLayer::Bottom => Self::Bottom,
-        }
-    }
-}
 
 impl CopperLayer {
     /// The board side of an outer layer; `None` for an inner layer.
@@ -374,7 +351,7 @@ pub struct BendLine {
     pub end: PointNm,
     pub width_nm: Nm,
     pub radius_nm: Nm,
-    pub angle_mdeg: i32,
+    pub angle_mdeg: SignedAngle,
     pub k_factor_permille: u16,
 }
 

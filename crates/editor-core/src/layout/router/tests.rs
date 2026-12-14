@@ -1021,7 +1021,7 @@ fn a_limit_below_one_or_malformed_is_refused() -> Fallible {
     )?)?;
     // The wire form: the field is optional, and typed.
     let wire = serde_json::json!({
-        "net": A, "width": WIDTH, "layer": "Top", "head": [25.0, 22.0], "to": [35.0, 22.0],
+        "net": A, "width": WIDTH, "layer": "top", "head": [25.0, 22.0], "to": [35.0, 22.0],
     });
     let parsed: RouteStepRequest = serde_json::from_value(wire.clone())?;
     assert_eq!(parsed.max_detour, None);

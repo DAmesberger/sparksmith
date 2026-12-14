@@ -896,7 +896,7 @@ pub(super) fn import_bundle(
     library::bundle::validate_bundle(bundle)?;
     let mut project = (*document.project).clone();
     let mut library = std::mem::take(&mut project.library);
-    let mut allocate = || project.allocate().map(DefinitionId);
+    let mut allocate = || project.allocate_definition();
     let report = import::import(&mut library, bundle, &mut allocate);
     project.library = library;
     let report = report?;
@@ -1005,7 +1005,7 @@ fn draft_part_id(
     }));
     library::check_bounds(&meta, &definition)?;
     let project = Arc::make_mut(&mut document.project);
-    let id = DefinitionId(project.allocate()?);
+    let id = project.allocate_definition()?;
     let drafts = Arc::make_mut(&mut document.drafts);
     drafts::create(drafts, &project.library, id, None, meta, definition)?;
     Ok(id)
@@ -1135,7 +1135,7 @@ pub(crate) fn apply_library(
         LibraryCommand::NewDraft { meta, definition } => {
             library::check_bounds(&meta, &definition)?;
             let project = Arc::make_mut(&mut document.project);
-            let id = DefinitionId(project.allocate()?);
+            let id = project.allocate_definition()?;
             let drafts = Arc::make_mut(&mut document.drafts);
             drafts::create(drafts, &project.library, id, None, meta, definition)?;
             Ok(Outcome::DraftCreated { id })
@@ -1395,7 +1395,7 @@ pub(crate) fn apply_library(
                         import::check_other_revision(&project.library, &bundle)?;
                     }
                     let mut library = std::mem::take(&mut project.library);
-                    let mut allocate = || project.allocate().map(DefinitionId);
+                    let mut allocate = || project.allocate_definition();
                     let report = import::import(&mut library, &bundle, &mut allocate);
                     project.library = library;
                     let report = report?;
@@ -1440,7 +1440,7 @@ pub(crate) fn apply_library(
             let project = Arc::make_mut(&mut document.project);
             let drafts = Arc::make_mut(&mut document.drafts);
             let library = std::mem::take(&mut project.library);
-            let mut allocate = || project.allocate().map(DefinitionId);
+            let mut allocate = || project.allocate_definition();
             let lineages = import::duplicate(&library, drafts, component, &name, &mut allocate);
             project.library = library;
             Ok(Outcome::Duplicated {

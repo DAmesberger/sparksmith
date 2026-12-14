@@ -80,7 +80,7 @@ pub use publish::{
 pub use symbol::{SymbolDefinition, Unit};
 
 use crate::diagnostics::{Error, Result};
-use crate::fields::{FieldDefinition, QuantityKind};
+pub use crate::fields::{FieldDefinition, QuantityKind};
 use crate::ids::{
     BindingRef, ComponentRef, DefinitionId, DefinitionKind, DefinitionRef, FieldRef, FootprintRef,
     ModelRef, PackageRef, PackageRowRef, PartRef, QuantityKindRef, Revision, SymbolRef,

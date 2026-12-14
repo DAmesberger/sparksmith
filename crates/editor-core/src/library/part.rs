@@ -9,7 +9,7 @@ use super::{ComponentDefinition, Library, printable};
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Finding, ObjectRef};
 use crate::fields::{self, MAX_RATED_SPECS, RatedSpec};
-use crate::ids::{BindingRef, ComponentRef, DefinitionId, MAX_LABEL};
+use crate::ids::{BindingRef, ComponentRef, ContentHash, DefinitionId, MAX_LABEL};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -86,8 +86,9 @@ pub struct Reference {
     pub url: Option<String>,
     /// The document's own revision label, as printed on it.
     pub document_revision: Option<String>,
-    /// SHA-256 of an attached copy, lower-case hex (asset store: D7).
-    pub asset: Option<String>,
+    /// SHA-256 of an attached copy (asset store: D7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<ContentHash>,
     /// Licence of the document, as text (SPDX where one applies).
     pub licence: Option<String>,
     pub provenance: Provenance,
@@ -153,7 +154,6 @@ impl PartDefinition {
                 r.title.len() <= MAX_LABEL
                     && text_ok(&r.url, MAX_URL)
                     && text_ok(&r.document_revision, MAX_LABEL)
-                    && text_ok(&r.asset, 64)
                     && text_ok(&r.licence, MAX_LABEL)
                     && r.provenance.within_bounds()
             })
@@ -347,9 +347,7 @@ impl PartDefinition {
                     local(reference.id),
                 ));
             }
-            if !reference.asset.as_deref().is_none_or(sha256_hex)
-                || !reference.provenance.well_formed()
-            {
+            if !reference.provenance.well_formed() {
                 out.push(issue(
                     FindingCode::PartHash,
                     format!(
@@ -422,11 +420,6 @@ fn link(url: &str) -> bool {
         && url.len() > 8
         && url.len() <= MAX_URL
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// A SHA-256 digest as 64 lower-case hex digits.
-fn sha256_hex(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Provenance {

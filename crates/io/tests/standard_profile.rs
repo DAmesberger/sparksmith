@@ -154,12 +154,12 @@ fn routing_and_filling_work_at_once() -> Fallible {
         serde_json::json!({"editor": "Layout", "operation": {
             "command": "layout.route", "params": {"request": {
                 "net": net, "start": [20.0, 30.0], "end": [30.0, 30.0], "width": 0.25,
-                "layer": "Top"}}}}),
+                "layer": "top"}}}}),
         serde_json::json!({"editor": "Layout", "operation": {
             "command": "layout.add_via", "params": {"via": via}}}),
         serde_json::json!({"editor": "Fill", "operation": {
             "command": "fill.add", "params": {"fill": {
-                "net": net, "layer": "Bottom", "region": "board"}}}}),
+                "net": net, "layer": "bottom", "region": "board"}}}}),
     ] {
         engine.apply(engine.revision(), serde_json::from_value(operation)?)?;
     }

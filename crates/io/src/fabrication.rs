@@ -1171,6 +1171,7 @@ mod tests {
                 end: PointNm::from_mm_f64_rounded(end)?,
                 width_nm: Nm::from_mm_f64_rounded(0.4)?,
                 layer: CopperLayer::Top,
+                arc: None,
                 locked: false,
                 teardrop: Default::default(),
             });
