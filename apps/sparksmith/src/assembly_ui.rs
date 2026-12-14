@@ -1105,7 +1105,7 @@ mod tests {
             AssemblyTab::BomPanel,
         ] {
             state.tab = tab;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 assembly_window_ui(ui.ctx(), &mut state);
             });
         }

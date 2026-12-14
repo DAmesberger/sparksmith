@@ -407,10 +407,9 @@ mod tests {
         assert_eq!(export.resolution, StudioResolution::Uhd4k);
         assert_eq!(export.samples, StudioSamples::Standard16);
 
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ctx| {
             let _ = export.show(ctx);
         });
-        out.textures_delta.clear();
         assert!(export.showing());
 
         let opts = export.options();
