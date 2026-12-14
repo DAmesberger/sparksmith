@@ -28,8 +28,8 @@ fn board(
         .iter_mut()
         .find(|p| p.instance == r1)
         .ok_or_else(|| Error::NotFound("R1 placement".into()))?;
-    placement.position = position;
-    placement.rotation_deg = rotation_deg;
+    placement.position = pt(position);
+    placement.rotation_mdeg = mdeg(rotation_deg);
     placement.layer = layer;
     Ok((project, r1))
 }
@@ -80,13 +80,14 @@ fn custom_outline_arcs_flatten_on_their_circle_and_bulge_the_right_way() -> Resu
     // A half disc: up the y-axis, then a counter-clockwise half circle
     // through (-1, 0) back to the start.
     let outline = Outline {
-        start: [0.0, -1.0],
+        start: pt([0.0, -1.0]),
         segments: vec![
-            Segment::Line { to: [0.0, 1.0] },
-            Segment::Arc {
-                to: [0.0, -1.0],
-                bulge: 1.0,
-            },
+            Segment::Line { to: pt([0.0, 1.0]) },
+            Segment::Arc(crate::units::ArcNm {
+                end: pt([0.0, -1.0]),
+                centre: pt([0.0, 0.0]),
+                direction: crate::units::ArcDirection::CounterClockwise,
+            }),
         ],
     };
     let shape = pad_outline(PadShape::Custom { outline });
@@ -107,13 +108,14 @@ fn custom_outline_arcs_flatten_on_their_circle_and_bulge_the_right_way() -> Resu
     // A clockwise bulge puts the arc on the other side.
     let cw = pad_outline(PadShape::Custom {
         outline: Outline {
-            start: [0.0, -1.0],
+            start: pt([0.0, -1.0]),
             segments: vec![
-                Segment::Line { to: [0.0, 1.0] },
-                Segment::Arc {
-                    to: [0.0, -1.0],
-                    bulge: -1.0,
-                },
+                Segment::Line { to: pt([0.0, 1.0]) },
+                Segment::Arc(crate::units::ArcNm {
+                    end: pt([0.0, -1.0]),
+                    centre: pt([0.0, 0.0]),
+                    direction: crate::units::ArcDirection::Clockwise,
+                }),
             ],
         },
     });

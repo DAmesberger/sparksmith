@@ -12,6 +12,7 @@ use crate::layout::router::reroute::Rerouted;
 use crate::model::fill::FilledRegion;
 use crate::model::{Layer, Project};
 use crate::rules::{CopperObject, RuleKey, RuleOverride, RuleValue};
+use crate::tests::support::{nm, pt};
 use crate::{Engine, format};
 use std::collections::BTreeSet;
 
@@ -204,7 +205,7 @@ fn loose_fill(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
         for key in keys {
             p.rules.overrides.push(RuleOverride {
                 key,
-                value: RuleValue::Length(0.12),
+                value: RuleValue::Length(nm(0.12)),
             });
         }
     });
@@ -235,7 +236,9 @@ fn patch_lost(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
 fn floating_kept(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     patched(seen, |regions| {
         regions.push(FilledRegion {
-            outer: vec![[25.0, 4.0], [27.0, 4.0], [27.0, 6.0], [25.0, 6.0]],
+            outer: [[25.0, 4.0], [27.0, 4.0], [27.0, 6.0], [25.0, 6.0]]
+                .map(pt)
+                .to_vec(),
             holes: Vec::new(),
         });
     })
@@ -275,7 +278,7 @@ fn via_not_drilled(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
 }
 
 fn via_not_drawn(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
-    let via = seen.made.vias.first().ok_or("a via")?.position;
+    let via = seen.made.vias.first().ok_or("a via")?.position_mm();
     let start = format!(
         "X{}Y{}D03",
         (via[0] * 1e6).round() as i64,
@@ -314,7 +317,7 @@ fn via_lost_unsaid(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
 fn old_fill(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     let moved = after(&seen.project, |p| {
         if let Some(t) = p.tracks.last_mut() {
-            t.end[0] += 3.0;
+            t.end.x_nm = nm(t.end.x_nm.to_mm_f64() + 3.0);
         }
     });
     let old = passed_off(&seen.project, &moved)?;
@@ -355,7 +358,7 @@ fn old_issues(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
 fn shorted(seen: &Seen) -> Project {
     after(&seen.project, |p| {
         if let Some(t) = p.tracks.last_mut() {
-            t.end = [19.0, 13.0];
+            t.end = pt([19.0, 13.0]);
         }
     })
 }
@@ -382,12 +385,12 @@ fn close_unsaid(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
             return;
         };
         if let Some(t) = p.tracks.last_mut() {
-            t.start = [via.position[0] - 8.0, 13.0 + 0.1];
-            t.end = [
-                via.position[0] - via.diameter / 2.0 - t.width / 2.0 - 0.1,
+            let pos = via.position_mm();
+            t.start = pt([pos[0] - 8.0, 13.0]);
+            t.end = pt([
+                pos[0] - via.diameter_mm() / 2.0 - t.width_mm() / 2.0 - 0.1,
                 13.0,
-            ];
-            t.start[1] = t.end[1];
+            ]);
         }
     });
     let mut near = Seen::board(&near)?;
@@ -430,7 +433,7 @@ fn open_board(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
 fn overhang_halved(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     let off = after(&seen.project, |p| {
         if let Some(t) = p.tracks.last_mut() {
-            t.end = [t.start[0], super::plan::BOARD[1] + 3.0];
+            t.end = pt([t.start_mm()[0], super::plan::BOARD[1] + 3.0]);
         }
     });
     let mut off = Seen::board(&off)?;
@@ -467,7 +470,7 @@ fn bridge_not_drawn(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
 fn lossy_file(engine: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     let mut file = engine.to_file();
     file.project.tracks.remove(0);
-    invariants::reopened(seen, engine, &format::encode(&file)?)
+    invariants::reopened(seen, engine, &format::encode_tree(&file)?)
 }
 
 fn edited(engine: &Engine) -> Fallible<(Engine, Engine)> {
@@ -659,7 +662,7 @@ fn locked_part_moved(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
     let (engine, _) = blocked(engine, true)?;
     let torn = after(engine.project(), |p| {
         if let Some(p) = p.placements.first_mut() {
-            p.position[0] += 1.0;
+            p.position.x_nm = nm(p.position.x_nm.to_mm_f64() + 1.0);
         }
     });
     Ok(invariants::layout_blocks(engine.project(), &torn, None))
@@ -669,7 +672,7 @@ fn block_torn(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
     let (engine, id) = blocked(engine, false)?;
     let torn = after(engine.project(), |p| {
         if let Some(p) = p.placements.first_mut() {
-            p.position[0] += 1.0;
+            p.position.x_nm = nm(p.position.x_nm.to_mm_f64() + 1.0);
         }
     });
     Ok(invariants::layout_blocks(engine.project(), &torn, Some(id)))
@@ -686,7 +689,7 @@ fn every_seeded_fault_is_told_by_the_rules_that_must_tell_it() -> Fallible {
     clean.extend(invariants::reopened(
         &seen,
         &engine,
-        &format::encode(&engine.to_file())?,
+        &format::encode_tree(&engine.to_file())?,
     )?);
     assert!(clean.is_empty(), "{clean:#?}");
     let joined = seen.islands.as_ref().is_some_and(|i| {

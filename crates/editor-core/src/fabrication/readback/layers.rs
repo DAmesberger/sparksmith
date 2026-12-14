@@ -138,18 +138,31 @@ fn objects(r: &mut Reading<'_, '_>, name: &str, file: &GerberFile, layer: Copper
     let mut left: BTreeMap<Piece, i64> = BTreeMap::new();
     let mut count = |piece: Piece, by: i64| *left.entry(piece).or_default() += by;
     for t in project.tracks.iter().filter(|t| t.layer == layer) {
-        count(track(t.start, t.end, t.width, project.net_name(t.net)), 1);
+        count(
+            track(
+                t.start_mm(),
+                t.end_mm(),
+                t.width_mm(),
+                project.net_name(t.net),
+            ),
+            1,
+        );
     }
     let stack = project.stackup.layers();
     for v in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         count(
-            round("via", v.position, v.diameter, project.net_name(v.net)),
+            round(
+                "via",
+                v.position_mm(),
+                v.diameter_mm(),
+                project.net_name(v.net),
+            ),
             1,
         );
     }
     for h in &project.board().holes {
-        if let (true, Some(d)) = (h.plated, h.pad_diameter) {
-            count(round("washer", h.at, d, ""), 1);
+        if let (true, Some(d)) = (h.plated, h.pad_diameter_mm()) {
+            count(round("washer", h.at_mm(), d, ""), 1);
         }
     }
     let labels = crate::layout::pad_labels(project);

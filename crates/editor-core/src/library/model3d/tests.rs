@@ -478,8 +478,7 @@ fn a_package_publishes_with_its_library_model_and_reopens() -> Fallible<()> {
     assert!(at(DefinitionKind::Model) < at(DefinitionKind::Package));
     assert!(at(DefinitionKind::Model).is_some());
     // The file round trip keeps model and bytes.
-    let bytes_out = crate::format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(crate::format::decode(&bytes_out)?)?;
+    let reopened = Engine::from_file(crate::format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project().library.models, library.models);
     // A file whose asset went missing is refused, naming the asset.
     let mut file = engine.to_file();

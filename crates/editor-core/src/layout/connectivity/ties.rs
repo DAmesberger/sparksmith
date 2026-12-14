@@ -627,14 +627,16 @@ fn fill_contact(
     for region in &fill.copper.regions {
         for ring in std::iter::once(&region.outer).chain(&region.holes) {
             for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                if other.region_at(*a).is_some() {
-                    return Some(*a);
+                let a = a.to_mm_f64();
+                let b = b.to_mm_f64();
+                if other.region_at(a).is_some() {
+                    return Some(a);
                 }
                 let lo = [a[0].min(b[0]) - reach, a[1].min(b[1]) - reach];
                 let hi = [a[0].max(b[0]) + reach, a[1].max(b[1]) + reach];
                 for (_, c, d) in other.edges_near(lo, hi) {
-                    if crate::geometry::segments_gap(*a, *b, c, d) <= reach {
-                        return Some(build::nearest_contact(*a, *b, c, d));
+                    if crate::geometry::segments_gap(a, b, c, d) <= reach {
+                        return Some(build::nearest_contact(a, b, c, d));
                     }
                 }
             }

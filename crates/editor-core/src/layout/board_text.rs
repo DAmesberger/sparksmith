@@ -49,7 +49,7 @@ pub fn delete(project: &mut Project, id: Id) -> Result<()> {
 /// print it legibly. A side the stackup does not print is not checked.
 pub fn findings(project: &Project) -> Vec<Finding> {
     let rules = project.rules.effective();
-    let min = rules.silkscreen.text_height_min;
+    let min = rules.silkscreen.text_height_min_nm.to_mm_f64();
     project
         .board_texts
         .iter()

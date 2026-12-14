@@ -309,10 +309,10 @@ pub const POWER_NETS: [&str; 2] = ["GND", "VCC"];
 pub fn power_class() -> NetClassSpec {
     NetClassSpec {
         name: "Power".into(),
-        track_width: Some(0.5),
-        track_width_min: Some(0.25),
-        via_drill: Some(0.4),
-        via_diameter: Some(0.8),
+        track_width_nm: Some(crate::units::Nm::const_new(500_000)),
+        track_width_min_nm: Some(crate::units::Nm::const_new(250_000)),
+        via_drill_nm: Some(crate::units::Nm::const_new(400_000)),
+        via_diameter_nm: Some(crate::units::Nm::const_new(800_000)),
         ..NetClassSpec::default()
     }
 }
@@ -386,10 +386,11 @@ pub fn commands(project: &Project, presets: &StackupPresets) -> Result<Vec<Layou
             .map(|n| n.id)
             .ok_or_else(|| Error::NotFound(format!("showcase net {name}")))
     };
-    let mut commands = vec![
-        LayoutCommand::SetStackup(presets.preset(4)?),
-        LayoutCommand::SetBoardSize { size: BOARD_MM },
-    ];
+    let mut commands = vec![LayoutCommand::EditStackup(super::restack::StackupEdit {
+        stackup: presets.preset(4)?,
+        moves: Vec::new(),
+        removed: Vec::new(),
+    })];
     for (designator, position, rotation_deg, layer) in PLACEMENTS {
         commands.push(LayoutCommand::Place {
             instance: instance(designator)?,
@@ -400,7 +401,11 @@ pub fn commands(project: &Project, presets: &StackupPresets) -> Result<Vec<Layou
     }
     for (name, position, tented) in VIAS {
         let mut via = ViaRequest::through(&rules, net(name)?, *position);
-        via.tented = *tented;
+        via.tenting = if *tented {
+            crate::model::ViaTenting::Both
+        } else {
+            crate::model::ViaTenting::None
+        };
         commands.push(LayoutCommand::AddVia { via });
     }
     for (name, layer, width, points) in PATHS {
@@ -411,7 +416,11 @@ pub fn commands(project: &Project, presets: &StackupPresets) -> Result<Vec<Layou
     for (name, layer, start, at, tented, to_layer, end, width) in LAYER_CHANGES {
         let net = net(name)?;
         let mut via = ViaRequest::through(&rules, net, *at);
-        via.tented = *tented;
+        via.tenting = if *tented {
+            crate::model::ViaTenting::Both
+        } else {
+            crate::model::ViaTenting::None
+        };
         commands.push(LayoutCommand::RouteLayerChange {
             request: LayerChangeRequest {
                 request: RouteRequest {
@@ -463,7 +472,7 @@ fn pours(project: &Project, pours: &[(&str, &str, CopperLayer, u32)]) -> Result<
                     layer: *layer,
                     // Derived from the board after every operation.
                     outline: Outline {
-                        start: [0.0, 0.0],
+                        start: crate::units::PointNm::ORIGIN,
                         segments: Vec::new(),
                     },
                     priority: *priority,

@@ -119,7 +119,7 @@ fn the_project_keeps_where_it_last_published() -> Fallible {
             .and_then(|r| r.design_hint.clone())
     };
     assert_eq!(path(&engine).as_deref(), Some("shared/board-v2.solidcraft"));
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(path(&reopened), path(&engine));
     // A host that does not say where keeps the last path.
     let (instance, ..) = first_placed(&engine)?;
@@ -156,11 +156,14 @@ fn the_bottom_side_height_lies_under_the_board_outline() -> Fallible {
     let revision = engine.revision();
     engine.apply(
         revision,
-        Operation::Layout(crate::layout::LayoutCommand::Move {
-            instance,
-            position,
-            rotation_deg,
-            layer: crate::Layer::Bottom,
+        Operation::Layout(crate::layout::LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance,
+                position,
+                rotation_deg,
+                layer: crate::Layer::Bottom,
+            }],
+            copper: None,
         }),
     )?;
     let project = engine.project();
@@ -188,8 +191,8 @@ fn the_bottom_side_height_lies_under_the_board_outline() -> Fallible {
             x[2] * y[0] - x[0] * y[2],
             x[0] * y[1] - x[1] * y[0],
         ];
-        let local: Vec<[f64; 2]> = std::iter::once(outline.start)
-            .chain(outline.segments.iter().map(crate::library::Segment::to))
+        let local: Vec<[f64; 2]> = std::iter::once(outline.start.to_mm_f64())
+            .chain(outline.segments.iter().map(|s| s.to().to_mm_f64()))
             .collect();
         let points: Vec<[f64; 3]> = local
             .iter()
@@ -208,8 +211,8 @@ fn the_bottom_side_height_lies_under_the_board_outline() -> Fallible {
     };
     assert!(*height > 0.0, "a part on the bottom");
     let outer = &project.board().outer;
-    let mut board: Vec<[i64; 2]> = std::iter::once(outer.start)
-        .chain(outer.segments.iter().map(crate::library::Segment::to))
+    let mut board: Vec<[i64; 2]> = std::iter::once(outer.start.to_mm_f64())
+        .chain(outer.segments.iter().map(|s| s.to().to_mm_f64()))
         .map(|p| p.map(|v| (v * 1e6).round() as i64))
         .collect();
     let (at_surface, area) = world(&bottom, 0.0)?;

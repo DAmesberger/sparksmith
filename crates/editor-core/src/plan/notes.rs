@@ -269,18 +269,15 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
     for rough in roughs {
         notes.push(eval_height(project, rough));
     }
-    if let Some(clearance) = project
-        .assembly_link
-        .as_deref()
-        .and_then(|link| link.clearance.as_ref())
-    {
+    let clearances = assembly_clearances(project);
+    if !clearances.is_empty() {
         let mut placements: Vec<&Placement> = project.placements.iter().collect();
         placements.sort_by_key(|p| p.instance);
         for placement in placements {
             if rough_by_instance.contains_key(&placement.instance) {
                 continue;
             }
-            if let Some(note) = eval_placement_height(project, placement, clearance) {
+            if let Some(note) = eval_placement_height(project, placement, &clearances) {
                 notes.push(note);
             }
         }
@@ -299,7 +296,7 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
                     side,
                     &placements_by_instance,
                     &rough_by_instance,
-                    clearance,
+                    &clearances,
                 ) {
                     notes.push(note);
                 }
@@ -330,18 +327,14 @@ fn eval_decoupling_notes(
             continue;
         }
         let cap_pose = if let Some(pl) = placements_by_instance.get(&link.instance) {
-            Some((pl.position, pl.layer))
+            Some((pl.position_mm(), pl.layer))
         } else {
             rough_by_instance
                 .get(&link.instance)
                 .map(|r| (r.position.to_mm_f64(), r.side))
         };
         let target_pose = if let Some(pl) = placements_by_instance.get(&link.target_instance) {
-            Some((
-                pl.position,
-                crate::units::Angle::normalized((pl.rotation_deg * 1000.0).round() as i64),
-                pl.layer,
-            ))
+            Some((pl.position_mm(), pl.rotation_mdeg, pl.layer))
         } else {
             rough_by_instance
                 .get(&link.target_instance)
@@ -914,7 +907,7 @@ fn resolve_pair_width_gap(
 
     let class_def = class.and_then(|c| project.rules.class(c));
     let w = class_def
-        .and_then(|c| c.diff_pair_width)
+        .and_then(|c| c.diff_pair_width_nm.map(crate::units::Nm::to_mm_f64))
         .filter(|w| *w > 0.0)
         .or_else(|| {
             let v = project.rules.track_width(class).value;
@@ -925,7 +918,7 @@ fn resolve_pair_width_gap(
             (v > 0.0).then_some(v)
         })?;
     let g = class_def
-        .and_then(|c| c.diff_pair_gap)
+        .and_then(|c| c.diff_pair_gap_nm.map(crate::units::Nm::to_mm_f64))
         .filter(|g| *g >= 0.0)
         .unwrap_or_else(|| impedance::pair_gap_min(project));
     Some((w, g))
@@ -2198,8 +2191,8 @@ fn eval_reference_under_fast_lane(
             for region in &computed.regions {
                 if region.outer.len() >= 3 {
                     coverage.push(CoverageRegion {
-                        outer: region.outer.clone(),
-                        holes: region.holes.clone(),
+                        outer: region.outer_mm(),
+                        holes: region.holes_mm(),
                     });
                 }
             }
@@ -2414,8 +2407,8 @@ fn eval_current_width(
         .rows
         .iter()
         .filter(|p| (p.rise_c - rise_c).abs() <= 1e-9 && p.amperes + 1e-12 >= current_a)
-        .min_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
-        .map(|p| p.area_mm2)
+        .min_by_key(|p| p.area_um2)
+        .map(|p| p.area_um2 as f64 / 1_000_000.0)
     else {
         return not_estimated_note(
             id,
@@ -2693,8 +2686,11 @@ fn eval_corridor_length(
         let relevant = members.length_group_ids.contains(&lg.id)
             || lg.nets.iter().any(|n| members.nets.contains(n))
             || lg.pairs.iter().any(|p| members.pair_ids.contains(p));
-        if relevant && let Some(target) = lg.target {
-            consider(target + lg.tolerance, format!("length group {}", lg.name));
+        if relevant && let Some(target_nm) = lg.target_nm {
+            consider(
+                target_nm.to_mm_f64() + lg.tolerance_nm.to_mm_f64(),
+                format!("length group {}", lg.name),
+            );
         }
     }
 
@@ -3146,8 +3142,8 @@ fn solve_planar_branch_dc_drop(
         {
             for r in &computed.regions {
                 let mut rings = Vec::with_capacity(1 + r.holes.len());
-                rings.push(r.outer.clone());
-                rings.extend(r.holes.iter().cloned());
+                rings.push(r.outer_mm());
+                rings.extend(r.holes_mm());
                 regions.push(rings);
             }
         }
@@ -3214,7 +3210,7 @@ fn instance_position_mm(
     instance: Id,
 ) -> Option<Point> {
     if let Some(p) = placements.get(&instance) {
-        return Some(p.position);
+        return Some(p.position_mm());
     }
     roughs.get(&instance).map(|r| r.position.to_mm_f64())
 }
@@ -3391,20 +3387,17 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
     let layer = Some(CopperLayer::from(rough.side));
 
     let envelope = instance_envelope_mm(project, rough.instance);
-    let clearance = project
-        .assembly_link
-        .as_deref()
-        .and_then(|link| link.clearance.as_ref());
+    let clearances = assembly_clearances(project);
 
-    match (envelope, clearance) {
-        (Some(env), Some(clearance)) => {
+    match (envelope, !clearances.is_empty()) {
+        (Some(env), true) => {
             let (min_nm, max_nm) = rotated_footprint_rect_nm(
                 rough.position.to_mm_f64(),
                 rough.position,
                 rough.rotation.to_degrees_f64(),
                 env,
             );
-            let avail = clearance.min_clearance_in_rect_nm(rough.side, min_nm, max_nm);
+            let avail = min_clearance_in_rect_nm(&clearances, rough.side, min_nm, max_nm);
             height_note_from_clearance(
                 id,
                 Some(rough.instance),
@@ -3415,7 +3408,7 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
                 avail,
             )
         }
-        (Some(env), None) => PlanNote {
+        (Some(env), false) => PlanNote {
             id,
             kind: NoteKind::Height,
             status: NoteStatus::NotEstimated,
@@ -3430,7 +3423,7 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
             unit: Some("mm".into()),
             reason: "no linked design clearance room available".into(),
         },
-        (None, Some(_)) => PlanNote {
+        (None, true) => PlanNote {
             id,
             kind: NoteKind::Height,
             status: NoteStatus::NotEstimated,
@@ -3445,7 +3438,7 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
             unit: None,
             reason: "part has no package height".into(),
         },
-        (None, None) => PlanNote {
+        (None, false) => PlanNote {
             id,
             kind: NoteKind::Height,
             status: NoteStatus::NotEstimated,
@@ -3463,20 +3456,42 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
     }
 }
 
-/// Evaluate vertical clearance for a placed component against `clearance`,
+fn assembly_clearances(project: &Project) -> Vec<&crate::model::assembly_link::ClearanceEnvelope> {
+    project
+        .assembly_links
+        .iter()
+        .filter_map(|link| link.clearance.as_ref())
+        .collect()
+}
+
+fn min_clearance_in_rect_nm(
+    clearances: &[&crate::model::assembly_link::ClearanceEnvelope],
+    side: crate::model::Layer,
+    min_nm: crate::units::PointNm,
+    max_nm: crate::units::PointNm,
+) -> Option<crate::units::Nm> {
+    clearances
+        .iter()
+        .filter_map(|c| c.min_clearance_in_rect_nm(side, min_nm, max_nm))
+        .min()
+}
+
+/// Evaluate vertical clearance for a placed component against `clearances`,
 /// emitting a [`NoteStatus::Short`] note when the component exceeds available
 /// height and clearing (`None`) once it fits or moves outside the constrained zone.
 fn eval_placement_height(
     project: &Project,
     placement: &Placement,
-    clearance: &crate::model::assembly_link::ClearanceEnvelope,
+    clearances: &[&crate::model::assembly_link::ClearanceEnvelope],
 ) -> Option<PlanNote> {
     let env = instance_envelope_mm(project, placement.instance)?;
-    let fallback = crate::units::PointNm::from_mm_f64_rounded(placement.position)
-        .unwrap_or(crate::units::PointNm::ORIGIN);
-    let (min_nm, max_nm) =
-        rotated_footprint_rect_nm(placement.position, fallback, placement.rotation_deg, env);
-    let avail = clearance.min_clearance_in_rect_nm(placement.layer, min_nm, max_nm)?;
+    let (min_nm, max_nm) = rotated_footprint_rect_nm(
+        placement.position_mm(),
+        placement.position,
+        placement.rotation_deg(),
+        env,
+    );
+    let avail = min_clearance_in_rect_nm(clearances, placement.layer, min_nm, max_nm)?;
     let avail_mm = avail.to_mm_f64();
     if avail_mm + EPS_MM >= env[2] {
         return None;
@@ -3505,7 +3520,7 @@ fn eval_area_height(
     side: crate::model::Layer,
     placements: &BTreeMap<Id, &Placement>,
     roughs: &BTreeMap<Id, &RoughPosition>,
-    clearance: &crate::model::assembly_link::ClearanceEnvelope,
+    clearances: &[&crate::model::assembly_link::ClearanceEnvelope],
 ) -> Option<PlanNote> {
     if area.members.parts.is_empty() {
         return None;
@@ -3520,7 +3535,8 @@ fn eval_area_height(
         min_y = min_y.min(pt.y_nm);
         max_y = max_y.max(pt.y_nm);
     }
-    let avail = clearance.min_clearance_in_rect_nm(
+    let avail = min_clearance_in_rect_nm(
+        clearances,
         side,
         crate::units::PointNm::new(min_x, min_y),
         crate::units::PointNm::new(max_x, max_y),
@@ -3606,7 +3622,9 @@ mod eval_height_tests {
                 *slot = Some(Nm::from_mm_f64_rounded((part_h * 0.5).max(0.1))?);
             }
         }
-        proj.assembly_link = Some(Box::new(AssemblyLink {
+        proj.assembly_links.push(AssemblyLink {
+            id: crate::model::AssemblyLinkId(1),
+            label: String::new(),
             assembly_hint: "assembly.solidcraft".into(),
             design_hint: "board.solidcraft".into(),
             component: "Board".into(),
@@ -3621,7 +3639,7 @@ mod eval_height_tests {
             agreed: Vec::new(),
             clearance: Some(env),
             next_ref: 1,
-        }));
+        });
 
         let under = RoughPosition {
             instance: inst_id,

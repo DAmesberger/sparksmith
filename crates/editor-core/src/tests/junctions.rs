@@ -326,8 +326,7 @@ fn junction_wires_round_trip_and_the_command_json_names_targets() -> Result<()> 
             .as_array()
             .is_some_and(|w| w.iter().any(|w| w["to"] == json!({ "junction": junction })))
     );
-    let bytes = format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(format::decode(&bytes)?)?;
+    let opened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(opened.project(), engine.project());
     // A junction end with an unknown field is refused, not dropped.
     let bad: std::result::Result<WireEnd, _> =
@@ -396,8 +395,7 @@ fn wire_draw_stores_corners_and_a_free_end_that_saves_and_warns() -> Result<()> 
         w["to"] == json!({ "free": { "x_nm": 40_000_000, "y_nm": 30_000_000 } })
             && w["corners"] == json!([{ "at": { "x_nm": 10_000_000, "y_nm": 30_000_000 } }])
     })));
-    let bytes = format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(format::decode(&bytes)?)?;
+    let opened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(opened.project(), engine.project());
     // One undo step takes the whole wire back.
     engine.undo()?;

@@ -8,7 +8,7 @@ use crate::ids::Id;
 use crate::layout::{self, BoardDrawing, PlacedItem};
 use crate::library::{Outline, PAD_ARC_TOLERANCE_MM, PadShape, Segment};
 use crate::model::DielectricKind;
-use crate::model::board::{CutoutKind, arc_geometry};
+use crate::model::board::CutoutKind;
 use crate::model::{Layer, MaskColour, PadFinish, Project, SilkscreenColour};
 use crate::rules::CopperObject;
 use serde::Serialize;
@@ -200,22 +200,23 @@ fn drawing_shape(shape: &Shape, tol: f64, name: &str) -> Result<Vec<Point>> {
     Ok(points)
 }
 
-/// Read the stored bulges before tessellation: board edges and custom lands
+/// Read the stored arcs before tessellation: board edges and custom lands
 /// otherwise arrive as already bounded polylines and their error is lost.
 fn drawing_outline(outline: &Outline, tol: f64, name: &str) -> Result<Vec<Point>> {
     if !outline.closed() {
         return Err(crate::Error::Invalid(format!("The {name} is open.")));
     }
-    let mut points = vec![outline.start];
-    let mut from = outline.start;
+    let mut points = vec![outline.start.to_mm_f64()];
+    let mut from_nm = outline.start;
     for segment in &outline.segments {
-        let to = segment.to();
-        if let Segment::Arc { bulge, .. } = segment
-            && distance(from, to) * bulge.abs() * 0.5 > tol
+        let to_nm = segment.to();
+        let from = from_nm.to_mm_f64();
+        let to = to_nm.to_mm_f64();
+        if let Segment::Arc(arc_nm) = segment
+            && (from_nm == to_nm || distance(from, to) * arc_nm.to_bulge(from_nm).abs() * 0.5 > tol)
         {
-            // The bulge is the signed sagitta divided by the half-chord.
             // A shallower arc already meets tolerance as its endpoint chord.
-            let arc = arc_geometry(from, to, *bulge).ok_or_else(|| {
+            let arc = crate::model::board::arc_nm_geometry(from_nm, arc_nm).ok_or_else(|| {
                 crate::Error::Invalid(format!("The {name} has an unrepresentable arc."))
             })?;
             let span = Shape::Arc {
@@ -233,7 +234,7 @@ fn drawing_outline(outline: &Outline, tol: f64, name: &str) -> Result<Vec<Point>
             );
         }
         points.push(to);
-        from = to;
+        from_nm = to_nm;
     }
     close(&mut points);
     Ok(points)
@@ -259,11 +260,11 @@ fn stackup_rows(project: &Project) -> Vec<StackupRow> {
             name: "Top mask".into(),
             kind: "mask".into(),
             material: format!("{} solder mask", mask_word(project.fabrication.mask_colour)),
-            thickness_mm: s.mask_um / 1000.0,
+            thickness_mm: s.mask_nm.to_mm_f64(),
         });
     }
     let layers = s.layers();
-    let (mut cores, mut prepregs) = (0, 0);
+    let (mut cores, mut prepregs, mut other_diels) = (0, 0, 0);
     for (i, foil) in s.copper.iter().enumerate() {
         let name = layers
             .get(i)
@@ -272,21 +273,36 @@ fn stackup_rows(project: &Project) -> Vec<StackupRow> {
         rows.push(StackupRow {
             name: format!("{name} copper"),
             kind: "copper".into(),
-            material: format!("{:.0} µm Cu", foil.thickness_um),
-            thickness_mm: foil.thickness_um / 1000.0,
+            material: format!("{:.0} µm Cu", foil.thickness_um()),
+            thickness_mm: foil.thickness_mm(),
         });
         if let Some(d) = s.dielectrics.get(i) {
-            let (kind, n) = match d.kind {
+            let (kind, title, n) = match d.kind {
                 DielectricKind::Core => {
                     cores += 1;
-                    ("core", cores)
+                    ("core", "Core", cores)
                 }
                 DielectricKind::Prepreg => {
                     prepregs += 1;
-                    ("prepreg", prepregs)
+                    ("prepreg", "Prepreg", prepregs)
+                }
+                DielectricKind::FlexCore => {
+                    other_diels += 1;
+                    ("flex_core", "Flex core", other_diels)
+                }
+                DielectricKind::Coverlay => {
+                    other_diels += 1;
+                    ("coverlay", "Coverlay", other_diels)
+                }
+                DielectricKind::Adhesive => {
+                    other_diels += 1;
+                    ("adhesive", "Adhesive", other_diels)
+                }
+                DielectricKind::Stiffener => {
+                    other_diels += 1;
+                    ("stiffener", "Stiffener", other_diels)
                 }
             };
-            let title = if kind == "core" { "Core" } else { "Prepreg" };
             rows.push(StackupRow {
                 name: format!("{title} {n}"),
                 kind: kind.into(),
@@ -294,7 +310,7 @@ fn stackup_rows(project: &Project) -> Vec<StackupRow> {
                     Some(glass) => format!("FR-4 {glass}"),
                     None => "FR-4".into(),
                 },
-                thickness_mm: d.thickness_mm,
+                thickness_mm: d.thickness_mm(),
             });
         }
     }
@@ -303,7 +319,7 @@ fn stackup_rows(project: &Project) -> Vec<StackupRow> {
             name: "Bottom mask".into(),
             kind: "mask".into(),
             material: format!("{} solder mask", mask_word(project.fabrication.mask_colour)),
-            thickness_mm: s.mask_um / 1000.0,
+            thickness_mm: s.mask_nm.to_mm_f64(),
         });
     }
     if s.silkscreen_bottom {
@@ -339,7 +355,7 @@ fn notes(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Stri
         .stackup
         .copper
         .iter()
-        .map(|c| format!("{:.0} µm", c.thickness_um))
+        .map(|c| format!("{:.0} µm", c.thickness_um()))
         .collect();
     let s = &project.stackup;
     let masked = s.mask_top || s.mask_bottom;
@@ -354,8 +370,8 @@ fn notes(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Stri
             format!(
                 "Solder mask {} µm thick over copper and {} µm over laminate on each \
                  masked side.",
-                trim_um(s.mask_um),
-                trim_um(s.mask_laminate_nm.to_mm_f64() * 1000.0)
+                trim_um(s.mask_nm.to_um_f64()),
+                trim_um(s.mask_laminate_nm.to_um_f64())
             )
         } else {
             "No solder mask.".into()
@@ -363,22 +379,22 @@ fn notes(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Stri
         format!("Copper thickness top to bottom: {}.", weights.join(", ")),
         format!(
             "Minimum track width {}, minimum copper gap {}.",
-            mm(rules.copper.track_width_min),
+            mm(rules.copper.track_width_min_nm.to_mm_f64()),
             mm(gap)
         ),
         format!(
             "Minimum finished drill {}, via hole to copper {}, plated hole to copper {}, \
              unplated hole to copper {}.",
-            mm(rules.holes.drill_min),
+            mm(rules.holes.drill_min_nm.to_mm_f64()),
             mm(via_hole),
             mm(pth_hole),
             mm(npth_hole)
         ),
         format!(
             "Minimum annular ring: vias {}, plated holes {}, copper round unplated holes {}.",
-            mm(rules.holes.via_annular_ring_min),
-            mm(rules.holes.pth_annular_ring_min),
-            mm(rules.holes.npth_annular_ring_min)
+            mm(rules.holes.via_annular_ring_min_nm.to_mm_f64()),
+            mm(rules.holes.pth_annular_ring_min_nm.to_mm_f64()),
+            mm(rules.holes.npth_annular_ring_min_nm.to_mm_f64())
         ),
         format!(
             "Solder mask: {} {}, expansion {}, minimum web {}.",
@@ -388,14 +404,14 @@ fn notes(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Stri
                 crate::model::MaskFinish::Satin => "satin",
                 crate::model::MaskFinish::Matte => "matte",
             },
-            mm(rules.mask.expansion),
-            mm(rules.mask.web_min)
+            mm(rules.mask.expansion_nm.to_mm_f64()),
+            mm(rules.mask.web_min_nm.to_mm_f64())
         ),
         format!(
             "Legend: {} ink, minimum line {}, minimum text height {}.",
             legend_word(project.fabrication.silkscreen_colour),
-            mm(rules.silkscreen.line_width_min),
-            mm(rules.silkscreen.text_height_min)
+            mm(rules.silkscreen.line_width_min_nm.to_mm_f64()),
+            mm(rules.silkscreen.text_height_min_nm.to_mm_f64())
         ),
         format!(
             "Surface finish: {}.",
@@ -676,8 +692,8 @@ fn assembly_sides(project: &Project) -> Result<Vec<AssemblySide>> {
                 instance: instance.id,
                 designator: instance.designator.clone(),
                 value: super::assembly::instance_value(project, instance, &decision)?,
-                at: placement.position,
-                rotation_deg: placement.rotation_deg,
+                at: placement.position_mm(),
+                rotation_deg: placement.rotation_deg(),
                 body,
                 pads: part_pads,
                 polarity: polarity.get(&instance.id).copied(),
@@ -768,26 +784,36 @@ mod tests {
     #[test]
     fn a_custom_land_and_an_assembly_path_retain_their_last_edge() -> Result<()> {
         use crate::library::{Outline, Segment};
+        use crate::units::{ArcDirection, ArcNm, Nm, PointNm};
         // The pad has 400 semicircles of radius 1.5 mm. At 5 µm
         // their ends and all intermediate chords require over 4,096 points.
-        let at = |i: usize| {
+        let at_nm = |i: usize| -> Result<PointNm> {
             let angle = std::f64::consts::TAU * (i % 400) as f64 / 400.0;
-            [190.0 * angle.cos(), 190.0 * angle.sin()]
+            PointNm::from_mm_f64_rounded([190.0 * angle.cos(), 190.0 * angle.sin()])
         };
+        let mut segments = Vec::with_capacity(400);
+        for i in 1..=400 {
+            let a = at_nm(i - 1)?;
+            let b = at_nm(i)?;
+            let centre = PointNm::new(
+                Nm::const_new((a.x_nm.get() + b.x_nm.get()) / 2),
+                Nm::const_new((a.y_nm.get() + b.y_nm.get()) / 2),
+            );
+            segments.push(Segment::Arc(ArcNm {
+                end: b,
+                centre,
+                direction: ArcDirection::CounterClockwise,
+            }));
+        }
         let outline = Outline {
-            start: at(0),
-            segments: (1..=400)
-                .map(|i| Segment::Arc {
-                    to: at(i),
-                    bulge: 1.0,
-                })
-                .collect(),
+            start: at_nm(0)?,
+            segments,
         };
         let land = drawing_outline(&outline, 0.005, "pad 1")?;
         assert!(land.len() > 4096);
         assert_eq!(land.first(), land.last());
         for i in 0..400 {
-            assert!(land.contains(&at(i)), "arc endpoint {i}");
+            assert!(land.contains(&at_nm(i)?.to_mm_f64()), "arc endpoint {i}");
         }
         let path = crate::geometry::Shape::polygon(land[..land.len() - 1].to_vec());
         assert_eq!(drawing_shape(&path, DRAWING_CHORD_MM, "body")?, land);
@@ -825,10 +851,14 @@ mod tests {
             .find(|n| *n != over.net)
             .ok_or(crate::Error::Invalid("no net".into()))?;
         let id = project.allocate()?;
-        let d = [over.end[0] - over.start[0], over.end[1] - over.start[1]];
+        let over_start = over.start_mm();
+        let over_end = over.end_mm();
+        let d = [over_end[0] - over_start[0], over_end[1] - over_start[1]];
         let l = d[0].hypot(d[1]).max(1e-9);
-        let by = over.width + 0.05;
-        let beside = |p: Point| [p[0] - d[1] / l * by, p[1] + d[0] / l * by];
+        let by = over.width_mm() + 0.05;
+        let beside = |p: Point| {
+            crate::units::PointNm::from_mm_f64_rounded([p[0] - d[1] / l * by, p[1] + d[0] / l * by])
+        };
         let pair = [
             crate::diagnostics::ObjectRef::Track { id: over.id },
             crate::diagnostics::ObjectRef::Track { id },
@@ -836,8 +866,8 @@ mod tests {
         project.tracks.push(crate::model::Track {
             id,
             net: other,
-            start: beside(over.start),
-            end: beside(over.end),
+            start: beside(over_start)?,
+            end: beside(over_end)?,
             ..over
         });
         let finding = layout::checks(&project, &Default::default())
@@ -909,7 +939,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
         )?;
-        let size = project.board_size;
+        let size = project.board_size_mm();
         assert!((d.bounds.max[0] - d.bounds.min[0] - size[0]).abs() < 1e-9);
         assert!((d.bounds.max[1] - d.bounds.min[1] - size[1]).abs() < 1e-9);
         let ob = Bounds::of(d.outline.iter().copied()).ok_or(crate::Error::Invalid("o".into()))?;
@@ -934,7 +964,7 @@ mod tests {
         assert!(
             masks
                 .iter()
-                .all(|t| (t - project.stackup.mask_um / 1000.0).abs() < 1e-12)
+                .all(|t| (t - project.stackup.mask_nm.to_mm_f64()).abs() < 1e-12)
         );
         assert!(
             d.notes
@@ -949,8 +979,8 @@ mod tests {
                 == &format!(
                     "Solder mask {} µm thick over copper and {} µm over laminate on each \
                      masked side.",
-                    project.stackup.mask_um,
-                    project.stackup.mask_laminate_nm.to_mm_f64() * 1000.0
+                    project.stackup.mask_nm.to_um_f64(),
+                    project.stackup.mask_laminate_nm.to_um_f64()
                 )),
             "{:?}",
             d.notes

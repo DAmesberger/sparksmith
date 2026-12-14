@@ -1304,9 +1304,9 @@ fn resolve_max_length(
     for group in &project.rules.length_groups {
         let in_group =
             group.nets.contains(&net_id) || diff_pair.is_some_and(|p| group.pairs.contains(&p.id));
-        if in_group && let Some(target) = group.target {
+        if in_group && let Some(target_nm) = group.target_nm {
             return ProfileField::declared(
-                target + group.tolerance,
+                target_nm.to_mm_f64() + group.tolerance_nm.to_mm_f64(),
                 format!("length group '{}'", group.name),
             );
         }
@@ -1327,9 +1327,9 @@ fn resolve_max_skew(
     declared_catalog: Option<CatalogSnapshot<'_>>,
 ) -> ProfileField<f64> {
     if let Some(c) = class_def
-        && let Some(skew) = c.signal.pair_max_skew
+        && let Some(skew_nm) = c.signal.pair_max_skew_nm
     {
-        return ProfileField::declared(skew, format!("net class {}", c.name));
+        return ProfileField::declared(skew_nm.to_mm_f64(), format!("net class {}", c.name));
     }
     if let Some(entry) = declared_catalog
         && let Some(skew) = entry.max_skew_mm
@@ -1934,6 +1934,7 @@ mod tests {
             bom_excluded: false,
             placement_excluded: false,
             companion_of: None,
+            alternates: Vec::new(),
         });
         id
     }

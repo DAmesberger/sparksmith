@@ -6,7 +6,6 @@ use super::Fallible;
 use super::plan::{BOARD, Edit};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::Point;
-use crate::layout::LayoutCommand;
 use crate::layout::outline::{BoardCommand, BoardEdit, BoardEvaluation, BoardShapeEvaluator};
 use crate::library::footprint_source::{
     EvaluatorRef, SketchBlob, SketchCurveId, SketchEdit, SketchOutcome, SolveSummary,
@@ -16,6 +15,8 @@ use crate::model::board::{
     BoardSketch, CutoutKind, CutoutRole, ShapeFault, ShapeFaultKind, SolvedBoard, SolvedCutout,
 };
 use crate::model::{BoardShape, Project};
+use crate::tests::support::{nm, pt};
+use crate::units::{ArcDirection, ArcNm, PointNm};
 use crate::{Evaluators, Operation};
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +87,7 @@ pub(super) fn sketch(board: SolvedBoard, outline_fit: f64) -> Fallible<BoardSket
         solve: summary(),
         solved: drawn.board,
         current: true,
-        outline_fit,
+        outline_fit_nm: nm(outline_fit),
         fault: None,
         idle: Vec::new(),
     })
@@ -94,19 +95,41 @@ pub(super) fn sketch(board: SolvedBoard, outline_fit: f64) -> Fallible<BoardSket
 
 /// Everything right of the middle and above it further out by `by`.
 fn stretched(board: &mut SolvedBoard, by: Point) {
-    let moved = |p: &mut Point| {
+    let moved = |p: PointNm| -> PointNm {
+        let mut mm = p.to_mm_f64();
         for k in 0..2 {
-            if p[k] > BOARD[k] / 2.0 {
-                p[k] += by[k];
+            if mm[k] > BOARD[k] / 2.0 {
+                mm[k] += by[k];
             }
         }
+        pt(mm)
     };
     let outline = |o: &mut Outline| {
-        moved(&mut o.start);
+        let mut old_from = o.start;
+        o.start = moved(o.start);
+        let mut new_from = o.start;
         for s in &mut o.segments {
+            let old_to = s.to();
             match s {
-                Segment::Line { to } | Segment::Arc { to, .. } => moved(to),
+                Segment::Line { to } => {
+                    *to = moved(*to);
+                    new_from = *to;
+                }
+                Segment::Arc(arc) => {
+                    let bulge = arc.to_bulge(old_from);
+                    let new_to = moved(arc.end);
+                    if let Ok(rebuilt) =
+                        ArcNm::from_bulge_mm(new_from.to_mm_f64(), new_to.to_mm_f64(), bulge)
+                    {
+                        *arc = rebuilt;
+                    } else {
+                        arc.end = new_to;
+                        arc.centre = moved(arc.centre);
+                    }
+                    new_from = arc.end;
+                }
             }
+            old_from = old_to;
         }
     };
     outline(&mut board.outer);
@@ -114,25 +137,38 @@ fn stretched(board: &mut SolvedBoard, by: Point) {
         // Whole, by its middle: a slot keeps its ends.
         let n = c.outline.segments.len().max(1) as f64;
         let mut middle = [0, 1].map(|k| {
-            let sum: f64 = c.outline.segments.iter().map(|s| s.to()[k]).sum();
+            let sum: f64 = c
+                .outline
+                .segments
+                .iter()
+                .map(|s| s.to().to_mm_f64()[k])
+                .sum();
             sum / n
         });
         let before = middle;
-        moved(&mut middle);
-        let shift = |p: &mut Point| {
-            for k in 0..2 {
-                p[k] += middle[k] - before[k];
+        for k in 0..2 {
+            if middle[k] > BOARD[k] / 2.0 {
+                middle[k] += by[k];
             }
+        }
+        let delta = [middle[0] - before[0], middle[1] - before[1]];
+        let shift = |p: &mut PointNm| {
+            let mm = p.to_mm_f64();
+            *p = pt([mm[0] + delta[0], mm[1] + delta[1]]);
         };
         shift(&mut c.outline.start);
         for s in &mut c.outline.segments {
             match s {
-                Segment::Line { to } | Segment::Arc { to, .. } => shift(to),
+                Segment::Line { to } => shift(to),
+                Segment::Arc(arc) => {
+                    shift(&mut arc.end);
+                    shift(&mut arc.centre);
+                }
             }
         }
     }
     for h in &mut board.holes {
-        moved(&mut h.at);
+        h.at = moved(h.at);
     }
 }
 
@@ -159,10 +195,16 @@ impl BoardShapeEvaluator for Sketches {
             SketchEdit::AddCircle { center, radius, .. } => {
                 let ([x, y], r) = (*center, *radius);
                 let outline = Outline {
-                    start: [x + r, y],
+                    start: pt([x + r, y]),
                     segments: [[x - r, y], [x + r, y]]
                         .into_iter()
-                        .map(|to| Segment::Arc { to, bulge: 1.0 })
+                        .map(|to| {
+                            Segment::Arc(ArcNm {
+                                end: pt(to),
+                                centre: pt([x, y]),
+                                direction: ArcDirection::CounterClockwise,
+                            })
+                        })
                         .collect(),
                 };
                 let n = 100 + drawn.board.cutouts.len() as u32;
@@ -225,9 +267,12 @@ pub(super) fn operation(project: &Project, edit: &Edit) -> Option<Operation> {
     };
     Some(match edit {
         Edit::Stretch { by } if sketch => edits(SketchEdit::AddPoint { at: *by }),
-        Edit::Stretch { by } => Operation::Layout(LayoutCommand::SetBoardSize {
-            size: [project.board_size[0] + by[0], project.board_size[1] + by[1]],
-        }),
+        Edit::Stretch { by } => {
+            let [w, h] = project.board_size_mm();
+            Operation::Board(BoardCommand::SetRectangle {
+                size: [w + by[0], h + by[1]],
+            })
+        }
         Edit::Window { at, radius } if sketch => edits(SketchEdit::AddCircle {
             center: *at,
             radius: *radius,

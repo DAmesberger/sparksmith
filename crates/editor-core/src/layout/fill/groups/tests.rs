@@ -42,11 +42,15 @@ fn board(pours: &[Pour]) -> Result<(Project, Vec<Id>)> {
                 net: Some(*net),
                 layer: Layer::Top.into(),
                 outline: Outline {
-                    start: [*x0, *y0],
+                    start: crate::units::PointNm::from_mm_f64_rounded([*x0, *y0])?,
                     segments: [[*x1, *y0], [*x1, *y1], [*x0, *y1], [*x0, *y0]]
                         .into_iter()
-                        .map(|to| Segment::Line { to })
-                        .collect(),
+                        .map(|to| {
+                            Ok(Segment::Line {
+                                to: crate::units::PointNm::from_mm_f64_rounded(to)?,
+                            })
+                        })
+                        .collect::<Result<_>>()?,
                 },
                 priority: *priority,
                 settings: FillSettings {
@@ -128,10 +132,9 @@ fn covers(project: &Project, id: Id, p: Point) -> Result<bool> {
         .fill(id)
         .and_then(|f| f.computed.as_ref())
         .ok_or_else(|| Error::NotFound("copper".into()))?;
-    Ok(copper
-        .regions
-        .iter()
-        .any(|r| polygon_contains(&r.outer, p) && !r.holes.iter().any(|h| polygon_contains(h, p))))
+    Ok(copper.regions.iter().any(|r| {
+        polygon_contains(&r.outer_mm(), p) && !r.holes_mm().iter().any(|h| polygon_contains(h, p))
+    }))
 }
 
 #[test]
@@ -233,7 +236,8 @@ fn a_pour_goes_stale_with_what_joins_it_and_is_filled_once() -> Result<()> {
     let before = inputs_keys(&project)?;
     // R1 away: the plane reaches no pad, and what it held goes with it.
     let r1 = project.placements.first_mut();
-    r1.ok_or_else(|| Error::NotFound("R1".into()))?.position = [10.0, 30.0];
+    r1.ok_or_else(|| Error::NotFound("R1".into()))?.position =
+        crate::units::PointNm::from_mm_f64_rounded([10.0, 30.0])?;
     let after = inputs_keys(&project)?;
     let stale: Vec<bool> = ids
         .iter()
@@ -252,7 +256,7 @@ fn a_pour_goes_stale_with_what_joins_it_and_is_filled_once() -> Result<()> {
     );
     // Back, and filled from what the host kept: as it was.
     if let Some(r1) = project.placements.first_mut() {
-        r1.position = [10.0, 10.0];
+        r1.position = crate::units::PointNm::from_mm_f64_rounded([10.0, 10.0])?;
     }
     assert_eq!(inputs_keys(&project)?, before);
     let back = compute_stale(&project, &mut cache)?;

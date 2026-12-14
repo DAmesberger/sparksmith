@@ -71,10 +71,12 @@ impl Motion {
         if old.layer != new.layer {
             return None;
         }
-        let (sin, cos) = (new.rotation_deg - old.rotation_deg).to_radians().sin_cos();
+        let (sin, cos) = (new.rotation_deg() - old.rotation_deg())
+            .to_radians()
+            .sin_cos();
         Some(Self {
-            from: old.position,
-            to: new.position,
+            from: old.position_mm(),
+            to: new.position_mm(),
             cos,
             sin,
         })
@@ -191,7 +193,7 @@ fn carry_copper(
         if let (Some(old), Some(new)) = (
             before.placement_of(instance),
             project.placement_of(instance),
-        ) && (old.position != new.position || old.rotation_deg != new.rotation_deg)
+        ) && (old.position != new.position || old.rotation_mdeg != new.rotation_mdeg)
             && let Some(m) = Motion::between(old, new)
         {
             motions.insert(instance, m);
@@ -261,14 +263,17 @@ fn carry_copper(
                             }
                             for &k in &island.tracks {
                                 if let Some(old) = before.tracks.get(k) {
-                                    let (start, end) =
-                                        t.get(&k).copied().unwrap_or((old.start, old.end));
+                                    let (start, end) = t
+                                        .get(&k)
+                                        .copied()
+                                        .unwrap_or((old.start_mm(), old.end_mm()));
                                     tracks.insert(k, (add(start, base), add(end, base)));
                                 }
                             }
                             for &i in &island.vias {
                                 if let Some(old) = before.vias.get(i) {
-                                    let at = v.get(&i).copied().unwrap_or(old.position);
+                                    let at =
+                                        v.get(&i).copied().unwrap_or_else(|| old.position_mm());
                                     vias.insert(i, add(at, base));
                                 }
                             }
@@ -284,7 +289,7 @@ fn carry_copper(
     let (edits, via_motion) = stretch(before, graph, &pad_motion, &stretched);
     for (index, m) in via_motion {
         if let Some(old) = before.vias.get(index) {
-            vias.insert(index, m.apply(old.position));
+            vias.insert(index, m.apply(old.position_mm()));
         }
     }
     // Loose copper a part does not carry: the re-route deletes no via of it.
@@ -293,17 +298,17 @@ fn carry_copper(
         let slide = |p: Point| add(p, loose.by);
         for (k, t) in before.tracks.iter().enumerate() {
             if loose.tracks.contains(&t.id) && !carried.tracks.contains(&k) {
-                tracks.insert(k, (slide(t.start), slide(t.end)));
+                tracks.insert(k, (slide(t.start_mm()), slide(t.end_mm())));
             }
         }
         for (v, via) in before.vias.iter().enumerate() {
             if loose.vias.contains(&via.id) && !carried.vias.contains(&v) {
-                vias.insert(v, slide(via.position));
+                vias.insert(v, slide(via.position_mm()));
                 loose_vias.insert(via.id);
             }
         }
     }
-    let mut dragged_vias = move_vias(before, project, &vias, &free_via);
+    let mut dragged_vias = move_vias(before, project, &vias, &free_via)?;
     dragged_vias.retain(|id| !loose_vias.contains(id));
     let dragged = move_tracks(before, project, &tracks, &edits, &free_track)?;
     let moved = motions.keys().copied().collect();
@@ -340,11 +345,12 @@ fn left_pours(before: &Project, project: &Project) -> BTreeSet<String> {
     let runs = |p: &Project| -> Runs {
         let mut out = Runs::new();
         for t in p.tracks.iter().filter(|t| poured.contains(&t.net)) {
-            out.insert(t.id, vec![(t.layer, t.start, t.end)]);
+            out.insert(t.id, vec![(t.layer, t.start_mm(), t.end_mm())]);
         }
         for v in p.vias.iter().filter(|v| poured.contains(&v.net)) {
             let on = layers.iter().filter(|l| v.on(**l, &layers));
-            out.insert(v.id, on.map(|l| (*l, v.position, v.position)).collect());
+            let pos = v.position_mm();
+            out.insert(v.id, on.map(|l| (*l, pos, pos)).collect());
         }
         out
     };
@@ -518,12 +524,12 @@ fn rigid(
 ) {
     for &k in &island.tracks {
         if let Some(t) = before.tracks.get(k) {
-            tracks.insert(k, (m.apply(t.start), m.apply(t.end)));
+            tracks.insert(k, (m.apply(t.start_mm()), m.apply(t.end_mm())));
         }
     }
     for &v in &island.vias {
         if let Some(via) = before.vias.get(v) {
-            vias.insert(v, m.apply(via.position));
+            vias.insert(v, m.apply(via.position_mm()));
         }
     }
 }
@@ -551,8 +557,8 @@ fn other(end: TrackEnd) -> TrackEnd {
 
 fn ends(t: &Track, end: TrackEnd) -> (Point, Point) {
     match end {
-        TrackEnd::Start => (t.start, t.end),
-        TrackEnd::End => (t.end, t.start),
+        TrackEnd::Start => (t.start_mm(), t.end_mm()),
+        TrackEnd::End => (t.end_mm(), t.start_mm()),
     }
 }
 
@@ -823,9 +829,9 @@ fn follow(
             TrackEnd::Start => (p, e),
             TrackEnd::End => (s, p),
         };
-        let now = (t.start, t.end);
+        let now = (t.start_mm(), t.end_mm());
         let ends = match f {
-            Fate::Slide => (add(t.start, d), add(t.end, d)),
+            Fate::Slide => (add(now.0, d), add(now.1, d)),
             Fate::Stretch(end) => set(end, add(ends(t, end).0, d), now),
             Fate::Bend(end, at) => set(other(end), at, set(end, add(ends(t, end).0, d), now)),
             Fate::Bent(end, at) => set(end, at, now),
@@ -834,7 +840,7 @@ fn follow(
     }
     let vias = slid
         .into_iter()
-        .filter_map(|v| before.vias.get(v).map(|via| (v, add(via.position, d))))
+        .filter_map(|v| before.vias.get(v).map(|via| (v, add(via.position_mm(), d))))
         .collect();
     Some((tracks, vias))
 }
@@ -892,9 +898,10 @@ fn stretch(
         if start.is_none() && end.is_none() {
             continue;
         }
+        let (old_start, old_end) = (old.start_mm(), old.end_mm());
         let to = (
-            start.map_or(old.start, |m| m.apply(old.start)),
-            end.map_or(old.end, |m| m.apply(old.end)),
+            start.map_or(old_start, |m| m.apply(old_start)),
+            end.map_or(old_end, |m| m.apply(old_end)),
         );
         // One end carried: the segment stretches when it keeps every other
         // joint on its centre line; otherwise it stays and a new segment
@@ -914,9 +921,9 @@ fn stretch(
             Edit::Stretch { track: index, to }
         } else {
             let (from, to) = if carried == Some(TrackEnd::Start) {
-                (old.start, to.0)
+                (old_start, to.0)
             } else {
-                (old.end, to.1)
+                (old_end, to.1)
             };
             Edit::Join {
                 track: index,
@@ -933,7 +940,7 @@ fn move_vias(
     project: &mut Project,
     moves: &BTreeMap<usize, Point>,
     free: &dyn Fn(usize) -> bool,
-) -> BTreeSet<Id> {
+) -> Result<BTreeSet<Id>> {
     let moves: BTreeMap<Id, Point> = moves
         .iter()
         .filter(|(v, _)| free(**v))
@@ -941,10 +948,10 @@ fn move_vias(
         .collect();
     for via in project.vias.iter_mut() {
         if let Some(to) = moves.get(&via.id) {
-            via.position = *to;
+            via.position = crate::units::PointNm::from_mm_f64_rounded(*to)?;
         }
     }
-    moves.into_keys().collect()
+    Ok(moves.into_keys().collect())
 }
 
 fn move_tracks(
@@ -971,8 +978,8 @@ fn move_tracks(
             Edit::Join { track, from, to } => {
                 if let Some(old) = id(track) {
                     joins.push(Track {
-                        start: from,
-                        end: to,
+                        start: crate::units::PointNm::from_mm_f64_rounded(from)?,
+                        end: crate::units::PointNm::from_mm_f64_rounded(to)?,
                         ..old.clone()
                     });
                 }
@@ -982,8 +989,8 @@ fn move_tracks(
     if !ends.is_empty() {
         for track in project.tracks.iter_mut() {
             if let Some((start, end)) = ends.get(&track.id) {
-                track.start = *start;
-                track.end = *end;
+                track.start = crate::units::PointNm::from_mm_f64_rounded(*start)?;
+                track.end = crate::units::PointNm::from_mm_f64_rounded(*end)?;
             }
         }
     }

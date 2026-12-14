@@ -1,9 +1,10 @@
 //! Board vias: plated holes that join a net's copper across layers. Data
 //! only; placement rules and checks live in `layout::via`.
-use super::CopperLayer;
+use super::{CopperLayer, Layer};
 use crate::geometry::Point;
 use crate::ids::Id;
 pub use crate::rules::ViaFill;
+use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -14,9 +15,6 @@ pub enum ViaSpan {
     /// Drilled through the whole board; joins every copper layer.
     #[default]
     Through,
-    /// Legacy/general layer-pair span joining `from` to `to` (blind when one
-    /// is outer, buried when both are inner).
-    Between { from: CopperLayer, to: CopperLayer },
     /// Blind via joining an outer surface layer (`Top` or `Bottom`) to an
     /// inner copper layer.
     Blind {
@@ -52,7 +50,6 @@ impl ViaSpan {
     pub const fn endpoints(self) -> Option<(CopperLayer, CopperLayer)> {
         match self {
             Self::Through => None,
-            Self::Between { from, to } => Some((from, to)),
             Self::Blind {
                 start_layer,
                 end_layer,
@@ -73,7 +70,6 @@ impl ViaSpan {
     pub fn endpoints_mut(&mut self) -> Option<[&mut CopperLayer; 2]> {
         match self {
             Self::Through => None,
-            Self::Between { from, to } => Some([from, to]),
             Self::Blind {
                 start_layer,
                 end_layer,
@@ -161,9 +157,7 @@ impl ViaSpan {
             Self::Through => false,
             Self::Blind { .. } => true,
             Self::Buried { .. } => false,
-            Self::Between { .. } | Self::Microvia { .. } => {
-                (lo == 0 || hi == last) && !(lo == 0 && hi == last)
-            }
+            Self::Microvia { .. } => (lo == 0 || hi == last) && !(lo == 0 && hi == last),
         }
     }
 
@@ -177,7 +171,7 @@ impl ViaSpan {
             Self::Through => false,
             Self::Buried { .. } => true,
             Self::Blind { .. } => false,
-            Self::Between { .. } | Self::Microvia { .. } => lo > 0 && hi < last,
+            Self::Microvia { .. } => lo > 0 && hi < last,
         }
     }
 
@@ -185,7 +179,6 @@ impl ViaSpan {
     pub fn label(self) -> String {
         match self {
             Self::Through => "Through".to_owned(),
-            Self::Between { from, to } => format!("{} to {}", from.name(), to.name()),
             Self::Blind {
                 start_layer,
                 end_layer,
@@ -202,28 +195,133 @@ impl ViaSpan {
     }
 }
 
+/// Which outer board sides cover a via with soldermask.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaTenting {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Both,
+}
+
+impl ViaTenting {
+    pub const ALL: [Self; 4] = [Self::None, Self::Top, Self::Bottom, Self::Both];
+
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether soldermask covers the via on `side`.
+    pub const fn covers(self, side: Layer) -> bool {
+        matches!(
+            (self, side),
+            (Self::Both, _) | (Self::Top, Layer::Top) | (Self::Bottom, Layer::Bottom)
+        )
+    }
+
+    /// Stored identifier (`"none"`, `"top"`, `"bottom"`, `"both"`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "none" => Some(Self::None),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Untented",
+            Self::Top => "Tented top",
+            Self::Bottom => "Tented bottom",
+            Self::Both => "Tented both sides",
+        }
+    }
+}
+
+/// Controlled-depth backdrill removing an unused stub from a through via.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct ViaBackdrill {
+    pub from_side: Layer,
+    pub stop_layer: CopperLayer,
+    pub drill_nm: Nm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stub_nm: Option<Nm>,
+}
+
 /// A plated via on the board, a document object with its own identity.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Via {
     pub id: Id,
     pub net: Id,
-    pub position: Point,
-    /// Finished drill diameter in mm.
-    pub drill: f64,
-    /// Annular pad diameter in mm on every layer the via joins.
-    pub diameter: f64,
+    pub position: PointNm,
+    /// Finished drill diameter in nanometres.
+    pub drill_nm: Nm,
+    /// Annular pad diameter in nanometres on every layer the via joins.
+    pub diameter_nm: Nm,
     #[serde(default)]
     pub span: ViaSpan,
-    /// Soldermask covers the via on both sides; an open via shows its ring.
-    pub tented: bool,
+    /// Which board sides cover the via with soldermask.
+    #[serde(default, skip_serializing_if = "ViaTenting::is_none")]
+    pub tenting: ViaTenting,
     /// What closes its hole, whatever covers it.
     #[serde(default, skip_serializing_if = "ViaFill::is_none")]
     pub fill: ViaFill,
+    /// Optional controlled-depth backdrill to remove an unused via stub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrill: Option<ViaBackdrill>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
 }
 
 impl Via {
+    /// Position in millimetres for computation.
+    pub fn position_mm(&self) -> Point {
+        self.position.to_mm_f64()
+    }
+
+    /// Finished drill diameter in millimetres.
+    pub fn drill_mm(&self) -> f64 {
+        self.drill_nm.to_mm_f64()
+    }
+
+    /// Annular pad diameter in millimetres.
+    pub fn diameter_mm(&self) -> f64 {
+        self.diameter_nm.to_mm_f64()
+    }
+
+    /// Whether soldermask covers this via on `side`.
+    pub fn is_tented_on(&self, side: Layer) -> bool {
+        self.tenting.covers(side)
+    }
+
     /// Whether the via has copper on `layer` of a board with `layers`
     /// (top to bottom).
     pub fn on(&self, layer: CopperLayer, layers: &[CopperLayer]) -> bool {
@@ -232,7 +330,7 @@ impl Via {
 
     /// Annular ring width in mm.
     pub fn annular_ring(&self) -> f64 {
-        (self.diameter - self.drill) / 2.0
+        (self.diameter_mm() - self.drill_mm()) / 2.0
     }
 
     /// The soldermask opening's diameter in mm over an open (untented)
@@ -240,6 +338,6 @@ impl Via {
     /// rules' `mask.expansion`. The Gerber mask and the 3D mask both read
     /// it.
     pub fn mask_opening(&self, expansion: f64) -> f64 {
-        self.diameter + 2.0 * expansion
+        self.diameter_mm() + 2.0 * expansion
     }
 }

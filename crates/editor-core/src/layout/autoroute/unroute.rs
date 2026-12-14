@@ -47,10 +47,11 @@ pub struct UnrouteReport {
 pub fn is_plane_stitching_via(project: &Project, via: &Via) -> bool {
     let stack_layers = project.stackup.layers();
     let mut covered: BTreeSet<CopperLayer> = BTreeSet::new();
+    let via_pos = via.position_mm();
     for fill in &project.fills {
         if fill.net == Some(via.net)
             && via.on(fill.layer, &stack_layers)
-            && super::connect::fill_covers_point(project, fill, via.position)
+            && super::connect::fill_covers_point(project, fill, via_pos)
         {
             covered.insert(fill.layer);
         }
@@ -58,11 +59,11 @@ pub fn is_plane_stitching_via(project: &Project, via: &Via) -> bool {
     if covered.len() < 2 {
         return false;
     }
-    let tol = (via.diameter * 0.5).max(0.05) + 0.05;
+    let tol = (via.diameter_mm() * 0.5).max(0.05) + 0.05;
     !project.tracks.iter().any(|t| {
         t.net == via.net
-            && (crate::geometry::distance(t.start, via.position) <= tol
-                || crate::geometry::distance(t.end, via.position) <= tol)
+            && (crate::geometry::distance(t.start_mm(), via_pos) <= tol
+                || crate::geometry::distance(t.end_mm(), via_pos) <= tol)
     })
 }
 
@@ -181,7 +182,12 @@ mod tests {
     use super::*;
     use crate::library::{Outline, Segment};
     use crate::model::fill::{FillRegion, FillSettings};
-    use crate::model::{Fill, Track, ViaFill, ViaSpan};
+    use crate::model::{Fill, Track, ViaFill, ViaSpan, ViaTenting};
+    use crate::units::{Nm, PointNm};
+
+    fn pt(p: [f64; 2]) -> PointNm {
+        PointNm::from_mm_f64_rounded(p).unwrap_or_default()
+    }
 
     fn board_fill(id: Id, net: Id, layer: CopperLayer) -> Fill {
         Fill {
@@ -191,12 +197,18 @@ mod tests {
             layer,
             region: FillRegion::Board,
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [40.0, 0.0] },
-                    Segment::Line { to: [40.0, 40.0] },
-                    Segment::Line { to: [0.0, 40.0] },
-                    Segment::Line { to: [0.0, 0.0] },
+                    Segment::Line {
+                        to: pt([40.0, 0.0]),
+                    },
+                    Segment::Line {
+                        to: pt([40.0, 40.0]),
+                    },
+                    Segment::Line {
+                        to: pt([0.0, 40.0]),
+                    },
+                    Segment::Line { to: pt([0.0, 0.0]) },
                 ],
             },
             priority: 0,
@@ -210,12 +222,13 @@ mod tests {
         Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(position),
+            drill_nm: Nm::from_mm_f64_rounded(0.3).unwrap_or_default(),
+            diameter_nm: Nm::from_mm_f64_rounded(0.6).unwrap_or_default(),
             span: ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
             locked: false,
         }
     }
@@ -249,10 +262,11 @@ mod tests {
         p.tracks.push(Track {
             id: t_gnd,
             net: gnd,
-            start: [10.0, 10.0],
-            end: [14.0, 10.0],
-            width: 0.25,
+            start: pt([10.0, 10.0]),
+            end: pt([14.0, 10.0]),
+            width_nm: Nm::from_mm_f64_rounded(0.25)?,
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         // 3. Signal via (no pours on `sig`) -> MUST be removed.

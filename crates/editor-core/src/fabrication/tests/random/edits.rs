@@ -21,9 +21,13 @@ use crate::model::fill::{
     FillRegion, FillSettings, FillSpec, Hatch, IslandRemoval, KeepoutLayers, KeepoutRules,
     KeepoutSpec,
 };
-use crate::model::{CopperLayer, Layer, Placement, Project, Track, Via, ViaFill, ViaSpan};
+use crate::model::{
+    CopperLayer, Layer, Placement, Project, Track, Via, ViaFill, ViaSpan, ViaTenting,
+};
 use crate::rules::PadConnection;
 use crate::schematic::{ClipObject, SchematicCommand};
+use crate::tests::support::{mdeg, nm, pt};
+use crate::units::{ArcDirection, ArcNm};
 use crate::{Engine, Operation, Query, QueryResult};
 
 /// The width a route is drawn at.
@@ -90,20 +94,25 @@ fn via(net: Id, at: Point, drill: f64, tented: bool, capped: bool) -> ViaRequest
         drill,
         diameter: drill + 0.3,
         span: ViaSpan::Through,
-        tented,
+        tenting: if tented {
+            ViaTenting::Both
+        } else {
+            ViaTenting::None
+        },
         fill: match capped {
             true => ViaFill::Capped,
             false => ViaFill::None,
         },
+        backdrill: None,
     }
 }
 
 fn boxed(from: Point, to: Point) -> Outline {
     Outline {
-        start: from,
+        start: pt(from),
         segments: [[to[0], from[1]], to, [from[0], to[1]], from]
             .into_iter()
-            .map(|to| Segment::Line { to })
+            .map(|to| Segment::Line { to: pt(to) })
             .collect(),
     }
 }
@@ -111,22 +120,23 @@ fn boxed(from: Point, to: Point) -> Outline {
 /// A box whose upper right corner is a round of 1 mm.
 fn drawn(from: Point, to: Point) -> Outline {
     Outline {
-        start: from,
+        start: pt(from),
         segments: vec![
             Segment::Line {
-                to: [to[0], from[1]],
+                to: pt([to[0], from[1]]),
             },
             Segment::Line {
-                to: [to[0], to[1] - 1.0],
+                to: pt([to[0], to[1] - 1.0]),
             },
-            Segment::Arc {
-                to: [to[0] - 1.0, to[1]],
-                bulge: (std::f64::consts::PI / 8.0).tan(),
-            },
+            Segment::Arc(ArcNm {
+                end: pt([to[0] - 1.0, to[1]]),
+                centre: pt([to[0] - 1.0, to[1] - 1.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
             Segment::Line {
-                to: [from[0], to[1]],
+                to: pt([from[0], to[1]]),
             },
-            Segment::Line { to: from },
+            Segment::Line { to: pt(from) },
         ],
     }
 }
@@ -137,11 +147,11 @@ fn pour(project: &Project, p: &Pour) -> Option<FillSpec> {
         false => Some(net(project, p.net)?),
     };
     let mut settings = FillSettings {
-        clearance: p.clearance,
+        clearance_nm: p.clearance.map(nm),
         hatch: p.hatched.then_some(Hatch {
-            width: 0.4,
-            gap: 0.6,
-            angle_deg: 30.0,
+            width_nm: nm(0.4),
+            gap_nm: nm(0.6),
+            angle_mdeg: mdeg(30.0),
         }),
         islands: match p.islands {
             true => IslandRemoval::Never,
@@ -164,7 +174,7 @@ fn pour(project: &Project, p: &Pour) -> Option<FillSpec> {
         outline: match p.plane {
             // Derived: the engine draws it.
             true => Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: Vec::new(),
             },
             false => drawn(p.from, p.to),
@@ -202,6 +212,7 @@ pub(super) fn operation(engine: &Engine, edit: &Edit) -> Fallible<Option<Operati
         | Edit::LockBlock { .. }
         | Edit::Members { .. }
         | Edit::Unblock { .. } => blocks(project, edit).map(Operation::Block),
+        Edit::Wrong(k) => Some(wrong(project, *k)),
         _ => parts(project, edit)
             .or_else(|| routes(project, edit))
             .or_else(|| copper(project, edit))
@@ -240,7 +251,7 @@ fn fills(project: &Project, edit: &Edit) -> Option<FillCommand> {
         } => {
             let mut fill = pick(&project.fills, *k)?.clone();
             fill.priority = *priority;
-            fill.settings.clearance = *clearance;
+            fill.settings.clearance_nm = clearance.map(nm);
             FillCommand::Edit {
                 fill: Box::new(fill),
             }
@@ -281,32 +292,33 @@ fn fills(project: &Project, edit: &Edit) -> Option<FillCommand> {
 
 fn parts(project: &Project, edit: &Edit) -> Option<LayoutCommand> {
     let placed = |k: usize| -> Option<&Placement> { pick(&project.placements, k) };
-    let moved = |p: &Placement, by: Point, turn: f64| PartMove {
-        instance: p.instance,
-        position: [p.position[0] + by[0], p.position[1] + by[1]],
-        rotation_deg: p.rotation_deg + turn,
-        layer: p.layer,
+    let moved = |p: &Placement, by: Point, turn: f64| {
+        let pos = p.position_mm();
+        PartMove {
+            instance: p.instance,
+            position: [pos[0] + by[0], pos[1] + by[1]],
+            rotation_deg: p.rotation_deg() + turn,
+            layer: p.layer,
+        }
     };
     Some(match edit {
-        Edit::Move { pick: k, by, turn } => {
-            let m = moved(placed(*k)?, *by, *turn);
-            LayoutCommand::Move {
-                instance: m.instance,
-                position: m.position,
-                rotation_deg: m.rotation_deg,
-                layer: m.layer,
-            }
-        }
+        Edit::Move { pick: k, by, turn } => LayoutCommand::MoveParts {
+            moves: vec![moved(placed(*k)?, *by, *turn)],
+            copper: None,
+        },
         Edit::Flip { pick: k } => {
             let p = placed(*k)?;
-            LayoutCommand::Move {
-                instance: p.instance,
-                position: p.position,
-                rotation_deg: p.rotation_deg,
-                layer: match p.layer {
-                    Layer::Top => Layer::Bottom,
-                    Layer::Bottom => Layer::Top,
-                },
+            LayoutCommand::MoveParts {
+                moves: vec![PartMove {
+                    instance: p.instance,
+                    position: p.position_mm(),
+                    rotation_deg: p.rotation_deg(),
+                    layer: match p.layer {
+                        Layer::Top => Layer::Bottom,
+                        Layer::Bottom => Layer::Top,
+                    },
+                }],
+                copper: None,
             }
         }
         Edit::MoveTwo { pick: k, by } => {
@@ -432,7 +444,7 @@ fn routes(project: &Project, edit: &Edit) -> Option<LayoutCommand> {
             let (from, to) = (pick(&vias, *v)?, pick(&pads, *pad)?);
             let on = from_pad(to, layer(project, *wanted));
             LayoutCommand::RouteStep {
-                request: step(net, on, from.position, to.at, *past),
+                request: step(net, on, from.position_mm(), to.at, *past),
             }
         }
         Edit::Change {
@@ -565,13 +577,24 @@ fn copper(project: &Project, edit: &Edit) -> Option<LayoutCommand> {
     Some(match edit {
         Edit::MoveVia { pick: k, by } => {
             let v = via(*k)?;
+            let pos = v.position_mm();
             LayoutCommand::MoveVia {
                 id: v.id,
-                position: [v.position[0] + by[0], v.position[1] + by[1]],
+                position: [pos[0] + by[0], pos[1] + by[1]],
             }
         }
-        Edit::DeleteVia { pick: k } => LayoutCommand::DeleteVia { id: via(*k)?.id },
-        Edit::DeleteTrack { pick: k } => LayoutCommand::DeleteTrack { id: track(*k)?.id },
+        Edit::DeleteVia { pick: k } => LayoutCommand::DeleteObjects {
+            objects: Objects {
+                vias: vec![via(*k)?.id],
+                ..Objects::default()
+            },
+        },
+        Edit::DeleteTrack { pick: k } => LayoutCommand::DeleteObjects {
+            objects: Objects {
+                tracks: vec![track(*k)?.id],
+                ..Objects::default()
+            },
+        },
         Edit::DeleteSeveral { pick: k, count } => {
             let mut tracks: Vec<Id> = (0..*count)
                 .filter_map(|i| track(*k + i).map(|t| t.id))
@@ -592,41 +615,66 @@ fn copper(project: &Project, edit: &Edit) -> Option<LayoutCommand> {
             id: track(*k)?.id,
             width: Some(*width),
             layer: None,
+            teardrop: None,
         },
-        Edit::Cap { pick: k, capped } => LayoutCommand::SetVias {
+        Edit::Cap { pick: k, capped } => LayoutCommand::ViaEdit {
             ids: vec![via(*k)?.id],
-            fill: match capped {
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: None,
+            fill: Some(match capped {
                 true => ViaFill::Capped,
                 false => ViaFill::None,
+            }),
+            backdrill: None,
+        },
+        Edit::Tent { pick: k, tented } => LayoutCommand::ViaEdit {
+            ids: vec![via(*k)?.id],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(if *tented {
+                ViaTenting::Both
+            } else {
+                ViaTenting::None
+            }),
+            fill: None,
+            backdrill: None,
+        },
+        Edit::LockVia { pick: k, locked } => LayoutCommand::LockObjects {
+            objects: Objects {
+                vias: vec![via(*k)?.id],
+                ..Objects::default()
             },
-        },
-        Edit::Tent { pick: k, tented } => LayoutCommand::SetViaTented {
-            id: via(*k)?.id,
-            tented: *tented,
-        },
-        Edit::LockVia { pick: k, locked } => LayoutCommand::SetViaLock {
-            id: via(*k)?.id,
             locked: *locked,
         },
-        Edit::LockTrack { pick: k, locked } => LayoutCommand::SetTrackLock {
-            id: track(*k)?.id,
+        Edit::LockTrack { pick: k, locked } => LayoutCommand::LockObjects {
+            objects: Objects {
+                tracks: vec![track(*k)?.id],
+                ..Objects::default()
+            },
             locked: *locked,
         },
-        Edit::Wrong(k) => wrong(project, *k),
         _ => return None,
     })
 }
 
 /// A command no board takes.
-fn wrong(project: &Project, k: usize) -> LayoutCommand {
+fn wrong(project: &Project, k: usize) -> Operation {
     let missing = project.next_id + 1000;
     match k {
-        0 => LayoutCommand::DeleteTrack { id: missing },
-        1 => LayoutCommand::MoveVia {
+        0 => Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: Objects {
+                tracks: vec![missing],
+                ..Objects::default()
+            },
+        }),
+        1 => Operation::Layout(LayoutCommand::MoveVia {
             id: missing,
             position: [5.0, 5.0],
-        },
-        2 => LayoutCommand::Route {
+        }),
+        2 => Operation::Layout(LayoutCommand::Route {
             request: RouteRequest {
                 net: Id::MAX,
                 start: [5.0, 5.0],
@@ -634,8 +682,8 @@ fn wrong(project: &Project, k: usize) -> LayoutCommand {
                 width: WIDTH,
                 layer: CopperLayer::Top,
             },
-        },
-        3 => LayoutCommand::AddVia {
+        }),
+        3 => Operation::Layout(LayoutCommand::AddVia {
             via: via(
                 project.nets.first().map_or(Id::MAX, |n| n.id),
                 [BOARD[0] + 50.0, 5.0],
@@ -643,9 +691,9 @@ fn wrong(project: &Project, k: usize) -> LayoutCommand {
                 true,
                 false,
             ),
-        },
+        }),
         // Some of an edit set that is right, then one that is not.
-        4 => LayoutCommand::ApplyRoute {
+        4 => Operation::Layout(LayoutCommand::ApplyRoute {
             edits: RouteEditSet {
                 remove: project
                     .tracks
@@ -656,8 +704,10 @@ fn wrong(project: &Project, k: usize) -> LayoutCommand {
                     .collect(),
                 ..RouteEditSet::default()
             },
-        },
-        _ => LayoutCommand::SetBoardSize { size: [1.0, 1.0] },
+        }),
+        _ => Operation::Board(crate::layout::outline::BoardCommand::SetRectangle {
+            size: [1.0, 1.0],
+        }),
     }
 }
 

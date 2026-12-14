@@ -415,7 +415,7 @@ fn an_old_module_cannot_reuse_an_inherited_land_pattern_at_another_mask_expansio
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::MaskExpansion,
-            value: RuleValue::Length(0.12),
+            value: RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(0.12)?),
         }),
     )?;
     let before = engine.to_file();
@@ -459,8 +459,7 @@ fn a_part_is_published_embedded_and_recorded_in_one_step() -> TestResult {
     // The file round-trips and the host's check passes.
     let file = engine.to_file();
     file.validate()?;
-    let bytes = crate::format::encode(&file)?;
-    let reread = crate::format::decode(&bytes)?;
+    let reread = crate::format::roundtrip_tree(&file)?;
     assert_eq!(reread, file);
     verify(&reread.project.library, &mut run)?;
     // The expansion is exact: symbol arcs at quarter turns, pins along the
@@ -899,8 +898,8 @@ fn regenerating_with_an_inserted_pad_keeps_every_other_id_and_the_tracks() -> Te
         Operation::Layout(LayoutCommand::Route {
             request: RouteRequest {
                 net,
-                start: [a[0] + 0.45, a[1]],
-                end: [b[0] - 0.45, b[1]],
+                start: [a.to_mm_f64()[0] + 0.45, a.to_mm_f64()[1]],
+                end: [b.to_mm_f64()[0] - 0.45, b.to_mm_f64()[1]],
                 width: 0.25,
                 layer: CopperLayer::Top,
             },
@@ -1036,7 +1035,11 @@ fn given_land_details_expand_exactly() -> TestResult {
     let crate::library::PadShape::Custom { outline: shape } = &outline.shape else {
         return Err("not an outline".into());
     };
-    assert!(matches!(shape.segments[1], Segment::Arc { bulge, .. } if (bulge - 1.0).abs() < 1e-12));
+    assert!(matches!(
+        shape.segments[1],
+        Segment::Arc(arc) if arc.direction == crate::units::ArcDirection::CounterClockwise
+            && arc.centre.to_mm_f64() == [0.0, -0.5]
+    ));
     let hole = outline.hole.ok_or("a hole")?;
     assert_eq!(hole.offset.to_mm_f64(), [0.05, -0.02]);
     assert!(
@@ -1584,8 +1587,8 @@ fn a_turned_pad_placed_on_the_bottom_drills_and_pastes_where_the_flip_puts_them(
         .iter_mut()
         .find(|p| p.instance == r1)
         .ok_or("R1 placement")?;
-    placement.position = [10.0, 20.0];
-    placement.rotation_deg = 90.0;
+    placement.position = crate::units::PointNm::from_mm_f64_rounded([10.0, 20.0])?;
+    placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(90.0)?;
     placement.layer = Layer::Bottom;
     let placed: Vec<_> = crate::layout::placed_pads(&project)
         .into_iter()

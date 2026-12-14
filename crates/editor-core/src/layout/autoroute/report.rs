@@ -109,7 +109,7 @@ pub fn route_report_with_diagnostics(
     let mut track_count_by_net: BTreeMap<Id, usize> = BTreeMap::new();
     for t in &project.tracks {
         layers_by_net.entry(t.net).or_default().insert(t.layer);
-        *length_by_net.entry(t.net).or_default() += euclid(t.start, t.end);
+        *length_by_net.entry(t.net).or_default() += euclid(t.start_mm(), t.end_mm());
         *track_count_by_net.entry(t.net).or_default() += 1;
     }
 

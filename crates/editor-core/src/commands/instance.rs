@@ -7,7 +7,7 @@ use crate::ids::{GraphicId, Id, PartRef, TerminalId, UnitId};
 use crate::instances::pins::AssignPeripheral;
 use crate::instances::{self, NewInstance};
 use crate::library::marking::InstanceMarking;
-use crate::model::{EditPolicy, PhysicalChoice, Project, TextPlacement};
+use crate::model::{CompanionTarget, EditPolicy, PhysicalChoice, Project, TextPlacement};
 use crate::updates::{self, InstanceChange};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -144,14 +144,22 @@ pub enum InstanceCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<TextPlacement>,
     },
-    /// Tag an instance as a decoupling / companion part of another designator
-    /// (such as `"U1"` or `"U1:VDD"`), or clear the tag with `None`. Placement
-    /// pulls tagged companions tightly beside their target's matching pin.
+    /// Tag an instance as a decoupling / companion part of another instance
+    /// (and optionally a specific terminal), or clear the tag with `None`.
+    /// Placement pulls tagged companions tightly beside their target's matching pin.
     #[serde(rename = "instance.set_companion")]
     SetCompanion {
         instance: Id,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        target: Option<String>,
+        target: Option<CompanionTarget>,
+    },
+    /// Set the ordered list of approved alternate manufacturer Parts for an
+    /// instance (AVL / second-source parts). Every Part must exist in the
+    /// project library and match the instance's component and binding.
+    #[serde(rename = "instance.set_alternates")]
+    SetAlternates {
+        instance: Id,
+        alternates: Vec<PartRef>,
     },
 }
 
@@ -168,8 +176,8 @@ pub struct BoardPlace {
 
 // A new command chooses its permission class here.
 declare_entries!(InstanceCommand in schematic {
-    SetPurpose "tie.set_purpose" Edit "Set the purpose of a tie" [since(1, 10)],
-    SetAnchor "tie.set_anchor" Edit "Set or clear a Kelvin anchor" [in layout, since(2, 9)],
+    SetPurpose "tie.set_purpose" Edit "Set the purpose of a tie",
+    SetAnchor "tie.set_anchor" Edit "Set or clear a Kelvin anchor" [in layout],
     Place "component.place" Edit "Place a component" [returns(instance_placed)],
     PlaceBoardOnly "component.place_board_only" Edit "Place a board-only part" [in layout, returns(part_placed)],
     Remove "component.remove" Edit "Remove a component",
@@ -184,7 +192,8 @@ declare_entries!(InstanceCommand in schematic {
     SetPinConfig "instance.set_pin_config" Edit "Set pin configuration",
     SetMarking "instance.set_marking" Edit "Set an instance marking",
     SetTextPlacement "instance.set_text_placement" Edit "Place designator text",
-    SetCompanion "instance.set_companion" Edit "Set a companion target" [since(5, 1)],
+    SetCompanion "instance.set_companion" Edit "Set a companion target",
+    SetAlternates "instance.set_alternates" Edit "Set alternate manufacturer parts",
 });
 
 impl InstanceCommand {
@@ -198,8 +207,12 @@ impl InstanceCommand {
                 placement,
             } => instances::text::restated(project, *instance, *graphic, *placement),
             Self::SetCompanion { instance, target } => {
-                instances::companion_restated(project, *instance, target)
+                instances::companion_restated(project, *instance, *target)
             }
+            Self::SetAlternates {
+                instance,
+                alternates,
+            } => instances::alternates_restated(project, *instance, alternates),
             _ => Ok(false),
         }
     }
@@ -355,6 +368,10 @@ pub(crate) fn apply_instance(project: &mut Project, command: InstanceCommand) ->
         InstanceCommand::SetCompanion { instance, target } => {
             instances::set_companion(project, instance, target)?
         }
+        InstanceCommand::SetAlternates {
+            instance,
+            alternates,
+        } => instances::set_alternates(project, instance, alternates)?,
     }
     Ok(Outcome::None)
 }

@@ -89,7 +89,9 @@ fn validate_bounds_part_dimensions() {
     let mut nan = to_right(5);
     nan.value = Some(DimValue::Fixed(f64::NAN));
     let mut along = to_right(5);
-    along.kind = PartRelation::PointAlong { at: 1.5 };
+    along.kind = PartRelation::PointAlong {
+        at_ppm: crate::model::dimension::POINT_ALONG_PPM_SCALE + 1,
+    };
     let mut blank = to_right(5);
     blank.refs[0] = BoardRef::Part(FeatureRef::Anchor {
         placement: 5,
@@ -99,9 +101,9 @@ fn validate_bounds_part_dimensions() {
     pick.refs[0] = BoardRef::Part(FeatureRef::Face {
         placement: 5,
         face: ModelFaceRef {
-            body: BodyName("Shell".into()),
+            body: BodyName(" ".into()),
             face: FaceName("F3:side:l2".into()),
-            pick: [0.0, f64::INFINITY, 0.0],
+            pick: [crate::units::Nm::ZERO; 3],
         },
     });
     let mut empty_expr = to_right(5);
@@ -207,7 +209,10 @@ fn bad_dimensions_and_a_missing_evaluator_are_refused() -> Fallible<()> {
     let mut valued = to_right(part);
     valued.kind = PartRelation::Geom(crate::library::footprint_source::GeomConstraint::Coincident);
     let mut assembly_link = to_right(part);
-    assembly_link.refs[1] = BoardRef::FollowedFace(crate::model::dimension::FollowedFaceId(1));
+    assembly_link.refs[1] = BoardRef::FollowedFace {
+        link: crate::model::AssemblyLinkId(1),
+        id: crate::model::dimension::FollowedFaceId(1),
+    };
     let mut pad = to_right(part);
     pad.refs[0] = BoardRef::Part(FeatureRef::Pad {
         placement: part,
@@ -263,7 +268,7 @@ fn a_lost_reference_stops_driving() -> Fallible<()> {
     });
     *project.part_dimensions = vec![lost];
     let before = project.clone();
-    project.board_size = [80.0, 40.0];
+    project.board_size = crate::units::PointNm::from_mm_f64_rounded([80.0, 40.0])?;
     follow(&before, &mut project, None)?;
     assert_eq!(project.placements, before.placements);
     Ok(())
@@ -339,31 +344,37 @@ fn model_references_read_as_sides_of_the_part() -> Fallible<()> {
         let d: [f64; 3] = std::array::from_fn(|k| p[k] - frame.translation[k]);
         std::array::from_fn(|j| (0..3).map(|i| frame.rotation[i][j] * d[i]).sum())
     };
+    let pt2 = |p: [f64; 2]| {
+        crate::units::PointNm::from_mm_f64_rounded(p).unwrap_or(crate::units::PointNm::ORIGIN)
+    };
+    let pt3 = |p: [f64; 3]| {
+        p.map(|v| crate::units::Nm::from_mm_f64_rounded(v).unwrap_or(crate::units::Nm::ZERO))
+    };
     let face = |pick: [f64; 3]| FeatureRef::Face {
         placement: part,
         face: ModelFaceRef {
             body: BodyName("body".into()),
             face: FaceName("F1:+x".into()),
-            pick,
+            pick: pt3(pick),
         },
     };
     let edge = |pick: [f64; 3]| ModelEdgeRef {
         body: BodyName("body".into()),
         edge: ModelEdgeName("F1:-y|F1:+z".into()),
-        pick,
+        pick: pt3(pick),
     };
     let (x1, y0) = (c[0] + l / 2.0, c[1] - w / 2.0);
     // The +x end, square to the board: a line along y.
     let end = FeatureGeometry::Line {
-        a: [x1, c[1] - w / 2.0],
-        b: [x1, c[1] + w / 2.0],
+        a: pt2([x1, c[1] - w / 2.0]),
+        b: pt2([x1, c[1] + w / 2.0]),
     };
     let words = model_feature_words_with(project, &face(back([x1, c[1], c[2]])), Some(&end), true);
     assert_eq!(words, format!("{designator} · right end face"));
     // The front side's top edge: a line along x at −y, up high.
     let front = FeatureGeometry::Line {
-        a: [c[0] - l / 2.0, y0],
-        b: [c[0] + l / 2.0, y0],
+        a: pt2([c[0] - l / 2.0, y0]),
+        b: pt2([c[0] + l / 2.0, y0]),
     };
     let top = back([c[0], y0, c[2] + h / 2.0]);
     let edge_ref = FeatureRef::Edge {
@@ -381,7 +392,7 @@ fn model_references_read_as_sides_of_the_part() -> Fallible<()> {
     assert_eq!(words, format!("{designator} · start of the top-front edge"));
     // A vertical edge at the front-left corner traces a point.
     let corner = FeatureGeometry::Point {
-        at: [c[0] - l / 2.0, y0],
+        at: pt2([c[0] - l / 2.0, y0]),
     };
     let upright = FeatureRef::Edge {
         placement: part,
@@ -429,10 +440,10 @@ fn a_board_edit_may_lay_a_plane_vias_stub_anew_but_not_lose_the_via() -> Fallibl
 
     let mut shoved = before.clone();
     for t in shoved.tracks.iter_mut() {
-        t.end = [11.2, 13.0];
+        t.end = crate::units::PointNm::from_mm_f64_rounded([11.2, 13.0])?;
     }
     for v in shoved.vias.iter_mut() {
-        v.position = [11.7, 13.5];
+        v.position = crate::units::PointNm::from_mm_f64_rounded([11.7, 13.5])?;
     }
     route(&mut shoved, [11.2, 13.0], [11.7, 13.5])?;
     check(&shoved)?;
@@ -442,7 +453,7 @@ fn a_board_edit_may_lay_a_plane_vias_stub_anew_but_not_lose_the_via() -> Fallibl
     without.tracks.clear();
     let mut apart = before.clone();
     for v in apart.vias.iter_mut() {
-        v.position = [11.2, 18.0];
+        v.position = crate::units::PointNm::from_mm_f64_rounded([11.2, 18.0])?;
     }
     for lost in [without, apart] {
         let error = check(&lost).err().ok_or("accepted")?.to_string();
@@ -556,7 +567,9 @@ fn package_datum_feature_refs_round_trip_and_resolve_geometry() -> Fallible<()> 
                     name,
                 }
             )?,
-            FeatureGeometry::Point { at: [0.0, 0.0] }
+            FeatureGeometry::Point {
+                at: crate::units::PointNm::ORIGIN,
+            }
         );
     }
 
@@ -571,6 +584,7 @@ fn package_datum_feature_refs_round_trip_and_resolve_geometry() -> Fallible<()> 
     let expected_origin = to_part.apply([0.0, -3.0, 2.0]);
     match opening_geom {
         FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
             let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
             let len = (b[0] - a[0]).hypot(b[1] - a[1]);
             assert!(
@@ -597,6 +611,7 @@ fn package_datum_feature_refs_round_trip_and_resolve_geometry() -> Fallible<()> 
     let expected_axis = to_part.apply([1.5, -0.5, 0.0]);
     match axis_geom {
         FeatureGeometry::Point { at } => {
+            let at = at.to_mm_f64();
             assert!((at[0] - expected_axis[0]).abs() < 1e-9, "{axis_geom:?}");
             assert!((at[1] - expected_axis[1]).abs() < 1e-9, "{axis_geom:?}");
         }

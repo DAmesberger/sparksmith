@@ -259,13 +259,13 @@ pub fn clear_spot(project: &Project, instance: Id, step: f64, rings: u32) -> Opt
     if !(step.is_finite() && step > 0.0) {
         return None;
     }
-    let at = project.placement_of(instance)?.position;
+    let at = project.placement_of(instance)?.position_mm();
     let yards = effective_courtyard_rings(project);
     let (mine, others): (Vec<_>, Vec<_>) = yards.iter().partition(|y| y.0 == instance);
     let mine_bounds = Bounds::of(mine.iter().flat_map(|y| y.2.iter().copied()))?;
     let board = project.board();
-    let outline =
-        std::iter::once(board.outer.start).chain(board.outer.segments.iter().map(|s| s.to()));
+    let outline = std::iter::once(board.outer.start.to_mm_f64())
+        .chain(board.outer.segments.iter().map(|s| s.to().to_mm_f64()));
     let board_bounds = Bounds::of(outline);
     let clear = |dx: f64, dy: f64| {
         let shift = |b: &Bounds| Bounds {
@@ -323,10 +323,16 @@ pub fn placement_overlap_conflict(
     rotation_deg: f64,
     layer: Layer,
 ) -> Option<String> {
+    let (Ok(position), Ok(rotation_mdeg)) = (
+        crate::units::PointNm::from_mm_f64_rounded(position),
+        crate::units::Angle::from_degrees_f64_rounded(rotation_deg),
+    ) else {
+        return None;
+    };
     let mut trial = project.clone();
     if let Some(existing) = trial.placements.iter_mut().find(|p| p.instance == instance) {
         existing.position = position;
-        existing.rotation_deg = rotation_deg;
+        existing.rotation_mdeg = rotation_mdeg;
         existing.layer = layer;
     } else {
         let at = trial.placements.partition_point(|p| p.instance < instance);
@@ -335,7 +341,7 @@ pub fn placement_overlap_conflict(
             Placement {
                 instance,
                 position,
-                rotation_deg,
+                rotation_mdeg,
                 layer,
                 locked: false,
                 fill_override: Default::default(),

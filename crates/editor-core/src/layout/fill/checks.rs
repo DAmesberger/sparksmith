@@ -43,8 +43,8 @@ fn regions_of(fill: &Fill) -> Vec<Region> {
         .iter()
         .flat_map(|c| &c.regions)
         .map(|r| {
-            let mut region = vec![r.outer.clone()];
-            region.extend(r.holes.iter().cloned());
+            let mut region = vec![r.outer_mm()];
+            region.extend(r.holes_mm());
             region
         })
         .collect()
@@ -444,7 +444,7 @@ impl<'a> Audit<'a> {
         for (k, v) in project.vias.iter().enumerate() {
             obstacles.push(Obstacle {
                 object: ObjectRef::Via { id: v.id },
-                ring: geom::circle(v.position, v.diameter / 2.0, FILL_CHORD_MM),
+                ring: geom::circle(v.position_mm(), v.diameter_mm() / 2.0, FILL_CHORD_MM),
                 kind: CopperObject::Via,
                 nets: vec![v.net],
                 on: On::Via(k),
@@ -456,7 +456,7 @@ impl<'a> Audit<'a> {
         for t in &project.tracks {
             obstacles.push(Obstacle {
                 object: ObjectRef::Track { id: t.id },
-                ring: geom::stadium(t.start, t.end, t.width / 2.0, FILL_CHORD_MM),
+                ring: geom::stadium(t.start_mm(), t.end_mm(), t.width_mm() / 2.0, FILL_CHORD_MM),
                 kind: CopperObject::Track,
                 nets: vec![t.net],
                 on: On::One(t.layer),
@@ -490,9 +490,9 @@ impl<'a> Audit<'a> {
         let own = project
             .fills
             .iter()
-            .filter_map(|f| f.settings.clearance)
+            .filter_map(|f| f.settings.clearance_nm.map(|v| v.to_mm_f64()))
             .chain(overrides.values().copied())
-            .fold(limits.rules().fill.clearance, f64::max);
+            .fold(limits.rules().fill.clearance_nm.to_mm_f64(), f64::max);
         let reach = super::super::copper::check_reach(&limits).max(own) + FILL_CHORD_MM;
         let grid = super::super::grid::BoundsGrid::new(
             obstacles
@@ -536,7 +536,7 @@ impl<'a> Audit<'a> {
         if !kind.is_copper() {
             return rule;
         }
-        let own = match (own, fill.settings.clearance) {
+        let own = match (own, fill.settings.clearance_nm.map(|v| v.to_mm_f64())) {
             (Some(mm), _) => Need {
                 mm,
                 source: "the pad's fill override".into(),
@@ -970,7 +970,8 @@ fn keepouts(ctx: &Ctx<'_>, out: &mut Vec<Finding>) {
         };
         if k.forbid.tracks {
             for t in project.tracks.iter().filter(|t| k.on(t.layer)) {
-                let copper = geom::stadium(t.start, t.end, t.width / 2.0, FILL_CHORD_MM);
+                let copper =
+                    geom::stadium(t.start_mm(), t.end_mm(), t.width_mm() / 2.0, FILL_CHORD_MM);
                 if inside(&copper) {
                     out.push(Finding::new(
                         FindingCode::KeepoutTrack,
@@ -983,7 +984,13 @@ fn keepouts(ctx: &Ctx<'_>, out: &mut Vec<Finding>) {
         if k.forbid.vias {
             for v in &project.vias {
                 let on = ctx.layers.iter().any(|l| k.on(*l) && v.on(*l, &ctx.layers));
-                if on && inside(&geom::circle(v.position, v.diameter / 2.0, FILL_CHORD_MM)) {
+                if on
+                    && inside(&geom::circle(
+                        v.position_mm(),
+                        v.diameter_mm() / 2.0,
+                        FILL_CHORD_MM,
+                    ))
+                {
                     out.push(Finding::new(
                         FindingCode::KeepoutVia,
                         format!("A via on {} lies in {name}", project.net_name(v.net)),

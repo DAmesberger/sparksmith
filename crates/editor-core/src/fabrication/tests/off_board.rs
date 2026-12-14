@@ -11,7 +11,8 @@ use crate::fabrication::readback::{self, Mismatch};
 use crate::fabrication::{self, FabricationOptions, ProductionSnapshot, preflight};
 use crate::layout;
 use crate::library::PadKind;
-use crate::model::{CopperLayer, Layer, Project, Track, Via, ViaSpan};
+use crate::model::{CopperLayer, Layer, Project, Track, Via, ViaSpan, ViaTenting};
+use crate::tests::support::{nm, pt};
 use std::collections::BTreeMap;
 
 /// The proof board (60 by 40 mm, every kind of pad, hole and opening) with
@@ -20,7 +21,7 @@ use std::collections::BTreeMap;
 fn board() -> Fallible<Project> {
     let mut p = proof::board()?;
     for (placement, position) in p.placements.iter_mut().zip([[-20.0, 12.0], [59.0, 20.0]]) {
-        placement.position = position;
+        placement.position = pt(position);
     }
     let net = p.nets.first().ok_or("a net")?.id;
     for at in [[-7.5, -6.25], [60.1, 33.0], [30.0, 32.0]] {
@@ -28,12 +29,13 @@ fn board() -> Fallible<Project> {
         p.vias.push(Via {
             id,
             net,
-            position: at,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(at),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: ViaSpan::Through,
-            tented: false,
+            tenting: ViaTenting::None,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
     }
@@ -46,10 +48,11 @@ fn board() -> Fallible<Project> {
         p.tracks.push(Track {
             id,
             net,
-            start,
-            end,
-            width: 0.4,
+            start: pt(start),
+            end: pt(end),
+            width_nm: nm(0.4),
             layer,
+            teardrop: None,
             locked: false,
         });
     }
@@ -112,14 +115,18 @@ fn every_piece_off_the_board_is_told_and_blocks() -> Fallible<()> {
         &findings,
         &["board.outside_outline", "board.edge_clearance"],
     );
-    let [ax, ay] = project.board_size;
+    let [ax, ay] = project.board_size_mm();
     let off = |p: [f64; 2]| p[0] < 0.0 || p[1] < 0.0 || p[0] > ax || p[1] > ay;
     let mut pieces = 0;
-    for t in project.tracks.iter().filter(|t| off(t.start) || off(t.end)) {
+    for t in project
+        .tracks
+        .iter()
+        .filter(|t| off(t.start_mm()) || off(t.end_mm()))
+    {
         assert!(copper.contains(&ObjectRef::Track { id: t.id }), "{t:?}");
         pieces += 1;
     }
-    for v in project.vias.iter().filter(|v| off(v.position)) {
+    for v in project.vias.iter().filter(|v| off(v.position_mm())) {
         assert!(copper.contains(&ObjectRef::Via { id: v.id }), "{v:?}");
         pieces += 1;
     }
@@ -141,7 +148,7 @@ fn every_piece_off_the_board_is_told_and_blocks() -> Fallible<()> {
     }
     assert!(pieces > 12, "{pieces}");
     // Over a cutout is off the board too.
-    let over = project.vias.iter().find(|v| v.position == [30.0, 32.0]);
+    let over = project.vias.iter().find(|v| v.position == pt([30.0, 32.0]));
     let over = over.ok_or("the via over the cutout")?.id;
     assert!(copper.contains(&ObjectRef::Via { id: over }));
     // Each is an error of the production check.
@@ -335,14 +342,14 @@ fn a_waiver_off_the_board_holds_only_as_far_as_it_was_accepted() -> Fallible<()>
     use crate::fabrication::FabricationCommand;
     use crate::{Engine, Operation};
     let showcase = Engine::showcase()?;
-    let [width, height] = showcase.project().board_size;
+    let [width, height] = showcase.project().board_size_mm();
     let x = width / 2.0;
     // A track up from the middle of the top edge, `to` mm past it: the one
     // there, or a new one.
     let with = |file: &crate::format::EditorFile, to: f64| -> Fallible<Engine> {
         let mut file = file.clone();
-        let start = [x, height + 2.0];
-        let end = [x, height + to - 0.2];
+        let start = pt([x, height + 2.0]);
+        let end = pt([x, height + to - 0.2]);
         match file.project.tracks.iter_mut().find(|t| t.start == start) {
             Some(t) => t.end = end,
             None => {
@@ -353,8 +360,9 @@ fn a_waiver_off_the_board_holds_only_as_far_as_it_was_accepted() -> Fallible<()>
                     net,
                     start,
                     end,
-                    width: 0.4,
+                    width_nm: nm(0.4),
                     layer: CopperLayer::Top,
+                    teardrop: None,
                     locked: false,
                 });
             }
@@ -438,7 +446,7 @@ fn what_is_off_the_board_says_how_far() -> Fallible<()> {
     }
     assert!(holes > 0, "{findings:#?}");
     // The via over the cutout, 0.6 mm across, lies wholly in it.
-    let over = project.vias.iter().find(|v| v.position == [30.0, 32.0]);
+    let over = project.vias.iter().find(|v| v.position == pt([30.0, 32.0]));
     let over = ObjectRef::Via {
         id: over.ok_or("the via")?.id,
     };

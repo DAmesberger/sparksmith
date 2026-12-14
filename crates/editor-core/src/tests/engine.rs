@@ -359,8 +359,9 @@ fn an_edit_copies_only_the_sections_it_writes() -> Result<()> {
         &mut engine,
         Operation::Layout(LayoutCommand::SetTrack {
             id: track,
-            width: Some(before.tracks[0].width + 0.05),
+            width: Some(before.tracks[0].width_mm() + 0.05),
             layer: None,
+            teardrop: None,
         }),
     )?;
     let after = engine.project();
@@ -565,21 +566,24 @@ fn undo_steps_carry_their_title_and_area() -> Result<()> {
     assert_eq!(engine.undo_step(), Some(unit.clone()));
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: [placed.position[0] + 0.5, placed.position[1]],
-            rotation_deg: placed.rotation_deg,
-            layer: placed.layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance: r1,
+                position: [placed.position_mm()[0] + 0.5, placed.position_mm()[1]],
+                rotation_deg: placed.rotation_deg(),
+                layer: placed.layer,
+            }],
+            copper: None,
         }),
     )?;
     let part = Step {
-        title: "Move a placed part",
+        title: "Move several parts together",
         area: Area::Pcb,
-        subject: Some("R1".into()),
+        subject: None,
         label: None,
     };
     assert_eq!(engine.undo_step(), Some(part.clone()));
-    assert_eq!(part.line(), "Move R1", "named by its part");
+    assert_eq!(part.line(), "Move several parts together");
     engine.undo()?;
     assert_eq!(
         (engine.undo_step(), engine.redo_step()),
@@ -819,8 +823,7 @@ fn routed_project_and_incomplete_drafts_roundtrip_through_the_document() -> Resu
             },
         });
     })?;
-    let bytes = format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(format::decode(&bytes)?)?;
+    let opened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(opened.drafts(), engine.drafts());
     assert!(opened.drafts().get(empty).is_some());
     assert_eq!(opened.project(), engine.project());
@@ -857,8 +860,13 @@ fn corrupt_newer_and_invalid_documents_leave_engine_and_history_unchanged() -> R
     unplaced_wire["project"]["occurrences"] = json!([]);
     let mut stamp = serde_json::to_value(&before)?;
     stamp["project"]["library"]["components"][0]["verified"] = json!(true);
+    let parse_and_validate = |bytes: &[u8]| -> Result<format::EditorFile> {
+        let file: format::EditorFile = serde_json::from_slice(bytes)?;
+        file.validate()?;
+        Ok(file)
+    };
     assert!(matches!(
-        format::decode(&serde_json::to_vec(&newer)?),
+        parse_and_validate(&serde_json::to_vec(&newer)?),
         Err(Error::Unsupported(_))
     ));
     // Package looks are read from the built-in material table: a project of
@@ -867,7 +875,7 @@ fn corrupt_newer_and_invalid_documents_leave_engine_and_history_unchanged() -> R
     materials["project"]["material_table"] =
         json!(crate::materials::BUILTIN_REVISION.wrapping_add(1));
     assert!(matches!(
-        format::decode(&serde_json::to_vec(&materials)?),
+        parse_and_validate(&serde_json::to_vec(&materials)?),
         Err(Error::Unsupported(_))
     ));
     for bytes in [
@@ -882,7 +890,7 @@ fn corrupt_newer_and_invalid_documents_leave_engine_and_history_unchanged() -> R
         serde_json::to_vec(&stamp)?,
     ] {
         assert!(
-            format::decode(&bytes)
+            parse_and_validate(&bytes)
                 .and_then(|file| engine.replace_document(file))
                 .is_err()
         );
@@ -893,13 +901,12 @@ fn corrupt_newer_and_invalid_documents_leave_engine_and_history_unchanged() -> R
     let mut unsafe_draft = before.clone();
     for draft in &mut unsafe_draft.drafts.items {
         if let crate::library::Definition::Footprint(f) = &mut draft.definition {
-            // Pad positions are whole nanometres; the f64 custom outline
-            // can still be non-finite.
-            f.pads[0].shape = crate::library::PadShape::Custom {
-                outline: crate::library::Outline {
-                    start: [f64::INFINITY, 0.0],
-                    segments: Vec::new(),
-                },
+            // Pad geometry is whole nanometres; a round-rect ratio is still f64.
+            f.pads[0].shape = crate::library::PadShape::RoundRect {
+                size: pt([1.0, 1.0]),
+                radius_ratio: f64::INFINITY,
+                max_radius_nm: None,
+                corners: crate::library::CornerMask::ALL,
             };
         }
     }
@@ -915,12 +922,11 @@ fn encoding_is_bounded_and_validated() -> Result<()> {
     let engine = Engine::demo()?;
     let mut invalid = engine.to_file();
     invalid.drafts.items[0].meta.provenance = "x".repeat(4097);
-    assert!(format::encode(&invalid).is_err());
+    assert!(format::encode_tree(&invalid).is_err());
     assert!(
-        format::encode_bounded(&"x".repeat(format::MAX_FILE_BYTES)).is_err(),
+        format::tree_document_len(&engine.to_file(), 64).is_err(),
         "serialization is bounded before writing"
     );
-    assert!(format::decode(&vec![b' '; format::MAX_FILE_BYTES + 1]).is_err());
     Ok(())
 }
 
@@ -934,10 +940,11 @@ fn tracks_on_removed_terminals_fail_validation_instead_of_retagging() -> Result<
     project.tracks.push(Track {
         id,
         net: net + 1000,
-        start: [5.0, 5.0],
-        end: [6.0, 5.0],
-        width: 0.3,
+        start: pt([5.0, 5.0]),
+        end: pt([6.0, 5.0]),
+        width_nm: nm(0.3),
         layer: Layer::Top.into(),
+        teardrop: None,
         locked: false,
     });
     assert!(crate::validate::project(&project).is_err());

@@ -817,7 +817,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 active_strategy,
                 &global_crit,
                 &space,
-                work.board_size,
+                work.board_size_mm(),
                 &mut l3a_victim_rank,
             );
 
@@ -1226,7 +1226,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 active_strategy,
                 &global_slow,
                 &space,
-                work.board_size,
+                work.board_size_mm(),
                 &mut l3a_victim_rank,
             );
 
@@ -3560,8 +3560,10 @@ fn plane_fallback_cuts_under_critical(
             if np.abs_diff(cp) != 1 {
                 continue;
             }
-            let margin = 0.5 * (nt.width + ct.width) + 0.5;
-            if crate::geometry::segments_gap(nt.start, nt.end, ct.start, ct.end) <= margin {
+            let margin = 0.5 * (nt.width_mm() + ct.width_mm()) + 0.5;
+            if crate::geometry::segments_gap(nt.start_mm(), nt.end_mm(), ct.start_mm(), ct.end_mm())
+                <= margin
+            {
                 return true;
             }
         }
@@ -3588,7 +3590,7 @@ pub(crate) fn insert_stage3_return_stitching_vias(
         tracks_by_net
             .entry(t.net)
             .or_default()
-            .push((t.layer, t.start, t.end));
+            .push((t.layer, t.start_mm(), t.end_mm()));
     }
 
     // Collect unstitched Stage 3 critical layer-change vias deterministically.
@@ -3610,11 +3612,12 @@ pub(crate) fn insert_stage3_return_stitching_vias(
         let Some(net_tracks) = tracks_by_net.get(&v.net) else {
             continue;
         };
-        let reach = v.diameter * 0.5 + 0.15;
+        let reach = v.diameter_mm() * 0.5 + 0.15;
+        let v_pos = v.position_mm();
         let mut layers: Vec<CopperLayer> = Vec::new();
         for &(layer, start, end) in net_tracks {
-            if (crate::geometry::distance(v.position, start) <= reach
-                || crate::geometry::distance(v.position, end) <= reach)
+            if (crate::geometry::distance(v_pos, start) <= reach
+                || crate::geometry::distance(v_pos, end) <= reach)
                 && !layers.contains(&layer)
             {
                 layers.push(layer);
@@ -3628,12 +3631,12 @@ pub(crate) fn insert_stage3_return_stitching_vias(
             from_ref: (fl, Some(ref_a)),
             to_ref: (tl, Some(ref_b)),
             ..
-        } = check_via_return_stitching(work, &ref_index, v.position, layers[0], layers[1], 2.0)
+        } = check_via_return_stitching(work, &ref_index, v_pos, layers[0], layers[1], 2.0)
             && ref_a == ref_b
             && fl != tl
             && ref_index.is_gnd_like_net_id(ref_a)
         {
-            targets.push((v.position, fl, tl, ref_a));
+            targets.push((v_pos, fl, tl, ref_a));
         }
     }
 
@@ -3642,7 +3645,7 @@ pub(crate) fn insert_stage3_return_stitching_vias(
     }
 
     let board_ring = work.board().outer.flatten(0.25);
-    let tented = work.rules.effective().mask.tent_vias;
+    let tenting = work.rules.effective().mask.via_tenting;
     let mut inserted = 0usize;
     let anchor = super::connect::drc_defect_counts(work);
 
@@ -3657,7 +3660,7 @@ pub(crate) fn insert_stage3_return_stitching_vias(
             v.net == gnd_net
                 && v.on(fl, ref_index.stack())
                 && v.on(tl, ref_index.stack())
-                && crate::geometry::distance(via_pos, v.position) <= 2.0
+                && crate::geometry::distance(via_pos, v.position_mm()) <= 2.0
         }) {
             continue;
         }
@@ -3679,15 +3682,23 @@ pub(crate) fn insert_stage3_return_stitching_vias(
                 let Ok(vid) = trial.allocate() else {
                     break 'search;
                 };
+                let (Ok(pos_nm), Ok(drill_nm), Ok(diameter_nm)) = (
+                    crate::units::PointNm::from_mm_f64_rounded(cand),
+                    crate::units::Nm::from_mm_f64_rounded(drill),
+                    crate::units::Nm::from_mm_f64_rounded(diameter),
+                ) else {
+                    continue;
+                };
                 trial.vias.push(Via {
                     id: vid,
                     net: gnd_net,
-                    position: cand,
-                    drill,
-                    diameter,
+                    position: pos_nm,
+                    drill_nm,
+                    diameter_nm,
                     span: ViaSpan::Through,
-                    tented,
+                    tenting,
                     fill: Default::default(),
+                    backdrill: None,
                     locked: false,
                 });
                 if !super::connect::adds_drc_defect(&anchor, &trial) {
@@ -4002,7 +4013,7 @@ fn net_track_len(project: &Project, net: Id) -> f64 {
         .tracks
         .iter()
         .filter(|t| t.net == net)
-        .map(|t| crate::geometry::distance(t.start, t.end))
+        .map(|t| crate::geometry::distance(t.start_mm(), t.end_mm()))
         .sum()
 }
 
@@ -4065,7 +4076,7 @@ fn via_hops(project: &Project, net: Id) -> Vec<(Point, Point, CopperLayer)> {
         .vias
         .iter()
         .filter(|v| v.net == net && !v.locked)
-        .map(|v| v.position)
+        .map(|v| v.position_mm())
         .collect();
     if vias.len() < 2 {
         return Vec::new();
@@ -4075,8 +4086,12 @@ fn via_hops(project: &Project, net: Id) -> Vec<(Point, Point, CopperLayer)> {
     let tracks: Vec<&crate::model::Track> =
         project.tracks.iter().filter(|t| t.net == net).collect();
     for (i, t) in tracks.iter().enumerate() {
-        adj.entry((t.layer, quant_mm(t.start))).or_default().push(i);
-        adj.entry((t.layer, quant_mm(t.end))).or_default().push(i);
+        adj.entry((t.layer, quant_mm(t.start_mm())))
+            .or_default()
+            .push(i);
+        adj.entry((t.layer, quant_mm(t.end_mm())))
+            .or_default()
+            .push(i);
     }
     let mut hops = Vec::new();
     let mut seen: BTreeSet<usize> = BTreeSet::new();
@@ -4095,11 +4110,13 @@ fn via_hops(project: &Project, net: Id) -> Vec<(Point, Point, CopperLayer)> {
             let mut used = vec![idx];
             let end = loop {
                 let t = tracks[idx];
-                len += crate::geometry::distance(t.start, t.end);
-                let (next_q, next_p) = if quant_mm(t.start) == cur {
-                    (quant_mm(t.end), t.end)
+                let t_start = t.start_mm();
+                let t_end = t.end_mm();
+                len += crate::geometry::distance(t_start, t_end);
+                let (next_q, next_p) = if quant_mm(t_start) == cur {
+                    (quant_mm(t_end), t_end)
                 } else {
-                    (quant_mm(t.start), t.start)
+                    (quant_mm(t_start), t_start)
                 };
                 cur = next_q;
                 if len > VIA_HOP_MAX_MM {
@@ -4149,7 +4166,7 @@ fn net_max_track_width(project: &Project, net: Id) -> f64 {
         .tracks
         .iter()
         .filter(|t| t.net == net)
-        .map(|t| t.width)
+        .map(|t| t.width_mm())
         .fold(0.0, f64::max)
 }
 
@@ -4199,7 +4216,8 @@ fn ripup_improvement_candidates(
             for t in &project.tracks {
                 if t.net != net
                     && t.layer != hop_layer
-                    && crate::geometry::segments_gap(a, b, t.start, t.end) < reach + 0.5 * t.width
+                    && crate::geometry::segments_gap(a, b, t.start_mm(), t.end_mm())
+                        < reach + 0.5 * t.width_mm()
                 {
                     blockers.insert(t.net);
                 }
@@ -4561,9 +4579,11 @@ fn choose_ripup_victims_inner(
         if t.locked || !victim_eligible(t.net) {
             continue;
         }
-        let d_seg = crate::geometry::segments_gap(a, b, t.start, t.end);
-        let d_a = crate::geometry::segments_gap(a, a, t.start, t.end);
-        let d_b = crate::geometry::segments_gap(b, b, t.start, t.end);
+        let t_start = t.start_mm();
+        let t_end = t.end_mm();
+        let d_seg = crate::geometry::segments_gap(a, b, t_start, t_end);
+        let d_a = crate::geometry::segments_gap(a, a, t_start, t_end);
+        let d_b = crate::geometry::segments_gap(b, b, t_start, t_end);
         let d = d_seg.min(d_a).min(d_b);
         if d <= search_radius {
             scored
@@ -4576,9 +4596,10 @@ fn choose_ripup_victims_inner(
         if v.locked || !victim_eligible(v.net) {
             continue;
         }
-        let d = crate::geometry::segments_gap(v.position, v.position, a, b)
-            .min(crate::geometry::distance(v.position, a))
-            .min(crate::geometry::distance(v.position, b));
+        let v_pos = v.position_mm();
+        let d = crate::geometry::segments_gap(v_pos, v_pos, a, b)
+            .min(crate::geometry::distance(v_pos, a))
+            .min(crate::geometry::distance(v_pos, b));
         if d <= search_radius {
             scored
                 .entry(v.net)
@@ -4672,8 +4693,8 @@ fn choose_endpoint_seal_victims(
         if t.locked || !victim_eligible(t.net) {
             continue;
         }
-        let d_a = crate::geometry::segments_gap(a, a, t.start, t.end);
-        let d_b = crate::geometry::segments_gap(b, b, t.start, t.end);
+        let d_a = crate::geometry::segments_gap(a, a, t.start_mm(), t.end_mm());
+        let d_b = crate::geometry::segments_gap(b, b, t.start_mm(), t.end_mm());
         let d_end = d_a.min(d_b);
         if d_end <= END_SEAL_RADIUS_MM {
             scored
@@ -4686,8 +4707,8 @@ fn choose_endpoint_seal_victims(
         if v.locked || !victim_eligible(v.net) {
             continue;
         }
-        let d_end =
-            crate::geometry::distance(v.position, a).min(crate::geometry::distance(v.position, b));
+        let v_pos = v.position_mm();
+        let d_end = crate::geometry::distance(v_pos, a).min(crate::geometry::distance(v_pos, b));
         if d_end <= END_SEAL_RADIUS_MM {
             scored
                 .entry(v.net)
@@ -4911,6 +4932,15 @@ fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::units::{Angle, Nm, PointNm};
+
+    fn pt_nm(p: Point) -> PointNm {
+        PointNm::from_mm_f64_rounded(p).unwrap_or_default()
+    }
+
+    fn nm_mm(mm: f64) -> Nm {
+        Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+    }
 
     #[test]
     fn stale_plane_fills_are_computed_before_routing()
@@ -5026,28 +5056,31 @@ mod tests {
         p.tracks.push(crate::model::Track {
             id: 5001,
             net: 1,
-            start: [10.0, 5.0],
-            end: [10.0, 25.0],
-            width: 0.25,
+            start: pt_nm([10.0, 5.0]),
+            end: pt_nm([10.0, 25.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(crate::model::Track {
             id: 5002,
             net: 2,
-            start: [10.5, 5.0],
-            end: [10.5, 25.0],
-            width: 0.25,
+            start: pt_nm([10.5, 5.0]),
+            end: pt_nm([10.5, 25.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(crate::model::Track {
             id: 5003,
             net: 3,
-            start: [11.0, 5.0],
-            end: [11.0, 25.0],
-            width: 0.25,
+            start: pt_nm([11.0, 5.0]),
+            end: pt_nm([11.0, 25.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         let stages = BTreeMap::from([
@@ -5120,12 +5153,20 @@ mod tests {
             n1.name = "GND".into();
         }
         let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Outline {
-            start: [x0, y0],
+            start: pt_nm([x0, y0]),
             segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
+                Segment::Line {
+                    to: pt_nm([x1, y0]),
+                },
+                Segment::Line {
+                    to: pt_nm([x1, y1]),
+                },
+                Segment::Line {
+                    to: pt_nm([x0, y1]),
+                },
+                Segment::Line {
+                    to: pt_nm([x0, y0]),
+                },
             ],
         };
         let make_gnd = |id: Id, layer: CopperLayer| {
@@ -5144,7 +5185,12 @@ mod tests {
             f.computed = Some(FilledCopper {
                 key: format!("g{id}"),
                 regions: vec![FilledRegion {
-                    outer: vec![[0.5, 0.5], [39.5, 0.5], [39.5, 39.5], [0.5, 39.5]],
+                    outer: vec![
+                        pt_nm([0.5, 0.5]),
+                        pt_nm([39.5, 0.5]),
+                        pt_nm([39.5, 39.5]),
+                        pt_nm([0.5, 39.5]),
+                    ],
                     holes: Vec::new(),
                 }],
                 removed_islands: 0,
@@ -5160,30 +5206,33 @@ mod tests {
         p.tracks.push(Track {
             id: 8910,
             net: 2,
-            start: [20.0, 20.0],
-            end: [25.0, 20.0],
-            width: 0.2,
+            start: pt_nm([20.0, 20.0]),
+            end: pt_nm([25.0, 20.0]),
+            width_nm: nm_mm(0.2),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(Track {
             id: 8911,
             net: 2,
-            start: [25.0, 20.0],
-            end: [30.0, 20.0],
-            width: 0.2,
+            start: pt_nm([25.0, 20.0]),
+            end: pt_nm([30.0, 20.0]),
+            width_nm: nm_mm(0.2),
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
         p.vias.push(Via {
             id: 8912,
             net: 2,
-            position: [25.0, 20.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm([25.0, 20.0]),
+            drill_nm: nm_mm(0.3),
+            diameter_nm: nm_mm(0.6),
             span: ViaSpan::Through,
-            tented: true,
+            tenting: crate::model::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
 
@@ -5380,14 +5429,16 @@ mod tests {
             .iter()
             .filter(|t| t.net == power_net || t.net == critical_net)
             .map(|t| {
+                let ts = t.start_mm();
+                let te = t.end_mm();
                 (
                     t.net,
                     t.layer,
                     [
-                        (t.start[0] * 1000.0).round() as i64,
-                        (t.start[1] * 1000.0).round() as i64,
-                        (t.end[0] * 1000.0).round() as i64,
-                        (t.end[1] * 1000.0).round() as i64,
+                        (ts[0] * 1000.0).round() as i64,
+                        (ts[1] * 1000.0).round() as i64,
+                        (te[0] * 1000.0).round() as i64,
+                        (te[1] * 1000.0).round() as i64,
                     ],
                 )
             })
@@ -5609,8 +5660,8 @@ mod tests {
                 p.instances.push(inst);
                 let mut pl = template_pl.clone();
                 pl.instance = inst_id;
-                pl.position = pos;
-                pl.rotation_deg = 0.0;
+                pl.position = pt_nm(pos);
+                pl.rotation_mdeg = Angle::ZERO;
                 pl.layer = crate::model::Layer::Top;
                 pl.locked = false;
                 p.placements.push(pl);
@@ -5827,10 +5878,11 @@ mod tests {
         regressed_drc.tracks.push(crate::model::Track {
             id: 98001,
             net: any_net,
-            start: [-50.0, -50.0],
-            end: [-40.0, -50.0],
-            width: 0.25,
+            start: pt_nm([-50.0, -50.0]),
+            end: pt_nm([-40.0, -50.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         assert!(
@@ -5855,18 +5907,26 @@ mod tests {
         use crate::model::{Fill, Stackup};
 
         let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Outline {
-            start: [x0, y0],
+            start: pt_nm([x0, y0]),
             segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
+                Segment::Line {
+                    to: pt_nm([x1, y0]),
+                },
+                Segment::Line {
+                    to: pt_nm([x1, y1]),
+                },
+                Segment::Line {
+                    to: pt_nm([x0, y1]),
+                },
+                Segment::Line {
+                    to: pt_nm([x0, y0]),
+                },
             ],
         };
 
         let engine = Engine::demo()?;
         let mut p = engine.project().clone();
-        p.board_size = [40.0, 30.0];
+        p.board_size = pt_nm([40.0, 30.0]);
         p.stackup = Stackup::preset(2)?;
         p.fills.clear();
         let gnd_id = p.nets[0].id;
@@ -5927,28 +5987,31 @@ mod tests {
         p.tracks.push(crate::model::Track {
             id: 99101,
             net: pwr_rail_net,
-            start: [10.0, 10.0],
-            end: [20.0, 10.0],
-            width: 0.25,
+            start: pt_nm([10.0, 10.0]),
+            end: pt_nm([20.0, 10.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(crate::model::Track {
             id: 99102,
             net: poured_gnd_net,
-            start: [10.0, 10.5],
-            end: [20.0, 10.5],
-            width: 0.25,
+            start: pt_nm([10.0, 10.5]),
+            end: pt_nm([20.0, 10.5]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(crate::model::Track {
             id: 99103,
             net: crit_net,
-            start: [10.0, 11.0],
-            end: [20.0, 11.0],
-            width: 0.25,
+            start: pt_nm([10.0, 11.0]),
+            end: pt_nm([20.0, 11.0]),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
 
@@ -6061,12 +6124,13 @@ mod tests {
             probe.vias.push(Via {
                 id: 99202,
                 net,
-                position: [smd_pad.position[0] + off[0], smd_pad.position[1] + off[1]],
-                drill,
-                diameter,
+                position: pt_nm([smd_pad.position[0] + off[0], smd_pad.position[1] + off[1]]),
+                drill_nm: nm_mm(drill),
+                diameter_nm: nm_mm(diameter),
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: ViaFill::None,
+                backdrill: None,
                 locked: false,
             });
             if !super::super::connect::adds_drc_defect(
@@ -6191,7 +6255,7 @@ mod tests {
         let engine = Engine::demo()?;
         let mut p = engine.project().clone();
         p.fills.clear();
-        p.board_size = [40.0, 20.0];
+        p.board_size = pt_nm([40.0, 20.0]);
         p.stackup = Stackup::preset(4)?;
         for foil in &mut p.stackup.copper {
             foil.plane = false;
@@ -6199,12 +6263,20 @@ mod tests {
         let gnd = p.nets[0].id;
         let sig = p.nets[1].id;
         let board_outline = Outline {
-            start: [0.0, 0.0],
+            start: pt_nm([0.0, 0.0]),
             segments: vec![
-                Segment::Line { to: [40.0, 0.0] },
-                Segment::Line { to: [40.0, 20.0] },
-                Segment::Line { to: [0.0, 20.0] },
-                Segment::Line { to: [0.0, 0.0] },
+                Segment::Line {
+                    to: pt_nm([40.0, 0.0]),
+                },
+                Segment::Line {
+                    to: pt_nm([40.0, 20.0]),
+                },
+                Segment::Line {
+                    to: pt_nm([0.0, 20.0]),
+                },
+                Segment::Line {
+                    to: pt_nm([0.0, 0.0]),
+                },
             ],
         };
         // Inner(1) GND plane + Bottom outer GND pour: Inner(1) is a foreign plane
@@ -6257,7 +6329,7 @@ mod tests {
         p.tracks.clear();
         p.vias.clear();
         p.fills.clear();
-        p.board_size = [40.0, 20.0];
+        p.board_size = pt_nm([40.0, 20.0]);
         let target_net = p.nets[0].id;
         let plane_net = p.nets[1].id;
         let end_net: Id = 9001;
@@ -6269,12 +6341,20 @@ mod tests {
             layer: CopperLayer::Bottom,
             region: FillRegion::Drawn,
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt_nm([0.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [40.0, 0.0] },
-                    Segment::Line { to: [40.0, 20.0] },
-                    Segment::Line { to: [0.0, 20.0] },
-                    Segment::Line { to: [0.0, 0.0] },
+                    Segment::Line {
+                        to: pt_nm([40.0, 0.0]),
+                    },
+                    Segment::Line {
+                        to: pt_nm([40.0, 20.0]),
+                    },
+                    Segment::Line {
+                        to: pt_nm([0.0, 20.0]),
+                    },
+                    Segment::Line {
+                        to: pt_nm([0.0, 0.0]),
+                    },
                 ],
             },
             name: "GND".into(),
@@ -6288,9 +6368,10 @@ mod tests {
             id: 99410,
             net: plane_net,
             layer: CopperLayer::Top,
-            start: [5.0, 10.2],
-            end: [5.5, 10.2],
-            width: 0.25,
+            start: pt_nm([5.0, 10.2]),
+            end: pt_nm([5.5, 10.2]),
+            width_nm: nm_mm(0.25),
+            teardrop: None,
             locked: false,
         });
         // Endpoint-sealing signal track 0.4 mm from `a = (5, 10)`.
@@ -6298,9 +6379,10 @@ mod tests {
             id: 99411,
             net: end_net,
             layer: CopperLayer::Top,
-            start: [5.0, 10.4],
-            end: [6.0, 10.4],
-            width: 0.2,
+            start: pt_nm([5.0, 10.4]),
+            end: pt_nm([6.0, 10.4]),
+            width_nm: nm_mm(0.2),
+            teardrop: None,
             locked: false,
         });
         // Mid-span crossing track crossing straight segment `(5,10)->(25,10)` at x=15.
@@ -6308,9 +6390,10 @@ mod tests {
             id: 99412,
             net: mid_net,
             layer: CopperLayer::Top,
-            start: [15.0, 8.0],
-            end: [15.0, 12.0],
-            width: 0.2,
+            start: pt_nm([15.0, 8.0]),
+            end: pt_nm([15.0, 12.0]),
+            width_nm: nm_mm(0.2),
+            teardrop: None,
             locked: false,
         });
 

@@ -436,7 +436,7 @@ fn ce04_two_units_share_one_package_placement_and_identity() -> Result<()> {
     assert_eq!(engine.document(), &before, "cancel is not applying");
 
     // Save and reopen keeps every ID, pin, unit state and marker.
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project(), engine.project());
     assert_eq!(states(&reopened, q1)?, states(&engine, q1)?);
     Ok(())

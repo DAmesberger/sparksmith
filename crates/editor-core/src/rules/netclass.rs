@@ -4,11 +4,12 @@
 //! entries assign one.
 use super::signal::SignalRules;
 use super::{
-    ClearanceSide, CopperObject, MAX_PROFILE_TEXT, MAX_RULE_MM, PadConnection, ProjectRules,
-    Resolved, RuleKey, RuleSource, RulesCommand,
+    ClearanceSide, CopperObject, MAX_PROFILE_TEXT, MAX_RULE_MM, MAX_RULE_NM, PadConnection,
+    ProjectRules, Resolved, RuleKey, RuleSource, RulesCommand,
 };
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,41 +139,37 @@ pub struct NetClassSpec {
     /// Unique (case-insensitively) and non-blank.
     pub name: String,
     /// The Route tool's width for this class's nets.
-    #[serde(default)]
-    pub track_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_width_nm: Option<Nm>,
     /// The narrowest track routing accepts on this class's nets (at
     /// least the effective rule minimum, which also applies when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_width_min: Option<f64>,
+    pub track_width_min_nm: Option<Nm>,
     /// Least gap from this class's copper to any other net's copper.
-    #[serde(default)]
-    pub clearance: Option<f64>,
-    /// Least gap between this class's copper and another net's fill, in
-    /// place of `clearance`; unset, `clearance` applies to fills too.
-    /// Tracks and pads never read it. The effective rule's fill clearances
-    /// remain the floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fill_clearance: Option<f64>,
-    #[serde(default)]
-    pub via_drill: Option<f64>,
-    #[serde(default)]
-    pub via_diameter: Option<f64>,
+    pub clearance_nm: Option<Nm>,
+    /// Least gap between this class's copper and another net's fill, in
+    /// place of `clearance_nm`; unset, `clearance_nm` applies to fills too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_clearance_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_drill_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_diameter_nm: Option<Nm>,
     /// The vias its nets may have; unset, any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vias: Option<ClassVias>,
     /// The copper layers its tracks may use; unset, any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<ClassLayer>>,
-    /// Track width of this class's differential pairs (the derived
-    /// width when a differential impedance target is set and this is
-    /// unset).
-    #[serde(default)]
-    pub diff_pair_width: Option<f64>,
+    /// Track width of this class's differential pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_pair_width_nm: Option<Nm>,
     /// Edge-to-edge gap of this class's differential pairs.
-    #[serde(default)]
-    pub diff_pair_gap: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_pair_gap_nm: Option<Nm>,
     /// How fills of this class's nets join its pads.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_connection: Option<PadConnection>,
     /// Impedance targets and pair limits (`rules::signal`).
     #[serde(default, skip_serializing_if = "SignalRules::is_empty")]
@@ -187,18 +184,18 @@ pub struct NetClassSpec {
 pub struct NetClass {
     pub id: NetClassId,
     pub name: String,
-    #[serde(default)]
-    pub track_width: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_width_min: Option<f64>,
-    #[serde(default)]
-    pub clearance: Option<f64>,
+    pub track_width_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fill_clearance: Option<f64>,
-    #[serde(default)]
-    pub via_drill: Option<f64>,
-    #[serde(default)]
-    pub via_diameter: Option<f64>,
+    pub track_width_min_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_clearance_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_drill_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_diameter_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vias: Option<ClassVias>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,11 +205,11 @@ pub struct NetClass {
     /// `layers`, or leaving a layer out here, settles it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moved_layers: Vec<ClassLayer>,
-    #[serde(default)]
-    pub diff_pair_width: Option<f64>,
-    #[serde(default)]
-    pub diff_pair_gap: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_pair_width_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_pair_gap_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_connection: Option<PadConnection>,
     #[serde(default, skip_serializing_if = "SignalRules::is_empty")]
     pub signal: SignalRules,
@@ -225,31 +222,36 @@ impl NetClass {
         Self {
             id,
             name: s.name,
-            track_width: s.track_width,
-            track_width_min: s.track_width_min,
-            clearance: s.clearance,
-            fill_clearance: s.fill_clearance,
-            via_drill: s.via_drill,
-            via_diameter: s.via_diameter,
+            track_width_nm: s.track_width_nm,
+            track_width_min_nm: s.track_width_min_nm,
+            clearance_nm: s.clearance_nm,
+            fill_clearance_nm: s.fill_clearance_nm,
+            via_drill_nm: s.via_drill_nm,
+            via_diameter_nm: s.via_diameter_nm,
             vias: s.vias,
             layers: s.layers,
             moved_layers: Vec::new(),
-            diff_pair_width: s.diff_pair_width,
-            diff_pair_gap: s.diff_pair_gap,
+            diff_pair_width_nm: s.diff_pair_width_nm,
+            diff_pair_gap_nm: s.diff_pair_gap_nm,
             fill_connection: s.fill_connection,
             signal: s.signal,
             electrical: s.electrical,
         }
     }
 
-    /// This class's own clearance for a pair of objects: its fill
+    /// This class's own clearance for a pair of objects (nm): its fill
     /// clearance, when set, if either object is a fill.
-    pub fn clearance_for(&self, against_fill: bool) -> Option<f64> {
+    pub fn clearance_for_nm(&self, against_fill: bool) -> Option<Nm> {
         if against_fill {
-            self.fill_clearance.or(self.clearance)
+            self.fill_clearance_nm.or(self.clearance_nm)
         } else {
-            self.clearance
+            self.clearance_nm
         }
+    }
+
+    /// This class's own clearance for a pair of objects (mm).
+    pub fn clearance_for(&self, against_fill: bool) -> Option<f64> {
+        self.clearance_for_nm(against_fill).map(Nm::to_mm_f64)
     }
 }
 
@@ -278,12 +280,12 @@ pub struct NetClassPattern {
 /// electrical separation the design requires between the two classes (an
 /// isolator's two sides, a mains connector's live and low-voltage pins),
 /// so it applies between the pads of one footprint too.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClassClearance {
     pub a: NetClassId,
     pub b: NetClassId,
-    pub mm: f64,
+    pub nm: Nm,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolation: bool,
 }
@@ -291,6 +293,10 @@ pub struct ClassClearance {
 impl ClassClearance {
     pub fn is(&self, a: NetClassId, b: NetClassId) -> bool {
         (self.a == a && self.b == b) || (self.a == b && self.b == a)
+    }
+
+    pub fn mm(&self) -> f64 {
+        self.nm.to_mm_f64()
     }
 }
 
@@ -323,9 +329,14 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-fn mm_ok(v: Option<f64>, positive: bool) -> bool {
-    v.is_none_or(|mm| {
-        mm.is_finite() && mm <= MAX_RULE_MM && if positive { mm > 0.0 } else { mm >= 0.0 }
+fn nm_ok(v: Option<Nm>, positive: bool) -> bool {
+    v.is_none_or(|nm| {
+        nm <= MAX_RULE_NM
+            && if positive {
+                nm > Nm::ZERO
+            } else {
+                nm >= Nm::ZERO
+            }
     })
 }
 
@@ -338,27 +349,27 @@ fn class_problem(c: &NetClass) -> Option<String> {
     {
         return Some("net_class.name: a net class needs a short, non-blank name".into());
     }
-    if !(mm_ok(c.track_width, true)
-        && mm_ok(c.track_width_min, true)
-        && mm_ok(c.clearance, false)
-        && mm_ok(c.fill_clearance, false)
-        && mm_ok(c.via_drill, true)
-        && mm_ok(c.via_diameter, true)
-        && mm_ok(c.diff_pair_width, true)
-        && mm_ok(c.diff_pair_gap, false))
+    if !(nm_ok(c.track_width_nm, true)
+        && nm_ok(c.track_width_min_nm, true)
+        && nm_ok(c.clearance_nm, false)
+        && nm_ok(c.fill_clearance_nm, false)
+        && nm_ok(c.via_drill_nm, true)
+        && nm_ok(c.via_diameter_nm, true)
+        && nm_ok(c.diff_pair_width_nm, true)
+        && nm_ok(c.diff_pair_gap_nm, false))
     {
         return Some(format!(
             "net_class.bounds: net class {name} needs values of 0–{MAX_RULE_MM} mm"
         ));
     }
-    if let (Some(width), Some(min)) = (c.track_width, c.track_width_min)
+    if let (Some(width), Some(min)) = (c.track_width_nm, c.track_width_min_nm)
         && width < min
     {
         return Some(format!(
             "net_class.width: net class {name} width is below its minimum width"
         ));
     }
-    if let (Some(drill), Some(pad)) = (c.via_drill, c.via_diameter)
+    if let (Some(drill), Some(pad)) = (c.via_drill_nm, c.via_diameter_nm)
         && pad <= drill
     {
         return Some(format!(
@@ -428,7 +439,7 @@ pub(super) fn validate(rules: &ProjectRules) -> Result<()> {
         if !known(p.a)
             || !known(p.b)
             || p.a > p.b
-            || !mm_ok(Some(p.mm), false)
+            || !nm_ok(Some(p.nm), false)
             || !pairs.insert((p.a, p.b))
         {
             return Err(Error::Invalid(
@@ -512,18 +523,18 @@ pub(super) fn apply(rules: &mut ProjectRules, command: RulesCommand) -> Result<O
         RulesCommand::SetClassClearance {
             a,
             b,
-            mm,
+            nm,
             isolation,
         } => {
             exists(rules, a)?;
             exists(rules, b)?;
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             rules.class_clearances.retain(|p| !p.is(a, b));
-            if let Some(mm) = mm {
+            if let Some(nm) = nm {
                 rules.class_clearances.push(ClassClearance {
                     a,
                     b,
-                    mm,
+                    nm,
                     isolation,
                 });
                 rules.class_clearances.sort_by_key(|p| (p.a, p.b));
@@ -556,15 +567,16 @@ pub(super) fn apply(rules: &mut ProjectRules, command: RulesCommand) -> Result<O
 
 impl ProjectRules {
     /// The narrowest track routing accepts on a net of `class`: the larger
-    /// of the effective rule minimum and the class's own minimum.
+    /// of the effective rule minimum and the class's own minimum (mm).
     pub fn track_width_min(&self, class: Option<NetClassId>) -> Resolved<f64> {
+        let base_nm = self.effective().copper.track_width_min_nm;
         let rule = Resolved {
-            value: self.effective().copper.track_width_min,
+            value: base_nm.to_mm_f64(),
             source: self.source_of(RuleKey::TrackWidthMin),
         };
         match class.and_then(|c| self.class(c)) {
-            Some(c) if c.track_width_min.is_some_and(|min| min > rule.value) => Resolved {
-                value: c.track_width_min.unwrap_or(rule.value),
+            Some(c) if c.track_width_min_nm.is_some_and(|min| min > base_nm) => Resolved {
+                value: c.track_width_min_nm.unwrap_or(base_nm).to_mm_f64(),
                 source: RuleSource::NetClass {
                     class: c.name.clone(),
                 },

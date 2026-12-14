@@ -231,10 +231,12 @@ fn shift(
     let k = usize::from(!x);
     for (id, by) in moving {
         if let Some(p) = project.placements.iter_mut().find(|p| p.instance == id) {
-            p.position[k] += by;
-            if !point_valid(p.position) {
+            let mut pos = p.position_mm();
+            pos[k] += by;
+            if !point_valid(pos) {
                 return Err(Error::Invalid("the arranged position is not finite".into()));
             }
+            p.position = crate::units::PointNm::from_mm_f64_rounded(pos)?;
         }
     }
     Ok(())
@@ -339,8 +341,8 @@ pub fn move_parts(
             .iter_mut()
             .find(|p| p.instance == m.instance)
         {
-            p.position = m.position;
-            p.rotation_deg = m.rotation_deg;
+            p.position = crate::units::PointNm::from_mm_f64_rounded(m.position)?;
+            p.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(m.rotation_deg)?;
             p.layer = m.layer;
         }
     }

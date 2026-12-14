@@ -21,10 +21,11 @@ pub fn charges(project: &Project) -> Vec<&Charge> {
     let layers = project.stackup.copper.len();
     let mut out: Vec<&Charge> = Vec::new();
     for charge in project.rules.profile.iter().flat_map(|p| &p.charges) {
-        let falls = project
-            .vias
-            .iter()
-            .any(|v| charge.when.holds(layers, v.fill, v.drill, v.diameter));
+        let falls = project.vias.iter().any(|v| {
+            charge
+                .when
+                .holds_nm(layers, v.fill, v.drill_nm, v.diameter_nm)
+        });
         if falls && !out.iter().any(|c| c.text == charge.text) {
             out.push(charge);
         }

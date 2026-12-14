@@ -10,6 +10,7 @@ use crate::library::{Outline, Segment};
 use crate::model::fill::{FillSettings, FillSpec, Hatch, IslandRemoval};
 use crate::model::{CopperLayer, Fill, Project, Track};
 use crate::rules::{RuleKey, RuleValue, RulesCommand};
+use crate::tests::support::{mdeg, nm, pt};
 use crate::{Engine, Operation};
 
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,10 +45,11 @@ fn track(project: &mut Project, net: Id, layer: CopperLayer, a: Point, b: Point)
     project.tracks.push(Track {
         id,
         net,
-        start: a,
-        end: b,
-        width: 0.25,
+        start: pt(a),
+        end: pt(b),
+        width_nm: nm(0.25),
         layer,
+        teardrop: None,
         locked: false,
     });
     Ok(id)
@@ -55,12 +57,12 @@ fn track(project: &mut Project, net: Id, layer: CopperLayer, a: Point, b: Point)
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
     Outline {
-        start: [x0, y0],
+        start: pt([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line { to: pt([x1, y0]) },
+            Segment::Line { to: pt([x1, y1]) },
+            Segment::Line { to: pt([x0, y1]) },
+            Segment::Line { to: pt([x0, y0]) },
         ],
     }
 }
@@ -194,7 +196,7 @@ fn an_acute_junction_is_one_finding_at_its_apex() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     let found = etch(&project);
     assert_eq!(codes(&found, "board.acute_copper"), 1, "{found:?}");
@@ -212,7 +214,7 @@ fn an_acute_junction_is_one_finding_at_its_apex() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(30.0),
+        RuleValue::Angle(mdeg(30.0)),
     )?;
     assert_eq!(codes(&etch(&project), "board.acute_copper"), 0);
     Ok(())
@@ -227,7 +229,7 @@ fn right_angles_and_straight_joins_are_not_acute() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     track(&mut project, a, CopperLayer::Top, [5.0, 5.0], [15.0, 5.0])?;
     track(&mut project, a, CopperLayer::Top, [15.0, 5.0], [15.0, 15.0])?;
@@ -312,7 +314,7 @@ fn a_track_entering_a_pad_at_a_slant_is_acute() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     let found: Vec<Finding> = etch(&project)
         .into_iter()
@@ -340,7 +342,11 @@ fn a_track_entering_a_pad_at_a_slant_is_acute() -> Fallible {
         [pad.position[0] - 3.0, pad.position[1]],
         pad.position,
     )?;
-    set(&mut square, RuleKey::CopperAngleMin, RuleValue::Angle(90.0))?;
+    set(
+        &mut square,
+        RuleKey::CopperAngleMin,
+        RuleValue::Angle(mdeg(90.0)),
+    )?;
     assert_eq!(codes(&etch(&square), "board.acute_copper"), 0);
     Ok(())
 }
@@ -369,7 +375,7 @@ fn a_track_leaving_a_fill_at_a_slant_is_acute() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     refill(&mut project)?;
     let found = etch(&project);
@@ -416,7 +422,7 @@ fn a_narrow_gap_in_a_pour_is_a_sliver() -> Fallible {
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.5),
+        RuleValue::Length(nm(0.5)),
     )?;
     refill(&mut project)?;
     let found = etch(&project);
@@ -441,7 +447,7 @@ fn a_narrow_gap_in_a_pour_is_a_sliver() -> Fallible {
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.3),
+        RuleValue::Length(nm(0.3)),
     )?;
     refill(&mut project)?;
     assert_eq!(codes(&etch(&project), "board.copper_sliver"), 0);
@@ -492,7 +498,7 @@ fn a_filled_or_unpoured_gap_is_no_sliver() -> Fallible {
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(1.2),
+        RuleValue::Length(nm(1.2)),
     )?;
     refill(&mut project)?;
     let found = etch(&project);
@@ -506,14 +512,14 @@ fn a_filled_or_unpoured_gap_is_no_sliver() -> Fallible {
 fn a_narrow_gap_to_the_board_edge_is_a_sliver() -> Fallible {
     let mut project = bare(false)?;
     let [a, _, gnd] = nets(&project)?;
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let y = 0.45 + 0.125;
     let id = track(&mut project, a, CopperLayer::Bottom, [10.0, y], [30.0, y])?;
     let fill = pour(&mut project, gnd, CopperLayer::Bottom, rect(0.0, 0.0, w, h))?;
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.6),
+        RuleValue::Length(nm(0.6)),
     )?;
     refill(&mut project)?;
     let found = etch(&project);
@@ -578,12 +584,12 @@ fn a_clean_layout_has_no_etch_findings() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.6),
+        RuleValue::Length(nm(0.6)),
     )?;
     refill(&mut project)?;
     let found = etch(&project);
@@ -628,8 +634,9 @@ fn fill_slivers_are_removed_and_thin_hatches_are_reported() -> Fallible {
         .regions
         .iter()
         .map(|r| {
-            std::iter::once(r.outer.clone())
-                .chain(r.holes.iter().cloned())
+            std::iter::once(&r.outer)
+                .chain(r.holes.iter())
+                .map(|ring| ring.iter().map(|p| p.to_mm_f64()).collect())
                 .collect()
         })
         .collect();
@@ -647,9 +654,9 @@ fn fill_slivers_are_removed_and_thin_hatches_are_reported() -> Fallible {
         rect(5.0, 5.0, 35.0, 30.0),
         FillSettings {
             hatch: Some(Hatch {
-                width: 0.15,
-                gap: 0.5,
-                angle_deg: 45.0,
+                width_nm: nm(0.15),
+                gap_nm: nm(0.5),
+                angle_mdeg: mdeg(45.0),
             }),
             islands: IslandRemoval::Never,
             ..FillSettings::default()
@@ -674,38 +681,59 @@ fn the_rules_are_commands_with_bounds() -> Fallible {
             Operation::Rules(RulesCommand::SetOverride { key, value }),
         )
     };
-    set(&mut engine, RuleKey::CopperAngleMin, RuleValue::Angle(60.0))?;
+    set(
+        &mut engine,
+        RuleKey::CopperAngleMin,
+        RuleValue::Angle(mdeg(60.0)),
+    )?;
     set(
         &mut engine,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.35),
+        RuleValue::Length(nm(0.35)),
     )?;
     let etch = engine.project().rules.effective().etch;
-    assert_eq!((etch.copper_angle_min, etch.sliver_width_min), (60.0, 0.35));
+    assert_eq!(
+        (etch.copper_angle_min_mdeg, etch.sliver_width_min_nm),
+        (mdeg(60.0), nm(0.35))
+    );
     let before = engine.project().rules.clone();
     assert!(
         set(
             &mut engine,
             RuleKey::CopperAngleMin,
-            RuleValue::Angle(181.0)
+            RuleValue::Angle(mdeg(181.0))
         )
         .is_err()
     );
-    assert!(set(&mut engine, RuleKey::CopperAngleMin, RuleValue::Angle(-1.0)).is_err());
+    assert!(
+        set(
+            &mut engine,
+            RuleKey::CopperAngleMin,
+            RuleValue::Angle(mdeg(-1.0))
+        )
+        .is_err()
+    );
     assert!(
         set(
             &mut engine,
             RuleKey::SliverWidthMin,
-            RuleValue::Length(-0.1)
+            RuleValue::Length(nm(-0.1))
         )
         .is_err()
     );
-    assert!(set(&mut engine, RuleKey::SliverWidthMin, RuleValue::Angle(1.0)).is_err());
+    assert!(
+        set(
+            &mut engine,
+            RuleKey::SliverWidthMin,
+            RuleValue::Angle(mdeg(1.0))
+        )
+        .is_err()
+    );
     assert_eq!(engine.project().rules, before);
     engine.undo()?;
     assert_eq!(
-        engine.project().rules.effective().etch.sliver_width_min,
-        0.0
+        engine.project().rules.effective().etch.sliver_width_min_nm,
+        crate::units::Nm::ZERO
     );
     Ok(())
 }
@@ -715,7 +743,7 @@ fn the_rules_are_commands_with_bounds() -> Fallible {
 #[test]
 fn the_check_is_cheap_on_ten_thousand_vias() -> Fallible {
     let mut project = crate::layout::via::tests::via_board(10_000, 2_000)?;
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let gnd = project.nets.first().map(|n| n.id).ok_or("no net")?;
     let fill_start = std::time::Instant::now();
     pour(&mut project, gnd, CopperLayer::Bottom, rect(0.0, 0.0, w, h))?;
@@ -723,12 +751,12 @@ fn the_check_is_cheap_on_ten_thousand_vias() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.6),
+        RuleValue::Length(nm(0.6)),
     )?;
     refill(&mut project)?;
     let graph = CopperGraph::of(&project);
@@ -780,18 +808,22 @@ fn etch_rules_leave_fills_fresh() -> Fallible {
     set(
         &mut project,
         RuleKey::CopperAngleMin,
-        RuleValue::Angle(90.0),
+        RuleValue::Angle(mdeg(90.0)),
     )?;
     set(
         &mut project,
         RuleKey::SliverWidthMin,
-        RuleValue::Length(0.6),
+        RuleValue::Length(nm(0.6)),
     )?;
     assert_eq!(fill::inputs_key(&project, id)?, before);
     let f = project.fill(id).ok_or("no fill")?;
     assert!(!fill::is_stale(&project, f));
     // A rule fills read still moves the key.
-    set(&mut project, RuleKey::FillWidthMin, RuleValue::Length(0.3))?;
+    set(
+        &mut project,
+        RuleKey::FillWidthMin,
+        RuleValue::Length(nm(0.3)),
+    )?;
     assert_ne!(fill::inputs_key(&project, id)?, before);
     Ok(())
 }

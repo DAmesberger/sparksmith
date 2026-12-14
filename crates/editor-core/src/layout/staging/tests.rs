@@ -30,7 +30,7 @@ fn assert_staged(project: &Project, before: &[Placement], new: &[Id]) {
         for corner in b.corners() {
             assert!(!board.contains(corner, 0.01), "{id} corner on the board");
         }
-        let at = project.placement_of(*id).map(|p| p.position);
+        let at = project.placement_of(*id).map(|p| p.position_mm());
         assert!(at.is_some_and(|at| {
             at.iter()
                 .all(|v| (WORKING_AREA_MM[0]..=WORKING_AREA_MM[1]).contains(v))
@@ -73,7 +73,10 @@ fn staging_avoids_parts_already_beside_the_board() -> Result<()> {
     let first = board.max[0] + BOARD_MARGIN_MM + 3.0;
     for (k, placement) in project.placements.iter_mut().take(3).enumerate() {
         let k = k as f64;
-        placement.position = [first + 6.0 * k, board.max[1] - 3.0 - 4.0 * k];
+        placement.position = crate::units::PointNm::from_mm_f64_rounded([
+            first + 6.0 * k,
+            board.max[1] - 3.0 - 4.0 * k,
+        ])?;
     }
     let before = project.placements.clone();
     let missing = sync_preview(&project);

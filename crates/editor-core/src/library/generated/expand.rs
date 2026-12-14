@@ -504,7 +504,8 @@ fn component_definition(
         marking: None,
         review: None,
         value_template: None,
-        generic: None,
+        sim_models: Vec::new(),
+        thermal: None,
     })
 }
 
@@ -789,15 +790,14 @@ fn pad_shape(shape: &v1::PadShape) -> Result<PadShape> {
             size: point(*size)?,
         },
         v1::PadShape::Polygon { points } => {
-            let mm = |p: &v1::Point| point(*p).map(PointNm::to_mm_f64);
             let Some(first) = points.first() else {
                 return Err(refused("a polygon pad has no points".into()));
             };
-            let start = mm(first)?;
+            let start = point(*first)?;
             let mut segments = points
                 .iter()
                 .skip(1)
-                .map(|p| Ok(Segment::Line { to: mm(p)? }))
+                .map(|p| Ok(Segment::Line { to: point(*p)? }))
                 .collect::<Result<Vec<_>>>()?;
             segments.push(Segment::Line { to: start });
             PadShape::Custom {
@@ -805,32 +805,51 @@ fn pad_shape(shape: &v1::PadShape) -> Result<PadShape> {
             }
         }
         v1::PadShape::Outline { start, segments } => {
-            let mm = |p: &v1::Point| point(*p).map(PointNm::to_mm_f64);
+            let start = point(*start)?;
+            let mut from = start;
             let segments = segments
                 .iter()
                 .map(|s| {
-                    let to = mm(&s.to)?;
-                    Ok(match s.bulge_ppb {
-                        Some(b) if b != 0 => Segment::Arc {
-                            to,
-                            bulge: bulge(b)?,
-                        },
+                    let to = point(s.to)?;
+                    let seg = match s.bulge_ppb {
+                        Some(b) if b != 0 => {
+                            let b_f64 = bulge(b)?;
+                            let Some(crate::geometry::Shape::Arc {
+                                center, sweep_deg, ..
+                            }) = crate::library::footprint::bulge_arc(
+                                from.to_mm_f64(),
+                                to.to_mm_f64(),
+                                b_f64,
+                            )
+                            else {
+                                return Err(refused("an outline arc is degenerate".into()));
+                            };
+                            let arc = crate::units::ArcNm {
+                                end: to,
+                                centre: PointNm::from_mm_f64_rounded(center)?,
+                                direction: if sweep_deg < 0.0 {
+                                    crate::units::ArcDirection::Clockwise
+                                } else {
+                                    crate::units::ArcDirection::CounterClockwise
+                                },
+                            };
+                            arc.check(from)?;
+                            Segment::Arc(arc)
+                        }
                         _ => Segment::Line { to },
-                    })
+                    };
+                    from = to;
+                    Ok(seg)
                 })
                 .collect::<Result<Vec<_>>>()?;
             PadShape::Custom {
-                outline: Outline {
-                    start: mm(start)?,
-                    segments,
-                },
+                outline: Outline { start, segments },
             }
         }
     })
 }
 
-/// Most |bulge| of an outline arc, in parts per billion (the core's
-/// [`crate::library::footprint::MAX_BULGE`]).
+/// Most |bulge| of an outline arc, in parts per billion (`1e3 * 1e9`).
 const MAX_BULGE_PPB: i64 = 1_000_000_000_000;
 
 /// A bulge in parts per billion as the outline's bulge.
@@ -1108,14 +1127,15 @@ fn polarity(
 /// A generated copper keep-out: its polygon on every copper layer, or on
 /// the outer layer its side names.
 fn polygon_outline(points: &[v1::Point]) -> Result<Outline> {
-    let mm = |p: &v1::Point| point(*p).map(PointNm::to_mm_f64);
-    let start = mm(points
-        .first()
-        .ok_or_else(|| refused("Empty polygon".into()))?)?;
+    let start = point(
+        *points
+            .first()
+            .ok_or_else(|| refused("Empty polygon".into()))?,
+    )?;
     let mut segments = points
         .iter()
         .skip(1)
-        .map(|p| Ok(Segment::Line { to: mm(p)? }))
+        .map(|p| Ok(Segment::Line { to: point(*p)? }))
         .collect::<Result<Vec<_>>>()?;
     segments.push(Segment::Line { to: start });
     Ok(Outline { start, segments })

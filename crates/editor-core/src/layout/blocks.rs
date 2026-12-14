@@ -34,10 +34,10 @@ use crate::model::board::flatten;
 use crate::model::fill::{FillRegion, FillSettings, KeepoutLayers, KeepoutRules};
 use crate::model::floorplan::CorridorNetGroup;
 use crate::model::{
-    CopperLayer, Fill, Keepout, Layer, Placement, Project, Track, Via, ViaFill, ViaSpan,
+    CopperLayer, Fill, Keepout, Layer, Placement, Project, Track, Via, ViaFill, ViaSpan, ViaTenting,
 };
 use crate::rules::{CopperObject, RuleKey};
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -373,19 +373,25 @@ impl BlockMove {
     }
 
     /// `p` moved, turning and mirroring about `middle`.
-    fn pose(&self, p: &Placement, middle: Point) -> Placement {
+    fn pose(&self, p: &Placement, middle: Point) -> Result<Placement> {
         let mut out = p.clone();
+        let mut rot = out.rotation_deg();
         if self.flip {
             // A mirror about the vertical is one about the part's own
             // horizontal (what the side's mirror is) and a half turn.
-            out.rotation_deg = 180.0 - out.rotation_deg;
+            rot = 180.0 - rot;
             out.layer = super::placed::opposite(p.layer);
         }
-        out.position = self.point(p.position, middle);
-        if self.flip || self.turn_deg != 0.0 {
-            out.rotation_deg = (out.rotation_deg + self.turn_deg).rem_euclid(360.0);
+        let pos = self.point(p.position_mm(), middle);
+        if !point_valid(pos) {
+            return Err(Error::Invalid("the moved pose is not finite".into()));
         }
-        out
+        out.position = PointNm::from_mm_f64_rounded(pos)?;
+        if self.flip || self.turn_deg != 0.0 {
+            rot = (rot + self.turn_deg).rem_euclid(360.0);
+            out.rotation_mdeg = Angle::from_degrees_f64_rounded(rot)?;
+        }
+        Ok(out)
     }
 }
 
@@ -393,11 +399,11 @@ impl BlockMove {
 pub fn moved(project: &Project, id: Id, how: &BlockMove) -> Result<Vec<Placement>> {
     let block = find(project, id)?;
     let middle = middle(project, block);
-    Ok(placed_members(project, block)
+    placed_members(project, block)
         .into_iter()
         .filter_map(|m| project.placement_of(m))
         .map(|p| how.pose(p, middle))
-        .collect())
+        .collect()
 }
 
 /// The middle of the bounding box of the block's border.
@@ -456,7 +462,7 @@ pub fn move_block(
     };
 
     for next in moved(project, id, how)? {
-        if !point_valid(next.position) {
+        if !point_valid(next.position_mm()) {
             return Err(Error::Invalid(format!(
                 "{}'s new pose is not finite",
                 outline::part_name(project, next.instance)
@@ -710,8 +716,8 @@ fn pick_anchor_member(project: &Project, block: &Block, preferred: Option<Id>) -
 /// A placement's pose as a frame: reflected on the bottom, turned, moved.
 fn pose_frame(pl: &Placement) -> Transform2 {
     Transform2 {
-        translate: pl.position,
-        rotation_deg: pl.rotation_deg,
+        translate: pl.position_mm(),
+        rotation_deg: pl.rotation_deg(),
         mirror: pl.layer == Layer::Bottom,
     }
 }
@@ -814,11 +820,9 @@ fn block_frame(
         ..chosen
     };
     let off = turned.apply(anchor_local.translate);
+    let anchor_pos = anchor_pl.position_mm();
     Transform2 {
-        translate: [
-            anchor_pl.position[0] - off[0],
-            anchor_pl.position[1] - off[1],
-        ],
+        translate: [anchor_pos[0] - off[0], anchor_pos[1] - off[1]],
         ..chosen
     }
 }
@@ -979,21 +983,22 @@ fn chain_tracks_to_polylines(tracks: &[&Track]) -> Vec<Vec<Point>> {
             continue;
         }
         unused[i] = false;
-        let mut pts = vec![tracks[i].start, tracks[i].end];
+        let mut pts = vec![tracks[i].start_mm(), tracks[i].end_mm()];
         // Extend forward from back.
         loop {
-            let tail = *pts.last().unwrap_or(&tracks[i].end);
+            let tail = *pts.last().unwrap_or(&tracks[i].end_mm());
             let mut found = None;
             for j in 0..tracks.len() {
                 if !unused[j] {
                     continue;
                 }
-                if distance(tail, tracks[j].start) <= ENDPOINT_TOL_MM {
-                    found = Some((j, tracks[j].end));
+                let (js, je) = (tracks[j].start_mm(), tracks[j].end_mm());
+                if distance(tail, js) <= ENDPOINT_TOL_MM {
+                    found = Some((j, je));
                     break;
                 }
-                if distance(tail, tracks[j].end) <= ENDPOINT_TOL_MM {
-                    found = Some((j, tracks[j].start));
+                if distance(tail, je) <= ENDPOINT_TOL_MM {
+                    found = Some((j, js));
                     break;
                 }
             }
@@ -1012,12 +1017,13 @@ fn chain_tracks_to_polylines(tracks: &[&Track]) -> Vec<Vec<Point>> {
                 if !unused[j] {
                     continue;
                 }
-                if distance(head, tracks[j].end) <= ENDPOINT_TOL_MM {
-                    found = Some((j, tracks[j].start));
+                let (js, je) = (tracks[j].start_mm(), tracks[j].end_mm());
+                if distance(head, je) <= ENDPOINT_TOL_MM {
+                    found = Some((j, js));
                     break;
                 }
-                if distance(head, tracks[j].start) <= ENDPOINT_TOL_MM {
-                    found = Some((j, tracks[j].end));
+                if distance(head, js) <= ENDPOINT_TOL_MM {
+                    found = Some((j, je));
                     break;
                 }
             }
@@ -1071,8 +1077,8 @@ pub fn capture_internal_blueprint(
         .ok_or_else(|| Error::Conflict(format!("block {} anchor is not placed", block.name)))?;
     let anchor_flipped = anchor_pl.layer == Layer::Bottom;
     let anchor_tf = Transform2 {
-        translate: anchor_pl.position,
-        rotation_deg: anchor_pl.rotation_deg,
+        translate: anchor_pl.position_mm(),
+        rotation_deg: anchor_pl.rotation_deg(),
         mirror: anchor_flipped,
     };
     let inv_tf = anchor_tf.inverse();
@@ -1095,8 +1101,8 @@ pub fn capture_internal_blueprint(
             continue;
         };
         let member_tf = Transform2 {
-            translate: pl.position,
-            rotation_deg: pl.rotation_deg,
+            translate: pl.position_mm(),
+            rotation_deg: pl.rotation_deg(),
             mirror: pl.layer == Layer::Bottom,
         };
         let local_tf = member_tf.then(&inv_tf);
@@ -1227,24 +1233,25 @@ pub fn capture_internal_blueprint(
             if !net_anchors.contains_key(&v.net) {
                 continue;
             }
+            let vpos = v.position_mm();
             if partition.internal_nets.contains(&v.net) {
                 let in_pour = captured_pour_rings.iter().any(|(nid, ring)| {
-                    *nid == v.net && point_in_or_on_boundary(ring, v.position, ENDPOINT_TOL_MM)
+                    *nid == v.net && point_in_or_on_boundary(ring, vpos, ENDPOINT_TOL_MM)
                 });
-                if in_pour || point_in_or_on_boundary(&boundary_mm, v.position, internal_tol) {
-                    expanded_pts.push(v.position);
+                if in_pour || point_in_or_on_boundary(&boundary_mm, vpos, internal_tol) {
+                    expanded_pts.push(vpos);
                 }
             } else if partition.external_port_nets.contains(&v.net)
-                && !touches_pad_set(v.position, v.net, &external_pad_pts)
+                && !touches_pad_set(vpos, v.net, &external_pad_pts)
             {
                 let in_pour = captured_pour_rings.iter().any(|(nid, ring)| {
-                    *nid == v.net && point_in_or_on_boundary(ring, v.position, ENDPOINT_TOL_MM)
+                    *nid == v.net && point_in_or_on_boundary(ring, vpos, ENDPOINT_TOL_MM)
                 });
                 let near_member_pad = member_pad_pts
                     .get(&v.net)
                     .and_then(|mem| {
                         mem.iter()
-                            .map(|&(c, r)| (distance(v.position, c) - r).max(0.0))
+                            .map(|&(c, r)| (distance(vpos, c) - r).max(0.0))
                             .reduce(f64::min)
                     })
                     .is_some_and(|mem_d| {
@@ -1252,14 +1259,14 @@ pub fn capture_internal_blueprint(
                             .get(&v.net)
                             .and_then(|ext| {
                                 ext.iter()
-                                    .map(|&(c, r)| (distance(v.position, c) - r).max(0.0))
+                                    .map(|&(c, r)| (distance(vpos, c) - r).max(0.0))
                                     .reduce(f64::min)
                             })
                             .unwrap_or(f64::INFINITY);
                         mem_d <= DEFAULT_LOCAL_VIA_MARGIN_MM && mem_d + ENDPOINT_TOL_MM < ext_d
                     });
                 if in_pour || near_member_pad {
-                    expanded_pts.push(v.position);
+                    expanded_pts.push(vpos);
                 }
             }
         }
@@ -1278,7 +1285,12 @@ pub fn capture_internal_blueprint(
     for t in &*project.tracks {
         if partition.internal_nets.contains(&t.net)
             && net_anchors.contains_key(&t.net)
-            && segment_strictly_inside_boundary(&boundary_mm, t.start, t.end, internal_tol)
+            && segment_strictly_inside_boundary(
+                &boundary_mm,
+                t.start_mm(),
+                t.end_mm(),
+                internal_tol,
+            )
         {
             kept_tracks.push(t);
         }
@@ -1286,7 +1298,7 @@ pub fn capture_internal_blueprint(
     for v in &*project.vias {
         if partition.internal_nets.contains(&v.net)
             && net_anchors.contains_key(&v.net)
-            && point_in_or_on_boundary(&boundary_mm, v.position, internal_tol)
+            && point_in_or_on_boundary(&boundary_mm, v.position_mm(), internal_tol)
         {
             kept_vias.push(v);
         }
@@ -1303,19 +1315,21 @@ pub fn capture_internal_blueprint(
             .vias
             .iter()
             .filter(|v| {
+                let vpos = v.position_mm();
                 v.net == net_id
-                    && point_in_or_on_boundary(&boundary_mm, v.position, boundary_tol)
-                    && !touches_pad_set(v.position, net_id, &external_pad_pts)
+                    && point_in_or_on_boundary(&boundary_mm, vpos, boundary_tol)
+                    && !touches_pad_set(vpos, net_id, &external_pad_pts)
             })
             .collect();
         let mut cand_tracks: Vec<&Track> = project
             .tracks
             .iter()
             .filter(|t| {
+                let (ts, te) = (t.start_mm(), t.end_mm());
                 t.net == net_id
-                    && segment_strictly_inside_boundary(&boundary_mm, t.start, t.end, boundary_tol)
-                    && !touches_pad_set(t.start, net_id, &external_pad_pts)
-                    && !touches_pad_set(t.end, net_id, &external_pad_pts)
+                    && segment_strictly_inside_boundary(&boundary_mm, ts, te, boundary_tol)
+                    && !touches_pad_set(ts, net_id, &external_pad_pts)
+                    && !touches_pad_set(te, net_id, &external_pad_pts)
             })
             .collect();
 
@@ -1329,21 +1343,20 @@ pub fn capture_internal_blueprint(
                 if touches_pad_set(pt, net_id, &member_pad_pts) {
                     return true;
                 }
-                if port_vias
-                    .iter()
-                    .any(|v| distance(pt, v.position) <= v.diameter * 0.5 + ENDPOINT_TOL_MM)
-                {
+                if port_vias.iter().any(|v| {
+                    distance(pt, v.position_mm()) <= v.diameter_mm() * 0.5 + ENDPOINT_TOL_MM
+                }) {
                     return true;
                 }
                 snapshot.iter().enumerate().any(|(other_idx, ot)| {
                     other_idx != idx
-                        && (distance(pt, ot.start) <= ENDPOINT_TOL_MM
-                            || distance(pt, ot.end) <= ENDPOINT_TOL_MM)
+                        && (distance(pt, ot.start_mm()) <= ENDPOINT_TOL_MM
+                            || distance(pt, ot.end_mm()) <= ENDPOINT_TOL_MM)
                 })
             };
             let mut next = Vec::with_capacity(cand_tracks.len());
             for (idx, t) in snapshot.iter().enumerate() {
-                if anchored(idx, t.start) && anchored(idx, t.end) {
+                if anchored(idx, t.start_mm()) && anchored(idx, t.end_mm()) {
                     next.push(*t);
                 }
             }
@@ -1359,7 +1372,7 @@ pub fn capture_internal_blueprint(
     // Group kept tracks by `(net, layer, width_nm)` and chain into clean polylines.
     let mut grouped: BTreeMap<(Id, CopperLayer, i64), Vec<&Track>> = BTreeMap::new();
     for t in kept_tracks {
-        let w_nm = Nm::from_mm_f64_rounded(t.width)?.get();
+        let w_nm = t.width_nm.get();
         grouped.entry((t.net, t.layer, w_nm)).or_default().push(t);
     }
 
@@ -1475,9 +1488,9 @@ pub fn capture_internal_blueprint(
         };
         vias.push(BlueprintVia {
             net_anchor,
-            offset_nm: PointNm::from_mm_f64_rounded(inv_tf.apply(v.position))?,
-            drill_nm: Nm::from_mm_f64_rounded(v.drill)?,
-            diameter_nm: Nm::from_mm_f64_rounded(v.diameter)?,
+            offset_nm: PointNm::from_mm_f64_rounded(inv_tf.apply(v.position_mm()))?,
+            drill_nm: v.drill_nm,
+            diameter_nm: v.diameter_nm,
         });
     }
 
@@ -1565,14 +1578,16 @@ pub fn capture_and_store_blueprint(
     Ok(())
 }
 
-fn outline_from_points(pts: &[Point]) -> Outline {
-    let start = pts[0];
+fn outline_from_points(pts: &[Point]) -> Result<Outline> {
+    let start = PointNm::from_mm_f64_rounded(pts[0])?;
     let mut segments = Vec::with_capacity(pts.len());
     for &p in &pts[1..] {
-        segments.push(Segment::Line { to: p });
+        segments.push(Segment::Line {
+            to: PointNm::from_mm_f64_rounded(p)?,
+        });
     }
     segments.push(Segment::Line { to: start });
-    Outline { start, segments }
+    Ok(Outline { start, segments })
 }
 
 /// Find a legal board position for an unplaced instance near `target` (spiral search).
@@ -1654,8 +1669,8 @@ pub fn apply_blueprint(
             at,
             Placement {
                 instance: anchor_id,
-                position: pos,
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded(pos)?,
+                rotation_mdeg: Angle::ZERO,
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -1684,13 +1699,15 @@ pub fn apply_blueprint(
             continue;
         }
         let target_pos = legalize_pose(project, wp.instance, wp.position, wp.rotation_deg, wp.side);
+        let target_pos_nm = PointNm::from_mm_f64_rounded(target_pos)?;
+        let target_rot_mdeg = Angle::from_degrees_f64_rounded(wp.rotation_deg)?;
         if let Some(existing) = project
             .placements
             .iter_mut()
             .find(|p| p.instance == wp.instance)
         {
-            existing.position = target_pos;
-            existing.rotation_deg = wp.rotation_deg;
+            existing.position = target_pos_nm;
+            existing.rotation_mdeg = target_rot_mdeg;
             existing.layer = wp.side;
         } else {
             let at = project
@@ -1700,8 +1717,8 @@ pub fn apply_blueprint(
                 at,
                 Placement {
                     instance: wp.instance,
-                    position: target_pos,
-                    rotation_deg: wp.rotation_deg,
+                    position: target_pos_nm,
+                    rotation_mdeg: target_rot_mdeg,
                     layer: wp.side,
                     locked: false,
                     fill_override: Default::default(),
@@ -1731,12 +1748,17 @@ pub fn apply_blueprint(
         project.tracks.retain(|t| {
             !(stamped_internal_nets.contains(&t.net)
                 && !t.locked
-                && segment_strictly_inside_boundary(&boundary_mm, t.start, t.end, boundary_tol))
+                && segment_strictly_inside_boundary(
+                    &boundary_mm,
+                    t.start_mm(),
+                    t.end_mm(),
+                    boundary_tol,
+                ))
         });
         project.vias.retain(|v| {
             !(stamped_internal_nets.contains(&v.net)
                 && !v.locked
-                && point_in_or_on_boundary(&boundary_mm, v.position, boundary_tol))
+                && point_in_or_on_boundary(&boundary_mm, v.position_mm(), boundary_tol))
         });
     }
 
@@ -1756,12 +1778,12 @@ pub fn apply_blueprint(
     let mut existing_tracks: BTreeSet<TrackSegKey> = project
         .tracks
         .iter()
-        .map(|t| seg_key(t.net, t.layer, t.start, t.end))
+        .map(|t| seg_key(t.net, t.layer, t.start_mm(), t.end_mm()))
         .collect();
     let mut existing_vias: BTreeSet<(Id, QuantPt)> = project
         .vias
         .iter()
-        .map(|v| (v.net, quantize_50um(v.position)))
+        .map(|v| (v.net, quantize_50um(v.position_mm())))
         .collect();
 
     for route in &world.routes {
@@ -1783,10 +1805,11 @@ pub fn apply_blueprint(
                     project.tracks.push(Track {
                         id: tid,
                         net: net_id,
-                        start: a,
-                        end: b,
-                        width: route.width_mm,
+                        start: PointNm::from_mm_f64_rounded(a)?,
+                        end: PointNm::from_mm_f64_rounded(b)?,
+                        width_nm: Nm::from_mm_f64_rounded(route.width_mm)?,
                         layer: route.layer,
+                        teardrop: None,
                         locked: false,
                     });
                 }
@@ -1805,7 +1828,7 @@ pub fn apply_blueprint(
                     net: Some(net_id),
                     layer: route.layer,
                     region: FillRegion::Drawn,
-                    outline: outline_from_points(&route.points),
+                    outline: outline_from_points(&route.points)?,
                     priority: 0,
                     settings: FillSettings::default(),
                     locked: false,
@@ -1820,7 +1843,7 @@ pub fn apply_blueprint(
                 project.keepouts.push(Keepout {
                     id: kid,
                     name: format!("{} keepout", block.name),
-                    outline: outline_from_points(&route.points),
+                    outline: outline_from_points(&route.points)?,
                     layers: KeepoutLayers::Only(vec![route.layer]),
                     forbid: KeepoutRules::default(),
                 });
@@ -1837,12 +1860,13 @@ pub fn apply_blueprint(
         project.vias.push(Via {
             id: vid,
             net: via.net,
-            position: via.position,
-            drill: via.drill_mm,
-            diameter: via.diameter_mm,
+            position: PointNm::from_mm_f64_rounded(via.position)?,
+            drill_nm: Nm::from_mm_f64_rounded(via.drill_mm)?,
+            diameter_nm: Nm::from_mm_f64_rounded(via.diameter_mm)?,
             span: ViaSpan::Through,
-            tented: false,
+            tenting: ViaTenting::None,
             fill: ViaFill::None,
+            backdrill: None,
             locked: false,
         });
     }
@@ -2422,18 +2446,18 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
         .clearance(CopperObject::Pad, None, CopperObject::NpthHole, None)
         .max(0.0);
     for hole in &board.holes {
-        let drill_r = hole.drill * 0.5 + if hole.plated { pth_clear } else { npth_clear };
-        let washer_r = hole.pad_diameter.map_or(0.0, |d| d * 0.5 + pad_clear);
+        let drill_r = hole.drill_mm() * 0.5 + if hole.plated { pth_clear } else { npth_clear };
+        let washer_r = hole.pad_diameter_mm().map_or(0.0, |d| d * 0.5 + pad_clear);
         obstacles
             .mounting_holes
-            .push((hole.at, drill_r.max(washer_r)));
+            .push((hole.at_mm(), drill_r.max(washer_r)));
     }
     for pl in &project.placements {
         if moving_ids.contains(&pl.instance) {
             continue;
         }
         if let Some(fp) = ArrangeFootprint::of(project, pl.instance) {
-            obstacles.add_part(&fp, pl.position, pl.rotation_deg, pl.layer);
+            obstacles.add_part(&fp, pl.position_mm(), pl.rotation_deg(), pl.layer);
         }
     }
 
@@ -2443,7 +2467,7 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
 
     // Resolve anchor pose (use outline center or board center if not placed yet).
     let (anchor_pos, anchor_rot, anchor_side) = if let Some(pl) = project.placement_of(anchor_id) {
-        (pl.position, pl.rotation_deg, pl.layer)
+        (pl.position_mm(), pl.rotation_deg(), pl.layer)
     } else {
         let default_pos = if block.outline.len() >= 3 {
             let pts: Vec<Point> = block.outline.iter().map(|p| p.to_mm_f64()).collect();
@@ -2510,9 +2534,9 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
         if moving_ids.contains(&pl.instance) {
             continue;
         }
-        placed_centers.insert(pl.instance, pl.position);
+        placed_centers.insert(pl.instance, pl.position_mm());
         if let Some(fp) = ArrangeFootprint::of(project, pl.instance) {
-            for (net_id, pt) in fp.world_net_pads(pl.position, pl.rotation_deg, pl.layer) {
+            for (net_id, pt) in fp.world_net_pads(pl.position_mm(), pl.rotation_deg(), pl.layer) {
                 external_pads_by_net
                     .entry(net_id)
                     .or_default()
@@ -2879,11 +2903,14 @@ pub fn arrange_block(project: &Project, request: &BlockArrangeRequest) -> Result
                     .push((member_id, pt));
             }
             let cmd = if project.placement_of(member_id).is_some() {
-                LayoutCommand::Move {
-                    instance: member_id,
-                    position: chosen_pos,
-                    rotation_deg: chosen_rot,
-                    layer: member_side,
+                LayoutCommand::MoveParts {
+                    moves: vec![super::arrange::PartMove {
+                        instance: member_id,
+                        position: chosen_pos,
+                        rotation_deg: chosen_rot,
+                        layer: member_side,
+                    }],
+                    copper: None,
                 }
             } else {
                 LayoutCommand::Place {

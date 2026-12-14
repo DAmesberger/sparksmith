@@ -13,10 +13,13 @@ fn the_outline_fit_rule_comes_from_the_profile() -> Fallible<()> {
     let key: RuleKey = serde_json::from_value(serde_json::json!({"rule": "board_outline_fit"}))?;
     assert_eq!(key.group(), RuleGroup::BoardEdge);
     let rules = crate::rules::fixtures::rules()?;
-    assert_eq!(rules.resolve(key).value, RuleValue::Length(0.01));
+    assert_eq!(
+        rules.resolve(key).value,
+        RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(0.01)?)
+    );
     assert_eq!(
         ProjectRules::default().resolve(key).value,
-        RuleValue::Length(0.0)
+        RuleValue::Length(crate::units::Nm::ZERO)
     );
     assert!(RuleKey::all().contains(&key));
     Ok(())

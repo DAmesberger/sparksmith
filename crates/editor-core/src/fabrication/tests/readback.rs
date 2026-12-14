@@ -45,7 +45,9 @@ fn every_board_of_the_tests_is_its_own_files() -> Fallible<()> {
     let mut turned = Engine::showcase()?.project().clone();
     // Parts at angles of their own, text with them, on both sides.
     for (k, placement) in turned.placements.iter_mut().enumerate() {
-        placement.rotation_deg += 7.0 * k as f64 + 0.5;
+        placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(
+            placement.rotation_deg() + 7.0 * k as f64 + 0.5,
+        )?;
     }
     for (what, project) in [
         ("the showcase", Engine::showcase()?.project().clone()),
@@ -168,7 +170,7 @@ fn filled() -> Fallible<Project> {
     }]))?;
     profile.charges = serde_json::from_value(serde_json::json!([
         {"when": {"fill": "capped"}, "text": "Filling is charged.", "source": "Test fixture."},
-        {"when": {"drill_below_mm": 0.01}, "text": "Tiny holes are charged.",
+        {"when": {"drill_below_nm": 10000}, "text": "Tiny holes are charged.",
          "source": "Test fixture."}
     ]))?;
     Ok(project)
@@ -247,7 +249,9 @@ fn a_picked_stackup_is_named_where_the_fabricator_reads() -> Fallible<()> {
     })?;
     assert!(!found.is_empty());
     // Edited layers are not the picked ones, whoever wrote the name.
-    project.stackup.dielectrics[0].thickness_mm += 0.05;
+    project.stackup.dielectrics[0].thickness_nm = crate::units::Nm::from_mm_f64_rounded(
+        project.stackup.dielectrics[0].thickness_mm() + 0.05,
+    )?;
     let files = written(&project)?;
     assert!(!files.iter().any(|f| f.0.ends_with("order-notes.txt")));
     assert!(!job(&files)?.contains("TEST-4"));

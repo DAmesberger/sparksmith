@@ -36,8 +36,8 @@ fn paired(skew: f64) -> Fallible<(Project, DiffPair)> {
             class: crate::rules::NetClassSpec {
                 name: "USB".into(),
                 signal: crate::rules::signal::SignalRules {
-                    pair_max_skew: Some(skew),
-                    pair_max_uncoupled: Some(1.0),
+                    pair_max_skew_nm: Some(crate::units::Nm::from_mm_f64_rounded(skew)?),
+                    pair_max_uncoupled_nm: Some(crate::units::Nm::from_mm_f64_rounded(1.0)?),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -73,26 +73,32 @@ fn large(vias: usize) -> Fallible<(Project, DiffPair)> {
     p.nets.push(net);
     let columns = 100usize;
     let rows = vias.div_ceil(columns);
-    p.board_size = [
-        p.board_size[0].max(columns as f64 * 1.27 + 6.0),
+    let [bw, _] = p.board_size_mm();
+    p.board_size = crate::units::PointNm::from_mm_f64_rounded([
+        bw.max(columns as f64 * 1.27 + 6.0),
         45.0 + rows as f64 * 1.27 + 4.0,
-    ];
+    ])?;
+    let drill_nm = crate::units::Nm::from_mm_f64_rounded(0.3)?;
+    let diameter_nm = crate::units::Nm::from_mm_f64_rounded(0.6)?;
+    let width_nm = crate::units::Nm::from_mm_f64_rounded(0.15)?;
     for k in 0..vias {
         let position = [
             3.0 + (k % columns) as f64 * 1.27,
             45.0 + (k / columns) as f64 * 1.27,
         ];
+        let pos_nm = crate::units::PointNm::from_mm_f64_rounded(position)?;
         let net = [C, other][(k / 2) % 2];
         let id = p.allocate()?;
         p.vias.push(Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pos_nm,
+            drill_nm,
+            diameter_nm,
             span: ViaSpan::Through,
-            tented: true,
+            tenting: crate::model::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         if k % 2 == 0 && k % columns != columns - 1 && p.tracks.len() < 1_900 {
@@ -100,10 +106,11 @@ fn large(vias: usize) -> Fallible<(Project, DiffPair)> {
             p.tracks.push(Track {
                 id,
                 net,
-                start: position,
-                end: [position[0] + 1.27, position[1]],
-                width: 0.15,
+                start: pos_nm,
+                end: crate::units::PointNm::from_mm_f64_rounded([position[0] + 1.27, position[1]])?,
+                width_nm,
                 layer: Top,
+                teardrop: None,
                 locked: false,
             });
         }
@@ -126,7 +133,7 @@ fn drag(track: Id, offset: f64, mode: RouteMode) -> TrackDragRequest {
 fn segment(p: &Project, net: Id, x: f64) -> Fallible<Id> {
     Ok(p.tracks
         .iter()
-        .find(|t| t.net == net && (t.start[0] - x).abs() < 1e-6)
+        .find(|t| t.net == net && (t.start_mm()[0] - x).abs() < 1e-6)
         .map(|t| t.id)
         .ok_or("no such segment")?)
 }
@@ -178,23 +185,33 @@ fn the_pair_only_check_finds_what_the_whole_graph_finds() -> Fallible {
     // A half 1.5 mm longer: skew.
     codes.extend(same_findings(&p, &pair, |q| {
         if let Some(t) = q.tracks.iter_mut().find(|t| t.id == a1) {
-            t.end[0] += 1.5;
+            let mut end = t.end_mm();
+            end[0] += 1.5;
+            t.end = crate::units::PointNm::from_mm_f64_rounded(end)?;
         }
         Ok(())
     })?);
     // A half moved 2 mm away: uncoupled, and the stretch to it.
     codes.extend(same_findings(&p, &pair, |q| {
         if let Some(t) = q.tracks.iter_mut().find(|t| t.id == a1) {
-            t.start[1] += 2.0;
-            t.end[1] += 2.0;
+            let mut start = t.start_mm();
+            let mut end = t.end_mm();
+            start[1] += 2.0;
+            end[1] += 2.0;
+            t.start = crate::units::PointNm::from_mm_f64_rounded(start)?;
+            t.end = crate::units::PointNm::from_mm_f64_rounded(end)?;
         }
         Ok(())
     })?);
     // The halves squeezed together: gap.
     codes.extend(same_findings(&p, &pair, |q| {
         if let Some(t) = q.tracks.iter_mut().find(|t| t.id == b1) {
-            t.start[1] += half * 0.6;
-            t.end[1] += half * 0.6;
+            let mut start = t.start_mm();
+            let mut end = t.end_mm();
+            start[1] += half * 0.6;
+            end[1] += half * 0.6;
+            t.start = crate::units::PointNm::from_mm_f64_rounded(start)?;
+            t.end = crate::units::PointNm::from_mm_f64_rounded(end)?;
         }
         Ok(())
     })?);
@@ -203,8 +220,12 @@ fn the_pair_only_check_finds_what_the_whole_graph_finds() -> Fallible {
     track(&mut with_c, C, [32.0, 22.0], [32.0, 26.0])?;
     codes.extend(same_findings(&with_c, &pair, |q| {
         if let Some(t) = q.tracks.iter_mut().find(|t| t.id == a1) {
-            t.start[1] = 24.0;
-            t.end[1] = 24.0;
+            let mut start = t.start_mm();
+            let mut end = t.end_mm();
+            start[1] = 24.0;
+            end[1] = 24.0;
+            t.start = crate::units::PointNm::from_mm_f64_rounded(start)?;
+            t.end = crate::units::PointNm::from_mm_f64_rounded(end)?;
         }
         Ok(())
     })?);
@@ -220,7 +241,9 @@ fn the_pair_only_check_finds_what_the_whole_graph_finds() -> Fallible {
     let a1 = segment(&big, A, 30.0)?;
     codes.extend(same_findings(&big, &pair, |q| {
         if let Some(t) = q.tracks.iter_mut().find(|t| t.id == a1) {
-            t.end[0] -= 2.0;
+            let mut end = t.end_mm();
+            end[0] -= 2.0;
+            t.end = crate::units::PointNm::from_mm_f64_rounded(end)?;
         }
         Ok(())
     })?);

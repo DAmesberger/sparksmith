@@ -39,7 +39,7 @@ pub(super) fn solid(prim: &Prim) -> Fallible<Shapes> {
 pub(super) fn region(region: &FilledRegion) -> Fallible<Shapes> {
     let rings = std::iter::once(&region.outer)
         .chain(&region.holes)
-        .map(|r| ring(r.iter().copied()))
+        .map(|r| ring(r.iter().map(|p| p.to_mm_f64())))
         .collect::<Fallible<Vec<_>>>()?;
     Ok(polygons::normalise(&rings, FillRule::EvenOdd))
 }

@@ -283,6 +283,10 @@ pub enum LibraryCommand {
     /// never change. Needs the host's generator runtime.
     #[serde(rename = "library.replace_body")]
     ReplaceBody(Box<super::body::ReplaceBody>),
+    /// Prune unreferenced library revisions, origins, generated records,
+    /// reviews, and packed assets from the project library, as one undo step.
+    #[serde(rename = "library.compact")]
+    Compact {},
 }
 
 // A new command chooses its permission class here.
@@ -290,7 +294,7 @@ declare_entries!(LibraryCommand in library {
     NewDraft "library.new_draft" Edit "New draft" [returns(draft_created)],
     DraftFrom "library.draft_from" Edit "Draft from a revision" [returns(draft_created)],
     DraftClosure "library.draft_closure" Edit "Draft a definition and its parts" [returns(drafts_created)],
-    DraftPart "library.draft_part" Edit "Draft a component's manufacturer Part" [since(3, 10), returns(draft_created)],
+    DraftPart "library.draft_part" Edit "Draft a component's manufacturer Part" [returns(draft_created)],
     EditCopy "library.edit_copy" Edit "Edit a copy" [returns(copied)],
     Edit "library.edit" Edit "Edit drafts",
     DiscardDraft "library.discard_draft" Edit "Discard a draft",
@@ -314,8 +318,9 @@ declare_entries!(LibraryCommand in library {
     ImportModel "library.import_model" Edit "Import a 3D model" [returns(draft_created)],
     PackArtwork "library.pack_artwork" Edit "Pack marking artwork",
     Generate "library.generate" Edit "Generate a part" [in generators, returns(generated)],
-    PackageFromGenerator "library.package_from_generator" Edit "Package from a generator" [in generators, since(1, 1), returns(package_replaced)],
-    ReplaceBody "library.replace_body" Edit "Replace a part's 3D body" [in generators, since(1, 5), returns(body_replaced)],
+    PackageFromGenerator "library.package_from_generator" Edit "Package from a generator" [in generators, returns(package_replaced)],
+    ReplaceBody "library.replace_body" Edit "Replace a part's 3D body" [in generators, returns(body_replaced)],
+    Compact "library.compact" Edit "Compact unreferenced library revisions" [returns(library_compacted)],
 });
 
 fn close_by_default() -> bool {
@@ -1212,6 +1217,10 @@ pub(crate) fn apply_library(
         }
         LibraryCommand::ReplaceBody(request) => {
             super::body::replace_body(document, *request, None, evaluator)
+        }
+        LibraryCommand::Compact {} => {
+            let report = library::compact(Arc::make_mut(&mut document.project), &document.drafts);
+            Ok(Outcome::LibraryCompacted { report })
         }
         LibraryCommand::DiscardDraft { id } => {
             let before = super::assets::named_by_drafts(&document.drafts, [id]);

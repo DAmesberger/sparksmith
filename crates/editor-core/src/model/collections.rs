@@ -56,6 +56,8 @@ macro_rules! collections {
             // The interface's slot table is append-only; validation keeps
             // its order.
             (interface; 2; _; _),
+            // Linked mechanical assemblies (own allocator `next_assembly_link`).
+            (assembly_links; 2; _; [|r| r.id]),
             // The variant manager's order.
             (variants; _; {crate::instances::variants::ids}; _),
             // Floorplan: corners, edges, areas, corridors, proposals and decisions.
@@ -176,7 +178,7 @@ mod tests {
                     "board_shape",
                     "properties",
                     "production",
-                    "assembly_link",
+                    "next_assembly_link",
                     // Reports of an import, checked on their own
                     // (`model::import_review`), holding no identities.
                     "net_disagreements",

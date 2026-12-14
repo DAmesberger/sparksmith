@@ -280,70 +280,70 @@ pub fn restyle(
 }
 
 /// The shared sizes of generated symbols (`standards/symbols/style.json`),
-/// in millimetres.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// in whole nanometres.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolStyle {
     pub format: u32,
     #[serde(default)]
     pub about: String,
     /// The stroke of capacitor and crystal plates and a transistor's bars.
-    pub plate_stroke_mm: f64,
+    pub plate_stroke_nm: Nm,
     /// Arrow head length and half width.
-    pub arrow_mm: [f64; 2],
+    pub arrow_nm: [Nm; 2],
     /// The outline stroke of a solid arrow head.
-    pub arrow_stroke_mm: f64,
+    pub arrow_stroke_nm: Nm,
     /// The radius of a switch's open contact.
-    pub contact_radius_mm: f64,
+    pub contact_radius_nm: Nm,
     /// The gap between a drawing and its centred labels, and between a
     /// rail's bar and its name.
-    pub label_gap_mm: f64,
+    pub label_gap_nm: Nm,
     /// Half the gap between stacked side labels.
-    pub side_label_gap_mm: f64,
+    pub side_label_gap_nm: Nm,
     /// Where a rail keeps its hidden designator.
-    pub rail_designator_mm: Point,
+    pub rail_designator: PointNm,
 }
 
-/// One step of a kind's drawing, in millimetres. Terminals count from 1 in
-/// the order the module documents.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// One step of a kind's drawing, in whole nanometres. Terminals count from 1
+/// in the order the module documents.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DrawOp {
-    /// Terminal 1 at x = −5 and 2 at x = +5 on y = 0, their stubs reaching
-    /// the body at −`left` and +`right`.
-    TwoPins { left: f64, right: f64 },
+    /// Terminal 1 at x = −5 mm and 2 at x = +5 mm on y = 0, their stubs
+    /// reaching the body at −`left_nm` and +`right_nm`.
+    TwoPins { left_nm: Nm, right_nm: Nm },
     /// One pin: its connection end `at`, pointing into the body.
     Pin {
         terminal: usize,
-        at: Point,
+        at: PointNm,
         direction: PinDirection,
-        length: f64,
+        length_nm: Nm,
     },
-    /// A shape with the symbol stroke unless `width` says otherwise.
+    /// A shape with the symbol stroke unless `width_nm` says otherwise.
     Shape {
-        shape: Shape,
+        shape: ShapeNm,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        width: Option<f64>,
+        width_nm: Option<Nm>,
         #[serde(default)]
         fill: Fill,
     },
     /// A straight line with the symbol stroke.
-    Line { a: Point, b: Point },
+    Line { a: PointNm, b: PointNm },
     /// A straight line with the plate stroke.
-    Plate { a: Point, b: Point },
+    Plate { a: PointNm, b: PointNm },
     /// A small open contact circle at a switch terminal.
-    Contact { center: Point },
+    Contact { center: PointNm },
     /// A solid arrow head with its tip at `tip`, pointing away from `from`.
-    ArrowHead { from: Point, tip: Point },
+    ArrowHead { from: PointNm, tip: PointNm },
     /// A shaft from `from` to `tip` with a solid head at `tip`.
-    Arrow { from: Point, tip: Point },
-    /// The designator above the drawing's `top` and the name below its
-    /// `bottom`, centred.
-    Labels { top: f64, bottom: f64 },
+    Arrow { from: PointNm, tip: PointNm },
+    /// The designator above the drawing's `top_nm` and the name below its
+    /// `bottom_nm`, centred.
+    Labels { top_nm: Nm, bottom_nm: Nm },
     /// The designator and name stacked, left-aligned, right of `at`.
-    SideLabels { at: Point },
-    /// A rail's name beyond its bar at `y`; the designator kept but hidden.
-    RailLabels { y: f64 },
+    SideLabels { at: PointNm },
+    /// A rail's name beyond its bar at `y_nm`; the designator kept but hidden.
+    RailLabels { y_nm: Nm },
     /// Steps drawn only under one resistor convention.
     Styled {
         resistor: ResistorStyle,
@@ -379,28 +379,20 @@ pub struct SymbolDrawings {
     kinds: Vec<KindDrawing>,
 }
 
-fn finite(point: Point) -> bool {
-    point.iter().all(|v| v.is_finite())
-}
-
 impl SymbolStyle {
-    /// Finite sizes; strokes, arrow and contact positive.
+    /// Positive strokes, arrow and contact sizes.
     pub fn check(&self) -> Result<()> {
         check_format(self.format, "the symbol style")?;
         let sizes = [
-            self.plate_stroke_mm,
-            self.arrow_mm[0],
-            self.arrow_mm[1],
-            self.arrow_stroke_mm,
-            self.contact_radius_mm,
+            self.plate_stroke_nm,
+            self.arrow_nm[0],
+            self.arrow_nm[1],
+            self.arrow_stroke_nm,
+            self.contact_radius_nm,
         ];
-        if sizes.iter().any(|v| !v.is_finite() || *v <= 0.0)
-            || !self.label_gap_mm.is_finite()
-            || !self.side_label_gap_mm.is_finite()
-            || !finite(self.rail_designator_mm)
-        {
+        if sizes.iter().any(|v| *v <= Nm::ZERO) {
             return Err(Error::Invalid(
-                "the symbol style needs finite, positive sizes".into(),
+                "the symbol style needs positive sizes".into(),
             ));
         }
         Ok(())
@@ -480,22 +472,12 @@ fn check_drawing(drawing: &KindDrawing, count: usize) -> Result<()> {
         other => vec![other],
     });
     for op in all {
-        let sizes_finite = match op {
-            DrawOp::TwoPins { left, right } => left.is_finite() && right.is_finite(),
-            DrawOp::Pin { at, length, .. } => finite(*at) && length.is_finite(),
-            DrawOp::Shape { width, .. } => width.is_none_or(f64::is_finite),
-            DrawOp::Line { a, b } | DrawOp::Plate { a, b } => finite(*a) && finite(*b),
-            DrawOp::Contact { center } => finite(*center),
-            DrawOp::ArrowHead { from, tip } | DrawOp::Arrow { from, tip } => {
-                finite(*from) && finite(*tip)
-            }
-            DrawOp::Labels { top, bottom } => top.is_finite() && bottom.is_finite(),
-            DrawOp::SideLabels { at } => finite(*at),
-            DrawOp::RailLabels { y } => y.is_finite(),
-            DrawOp::Styled { .. } => true,
+        let valid = match op {
+            DrawOp::Shape { shape, .. } => shape.valid(),
+            _ => true,
         };
-        if !sizes_finite {
-            return Err(invalid("a size is not a finite number"));
+        if !valid {
+            return Err(invalid("a shape is invalid"));
         }
     }
     for style in [ResistorStyle::Iec, ResistorStyle::Us] {
@@ -567,24 +549,41 @@ pub fn generate(
     };
     for op in drawn_ops(&drawing.ops, conventions.resistor) {
         match op {
-            DrawOp::TwoPins { left, right } => d.two_pins(t(1), t(2), *left, *right),
+            DrawOp::TwoPins { left_nm, right_nm } => {
+                d.two_pins(t(1), t(2), left_nm.to_mm_f64(), right_nm.to_mm_f64())
+            }
             DrawOp::Pin {
                 terminal,
                 at,
                 direction,
-                length,
-            } => d.pin(t(*terminal), *at, *direction, *length),
-            DrawOp::Shape { shape, width, fill } => {
-                d.shape(shape.clone(), width.unwrap_or(SYMBOL_STROKE_MM), *fill);
+                length_nm,
+            } => d.pin(
+                t(*terminal),
+                at.to_mm_f64(),
+                *direction,
+                length_nm.to_mm_f64(),
+            ),
+            DrawOp::Shape {
+                shape,
+                width_nm,
+                fill,
+            } => {
+                d.shape_nm(
+                    shape.clone(),
+                    width_nm.unwrap_or(graphics::SYMBOL_STROKE),
+                    *fill,
+                );
             }
-            DrawOp::Line { a, b } => d.line(*a, *b),
-            DrawOp::Plate { a, b } => d.plate(*a, *b),
-            DrawOp::Contact { center } => d.contact(*center),
-            DrawOp::ArrowHead { from, tip } => d.arrow_head(*from, *tip),
-            DrawOp::Arrow { from, tip } => d.arrow(*from, *tip),
-            DrawOp::Labels { top, bottom } => d.labels(*top, *bottom),
-            DrawOp::SideLabels { at } => d.side_labels(*at),
-            DrawOp::RailLabels { y } => d.rail_labels(*y),
+            DrawOp::Line { a, b } => d.line(a.to_mm_f64(), b.to_mm_f64()),
+            DrawOp::Plate { a, b } => d.plate(a.to_mm_f64(), b.to_mm_f64()),
+            DrawOp::Contact { center } => d.contact(center.to_mm_f64()),
+            DrawOp::ArrowHead { from, tip } => d.arrow_head(from.to_mm_f64(), tip.to_mm_f64()),
+            DrawOp::Arrow { from, tip } => d.arrow(from.to_mm_f64(), tip.to_mm_f64()),
+            DrawOp::Labels { top_nm, bottom_nm } => {
+                d.labels(top_nm.to_mm_f64(), bottom_nm.to_mm_f64())
+            }
+            DrawOp::SideLabels { at } => d.side_labels(at.to_mm_f64()),
+            DrawOp::RailLabels { y_nm } => d.rail_labels(y_nm.to_mm_f64()),
             // `drawn_ops` has opened the styled steps that apply.
             DrawOp::Styled { .. } => {}
         }
@@ -638,15 +637,19 @@ impl<'a> Drawing<'a> {
         }
     }
 
+    fn shape_nm(&mut self, shape: ShapeNm, width_nm: Nm, fill: Fill) {
+        self.push(Item::Shape {
+            shape,
+            width_nm,
+            fill,
+        });
+    }
+
     fn shape(&mut self, shape: Shape, width: f64, fill: Fill) {
         let stored = ShapeNm::from_mm_rounded(&shape)
             .and_then(|shape| Ok((shape, Nm::from_mm_f64_rounded(width)?)));
         if let Some((shape, width_nm)) = self.stored(stored) {
-            self.push(Item::Shape {
-                shape,
-                width_nm,
-                fill,
-            });
+            self.shape_nm(shape, width_nm, fill);
         }
     }
 
@@ -655,14 +658,18 @@ impl<'a> Drawing<'a> {
     }
 
     fn plate(&mut self, a: Point, b: Point) {
-        self.shape(Shape::Line { a, b }, self.style.plate_stroke_mm, Fill::None);
+        self.shape(
+            Shape::Line { a, b },
+            self.style.plate_stroke_nm.to_mm_f64(),
+            Fill::None,
+        );
     }
 
     fn contact(&mut self, center: Point) {
         self.shape(
             Shape::Circle {
                 center,
-                radius: self.style.contact_radius_mm,
+                radius: self.style.contact_radius_nm.to_mm_f64(),
             },
             SYMBOL_STROKE_MM,
             Fill::Body,
@@ -676,7 +683,10 @@ impl<'a> Drawing<'a> {
             return;
         }
         let (ux, uy) = (dx / length, dy / length);
-        let [l, w] = self.style.arrow_mm;
+        let [l, w] = [
+            self.style.arrow_nm[0].to_mm_f64(),
+            self.style.arrow_nm[1].to_mm_f64(),
+        ];
         let back = [tip[0] - ux * l, tip[1] - uy * l];
         self.shape(
             Shape::polygon(vec![
@@ -684,7 +694,7 @@ impl<'a> Drawing<'a> {
                 [back[0] - uy * w, back[1] + ux * w],
                 [back[0] + uy * w, back[1] - ux * w],
             ]),
-            self.style.arrow_stroke_mm,
+            self.style.arrow_stroke_nm.to_mm_f64(),
             Fill::Solid,
         );
     }
@@ -692,7 +702,7 @@ impl<'a> Drawing<'a> {
     fn arrow(&mut self, from: Point, tip: Point) {
         let (dx, dy) = (tip[0] - from[0], tip[1] - from[1]);
         let length = dx.hypot(dy);
-        let head = self.style.arrow_mm[0];
+        let head = self.style.arrow_nm[0].to_mm_f64();
         if length <= head {
             return;
         }
@@ -734,7 +744,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn labels(&mut self, top: f64, bottom: f64) {
-        let gap = self.style.label_gap_mm;
+        let gap = self.style.label_gap_nm.to_mm_f64();
         self.text(
             TextContent::Designator,
             [0.0, top + gap],
@@ -752,7 +762,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn side_labels(&mut self, at: Point) {
-        let gap = self.style.side_label_gap_mm;
+        let gap = self.style.side_label_gap_nm.to_mm_f64();
         self.text(
             TextContent::Designator,
             [at[0], at[1] + gap],
@@ -770,7 +780,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn rail_labels(&mut self, y: f64) {
-        let gap = self.style.label_gap_mm;
+        let gap = self.style.label_gap_nm.to_mm_f64();
         let (at, v) = if y < 0.0 {
             ([0.0, y - gap], VAlign::Top)
         } else {
@@ -779,7 +789,7 @@ impl<'a> Drawing<'a> {
         self.text(TextContent::ComponentName, at, HAlign::Center, v, true);
         self.text(
             TextContent::Designator,
-            self.style.rail_designator_mm,
+            self.style.rail_designator.to_mm_f64(),
             HAlign::Left,
             VAlign::Middle,
             false,

@@ -258,13 +258,15 @@ fn align(
         .iter_mut()
         .find(|p| p.instance == id)
         .ok_or_else(|| not_found("The replaced part's placement is missing."))?;
-    let moved = turn(placement.position, quarter);
+    let moved = turn(placement.position_mm(), quarter);
     let position = [on_grid(moved[0] + shift[0]), on_grid(moved[1] + shift[1])];
     if !position.iter().all(|v| v.is_finite()) {
         return Err(invalid("The fitted placement is not a finite position."));
     }
-    placement.position = position;
-    placement.rotation_deg = (placement.rotation_deg + quarter).rem_euclid(360.0);
+    placement.position = crate::units::PointNm::from_mm_f64_rounded(position)?;
+    placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(
+        (placement.rotation_deg() + quarter).rem_euclid(360.0),
+    )?;
     Ok(())
 }
 
@@ -297,15 +299,14 @@ pub(super) fn placement_fits(
                 })
                 .collect();
             pads.sort_by(|x, y| y.residual_mm.total_cmp(&x.residual_mm));
-            let turned = (b.rotation_deg - a.rotation_deg).rem_euclid(360.0);
+            let turned = (b.rotation_deg() - a.rotation_deg()).rem_euclid(360.0);
+            let a_pos = a.position_mm();
+            let b_pos = b.position_mm();
             Some(PlacementFit {
                 instance: *id,
                 designator: next.instance(*id)?.designator.clone(),
                 alignment: replacement.alignment,
-                moved_mm: [
-                    on_grid(b.position[0] - a.position[0]),
-                    on_grid(b.position[1] - a.position[1]),
-                ],
+                moved_mm: [on_grid(b_pos[0] - a_pos[0]), on_grid(b_pos[1] - a_pos[1])],
                 turned_deg: if turned > 180.0 {
                     turned - 360.0
                 } else {

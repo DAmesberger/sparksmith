@@ -45,6 +45,8 @@ use super::{
     RuleValue, connection_from_name, connection_name, formula,
 };
 use crate::diagnostics::{Error, Result};
+use crate::model::ViaTenting;
+use crate::units::{Angle, Nm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,14 +76,17 @@ pub struct ProfileSource {
 /// How the fabricator reads hole sizes in drill files. Sparksmith's hole
 /// sizes are always finished sizes, as the industry states them; this
 /// says what the drill file and the fabrication drawing write.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DrillFiles {
     /// Drill files list finished hole sizes.
     Finished { source: String },
     /// Drill files list tool sizes: a plated hole's finished size plus
-    /// `pth_allowance` mm; unplated holes are drilled at their size.
-    Drilled { pth_allowance: f64, source: String },
+    /// `pth_allowance_nm` nm; unplated holes are drilled at their size.
+    Drilled {
+        pth_allowance_nm: Nm,
+        source: String,
+    },
     /// The fabricator does not publish how it reads drill files. Sparksmith
     /// writes finished sizes and the drawing says so; ask the fabricator.
     NotPublished { source: String },
@@ -99,7 +104,9 @@ impl DrillFiles {
     /// The size a drill file lists for a hole of `finished` mm.
     pub fn file_size(&self, finished: f64, plated: bool) -> f64 {
         match self {
-            Self::Drilled { pth_allowance, .. } if plated => finished + pth_allowance,
+            Self::Drilled {
+                pth_allowance_nm, ..
+            } if plated => finished + pth_allowance_nm.to_mm_f64(),
             _ => finished,
         }
     }
@@ -110,10 +117,12 @@ impl DrillFiles {
             Self::Finished { .. } => {
                 "Hole sizes are finished sizes; the drill file lists finished sizes.".into()
             }
-            Self::Drilled { pth_allowance, .. } => format!(
+            Self::Drilled {
+                pth_allowance_nm, ..
+            } => format!(
                 "Hole sizes are finished sizes; the drill file lists tool sizes: plated holes at \
                  finished size + {} mm, unplated holes at finished size.",
-                super::trim(*pth_allowance)
+                super::trim(pth_allowance_nm.to_mm_f64())
             ),
             Self::NotPublished { .. } => "Hole sizes are finished sizes; the drill file lists \
                  finished sizes. The fabricator does not publish how it reads drill files: \
@@ -151,9 +160,32 @@ pub struct RuleEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Unclear {
-    /// The loosest limit a source gives, itself within what is unclear.
-    pub to: f64,
+    /// The loosest limit a source gives (typed to match its rule's kind:
+    /// `Length`, `Area`, or `Ratio(Some(_))`), itself within what is unclear.
+    pub to: RuleValue,
     /// The sources that disagree, each quoted with the day it was read.
+    pub source: String,
+}
+
+impl Unclear {
+    /// Scalar value in mm / mm² / ratio for comparisons and display.
+    pub fn to_scalar(&self) -> Option<f64> {
+        match self.to {
+            RuleValue::Length(nm) => Some(nm.to_mm_f64()),
+            RuleValue::Area(um2) => Some(um2 as f64 / 1_000_000.0),
+            RuleValue::Ratio(Some(r)) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Stored JSON form of [`Unclear`] inside [`ProfileData`], where `to` is
+/// decoded using the owning rule key's kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnclearData {
+    #[schemars(with = "Value")]
+    pub to: Value,
     pub source: String,
 }
 
@@ -209,40 +241,36 @@ impl BoardSetting {
 }
 
 /// One choice of a [`FabOption`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FabChoice {
     pub id: String,
     /// Shown name ("Black or white").
     pub name: String,
-    /// The finished outer copper foil this choice orders, in µm: the
+    /// The finished outer copper foil this choice orders, in nm: the
     /// board's top and bottom foils follow it. Either every choice of an
     /// option sets it or none does, and at most one option of a profile
     /// sets it (its copper weight).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outer_copper_um: Option<f64>,
+    pub outer_copper_nm: Option<Nm>,
     /// The board solder mask colours this choice stands for (`"black"`,
     /// as `layout.set_fabrication` names them), when its option follows
-    /// the board's colour ([`FabOption::follows`]): every choice of such an
-    /// option lists at least one, no colour is listed twice, and a colour
-    /// no choice lists is one the fabricator does not offer.
+    /// the board's colour ([`FabOption::follows`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mask_colours: Vec<String>,
-    /// What the board must be for the fabricator to make it with this
-    /// choice (a thin board and a gold or OSP finish for its smallest
-    /// drill): a board that is not gets a finding, never a silent pass.
+    /// What the board must be for the fabricator to make it with this choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires: Option<ChoiceRequires>,
 }
 
 /// What a [`FabChoice`] needs of the board. Each stated condition must
 /// hold; the option's `source` says where it comes from.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceRequires {
-    /// The board's nominal thickness at most, mm.
+    /// The board's nominal thickness at most, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board_thickness_max_mm: Option<f64>,
+    pub board_thickness_max_nm: Option<Nm>,
     /// The surface finishes it is made with, as `layout.set_fabrication`
     /// names them (`"enig"`, `"osp"`); empty for any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -552,22 +580,27 @@ impl RuleProfile {
         Ok(next)
     }
 
-    /// The outer copper foil (µm) the board's choices order, when an option
-    /// of the profile sets it ([`FabChoice::outer_copper_um`]).
-    pub fn outer_copper_um(&self) -> Option<f64> {
+    /// The outer copper foil (nm) the board's choices order, when an option
+    /// of the profile sets it ([`FabChoice::outer_copper_nm`]).
+    pub fn outer_copper_nm(&self) -> Option<Nm> {
         self.options.iter().find_map(|o| {
             self.chosen
                 .get(&o.id)
                 .and_then(|c| o.choice(c))
-                .and_then(|c| c.outer_copper_um)
+                .and_then(|c| c.outer_copper_nm)
         })
+    }
+
+    /// The outer copper foil (µm) the board's choices order.
+    pub fn outer_copper_um(&self) -> Option<f64> {
+        self.outer_copper_nm().map(Nm::to_um_f64)
     }
 
     /// The option whose choices set the outer copper foil, if any.
     pub fn copper_option(&self) -> Option<&FabOption> {
         self.options
             .iter()
-            .find(|o| o.choices.iter().any(|c| c.outer_copper_um.is_some()))
+            .find(|o| o.choices.iter().any(|c| c.outer_copper_nm.is_some()))
     }
 
     /// The shown name of the choice `option` takes ("" when the profile
@@ -619,7 +652,7 @@ impl RuleProfile {
                     return bad(format!("{}'s choices need distinct ids and names", o.name));
                 }
             }
-            let copper: Vec<f64> = o.choices.iter().filter_map(|c| c.outer_copper_um).collect();
+            let copper: Vec<Nm> = o.choices.iter().filter_map(|c| c.outer_copper_nm).collect();
             if !copper.is_empty() && copper.len() != o.choices.len() {
                 return bad(format!(
                     "either every choice of {} sets the outer copper or none does",
@@ -627,7 +660,7 @@ impl RuleProfile {
                 ));
             }
             // The stackup's own bounds apply when the board takes it.
-            if copper.iter().any(|um| !(um.is_finite() && *um > 0.0)) {
+            if copper.iter().any(|nm| *nm <= Nm::ZERO) {
                 return bad(format!("{}'s outer copper must be above 0 µm", o.name));
             }
             if o.choice(&o.default).is_none() {
@@ -638,8 +671,7 @@ impl RuleProfile {
             }
             for c in &o.choices {
                 let Some(r) = &c.requires else { continue };
-                if r.board_thickness_max_mm
-                    .is_some_and(|t| !(t.is_finite() && t > 0.0))
+                if r.board_thickness_max_nm.is_some_and(|t| t <= Nm::ZERO)
                     || r.finishes.len() > MAX_OPTIONS
                     || r.finishes.iter().any(|f| !printable(f))
                 {
@@ -697,7 +729,7 @@ impl RuleProfile {
         let copper_options = self
             .options
             .iter()
-            .filter(|o| o.choices.iter().any(|c| c.outer_copper_um.is_some()))
+            .filter(|o| o.choices.iter().any(|c| c.outer_copper_nm.is_some()))
             .count();
         if copper_options > 1 {
             return bad("at most one option sets the outer copper".into());
@@ -797,15 +829,23 @@ impl RuleProfile {
                 .filter_map(|c| Some((c.value, c.unclear.as_ref()?)));
             for (value, unclear) in own.chain(cases) {
                 let limit = match value {
-                    RuleValue::Length(v) | RuleValue::Area(v) | RuleValue::Ratio(Some(v)) => v,
+                    RuleValue::Length(nm) => nm.to_mm_f64(),
+                    RuleValue::Area(um2) => um2 as f64 / 1_000_000.0,
+                    RuleValue::Ratio(Some(v)) => v,
                     _ => return bad(*key, "needs a limit: a length, an area or a ratio"),
                 };
-                let past = if key.is_maximum() {
-                    unclear.to > limit
-                } else {
-                    unclear.to < limit && unclear.to >= 0.0
+                if std::mem::discriminant(&unclear.to) != std::mem::discriminant(&value) {
+                    return bad(*key, "takes a different kind of value");
+                }
+                let Some(to) = unclear.to_scalar() else {
+                    return bad(*key, "needs a limit: a length, an area or a ratio");
                 };
-                if !unclear.to.is_finite() || !past {
+                let past = if key.is_maximum() {
+                    to > limit
+                } else {
+                    to < limit && to >= 0.0
+                };
+                if !to.is_finite() || !past {
                     return bad(*key, "must lie past its limit");
                 }
                 if unclear.source.trim().is_empty()
@@ -978,8 +1018,10 @@ impl RuleProfile {
                 self.name
             )));
         }
-        if let DrillFiles::Drilled { pth_allowance, .. } = self.drill_files
-            && !(pth_allowance.is_finite() && (0.0..=1.0).contains(&pth_allowance))
+        if let DrillFiles::Drilled {
+            pth_allowance_nm, ..
+        } = self.drill_files
+            && !(Nm::ZERO..=Nm::const_new(1_000_000)).contains(&pth_allowance_nm)
         {
             return Err(Error::Invalid(
                 "rules.bounds: the drill files' plating allowance must be 0–1 mm".into(),
@@ -1077,9 +1119,9 @@ pub struct EntryData {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     /// What lies past the limit where the fabricator's sources disagree:
-    /// `{"to": 0.15, "source": "…"}`. The value is the strictest of them.
+    /// `{"to": 150000, "source": "…"}`. The value is the strictest of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unclear: Option<Unclear>,
+    pub unclear: Option<UnclearData>,
     /// Values that apply under some manufacturing choices, in order: the
     /// first whose `when` holds wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1098,7 +1140,7 @@ pub struct CaseData {
     pub source: String,
     /// As the rule's own; a case without one leaves nothing unclear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unclear: Option<Unclear>,
+    pub unclear: Option<UnclearData>,
 }
 
 /// A JSON value that may be absent (absent differs from `null`).
@@ -1126,29 +1168,52 @@ impl<'de> Deserialize<'de> for Missing {
 
 fn to_json(value: RuleValue) -> Value {
     match value {
-        RuleValue::Length(v)
-        | RuleValue::Area(v)
-        | RuleValue::Angle(v)
-        | RuleValue::Fraction(v)
-        | RuleValue::Ratio(Some(v)) => Value::from(v),
+        RuleValue::Length(nm) => Value::from(nm.get()),
+        RuleValue::Area(um2) => Value::from(um2),
+        RuleValue::Angle(angle) => Value::from(angle.millidegrees()),
+        RuleValue::Fraction(v) | RuleValue::Ratio(Some(v)) => Value::from(v),
         RuleValue::Ratio(None) => Value::Null,
         RuleValue::Count(n) => Value::from(n),
         RuleValue::Flag(f) => Value::from(f),
         RuleValue::Connection(c) => Value::from(connection_name(c)),
+        RuleValue::ViaTenting(t) => Value::from(t.id()),
     }
 }
 
 fn from_json(key: RuleKey, value: &Value) -> Option<RuleValue> {
     Some(match key.kind() {
-        RuleValue::Length(_) => RuleValue::Length(value.as_f64()?),
-        RuleValue::Area(_) => RuleValue::Area(value.as_f64()?),
-        RuleValue::Angle(_) => RuleValue::Angle(value.as_f64()?),
+        RuleValue::Length(_) => RuleValue::Length(Nm::new(value.as_i64()?).ok()?),
+        RuleValue::Area(_) => RuleValue::Area(value.as_u64()?),
+        RuleValue::Angle(_) => {
+            RuleValue::Angle(Angle::new(i32::try_from(value.as_i64()?).ok()?).ok()?)
+        }
         RuleValue::Fraction(_) => RuleValue::Fraction(value.as_f64()?),
         RuleValue::Ratio(_) if value.is_null() => RuleValue::Ratio(None),
         RuleValue::Ratio(_) => RuleValue::Ratio(Some(value.as_f64()?)),
         RuleValue::Count(_) => RuleValue::Count(u32::try_from(value.as_u64()?).ok()?),
         RuleValue::Flag(_) => RuleValue::Flag(value.as_bool()?),
         RuleValue::Connection(_) => RuleValue::Connection(connection_from_name(value.as_str()?)?),
+        RuleValue::ViaTenting(_) => RuleValue::ViaTenting(ViaTenting::from_id(value.as_str()?)?),
+    })
+}
+
+fn unclear_to_data(u: Unclear) -> UnclearData {
+    UnclearData {
+        to: to_json(u.to),
+        source: u.source,
+    }
+}
+
+fn unclear_from_data(key: RuleKey, name: &str, u: UnclearData) -> Result<Unclear> {
+    let to = from_json(key, &u.to).ok_or_else(|| {
+        Error::Invalid(format!(
+            "rules.unclear: unclear limit for {name} takes a different kind of value than {}",
+            u.to
+        ))
+    })?;
+    Ok(Unclear {
+        to,
+        source: u.source,
     })
 }
 
@@ -1168,7 +1233,7 @@ impl From<RuleProfile> for ProfileData {
                         value,
                         formula,
                         source: entry.source,
-                        unclear: entry.unclear,
+                        unclear: entry.unclear.map(unclear_to_data),
                         cases: entry
                             .cases
                             .into_iter()
@@ -1176,7 +1241,7 @@ impl From<RuleProfile> for ProfileData {
                                 when: c.when,
                                 value: to_json(c.value),
                                 source: c.source,
-                                unclear: c.unclear,
+                                unclear: c.unclear.map(unclear_to_data),
                             })
                             .collect(),
                     },
@@ -1239,23 +1304,31 @@ impl TryFrom<ProfileData> for RuleProfile {
                                 c.value
                             ))
                         })?;
+                        let unclear = c
+                            .unclear
+                            .map(|u| unclear_from_data(key, &name, u))
+                            .transpose()?;
                         Ok(RuleCase {
                             when: c.when,
                             value,
                             source: c.source,
-                            unclear: c.unclear,
+                            unclear,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
                 cases.insert(key, list);
             }
+            let unclear = entry
+                .unclear
+                .map(|u| unclear_from_data(key, &name, u))
+                .transpose()?;
             if entries
                 .insert(
                     key,
                     RuleEntry {
                         setting,
                         source: entry.source,
-                        unclear: entry.unclear,
+                        unclear,
                         cases: Vec::new(),
                     },
                 )

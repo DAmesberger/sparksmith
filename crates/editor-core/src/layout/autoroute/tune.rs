@@ -372,7 +372,12 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
 
         let initial_lengths = measure_group_lengths(&work, &members);
         let max_initial = initial_lengths.values().copied().fold(0.0_f64, f64::max);
-        let target_mm = group.target.unwrap_or(max_initial).max(max_initial);
+        let group_tol = group.tolerance_nm.to_mm_f64();
+        let target_mm = group
+            .target_nm
+            .map(crate::units::Nm::to_mm_f64)
+            .unwrap_or(max_initial)
+            .max(max_initial);
         let max_dev_before = initial_lengths
             .values()
             .map(|&l| (target_mm - l).abs())
@@ -390,7 +395,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             let (lp, ln, pos_tracks, neg_tracks) = measure_pair_lengths(&work, &dp);
             let pair_avg = 0.5 * (lp + ln);
             let want = target_mm - pair_avg;
-            if want <= group.tolerance + LENGTH_TOLERANCE_MM || lp <= 0.0 || ln <= 0.0 {
+            if want <= group_tol + LENGTH_TOLERANCE_MM || lp <= 0.0 || ln <= 0.0 {
                 continue;
             }
             let tandem = stretch_pair_tandem_with_reserve(
@@ -412,9 +417,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             let mut rem_n = target_mm - ln2;
             let mut used_res = tandem.used_reserve;
             let mut res_name = tandem.reserve_name.clone();
-            if rem_p > group.tolerance + LENGTH_TOLERANCE_MM
-                && rem_n > group.tolerance + LENGTH_TOLERANCE_MM
-            {
+            if rem_p > group_tol + LENGTH_TOLERANCE_MM && rem_n > group_tol + LENGTH_TOLERANCE_MM {
                 let common = rem_p.min(rem_n);
                 let sp = stretch_net_with_reserve(
                     &mut work,
@@ -450,7 +453,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             for (nid, before_l, after_l) in
                 [(dp.positive, lp, lp_final), (dp.negative, ln, ln_final)]
             {
-                let short = (target_mm - after_l - group.tolerance).max(0.0);
+                let short = (target_mm - after_l - group_tol).max(0.0);
                 net_results.insert(
                     nid,
                     TunedNetResult {
@@ -478,7 +481,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             let want = target_mm - before_l;
             let mut used_res = false;
             let mut res_name = None;
-            if want > group.tolerance + LENGTH_TOLERANCE_MM && before_l > 0.0 {
+            if want > group_tol + LENGTH_TOLERANCE_MM && before_l > 0.0 {
                 let partner = work.rules.pair_of(net).and_then(|p| p.partner(net));
                 let stretch = stretch_net_with_reserve(
                     &mut work,
@@ -495,7 +498,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
                 res_name = stretch.reserve_name;
             }
             let after_l = length::signal_length(&work, net);
-            let short = (target_mm - after_l - group.tolerance).max(0.0);
+            let short = (target_mm - after_l - group_tol).max(0.0);
             net_results.insert(
                 net,
                 TunedNetResult {
@@ -528,8 +531,8 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             .values()
             .map(|&l| (target_mm - l).abs())
             .fold(0.0_f64, f64::max);
-        let missing = (max_dev_after - group.tolerance).max(0.0);
-        let satisfied = max_dev_after <= group.tolerance + 2.0 * LENGTH_TOLERANCE_MM;
+        let missing = (max_dev_after - group_tol).max(0.0);
+        let satisfied = max_dev_after <= group_tol + 2.0 * LENGTH_TOLERANCE_MM;
         if !satisfied {
             total_missing_mm += missing;
         }
@@ -537,7 +540,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             "group {}: target {:.3} mm (+/- {:.3} mm), max deviation {:.3} -> {:.3} mm{}",
             group.name,
             target_mm,
-            group.tolerance,
+            group_tol,
             max_dev_before,
             max_dev_after,
             if missing > LENGTH_TOLERANCE_MM {
@@ -550,7 +553,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             group: gid,
             name: group.name,
             target_mm: round4(target_mm),
-            tolerance_mm: round4(group.tolerance),
+            tolerance_mm: round4(group_tol),
             max_deviation_before_mm: round4(max_dev_before),
             max_deviation_after_mm: round4(max_dev_after),
             missing_room_mm: round4(missing),
@@ -662,7 +665,7 @@ fn stretch_net_with_reserve(
             .map(|t| {
                 let on_path =
                     preferred_path_tracks.is_empty() || preferred_path_tracks.contains(&t.id);
-                (on_path, distance(t.start, t.end), t.id)
+                (on_path, distance(t.start_mm(), t.end_mm()), t.id)
             })
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
@@ -799,12 +802,14 @@ fn find_coupled_track_pairs(
         {
             continue;
         }
-        let plen = distance(pt.start, pt.end);
+        let pt_start = pt.start_mm();
+        let pt_end = pt.end_mm();
+        let plen = distance(pt_start, pt_end);
         if plen < 1.0 {
             continue;
         }
-        let pux = (pt.end[0] - pt.start[0]) / plen;
-        let puy = (pt.end[1] - pt.start[1]) / plen;
+        let pux = (pt_end[0] - pt_start[0]) / plen;
+        let puy = (pt_end[1] - pt_start[1]) / plen;
         for nt in &project.tracks {
             if nt.net != dp.negative || nt.locked || nt.layer != pt.layer {
                 continue;
@@ -817,16 +822,18 @@ fn find_coupled_track_pairs(
             {
                 continue;
             }
-            let nlen = distance(nt.start, nt.end);
+            let nt_start = nt.start_mm();
+            let nt_end = nt.end_mm();
+            let nlen = distance(nt_start, nt_end);
             if nlen < 1.0 {
                 continue;
             }
-            let nux = (nt.end[0] - nt.start[0]) / nlen;
-            let nuy = (nt.end[1] - nt.start[1]) / nlen;
+            let nux = (nt_end[0] - nt_start[0]) / nlen;
+            let nuy = (nt_end[1] - nt_start[1]) / nlen;
             if (pux * nuy - puy * nux).abs() > 0.03 {
                 continue;
             }
-            let gap = crate::geometry::segments_gap(pt.start, pt.end, nt.start, nt.end);
+            let gap = crate::geometry::segments_gap(pt_start, pt_end, nt_start, nt_end);
             if gap > 0.05 && gap < 3.0 {
                 pairs.push((plen.min(nlen), pt.id, nt.id));
             }
@@ -1013,13 +1020,15 @@ fn track_intersects_polygon(track: &Track, poly: &[Point]) -> bool {
     if poly.len() < 3 {
         return false;
     }
-    let len = distance(track.start, track.end);
+    let t_start = track.start_mm();
+    let t_end = track.end_mm();
+    let len = distance(t_start, t_end);
     let steps = ((len / 0.25).ceil() as usize).clamp(4, 64);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
         let pt = [
-            track.start[0] + (track.end[0] - track.start[0]) * t,
-            track.start[1] + (track.end[1] - track.start[1]) * t,
+            t_start[0] + (t_end[0] - t_start[0]) * t,
+            t_start[1] + (t_end[1] - t_start[1]) * t,
         ];
         if polygon_contains(poly, pt) {
             return true;
@@ -1073,7 +1082,7 @@ fn pair_skew_tolerance(
     }
     let class = layout::net_class(project, dp.positive).and_then(|c| project.rules.class(c));
     class
-        .and_then(|c| c.signal.pair_max_skew)
+        .and_then(|c| c.signal.pair_max_skew_nm.map(crate::units::Nm::to_mm_f64))
         .unwrap_or(DEFAULT_PAIR_SKEW_MM)
 }
 
@@ -1247,7 +1256,7 @@ mod tests {
         project.tracks.clear();
         project.vias.clear();
         project.fills.clear();
-        project.board_size = [70.0, 50.0];
+        project.board_size = PointNm::from_mm_f64_rounded([70.0, 50.0])?;
         project.stackup = Stackup::preset(4)?;
 
         // Build two 3-pin headers (pos, neg, single-ended clk) facing each other.
@@ -1339,8 +1348,8 @@ mod tests {
         *project.placements = vec![
             Placement {
                 instance: 801,
-                position: [10.0, 15.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([10.0, 15.0])?,
+                rotation_mdeg: crate::units::Angle::ZERO,
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -1348,8 +1357,8 @@ mod tests {
             },
             Placement {
                 instance: 802,
-                position: [55.0, 15.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([55.0, 15.0])?,
+                rotation_mdeg: crate::units::Angle::ZERO,
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -1496,8 +1505,8 @@ mod tests {
             name: "HS_BUS".into(),
             nets: vec![903],
             pairs: vec![pair_id],
-            target: None,
-            tolerance: 0.15,
+            target_nm: None,
+            tolerance_nm: Nm::from_mm_f64_rounded(0.15)?,
         });
 
         // Dry run first: verifies report without mutating tracks.
@@ -1541,10 +1550,11 @@ mod tests {
         for t in &project.tracks {
             if t.net == 901 || t.net == 902 {
                 let baseline_y = if t.net == 901 { 15.0 } else { 20.0 };
-                let bumped =
-                    (t.start[1] - baseline_y).abs() > 1e-3 || (t.end[1] - baseline_y).abs() > 1e-3;
+                let ts = t.start_mm();
+                let te = t.end_mm();
+                let bumped = (ts[1] - baseline_y).abs() > 1e-3 || (te[1] - baseline_y).abs() > 1e-3;
                 if bumped {
-                    for pt in [t.start, t.end] {
+                    for pt in [ts, te] {
                         assert!(
                             pt[0] >= 20.0 && pt[0] <= 45.0 && pt[1] >= 10.0 && pt[1] <= 30.0,
                             "meander vertex {pt:?} left TUNE_BOX reserve area!"

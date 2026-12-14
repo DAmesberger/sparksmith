@@ -5,6 +5,7 @@
 use crate::layout::{self, LayoutCommand, mask_colour};
 use crate::model::{Fabrication, MaskColour};
 use crate::rules::{self, ProfileChoice, RuleProfile, RulesCommand, fixtures};
+use crate::tests::support::nm;
 use crate::{Engine, Operation, Query, QueryResult};
 use std::collections::BTreeMap;
 
@@ -27,13 +28,19 @@ fn coloured() -> Fallible<RuleProfile> {
         ]
     }]);
     p["rules"]["mask_web_min"]["cases"] = serde_json::json!([
-        {"when": {"mask": "dark"}, "value": 0.15, "source": "Test fixture: dark mask."}
+        {"when": {"mask": "dark"}, "value": 150_000, "source": "Test fixture: dark mask."}
     ]);
     Ok(fixtures::parse(&value.to_string())?)
 }
 
 fn web(engine: &Engine) -> f64 {
-    engine.project().rules.effective().mask.web_min
+    engine
+        .project()
+        .rules
+        .effective()
+        .mask
+        .web_min_nm
+        .to_mm_f64()
 }
 
 fn chosen(engine: &Engine) -> Option<String> {
@@ -181,7 +188,7 @@ fn a_profile_switch_previews_the_rule_the_board_colour_takes() -> Fallible<()> {
         .iter()
         .find(|c| c.key == rules::RuleKey::MaskWebMin)
         .ok_or("the mask web changes")?;
-    assert_eq!(web.to, rules::RuleValue::Length(0.15), "{web:?}");
+    assert_eq!(web.to, rules::RuleValue::Length(nm(0.15)), "{web:?}");
     assert!(impact.kept_choices.is_empty() && impact.reset_choices.is_empty());
     Ok(())
 }

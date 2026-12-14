@@ -209,7 +209,7 @@ fn push(ctx: &Ctx<'_>, state: &mut State, hit: Hit, pusher: &Piece) -> Option<Ve
                 let via = ctx.base_via(k)?.clone();
                 state.hidden.insert(k);
                 state.vias.push(MovedVia {
-                    original: via.position,
+                    original: via.position_mm(),
                     via,
                 });
                 push_via(ctx, state, state.vias.len() - 1, pusher)
@@ -241,8 +241,8 @@ fn other_end(end: TrackEnd) -> TrackEnd {
 
 fn end_point(track: &crate::model::Track, end: TrackEnd) -> Point {
     match end {
-        TrackEnd::Start => track.start,
-        TrackEnd::End => track.end,
+        TrackEnd::Start => track.start_mm(),
+        TrackEnd::End => track.end_mm(),
     }
 }
 
@@ -257,7 +257,7 @@ fn adopt_line(ctx: &Ctx<'_>, state: &mut State, k: usize) -> Option<usize> {
         return None;
     }
     let graph = ctx.graph();
-    let (net, layer, width) = (track.net, track.layer, track.width);
+    let (net, layer, width) = (track.net, track.layer, track.width_mm());
     // The track continuing the chain past `end` of `from`, and the end of
     // it the chain leaves by.
     let next = |state: &State, from: usize, end: TrackEnd| -> Option<(usize, TrackEnd)> {
@@ -277,13 +277,13 @@ fn adopt_line(ctx: &Ctx<'_>, state: &mut State, k: usize) -> Option<usize> {
             return None;
         }
         let t = ctx.base_track(other)?;
-        if t.locked || (t.width - width).abs() > 1e-9 || state.hidden.contains(&other) {
+        if t.locked || (t.width_mm() - width).abs() > 1e-9 || state.hidden.contains(&other) {
             return None;
         }
         Some((other, other_end(back)))
     };
     let mut base = vec![k];
-    let mut points = vec![track.start, track.end];
+    let mut points = vec![track.start_mm(), track.end_mm()];
     // Backward from the start, then forward from the end.
     for (first, end) in [(true, TrackEnd::Start), (false, TrackEnd::End)] {
         let (mut from, mut leave) = (k, end);
@@ -527,10 +527,10 @@ fn push_via(ctx: &Ctx<'_>, state: &mut State, m: usize, pusher: &Piece) -> Optio
     let hull = Hull::of_segment(
         pusher.core.a,
         pusher.core.b,
-        pusher.core.half + need + via.diameter / 2.0 + super::world::MARGIN,
+        pusher.core.half + need + via.diameter_mm() / 2.0 + super::world::MARGIN,
         Facets::Eight,
     )?;
-    let c = via.position;
+    let c = via.position_mm();
     let mut options: Vec<(f64, Point)> = DIRS
         .iter()
         .enumerate()
@@ -552,7 +552,8 @@ fn push_via(ctx: &Ctx<'_>, state: &mut State, m: usize, pusher: &Piece) -> Optio
     for (_, to) in options {
         let mut trial = state.clone();
         if let Some(moved) = trial.vias.get_mut(m) {
-            moved.via.position = to;
+            moved.via.position =
+                crate::units::PointNm::from_mm_f64_rounded(to).unwrap_or(moved.via.position);
         }
         let Some(lines) = follow(ctx, &mut trial, via, to) else {
             continue;
@@ -594,9 +595,9 @@ fn follow(
     via: &crate::model::Via,
     to: Point,
 ) -> Option<Vec<usize>> {
-    let from = via.position;
+    let from = via.position_mm();
     let index = ctx.project.vias.iter().position(|v| v.id == via.id)?;
-    let original = ctx.project.vias.get(index)?.position;
+    let original = ctx.project.vias.get(index)?.position_mm();
     let mut ends = Vec::new();
     for meets in ctx.graph().joints_of_via(index) {
         match meets {

@@ -11,6 +11,7 @@ use crate::library::footprint_source::{
     SketchPointId, SolveSummary,
 };
 use crate::library::{Outline, Segment};
+use crate::units::{ArcNm, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -112,10 +113,7 @@ pub struct SolvedBoard {
     /// Every named edge's solved segment.
     pub edges: Vec<SolvedEdge>,
     /// Each board parameter's value in this solve, as the host evaluated it
-    /// (the core reads no expression). Exactly one per parameter of a
-    /// current solve ([`BoardSketch::current`]); an earlier one keeps the
-    /// values its shape was solved with. Empty for
-    /// a plain rectangle.
+    /// (the core reads no expression). Empty for a plain rectangle.
     pub values: Vec<ParameterValue>,
 }
 
@@ -134,43 +132,76 @@ pub struct SolvedCutout {
     pub curves: Vec<SketchCurveId>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SolvedMountingHole {
     pub id: BoardFeatureId,
-    pub at: Point,
-    pub drill: f64,
+    pub at: PointNm,
+    pub drill_nm: Nm,
     pub plated: bool,
-    #[serde(default)]
-    pub pad_diameter: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_diameter_nm: Option<Nm>,
+}
+
+impl SolvedMountingHole {
+    pub fn at_mm(&self) -> Point {
+        self.at.to_mm_f64()
+    }
+
+    pub fn drill_mm(&self) -> f64 {
+        self.drill_nm.to_mm_f64()
+    }
+
+    pub fn pad_diameter_mm(&self) -> Option<f64> {
+        self.pad_diameter_nm.map(Nm::to_mm_f64)
+    }
 }
 
 /// One named edge solved: from `a` to `b` along the board's
 /// counter-clockwise direction (the inside is on the left), straight or
-/// an arc in bulge form.
-///
-/// A filleted corner keeps its virtual (unrounded) corner point, so a
-/// straight edge runs corner to corner as drawn before the fillets: its
-/// `a` and `b` are the virtual corners, not the ends of the trimmed line
-/// in [`SolvedBoard::outer`]. Edge constraints measure `along` (and their
-/// `Start`, `Middle`, `End` and fraction anchors) on this segment, so a
-/// part keeps its place when a corner radius changes.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// a circular arc (`arc`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SolvedEdge {
     pub name: EdgeName,
-    pub a: Point,
-    pub b: Point,
-    #[serde(default)]
-    pub bulge: f64,
+    pub a: PointNm,
+    pub b: PointNm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<ArcNm>,
+}
+
+impl SolvedEdge {
+    pub fn a_mm(&self) -> Point {
+        self.a.to_mm_f64()
+    }
+
+    pub fn b_mm(&self) -> Point {
+        self.b.to_mm_f64()
+    }
+
+    /// Bulge `tan(sweep / 4)` of this edge (`0.0` when straight).
+    pub fn bulge(&self) -> f64 {
+        self.arc.map_or(0.0, |arc| arc.to_bulge(self.a))
+    }
+
+    /// Circle geometry when this edge is an arc.
+    pub fn arc_geometry(&self) -> Option<ArcGeometry> {
+        self.arc.and_then(|arc| arc_nm_geometry(self.a, &arc))
+    }
 }
 
 impl SolvedBoard {
     /// A `size` rectangle with its lower-left corner at the origin and
     /// the edges named [`RECT_EDGES`].
-    pub fn rectangle(size: Point) -> Self {
-        let [w, h] = size;
-        let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+    pub fn rectangle(size: PointNm) -> Self {
+        let w = size.x_nm;
+        let h = size.y_nm;
+        let corners = [
+            PointNm::ORIGIN,
+            PointNm::new(w, Nm::ZERO),
+            PointNm::new(w, h),
+            PointNm::new(Nm::ZERO, h),
+        ];
         let edges = RECT_EDGES
             .iter()
             .enumerate()
@@ -178,7 +209,7 @@ impl SolvedBoard {
                 name: EdgeName((*name).into()),
                 a: corners[k],
                 b: corners[(k + 1) % 4],
-                bulge: 0.0,
+                arc: None,
             })
             .collect();
         Self {
@@ -224,6 +255,24 @@ impl SolvedBoard {
     }
 }
 
+/// Circle geometry of an [`ArcNm`] starting at `start`.
+pub fn arc_nm_geometry(start: PointNm, arc: &ArcNm) -> Option<ArcGeometry> {
+    let center = arc.centre.to_mm_f64();
+    let s = start.to_mm_f64();
+    let radius = (s[0] - center[0]).hypot(s[1] - center[1]);
+    if !(radius.is_finite() && radius > 1e-12) {
+        return None;
+    }
+    let start_angle = (s[1] - center[1]).atan2(s[0] - center[0]);
+    let sweep = arc.sweep_rad(start);
+    (sweep.is_finite() && sweep.abs() > 1e-12).then_some(ArcGeometry {
+        center,
+        radius,
+        start: start_angle,
+        sweep,
+    })
+}
+
 /// A bulge arc from `a` to `b` as a circle: its centre, radius, the angle
 /// of `a` about the centre (radians) and the signed sweep (radians,
 /// positive counter-clockwise). `None` for a straight or degenerate span.
@@ -236,8 +285,6 @@ pub fn arc_geometry(a: Point, b: Point, bulge: f64) -> Option<ArcGeometry> {
     let sweep = 4.0 * bulge.atan();
     let half = sweep / 2.0;
     let radius = chord / (2.0 * half.sin().abs());
-    // The centre sits on the chord's perpendicular bisector, left of the
-    // chord for a counter-clockwise arc of less than half a turn.
     let k = (chord / 2.0) / half.tan();
     let n = [-d[1] / chord, d[0] / chord];
     let center = [
@@ -279,13 +326,13 @@ impl ArcGeometry {
 
 /// The exact box of an outline, arcs included.
 pub fn outline_bounds(outline: &Outline) -> Bounds {
-    let mut bounds = Bounds::point(outline.start);
+    let mut bounds = Bounds::point(outline.start.to_mm_f64());
     let mut from = outline.start;
     for s in &outline.segments {
         let to = s.to();
-        bounds = bounds.including(to);
-        if let Segment::Arc { bulge, .. } = s
-            && let Some(arc) = arc_geometry(from, to, *bulge)
+        bounds = bounds.including(to.to_mm_f64());
+        if let Segment::Arc(arc_nm) = s
+            && let Some(arc) = arc_nm_geometry(from, arc_nm)
         {
             // Every axis extreme the sweep passes.
             for k in 0..4 {
@@ -308,12 +355,12 @@ pub fn outline_bounds(outline: &Outline) -> Bounds {
 /// The outline as a closed polygon (the start not repeated), arcs as
 /// chords whose sagitta is within `tolerance` mm (at most 256 per arc).
 pub fn flatten(outline: &Outline, tolerance: f64) -> Vec<Point> {
-    let mut out = vec![outline.start];
+    let mut out = vec![outline.start.to_mm_f64()];
     let mut from = outline.start;
     for s in &outline.segments {
         let to = s.to();
-        if let Segment::Arc { bulge, .. } = s
-            && let Some(arc) = arc_geometry(from, to, *bulge)
+        if let Segment::Arc(arc_nm) = s
+            && let Some(arc) = arc_nm_geometry(from, arc_nm)
         {
             let tol = tolerance.max(1e-6).min(arc.radius);
             let step = 2.0 * (1.0 - tol / arc.radius).clamp(-1.0, 1.0).acos();
@@ -328,7 +375,7 @@ pub fn flatten(outline: &Outline, tolerance: f64) -> Vec<Point> {
                 out.push(arc.at(arc.start + arc.sweep * k as f64 / n as f64));
             }
         }
-        out.push(to);
+        out.push(to.to_mm_f64());
         from = to;
     }
     if out.len() > 1 && out.first() == out.last() {
@@ -350,8 +397,7 @@ pub struct BoardSketch {
     /// them, also while the outline is invalid; dimensions bind to them
     /// through SolidCraft's own `Constraint.param`.
     pub parameters: Vec<FootprintParam>,
-    /// Slot roles of inner loops. The outline itself is no list: it is the
-    /// sketch's one closed region (docs/board-sketch-references.md §5.1).
+    /// Slot roles of inner loops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cutouts: Vec<CutoutRole>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -365,17 +411,14 @@ pub struct BoardSketch {
     /// The last valid solve, its shape and its parameter values;
     /// `Project::board_size` holds its bounding box.
     pub solved: SolvedBoard,
-    /// Whether `solved` is of the last attempt, so of the sketch and
-    /// parameters as they are now; `false` while the last attempt gave no
-    /// valid outline and `solved` is an earlier one, whole.
+    /// Whether `solved` is of the last attempt.
     pub current: bool,
-    /// The arc-fit tolerance of the last attempt, mm: the effective
+    /// The arc-fit tolerance of the last attempt, nm: the effective
     /// `board.outline_fit` rule (`layout::outline::validate` keeps the two
     /// equal; changing the rule re-solves the board).
-    pub outline_fit: f64,
+    pub outline_fit_nm: Nm,
     /// What is wrong with the curves of the last attempt (open ends, a
-    /// crossing, a touching hole). With [`Self::current`] it is a stray open
-    /// line beside a closed outline; else the attempt gave no outline.
+    /// crossing, a touching hole).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<ShapeFault>,
     /// Board parameters that drive sketch dimensions but move no outline
@@ -386,9 +429,7 @@ pub struct BoardSketch {
 }
 
 impl BoardSketch {
-    /// Why the outline is not valid now, as a sentence: [`Self::solved`] is
-    /// then not what the sketch and parameters say, and the interface and the
-    /// native model are not written until it is. `None` for a valid outline.
+    /// Why the outline is not valid now, as a sentence. `None` for a valid outline.
     pub fn invalid(&self) -> Option<&str> {
         if self.current {
             return None;
@@ -425,14 +466,14 @@ pub enum ShapeFaultKind {
 
 /// Why the board sketch's curves are not a board: reported as a finding,
 /// while the board keeps its last valid shape.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ShapeFault {
     pub kind: ShapeFaultKind,
     pub message: String,
     /// Where: the open ends, or the crossing or touching point.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub at: Vec<Point>,
+    pub at: Vec<PointNm>,
 }
 
 /// The board outline. A rectangle is `Project::board_size`.

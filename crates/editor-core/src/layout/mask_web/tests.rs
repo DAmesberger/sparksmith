@@ -15,7 +15,7 @@ fn rule(project: &mut Project, key: RuleKey, mm: f64) -> Result<()> {
         &mut project.rules,
         RulesCommand::SetOverride {
             key,
-            value: RuleValue::Length(mm),
+            value: RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(mm)?),
         },
     )?;
     Ok(())
@@ -24,11 +24,14 @@ fn rule(project: &mut Project, key: RuleKey, mm: f64) -> Result<()> {
 fn place(project: &mut Project, instance: Id, x: f64) -> Result<()> {
     apply(
         project,
-        LayoutCommand::Move {
-            instance,
-            position: [x, 10.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance,
+                position: [x, 10.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         },
     )
 }

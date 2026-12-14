@@ -21,7 +21,7 @@ use crate::library::{Datum, FootprintDefinition, PAD_ARC_TOLERANCE_MM, PackageDe
 use crate::model::Project;
 use crate::model::board::ConstraintTarget;
 use crate::model::dimension::{BoxSide, FeatureRef, PadPoint, PartAxis};
-use crate::units::Nm;
+use crate::units::{Nm, PointNm};
 
 /// Length of the frame axes a feature reports, mm.
 pub const AXIS_MM: f64 = 10.0;
@@ -52,12 +52,14 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
         ));
     }
     match feature {
-        FeatureRef::Origin { .. } => Ok(FeatureGeometry::Point { at: [0.0, 0.0] }),
+        FeatureRef::Origin { .. } => Ok(FeatureGeometry::Point {
+            at: PointNm::ORIGIN,
+        }),
         FeatureRef::Axis { axis, .. } => Ok(FeatureGeometry::Line {
-            a: [0.0, 0.0],
+            a: PointNm::ORIGIN,
             b: match axis {
-                PartAxis::X => [AXIS_MM, 0.0],
-                PartAxis::Y => [0.0, AXIS_MM],
+                PartAxis::X => PointNm::from_mm_f64_rounded([AXIS_MM, 0.0])?,
+                PartAxis::Y => PointNm::from_mm_f64_rounded([0.0, AXIS_MM])?,
             },
         }),
         FeatureRef::Pad { placement, pad, at } => {
@@ -70,7 +72,7 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
             let to_part = part_frame(&footprint.datum);
             match at {
                 PadPoint::Centre => Ok(FeatureGeometry::Point {
-                    at: to_part.apply(pad.position()),
+                    at: PointNm::from_mm_f64_rounded(to_part.apply(pad.position()))?,
                 }),
                 PadPoint::Side(side) => {
                     let frame = Transform2 {
@@ -86,18 +88,21 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
                         .flatten(CHORD_MM);
                     let b =
                         Bounds::of(ring).ok_or_else(|| lost("the pad has no outline".into()))?;
-                    Ok(box_side(b, *side))
+                    box_side(b, *side)
                 }
             }
         }
         FeatureRef::Courtyard { placement, side } => {
             let b = extent(project, *placement)?;
-            Ok(match side {
-                None => FeatureGeometry::Point {
-                    at: [(b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0],
-                },
+            match side {
+                None => Ok(FeatureGeometry::Point {
+                    at: PointNm::from_mm_f64_rounded([
+                        (b.min[0] + b.max[0]) / 2.0,
+                        (b.min[1] + b.max[1]) / 2.0,
+                    ])?,
+                }),
                 Some(side) => box_side(b, *side),
-            })
+            }
         }
         FeatureRef::Anchor { placement, name } => {
             let (_, package) = physical(project, *placement)?;
@@ -107,7 +112,9 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
         }
         FeatureRef::Datum { placement, name } => {
             let Some(name) = name.as_ref().filter(|n| n.0 != "frame") else {
-                return Ok(FeatureGeometry::Point { at: [0.0, 0.0] });
+                return Ok(FeatureGeometry::Point {
+                    at: PointNm::ORIGIN,
+                });
             };
             let (_, package) = physical(project, *placement)?;
             let datum = package
@@ -115,10 +122,7 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
                 .iter()
                 .find(|d| d.name == *name)
                 .ok_or_else(|| lost(format!("the part has no datum ‘{}’", name.0)))?;
-            Ok(package_datum_geometry(
-                datum,
-                &package.placement.transform(),
-            ))
+            package_datum_geometry(datum, &package.placement.transform())
         }
         FeatureRef::Face { .. } | FeatureRef::Edge { .. } | FeatureRef::Vertex { .. } => {
             super::model::geometry(project, feature)
@@ -188,7 +192,7 @@ fn extent(project: &Project, placement: Id) -> Result<Bounds> {
 
 /// A side of a box as a line, counter-clockwise round the box (bottom left
 /// to right, right upwards, top right to left, left downwards).
-fn box_side(b: Bounds, side: BoxSide) -> FeatureGeometry {
+fn box_side(b: Bounds, side: BoxSide) -> Result<FeatureGeometry> {
     let [x0, y0] = b.min;
     let [x1, y1] = b.max;
     let (a, b) = match side {
@@ -197,7 +201,10 @@ fn box_side(b: Bounds, side: BoxSide) -> FeatureGeometry {
         BoxSide::Top => ([x1, y1], [x0, y1]),
         BoxSide::Left => ([x0, y1], [x0, y0]),
     };
-    FeatureGeometry::Line { a, b }
+    Ok(FeatureGeometry::Line {
+        a: PointNm::from_mm_f64_rounded(a)?,
+        b: PointNm::from_mm_f64_rounded(b)?,
+    })
 }
 
 /// An anchor's trace in the board plane (§5.4): a face parallel to the
@@ -214,7 +221,9 @@ fn anchor_geometry(geometry: &SurfaceGeometry) -> Result<FeatureGeometry> {
             let [nx, ny, nz] = area.normal;
             let [ox, oy, _] = area.origin();
             if (nz.abs() - 1.0).abs() <= SQUARE {
-                return Ok(FeatureGeometry::Point { at: [ox, oy] });
+                return Ok(FeatureGeometry::Point {
+                    at: PointNm::from_mm_f64_rounded([ox, oy])?,
+                });
             }
             let flat = nx.hypot(ny);
             if nz.abs() > SQUARE || flat <= SQUARE {
@@ -228,8 +237,8 @@ fn anchor_geometry(geometry: &SurfaceGeometry) -> Result<FeatureGeometry> {
             };
             let h = [-ny / flat * width / 2.0, nx / flat * width / 2.0];
             Ok(FeatureGeometry::Line {
-                a: [ox - h[0], oy - h[1]],
-                b: [ox + h[0], oy + h[1]],
+                a: PointNm::from_mm_f64_rounded([ox - h[0], oy - h[1]])?,
+                b: PointNm::from_mm_f64_rounded([ox + h[0], oy + h[1]])?,
             })
         }
         SurfaceGeometry::Cylinder(c) => {
@@ -240,8 +249,8 @@ fn anchor_geometry(geometry: &SurfaceGeometry) -> Result<FeatureGeometry> {
             }
             let [x, y, _] = c.base();
             Ok(FeatureGeometry::Circle {
-                center: [x, y],
-                radius: c.radius(),
+                center: PointNm::from_mm_f64_rounded([x, y])?,
+                radius_nm: Nm::from_mm_f64_rounded(c.radius())?,
             })
         }
     }
@@ -252,23 +261,27 @@ fn anchor_geometry(geometry: &SurfaceGeometry) -> Result<FeatureGeometry> {
 /// in the board plane (so distances measure from its centre square to a
 /// parallel or perpendicular face), and a horizontal plane, frame, or axis
 /// is its point in the board plane.
-fn package_datum_geometry(datum: &PackageDatum, to_part: &Transform3) -> FeatureGeometry {
-    let line_across = |ox: f64, oy: f64, nx: f64, ny: f64, width: f64| -> FeatureGeometry {
+fn package_datum_geometry(datum: &PackageDatum, to_part: &Transform3) -> Result<FeatureGeometry> {
+    let line_across = |ox: f64, oy: f64, nx: f64, ny: f64, width: f64| -> Result<FeatureGeometry> {
         let flat = nx.hypot(ny);
         if flat <= SQUARE || width <= SQUARE {
-            return FeatureGeometry::Point { at: [ox, oy] };
+            return Ok(FeatureGeometry::Point {
+                at: PointNm::from_mm_f64_rounded([ox, oy])?,
+            });
         }
         let half = width / 2.0;
         let h = [-ny / flat * half, nx / flat * half];
-        FeatureGeometry::Line {
-            a: [ox - h[0], oy - h[1]],
-            b: [ox + h[0], oy + h[1]],
-        }
+        Ok(FeatureGeometry::Line {
+            a: PointNm::from_mm_f64_rounded([ox - h[0], oy - h[1]])?,
+            b: PointNm::from_mm_f64_rounded([ox + h[0], oy + h[1]])?,
+        })
     };
     match &datum.geometry {
         PackageDatumGeometry::Frame { frame } => {
             let [x, y, _] = to_part.apply(frame.origin());
-            FeatureGeometry::Point { at: [x, y] }
+            Ok(FeatureGeometry::Point {
+                at: PointNm::from_mm_f64_rounded([x, y])?,
+            })
         }
         PackageDatumGeometry::Plane { origin_nm, normal } => {
             let [ox, oy, _] = to_part.apply(origin_nm.map(Nm::to_mm_f64));
@@ -276,12 +289,16 @@ fn package_datum_geometry(datum: &PackageDatum, to_part: &Transform3) -> Feature
             if nz.abs() <= SQUARE {
                 line_across(ox, oy, nx, ny, AXIS_MM)
             } else {
-                FeatureGeometry::Point { at: [ox, oy] }
+                Ok(FeatureGeometry::Point {
+                    at: PointNm::from_mm_f64_rounded([ox, oy])?,
+                })
             }
         }
         PackageDatumGeometry::Axis { point_nm, .. } => {
             let [x, y, _] = to_part.apply(point_nm.map(Nm::to_mm_f64));
-            FeatureGeometry::Point { at: [x, y] }
+            Ok(FeatureGeometry::Point {
+                at: PointNm::from_mm_f64_rounded([x, y])?,
+            })
         }
         PackageDatumGeometry::Profile { frame, profile }
         | PackageDatumGeometry::Volume { frame, profile, .. } => {
@@ -297,7 +314,9 @@ fn package_datum_geometry(datum: &PackageDatum, to_part: &Transform3) -> Feature
                 };
                 line_across(ox, oy, nx, ny, width)
             } else {
-                FeatureGeometry::Point { at: [ox, oy] }
+                Ok(FeatureGeometry::Point {
+                    at: PointNm::from_mm_f64_rounded([ox, oy])?,
+                })
             }
         }
     }

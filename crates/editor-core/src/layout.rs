@@ -6,8 +6,10 @@ use crate::ids::{Endpoint, Id, PadId};
 use crate::instances;
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadCopper, PadKind, PadShape};
 use crate::model::{
-    CopperLayer, EditPolicy, Fabrication, Layer, PhysicalChoice, Placement, Project, Stackup, Track,
+    CopperLayer, EditPolicy, Fabrication, Layer, PhysicalChoice, Placement, Project, Track,
+    TrackTeardrop, ViaBackdrill, ViaFill, ViaSpan, ViaTenting,
 };
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -103,6 +105,12 @@ pub(crate) fn check_pair_budget(shapes: usize) -> usize {
         .max(MIN_CHECK_PAIRS)
 }
 
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum LayoutCommand {
@@ -119,19 +127,6 @@ pub enum LayoutCommand {
         rotation_deg: f64,
         layer: Layer,
     },
-    /// Move a placed instance to a new `position`, `rotation_deg` and `layer`.
-    /// The unlocked tracks and vias attached to its pads come with it in the
-    /// same undo step, as for a part its dimensions move.
-    #[serde(rename = "layout.move")]
-    Move {
-        instance: Id,
-        position: Point,
-        rotation_deg: f64,
-        layer: Layer,
-    },
-    /// Lock or unlock an instance's placement.
-    #[serde(rename = "layout.placement_lock")]
-    SetPlacementLock { instance: Id, locked: bool },
     /// Route one track of a net from `start` to `end` at `width` on one copper
     /// layer, checked against other nets' copper.
     #[serde(rename = "layout.route")]
@@ -140,34 +135,28 @@ pub enum LayoutCommand {
     /// one transaction, checked as a whole.
     #[serde(rename = "layout.route_apply")]
     ApplyRoute { edits: RouteEditSet },
-    /// Delete a track.
-    #[serde(rename = "layout.track_delete")]
-    DeleteTrack { id: Id },
-    /// Lock or unlock a track.
-    #[serde(rename = "layout.track_lock")]
-    SetTrackLock { id: Id, locked: bool },
-    /// Change one track's width, copper layer or both, as one undo step.
-    /// The track keeps its identity, net and ends. The edit goes through
-    /// the same checks as `layout.route_apply` (a locked track, a width
-    /// outside 0.05–5 mm, copper outside the board or a clearance
-    /// violation is refused and nothing changes); omitting both is refused.
+    /// Change one track's width, copper layer, teardrop, or any combination,
+    /// as one undo step. The track keeps its identity, net and ends. The edit
+    /// goes through the same checks as `layout.route_apply`; omitting all
+    /// fields is refused.
     #[serde(rename = "layout.track_set")]
     SetTrack {
         id: Id,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         width: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         layer: Option<CopperLayer>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        teardrop: Option<Option<TrackTeardrop>>,
     },
     /// Replace the board's fabrication attributes (mask colour and finish,
     /// pad finish, silkscreen colour) as one undo step.
     #[serde(rename = "layout.set_fabrication")]
     SetFabrication(Fabrication),
-    /// Replace the board's stackup as one undo step; copper layers keep
-    /// their names. Copper (tracks, fills, keepouts, blind vias) on a layer
-    /// the new stackup lacks makes it fail (`layout.edit_stackup` moves it).
-    #[serde(rename = "layout.set_stackup")]
-    SetStackup(Stackup),
     /// Replace the board's stackup and move copper between layers, as one undo
     /// step ([`restack::StackupEdit`]). Every track, fill, keepout and
     /// blind-via end on a moved layer moves with it, all at once. Copper left
@@ -195,30 +184,33 @@ pub enum LayoutCommand {
     /// Move a via to `position`.
     #[serde(rename = "layout.via_move")]
     MoveVia { id: Id, position: Point },
-    /// Delete a via.
-    #[serde(rename = "layout.via_delete")]
-    DeleteVia { id: Id },
-    /// Cover a via with solder mask (`tented`) or leave it open.
-    #[serde(rename = "layout.via_tent")]
-    SetViaTented { id: Id, tented: bool },
-    /// Set what closes the holes of vias: `none` leaves them open, `capped`
-    /// fills and plates them over. One undo step, refused whole.
-    #[serde(rename = "layout.via_set")]
-    SetVias {
+    /// Edit one or more vias' drill, diameter, span, tenting, fill, or
+    /// backdrill as one undo step, refused whole. At least one field must be
+    /// provided; locked vias refuse the edit.
+    #[serde(rename = "layout.via_edit")]
+    ViaEdit {
         ids: Vec<Id>,
-        fill: crate::model::ViaFill,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drill_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diameter_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<ViaSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenting: Option<ViaTenting>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<ViaFill>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        backdrill: Option<Option<ViaBackdrill>>,
     },
-    /// Lock or unlock a via.
-    #[serde(rename = "layout.via_lock")]
-    SetViaLock { id: Id, locked: bool },
     /// Route to a via, change layer there and route on, as one undo step;
     /// the outcome names the via (`Outcome::ViaAdded`).
     #[serde(rename = "layout.route_layer_change")]
     RouteLayerChange { request: LayerChangeRequest },
-    /// Resize the rectangular board outline (mm, origin at the lower-left
-    /// corner). Placements, tracks and vias must stay inside it.
-    #[serde(rename = "layout.set_board_size")]
-    SetBoardSize { size: Point },
     /// Route both halves of a differential pair along a centre line, as one
     /// undo step. 45° fan-out from the start pads, both halves coupled at the
     /// pair gap with mitred corners, a via pair where consecutive legs change
@@ -364,29 +356,20 @@ pub enum LayoutCommand {
 declare_entries!(LayoutCommand in layout {
     Sync "layout.sync" Edit "Sync the board with the schematic",
     Place "layout.place" Edit "Place a part on the board",
-    Move "layout.move" Edit "Move a placed part",
-    SetPlacementLock "layout.placement_lock" Edit "Lock or unlock a placement",
     Route "layout.route" Edit "Route a track",
     ApplyRoute "layout.route_apply" Edit "Apply a routed path",
-    DeleteTrack "layout.track_delete" Edit "Delete a track",
-    SetTrackLock "layout.track_lock" Edit "Lock or unlock a track",
     SetTrack "layout.track_set" Edit "Change a track",
     SetFabrication "layout.set_fabrication" Edit "Set fabrication settings",
-    SetStackup "layout.set_stackup" Edit "Set the layer stackup" [since(2, 10)],
-    EditStackup "layout.edit_stackup" Edit "Edit the layer stackup" [since(2, 10)],
-    UseStackup "layout.use_stackup" Edit "Use a fabricator's stackup" [since(3, 0)],
+    EditStackup "layout.edit_stackup" Edit "Edit the layer stackup",
+    UseStackup "layout.use_stackup" Edit "Use a fabricator's stackup",
     AddVia "layout.add_via" Edit "Add a via" [returns(via_added)],
     MoveVia "layout.via_move" Edit "Move a via",
-    DeleteVia "layout.via_delete" Edit "Delete a via",
-    SetViaTented "layout.via_tent" Edit "Tent or untent a via",
-    SetVias "layout.via_set" Edit "Fill vias or leave them open" [since(3, 0)],
-    SetViaLock "layout.via_lock" Edit "Lock or unlock a via",
+    ViaEdit "layout.via_edit" Edit "Edit vias",
     RouteLayerChange "layout.route_layer_change" Edit "Change layer while routing" [returns(via_added)],
-    SetBoardSize "layout.set_board_size" Edit "Set the board size",
     RoutePair "layout.route_pair" Edit "Route a differential pair",
     TuneLength "layout.tune_length" Edit "Tune a track's length",
-    TunePairs "layout.tune_pairs" Edit "Tune pairs and length groups" [since(5, 7)],
-    Fanout "layout.fanout" Edit "Escape fine-pitch and BGA pad arrays" [since(5, 7)],
+    TunePairs "layout.tune_pairs" Edit "Tune pairs and length groups",
+    Fanout "layout.fanout" Edit "Escape fine-pitch and BGA pad arrays",
     RouteStep "layout.route_step" Edit "Route one step" [returns(route_stepped)],
     TrackDrag "layout.track_drag" Edit "Drag a track with shove" [returns(track_dragged)],
     PlacePart "layout.place_part" Edit "Place a mechanical part" [returns(part_placed)],
@@ -397,10 +380,10 @@ declare_entries!(LayoutCommand in layout {
     Distribute "layout.distribute" Edit "Distribute parts evenly",
     DeleteObjects "layout.delete_objects" Edit "Delete several board objects" [returns(none, parts_kept)],
     LockObjects "layout.lock_objects" Edit "Lock or unlock several board objects",
-    SetRefusedImportTracks "layout.set_refused_import_tracks" Edit "Record tracks an import refused" [since(0, 3)],
-    AddText "layout.text_add" Edit "Add text to the silkscreen" [since(5, 0), returns(text_added)],
-    EditText "layout.text_edit" Edit "Edit a board text" [since(5, 0)],
-    DeleteText "layout.text_delete" Edit "Delete a board text" [since(5, 0)],
+    SetRefusedImportTracks "layout.set_refused_import_tracks" Edit "Record tracks an import refused",
+    AddText "layout.text_add" Edit "Add text to the silkscreen" [returns(text_added)],
+    EditText "layout.text_edit" Edit "Edit a board text",
+    DeleteText "layout.text_delete" Edit "Delete a board text",
 });
 
 impl LayoutCommand {
@@ -556,12 +539,10 @@ pub fn placed_point(placement: &Placement, point: Point, datum: Point) -> Point 
         } else {
             1.0
         };
-    let angle = placement.rotation_deg.to_radians();
+    let angle = placement.rotation_deg().to_radians();
     let (s, c) = angle.sin_cos();
-    [
-        placement.position[0] + c * x - s * y,
-        placement.position[1] + s * x + c * y,
-    ]
+    let pos = placement.position_mm();
+    [pos[0] + c * x - s * y, pos[1] + s * x + c * y]
 }
 
 /// One connected pad where a route starts or ends: `layout.pads`.
@@ -895,15 +876,6 @@ pub(crate) fn locked(project: &Project, instance: Id, verb: &str) -> Error {
     ))
 }
 
-/// The refusal for a command on a part that is not on the board: names
-/// the part by designator when the instance exists, else by its ID.
-fn unplaced(project: &Project, instance: Id) -> Error {
-    Error::NotFound(match project.instance(instance) {
-        Some(i) => format!("{} is not placed on the board", i.designator),
-        None => format!("No component instance has ID {instance}"),
-    })
-}
-
 /// Why a hand move of the placed part `instance` is refused, in the words
 /// the engine refuses `layout.move` with: it is locked, or its dimensions
 /// hold its position (see [`dimensions::held`]). `None` for a part that can
@@ -963,8 +935,8 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
                 at,
                 Placement {
                     instance,
-                    position,
-                    rotation_deg,
+                    position: PointNm::from_mm_f64_rounded(position)?,
+                    rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
                     layer,
                     locked: false,
                     fill_override: Default::default(),
@@ -972,63 +944,19 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
                 },
             );
         }
-        LayoutCommand::Move {
-            instance,
-            position,
-            rotation_deg,
-            layer,
-        } => {
-            if project.placement_of(instance).is_some_and(|p| p.locked) {
-                return Err(locked(project, instance, "move"));
-            }
-            if let Some(error) = blocks::lock_refusal(project, instance, "move") {
-                return Err(error);
-            }
-            let missing = unplaced(project, instance);
-            let placement = project
-                .placements
-                .iter_mut()
-                .find(|p| p.instance == instance)
-                .ok_or(missing)?;
-            placement.position = position;
-            placement.rotation_deg = rotation_deg;
-            placement.layer = layer;
-            // The engine carries the attached copper (`dimensions::carry`).
-        }
-        LayoutCommand::SetPlacementLock { instance, locked } => {
-            let missing = unplaced(project, instance);
-            project
-                .placements
-                .iter_mut()
-                .find(|p| p.instance == instance)
-                .ok_or(missing)?
-                .locked = locked;
-        }
         LayoutCommand::Route { request } => {
             let edits = ManualRouter.propose(project, request)?;
             apply_routes(project, edits)?;
         }
         LayoutCommand::ApplyRoute { edits } => apply_routes(project, edits)?,
-        LayoutCommand::DeleteTrack { id } => {
-            apply_routes(
-                project,
-                RouteEditSet {
-                    remove: vec![id],
-                    ..Default::default()
-                },
-            )?;
-        }
-        LayoutCommand::SetTrackLock { id, locked } => {
-            project
-                .tracks
-                .iter_mut()
-                .find(|t| t.id == id)
-                .ok_or_else(|| Error::NotFound("unknown track".into()))?
-                .locked = locked;
-        }
-        LayoutCommand::SetTrack { id, width, layer } => {
-            if width.is_none() && layer.is_none() {
-                return invalid("layout.track_set needs a width, a layer or both");
+        LayoutCommand::SetTrack {
+            id,
+            width,
+            layer,
+            teardrop,
+        } => {
+            if width.is_none() && layer.is_none() && teardrop.is_none() {
+                return invalid("layout.track_set needs a width, a layer, a teardrop or several");
             }
             let mut track = project
                 .tracks
@@ -1037,10 +965,13 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
                 .cloned()
                 .ok_or_else(|| Error::NotFound("unknown track".into()))?;
             if let Some(width) = width {
-                track.width = width;
+                track.width_nm = Nm::from_mm_f64_rounded(width)?;
             }
             if let Some(layer) = layer {
                 track.layer = layer;
+            }
+            if let Some(teardrop) = teardrop {
+                track.teardrop = teardrop;
             }
             apply_routes(
                 project,
@@ -1055,14 +986,6 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
             // The fab profile's colour option follows, in the same step.
             mask_colour::follow(&mut project.rules, fabrication.mask_colour)?;
         }
-        LayoutCommand::SetStackup(stackup) => restack::apply(
-            project,
-            restack::StackupEdit {
-                stackup,
-                moves: Vec::new(),
-                removed: Vec::new(),
-            },
-        )?,
         LayoutCommand::EditStackup(edit) => restack::apply(project, edit)?,
         LayoutCommand::UseStackup { stackup, .. } => {
             return Err(Error::NotFound(format!(
@@ -1072,10 +995,26 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
         }
         LayoutCommand::AddVia { via } => return via::add(project, via).map(Some),
         LayoutCommand::MoveVia { id, position } => via::move_to(project, id, position)?,
-        LayoutCommand::DeleteVia { id } => via::delete(project, id)?,
-        LayoutCommand::SetViaTented { id, tented } => via::set_tented(project, id, tented)?,
-        LayoutCommand::SetVias { ids, fill } => via::set_fill(project, &ids, fill)?,
-        LayoutCommand::SetViaLock { id, locked } => via::set_lock(project, id, locked)?,
+        LayoutCommand::ViaEdit {
+            ids,
+            drill_nm,
+            diameter_nm,
+            span,
+            tenting,
+            fill,
+            backdrill,
+        } => via::edit(
+            project,
+            &ids,
+            via::ViaPatch {
+                drill_nm,
+                diameter_nm,
+                span,
+                tenting,
+                fill,
+                backdrill,
+            },
+        )?,
         LayoutCommand::RouteLayerChange { request } => {
             return via::route_layer_change(project, request).map(Some);
         }
@@ -1114,12 +1053,6 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
             {
                 apply_routes(project, plan.edits)?;
             }
-        }
-        LayoutCommand::SetBoardSize { size } => {
-            if !point_valid(size) || !size.iter().all(|v| (5.0..=1000.0).contains(v)) {
-                return invalid("board dimensions must be 5–1000 mm");
-            }
-            project.board_size = size;
         }
         LayoutCommand::PlacePart {
             part,
@@ -1294,7 +1227,8 @@ pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result
         if !point_valid(moved.position) {
             return invalid("via coordinates must be finite");
         }
-        via::unlocked_at(project, via_at.get(&moved.id).copied())?.position = moved.position;
+        via::unlocked_at(project, via_at.get(&moved.id).copied())?.position =
+            PointNm::from_mm_f64_rounded(moved.position)?;
     }
     let mut removed_vias = HashSet::new();
     for id in edits.remove_vias.iter().copied() {
@@ -1346,10 +1280,11 @@ pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result
         project.tracks.push(Track {
             id,
             net: request.net,
-            start: request.start,
-            end: request.end,
-            width: request.width,
+            start: PointNm::from_mm_f64_rounded(request.start)?,
+            end: PointNm::from_mm_f64_rounded(request.end)?,
+            width_nm: Nm::from_mm_f64_rounded(request.width)?,
             layer: request.layer,
+            teardrop: None,
             locked: false,
         });
     }
@@ -1364,9 +1299,9 @@ pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result
 fn request_from(track: &Track) -> RouteRequest {
     RouteRequest {
         net: track.net,
-        start: track.start,
-        end: track.end,
-        width: track.width,
+        start: track.start_mm(),
+        end: track.end_mm(),
+        width: track.width_mm(),
         layer: track.layer,
     }
 }
@@ -1420,10 +1355,11 @@ pub fn import_copper(
         project.tracks.push(Track {
             id,
             net: request.net,
-            start: request.start,
-            end: request.end,
-            width: request.width,
+            start: PointNm::from_mm_f64_rounded(request.start)?,
+            end: PointNm::from_mm_f64_rounded(request.end)?,
+            width_nm: Nm::from_mm_f64_rounded(request.width)?,
             layer: request.layer,
+            teardrop: None,
             locked: false,
         });
         out.tracks += 1;
@@ -1494,10 +1430,11 @@ fn check_track_inside(project: &Project, request: &RouteRequest) -> Result<()> {
     let track = Track {
         id: 0,
         net: request.net,
-        start: request.start,
-        end: request.end,
-        width: request.width,
+        start: PointNm::from_mm_f64_rounded(request.start)?,
+        end: PointNm::from_mm_f64_rounded(request.end)?,
+        width_nm: Nm::from_mm_f64_rounded(request.width)?,
         layer: request.layer,
+        teardrop: None,
         locked: false,
     };
     if !track_inside_board(project, &track) {
@@ -1550,7 +1487,12 @@ pub fn route_widths(project: &Project, net: Id) -> Vec<f64> {
     let min = rules.track_width_min(net_class(project, net)).value;
     let mut widths: Vec<f64> = std::iter::once(route_width(project, net).value)
         .chain(std::iter::once(rules.track_width(None).value))
-        .chain(rules.net_classes.iter().filter_map(|c| c.track_width))
+        .chain(
+            rules
+                .net_classes
+                .iter()
+                .filter_map(|c| c.track_width_nm.map(Nm::to_mm_f64)),
+        )
         .filter(|w| w.is_finite() && *w + 1e-9 >= min && (0.05..=5.0).contains(w))
         .collect();
     widths.sort_by(f64::total_cmp);
@@ -1565,7 +1507,10 @@ pub fn route_widths(project: &Project, net: Id) -> Vec<f64> {
 pub fn via_sizes(project: &Project, net: Id) -> Vec<(f64, f64)> {
     let rules = &project.rules;
     let holes = rules.effective().holes;
-    let base = (holes.via_drill_default, holes.via_diameter_default);
+    let base = (
+        holes.via_drill_default_nm.to_mm_f64(),
+        holes.via_diameter_default_nm.to_mm_f64(),
+    );
     let mut sizes: Vec<(f64, f64)> = [
         rules.via_size(net_class(project, net)).value,
         rules.via_size(None).value,
@@ -1575,11 +1520,11 @@ pub fn via_sizes(project: &Project, net: Id) -> Vec<(f64, f64)> {
         rules
             .net_classes
             .iter()
-            .filter(|c| c.via_drill.is_some() || c.via_diameter.is_some())
+            .filter(|c| c.via_drill_nm.is_some() || c.via_diameter_nm.is_some())
             .map(|c| {
                 (
-                    c.via_drill.unwrap_or(base.0),
-                    c.via_diameter.unwrap_or(base.1),
+                    c.via_drill_nm.map_or(base.0, Nm::to_mm_f64),
+                    c.via_diameter_nm.map_or(base.1, Nm::to_mm_f64),
                 )
             }),
     )
@@ -1594,16 +1539,18 @@ pub fn via_sizes(project: &Project, net: Id) -> Vec<(f64, f64)> {
 /// and via annular ring; the error names the rule it misses.
 pub fn via_size_fits(project: &Project, drill: f64, pad: f64) -> Result<()> {
     let holes = project.rules.effective().holes;
-    if !drill.is_finite() || !pad.is_finite() || drill + 1e-9 < holes.drill_min {
+    let drill_min = holes.drill_min_nm.to_mm_f64();
+    let ring_min = holes.via_annular_ring_min_nm.to_mm_f64();
+    if !drill.is_finite() || !pad.is_finite() || drill + 1e-9 < drill_min {
         return Err(Error::Invalid(format!(
             "Via drill needs at least {} mm (min drill)",
-            trim_mm(holes.drill_min)
+            trim_mm(drill_min)
         )));
     }
-    if (pad - drill) / 2.0 + 1e-9 < holes.via_annular_ring_min {
+    if (pad - drill) / 2.0 + 1e-9 < ring_min {
         return Err(Error::Invalid(format!(
             "Via pad needs at least {} mm (min via annular ring)",
-            trim_mm(drill + 2.0 * holes.via_annular_ring_min)
+            trim_mm(drill + 2.0 * ring_min)
         )));
     }
     Ok(())
@@ -1633,7 +1580,7 @@ pub fn validate(project: &Project) -> Result<()> {
     mask_colour::check(project)?;
     profile_fit::check(project)?;
     if !project
-        .board_size
+        .board_size_mm()
         .iter()
         .all(|v| v.is_finite() && (5.0..=1000.0).contains(v))
     {
@@ -1660,7 +1607,7 @@ pub fn validate(project: &Project) -> Result<()> {
         {
             return invalid("a placement requires a resolvable physical choice");
         }
-        if !in_working_area(placement.position) {
+        if !in_working_area(placement.position_mm()) {
             return Err(Error::Invalid(format!(
                 "{} must stay within {} to {} mm on each axis",
                 outline::part_name(project, placement.instance),
@@ -1668,7 +1615,7 @@ pub fn validate(project: &Project) -> Result<()> {
                 limits::mm(WORKING_AREA_MM[1])
             )));
         }
-        if !placement.rotation_deg.is_finite() || placement.rotation_deg.abs() > 360_000.0 {
+        if !placement.rotation_deg().is_finite() || placement.rotation_deg().abs() > 360_000.0 {
             return invalid("placement rotation must be finite");
         }
     }
@@ -1689,11 +1636,14 @@ pub fn validate(project: &Project) -> Result<()> {
                 "track references an unknown net; repair the electrical update explicitly",
             );
         }
-        if !point_valid(track.start)
-            || !point_valid(track.end)
-            || !track.width.is_finite()
-            || !(0.05..=5.0).contains(&track.width)
-            || distance(track.start, track.end) < 0.01
+        let start = track.start_mm();
+        let end = track.end_mm();
+        let width = track.width_mm();
+        if !point_valid(start)
+            || !point_valid(end)
+            || !width.is_finite()
+            || !(0.05..=5.0).contains(&width)
+            || distance(start, end) < 0.01
         {
             return invalid("invalid track geometry");
         }
@@ -1703,7 +1653,7 @@ pub fn validate(project: &Project) -> Result<()> {
         // Copper off the board is kept (an import's is never dropped); the
         // board check tells it, and no edit puts copper there
         // ([`copper_stays`]).
-        if ![track.start, track.end].into_iter().all(in_working_area) {
+        if ![start, end].into_iter().all(in_working_area) {
             return invalid("track copper lies outside the working area");
         }
     }
@@ -1721,7 +1671,7 @@ pub fn in_working_area(point: Point) -> bool {
 /// fabricated. Exact (the caps are true half circles); the checks, the
 /// Layout view and the Solidcraft adapter all use this outline.
 pub fn track_shape(track: &Track) -> Shape {
-    stadium_shape(track.start, track.end, track.width)
+    stadium_shape(track.start_mm(), track.end_mm(), track.width_mm())
 }
 
 /// The points within `width / 2` of the segment `start`–`end`: a track's
@@ -1753,8 +1703,8 @@ pub fn track_outline(track: &Track) -> Vec<Point> {
 
 /// Whether `point` lies on a track's copper, or within `tolerance` of it.
 pub fn track_contains(track: &Track, point: Point, tolerance: f64) -> bool {
-    crate::geometry::segment_distance(point, track.start, track.end)
-        <= track.width * 0.5 + tolerance
+    crate::geometry::segment_distance(point, track.start_mm(), track.end_mm())
+        <= track.width_mm() * 0.5 + tolerance
 }
 
 /// Whether a track's whole copper, round caps included, lies on the board
@@ -1768,8 +1718,8 @@ fn track_inside_board(project: &Project, track: &Track) -> bool {
 
 /// Whether a track's whole copper lies on a board of `size`.
 fn track_within(track: &Track, size: Point) -> bool {
-    let half = track.width * 0.5;
-    [track.start, track.end].iter().all(|p| {
+    let half = track.width_mm() * 0.5;
+    [track.start_mm(), track.end_mm()].iter().all(|p| {
         p[0] - half >= -EPS
             && p[1] - half >= -EPS
             && p[0] + half <= size[0] + EPS
@@ -1779,7 +1729,7 @@ fn track_within(track: &Track, size: Point) -> bool {
 
 /// The tracks and vias whose copper is not wholly on the board's box.
 pub fn outside_board(project: &Project) -> BTreeSet<Id> {
-    let size = project.board_size;
+    let size = project.board_size_mm();
     let tracks = project
         .tracks
         .iter()
@@ -1803,7 +1753,7 @@ pub(crate) fn copper_stays(base: &Project, project: &Project) -> Result<()> {
     }
     let before = outside_board(base);
     if project.board_size != base.board_size {
-        return copper_fits(project, project.board_size, &before);
+        return copper_fits(project, project.board_size_mm(), &before);
     }
     for track in &project.tracks {
         if now.contains(&track.id) && !before.contains(&track.id) {

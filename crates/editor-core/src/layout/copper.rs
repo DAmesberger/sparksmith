@@ -89,12 +89,12 @@ impl CopperRing {
 
     /// A via's annular pad, a circle of its diameter.
     pub fn of_via(via: &Via) -> Self {
-        Self::of_circle(via.position, via.diameter)
+        Self::of_circle(via.position_mm(), via.diameter_mm())
     }
 
     /// A via's drilled hole, a circle of its drill diameter.
     pub fn of_drill(via: &Via) -> Self {
-        Self::of_circle(via.position, via.drill)
+        Self::of_circle(via.position_mm(), via.drill_mm())
     }
 
     /// A circle of `diameter` at `center` (a drilled hole, a via's pad).
@@ -122,7 +122,7 @@ impl CopperRing {
     /// A track's stadium, round end caps included. Its gaps are exact:
     /// measured from the centre line less the half-width.
     pub fn of_track(track: &Track) -> Self {
-        Self::of_stadium(track.start, track.end, track.width)
+        Self::of_stadium(track.start_mm(), track.end_mm(), track.width_mm())
     }
 
     /// The points within `width / 2` of `a`–`b` (a track, a slot), its
@@ -208,10 +208,13 @@ impl CopperRing {
     }
 
     /// Whether the two outlines are closer than `limit` mm (an exact
-    /// boundary passes; curved edges are judged conservatively).
+    /// boundary passes; curved edges are judged conservatively). A 2 nm
+    /// quantum accommodates 1 nm integer rounding of stored coordinates and
+    /// track/via widths without masking any manufacturable violation.
     pub fn closer_than(&self, other: &CopperRing, limit: f64) -> bool {
+        const QUANTUM_MM: f64 = 2e-6;
         let slack = self.slack + other.slack;
-        self.gap(other, limit + slack) - slack < limit - EPS
+        self.gap(other, limit + slack) - slack < limit - QUANTUM_MM
     }
 
     /// Whether the whole outline lies on the board, by its exact bounds.
@@ -234,7 +237,7 @@ fn curved(shape: &PadShape) -> bool {
         PadShape::Custom { outline } => outline
             .segments
             .iter()
-            .any(|s| matches!(s, Segment::Arc { bulge, .. } if bulge.abs() > 1e-12)),
+            .any(|s| matches!(s, Segment::Arc(_))),
     }
 }
 
@@ -550,9 +553,9 @@ impl BoardCopper {
             |old, new| {
                 let mut old = old.clone();
                 old.locked = new.locked;
-                old.tented = new.tented;
+                old.tenting = new.tenting;
                 old.fill = new.fill;
-                old.drill = new.drill;
+                old.drill_nm = new.drill_nm;
                 old == *new
             },
             ItemKey::Via,

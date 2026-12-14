@@ -77,14 +77,13 @@ fn with_unit(kind: RuleValue, value: &str) -> String {
     }
 }
 
-/// The scalar value of `value`, when it has one.
+/// The scalar value of `value`, when it has one (mm / mm² / deg / ratio).
 fn scalar(value: RuleValue) -> Option<f64> {
     match value {
-        RuleValue::Length(v)
-        | RuleValue::Area(v)
-        | RuleValue::Angle(v)
-        | RuleValue::Fraction(v)
-        | RuleValue::Ratio(Some(v)) => Some(v),
+        RuleValue::Length(nm) => Some(nm.to_mm_f64()),
+        RuleValue::Area(um2) => Some(um2 as f64 / 1_000_000.0),
+        RuleValue::Angle(angle) => Some(angle.to_degrees_f64()),
+        RuleValue::Fraction(v) | RuleValue::Ratio(Some(v)) => Some(v),
         RuleValue::Count(n) => Some(f64::from(n)),
         _ => None,
     }
@@ -228,15 +227,16 @@ pub fn not_stated(requirement: &Requirement, profile: Option<&RuleProfile>) -> O
     };
     let key = RuleKey::from_name(rule)?;
     let unclear = profile.unclear(key)?;
+    let unclear_to = unclear.to_scalar()?;
     let limit = scalar(key.get(profile.rules()))?;
     let within = if key.is_maximum() {
-        *value <= unclear.to + SAME
+        *value <= unclear_to + SAME
     } else {
-        *value >= unclear.to - SAME
+        *value >= unclear_to - SAME
     };
     let need = describe(requirement, Some(profile)).filter(|_| within)?;
     let kind = key.kind();
-    let (low, high) = (unclear.to.min(limit), unclear.to.max(limit));
+    let (low, high) = (unclear_to.min(limit), unclear_to.max(limit));
     Some(Needed {
         text: format!(
             "{} does not state {} between {} and {}",

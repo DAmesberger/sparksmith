@@ -12,8 +12,9 @@ use crate::fabrication::FabricationSet;
 use crate::geometry::Point;
 use crate::layout::{self, PlacedPad};
 use crate::library::{MaskRule, Outline, PadKind, PadShape, PasteRule, Segment, ShapeNm};
-use crate::model::board::CutoutKind;
+use crate::model::board::{CutoutKind, arc_nm_geometry};
 use crate::model::{CopperLayer, Layer, Project};
+use crate::units::{ArcDirection, ArcNm, PointNm};
 use sparksmith_fabcheck::{outline, polygons};
 use std::f64::consts::PI;
 
@@ -135,20 +136,27 @@ impl Form {
 /// each arc's segment added where it bulges out, taken where it bulges in.
 fn measure(outline: &Outline) -> (f64, f64) {
     let (mut twice, mut arcs, mut length) = (0.0, 0.0, 0.0);
-    let mut a = outline.start;
+    let mut a_nm = outline.start;
+    let mut a = a_nm.to_mm_f64();
     for s in &outline.segments {
-        let b = s.to();
+        let b_nm = s.to();
+        let b = b_nm.to_mm_f64();
         twice += a[0] * b[1] - b[0] * a[1];
         let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
         match *s {
-            Segment::Arc { bulge, .. } if bulge.abs() > 1e-12 && chord > 1e-12 => {
-                let sweep = 4.0 * bulge.atan();
-                let r = chord / (2.0 * (sweep / 2.0).sin().abs());
-                arcs += r * r / 2.0 * (sweep - sweep.sin());
-                length += r * sweep.abs();
+            Segment::Arc(arc_nm) => {
+                if let Some(geom) = arc_nm_geometry(a_nm, &arc_nm) {
+                    let sweep = geom.sweep;
+                    let r = geom.radius;
+                    arcs += r * r / 2.0 * (sweep - sweep.sin());
+                    length += r * sweep.abs();
+                } else {
+                    length += chord;
+                }
             }
-            _ => length += chord,
+            Segment::Line { .. } => length += chord,
         }
+        a_nm = b_nm;
         a = b;
     }
     ((twice / 2.0 + arcs).abs(), length)
@@ -367,16 +375,18 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
                 want(p, &form, 0.0, form.measure().0, "the land")
             })
             .collect();
+        let stack = project.stackup.layers();
         wants.extend(
             project
                 .vias
                 .iter()
-                .map(|v| disc(v.position, v.diameter, "a via")),
+                .filter(|v| v.on(layer, &stack))
+                .map(|v| disc(v.position_mm(), v.diameter_mm(), "a via")),
         );
         wants.extend(board.holes.iter().filter_map(|h| {
-            h.pad_diameter
+            h.pad_diameter_mm()
                 .filter(|_| h.plated)
-                .map(|d| disc(h.at, d, "a washer"))
+                .map(|d| disc(h.at_mm(), d, "a washer"))
         }));
         paired(&name, lands(&file)?, &wants, &mut out);
         // Tracks: each drawn once, either way round, at its width.
@@ -388,12 +398,13 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
             }
         }
         for t in project.tracks.iter().filter(|t| t.layer == layer) {
+            let (start, end, width) = (t.start_mm(), t.end_mm(), t.width_mm());
             let close = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) < 2e-6;
-            let length = (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]);
-            let area = length * t.width + PI * t.width * t.width / 4.0;
+            let length = (end[0] - start[0]).hypot(end[1] - start[1]);
+            let area = length * width + PI * width * width / 4.0;
             let found = drawn.iter().position(|(a, b, drawn)| {
-                (close(*a, t.start) && close(*b, t.end) || close(*a, t.end) && close(*b, t.start))
-                    && (drawn - area).abs() < 1e-5 + (length + t.width) * 0.0006
+                (close(*a, start) && close(*b, end) || close(*a, end) && close(*b, start))
+                    && (drawn - area).abs() < 1e-5 + (length + width) * 0.0006
             });
             match found {
                 Some(k) => {
@@ -461,7 +472,7 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
             let through = matches!(p.pad.kind, PadKind::PlatedThrough | PadKind::NonPlatedHole);
             if through || p.layer == side {
                 let by = match p.pad.mask {
-                    MaskRule::Inherit => Some(rules.mask.expansion),
+                    MaskRule::Inherit => Some(rules.mask.expansion_nm.to_mm_f64()),
                     MaskRule::Tented => None,
                     MaskRule::Expansion(e) => Some(e.to_mm_f64()),
                 };
@@ -475,10 +486,12 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
             let shrunk = |by: f64| offset(p, &form, -by, "the paste");
             match &p.pad.paste {
                 PasteRule::Inherit
-                    if matches!(p.pad.kind, PadKind::Smd | PadKind::Mechanical)
-                        && p.pad.hole.is_none() =>
+                    if matches!(
+                        p.pad.kind,
+                        PadKind::Smd | PadKind::Mechanical | PadKind::ExposedThermal
+                    ) && p.pad.hole.is_none() =>
                 {
-                    paste.push(shrunk(rules.paste.reduction));
+                    paste.push(shrunk(rules.paste.reduction_nm.to_mm_f64()));
                 }
                 PasteRule::Inherit | PasteRule::None => {}
                 PasteRule::Reduction(r) => paste.push(shrunk(r.to_mm_f64())),
@@ -494,16 +507,27 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
                 }
             }
         }
-        mask.extend(project.vias.iter().filter(|v| !v.tented).map(|v| {
-            disc(
-                v.position,
-                v.diameter + 2.0 * rules.mask.expansion,
-                "an open via",
-            )
-        }));
+        let expansion = rules.mask.expansion_nm.to_mm_f64();
+        let stack = project.stackup.layers();
+        mask.extend(
+            project
+                .vias
+                .iter()
+                .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
+                .map(|v| {
+                    disc(
+                        v.position_mm(),
+                        v.diameter_mm() + 2.0 * expansion,
+                        "an open via",
+                    )
+                }),
+        );
         mask.extend(board.holes.iter().map(|h| {
-            let size = h.pad_diameter.filter(|_| h.plated).unwrap_or(h.drill);
-            disc(h.at, size + 2.0 * rules.mask.expansion, "a mounting hole")
+            let size = h
+                .pad_diameter_mm()
+                .filter(|_| h.plated)
+                .unwrap_or(h.drill_mm());
+            disc(h.at_mm(), size + 2.0 * expansion, "a mounting hole")
         }));
         paste.retain(|w| w.area > 0.0);
         for (name, wants) in [
@@ -550,7 +574,7 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
         let mut design: Vec<i64> = Vec::new();
         let size = |mm: f64| (mm * 1000.0).round() as i64;
         if plated {
-            design.extend(project.vias.iter().map(|v| size(v.drill)));
+            design.extend(project.vias.iter().map(|v| size(v.drill_mm())));
             design.extend(
                 board
                     .cutouts
@@ -579,7 +603,7 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
                 .holes
                 .iter()
                 .filter(|h| h.plated == plated)
-                .map(|h| size(h.drill)),
+                .map(|h| size(h.drill_mm())),
         );
         let mut written: Vec<i64> = Vec::new();
         if let Some((_, source)) = set
@@ -607,10 +631,10 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
 }
 
 /// Area and length of a ring of chords.
-fn ring_measure(ring: &[Point]) -> (f64, f64) {
+fn ring_measure(ring: &[PointNm]) -> (f64, f64) {
     let (mut twice, mut length) = (0.0, 0.0);
     for k in 0..ring.len() {
-        let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+        let (a, b) = (ring[k].to_mm_f64(), ring[(k + 1) % ring.len()].to_mm_f64());
         twice += a[0] * b[1] - b[0] * a[1];
         length += (b[0] - a[0]).hypot(b[1] - a[1]);
     }
@@ -759,14 +783,16 @@ fn the_formulas_hold() {
     // A slot 1 mm wide with sides of 3 mm.
     close(slot_width(3.0 + PI / 4.0, 6.0 + PI), 1.0);
     // A half disc of radius 1: area π/2, length π + 2.
+    let pt = crate::tests::support::pt;
     let half = Outline {
-        start: [1.0, 0.0],
+        start: pt([1.0, 0.0]),
         segments: vec![
-            Segment::Arc {
-                to: [-1.0, 0.0],
-                bulge: 1.0,
-            },
-            Segment::Line { to: [1.0, 0.0] },
+            Segment::Arc(ArcNm {
+                end: pt([-1.0, 0.0]),
+                centre: pt([0.0, 0.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Line { to: pt([1.0, 0.0]) },
         ],
     };
     close(measure(&half).0, PI / 2.0);

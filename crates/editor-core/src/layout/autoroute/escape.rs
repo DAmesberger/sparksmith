@@ -702,16 +702,20 @@ pub(crate) fn plan_hdi_via_chain(
     let (lo, hi) = (ia.min(ib), ia.max(ib));
     let gap = hi - lo;
     let last = n - 1;
+    let holes_drill_min = holes.drill_min_nm.to_mm_f64();
+    let holes_ring_min = holes.via_annular_ring_min_nm.to_mm_f64();
     let mv_drill = hdi
-        .microvia_drill_min
+        .microvia_drill_min_nm
+        .map(crate::units::Nm::to_mm_f64)
         .filter(|&d| d > 0.0)
-        .unwrap_or(holes.drill_min)
+        .unwrap_or(holes_drill_min)
         .min(mech_drill)
         .max(0.05);
     let mv_diam = hdi
-        .microvia_diameter_min
+        .microvia_diameter_min_nm
+        .map(crate::units::Nm::to_mm_f64)
         .filter(|&d| d > mv_drill)
-        .unwrap_or(mv_drill + 2.0 * holes.via_annular_ring_min)
+        .unwrap_or(mv_drill + 2.0 * holes_ring_min)
         .min(mech_diam)
         .max(mv_drill + 0.04);
     let max_stack = (hdi.max_stacked_levels() as usize).max(1);
@@ -759,9 +763,9 @@ pub(crate) fn plan_hdi_via_chain(
             }
             // Inner buried core span `[steps..=hi]` (both endpoints strictly inner).
             let buried_drill = mech_drill
-                .min(mv_drill.max(holes.drill_min))
-                .max(holes.drill_min);
-            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+                .min(mv_drill.max(holes_drill_min))
+                .max(holes_drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes_ring_min);
             chain.push((
                 ViaSpan::Buried {
                     start_layer: stack[steps],
@@ -778,9 +782,9 @@ pub(crate) fn plan_hdi_via_chain(
             let split = last - steps;
             let mut chain = Vec::with_capacity(steps + 1);
             let buried_drill = mech_drill
-                .min(mv_drill.max(holes.drill_min))
-                .max(holes.drill_min);
-            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+                .min(mv_drill.max(holes_drill_min))
+                .max(holes_drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes_ring_min);
             chain.push((
                 ViaSpan::Buried {
                     start_layer: stack[lo],
@@ -806,8 +810,8 @@ pub(crate) fn plan_hdi_via_chain(
         if lo == 0 && hi == last && n >= 4 {
             // Top microvia -> buried core `L2..L_{n-1}` -> Bottom microvia keeps
             // outer surface capture pads at microvia diameter for dense via-in-pad.
-            let buried_drill = mech_drill.max(holes.drill_min);
-            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes.via_annular_ring_min);
+            let buried_drill = mech_drill.max(holes_drill_min);
+            let buried_diam = mech_diam.max(buried_drill + 2.0 * holes_ring_min);
             return vec![
                 (
                     ViaSpan::Microvia {
@@ -917,7 +921,8 @@ fn fanout_bga_mcf(
         && (hdi.allow_microvias || hdi.allow_blind_buried_vias);
     let (default_drill, default_via_d) = work.rules.via_size(None).value;
     let effective_via_d = if hdi_enabled && hdi.allow_microvias {
-        hdi.microvia_diameter_min
+        hdi.microvia_diameter_min_nm
+            .map(crate::units::Nm::to_mm_f64)
             .filter(|&d| d > 0.0)
             .unwrap_or(default_via_d)
             .min(default_via_d)
@@ -1814,8 +1819,13 @@ fn realize_single_escape(
     let max_fit_w = (pitch - clr - 0.02).max(min_w);
     let fan_w = pref_w.min(max_fit_w).max(min_w);
     let (net_drill, net_via_d) = work.rules.via_size(class).value;
-    let min_drill = work.rules.effective().holes.drill_min;
-    let min_ring = work.rules.effective().holes.via_annular_ring_min;
+    let min_drill = work.rules.effective().holes.drill_min_nm.to_mm_f64();
+    let min_ring = work
+        .rules
+        .effective()
+        .holes
+        .via_annular_ring_min_nm
+        .to_mm_f64();
     let min_diam = min_drill + 2.0 * min_ring;
     let mut drill = net_drill.min(default_drill).max(min_drill);
     let mut diam = net_via_d.min(default_via_d).max(drill + 2.0 * min_ring);
@@ -1832,7 +1842,7 @@ fn realize_single_escape(
             drill = (diam - 2.0 * min_ring).clamp(min_drill, drill);
         }
     }
-    let tented = work.rules.effective().mask.tent_vias;
+    let tenting = work.rules.effective().mask.via_tenting;
 
     let mut trial = work.clone();
 
@@ -1878,7 +1888,6 @@ fn realize_single_escape(
                 ViaSpan::Microvia { .. } => ViaSiteKind::Microvia,
                 ViaSpan::Blind { .. } => ViaSiteKind::Blind,
                 ViaSpan::Buried { .. } => ViaSiteKind::Buried,
-                ViaSpan::Between { .. } => ViaSiteKind::Blind,
             });
         }
         let mut via_edit = RouteEditSet::default();
@@ -1889,8 +1898,9 @@ fn realize_single_escape(
                 drill: seg_drill,
                 diameter: seg_diam,
                 span,
-                tented,
+                tenting,
                 fill: seg_fill,
+                backdrill: None,
             });
         }
         if apply_routes(&mut trial, via_edit).is_err() {
@@ -2113,7 +2123,7 @@ mod tests {
         project.tracks.clear();
         project.vias.clear();
         project.fills.clear();
-        project.board_size = [60.0, 60.0];
+        project.board_size = crate::units::PointNm::from_mm_f64_rounded([60.0, 60.0])?;
         project.stackup = Stackup::preset(6)?;
         // Use the fine-pitch test fab profile (4-mil / 0.1016 mm clearance, 0.20/0.45 mm vias).
         project.rules.profile = Some(crate::rules::fixtures::fine()?);
@@ -2211,8 +2221,8 @@ mod tests {
         *project.instances = vec![bga];
         *project.placements = vec![Placement {
             instance: 601,
-            position: [30.0, 30.0],
-            rotation_deg: 0.0,
+            position: crate::units::PointNm::from_mm_f64_rounded([30.0, 30.0])?,
+            rotation_mdeg: crate::units::Angle::ZERO,
             layer: Layer::Top,
             locked: false,
             fill_override: Default::default(),
@@ -2228,7 +2238,7 @@ mod tests {
         project.tracks.clear();
         project.vias.clear();
         project.fills.clear();
-        project.board_size = [50.0, 50.0];
+        project.board_size = crate::units::PointNm::from_mm_f64_rounded([50.0, 50.0])?;
         project.stackup = Stackup::preset(4)?;
         project.rules.profile = Some(crate::rules::fixtures::fine()?);
 
@@ -2332,8 +2342,8 @@ mod tests {
         *project.instances = vec![qfn];
         *project.placements = vec![Placement {
             instance: 701,
-            position: [25.0, 25.0],
-            rotation_deg: 0.0,
+            position: crate::units::PointNm::from_mm_f64_rounded([25.0, 25.0])?,
+            rotation_mdeg: crate::units::Angle::ZERO,
             layer: Layer::Top,
             locked: false,
             fill_override: Default::default(),
@@ -2452,6 +2462,9 @@ mod tests {
         let clr = if pitch <= 0.45 { 0.065 } else { 0.075 };
         let mv_drill = if pitch <= 0.45 { 0.075 } else { 0.10 };
         let mv_diam = if pitch <= 0.45 { 0.16 } else { 0.20 };
+        let nm = |mm: f64| -> Fallible<crate::units::Nm> {
+            Ok(crate::units::Nm::from_mm_f64_rounded(mm)?)
+        };
         let mut overrides = vec![
             RuleOverride {
                 key: RuleKey::AllowMicrovias,
@@ -2463,11 +2476,11 @@ mod tests {
             },
             RuleOverride {
                 key: RuleKey::MicroviaDrillMin,
-                value: RuleValue::Length(mv_drill),
+                value: RuleValue::Length(nm(mv_drill)?),
             },
             RuleOverride {
                 key: RuleKey::MicroviaDiameterMin,
-                value: RuleValue::Length(mv_diam),
+                value: RuleValue::Length(nm(mv_diam)?),
             },
             RuleOverride {
                 key: RuleKey::MicroviaMaxStackedLevels,
@@ -2475,27 +2488,27 @@ mod tests {
             },
             RuleOverride {
                 key: RuleKey::TrackWidthMin,
-                value: RuleValue::Length(trace_w),
+                value: RuleValue::Length(nm(trace_w)?),
             },
             RuleOverride {
                 key: RuleKey::TrackWidthDefault,
-                value: RuleValue::Length(trace_w),
+                value: RuleValue::Length(nm(trace_w)?),
             },
             RuleOverride {
                 key: RuleKey::DrillMin,
-                value: RuleValue::Length(0.15),
+                value: RuleValue::Length(nm(0.15)?),
             },
             RuleOverride {
                 key: RuleKey::ViaAnnularRingMin,
-                value: RuleValue::Length(0.05),
+                value: RuleValue::Length(nm(0.05)?),
             },
             RuleOverride {
                 key: RuleKey::ViaDrillDefault,
-                value: RuleValue::Length(0.15),
+                value: RuleValue::Length(nm(0.15)?),
             },
             RuleOverride {
                 key: RuleKey::ViaDiameterDefault,
-                value: RuleValue::Length(0.25),
+                value: RuleValue::Length(nm(0.25)?),
             },
         ];
         for a in [
@@ -2513,7 +2526,7 @@ mod tests {
                 if a <= b {
                     overrides.push(RuleOverride {
                         key: RuleKey::Clearance { a, b },
-                        value: RuleValue::Length(clr),
+                        value: RuleValue::Length(nm(clr)?),
                     });
                 }
             }

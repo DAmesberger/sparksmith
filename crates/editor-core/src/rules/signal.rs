@@ -11,6 +11,7 @@
 use super::{MAX_PROFILE_TEXT, ProjectRules, RulesCommand};
 use crate::diagnostics::{Error, Result};
 use crate::ids::{Endpoint, Id};
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +26,9 @@ pub const DIFF_IMPEDANCE_RANGE: std::ops::RangeInclusive<f64> = 20.0..=300.0;
 /// Impedance tolerance accepted, percent of the target.
 pub const TOLERANCE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=50.0;
 /// Longest target length and largest length tolerance, mm.
-pub const MAX_LENGTH_MM: f64 = 10_000.0;
+pub const MAX_LENGTH_MM: f64 = 2_000.0;
+/// Longest target length and largest length tolerance, nm (matches `MAX_COORD_NM`).
+pub const MAX_LENGTH_NM: Nm = Nm::const_new(crate::units::MAX_COORD_NM);
 /// High-speed toggle/bit-rate threshold (10 MHz) used by both `layout::signal_class`
 /// and `plan::profiles`.
 pub const HIGH_SPEED_RATE_KHZ: u64 = 10_000;
@@ -199,18 +202,18 @@ pub struct SignalRules {
     /// impedance is reported unchecked, never checked against a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impedance_tolerance: Option<f64>,
-    /// Longest stretch, in mm, of either half of a pair that does not run
+    /// Longest stretch, in nm, of either half of a pair that does not run
     /// coupled to the other at the pair gap (pad fan-out included).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_max_uncoupled: Option<f64>,
-    /// Largest length difference between a pair's two halves, mm. Unset:
+    pub pair_max_uncoupled_nm: Option<Nm>,
+    /// Largest length difference between a pair's two halves, nm. Unset:
     /// no limit, and skew is not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_max_skew: Option<f64>,
-    /// How far, mm, a coupled stretch's edge gap may stray from the pair
+    pub pair_max_skew_nm: Option<Nm>,
+    /// How far, nm, a coupled stretch's edge gap may stray from the pair
     /// gap; unset: the rules' `pair gap tolerance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_gap_tolerance: Option<f64>,
+    pub pair_gap_tolerance_nm: Option<Nm>,
     /// Require an unbroken adjacent reference plane under routed traces
     /// (enforced by return-path DRC and autorouter plane-split avoidance).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -233,6 +236,7 @@ impl SignalRules {
         let within = |v: Option<f64>, range: &std::ops::RangeInclusive<f64>| {
             v.is_none_or(|v| v.is_finite() && range.contains(&v))
         };
+        let within_nm = |v: Option<Nm>, max: Nm| v.is_none_or(|v| v >= Nm::ZERO && v <= max);
         if !within(self.impedance, &IMPEDANCE_RANGE) {
             return Some(format!(
                 "net_class.impedance: net class {name} needs an impedance of 10–200 Ω"
@@ -248,12 +252,12 @@ impl SignalRules {
                 "net_class.impedance: net class {name} needs a tolerance of 0.5–50 %"
             ));
         }
-        if !within(self.pair_max_uncoupled, &(0.0..=MAX_LENGTH_MM))
-            || !within(self.pair_max_skew, &(0.0..=MAX_LENGTH_MM))
-            || !within(self.pair_gap_tolerance, &(0.0..=super::MAX_RULE_MM))
+        if !within_nm(self.pair_max_uncoupled_nm, MAX_LENGTH_NM)
+            || !within_nm(self.pair_max_skew_nm, MAX_LENGTH_NM)
+            || !within_nm(self.pair_gap_tolerance_nm, super::MAX_RULE_NM)
         {
             return Some(format!(
-                "net_class.pair: net class {name} needs pair limits of 0–10000 mm and a gap tolerance of 0–25 mm"
+                "net_class.pair: net class {name} needs pair limits of 0–2000 mm and a gap tolerance of 0–25 mm"
             ));
         }
         None
@@ -342,11 +346,10 @@ pub struct DiffPairSpec {
     pub target: Option<PairTarget>,
 }
 
-/// Nets whose routed lengths must match. With a `target`, every member
-/// must lie within `tolerance` of it; without one, within `tolerance` of
-/// the longest member. A pair member contributes both halves, so a group
-/// of one pair matches the pair's halves to each other.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// Nets whose routed lengths must match. With a `target_nm`, every member
+/// must lie within `tolerance_nm` of it; without one, within `tolerance_nm` of
+/// the longest member.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LengthGroup {
     pub id: LengthGroupId,
@@ -355,15 +358,15 @@ pub struct LengthGroup {
     pub nets: Vec<Id>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<DiffPairId>,
-    /// Target routed length, mm.
+    /// Target routed length, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<f64>,
-    /// Allowed deviation, mm.
-    pub tolerance: f64,
+    pub target_nm: Option<Nm>,
+    /// Allowed deviation, nm.
+    pub tolerance_nm: Nm,
 }
 
 /// A new group's values (`length_group.add`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LengthGroupSpec {
     pub name: String,
@@ -372,8 +375,8 @@ pub struct LengthGroupSpec {
     #[serde(default)]
     pub pairs: Vec<DiffPairId>,
     #[serde(default)]
-    pub target: Option<f64>,
-    pub tolerance: f64,
+    pub target_nm: Option<Nm>,
+    pub tolerance_nm: Nm,
 }
 
 impl LengthGroup {
@@ -463,10 +466,10 @@ pub(super) fn validate(rules: &ProjectRules) -> Result<()> {
                 group.name
             )));
         }
-        let length_ok = |v: f64| v.is_finite() && (0.0..=MAX_LENGTH_MM).contains(&v);
-        if !length_ok(group.tolerance) || !group.target.is_none_or(length_ok) {
+        let length_ok = |v: Nm| v >= Nm::ZERO && v <= MAX_LENGTH_NM;
+        if !length_ok(group.tolerance_nm) || !group.target_nm.is_none_or(length_ok) {
             return Err(Error::Invalid(format!(
-                "length_group.bounds: length group {} needs lengths of 0–10000 mm",
+                "length_group.bounds: length group {} needs lengths of 0–2000 mm",
                 group.name
             )));
         }
@@ -550,8 +553,8 @@ pub(super) fn apply(rules: &mut ProjectRules, command: RulesCommand) -> Result<O
                 name: group.name,
                 nets: group.nets,
                 pairs: group.pairs,
-                target: group.target,
-                tolerance: group.tolerance,
+                target_nm: group.target_nm,
+                tolerance_nm: group.tolerance_nm,
             });
             return Ok(Some(Added::Group(id)));
         }
@@ -751,8 +754,8 @@ mod tests {
                     name: "Bus".into(),
                     nets: vec![3, 4],
                     pairs: vec![pair],
-                    target: Some(40.0),
-                    tolerance: 0.5,
+                    target_nm: Some(Nm::from_mm_f64_rounded(40.0)?),
+                    tolerance_nm: Nm::from_mm_f64_rounded(0.5)?,
                 },
             },
         )?;

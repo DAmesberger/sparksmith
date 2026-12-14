@@ -216,8 +216,7 @@ fn a_wire_on_a_no_connect_terminal_is_a_completeness_error() -> Result<()> {
     connect(&mut engine, ep(r2, 2), ep(r3, 1))?;
     assert_eq!(codes(&engine)?, ["instance.no_connect_connected"]);
     // The marker and the wire survive save and load.
-    let bytes = crate::format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(crate::format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.document(), engine.document());
     assert_eq!(codes(&reopened)?, ["instance.no_connect_connected"]);
     let issues = crate::issues::report(

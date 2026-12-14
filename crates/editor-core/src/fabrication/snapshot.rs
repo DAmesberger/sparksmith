@@ -125,8 +125,8 @@ fn foil_choice(
         return Ok(BTreeMap::new());
     };
     let matching = option.choices.iter().find(|c| {
-        c.outer_copper_um
-            .is_some_and(|um| project.stackup.outer_copper_is(um))
+        c.outer_copper_nm
+            .is_some_and(|nm| project.stackup.outer_copper_is(nm.to_um_f64()))
     });
     if let Some(choice) = matching {
         return Ok(BTreeMap::from([(option.id.clone(), choice.id.clone())]));
@@ -134,8 +134,8 @@ fn foil_choice(
     let offered: Vec<String> = option
         .choices
         .iter()
-        .filter_map(|c| c.outer_copper_um)
-        .map(|um| format!("{um} µm"))
+        .filter_map(|c| c.outer_copper_nm)
+        .map(|nm| format!("{} µm", nm.to_um_f64()))
         .collect();
     let board = if (top - bottom).abs() < 1e-6 {
         format!("the board's outer copper is {top} µm")

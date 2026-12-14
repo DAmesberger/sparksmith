@@ -581,17 +581,18 @@ impl FabStackup {
         let dielectrics = self
             .dielectrics()
             .iter()
-            .map(|d| {
+            .map(|d| -> Result<Dielectric> {
                 let sheets = d.sheets();
-                Dielectric {
+                Ok(Dielectric {
                     kind: d.kind(),
-                    thickness_mm: d.thickness_mm(),
+                    thickness_nm: crate::units::Nm::from_mm_f64_rounded(d.thickness_mm())?,
                     glass: d.glass(),
                     dk: d.dk().or_else(|| sheets_dk(&sheets)),
+                    df: None,
                     sheets,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut stackup = Stackup {
             copper,
             dielectrics,

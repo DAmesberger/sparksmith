@@ -28,8 +28,8 @@ pub fn placement_transform(placement: &Placement, datum: &Datum) -> Transform2 {
             mirror: false,
         });
     to_datum.then(&Transform2 {
-        translate: placement.position,
-        rotation_deg: placement.rotation_deg,
+        translate: placement.position_mm(),
+        rotation_deg: placement.rotation_deg(),
         mirror: placement.layer == Layer::Bottom,
     })
 }
@@ -51,9 +51,9 @@ pub fn model_to_board(
         Layer::Top => Transform3::IDENTITY,
         Layer::Bottom => Transform3::rot_x(180.0),
     };
-    let [x, y] = placement.position;
+    let [x, y] = placement.position_mm();
     Ok(Transform3::translation([x, y, z])
-        .then(&Transform3::rot_z(placement.rotation_deg))
+        .then(&Transform3::rot_z(placement.rotation_deg()))
         .then(&side)
         .then(&package.placement.transform()))
 }
@@ -308,7 +308,8 @@ pub fn placed_graphics(project: &Project) -> Vec<PlacedGraphic> {
                         _ => String::new(),
                     };
                     let a = text.at.to_mm_f64();
-                    let at = [a[0] + moved.offset[0], a[1] + moved.offset[1]];
+                    let m = moved.offset_mm();
+                    let at = [a[0] + m[0], a[1] + m[1]];
                     let rotation = text.rotation.degrees() + moved.turn.degrees();
                     PlacedItem::Text(PlacedText {
                         graphic: Some(graphic.id),
@@ -646,17 +647,27 @@ pub fn placed_bridges(project: &Project) -> Vec<PlacedBridge> {
 
 fn transform_outline(src: &crate::library::Outline, t: &Transform2) -> crate::library::Outline {
     use crate::library::{Outline, Segment};
+    use crate::units::{ArcDirection, ArcNm, PointNm};
+    let xform = |p: PointNm| PointNm::from_mm_f64_rounded(t.apply(p.to_mm_f64())).unwrap_or(p);
     Outline {
-        start: t.apply(src.start),
+        start: xform(src.start),
         segments: src
             .segments
             .iter()
             .map(|s| match *s {
-                Segment::Line { to } => Segment::Line { to: t.apply(to) },
-                Segment::Arc { to, bulge } => Segment::Arc {
-                    to: t.apply(to),
-                    bulge: if t.mirror { -bulge } else { bulge },
-                },
+                Segment::Line { to } => Segment::Line { to: xform(to) },
+                Segment::Arc(arc) => Segment::Arc(ArcNm {
+                    end: xform(arc.end),
+                    centre: xform(arc.centre),
+                    direction: if t.mirror {
+                        match arc.direction {
+                            ArcDirection::CounterClockwise => ArcDirection::Clockwise,
+                            ArcDirection::Clockwise => ArcDirection::CounterClockwise,
+                        }
+                    } else {
+                        arc.direction
+                    },
+                }),
             })
             .collect(),
     }

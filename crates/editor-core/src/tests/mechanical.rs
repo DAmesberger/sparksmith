@@ -134,7 +134,7 @@ fn a_placed_part_is_an_off_sheet_instance_of_a_generated_set() -> Result<()> {
     assert!(project.occurrences_of(id).next().is_none(), "off-sheet");
     assert_eq!(instance.unused_units.len(), 1);
     let placement = project.placement_of(id).ok_or_else(|| missing("placed"))?;
-    assert_eq!(placement.position, [20.0, 20.0]);
+    assert_eq!(placement.position_mm(), [20.0, 20.0]);
     let library = &project.library;
     let component = library
         .component(instance.component)
@@ -299,7 +299,7 @@ fn editing_values_moves_the_instance_to_the_variant_and_keeps_its_identity() -> 
     assert_eq!(instance.designator, "H1");
     assert_ne!(Some(instance.component), old);
     assert_eq!(
-        project.placement_of(id).map(|p| p.position),
+        project.placement_of(id).map(|p| p.position_mm()),
         Some([12.0, 14.0])
     );
     let refs = crate::library::mechanical::variant_refs(&project.library, instance.component)
@@ -409,8 +409,8 @@ fn a_board_only_part_is_placed_on_the_board_in_one_step() -> Result<()> {
         .placement_of(instance)
         .cloned()
         .ok_or_else(|| missing("the placement"))?;
-    assert_eq!(placed.position, [30.0, 20.0]);
-    assert_eq!(placed.rotation_deg, 90.0);
+    assert_eq!(placed.position_mm(), [30.0, 20.0]);
+    assert_eq!(placed.rotation_deg(), 90.0);
     assert_eq!(placed.layer, Layer::Bottom);
     assert!(
         engine

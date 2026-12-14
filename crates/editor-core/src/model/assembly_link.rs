@@ -36,11 +36,36 @@ pub const MAX_ASSEMBLY_NAME: usize = 256;
 pub const MAX_CLEARANCE_DIM: u32 = 512;
 /// Maximum cells stored in one [`ClearanceGrid`].
 pub const MAX_CLEARANCE_CELLS: usize = 65_536;
+/// Maximum assembly links one board may hold simultaneously.
+pub const MAX_ASSEMBLY_LINKS: usize = 32;
 
-/// The project's link to a linked design.
+/// Project-local identity of a linked mechanical assembly; never reused.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(transparent)]
+pub struct AssemblyLinkId(pub u32);
+
+/// One link from this board to a linked mechanical design.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblyLink {
+    /// Stable project-local identity of this link; never reused.
+    pub id: AssemblyLinkId,
+    /// Human-readable label for this link (e.g. `"Main Chassis"`, `"Top Lid"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// Where the linked design was, as the user gave it (absolute, or
     /// relative to the project's folder). A hint for the desktop and for
     /// messages: every request that reads the linked design names its file, so
@@ -514,13 +539,17 @@ mod tests {
     fn assembly_link_legacy_json_without_clearance_deserializes()
     -> Result<(), Box<dyn std::error::Error>> {
         let legacy = serde_json::json!({
-            "assembly_hint": "assembly.solidcraft",
-            "design_hint": "board.solidcraft",
+            "id": 1,
+            "label": "Main",
+            "assembly_hint": "assembly.sc",
+            "design_hint": "board.sc",
             "component": "Board",
             "file_sha256": ContentHash([9; 32]),
             "next_ref": 1
         });
         let link: AssemblyLink = serde_json::from_value(legacy)?;
+        assert_eq!(link.id, AssemblyLinkId(1));
+        assert_eq!(link.label, "Main");
         assert!(link.clearance.is_none());
         Ok(())
     }

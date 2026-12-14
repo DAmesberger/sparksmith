@@ -20,7 +20,7 @@ use crate::library::datum::{DatumName, DatumProfile, PackageDatum, PackageDatumG
 use crate::library::{Outline, PackageDefinition, Segment};
 
 use crate::model::Project;
-use crate::units::Nm;
+use crate::units::{ArcDirection, ArcNm, Nm, PointNm};
 
 /// A package datum of one placed instance, in the board frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,27 +82,44 @@ pub fn placed_geometry(datum: &PackageDatum, to_board: &Transform3) -> DatumGeom
 /// lines (a stadium has two straight sides).
 pub fn outline(profile: &DatumProfile) -> Outline {
     let ([w, h], r) = profile.rect_mm();
-    let (hx, hy) = (w / 2.0, h / 2.0);
-    // tan(90° / 4): a quarter arc in bulge form.
-    let quarter = (std::f64::consts::PI / 8.0).tan();
-    let start = [-hx + r, -hy];
+    let hx = Nm::from_mm_f64_rounded(w / 2.0).unwrap_or(Nm::ZERO).get();
+    let hy = Nm::from_mm_f64_rounded(h / 2.0).unwrap_or(Nm::ZERO).get();
+    let r_nm = Nm::from_mm_f64_rounded(r)
+        .unwrap_or(Nm::ZERO)
+        .get()
+        .clamp(0, hx.min(hy));
+    let pt = |x: i64, y: i64| PointNm::new(Nm::const_new(x), Nm::const_new(y));
+    let start = pt(-hx + r_nm, -hy);
     let corners = [
-        ([hx - r, -hy], [hx, -hy + r]),
-        ([hx, hy - r], [hx - r, hy]),
-        ([-hx + r, hy], [-hx, hy - r]),
-        ([-hx, -hy + r], start),
+        (
+            pt(hx - r_nm, -hy),
+            pt(hx, -hy + r_nm),
+            pt(hx - r_nm, -hy + r_nm),
+        ),
+        (
+            pt(hx, hy - r_nm),
+            pt(hx - r_nm, hy),
+            pt(hx - r_nm, hy - r_nm),
+        ),
+        (
+            pt(-hx + r_nm, hy),
+            pt(-hx, hy - r_nm),
+            pt(-hx + r_nm, hy - r_nm),
+        ),
+        (pt(-hx, -hy + r_nm), start, pt(-hx + r_nm, -hy + r_nm)),
     ];
     let mut segments = Vec::with_capacity(8);
     let mut at = start;
-    for (line_to, arc_to) in corners {
+    for (line_to, arc_to, centre) in corners {
         if line_to != at {
             segments.push(Segment::Line { to: line_to });
         }
-        if r > 0.0 {
-            segments.push(Segment::Arc {
-                to: arc_to,
-                bulge: quarter,
-            });
+        if r_nm > 0 {
+            segments.push(Segment::Arc(ArcNm {
+                end: arc_to,
+                centre,
+                direction: ArcDirection::CounterClockwise,
+            }));
             at = arc_to;
         } else {
             at = line_to;

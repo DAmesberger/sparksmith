@@ -59,8 +59,8 @@ pub(crate) fn copper(project: &Project, layer: CopperLayer, bitmap: &mut Bitmap)
         .filter(|f| f.layer == layer)
         .flat_map(|f| f.computed.iter().flat_map(|c| &c.regions))
     {
-        let mut contours = vec![region.outer.clone()];
-        contours.extend(region.holes.iter().cloned());
+        let mut contours = vec![region.outer_mm()];
+        contours.extend(region.holes_mm());
         bitmap.render(&Shape::Poly { contours }, true);
     }
     painted(&oracle::copper_but_fills(project, layer), bitmap);

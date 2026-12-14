@@ -205,7 +205,7 @@ pub fn report(
         .map(|(i, (listed, taken))| StackupBuildRow {
             between: between(&pick.edit.stackup, i),
             kind: taken.kind,
-            thickness_mm: taken.thickness_mm,
+            thickness_mm: taken.thickness_mm(),
             materials: listed.materials(),
             dk: listed.dk_text(),
             board_dk: taken.dk,
@@ -300,6 +300,10 @@ fn dielectric(d: &Dielectric) -> String {
     let kind = match d.kind {
         DielectricKind::Core => "core",
         DielectricKind::Prepreg => "prepreg",
+        DielectricKind::FlexCore => "flex core",
+        DielectricKind::Coverlay => "coverlay",
+        DielectricKind::Adhesive => "adhesive",
+        DielectricKind::Stiffener => "stiffener",
     };
     let glass = d
         .glass
@@ -310,7 +314,10 @@ fn dielectric(d: &Dielectric) -> String {
     let calculated = d
         .calculated_text()
         .map_or_else(String::new, |_| " (calculated)".into());
-    format!("{kind}{glass}, {} mm, {dk}{calculated}", mm(d.thickness_mm))
+    format!(
+        "{kind}{glass}, {} mm, {dk}{calculated}",
+        mm(d.thickness_mm())
+    )
 }
 
 /// Every change of `edit`, in words.
@@ -347,12 +354,16 @@ fn changes(project: &Project, draft: &StackupDraft, edit: &StackupEdit) -> Vec<S
             .and_then(|o| old.index(o))
             .and_then(|k| old.copper.get(k));
         match was {
-            None => out.push(format!("{} is new, {} µm", layer.name(), foil.thickness_um)),
-            Some(was) if was.thickness_um != foil.thickness_um => out.push(format!(
+            None => out.push(format!(
+                "{} is new, {} µm",
+                layer.name(),
+                foil.thickness_um()
+            )),
+            Some(was) if was.thickness_nm != foil.thickness_nm => out.push(format!(
                 "{} copper {} µm becomes {} µm",
                 layer.name(),
-                was.thickness_um,
-                foil.thickness_um
+                was.thickness_um(),
+                foil.thickness_um()
             )),
             Some(_) => {}
         }
@@ -385,13 +396,13 @@ fn changes(project: &Project, draft: &StackupDraft, edit: &StackupEdit) -> Vec<S
             mm_against(is, was)
         ));
     }
-    if old.mask_um != new.mask_um || old.mask_laminate_nm != new.mask_laminate_nm {
+    if old.mask_nm != new.mask_nm || old.mask_laminate_nm != new.mask_laminate_nm {
         out.push(format!(
             "Solder mask {} µm over copper and {} µm over laminate becomes {} and {} µm",
-            mm(old.mask_um),
-            mm(old.mask_laminate_nm.to_mm_f64() * 1000.0),
-            mm(new.mask_um),
-            mm(new.mask_laminate_nm.to_mm_f64() * 1000.0)
+            mm(old.mask_nm.to_um_f64()),
+            mm(old.mask_laminate_nm.to_um_f64()),
+            mm(new.mask_nm.to_um_f64()),
+            mm(new.mask_laminate_nm.to_um_f64())
         ));
     }
     out

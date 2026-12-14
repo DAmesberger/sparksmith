@@ -74,6 +74,33 @@ pub(crate) fn finalize(
     } else {
         nets::NetChanges::default()
     };
+    // Clear any companion_of pointing to a removed instance so removing an
+    // instance never leaves a dangling CompanionTarget.
+    if project.instances.iter().any(|i| i.companion_of.is_some())
+        || project
+            .sheets
+            .locals
+            .iter()
+            .any(|i| i.companion_of.is_some())
+    {
+        let live: std::collections::BTreeSet<Id> = project.instances.iter().map(|i| i.id).collect();
+        for other in project.instances.iter_mut() {
+            if other
+                .companion_of
+                .is_some_and(|target| !live.contains(&target.instance))
+            {
+                other.companion_of = None;
+            }
+        }
+        for other in &mut project.sheets.locals {
+            if other
+                .companion_of
+                .is_some_and(|target| !live.contains(&target.instance))
+            {
+                other.companion_of = None;
+            }
+        }
+    }
     // Explicit net-class assignments follow their nets through merges and
     // splits; a net that no longer exists takes its assignment with it.
     // Pairs and length groups follow them too.

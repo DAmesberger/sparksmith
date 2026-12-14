@@ -120,14 +120,10 @@ fn straight_edges(pad: &WorldPad) -> Vec<(Point, Point)> {
     match &pad.shape {
         PadShape::Circle { .. } => {}
         PadShape::Custom { outline } => {
-            let mut from = outline.start;
+            let mut from = outline.start.to_mm_f64();
             for segment in &outline.segments {
-                let to = segment.to();
-                let straight = match segment {
-                    Segment::Line { .. } => true,
-                    Segment::Arc { bulge, .. } => bulge.abs() <= 1e-12,
-                };
-                if straight {
+                let to = segment.to_mm();
+                if matches!(segment, Segment::Line { .. }) {
                     local.push((from, to));
                 }
                 from = to;
@@ -177,9 +173,12 @@ fn mouth(
     n: Point,
     depth: f64,
 ) -> Option<Point> {
-    let starts = |ring: &Vec<Point>| {
+    let starts = |ring: &[crate::units::PointNm]| {
         let len = ring.len();
-        (0..len).find(|&k| ring.get(k) == Some(&edge.0) && ring.get((k + 1) % len) == Some(&edge.1))
+        (0..len).find(|&k| {
+            ring.get(k).map(|p| p.to_mm_f64()) == Some(edge.0)
+                && ring.get((k + 1) % len).map(|p| p.to_mm_f64()) == Some(edge.1)
+        })
     };
     let (ring, start) = regions
         .iter()
@@ -194,7 +193,7 @@ fn mouth(
         } else {
             (start + len - step) % len
         };
-        let q = *ring.get(k)?;
+        let q = ring.get(k)?.to_mm_f64();
         let h = height(q);
         if h >= depth {
             let t = if h > was {
@@ -216,12 +215,14 @@ impl CopperGraph {
     /// The point of track `index` at `station`, if it exists.
     fn point_on(&self, index: usize, station: f64) -> Option<Point> {
         let t = self.tracks.get(index)?;
-        let length = distance(t.start, t.end);
+        let start = t.start_mm();
+        let end = t.end_mm();
+        let length = distance(start, end);
         if length <= 0.0 {
-            return Some(t.start);
+            return Some(start);
         }
         let s = (station / length).clamp(0.0, 1.0);
-        Some(add(t.start, scale(sub(t.end, t.start), s)))
+        Some(add(start, scale(sub(end, start), s)))
     }
 
     /// The centre-line rays of track `index` from `at`, a point of its
@@ -230,12 +231,14 @@ impl CopperGraph {
         let Some(t) = self.tracks.get(index) else {
             return Vec::new();
         };
-        let length = distance(t.start, t.end);
-        let Some(d) = unit(sub(t.end, t.start)) else {
+        let start = t.start_mm();
+        let end = t.end_mm();
+        let length = distance(start, end);
+        let Some(d) = unit(sub(end, start)) else {
             return Vec::new();
         };
-        let s = dot(sub(at, t.start), d).clamp(0.0, length);
-        let half = t.width / 2.0;
+        let s = dot(sub(at, start), d).clamp(0.0, length);
+        let half = t.width_mm() / 2.0;
         let mut out = Vec::new();
         if s > JOIN_TOLERANCE_MM {
             out.push(Ray {
@@ -364,20 +367,18 @@ impl CopperGraph {
             if pads.is_empty() && !joins_fill {
                 continue;
             }
-            let Some(d) = unit(sub(track.end, track.start)) else {
+            let t_start = track.start_mm();
+            let t_end = track.end_mm();
+            let Some(d) = unit(sub(t_end, t_start)) else {
                 continue;
             };
-            let length = distance(track.start, track.end);
-            let half = track.width / 2.0;
+            let length = distance(t_start, t_end);
+            let half = track.width_mm() / 2.0;
             let me = ObjectRef::Track { id: track.id };
             // The track's two sides, each with its outward normal.
             let sides = [1.0, -1.0].map(|sign| {
                 let n = scale(left(d), sign);
-                (
-                    add(track.start, scale(n, half)),
-                    add(track.end, scale(n, half)),
-                    n,
-                )
+                (add(t_start, scale(n, half)), add(t_end, scale(n, half)), n)
             });
             // The wedge at side crossing `p` of rays `u` (along the side,
             // out of the other copper) and `v` (along its edge, away from

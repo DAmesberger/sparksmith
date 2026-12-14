@@ -4,8 +4,9 @@
 use crate::fabrication::preflight::{self, FabricationCommand, PreflightItem};
 use crate::layout::{self, LayoutCommand, ViaRequest, via_fill};
 use crate::library::PadKind;
-use crate::model::{Project, Via, ViaFill, ViaSpan};
+use crate::model::{CopperLayer, Project, Via, ViaFill, ViaSpan, ViaTenting};
 use crate::rules::{self, RuleKey, RuleProfile, RuleValue, RulesCommand, fixtures};
+use crate::tests::support::{nm, pt};
 use crate::{Engine, Id, Operation};
 
 type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -25,8 +26,11 @@ fn filling(stated: bool) -> Fallible<RuleProfile> {
              "order": {"told_by_size": true}}
         ]
     }]);
-    for (key, mm) in [("capped_drill_min", 0.2), ("capped_drill_max", 0.4)] {
-        p["rules"][key] = serde_json::json!({"value": mm, "source": "Test fixture."});
+    for (key, value_nm) in [
+        ("capped_drill_min", 200_000i64),
+        ("capped_drill_max", 400_000i64),
+    ] {
+        p["rules"][key] = serde_json::json!({"value": value_nm, "source": "Test fixture."});
     }
     Ok(fixtures::parse(&value.to_string())?)
 }
@@ -44,12 +48,13 @@ fn via(id: Id, net: Id, position: [f64; 2], drill: f64, fill: ViaFill) -> Via {
     Via {
         id,
         net,
-        position,
-        drill,
-        diameter: drill + 0.3,
+        position: pt(position),
+        drill_nm: nm(drill),
+        diameter_nm: nm(drill + 0.3),
         span: ViaSpan::Through,
-        tented: true,
+        tenting: ViaTenting::Both,
         fill,
+        backdrill: None,
         locked: false,
     }
 }
@@ -58,7 +63,7 @@ fn via(id: Id, net: Id, position: [f64; 2], drill: f64, fill: ViaFill) -> Via {
 fn with(engine: &Engine, vias: &[(f64, ViaFill)]) -> Fallible<Project> {
     let mut project = engine.project().clone();
     let net = project.nets.first().map(|n| n.id).ok_or("no net")?;
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let first = project.next_id;
     project.next_id += vias.len() as Id;
     project.vias = vias
@@ -173,7 +178,7 @@ fn an_open_via_under_paste_is_found_and_a_filled_one_is_not() -> Fallible<()> {
     ] {
         let mut project = with(&engine, &[(0.3, fill)])?;
         for v in &mut project.vias {
-            v.position = pad.center();
+            v.position = pt(pad.center());
         }
         assert_eq!(codes(&project), expected);
     }
@@ -189,7 +194,7 @@ fn a_fill_is_set_on_the_named_vias_in_one_step() -> Fallible<()> {
         .first()
         .map(|n| n.id)
         .ok_or("no net")?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     for k in 0..2 {
         engine.apply(
             engine.revision(),
@@ -201,9 +206,14 @@ fn a_fill_is_set_on_the_named_vias_in_one_step() -> Fallible<()> {
     let ids: Vec<Id> = engine.project().vias.iter().map(|v| v.id).collect();
     let fills = |e: &Engine| -> Vec<ViaFill> { e.project().vias.iter().map(|v| v.fill).collect() };
     let set = |ids: Vec<Id>| {
-        Operation::Layout(LayoutCommand::SetVias {
+        Operation::Layout(LayoutCommand::ViaEdit {
             ids,
-            fill: ViaFill::Capped,
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: None,
+            fill: Some(ViaFill::Capped),
+            backdrill: None,
         })
     };
     // One unknown via refuses the whole command.
@@ -355,14 +365,14 @@ fn disagreeing() -> Fallible<serde_json::Value> {
         profile: filling(true)?,
     })?;
     let rules = &mut value["fab_profile"]["rules"];
-    for (key, limit, to) in [
-        ("capped_drill_min", 0.2, 0.15),
-        ("capped_drill_max", 0.4, 0.45),
-        ("via_annular_ring_min", 0.15, 0.1),
+    for (key, limit_nm, to_nm) in [
+        ("capped_drill_min", 200_000i64, 150_000i64),
+        ("capped_drill_max", 400_000i64, 450_000i64),
+        ("via_annular_ring_min", 150_000i64, 100_000i64),
     ] {
         rules[key] = serde_json::json!({
-            "value": limit, "source": "Test fixture.",
-            "unclear": {"to": to, "source": "Page A says one, page B the other."}
+            "value": limit_nm, "source": "Test fixture.",
+            "unclear": {"to": to_nm, "source": "Page A says one, page B the other."}
         });
     }
     Ok(value)
@@ -380,7 +390,7 @@ fn one_filled(
     let mut file = engine.to_file();
     file.project = with(&engine, &[(drill, ViaFill::Capped)])?;
     for v in &mut file.project.vias {
-        v.diameter = drill + 2.0 * ring;
+        v.diameter_nm = nm(drill + 2.0 * ring);
     }
     file.project.production.waivers = waivers.to_vec();
     Ok(Engine::from_file(file)?)
@@ -415,7 +425,7 @@ fn what_the_sources_disagree_on_is_not_stated() -> Fallible<()> {
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::CappedDrillMin,
-            value: RuleValue::Length(0.18),
+            value: RuleValue::Length(nm(0.18)),
         }),
     )?;
     assert_eq!(codes(engine.project()), [via_fill::NOT_MADE]);
@@ -458,7 +468,7 @@ fn what_the_sources_disagree_on_is_waived_with_a_reason_for_that_hole() -> Falli
         Some("Was accepted for vias of other sizes")
     );
     let mut said = profile.clone();
-    said["fab_profile"]["rules"]["capped_drill_min"]["unclear"]["to"] = 0.14.into();
+    said["fab_profile"]["rules"]["capped_drill_min"]["unclear"]["to"] = 140_000i64.into();
     assert_eq!(
         lapsed(&said, 0.15)?.as_deref(),
         Some("Was accepted under another fab profile")
@@ -506,21 +516,24 @@ fn an_unclear_range_that_is_none_is_refused() -> Fallible<()> {
     for (key, unclear) in [
         (
             "capped_drill_min",
-            serde_json::json!({"to": 0.25, "source": "x"}),
+            serde_json::json!({"to": 250_000, "source": "x"}),
         ),
         (
             "capped_drill_min",
-            serde_json::json!({"to": 0.2, "source": "x"}),
+            serde_json::json!({"to": 200_000, "source": "x"}),
         ),
         (
             "capped_drill_max",
-            serde_json::json!({"to": 0.35, "source": "x"}),
+            serde_json::json!({"to": 350_000, "source": "x"}),
         ),
         (
             "capped_drill_min",
-            serde_json::json!({"to": 0.15, "source": " "}),
+            serde_json::json!({"to": 150_000, "source": " "}),
         ),
-        ("tent_vias", serde_json::json!({"to": 0.15, "source": "x"})),
+        (
+            "via_tenting",
+            serde_json::json!({"to": 150_000, "source": "x"}),
+        ),
     ] {
         let mut bad = good.clone();
         bad["fab_profile"]["rules"][key]["unclear"] = unclear;
@@ -543,15 +556,15 @@ fn shipped_profiles_source_what_they_say_of_filled_vias() -> Fallible<()> {
     let holes = jlc.rules().holes;
     // Made where every page agrees; not stated up to the loosest page.
     assert_eq!(
-        (holes.capped_drill_min, holes.capped_drill_max),
-        (Some(0.2), Some(0.5))
+        (holes.capped_drill_min_nm, holes.capped_drill_max_nm),
+        (Some(nm(0.2)), Some(nm(0.5)))
     );
     for (key, to) in [
-        (RuleKey::CappedDrillMin, 0.15),
-        (RuleKey::CappedDrillMax, 0.55),
+        (RuleKey::CappedDrillMin, nm(0.15)),
+        (RuleKey::CappedDrillMax, nm(0.55)),
     ] {
         let unclear = jlc.unclear(key).ok_or("what its pages disagree on")?;
-        assert_eq!(unclear.to, to);
+        assert_eq!(unclear.to, RuleValue::Length(to));
         // Both sides are cited.
         assert!(unclear.source.contains("pcb-capabilities"));
         assert!(unclear.source.contains("pofv"));
@@ -564,7 +577,7 @@ fn shipped_profiles_source_what_they_say_of_filled_vias() -> Fallible<()> {
 fn a_charge_needs_every_condition() -> Fallible<()> {
     let when: rules::drills::ChargeWhen = serde_json::from_value(serde_json::json!({
         "copper_layers": [4], "fill": "capped",
-        "drill_below_mm": 0.3, "diameter_at_most_mm": 0.4
+        "drill_below_nm": 300_000, "diameter_at_most_nm": 400_000
     }))?;
     let (capped, open) = (ViaFill::Capped, ViaFill::None);
     assert!(when.holds(4, capped, 0.25, 0.4));
@@ -572,5 +585,33 @@ fn a_charge_needs_every_condition() -> Fallible<()> {
     assert!(!when.holds(4, open, 0.25, 0.4));
     assert!(!when.holds(4, capped, 0.3, 0.4));
     assert!(!when.holds(4, capped, 0.25, 0.45));
+    Ok(())
+}
+
+/// `ViaSpan` supports `Through`, `Blind`, `Buried`, and `Microvia`; legacy
+/// `Between` is rejected.
+#[test]
+fn via_span_variants_roundtrip_and_between_is_rejected() -> Fallible<()> {
+    for span in [
+        ViaSpan::Through,
+        ViaSpan::Blind {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(1),
+        },
+        ViaSpan::Buried {
+            start_layer: CopperLayer::Inner(1),
+            end_layer: CopperLayer::Inner(2),
+        },
+        ViaSpan::Microvia {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(1),
+        },
+    ] {
+        let json = serde_json::to_string(&span)?;
+        let back: ViaSpan = serde_json::from_str(&json)?;
+        assert_eq!(back, span);
+    }
+    let legacy = serde_json::json!({"between": {"from": "Top", "to": {"Inner": 1}}});
+    assert!(serde_json::from_value::<ViaSpan>(legacy).is_err());
     Ok(())
 }

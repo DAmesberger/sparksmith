@@ -1131,13 +1131,17 @@ mod tests {
     fn undo_redo_json_round_trip_and_legacy_deserialization() -> Result<()> {
         let mut engine = Engine::default();
 
-        // Capture legacy JSON before any bus/harness fields are populated.
-        let legacy_bytes = format::encode(&engine.to_file())?;
-        let legacy_text = String::from_utf8_lossy(&legacy_bytes);
+        // Capture tree before any bus/harness fields are populated.
+        let legacy_tree = format::encode_tree(&engine.to_file())?;
+        let legacy_text: String = legacy_tree
+            .iter()
+            .filter_map(|(_, b)| std::str::from_utf8(b.as_slice()).ok())
+            .collect();
         assert!(!legacy_text.contains("\"buses\""));
         assert!(!legacy_text.contains("\"bus_entries\""));
         assert!(!legacy_text.contains("\"harnesses\""));
-        let legacy_engine = Engine::from_file(format::decode(&legacy_bytes)?)?;
+        let legacy_engine =
+            Engine::from_file(format::decode_tree(&legacy_tree, format::LoadMode::Full)?)?;
         assert!(legacy_engine.project().buses.is_empty());
         assert!(legacy_engine.project().harnesses.is_empty());
 
@@ -1198,9 +1202,8 @@ mod tests {
         assert_eq!(engine.project().bus_entries.len(), 1);
         assert_eq!(engine.project().bus_entries[0].member, "SPI1.SCK");
 
-        // JSON round-trip with bus + entry + harness populated.
-        let saved = format::encode(&engine.to_file())?;
-        let reloaded = Engine::from_file(format::decode(&saved)?)?;
+        // Tree round-trip with bus + entry + harness populated.
+        let reloaded = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
         assert_eq!(reloaded.project(), engine.project());
 
         // Undo all 3 steps and redo all 3 steps.

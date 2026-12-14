@@ -8,6 +8,7 @@ use crate::layout::{self, LayoutCommand, PlacedItem};
 use crate::library::graphics::{Item, PlacedText, Rotation};
 use crate::model::{Layer, Project, TextPlacement};
 use crate::rules::{RuleKey, RuleValue, RulesCommand};
+use crate::tests::support::{mdeg, nm, pt};
 use crate::{Engine, Error, InstanceCommand, Operation, instances};
 use std::collections::BTreeSet;
 
@@ -17,7 +18,7 @@ type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// the middle of the board at `rotation_deg` on `layer`.
 fn part_at(engine: &mut Engine, rotation_deg: f64, layer: Layer) -> Fallible<Id> {
     let project = engine.project();
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let instance = project
         .placements
         .iter()
@@ -26,11 +27,14 @@ fn part_at(engine: &mut Engine, rotation_deg: f64, layer: Layer) -> Fallible<Id>
         .ok_or("no part with a designator")?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: [w / 2.0, h / 2.0],
-            rotation_deg,
-            layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance,
+                position: [w / 2.0, h / 2.0],
+                rotation_deg,
+                layer,
+            }],
+            copper: None,
         }),
     )?;
     Ok(instance)
@@ -63,7 +67,7 @@ fn close(a: [f64; 2], b: [f64; 2]) -> bool {
 #[test]
 fn an_offset_and_turn_follow_the_part_on_each_rotation_and_side() -> Fallible {
     let moved = TextPlacement {
-        offset: [1.0, 0.25],
+        offset: pt([1.0, 0.25]),
         turn: Rotation::R90,
         hidden: false,
     };
@@ -107,7 +111,7 @@ fn the_command_is_one_undo_step_and_restating_it_is_none() -> Fallible {
     let plain = serde_json::to_value(engine.project())?;
     let revision = engine.revision();
     let moved = TextPlacement {
-        offset: [0.5, -0.5],
+        offset: pt([0.5, -0.5]),
         turn: Rotation::R180,
         hidden: false,
     };
@@ -135,7 +139,7 @@ fn a_placement_follows_its_footprint_lineage_and_only_its_texts() -> Fallible {
     let mut engine = Engine::showcase()?;
     let id = part_at(&mut engine, 0.0, Layer::Top)?;
     let moved = TextPlacement {
-        offset: [1.0, 0.0],
+        offset: pt([1.0, 0.0]),
         turn: Rotation::R0,
         hidden: false,
     };
@@ -185,14 +189,12 @@ fn refusals_leave_the_document_unchanged() -> Fallible {
     };
     let at = |offset| {
         Some(TextPlacement {
-            offset,
+            offset: pt(offset),
             turn: Rotation::R0,
             hidden: false,
         })
     };
     let mut refused = vec![
-        set(id, at([f64::NAN, 0.0])),
-        set(id, at([f64::INFINITY, 0.0])),
         set(id, at([1000.5, 0.0])),
         set(Id::MAX, at([1.0, 0.0])),
         Operation::Instance(InstanceCommand::SetTextPlacement {
@@ -224,7 +226,7 @@ fn refusals_leave_the_document_unchanged() -> Fallible {
 fn the_request_parses_from_json_and_refuses_unknown_fields() -> Fallible {
     let parsed: InstanceCommand = serde_json::from_str(
         r#"{"command":"instance.set_text_placement",
-            "params":{"instance":7,"placement":{"offset":[1.5,-2.0],"turn":"r90"}}}"#,
+            "params":{"instance":7,"placement":{"offset":{"x_nm":1500000,"y_nm":-2000000},"turn":"r90"}}}"#,
     )?;
     let InstanceCommand::SetTextPlacement {
         instance,
@@ -235,15 +237,15 @@ fn the_request_parses_from_json_and_refuses_unknown_fields() -> Fallible {
         return Err("wrong command".into());
     };
     assert_eq!(instance, 7);
-    assert_eq!(placement.offset, [1.5, -2.0]);
+    assert_eq!(placement.offset, pt([1.5, -2.0]));
     assert_eq!(placement.turn, Rotation::R90);
     for malformed in [
         r#"{"command":"instance.set_text_placement","params":{"instance":7,"x":1}}"#,
         r#"{"command":"instance.set_text_placement","params":{"placement":null}}"#,
         r#"{"command":"instance.set_text_placement",
-            "params":{"instance":7,"placement":{"offset":[1.0]}}}"#,
+            "params":{"instance":7,"placement":{"offset":{"x_nm":1000000}}}}"#,
         r#"{"command":"instance.set_text_placement",
-            "params":{"instance":7,"placement":{"offset":[1.0,2.0],"turn":"r45"}}}"#,
+            "params":{"instance":7,"placement":{"offset":{"x_nm":1000000,"y_nm":2000000},"turn":"r45"}}}"#,
     ] {
         assert!(
             serde_json::from_str::<InstanceCommand>(malformed).is_err(),
@@ -262,7 +264,7 @@ fn a_placement_survives_the_file_and_a_bad_stored_one_is_refused() -> Fallible {
         set(
             id,
             Some(TextPlacement {
-                offset: [2.0, 3.0],
+                offset: pt([2.0, 3.0]),
                 turn: Rotation::R270,
                 hidden: false,
             }),
@@ -276,7 +278,7 @@ fn a_placement_survives_the_file_and_a_bad_stored_one_is_refused() -> Fallible {
     let project = &mut bad.project;
     let instance = instances::instance_mut(project, id)?;
     for placement in instance.text_placements.values_mut() {
-        placement.offset = [5000.0, 0.0];
+        placement.offset = pt([1500.0, 0.0]);
     }
     assert!(Engine::from_file(bad).is_err());
     Ok(())
@@ -331,7 +333,7 @@ fn the_legend_gerber_prints_the_moved_text_where_the_command_put_it() -> Fallibl
         set(
             id,
             Some(TextPlacement {
-                offset: [1.0, 0.0],
+                offset: pt([1.0, 0.0]),
                 turn: Rotation::R0,
                 hidden: false,
             }),
@@ -409,7 +411,7 @@ fn legend_past_the_outline_is_a_warning_naming_the_item_until_it_is_moved_back()
         set(
             id,
             Some(TextPlacement {
-                offset: [dx, 0.0],
+                offset: pt([dx, 0.0]),
                 turn: Rotation::R0,
                 hidden: false,
             }),
@@ -436,7 +438,7 @@ fn legend_past_the_outline_is_a_warning_naming_the_item_until_it_is_moved_back()
         set(
             id,
             Some(TextPlacement {
-                offset: [dx, 0.0],
+                offset: pt([dx, 0.0]),
                 turn: Rotation::R0,
                 hidden: false,
             }),
@@ -448,7 +450,7 @@ fn legend_past_the_outline_is_a_warning_naming_the_item_until_it_is_moved_back()
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::SilkEdgeClearance,
-            value: RuleValue::Length(0.2),
+            value: RuleValue::Length(nm(0.2)),
         }),
     )?;
     let close = findings(&engine)?;
@@ -473,7 +475,7 @@ fn a_side_that_is_not_printed_has_no_legend_finding() -> Fallible {
         set(
             id,
             Some(TextPlacement {
-                offset: [dx, 0.0],
+                offset: pt([dx, 0.0]),
                 turn: Rotation::R0,
                 hidden: false,
             }),
@@ -547,7 +549,7 @@ fn a_default_designator_stays_clear_of_the_body() -> Fallible {
                     .iter_mut()
                     .find(|p| p.instance == id)
                     .ok_or("placement")?;
-                placement.rotation_deg = rotation;
+                placement.rotation_mdeg = mdeg(rotation);
                 placement.layer = layer;
                 let t = layout::placement_transform(placement, &footprint.datum);
                 let body = Bounds::of(
@@ -575,12 +577,12 @@ fn a_default_designator_stays_clear_of_the_body() -> Fallible {
             .iter_mut()
             .find(|p| p.instance == id)
             .ok_or("placement")?;
-        placement.rotation_deg = 0.0;
+        placement.rotation_mdeg = mdeg(0.0);
         placement.layer = Layer::Top;
-        let centre = placement.position;
+        let centre = placement.position_mm();
         let before = designator_text(&project, id)?;
         let graphic = instances::text::target(&project, id, None)?;
-        let offset = [centre[0] - before.at[0], centre[1] - before.at[1]];
+        let offset = pt([centre[0] - before.at[0], centre[1] - before.at[1]]);
         let instance = project
             .instances
             .iter_mut()
@@ -614,7 +616,7 @@ fn hiding_a_designator_omits_it_from_layout_preflight_and_survives_file() -> Fal
         set(
             id,
             Some(TextPlacement {
-                offset: [dx, 0.0],
+                offset: pt([dx, 0.0]),
                 turn: Rotation::R0,
                 hidden: false,
             }),
@@ -633,7 +635,7 @@ fn hiding_a_designator_omits_it_from_layout_preflight_and_survives_file() -> Fal
         set(
             id,
             Some(TextPlacement {
-                offset: [dx, 0.0],
+                offset: pt([dx, 0.0]),
                 turn: Rotation::R0,
                 hidden: true,
             }),

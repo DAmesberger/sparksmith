@@ -11,8 +11,7 @@
 //! wrote and the small rest of the project, which bounds the document from
 //! above. Only a bound past the limit measures the whole document exactly.
 use super::{
-    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, FILE_VERSION,
-    container_document_len,
+    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, FILE_VERSION, tree_document_len,
 };
 use crate::diagnostics::{Error, Result};
 use crate::library::Drafts;
@@ -25,10 +24,17 @@ use std::sync::Arc;
 /// every identity is this long, so a document measured with it is measured
 /// as its first save writes it.
 const PLACEHOLDER_ID: &str = "00000000-0000-4000-8000-000000000000";
-/// Bytes a section's key and separators can take beyond its value, in the
-/// bound: a section left out of the skeleton when it is empty loses its key
-/// there.
+/// Bytes a non-empty section's file header and envelope can take beyond its
+/// compact JSON payload, in the upper bound.
 const SECTION_SLACK: usize = 64;
+/// Bytes an empty JSONL collection file's header line takes.
+const EMPTY_SECTION_SLACK: usize = 48;
+/// Bytes one published revision or draft file header adds beyond its compact
+/// JSON payload.
+const ITEM_FILE_SLACK: usize = 96;
+/// Fixed tree overhead for manifest, properties, board, rules, and sheet
+/// headers beyond the skeleton's compact JSON.
+const TREE_HEADER_SLACK: usize = 512;
 /// Bytes the identity a first save adds can take, in the bound.
 pub(super) const IDENTITY_SLACK: usize = 128;
 
@@ -57,7 +63,7 @@ fn exact(file: &EditorFile, limit: usize) -> Result<usize> {
     } else {
         file
     };
-    let document = container_document_len(file, limit).map_err(|_| too_large(limit))?;
+    let document = tree_document_len(file, limit).map_err(|_| too_large(limit))?;
     let assets = asset_bytes(&file.project);
     if (document as u64).saturating_add(assets) > CONTAINER_MAX_BYTES {
         return Err(Error::Limit(format!(
@@ -84,40 +90,46 @@ fn asset_bytes(project: &Project) -> u64 {
         .sum()
 }
 
-/// Bytes and line breaks of a value written pretty at depth 0: at depth
-/// `d` each line break is followed by `2 d` more spaces.
+/// Compact single-line JSON byte count of a value, matching the tree format's
+/// single-line JSONL records and compact document values.
 #[derive(Clone, Copy, Default)]
 struct Count {
     bytes: usize,
-    lines: usize,
 }
 
 impl Count {
     fn of(value: &impl Serialize) -> Result<Self> {
-        struct Writer(Count);
+        struct Writer(usize);
         impl std::io::Write for Writer {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.bytes = self.0.bytes.saturating_add(bytes.len());
-                self.0.lines = self
-                    .0
-                    .lines
-                    .saturating_add(bytes.iter().filter(|b| **b == b'\n').count());
+                self.0 = self.0.saturating_add(bytes.len());
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let mut writer = Writer(Count::default());
-        serde_json::to_writer_pretty(&mut writer, value)
+        let mut writer = Writer(0);
+        serde_json::to_writer(&mut writer, value)
             .map_err(|e| Error::Invalid(format!("the document cannot be written: {e}")))?;
-        Ok(writer.0)
+        Ok(Self { bytes: writer.0 })
     }
 
-    fn at(self, depth: usize) -> usize {
-        self.bytes
-            .saturating_add(self.lines.saturating_mul(2 * depth))
-            .saturating_add(SECTION_SLACK)
+    fn section(self, items: usize, per_item_file: bool) -> usize {
+        if per_item_file && items == 0 {
+            return 0;
+        }
+        let slack = if self.bytes <= 2 {
+            EMPTY_SECTION_SLACK
+        } else {
+            SECTION_SLACK
+        };
+        let overhead = if per_item_file {
+            items.saturating_mul(ITEM_FILE_SLACK)
+        } else {
+            0
+        };
+        self.bytes.saturating_add(overhead).saturating_add(slack)
     }
 }
 
@@ -233,6 +245,20 @@ impl Room {
         let mut slots = sections.iter_mut().zip(previous);
         macro_rules! measure_sections {
             (@one _; $($field:ident).+) => {};
+            (@one 3; $($field:ident).+) => {
+                    let (slot, kept) = slots
+                        .next()
+                        .ok_or_else(|| Error::Invalid("a section is not counted".into()))?;
+                    let unchanged = before.is_some_and(|b| {
+                        same_section(&*b.document.project.$($field).+, &*new.$($field).+)
+                    });
+                    *slot = if unchanged {
+                        kept
+                    } else {
+                        Count::of(&new.$($field).+)?.section(new.$($field).+.len(), true)
+                    };
+                    skeleton.$($field).+ = Default::default();
+            };
             (@one $depth:literal; $($field:ident).+) => {
                     let (slot, kept) = slots
                         .next()
@@ -243,7 +269,7 @@ impl Room {
                     *slot = if unchanged {
                         kept
                     } else {
-                        Count::of(&new.$($field).+)?.at($depth)
+                        Count::of(&new.$($field).+)?.section(0, false)
                     };
                     skeleton.$($field).+ = Default::default();
             };
@@ -272,7 +298,7 @@ impl Room {
                         a
                     })
                     .collect();
-                Count::of(&stripped)?.at(3)
+                Count::of(&stripped)?.section(0, false)
             }
         };
         skeleton.library.assets = Default::default();
@@ -280,7 +306,7 @@ impl Room {
             Some(before) if Arc::ptr_eq(&before.document.drafts, &candidate.drafts) => {
                 before.drafts
             }
-            _ => Count::of(candidate.drafts.as_ref())?.at(1),
+            _ => Count::of(candidate.drafts.as_ref())?.section(candidate.drafts.items.len(), true),
         };
         let rest = match before {
             Some(before) if Arc::ptr_eq(&before.document.project, &candidate.project) => {
@@ -291,7 +317,8 @@ impl Room {
                 project: &skeleton,
                 drafts: &Drafts::default(),
             })?
-            .at(0),
+            .bytes
+            .saturating_add(TREE_HEADER_SLACK),
         };
         Ok(Measured {
             document: candidate.clone(),

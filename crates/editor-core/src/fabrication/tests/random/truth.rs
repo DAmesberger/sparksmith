@@ -82,8 +82,8 @@ impl Shape {
     }
 
     pub(super) fn of_region(region: &FilledRegion) -> Self {
-        let mut rings = vec![region.outer.clone()];
-        rings.extend(region.holes.iter().cloned());
+        let mut rings = vec![region.outer_mm()];
+        rings.extend(region.holes_mm());
         Self::new(rings)
     }
 
@@ -257,24 +257,23 @@ fn around(c: Point, a: Point, sweep: f64) -> Vec<Point> {
 }
 
 fn outline_ring(outline: &Outline) -> Vec<Point> {
-    let mut ring = vec![outline.start];
-    let mut a = outline.start;
+    let mut a_nm = outline.start;
+    let mut a = a_nm.to_mm_f64();
+    let mut ring = vec![a];
     for s in &outline.segments {
-        let b = s.to();
+        let b_nm = s.to();
+        let b = b_nm.to_mm_f64();
         match *s {
-            Segment::Arc { bulge, .. } if bulge != 0.0 => {
-                // The centre is on the chord's left for a turn to the left
-                // of less than half.
-                let k = (1.0 - bulge * bulge) / (4.0 * bulge);
-                let d = sub(b, a);
-                let c = [
-                    (a[0] + b[0]) / 2.0 - d[1] * k,
-                    (a[1] + b[1]) / 2.0 + d[0] * k,
-                ];
-                ring.extend(around(c, a, 4.0 * bulge.atan()));
+            Segment::Arc(arc_nm) => {
+                if let Some(geom) = crate::model::board::arc_nm_geometry(a_nm, &arc_nm) {
+                    ring.extend(around(geom.center, a, geom.sweep));
+                } else {
+                    ring.push(b);
+                }
             }
-            _ => ring.push(b),
+            Segment::Line { .. } => ring.push(b),
         }
+        a_nm = b_nm;
         a = b;
     }
     // The last point is the first.
@@ -421,8 +420,8 @@ impl Affine {
             Layer::Top => own,
             Layer::Bottom => own.then(Self::OVER),
         };
-        own.then(Self::turn(placement.rotation_deg))
-            .then(Self::shift(placement.position))
+        own.then(Self::turn(placement.rotation_deg()))
+            .then(Self::shift(placement.position_mm()))
     }
 }
 
@@ -597,28 +596,29 @@ pub(super) fn copper(project: &Project) -> Vec<Copper> {
             object: Some(ObjectRef::Track { id: t.id }),
             net: Some(t.net),
             layers: vec![t.layer],
-            shape: Shape::new(vec![capsule(t.start, t.end, t.width / 2.0)]),
+            shape: Shape::new(vec![capsule(t.start_mm(), t.end_mm(), t.width_mm() / 2.0)]),
             fill: None,
         });
     }
     for v in project.vias.iter() {
+        let layers: Vec<CopperLayer> = stack.iter().copied().filter(|l| v.on(*l, &stack)).collect();
         out.push(Copper {
             kind: CopperObject::Via,
             object: Some(ObjectRef::Via { id: v.id }),
             net: Some(v.net),
-            layers: stack.clone(),
-            shape: Shape::new(vec![disc(v.position, v.diameter / 2.0)]),
+            layers,
+            shape: Shape::new(vec![disc(v.position_mm(), v.diameter_mm() / 2.0)]),
             fill: None,
         });
     }
     for h in &project.board().holes {
-        if let (true, Some(d)) = (h.plated, h.pad_diameter) {
+        if let (true, Some(d)) = (h.plated, h.pad_diameter_mm()) {
             out.push(Copper {
                 kind: CopperObject::Pad,
                 object: None,
                 net: None,
                 layers: stack.clone(),
-                shape: Shape::new(vec![disc(h.at, d / 2.0)]),
+                shape: Shape::new(vec![disc(h.at_mm(), d / 2.0)]),
                 fill: None,
             });
         }
@@ -666,10 +666,11 @@ impl HoleOn {
 pub(super) fn holes(project: &Project) -> Fallible<Vec<HoleOn>> {
     let mut out = Vec::new();
     for v in project.vias.iter() {
+        let pos = v.position_mm();
         out.push(HoleOn {
-            from: v.position,
-            to: v.position,
-            width: v.drill,
+            from: pos,
+            to: pos,
+            width: v.drill_mm(),
             plated: true,
             kind: CopperObject::ViaHole,
             net: Some(v.net),
@@ -717,10 +718,11 @@ pub(super) fn holes(project: &Project) -> Fallible<Vec<HoleOn>> {
     }
     let board = project.board();
     for h in &board.holes {
+        let at = h.at_mm();
         out.push(HoleOn {
-            from: h.at,
-            to: h.at,
-            width: h.drill,
+            from: at,
+            to: at,
+            width: h.drill_mm(),
             plated: h.plated,
             kind: kind(h.plated),
             net: None,
@@ -751,7 +753,7 @@ pub(super) fn holes(project: &Project) -> Fallible<Vec<HoleOn>> {
 
 /// The mask's openings on `side`, each with how far it grows.
 pub(super) fn mask(project: &Project, side: Layer) -> Vec<(Shape, f64)> {
-    let rule = project.rules.effective().mask.expansion;
+    let rule = project.rules.effective().mask.expansion_nm.to_mm_f64();
     let mut out = Vec::new();
     for pad in pads(project) {
         let through = matches!(
@@ -767,15 +769,23 @@ pub(super) fn mask(project: &Project, side: Layer) -> Vec<(Shape, f64)> {
             out.push((pad.land, by));
         }
     }
-    for v in project.vias.iter().filter(|v| !v.tented) {
-        out.push((Shape::new(vec![disc(v.position, v.diameter / 2.0)]), rule));
+    let stack = project.stackup.layers();
+    for v in project
+        .vias
+        .iter()
+        .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
+    {
+        out.push((
+            Shape::new(vec![disc(v.position_mm(), v.diameter_mm() / 2.0)]),
+            rule,
+        ));
     }
     for h in &project.board().holes {
-        let d = match (h.plated, h.pad_diameter) {
+        let d = match (h.plated, h.pad_diameter_mm()) {
             (true, Some(d)) => d,
-            _ => h.drill,
+            _ => h.drill_mm(),
         };
-        out.push((Shape::new(vec![disc(h.at, d / 2.0)]), rule));
+        out.push((Shape::new(vec![disc(h.at_mm(), d / 2.0)]), rule));
     }
     out
 }
@@ -783,7 +793,7 @@ pub(super) fn mask(project: &Project, side: Layer) -> Vec<(Shape, f64)> {
 /// The paste on `side`, each opening with how far it grows (below zero: it
 /// is smaller than its land).
 pub(super) fn paste(project: &Project, side: Layer) -> Fallible<Vec<(Shape, f64)>> {
-    let rule = project.rules.effective().paste.reduction;
+    let rule = project.rules.effective().paste.reduction_nm.to_mm_f64();
     let mut out = Vec::new();
     // A tie of copper alone is not soldered.
     let soldered = |p: &PadOn| {
@@ -798,7 +808,10 @@ pub(super) fn paste(project: &Project, side: Layer) -> Fallible<Vec<(Shape, f64)
         let by = match &pad.pad.paste {
             PasteRule::None => continue,
             PasteRule::Inherit => {
-                let pasted = matches!(pad.pad.kind, PadKind::Smd | PadKind::Mechanical);
+                let pasted = matches!(
+                    pad.pad.kind,
+                    PadKind::Smd | PadKind::Mechanical | PadKind::ExposedThermal
+                );
                 if !pasted || pad.pad.hole.is_some() {
                     continue;
                 }

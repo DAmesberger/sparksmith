@@ -36,12 +36,12 @@ pub(super) fn close_parts() -> Fallible<Engine> {
         .placements
         .first()
         .ok_or("first placement")?
-        .position;
+        .position_mm();
     file.project
         .placements
         .get_mut(1)
         .ok_or("second placement")?
-        .position = [at[0], at[1] + 1.5];
+        .position = crate::units::PointNm::from_mm_f64_rounded([at[0], at[1] + 1.5])?;
     crate::rules::apply(
         &mut file.project.rules,
         crate::rules::RulesCommand::SetOverride {
@@ -49,7 +49,7 @@ pub(super) fn close_parts() -> Fallible<Engine> {
                 a: crate::rules::CopperObject::Pad,
                 b: crate::rules::CopperObject::Pad,
             },
-            value: crate::rules::RuleValue::Length(0.3),
+            value: crate::rules::RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(0.3)?),
         },
     )?;
     Ok(Engine::from_file(file)?)
@@ -134,7 +134,7 @@ fn waiving_a_primary_clearance_keeps_the_other_pair_in_issues() -> Fallible<()> 
 fn legend_keys_roundtrip_and_waivers_survive_reopening() -> Fallible<()> {
     let mut file = Engine::demo()?.to_file();
     for placement in &mut file.project.placements {
-        placement.position = [-100.0, -100.0];
+        placement.position = crate::units::PointNm::from_mm_f64_rounded([-100.0, -100.0])?;
     }
     // Two texts on the shared footprint: neither another graphic on the
     // same instance nor the same graphic on another instance is waived.
@@ -175,7 +175,7 @@ fn legend_keys_roundtrip_and_waivers_survive_reopening() -> Fallible<()> {
     }
     let key = legends[0].key.clone();
     waive(&mut engine, key.clone())?;
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     let after = report(&reopened)?;
     assert!(
         after
@@ -295,10 +295,11 @@ fn copper_of_two_nets_that_touches_cannot_be_waived() -> Fallible<()> {
         project.tracks.push(crate::model::Track {
             id,
             net,
-            start,
-            end,
-            width: 0.3,
+            start: crate::units::PointNm::from_mm_f64_rounded(start)?,
+            end: crate::units::PointNm::from_mm_f64_rounded(end)?,
+            width_nm: crate::units::Nm::from_mm_f64_rounded(0.3)?,
             layer: crate::model::CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
     }

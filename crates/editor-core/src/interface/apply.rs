@@ -59,7 +59,7 @@ fn key_of(project: &Project, target: &ExportTarget) -> Result<(DatumKey, Option<
     match target {
         ExportTarget::Feature { feature } => {
             let owner = match feature {
-                BoardRef::FollowedFace(_) => {
+                BoardRef::FollowedFace { .. } => {
                     return Err(refused(
                         "interface.followed_face",
                         "a followed face belongs to the linked design; the board cannot export it",

@@ -9,21 +9,25 @@ pub(crate) fn ids() -> Result<(Id, Id)> {
     Ok((by_designator(&engine, "R1")?, by_designator(&engine, "R2")?))
 }
 
+fn move_part(instance: Id, position: Point, rotation_deg: f64, layer: Layer) -> LayoutCommand {
+    LayoutCommand::MoveParts {
+        moves: vec![arrange::PartMove {
+            instance,
+            position,
+            rotation_deg,
+            layer,
+        }],
+        copper: None,
+    }
+}
+
 pub(crate) fn fixture() -> Result<Project> {
     let mut project = Engine::demo()?.project().clone();
     let (r1, r2) = ids()?;
     let net = |terminal| project.net_of(ep(r1, terminal)).map(|n| n.id);
     assert_eq!((net(1), net(2)), (Some(R1_1), Some(SHARED)));
     for (instance, position) in [(r1, [10.0, 10.0]), (r2, [25.0, 10.0])] {
-        apply(
-            &mut project,
-            LayoutCommand::Move {
-                instance,
-                position,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
-            },
-        )?;
+        apply(&mut project, move_part(instance, position, 0.0, Layer::Top))?;
     }
     Ok(project)
 }
@@ -60,12 +64,7 @@ fn physical_connectivity_changes_when_a_pad_moves() -> Result<()> {
     let track = project.tracks[0].clone();
     apply(
         &mut project,
-        LayoutCommand::Move {
-            instance: ids()?.1,
-            position: [25.0, 13.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
-        },
+        move_part(ids()?.1, [25.0, 13.0], 0.0, Layer::Top),
     )?;
     assert_eq!(project.tracks[0], track);
     assert_eq!(airwires(&project).len(), 1);
@@ -119,12 +118,7 @@ fn bottom_transform_uses_datum_then_rigid_flip_then_rotation() -> Result<()> {
     footprint.pads[0].position = pt([3.0, 4.0]);
     apply(
         &mut project,
-        LayoutCommand::Move {
-            instance: r1,
-            position: [10.0, 20.0],
-            rotation_deg: 90.0,
-            layer: Layer::Bottom,
-        },
+        move_part(r1, [10.0, 20.0], 90.0, Layer::Bottom),
     )?;
     let world = pads(&project);
     let pad = &world[0];
@@ -187,8 +181,11 @@ fn locked_placements_and_tracks_reject_edits() -> Result<()> {
     let (r1, _) = ids()?;
     apply(
         &mut project,
-        LayoutCommand::SetPlacementLock {
-            instance: r1,
+        LayoutCommand::LockObjects {
+            objects: several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -197,12 +194,7 @@ fn locked_placements_and_tracks_reject_edits() -> Result<()> {
     // before a drag gets the same words.
     let refused = apply(
         &mut project,
-        LayoutCommand::Move {
-            instance: r1,
-            position: [20.0, 20.0],
-            rotation_deg: 0.0,
-            layer: Layer::Bottom,
-        },
+        move_part(r1, [20.0, 20.0], 0.0, Layer::Bottom),
     )
     .err()
     .map(|e| e.to_string());
@@ -219,10 +211,27 @@ fn locked_placements_and_tracks_reject_edits() -> Result<()> {
     let id = project.tracks[0].id;
     apply(
         &mut project,
-        LayoutCommand::SetTrackLock { id, locked: true },
+        LayoutCommand::LockObjects {
+            objects: several::Objects {
+                tracks: vec![id],
+                ..Default::default()
+            },
+            locked: true,
+        },
     )?;
     let before = project.clone();
-    assert!(apply(&mut project, LayoutCommand::DeleteTrack { id }).is_err());
+    assert!(
+        apply(
+            &mut project,
+            LayoutCommand::DeleteObjects {
+                objects: several::Objects {
+                    tracks: vec![id],
+                    ..Default::default()
+                },
+            }
+        )
+        .is_err()
+    );
     let locked_track = project.tracks[0].clone();
     assert!(
         apply(
@@ -257,27 +266,20 @@ fn a_part_may_sit_off_the_board_and_drc_reports_it() -> Result<()> {
     let mut project = fixture()?;
     let (_, r2) = ids()?;
     assert!(off_board_pads(&project, "R2").is_empty());
-    let mv = |position: Point| LayoutCommand::Move {
-        instance: r2,
-        position,
-        rotation_deg: 0.0,
-        layer: Layer::Top,
-    };
+    let mv = |position: Point| move_part(r2, position, 0.0, Layer::Top);
     // Left of the board, as when staged beside it.
     apply(&mut project, mv([-30.0, 10.0]))?;
     let placed = project.placements.iter().find(|p| p.instance == r2);
-    assert_eq!(placed.map(|p| p.position), Some([-30.0, 10.0]));
+    assert_eq!(placed.map(|p| p.position_mm()), Some([-30.0, 10.0]));
     assert_eq!(off_board_pads(&project, "R2").len(), 2, "both pads");
     // The working area's corner is allowed; one step past it is not.
     let [lo, hi] = WORKING_AREA_MM;
     apply(&mut project, mv([lo, hi]))?;
     let before = project.clone();
     let refused = apply(&mut project, mv([hi + 1.0, 10.0])).err();
-    assert_eq!(
-        refused.map(|e| e.to_string()),
-        Some(
-            Error::Invalid("R2 must stay within -1000 to 2000 mm on each axis".into()).to_string()
-        )
+    assert!(
+        matches!(refused, Some(Error::Invalid(_) | Error::Limit(_))),
+        "{refused:?}"
     );
     assert_eq!(project, before);
     Ok(())
@@ -296,18 +298,20 @@ fn shrinking_the_board_past_parts_leaves_them_off_the_board() -> Result<()> {
     project.tracks.clear();
     let before = project.placements.clone();
     // 20 mm wide: R2's datum is 5 mm past the right edge.
-    apply(
+    outline::apply(
         &mut project,
-        LayoutCommand::SetBoardSize { size: [20.0, 30.0] },
+        outline::BoardCommand::SetRectangle { size: [20.0, 30.0] },
+        None,
     )?;
-    assert_eq!(project.board_size, [20.0, 30.0]);
+    assert_eq!(project.board_size_mm(), [20.0, 30.0]);
     assert_eq!(project.placements, before, "no part moved");
     assert_eq!(off_board_pads(&project, "R2").len(), 2, "both pads");
     assert!(off_board_pads(&project, "R1").is_empty());
     // The smallest board leaves both parts outside.
-    apply(
+    outline::apply(
         &mut project,
-        LayoutCommand::SetBoardSize { size: [5.0, 5.0] },
+        outline::BoardCommand::SetRectangle { size: [5.0, 5.0] },
+        None,
     )?;
     assert!(!off_board_pads(&project, "R1").is_empty());
     assert_eq!(project.placements, before);
@@ -406,12 +410,7 @@ fn matching_xy_on_opposite_layers_does_not_connect_copper() -> Result<()> {
     let mut project = fixture()?;
     apply(
         &mut project,
-        LayoutCommand::Move {
-            instance: ids()?.1,
-            position: [25.0, 10.0],
-            rotation_deg: 0.0,
-            layer: Layer::Bottom,
-        },
+        move_part(ids()?.1, [25.0, 10.0], 0.0, Layer::Bottom),
     )?;
     apply(&mut project, LayoutCommand::Route { request: request() })?;
     assert_eq!(airwires(&project).len(), 1);
@@ -465,17 +464,25 @@ fn set_fabrication_is_one_undo_step_and_round_trips_through_the_file() -> Result
     expected.fabrication = blue_matte_osp();
     assert_eq!(engine.project(), &expected);
 
-    let bytes = crate::format::encode(&engine.to_file())?;
-    let text = String::from_utf8(bytes.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
+    let tree = crate::format::encode_tree(&engine.to_file())?;
+    let board_bytes = tree
+        .get("boards/main/board.json")
+        .ok_or_else(|| Error::NotFound("boards/main/board.json".into()))?
+        .as_slice();
+    let text =
+        String::from_utf8(board_bytes.to_vec()).map_err(|e| Error::Invalid(e.to_string()))?;
     for value in [
-        "\"mask_colour\": \"blue\"",
-        "\"mask_finish\": \"matte\"",
-        "\"pad_finish\": \"osp\"",
-        "\"silkscreen_colour\": \"yellow\"",
+        "\"mask_colour\":\"blue\"",
+        "\"mask_finish\":\"matte\"",
+        "\"pad_finish\":\"osp\"",
+        "\"silkscreen_colour\":\"yellow\"",
     ] {
         assert!(text.contains(value), "{value} missing from the saved file");
     }
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(crate::format::decode_tree(
+        &tree,
+        crate::format::LoadMode::Full,
+    )?)?;
     assert_eq!(reopened.project(), engine.project());
 
     let current = engine.revision();
@@ -546,12 +553,17 @@ fn fabrication_rejects_unknown_values_and_files_without_it() -> Result<()> {
     assert!(serde_json::from_value::<Operation>(missing).is_err());
 
     let file = Engine::demo()?.to_file();
-    let mut value = serde_json::to_value(&file)?;
-    if let Some(project) = value["project"].as_object_mut() {
-        project.remove("fabrication");
+    let mut tree = crate::format::encode_tree(&file)?;
+    let board_bytes = tree
+        .get("boards/main/board.json")
+        .ok_or_else(|| Error::NotFound("boards/main/board.json".into()))?
+        .as_slice();
+    let mut value: serde_json::Value = serde_json::from_slice(board_bytes)?;
+    if let Some(board) = value.as_object_mut() {
+        board.remove("fabrication");
     }
-    let bytes = serde_json::to_vec(&value)?;
-    assert!(crate::format::decode(&bytes).is_err());
+    tree.insert_text("boards/main/board.json", serde_json::to_vec(&value)?)?;
+    assert!(crate::format::decode_tree(&tree, crate::format::LoadMode::Full).is_err());
     Ok(())
 }
 
@@ -825,15 +837,22 @@ fn board_outlines_match_the_placed_pad_outlines() -> Result<()> {
         },
         PadShape::Custom {
             outline: Outline {
-                start: [-0.5, -0.4],
+                start: pt([-0.5, -0.4]),
                 segments: vec![
-                    Segment::Line { to: [0.5, -0.4] },
-                    Segment::Arc {
-                        to: [0.5, 0.4],
-                        bulge: 0.5,
+                    Segment::Line {
+                        to: pt([0.5, -0.4]),
                     },
-                    Segment::Line { to: [-0.2, 0.4] },
-                    Segment::Line { to: [-0.5, -0.4] },
+                    Segment::Arc(crate::units::ArcNm::from_bulge_mm(
+                        [0.5, -0.4],
+                        [0.5, 0.4],
+                        0.5,
+                    )?),
+                    Segment::Line {
+                        to: pt([-0.2, 0.4]),
+                    },
+                    Segment::Line {
+                        to: pt([-0.5, -0.4]),
+                    },
                 ],
             },
         },
@@ -846,12 +865,7 @@ fn board_outlines_match_the_placed_pad_outlines() -> Result<()> {
         footprint.pads[0].rotation_mdeg = mdeg(15.0);
         apply(
             &mut project,
-            LayoutCommand::Move {
-                instance: ids()?.0,
-                position: [20.0, 20.0],
-                rotation_deg: 70.0,
-                layer: Layer::Bottom,
-            },
+            move_part(ids()?.0, [20.0, 20.0], 70.0, Layer::Bottom),
         )?;
         let placed = placed_pads(&project);
         for pad in pads(&project) {
@@ -888,10 +902,8 @@ fn moved_copper_gives_the_same_airwires_as_a_moved_placement() -> Result<()> {
         let mut candidate = project.clone();
         for placement in &mut candidate.placements {
             if placement.instance == r2 {
-                placement.position = [
-                    placement.position[0] + delta[0],
-                    placement.position[1] + delta[1],
-                ];
+                let pos = placement.position_mm();
+                placement.position = pt([pos[0] + delta[0], pos[1] + delta[1]]);
             }
         }
         assert_eq!(
@@ -942,6 +954,7 @@ fn track_set(id: Id, width: Option<f64>, layer: Option<Layer>) -> LayoutCommand 
         id,
         width,
         layer: layer.map(Into::into),
+        teardrop: None,
     }
 }
 
@@ -956,7 +969,7 @@ fn track_set_changes_width_and_layer_in_place() -> Result<()> {
     assert_eq!(
         *project.tracks,
         vec![Track {
-            width: 0.5,
+            width_nm: nm(0.5),
             ..original.clone()
         }]
     );
@@ -967,7 +980,7 @@ fn track_set_changes_width_and_layer_in_place() -> Result<()> {
     assert_eq!(
         *project.tracks,
         vec![Track {
-            width: 0.5,
+            width_nm: nm(0.5),
             layer: Layer::Bottom.into(),
             ..original.clone()
         }]
@@ -979,7 +992,7 @@ fn track_set_changes_width_and_layer_in_place() -> Result<()> {
     assert_eq!(
         *project.tracks,
         vec![Track {
-            width: 0.25,
+            width_nm: nm(0.25),
             ..original
         }]
     );
@@ -1002,7 +1015,7 @@ fn a_track_too_close_to_a_via_hole_is_refused_with_the_hole_rule() -> Result<()>
                 a: CopperObject::Track,
                 b: CopperObject::ViaHole,
             },
-            value: RuleValue::Length(0.4),
+            value: RuleValue::Length(nm(0.4)),
         },
     )?;
     apply(
@@ -1014,8 +1027,9 @@ fn a_track_too_close_to_a_via_hole_is_refused_with_the_hole_rule() -> Result<()>
                 drill: 0.3,
                 diameter: 0.5,
                 span: crate::model::ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
             },
         },
     )?;
@@ -1121,7 +1135,13 @@ fn track_set_refusals_change_nothing() -> Result<()> {
     apply(&mut project, track_set(id, Some(2.6), None))?;
     apply(
         &mut project,
-        LayoutCommand::SetTrackLock { id, locked: true },
+        LayoutCommand::LockObjects {
+            objects: several::Objects {
+                tracks: vec![id],
+                ..Default::default()
+            },
+            locked: true,
+        },
     )?;
     let locked = project.clone();
     assert!(matches!(
@@ -1143,12 +1163,7 @@ fn track_set_is_one_undo_step_with_a_typed_wire_form() -> Result<()> {
     for (instance, position) in [(r1, [10.0, 10.0]), (r2, [25.0, 10.0])] {
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
-            }),
+            Operation::Layout(move_part(instance, position, 0.0, Layer::Top)),
         )?;
     }
     engine.apply(
@@ -1166,7 +1181,7 @@ fn track_set_is_one_undo_step_with_a_typed_wire_form() -> Result<()> {
     let operation: Operation = serde_json::from_value(wire.clone())?;
     engine.apply(revision, operation.clone())?;
     assert_eq!(engine.revision(), revision + 1);
-    assert_eq!(engine.project().tracks[0].width, 0.6);
+    assert_eq!(engine.project().tracks[0].width_mm(), 0.6);
     assert_eq!(engine.project().tracks[0].layer, Layer::Top);
     assert!(matches!(
         engine.apply(revision, operation),
@@ -1232,8 +1247,11 @@ fn a_route_step_with_a_via_applies_and_unwinds_atomically() -> Result<()> {
     let via = vias[0];
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetViaLock {
-            id: via,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: several::Objects {
+                vias: vec![via],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -1290,9 +1308,9 @@ fn route_presets_follow_the_rules_and_classes() -> Result<()> {
             crate::rules::NetClassId(1),
             crate::rules::NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.8),
-                via_drill: Some(0.4),
-                via_diameter: Some(0.9),
+                track_width_nm: Some(nm(0.8)),
+                via_drill_nm: Some(nm(0.4)),
+                via_diameter_nm: Some(nm(0.9)),
                 ..Default::default()
             },
         ));
@@ -1303,9 +1321,9 @@ fn route_presets_follow_the_rules_and_classes() -> Result<()> {
             crate::rules::NetClassId(2),
             crate::rules::NetClassSpec {
                 name: "Bad via".into(),
-                track_width: Some(0.01),
-                via_drill: Some(0.3),
-                via_diameter: Some(0.35),
+                track_width_nm: Some(nm(0.01)),
+                via_drill_nm: Some(nm(0.3)),
+                via_diameter_nm: Some(nm(0.35)),
                 ..Default::default()
             },
         ));
@@ -1326,14 +1344,7 @@ fn a_moved_part_keeps_its_route_square() -> Result<()> {
     let mut engine = Engine::demo()?;
     engine.apply(engine.revision(), Operation::Layout(LayoutCommand::Sync))?;
     let (r1, r2) = ids()?;
-    let mv = |instance, position| {
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position,
-            rotation_deg: 0.0,
-            layer: Layer::Top,
-        })
-    };
+    let mv = |instance, position| Operation::Layout(move_part(instance, position, 0.0, Layer::Top));
     for (instance, position) in [(r1, [10.0, 10.0]), (r2, [25.0, 14.0])] {
         engine.apply(engine.revision(), mv(instance, position))?;
     }
@@ -1356,7 +1367,7 @@ fn a_moved_part_keeps_its_route_square() -> Result<()> {
     let ends = |p: &Project| {
         p.tracks
             .iter()
-            .map(|t| (t.start, t.end))
+            .map(|t| (t.start_mm(), t.end_mm()))
             .collect::<Vec<_>>()
     };
     let close = |got: Vec<(Point, Point)>, want: [(Point, Point); 3]| {
@@ -1410,14 +1421,7 @@ fn a_moved_part_carries_its_tracks_in_one_undo_step() -> Result<()> {
     let mut engine = Engine::demo()?;
     engine.apply(engine.revision(), Operation::Layout(LayoutCommand::Sync))?;
     let (r1, r2) = ids()?;
-    let mv = |instance, position| {
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position,
-            rotation_deg: 0.0,
-            layer: Layer::Top,
-        })
-    };
+    let mv = |instance, position| Operation::Layout(move_part(instance, position, 0.0, Layer::Top));
     for (instance, position) in [(r1, [10.0, 10.0]), (r2, [25.0, 10.0])] {
         engine.apply(engine.revision(), mv(instance, position))?;
     }
@@ -1442,7 +1446,7 @@ fn a_moved_part_carries_its_tracks_in_one_undo_step() -> Result<()> {
     let moved = &engine.project().tracks;
     assert_eq!(moved.len(), 1);
     assert_eq!((moved[0].id, moved[0].start), (track.id, track.start));
-    let end = moved[0].end;
+    let end = moved[0].end_mm();
     assert!(
         (end[0] - 23.8).abs() < 1e-9 && (end[1] - 13.0).abs() < 1e-9,
         "{end:?}"
@@ -1454,8 +1458,11 @@ fn a_moved_part_carries_its_tracks_in_one_undo_step() -> Result<()> {
     // A locked track stays where it is.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: track.id,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: several::Objects {
+                tracks: vec![track.id],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -1466,8 +1473,11 @@ fn a_moved_part_carries_its_tracks_in_one_undo_step() -> Result<()> {
     // A refused move changes nothing.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -1488,17 +1498,9 @@ fn a_move_of_a_missing_part_names_it() -> Result<()> {
     let (r1, _) = ids()?;
     let refusal = |project: &mut Project, instance| {
         let before = project.clone();
-        let error = apply(
-            project,
-            LayoutCommand::Move {
-                instance,
-                position: [20.0, 20.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
-            },
-        )
-        .err()
-        .map(|e| e.to_string());
+        let error = apply(project, move_part(instance, [20.0, 20.0], 0.0, Layer::Top))
+            .err()
+            .map(|e| e.to_string());
         assert_eq!(*project, before);
         error
     };
@@ -1506,14 +1508,17 @@ fn a_move_of_a_missing_part_names_it() -> Result<()> {
     assert_eq!(refusal(&mut project, 999_999), Some(unknown));
     project.placements.retain(|p| p.instance != r1);
     let unplaced = Error::NotFound("R1 is not placed on the board".into()).to_string();
-    assert_eq!(refusal(&mut project, r1), Some(unplaced.clone()));
+    assert_eq!(refusal(&mut project, r1), Some(unplaced));
     let lock = apply(
         &mut project,
-        LayoutCommand::SetPlacementLock {
-            instance: r1,
+        LayoutCommand::LockObjects {
+            objects: several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         },
     );
-    assert_eq!(lock.err().map(|e| e.to_string()), Some(unplaced));
+    assert!(matches!(lock, Err(Error::NotFound(_))), "{lock:?}");
     Ok(())
 }

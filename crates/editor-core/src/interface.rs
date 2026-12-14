@@ -155,8 +155,8 @@ impl DatumGeometry {
             l.len() <= MAX_LOOPS
                 && l.iter().all(|o| {
                     o.segments.len() <= crate::library::MAX_OUTLINE_SEGMENTS
-                        && point(o.start)
-                        && o.segments.iter().all(|s| point(s.to()))
+                        && point(o.start.to_mm_f64())
+                        && o.segments.iter().all(|s| point(s.to().to_mm_f64()))
                 })
         };
         match self {
@@ -365,7 +365,7 @@ pub fn check_table(table: &InterfaceTable) -> Result<()> {
         if is_feature != datum.feature.is_some()
             || matches!(
                 datum.feature,
-                Some(crate::model::dimension::BoardRef::FollowedFace(_))
+                Some(crate::model::dimension::BoardRef::FollowedFace { .. })
             )
         {
             return bad("only a feature datum names a feature, and never a followed face");

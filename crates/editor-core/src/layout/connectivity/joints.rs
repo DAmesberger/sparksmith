@@ -104,21 +104,23 @@ pub fn leaves_pour(project: &Project, via: &Via, to: Point) -> bool {
         .filter(|f| f.region.is_drawn() && f.net == Some(via.net) && via.on(f.layer, &layers))
         .any(|f| {
             let ring = f.outline.flatten(FILL_CHORD_MM);
-            polygon_contains(&ring, via.position) && !polygon_contains(&ring, to)
+            polygon_contains(&ring, via.position_mm()) && !polygon_contains(&ring, to)
         })
 }
 
 impl CopperGraph {
     fn track_point(&self, index: usize, station: f64) -> Option<Point> {
         let t = self.tracks.get(index)?;
-        let length = distance(t.start, t.end);
+        let start = t.start_mm();
+        let end = t.end_mm();
+        let length = distance(start, end);
         if length <= 0.0 {
-            return Some(t.start);
+            return Some(start);
         }
         let s = (station / length).clamp(0.0, 1.0);
         Some([
-            t.start[0] + (t.end[0] - t.start[0]) * s,
-            t.start[1] + (t.end[1] - t.start[1]) * s,
+            start[0] + (end[0] - start[0]) * s,
+            start[1] + (end[1] - start[1]) * s,
         ])
     }
 

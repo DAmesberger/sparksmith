@@ -378,7 +378,7 @@ fn close(seen: &Seen, out: &mut Vec<Broken>) {
             .find(|a| Some(a.net) == net)?;
         let class = assigned.class;
         let found = project.rules.net_classes.iter().find(|c| c.id == class)?;
-        found.clearance
+        found.clearance_nm.map(|c| c.to_mm_f64())
     };
     let part = |o: ObjectRef| match o {
         ObjectRef::Pad { instance, .. } => Some(instance),
@@ -664,7 +664,7 @@ fn required(
         .iter()
         .find(|o| o.key == key)
         .and_then(|o| match o.value {
-            RuleValue::Length(mm) => Some(mm),
+            RuleValue::Length(len) => Some(len.to_mm_f64()),
             _ => None,
         });
     let (least, copper) = match object {
@@ -684,11 +684,18 @@ fn required(
             .class;
         project.rules.net_classes.iter().find(|c| c.id == id)
     };
-    let own = |c: Option<&NetClass>| c.and_then(|c| c.fill_clearance.or(c.clearance));
+    let own = |c: Option<&NetClass>| {
+        c.and_then(|c| c.fill_clearance_nm.or(c.clearance_nm))
+            .map(|c| c.to_mm_f64())
+    };
     mm = mm.max(own(class(fill.net)).unwrap_or(0.0));
     if copper {
         mm = mm.max(own(class(net)).unwrap_or(0.0));
-        mm = mm.max(own_gap.or(fill.settings.clearance).unwrap_or(COPPER));
+        mm = mm.max(
+            own_gap
+                .or(fill.settings.clearance_nm.map(|c| c.to_mm_f64()))
+                .unwrap_or(COPPER),
+        );
     }
     mm
 }
@@ -1042,17 +1049,21 @@ fn inventory(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
                 .unwrap_or_default()
         };
         // Vias and tracks: what is written, each crossed off the design's.
-        let mut vias: Vec<_> = project.vias.iter().collect();
+        let stack = project.stackup.layers();
+        let mut vias: Vec<_> = project
+            .vias
+            .iter()
+            .filter(|v| v.on(layer, &stack))
+            .collect();
         let mut tracks: Vec<_> = project.tracks.iter().filter(|t| t.layer == layer).collect();
         for o in &file.objects {
             let named = |id: Id| net(o).as_deref() == Some(project.net_name(id));
             let near = |w: f64| width(o).is_some_and(|x| (x - w).abs() <= ROUNDED);
             match o.kind {
                 gerber::Kind::Flash { at: p } if function(o) == "ViaPad" => {
-                    match vias
-                        .iter()
-                        .position(|v| at(v.position, p) && near(v.diameter) && named(v.net))
-                    {
+                    match vias.iter().position(|v| {
+                        at(v.position_mm(), p) && near(v.diameter_mm()) && named(v.net)
+                    }) {
                         Some(k) => {
                             vias.remove(k);
                         }
@@ -1061,8 +1072,9 @@ fn inventory(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
                 }
                 gerber::Kind::Draw { from, to } if function(o) == "Conductor" => {
                     match tracks.iter().position(|t| {
-                        (at(t.start, from) && at(t.end, to) || at(t.start, to) && at(t.end, from))
-                            && near(t.width)
+                        let (s, e) = (t.start_mm(), t.end_mm());
+                        (at(s, from) && at(e, to) || at(s, to) && at(e, from))
+                            && near(t.width_mm())
                             && named(t.net)
                     }) {
                         Some(k) => {
@@ -1077,10 +1089,14 @@ fn inventory(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
             }
         }
         for v in vias {
-            say(format!("{name}: no via at {:?}", v.position));
+            say(format!("{name}: no via at {:?}", v.position_mm()));
         }
         for t in tracks {
-            say(format!("{name}: no track {:?} to {:?}", t.start, t.end));
+            say(format!(
+                "{name}: no track {:?} to {:?}",
+                t.start_mm(),
+                t.end_mm()
+            ));
         }
         // Pads by part and number, each with its net.
         let written: BTreeSet<(String, String)> = file
@@ -1197,15 +1213,19 @@ pub(super) fn history(
     (!same(again, after)).then(|| broken(Rule::History, "redo is not the state after"))
 }
 
-/// [`Rule::Reopen`]: `bytes`, the saved board, opened and filled again.
-pub(super) fn reopened(project: &Seen, engine: &Engine, bytes: &[u8]) -> Fallible<Vec<Broken>> {
+/// [`Rule::Reopen`]: `tree`, the saved board, opened and filled again.
+pub(super) fn reopened(
+    project: &Seen,
+    engine: &Engine,
+    tree: &format::files::FileSet,
+) -> Fallible<Vec<Broken>> {
     let mut out = Vec::new();
-    let file = format::decode(bytes)?;
+    let file = format::decode_tree(tree, format::LoadMode::Full)?;
     let saved = format::as_saved(engine.to_file());
     if file != saved {
         out.push(broken(Rule::Reopen, "the opened board is another"));
     }
-    if format::encode(&file)? != bytes {
+    if &format::encode_tree(&file)? != tree {
         out.push(broken(Rule::Reopen, "saved again, the file is another"));
     }
     let mut opened = Engine::from_file(file)?;
@@ -1334,7 +1354,7 @@ pub(super) fn layout_blocks(before: &Project, after: &Project, moved: Option<Id>
         p.placements
             .iter()
             .find(|q| q.instance == id)
-            .map(|q| (q.position, q.rotation_deg, q.layer))
+            .map(|q| (q.position_mm(), q.rotation_mdeg, q.layer))
     };
     for block in before.blocks.iter().filter(|b| b.locked) {
         for id in &block.members {

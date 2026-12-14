@@ -23,7 +23,7 @@ use crate::rules::{
 };
 use crate::schematic::{SchematicCommand, WireTarget};
 use crate::tests::support::{self, Spec, ep, mdeg, nm, passive, pt};
-use crate::units::ArcDirection;
+use crate::units::{ArcDirection, ArcNm};
 use crate::{Engine, Operation, format};
 
 /// The prototype profile, filling holes of 0.2 to 0.4 mm, told by size.
@@ -78,28 +78,37 @@ fn local(k: usize) -> Fallible<u32> {
 /// A D: two sides, and an arc that bulges out.
 fn dee() -> Outline {
     Outline {
-        start: [-0.6, -0.5],
+        start: pt([-0.6, -0.5]),
         segments: vec![
-            Segment::Line { to: [0.3, -0.5] },
-            Segment::Arc {
-                to: [0.3, 0.5],
-                bulge: 0.6,
+            Segment::Line {
+                to: pt([0.3, -0.5]),
             },
-            Segment::Line { to: [-0.6, 0.5] },
-            Segment::Line { to: [-0.6, -0.5] },
+            Segment::Arc(
+                ArcNm::from_bulge_mm([0.3, -0.5], [0.3, 0.5], 0.6).unwrap_or(ArcNm {
+                    end: pt([0.3, 0.5]),
+                    centre: pt([0.3, 0.0]),
+                    direction: crate::units::ArcDirection::CounterClockwise,
+                }),
+            ),
+            Segment::Line {
+                to: pt([-0.6, 0.5]),
+            },
+            Segment::Line {
+                to: pt([-0.6, -0.5]),
+            },
         ],
     }
 }
 
 fn path(points: &[Point]) -> Outline {
-    let start = points.first().copied().unwrap_or_default();
+    let start = pt(points.first().copied().unwrap_or_default());
     Outline {
         start,
         segments: points
             .iter()
             .skip(1)
-            .chain([&start])
-            .map(|p| Segment::Line { to: *p })
+            .map(|p| Segment::Line { to: pt(*p) })
+            .chain([Segment::Line { to: start }])
             .collect(),
     }
 }
@@ -457,10 +466,16 @@ fn tie(engine: &mut Engine, fixture: &support::Fixture) -> Fallible {
 
 fn ring(at: Point, r: f64) -> Outline {
     Outline {
-        start: [at[0] + r, at[1]],
+        start: pt([at[0] + r, at[1]]),
         segments: [[at[0] - r, at[1]], [at[0] + r, at[1]]]
             .into_iter()
-            .map(|to| Segment::Arc { to, bulge: 1.0 })
+            .map(|to| {
+                Segment::Arc(ArcNm {
+                    end: pt(to),
+                    centre: pt(at),
+                    direction: ArcDirection::CounterClockwise,
+                })
+            })
             .collect(),
     }
 }
@@ -469,22 +484,24 @@ fn ring(at: Point, r: f64) -> Outline {
 fn slot(at: Point, length: f64, width: f64) -> Outline {
     let (h, r) = ((length - width) / 2.0, width / 2.0);
     Outline {
-        start: [at[0] + r, at[1] - h],
+        start: pt([at[0] + r, at[1] - h]),
         segments: vec![
             Segment::Line {
-                to: [at[0] + r, at[1] + h],
+                to: pt([at[0] + r, at[1] + h]),
             },
-            Segment::Arc {
-                to: [at[0] - r, at[1] + h],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([at[0] - r, at[1] + h]),
+                centre: pt([at[0], at[1] + h]),
+                direction: ArcDirection::CounterClockwise,
+            }),
             Segment::Line {
-                to: [at[0] - r, at[1] - h],
+                to: pt([at[0] - r, at[1] - h]),
             },
-            Segment::Arc {
-                to: [at[0] + r, at[1] - h],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([at[0] + r, at[1] - h]),
+                centre: pt([at[0], at[1] - h]),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     }
 }
@@ -510,45 +527,57 @@ fn solved(case: &Case) -> Option<SolvedBoard> {
     let r = if has(Cut::Corners) { 2.0 } else { 0.0 };
     // The right side's ends, when it bows: the bow reaches the full width.
     let right = if has(Cut::Bow) { w - 2.0 } else { w };
-    let quarter = (std::f64::consts::PI / 8.0).tan();
     let mut segments = Vec::new();
-    let corner = |segments: &mut Vec<Segment>, to: Point| {
+    let corner = |segments: &mut Vec<Segment>, to: Point, centre: Point| {
         if r > 0.0 {
-            segments.push(Segment::Arc { to, bulge: quarter });
+            segments.push(Segment::Arc(ArcNm {
+                end: pt(to),
+                centre: pt(centre),
+                direction: ArcDirection::CounterClockwise,
+            }));
         }
     };
     if has(Cut::Notch) {
         for to in [[12.0, 0.0], [12.0, 1.5], [16.0, 1.5], [16.0, 0.0]] {
-            segments.push(Segment::Line { to });
+            segments.push(Segment::Line { to: pt(to) });
         }
     }
     segments.push(Segment::Line {
-        to: [right - r, 0.0],
+        to: pt([right - r, 0.0]),
     });
-    corner(&mut segments, [right, r]);
+    corner(&mut segments, [right, r], [right - r, r]);
     segments.push(match has(Cut::Bow) {
-        true => Segment::Arc {
-            to: [right, h - r],
-            bulge: 2.0 / ((h - 2.0 * r) / 2.0),
+        true => Segment::Arc(
+            ArcNm::from_bulge_mm([right, r], [right, h - r], 2.0 / ((h - 2.0 * r) / 2.0))
+                .unwrap_or(ArcNm {
+                    end: pt([right, h - r]),
+                    centre: pt([right, h / 2.0]),
+                    direction: crate::units::ArcDirection::CounterClockwise,
+                }),
+        ),
+        false => Segment::Line {
+            to: pt([right, h - r]),
         },
-        false => Segment::Line { to: [right, h - r] },
     });
-    corner(&mut segments, [right - r, h]);
+    corner(&mut segments, [right - r, h], [right - r, h - r]);
     if has(Cut::Bay) {
-        segments.push(Segment::Line { to: [22.0, h] });
-        segments.push(Segment::Arc {
-            to: [16.0, h],
-            bulge: -0.5,
-        });
+        segments.push(Segment::Line { to: pt([22.0, h]) });
+        segments.push(Segment::Arc(
+            ArcNm::from_bulge_mm([22.0, h], [16.0, h], -0.5).unwrap_or(ArcNm {
+                end: pt([16.0, h]),
+                centre: pt([19.0, h]),
+                direction: crate::units::ArcDirection::Clockwise,
+            }),
+        ));
     }
-    segments.push(Segment::Line { to: [r, h] });
-    corner(&mut segments, [0.0, h - r]);
-    segments.push(Segment::Line { to: [0.0, r] });
-    corner(&mut segments, [r, 0.0]);
-    let mut board = SolvedBoard::rectangle(BOARD);
+    segments.push(Segment::Line { to: pt([r, h]) });
+    corner(&mut segments, [0.0, h - r], [r, h - r]);
+    segments.push(Segment::Line { to: pt([0.0, r]) });
+    corner(&mut segments, [r, 0.0], [r, r]);
+    let mut board = SolvedBoard::rectangle(pt(BOARD));
     board.edges = Vec::new();
     board.outer = Outline {
-        start: [r, 0.0],
+        start: pt([r, 0.0]),
         segments,
     };
     let cutout = |id: u32, kind: CutoutKind, outline: Outline| SolvedCutout {
@@ -579,19 +608,19 @@ fn solved(case: &Case) -> Option<SolvedBoard> {
     if has(Cut::PlatedHole) {
         board.holes.push(SolvedMountingHole {
             id: BoardFeatureId(4),
-            at: [2.4, 2.4],
-            drill: 1.6,
+            at: pt([2.4, 2.4]),
+            drill_nm: nm(1.6),
             plated: true,
-            pad_diameter: Some(2.6),
+            pad_diameter_nm: Some(nm(2.6)),
         });
     }
     if has(Cut::BareHole) {
         board.holes.push(SolvedMountingHole {
             id: BoardFeatureId(5),
-            at: [2.4, h - 2.4],
-            drill: 1.7,
+            at: pt([2.4, h - 2.4]),
+            drill_nm: nm(1.7),
             plated: false,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         });
     }
     Some(board)
@@ -606,7 +635,13 @@ pub(super) fn built(case: &Case) -> Fallible<Engine> {
     )?;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(case.layers)?)),
+        Operation::Layout(LayoutCommand::EditStackup(
+            crate::layout::restack::StackupEdit {
+                stackup: Stackup::preset(case.layers)?,
+                moves: Vec::new(),
+                removed: Vec::new(),
+            },
+        )),
     )?;
     let mut parts = Vec::new();
     for (_, atom) in &case.atoms {
@@ -623,13 +658,13 @@ pub(super) fn built(case: &Case) -> Fallible<Engine> {
     let mut file = engine.to_file();
     let project = &mut file.project;
     project.name = "random".into();
-    project.board_size = BOARD;
+    project.board_size = pt(BOARD);
     if let Some(board) = solved(case) {
-        project.board_size = board.bounds().max;
+        project.board_size = pt(board.bounds().max);
         let fit = crate::layout::outline::outline_fit(project);
         project.board_shape = BoardShape::Sketch(Box::new(outline::sketch(board, fit)?));
     }
-    let mut engine = Engine::from_file(format::decode(&format::encode(&file)?)?)?;
+    let mut engine = Engine::from_file(format::roundtrip_tree(&file)?)?;
     for (k, turn, side, instance) in parts {
         apply(
             &mut engine,
@@ -684,7 +719,7 @@ pub(super) fn rule(object: CopperObject, mm: f64) -> Operation {
             b: object,
         }
         .normalized(),
-        value: RuleValue::Length(mm),
+        value: RuleValue::Length(nm(mm)),
     })
 }
 
@@ -694,8 +729,8 @@ fn class(engine: &mut Engine, net: Id, clearance: f64, fill: Option<f64>) -> Fal
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: format!("Class {net}"),
-                clearance: Some(clearance),
-                fill_clearance: fill,
+                clearance_nm: Some(nm(clearance)),
+                fill_clearance_nm: fill.map(nm),
                 ..NetClassSpec::default()
             },
         }),

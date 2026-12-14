@@ -144,8 +144,8 @@ fn cross(a: Point, b: Point) -> f64 {
 
 fn end_of(track: &Track, end: TrackEnd) -> (Point, Point) {
     match end {
-        TrackEnd::Start => (track.start, track.end),
-        TrackEnd::End => (track.end, track.start),
+        TrackEnd::Start => (track.start_mm(), track.end_mm()),
+        TrackEnd::End => (track.end_mm(), track.start_mm()),
     }
 }
 
@@ -162,13 +162,15 @@ fn grip<'a>(ctx: &Ctx<'a>, track: Id) -> std::result::Result<Grip<'a>, String> {
     if t.locked {
         return Err("The track is locked".into());
     }
-    let length = distance(t.start, t.end);
+    let t_start = t.start_mm();
+    let t_end = t.end_mm();
+    let length = distance(t_start, t_end);
     if length < MIN_SEGMENT_MM {
         return Err("The track is too short to drag".into());
     }
     let dir = [
-        (t.end[0] - t.start[0]) / length,
-        (t.end[1] - t.start[1]) / length,
+        (t_end[0] - t_start[0]) / length,
+        (t_end[1] - t_start[1]) / length,
     ];
     let graph = ctx.graph();
     let joints = graph.joints_on(k);
@@ -303,9 +305,9 @@ fn shapes<'a>(grip: &Grip<'a>, shift: Point, posture: Posture) -> [Shape<'a>; 2]
     let offset = dot(shift, grip.normal);
     [0, 1].map(|i| {
         let (p, hold) = if i == 0 {
-            (t.start, &grip.ends[0])
+            (t.start_mm(), &grip.ends[0])
         } else {
-            (t.end, &grip.ends[1])
+            (t.end_mm(), &grip.ends[1])
         };
         let on_line = add(p, shift, 1.0);
         let stretched = match hold {
@@ -361,7 +363,7 @@ fn mitre_jogs(
     posture: Posture,
 ) -> Option<()> {
     let [a, b] = grips;
-    let points = |g: &Grip<'_>| [g.track.start, g.track.end];
+    let points = |g: &Grip<'_>| [g.track.start_mm(), g.track.end_mm()];
     let offset = dot(shift, a.normal);
     for i in 0..2 {
         let pa = points(a)[i];
@@ -418,17 +420,18 @@ fn moved(grip: &Grip<'_>, shapes: [Shape<'_>; 2]) -> Option<Moved> {
         tracks: vec![t.id],
         ..Default::default()
     };
+    let t_width = t.width_mm();
     let jog = |out: &mut Moved, a: Point, b: Point| {
-        out.pieces.push(Piece::track(t.net, t.layer, a, b, t.width));
+        out.pieces.push(Piece::track(t.net, t.layer, a, b, t_width));
         out.edits.add.push(RouteRequest {
             net: t.net,
             start: a,
             end: b,
-            width: t.width,
+            width: t_width,
             layer: t.layer,
         });
     };
-    let mut ends = [t.start, t.end];
+    let mut ends = [t.start_mm(), t.end_mm()];
     for (slot, shape) in ends.iter_mut().zip(shapes) {
         *slot = match shape {
             Shape::Free(at) => at,
@@ -439,16 +442,17 @@ fn moved(grip: &Grip<'_>, shapes: [Shape<'_>; 2]) -> Option<Moved> {
                 meet,
             } => {
                 let mut replaced = n.clone();
+                let meet_nm = crate::units::PointNm::from_mm_f64_rounded(meet).unwrap_or_default();
                 match end {
-                    TrackEnd::Start => replaced.start = meet,
-                    TrackEnd::End => replaced.end = meet,
+                    TrackEnd::Start => replaced.start = meet_nm,
+                    TrackEnd::End => replaced.end = meet_nm,
                 }
                 out.pieces.push(Piece::track(
                     n.net,
                     n.layer,
-                    replaced.start,
-                    replaced.end,
-                    n.width,
+                    replaced.start_mm(),
+                    replaced.end_mm(),
+                    n.width_mm(),
                 ));
                 out.edits.replace.push(replaced);
                 out.undo.replace.push(n.clone());
@@ -470,12 +474,12 @@ fn moved(grip: &Grip<'_>, shapes: [Shape<'_>; 2]) -> Option<Moved> {
         return None;
     }
     out.pieces
-        .push(Piece::track(t.net, t.layer, ends[0], ends[1], t.width));
+        .push(Piece::track(t.net, t.layer, ends[0], ends[1], t_width));
     out.edits.replace.insert(
         0,
         Track {
-            start: ends[0],
-            end: ends[1],
+            start: crate::units::PointNm::from_mm_f64_rounded(ends[0]).unwrap_or(t.start),
+            end: crate::units::PointNm::from_mm_f64_rounded(ends[1]).unwrap_or(t.end),
             ..t.clone()
         },
     );
@@ -550,7 +554,7 @@ fn attempt(
 fn leaves_pours(ctx: &Ctx<'_>, copper: &Moved) -> bool {
     let mut was = copper.hidden.iter().filter_map(|k| ctx.base_track(*k));
     was.any(|t| {
-        let met = pours_met(ctx.project, t.net, t.layer, &[(t.start, t.end)]);
+        let met = pours_met(ctx.project, t.net, t.layer, &[(t.start_mm(), t.end_mm())]);
         let now: Vec<(Point, Point)> = copper
             .pieces
             .iter()
@@ -604,7 +608,7 @@ pub fn drag_plan(project: &Project, index: &RouteIndex, request: &TrackDragReque
         let mut plan = refused(
             request,
             String::new(),
-            add(t.start, sub(t.end, t.start), 0.5),
+            add(t.start_mm(), sub(t.end_mm(), t.start_mm()), 0.5),
             t.layer,
         );
         (plan.reached, plan.blocked) = (true, None);
@@ -618,7 +622,10 @@ pub fn drag_plan(project: &Project, index: &RouteIndex, request: &TrackDragReque
                 .iter()
                 .find(|t| t.id == request.track)
                 .map_or(([0.0, 0.0], CopperLayer::Top), |t| {
-                    (add(t.start, sub(t.end, t.start), 0.5), t.layer)
+                    (
+                        add(t.start_mm(), sub(t.end_mm(), t.start_mm()), 0.5),
+                        t.layer,
+                    )
                 });
             return refused(request, why, at, layer);
         }
@@ -669,7 +676,7 @@ pub fn drag_plan(project: &Project, index: &RouteIndex, request: &TrackDragReque
                     project.net_name(t.net),
                     pair.name
                 ),
-                add(t.start, sub(t.end, t.start), 0.5),
+                add(t.start_mm(), sub(t.end_mm(), t.start_mm()), 0.5),
                 t.layer,
             )
         }
@@ -771,7 +778,7 @@ fn plan_with(ctx: &Ctx<'_>, request: &TrackDragRequest, grips: &[Grip<'_>]) -> R
         );
     };
     let t = first.track;
-    let middle = add(t.start, sub(t.end, t.start), 0.5);
+    let middle = add(t.start_mm(), sub(t.end_mm(), t.start_mm()), 0.5);
     let (found, reached, blocker) = match attempt(ctx, grips, request, request.offset) {
         Ok(found) => (Some(found), true, None),
         Err(hit) => {
@@ -805,10 +812,9 @@ fn plan_with(ctx: &Ctx<'_>, request: &TrackDragRequest, grips: &[Grip<'_>]) -> R
     undo.move_vias.extend(pushed.undo.move_vias);
     let mut shoved_tracks = copper.tracks;
     shoved_tracks.extend(pushed.tracks);
-    let end = edits
-        .replace
-        .first()
-        .map_or(middle, |m| add(m.start, sub(m.end, m.start), 0.5));
+    let end = edits.replace.first().map_or(middle, |m| {
+        add(m.start_mm(), sub(m.end_mm(), m.start_mm()), 0.5)
+    });
     RoutePlan {
         edits,
         end,
@@ -829,14 +835,13 @@ fn plan_with(ctx: &Ctx<'_>, request: &TrackDragRequest, grips: &[Grip<'_>]) -> R
 /// How far `plan` moved the dragged segment, `track` as it was, along its
 /// normal, mm.
 pub fn dragged_by(track: &Track, plan: &RoutePlan) -> f64 {
-    let length = distance(track.start, track.end);
+    let start = track.start_mm();
+    let end = track.end_mm();
+    let length = distance(start, end);
     if length <= 0.0 {
         return 0.0;
     }
-    let normal = [
-        -(track.end[1] - track.start[1]) / length,
-        (track.end[0] - track.start[0]) / length,
-    ];
-    let middle = add(track.start, sub(track.end, track.start), 0.5);
+    let normal = [-(end[1] - start[1]) / length, (end[0] - start[0]) / length];
+    let middle = add(start, sub(end, start), 0.5);
     dot(sub(plan.end, middle), normal)
 }

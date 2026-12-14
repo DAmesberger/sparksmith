@@ -1323,8 +1323,8 @@ impl<'a> OdbBoard<'a> {
                 .iter()
                 .map(|i| (i.id, i.designator.clone()))
                 .collect(),
-            mask_expansion: rules.mask.expansion,
-            paste_reduction: rules.paste.reduction,
+            mask_expansion: rules.mask.expansion_nm.to_mm_f64(),
+            paste_reduction: rules.paste.reduction_nm.to_mm_f64(),
         }
     }
 
@@ -1374,9 +1374,9 @@ fn render_copper_layer(
                 vec![(".net_name", net_name.as_str())]
             };
             let fid = w.surface_begin(&attrs);
-            write_polygon_contour(&mut w.body, true, &region.outer);
-            for hole in &region.holes {
-                write_polygon_contour(&mut w.body, false, hole);
+            write_polygon_contour(&mut w.body, true, &region.outer_mm());
+            for hole in region.holes_mm() {
+                write_polygon_contour(&mut w.body, false, &hole);
             }
             w.surface_end();
             if !net_name.is_empty() {
@@ -1396,11 +1396,11 @@ fn render_copper_layer(
 
     // 3. Tracks
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
-        let sym = w.round_sym(track.width);
+        let sym = w.round_sym(track.width_mm());
         let net_name = board.net(Some(track.net));
         let fid = w.line(
-            track.start,
-            track.end,
+            track.start_mm(),
+            track.end_mm(),
             sym,
             &[(".net_name", net_name.as_str())],
         );
@@ -1412,10 +1412,10 @@ fn render_copper_layer(
     // 4. Vias
     let stack = project.stackup.layers();
     for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
-        let sym = w.round_sym(via.diameter);
+        let sym = w.round_sym(via.diameter_mm());
         let net_name = board.net(Some(via.net));
         let fid = w.pad(
-            via.position,
+            via.position_mm(),
             sym,
             0,
             &[(".net_name", net_name.as_str()), (".via", "")],
@@ -1471,7 +1471,7 @@ fn render_copper_layer(
         if !label.is_empty() {
             attrs.push((".pad_name", label));
         }
-        if pad.pad.kind == PadKind::Smd {
+        if matches!(pad.pad.kind, PadKind::Smd | PadKind::ExposedThermal) {
             attrs.push((".smd", ""));
         }
         let fid = emit_odb_land(&mut w, &shape, exact, &pad.pad_transform(), &attrs);
@@ -1492,19 +1492,19 @@ fn render_mask_layer(board: &OdbBoard<'_>, side: Layer) -> Result<String> {
     for via in project
         .vias
         .iter()
-        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+        .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
     {
         let sym = w.round_sym(via.mask_opening(e));
-        w.pad(via.position, sym, 0, &[]);
+        w.pad(via.position_mm(), sym, 0, &[]);
     }
     for hole in &project.board().holes {
         let size = if hole.plated {
-            hole.pad_diameter.unwrap_or(hole.drill)
+            hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
         } else {
-            hole.drill
+            hole.drill_mm()
         };
         let sym = w.round_sym(size + 2.0 * e);
-        w.pad(hole.at, sym, 0, &[]);
+        w.pad(hole.at_mm(), sym, 0, &[]);
     }
     for pad in &board.pads {
         let on = match pad.pad.kind {
@@ -1538,7 +1538,9 @@ fn render_paste_layer(board: &OdbBoard<'_>, side: Layer) -> Result<Option<String
         let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
         let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
             PasteRule::Inherit => match pad.pad.kind {
-                PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                    if pad.pad.hole.is_none() =>
+                {
                     shrink(board.paste_reduction)
                 }
                 _ => Vec::new(),

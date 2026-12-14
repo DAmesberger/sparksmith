@@ -1,6 +1,7 @@
 //! Pair geometry without a board: coupled offsets at the gap, the 45°
 //! fan-out, mitred continuation across steps and the via pair.
 use super::*;
+use crate::tests::support::{nm, pt};
 
 const P: Id = 7;
 const N: Id = 8;
@@ -73,10 +74,11 @@ fn a_continuation_mitres_the_corner_between_steps() {
         Track {
             id: net,
             net,
-            start: r.start,
-            end: r.end,
-            width: r.width,
+            start: pt(r.start),
+            end: pt(r.end),
+            width_nm: nm(r.width),
             layer: r.layer,
+            teardrop: None,
             locked: false,
         }
     });
@@ -91,9 +93,10 @@ fn a_continuation_mitres_the_corner_between_steps() {
     // their mitre points on the old offset lines.
     for t in &second.edits.replace {
         let (y, along) = if t.net == P { (10.2, -1.0) } else { (9.8, 1.0) };
-        assert!((t.end[1] - y).abs() < 1e-12);
+        let end = t.end_mm();
+        assert!((end[1] - y).abs() < 1e-12);
         assert!(
-            (t.end[0] - (20.0 + along * k * 1.0)).abs() < 1e-9,
+            (end[0] - (20.0 + along * k * 1.0)).abs() < 1e-6,
             "{t:?} {k}"
         );
     }
@@ -210,9 +213,9 @@ fn keeps_apart(step: &PairStep, laid: &[Copper]) -> bool {
     for t in &step.edits.replace {
         for old in laid
             .iter_mut()
-            .filter(|c| c.0 == t.net && distance(c.1, t.start) < 1e-9 && c.4 == Some(t.layer))
+            .filter(|c| c.0 == t.net && distance(c.1, t.start_mm()) < 1e-6 && c.4 == Some(t.layer))
         {
-            old.2 = t.end;
+            old.2 = t.end_mm();
         }
     }
     new.iter().all(|a| {
@@ -298,10 +301,11 @@ fn a_layer_change_has_room_wherever_the_route_stands() {
                     t.filter(|t| distance(t.end, at) < 1e-9).map(|t| Track {
                         id: net,
                         net,
-                        start: t.start,
-                        end: t.end,
-                        width: t.width,
+                        start: pt(t.start),
+                        end: pt(t.end),
+                        width_nm: nm(t.width),
                         layer: t.layer,
+                        teardrop: None,
                         locked: false,
                     })
                 };
@@ -423,7 +427,7 @@ fn fan_width_respects_net_class_clearance() {
         name: "WideGap".into(),
         ..Default::default()
     };
-    spec.clearance = Some(0.30);
+    spec.clearance_nm = Some(nm(0.30));
     project
         .rules
         .net_classes

@@ -369,11 +369,16 @@ fn rule_scripts_persist_with_the_revision() -> Result<()> {
         .iter()
         .find(|r| r.id == f.component)
         .ok_or_else(|| Error::NotFound("component revision".into()))?;
-    let bytes = crate::format::encode(&engine.to_file())?;
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("\"pin_rules\""));
-    assert!(text.contains("shared_pins"));
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let tree = crate::format::encode_tree(&engine.to_file())?;
+    let has_pin_rules = tree.iter().any(|(_, b)| {
+        let s = String::from_utf8_lossy(b.as_slice());
+        s.contains("\"pin_rules\"") && s.contains("shared_pins")
+    });
+    assert!(has_pin_rules);
+    let reopened = Engine::from_file(crate::format::decode_tree(
+        &tree,
+        crate::format::LoadMode::Full,
+    )?)?;
     let rules = reopened
         .project()
         .library

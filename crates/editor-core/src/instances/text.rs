@@ -4,7 +4,6 @@
 //! turn live on the instance and are applied by `layout::placed_graphics`,
 //! which 2D, the legend Gerber, the drawings and the 3D legend all read.
 use crate::diagnostics::{Error, Result};
-use crate::geometry::point_valid;
 use crate::ids::{GraphicId, Id};
 use crate::library::graphics::{DrawingLayer, Item, TextContent};
 use crate::model::{Project, TextPlacement};
@@ -12,16 +11,15 @@ use crate::model::{Project, TextPlacement};
 /// Farthest a text may move from where its footprint prints it, mm: the
 /// largest board side `layout::validate` accepts.
 pub const MAX_TEXT_OFFSET_MM: f64 = 1000.0;
+/// Same bound in nanometres.
+pub const MAX_TEXT_OFFSET_NM: i64 = 1_000_000_000;
 /// Most moved texts on one instance.
 pub const MAX_TEXT_PLACEMENTS: usize = 64;
 
-/// Whether an offset is finite and within [`MAX_TEXT_OFFSET_MM`].
+/// Whether an offset is within [`MAX_TEXT_OFFSET_MM`].
 pub fn offset_valid(placement: &TextPlacement) -> bool {
-    point_valid(placement.offset)
-        && placement
-            .offset
-            .iter()
-            .all(|v| v.abs() <= MAX_TEXT_OFFSET_MM)
+    placement.offset.x_nm.get().abs() <= MAX_TEXT_OFFSET_NM
+        && placement.offset.y_nm.get().abs() <= MAX_TEXT_OFFSET_NM
 }
 
 /// The text `graphic` names on the instance's footprint, or without one its

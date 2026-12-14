@@ -296,7 +296,14 @@ fn the_table_refuses_an_assembly_feature_and_a_doubled_feature() {
     let assembly_link = InterfaceTable {
         next_slot: 1,
         next_datum: 10,
-        datums: vec![feature(1, 0, BoardRef::FollowedFace(FollowedFaceId(1)))],
+        datums: vec![feature(
+            1,
+            0,
+            BoardRef::FollowedFace {
+                link: crate::model::AssemblyLinkId(1),
+                id: FollowedFaceId(1),
+            },
+        )],
         ..InterfaceTable::default()
     };
     let doubled = InterfaceTable {
@@ -327,12 +334,14 @@ fn frame() -> Frame {
 }
 
 fn sidecar() -> Sidecar {
+    let pt =
+        |x: f64, y: f64| crate::units::PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default();
     let square = Outline {
-        start: [-4.5, -1.75],
+        start: pt(-4.5, -1.75),
         segments: vec![
-            Segment::Line { to: [4.5, -1.75] },
-            Segment::Line { to: [4.5, 1.75] },
-            Segment::Line { to: [-4.5, 1.75] },
+            Segment::Line { to: pt(4.5, -1.75) },
+            Segment::Line { to: pt(4.5, 1.75) },
+            Segment::Line { to: pt(-4.5, 1.75) },
         ],
     };
     Sidecar {

@@ -123,7 +123,7 @@ pub(super) fn arcs(outline: &crate::library::Outline) -> bool {
     outline
         .segments
         .iter()
-        .any(|s| matches!(s, Segment::Arc { bulge, .. } if bulge.abs() > 1e-12))
+        .any(|s| matches!(s, Segment::Arc(_)))
 }
 
 /// Whether `a` outranks `b`: it claims overlapping area first.
@@ -210,7 +210,7 @@ impl<'b> Board<'b> {
             holes: board
                 .holes
                 .iter()
-                .map(|h| (h.at, h.drill, h.plated, h.pad_diameter))
+                .map(|h| (h.at_mm(), h.drill_mm(), h.plated, h.pad_diameter_mm()))
                 .collect(),
         }
     }
@@ -286,8 +286,8 @@ impl<'a> Ctx<'a> {
             side(object, class),
         );
         let own = own
-            .or(fill.settings.clearance)
-            .unwrap_or(self.rules.fill.clearance);
+            .or_else(|| fill.settings.clearance_nm.map(|v| v.to_mm_f64()))
+            .unwrap_or_else(|| self.rules.fill.clearance_nm.to_mm_f64());
         let copper = object.is_copper();
         if copper { pair.max(own) } else { pair }
     }
@@ -304,9 +304,9 @@ impl<'a> Ctx<'a> {
         let mut t = self.thermal(fill);
         if fill.settings.thermal.is_none()
             && round
-            && let Some(angle) = self.rules.fill.thermal_angle_round
+            && let Some(angle) = self.rules.fill.thermal_angle_round_mdeg
         {
-            t.angle_deg = angle;
+            t.angle_mdeg = angle;
         }
         t
     }
@@ -330,21 +330,27 @@ impl<'a> Ctx<'a> {
     /// An upper bound on how far any object can reach into a fill.
     fn reach(&self, fill: &Fill) -> f64 {
         let r = &self.project.rules;
-        let mut most = fill.settings.clearance.unwrap_or(self.rules.fill.clearance);
+        let mut most = fill.settings.clearance_nm.map_or_else(
+            || self.rules.fill.clearance_nm.to_mm_f64(),
+            |v| v.to_mm_f64(),
+        );
         for a in CopperObject::ALL {
             for b in CopperObject::ALL {
                 most = most.max(self.rules.copper.clearance.get(a, b));
             }
         }
         for c in &r.net_classes {
-            most = most.max(c.clearance.unwrap_or(0.0));
-            most = most.max(c.fill_clearance.unwrap_or(0.0));
+            most = most.max(c.clearance_nm.map_or(0.0, |v| v.to_mm_f64()));
+            most = most.max(c.fill_clearance_nm.map_or(0.0, |v| v.to_mm_f64()));
         }
         for p in &r.class_clearances {
-            most = most.max(p.mm);
+            most = most.max(p.mm());
         }
         let t = self.thermal(fill);
-        most.max(t.gap + t.spoke_width).max(self.override_reach) + 2.0 * FILL_CHORD_MM + 0.01
+        most.max(t.gap_mm() + t.spoke_width_mm())
+            .max(self.override_reach)
+            + 2.0 * FILL_CHORD_MM
+            + 0.01
     }
 
     pub(super) fn fill(&self, id: Id) -> Result<&'a Fill> {
@@ -414,20 +420,19 @@ impl<'a> Ctx<'a> {
             }
         }
         for (i, v) in p.vias.iter().enumerate() {
-            let r = v.diameter.max(v.drill) / 2.0;
-            let b = [
-                [v.position[0] - r, v.position[1] - r],
-                [v.position[0] + r, v.position[1] + r],
-            ];
+            let r = v.diameter_mm().max(v.drill_mm()) / 2.0;
+            let pos = v.position_mm();
+            let b = [[pos[0] - r, pos[1] - r], [pos[0] + r, pos[1] + r]];
             if v.on(layer, &self.layers) && near(Some(b)) {
                 out.vias.push(i);
             }
         }
         for (i, t) in p.tracks.iter().enumerate() {
-            let h = t.width / 2.0;
+            let h = t.width_mm() / 2.0;
+            let (ts, te) = (t.start_mm(), t.end_mm());
             let b = [
-                [t.start[0].min(t.end[0]) - h, t.start[1].min(t.end[1]) - h],
-                [t.start[0].max(t.end[0]) + h, t.start[1].max(t.end[1]) + h],
+                [ts[0].min(te[0]) - h, ts[1].min(te[1]) - h],
+                [ts[0].max(te[0]) + h, ts[1].max(te[1]) + h],
             ];
             if t.layer == layer && near(Some(b)) {
                 out.tracks.push(i);
@@ -645,12 +650,17 @@ impl<'a> Ctx<'a> {
             }
         }
         for h in &board.holes {
-            rings.push(geom::circle(h.at, h.drill / 2.0 + hole_gap(h.plated), tol));
+            let at = h.at_mm();
+            rings.push(geom::circle(
+                at,
+                h.drill_mm() / 2.0 + hole_gap(h.plated),
+                tol,
+            ));
             if h.plated
-                && let Some(d) = h.pad_diameter
+                && let Some(d) = h.pad_diameter_mm()
             {
                 let gap = self.clearance(fill, CopperObject::Pad, None);
-                rings.push(geom::circle(h.at, d / 2.0 + gap, tol));
+                rings.push(geom::circle(at, d / 2.0 + gap, tol));
             }
         }
         for (k, _) in rel.keepouts.iter().filter_map(|i| self.keepouts.get(*i)) {
@@ -697,12 +707,13 @@ impl<'a> Ctx<'a> {
                     }
                     PadConnection::Solid => {}
                     PadConnection::Thermal => {
-                        if let Some(shape) = pad.pad.shape.grown(thermal.gap + tol, tol)
+                        if let Some(shape) = pad.pad.shape.grown(thermal.gap_mm() + tol, tol)
                             && let Some(ring) = geom::ccw(shape.transformed(&frame).flatten(tol))
                         {
                             let reach = pad.pad.shape.extent();
-                            let length =
-                                reach[0].hypot(reach[1]) + thermal.gap + thermal.spoke_width;
+                            let length = reach[0].hypot(reach[1])
+                                + thermal.gap_mm()
+                                + thermal.spoke_width_mm();
                             let spokes = spokes(
                                 frame.apply([0.0, 0.0]),
                                 frame.rotation_deg,
@@ -745,27 +756,30 @@ impl<'a> Ctx<'a> {
             } else {
                 PadConnection::None
             };
+            let vpos = v.position_mm();
+            let vdia = v.diameter_mm();
+            let vdrill = v.drill_mm();
             match connection {
                 PadConnection::None => {
                     let gap = self.clearance(fill, CopperObject::Via, self.class(Some(v.net)));
-                    let r = (v.diameter / 2.0 + gap).max(v.drill / 2.0 + via_hole_gap);
-                    rings.push(geom::circle(v.position, r, tol));
+                    let r = (vdia / 2.0 + gap).max(vdrill / 2.0 + via_hole_gap);
+                    rings.push(geom::circle(vpos, r, tol));
                 }
                 PadConnection::Solid => {
-                    rings.push(geom::circle(v.position, v.drill / 2.0, tol));
+                    rings.push(geom::circle(vpos, vdrill / 2.0, tol));
                 }
                 PadConnection::Thermal => {
-                    let ring = geom::circle(v.position, v.diameter / 2.0 + thermal.gap, tol);
-                    let length = v.diameter / 2.0 + thermal.gap + thermal.spoke_width;
-                    let spokes = spokes(v.position, 0.0, false, length, &thermal);
+                    let ring = geom::circle(vpos, vdia / 2.0 + thermal.gap_mm(), tol);
+                    let length = vdia / 2.0 + thermal.gap_mm() + thermal.spoke_width_mm();
+                    let spokes = spokes(vpos, 0.0, false, length, &thermal);
                     regions.extend(relief(&ring, &spokes));
                     reliefs.push(Relief {
                         object: ObjectRef::Via { id: v.id },
-                        pad: Some(geom::circle(v.position, v.diameter / 2.0, tol)),
+                        pad: Some(geom::circle(vpos, vdia / 2.0, tol)),
                         ring,
                         spokes,
                     });
-                    rings.push(geom::circle(v.position, v.drill / 2.0, tol));
+                    rings.push(geom::circle(vpos, vdrill / 2.0, tol));
                 }
             }
         }
@@ -785,7 +799,12 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let gap = self.clearance(fill, CopperObject::Track, self.class(Some(t.net)));
-            rings.push(geom::stadium(t.start, t.end, t.width / 2.0 + gap, tol));
+            rings.push(geom::stadium(
+                t.start_mm(),
+                t.end_mm(),
+                t.width_mm() / 2.0 + gap,
+                tol,
+            ));
         }
         for h in self.higher(fill) {
             let other = cut.get(&h).ok_or_else(|| {
@@ -798,8 +817,8 @@ impl<'a> Ctx<'a> {
             let theirs: Vec<Region> = other
                 .iter()
                 .map(|r| {
-                    let mut region = vec![r.outer.clone()];
-                    region.extend(r.holes.iter().cloned());
+                    let mut region = vec![r.outer_mm()];
+                    region.extend(r.holes_mm());
                     region
                 })
                 .collect();
@@ -809,7 +828,10 @@ impl<'a> Ctx<'a> {
         let raw = geom::difference(&area, &regions);
 
         // 3. Minimum width.
-        let width = fill.settings.width_min.unwrap_or(self.rules.fill.width_min);
+        let width = fill.settings.width_min_nm.map_or_else(
+            || self.rules.fill.width_min_nm.to_mm_f64(),
+            |v| v.to_mm_f64(),
+        );
         let half = width / 2.0 - 1e-4;
         let mut copper = if half > 0.0 {
             let eroded = geom::offset(&raw, -half, tol);
@@ -832,22 +854,22 @@ impl<'a> Ctx<'a> {
 
         // 5. What is small; what joins nothing is settled with the other
         // fills of the net (`super::groups`).
-        let area_min = match fill.settings.islands {
-            IslandRemoval::Never => 0.0,
-            IslandRemoval::Unconnected => self.rules.fill.island_area_min,
-            IslandRemoval::BelowArea(a) => a.max(self.rules.fill.island_area_min),
+        let area_min_um2 = match fill.settings.islands {
+            IslandRemoval::Never => 0,
+            IslandRemoval::Unconnected => self.rules.fill.island_area_min_um2,
+            IslandRemoval::BelowArea(a) => a.max(self.rules.fill.island_area_min_um2),
         };
+        let area_min = area_min_um2 as f64 / 1_000_000.0;
         let (mut islands, mut small) = (Vec::new(), Vec::new());
-        for mut region in copper {
+        for region in copper {
             if region.is_empty() {
                 continue;
             }
-            small.push(area_min > 0.0 && geom::region_area(&region) < area_min);
-            let outer = region.remove(0);
-            islands.push(FilledRegion {
-                outer,
-                holes: region,
-            });
+            let is_small = area_min > 0.0 && geom::region_area(&region) < area_min;
+            if let Some(filled) = super::region_to_filled(region) {
+                small.push(is_small);
+                islands.push(filled);
+            }
         }
         Ok(Raw {
             islands,
@@ -882,7 +904,7 @@ fn spoke_angles(rotation_deg: f64, mirror: bool, t: &ThermalRelief) -> Vec<f64> 
     let n = t.spoke_count.clamp(1, 8);
     let sign = if mirror { -1.0 } else { 1.0 };
     (0..n)
-        .map(|k| rotation_deg + sign * (t.angle_deg + 360.0 * f64::from(k) / f64::from(n)))
+        .map(|k| rotation_deg + sign * (t.angle_deg() + 360.0 * f64::from(k) / f64::from(n)))
         .collect()
 }
 
@@ -919,8 +941,8 @@ fn spokes(
             Some(Spoke {
                 from: center,
                 to,
-                width: t.spoke_width,
-                bar: geom::bar(center, to, t.spoke_width)?,
+                width: t.spoke_width_mm(),
+                bar: geom::bar(center, to, t.spoke_width_mm())?,
             })
         })
         .collect()
@@ -1201,9 +1223,10 @@ fn hatch(copper: &[Region], h: &Hatch, tol: f64) -> Result<Vec<Region>> {
     let Some([min, max]) = geom::bounds(copper.iter().flatten()) else {
         return Ok(Vec::new());
     };
-    let pitch = h.width + h.gap;
+    let h_width = h.width_mm();
+    let pitch = h_width + h.gap_mm();
     let center = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
-    let (s, c) = h.angle_deg.to_radians().sin_cos();
+    let (s, c) = h.angle_deg().to_radians().sin_cos();
     let (w, ht) = (max[0] - min[0], max[1] - min[1]);
     let u_half = (w * c.abs() + ht * s.abs()) / 2.0 + pitch;
     let v_half = (w * s.abs() + ht * c.abs()) / 2.0 + pitch;
@@ -1237,12 +1260,12 @@ fn hatch(copper: &[Region], h: &Hatch, tol: f64) -> Result<Vec<Region>> {
             bars.extend(geom::bar(
                 [mid[0] - along[0] * span, mid[1] - along[1] * span],
                 [mid[0] + along[0] * span, mid[1] + along[1] * span],
-                h.width,
+                h_width,
             ));
         }
         parts.extend(geom::intersect_rings(copper, &bars));
     }
-    let inner = geom::offset(copper, -h.width, tol);
+    let inner = geom::offset(copper, -h_width, tol);
     let border = geom::difference(copper, &inner);
     parts.extend(border);
     Ok(geom::union_regions(&parts))

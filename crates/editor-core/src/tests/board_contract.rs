@@ -8,6 +8,7 @@ use crate::model::fill::FillSpec;
 use crate::rules::{
     CopperObject, DesignRules, NetClassSpec, RuleKey, RuleValue, RulesCommand, fixtures,
 };
+use crate::tests::support::{nm, pt};
 use crate::{CopperLayer, Engine, Operation, Outcome, Query, QueryResult, format, layout, library};
 
 type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -43,17 +44,20 @@ fn the_prototype_fixture_holds_the_former_hardcoded_limits() -> Fallible<()> {
     ] {
         assert_eq!(c.get(a, b), 0.25);
     }
-    assert_eq!(r.holes.via_annular_ring_min, 0.1);
-    assert_eq!(r.holes.via_drill_default, 0.3);
-    assert_eq!(r.holes.via_diameter_default, 0.6);
-    assert_eq!(r.mask.expansion, library::MASK_EXPANSION_NM.to_mm_f64());
-    assert_eq!(r.mask.web_min, library::MIN_MASK_WEB_MM);
-    assert_eq!(r.silkscreen.line_width_min, library::MIN_SILK_WIDTH_MM);
+    assert_eq!(r.holes.via_annular_ring_min_nm, nm(0.1));
+    assert_eq!(r.holes.via_drill_default_nm, nm(0.3));
+    assert_eq!(r.holes.via_diameter_default_nm, nm(0.6));
+    assert_eq!(r.mask.expansion_nm, library::MASK_EXPANSION_NM);
+    assert_eq!(r.mask.web_min_nm.to_mm_f64(), library::MIN_MASK_WEB_MM);
     assert_eq!(
-        r.silkscreen.text_height_min,
+        r.silkscreen.line_width_min_nm.to_mm_f64(),
+        library::MIN_SILK_WIDTH_MM
+    );
+    assert_eq!(
+        r.silkscreen.text_height_min_nm.to_mm_f64(),
         library::MIN_SILK_TEXT_HEIGHT_MM
     );
-    assert_eq!(r.land.exposed_pad_clearance, 0.2);
+    assert_eq!(r.land.exposed_pad_clearance_nm, nm(0.2));
     // The library's interim land-estimator values are the same set.
     assert_eq!(DesignRules::default(), r);
     Ok(())
@@ -84,12 +88,18 @@ fn existing_documents_do_not_mention_the_board_fields() -> Fallible<()> {
 
 fn square(size: f64) -> Outline {
     Outline {
-        start: [1.0, 1.0],
+        start: pt([1.0, 1.0]),
         segments: vec![
-            Segment::Line { to: [size, 1.0] },
-            Segment::Line { to: [size, size] },
-            Segment::Line { to: [1.0, size] },
-            Segment::Line { to: [1.0, 1.0] },
+            Segment::Line {
+                to: pt([size, 1.0]),
+            },
+            Segment::Line {
+                to: pt([size, size]),
+            },
+            Segment::Line {
+                to: pt([1.0, size]),
+            },
+            Segment::Line { to: pt([1.0, 1.0]) },
         ],
     }
 }
@@ -104,7 +114,7 @@ fn board_operations_are_atomic_undoable_and_persist() -> Fallible<()> {
         rev,
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::TrackWidthMin,
-            value: RuleValue::Length(-1.0),
+            value: RuleValue::Length(nm(-1.0)),
         }),
     );
     assert!(bad.is_err());
@@ -120,7 +130,7 @@ fn board_operations_are_atomic_undoable_and_persist() -> Fallible<()> {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.5),
+                track_width_nm: Some(nm(0.5)),
                 ..Default::default()
             },
         }),
@@ -207,7 +217,7 @@ fn board_operations_are_atomic_undoable_and_persist() -> Fallible<()> {
     assert!(!impact.changes.is_empty());
 
     // Everything but the derived fill copper, which a file does not hold.
-    let reopened = format::decode(&format::encode(&engine.to_file())?)?;
+    let reopened = format::roundtrip_tree(&engine.to_file())?;
     assert_eq!(reopened, format::as_saved(engine.to_file()));
     // Profile, class, assignment, fill and the refill.
     for _ in 0..5 {

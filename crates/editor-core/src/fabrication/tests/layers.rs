@@ -92,7 +92,7 @@ fn layered(loose: Option<(CopperObject, f64)>) -> Fallible<Project> {
         p.rules.overrides.retain(|o| o.key != key);
         p.rules.overrides.push(RuleOverride {
             key,
-            value: RuleValue::Length(mm),
+            value: RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(mm)?),
         });
     }
     p.fills.clear();
@@ -432,7 +432,7 @@ fn lettered() -> Fallible<Project> {
         }),
     });
     if let Some(second) = p.placements.get_mut(1) {
-        second.rotation_deg = 0.0;
+        second.rotation_mdeg = crate::units::Angle::ZERO;
     }
     super::proof::refill(&mut p)?;
     Ok(p)
@@ -943,8 +943,8 @@ fn job_faults(project: &Project, files: &Files) -> Fallible<Vec<String>> {
     let thickness: f64 = stack
         .copper
         .iter()
-        .map(|c| c.thickness_um / 1000.0)
-        .chain(stack.dielectrics.iter().map(|d| d.thickness_mm))
+        .map(|c| c.thickness_mm())
+        .chain(stack.dielectrics.iter().map(|d| d.thickness_mm()))
         .sum();
     let specs = &job["GeneralSpecs"];
     for (what, stated, design) in [
@@ -964,11 +964,7 @@ fn job_faults(project: &Project, files: &Files) -> Fallible<Vec<String>> {
         .filter(|m| m["Type"] == "Copper")
         .filter_map(|m| m["Thickness"].as_f64())
         .collect();
-    let design: Vec<f64> = stack
-        .copper
-        .iter()
-        .map(|c| c.thickness_um / 1000.0)
-        .collect();
+    let design: Vec<f64> = stack.copper.iter().map(|c| c.thickness_mm()).collect();
     if foils.len() != design.len() || foils.iter().zip(&design).any(|(a, b)| (a - b).abs() > 2e-6) {
         out.push(format!("board: foils {foils:?}, {design:?} in the design"));
     }

@@ -53,7 +53,7 @@ pub(super) fn publish(engine: &mut Engine, tier: Tier) -> Fallible<Sidecar> {
 
 pub(super) fn first_placed(engine: &Engine) -> Fallible<(Id, [f64; 2], f64, crate::Layer)> {
     let p = engine.project().placements.first().ok_or("placement")?;
-    Ok((p.instance, p.position, p.rotation_deg, p.layer))
+    Ok((p.instance, p.position_mm(), p.rotation_deg(), p.layer))
 }
 
 pub(super) fn move_by(engine: &mut Engine, instance: Id, by: [f64; 2]) -> Fallible {
@@ -62,14 +62,18 @@ pub(super) fn move_by(engine: &mut Engine, instance: Id, by: [f64; 2]) -> Fallib
         .placement_of(instance)
         .ok_or("placement")?
         .clone();
+    let pos = p.position_mm();
     let revision = engine.revision();
     engine.apply(
         revision,
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: [p.position[0] + by[0], p.position[1] + by[1]],
-            rotation_deg: p.rotation_deg,
-            layer: p.layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance,
+                position: [pos[0] + by[0], pos[1] + by[1]],
+                rotation_deg: p.rotation_deg(),
+                layer: p.layer,
+            }],
+            copper: None,
         }),
     )?;
     Ok(())

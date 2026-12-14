@@ -8,6 +8,7 @@
 //! makes through drills that stay open.
 use super::{MAX_PROFILE_NOTES, MAX_PROFILE_TEXT};
 use crate::diagnostics::{Error, Result};
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -162,7 +163,7 @@ pub struct Charge {
 }
 
 /// When a charge falls: every condition given must hold of one via.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChargeWhen {
     /// On boards of these copper layer counts (empty: of any).
@@ -171,34 +172,46 @@ pub struct ChargeWhen {
     /// A via with this fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<ViaFill>,
-    /// A via whose hole is under this, mm.
+    /// A via whose hole is under this, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drill_below_mm: Option<f64>,
-    /// A via whose pad is under this, mm.
+    pub drill_below_nm: Option<Nm>,
+    /// A via whose pad is under this, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diameter_below_mm: Option<f64>,
-    /// A via whose pad is at most this, mm.
+    pub diameter_below_nm: Option<Nm>,
+    /// A via whose pad is at most this, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diameter_at_most_mm: Option<f64>,
+    pub diameter_at_most_nm: Option<Nm>,
 }
 
 impl ChargeWhen {
-    /// Whether a via of `drill` and `diameter` mm with `fill` on a board of
+    /// Whether a via of `drill_nm` and `diameter_nm` with `fill` on a board of
     /// `layers` copper layers meets every condition given.
-    pub fn holds(&self, layers: usize, fill: ViaFill, drill: f64, diameter: f64) -> bool {
-        // A size the fabricator names is met by the same size entered.
-        const SAME: f64 = 1e-9;
+    pub fn holds_nm(&self, layers: usize, fill: ViaFill, drill_nm: Nm, diameter_nm: Nm) -> bool {
         (self.copper_layers.is_empty()
             || self
                 .copper_layers
                 .iter()
                 .any(|n| usize::try_from(*n).is_ok_and(|n| n == layers)))
             && self.fill.is_none_or(|f| f == fill)
-            && self.drill_below_mm.is_none_or(|mm| drill < mm - SAME)
-            && self.diameter_below_mm.is_none_or(|mm| diameter < mm - SAME)
+            && self.drill_below_nm.is_none_or(|limit| drill_nm < limit)
             && self
-                .diameter_at_most_mm
-                .is_none_or(|mm| diameter <= mm + SAME)
+                .diameter_below_nm
+                .is_none_or(|limit| diameter_nm < limit)
+            && self
+                .diameter_at_most_nm
+                .is_none_or(|limit| diameter_nm <= limit)
+    }
+
+    /// Whether a via of `drill` and `diameter` mm with `fill` on a board of
+    /// `layers` copper layers meets every condition given.
+    pub fn holds(&self, layers: usize, fill: ViaFill, drill: f64, diameter: f64) -> bool {
+        let (Ok(drill_nm), Ok(diameter_nm)) = (
+            Nm::from_mm_f64_rounded(drill),
+            Nm::from_mm_f64_rounded(diameter),
+        ) else {
+            return false;
+        };
+        self.holds_nm(layers, fill, drill_nm, diameter_nm)
     }
 }
 
@@ -263,12 +276,12 @@ pub fn check(rules: &[DrillRule], charges: &[Charge]) -> Result<()> {
             }
         }
     }
-    let size = |mm: Option<f64>| mm.is_none_or(|mm| mm.is_finite() && mm > 0.0);
+    let size = |nm: Option<Nm>| nm.is_none_or(|nm| nm > Nm::ZERO);
     for c in charges {
         if c.when == ChargeWhen::default()
-            || !size(c.when.drill_below_mm)
-            || !size(c.when.diameter_below_mm)
-            || !size(c.when.diameter_at_most_mm)
+            || !size(c.when.drill_below_nm)
+            || !size(c.when.diameter_below_nm)
+            || !size(c.when.diameter_at_most_nm)
             || c.when.copper_layers.len() > MAX_ENTRIES
         {
             return bad("a charge needs a condition; sizes are above 0 mm");

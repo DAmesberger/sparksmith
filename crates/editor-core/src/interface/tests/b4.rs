@@ -14,19 +14,20 @@ use crate::interface::findings::{ASSEMBLY_REFERENCE_INEXACT, ASSEMBLY_REFERENCE_
 use crate::interface::list;
 use crate::issues::Severity;
 use crate::library::footprint_source::{SketchCurveId, SketchRef};
-use crate::model::assembly_link::{Consumer, FollowedFace};
+use crate::model::assembly_link::{AssemblyLinkId, Consumer, FollowedFace};
 use crate::model::dimension::{
     BodyName, FaceName, FeatureGeometry, FollowedFaceId, ReferenceStatus,
 };
 use crate::model::interface::Tier;
-use crate::units::Nm;
-use crate::{Engine, Operation};
+use crate::units::{Nm, PointNm};
+use crate::{Engine, Operation, Outcome};
 
 const HASH: ContentHash = ContentHash([7; 32]);
 
 /// What a host reads of a linked design whose ‘USB opening’ uses `consumer`.
 fn read(consumers: Vec<Consumer>) -> AssemblyRead {
     AssemblyRead {
+        label: String::new(),
         assembly_hint: "assembly.solidcraft".into(),
         design_hint: "board.solidcraft".into(),
         component: "Board".into(),
@@ -48,8 +49,8 @@ fn apply(engine: &mut Engine, command: AssemblyCommand) -> Fallible {
 }
 
 /// The demo, published, with an assembly linked whose ‘USB opening’ uses
-/// the first placement's opening. Returns the engine and that instance.
-fn linked() -> Fallible<(Engine, u64)> {
+/// the first placement's opening. Returns the engine, that instance and the link id.
+fn linked() -> Fallible<(Engine, u64, AssemblyLinkId)> {
     let mut engine = with_openings()?;
     let published = publish(&mut engine, Tier::Interface)?;
     let (instance, ..) = first_placed(&engine)?;
@@ -67,13 +68,17 @@ fn linked() -> Fallible<(Engine, u64)> {
         token,
         name: datum.name.clone(),
     };
-    apply(
-        &mut engine,
-        AssemblyCommand::RecordLink {
+    let revision = engine.revision();
+    let link = match engine.apply(
+        revision,
+        Operation::Assembly(AssemblyCommand::RecordLink {
             read: read(vec![consumer]),
-        },
-    )?;
-    Ok((engine, instance))
+        }),
+    )? {
+        Outcome::AssemblyLinkAdded { link } => link,
+        other => return Err(format!("expected AssemblyLinkAdded, got {other:?}").into()),
+    };
+    Ok((engine, instance, link))
 }
 
 fn codes(engine: &Engine) -> Vec<String> {
@@ -90,7 +95,7 @@ fn codes(engine: &Engine) -> Vec<String> {
 /// undo takes it away.
 #[test]
 fn b4_deleting_the_part_breaks_the_linked_design_reference() -> Fallible {
-    let (mut engine, instance) = linked()?;
+    let (mut engine, instance, _) = linked()?;
     assert!(codes(&engine).is_empty());
     let status = assembly_link::status(engine.project(), FileCheck::Found(HASH));
     assert_eq!(status.state, LinkState::InSync);
@@ -174,11 +179,11 @@ fn b4_deleting_the_part_breaks_the_linked_design_reference() -> Fallible {
 /// broken too, even while it is live again on the board.
 #[test]
 fn b4_a_datum_missing_from_the_publish_is_broken() -> Fallible {
-    let (engine, _) = linked()?;
+    let (engine, _, _) = linked()?;
     let mut project = engine.project().clone();
     let consumer = project
-        .assembly_link
-        .as_ref()
+        .assembly_links
+        .first()
         .and_then(|l| l.consumers.first().cloned())
         .ok_or("a consumer")?;
     let record = project.interface.published.as_mut().ok_or("published")?;
@@ -193,9 +198,9 @@ fn b4_a_datum_missing_from_the_publish_is_broken() -> Fallible {
 /// warnings; the lost one blocks publishing to the linked design.
 #[test]
 fn b4_lost_and_inexact_references_are_reported() -> Fallible {
-    let (engine, _) = linked()?;
+    let (engine, _, _) = linked()?;
     let mut project = engine.project().clone();
-    let link = project.assembly_link.as_deref_mut().ok_or("linked")?;
+    let link = project.assembly_links.first_mut().ok_or("linked")?;
     let reference = |id: u32, status: ReferenceStatus, note: &str| -> Fallible<FollowedFace> {
         Ok(FollowedFace {
             id: FollowedFaceId(id),
@@ -204,8 +209,8 @@ fn b4_lost_and_inexact_references_are_reported() -> Fallible {
             pick: [Nm::ZERO, Nm::new(70_000_000)?, Nm::new(1_000_000)?],
             name: format!("Far wall · face {id}"),
             geometry: FeatureGeometry::Line {
-                a: [0.0, 70.0],
-                b: [40.0, 70.0],
+                a: PointNm::from_mm_f64_rounded([0.0, 70.0])?,
+                b: PointNm::from_mm_f64_rounded([40.0, 70.0])?,
             },
             status,
             note: note.into(),
@@ -253,40 +258,35 @@ fn b4_lost_and_inexact_references_are_reported() -> Fallible {
     Ok(())
 }
 
-/// A second link is refused (relink instead), a new link carries no
-/// references, and with no link every assembly command but a link is
-/// refused, changing nothing.
+/// A new link carries no references, and with no matching link every assembly
+/// command targeting it is refused, changing nothing.
 #[test]
 fn b4_refused_link_commands_change_nothing() -> Fallible {
-    let (mut engine, _) = linked()?;
-    let revision = engine.revision();
-    let again = engine.apply(
-        revision,
-        Operation::Assembly(AssemblyCommand::RecordLink {
-            read: read(Vec::new()),
-        }),
-    );
-    assert!(again.is_err());
-    assert_eq!(engine.revision(), revision);
-    apply(&mut engine, AssemblyCommand::Unlink)?;
-    assert!(engine.project().assembly_link.is_none());
+    let (mut engine, _, link) = linked()?;
+    apply(&mut engine, AssemblyCommand::Unlink { link })?;
+    assert!(engine.project().assembly_links.is_empty());
     let revision = engine.revision();
     for command in [
-        AssemblyCommand::Unlink,
+        AssemblyCommand::Unlink { link },
         AssemblyCommand::RecordUpdate {
+            link,
             read: read(Vec::new()),
             resolve: Vec::new(),
         },
         AssemblyCommand::RemoveReference {
+            link,
             id: FollowedFaceId(1),
         },
         AssemblyCommand::RecordReference {
+            link,
             reference: NewReference {
                 body: BodyName("Wall".into()),
                 face: FaceName("F1:start".into()),
                 pick: [0.0; 3],
                 name: "Wall".into(),
-                geometry: FeatureGeometry::Point { at: [1.0, 1.0] },
+                geometry: FeatureGeometry::Point {
+                    at: PointNm::from_mm_f64_rounded([1.0, 1.0])?,
+                },
                 built_on: Vec::new(),
             },
         },
@@ -322,7 +322,7 @@ fn b4_refused_link_commands_change_nothing() -> Fallible {
     );
     // Undo brings the link back.
     engine.undo()?;
-    assert!(engine.project().assembly_link.is_some());
+    assert!(!engine.project().assembly_links.is_empty());
     Ok(())
 }
 
@@ -330,16 +330,16 @@ fn b4_refused_link_commands_change_nothing() -> Fallible {
 /// stored link that breaks its bounds is refused on open.
 #[test]
 fn b4_the_link_survives_save_and_reopen() -> Fallible {
-    let (engine, _) = linked()?;
+    let (engine, _, _) = linked()?;
     let text = serde_json::to_string(&engine.to_file())?;
     let file: crate::format::EditorFile = serde_json::from_str(&text)?;
     let reopened = Engine::from_file(file)?;
     assert_eq!(
-        reopened.project().assembly_link,
-        engine.project().assembly_link
+        reopened.project().assembly_links,
+        engine.project().assembly_links
     );
     let mut bad = engine.to_file();
-    if let Some(link) = bad.project.assembly_link.as_deref_mut() {
+    if let Some(link) = bad.project.assembly_links.first_mut() {
         link.component = "\u{7}".into();
     }
     assert!(Engine::from_file(bad).is_err());
@@ -363,15 +363,15 @@ fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
     use crate::library::footprint_source::DimKind;
     use crate::model::dimension::{BoardRef, FeatureRef, PartDimension, PartRelation};
 
-    let (mut engine, instance) = linked()?;
+    let (mut engine, instance, link_id) = linked()?;
     let sketch_ref = SketchRef::Curve(SketchCurveId("l99".into()));
     let trace = FeatureGeometry::Line {
-        a: [21.0, 0.0],
-        b: [21.0, 10.0],
+        a: PointNm::from_mm_f64_rounded([21.0, 0.0])?,
+        b: PointNm::from_mm_f64_rounded([21.0, 10.0])?,
     };
     let mut file = engine.to_file();
     {
-        let link = file.project.assembly_link.as_deref_mut().ok_or("linked")?;
+        let link = file.project.assembly_links.first_mut().ok_or("linked")?;
         link.references.push(FollowedFace {
             id: FollowedFaceId(1),
             body: BodyName("Opening guide".into()),
@@ -394,7 +394,10 @@ fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
                     placement: instance,
                     name: Some(DatumName("opening".into())),
                 }),
-                BoardRef::FollowedFace(FollowedFaceId(1)),
+                BoardRef::FollowedFace {
+                    link: link_id,
+                    id: FollowedFaceId(1),
+                },
             ],
             value: Some(crate::library::footprint_source::DimValue::Fixed(1.0)),
             reference: false,
@@ -402,7 +405,10 @@ fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
     }
     engine = Engine::from_file(file)?;
     let before = engine.project().clone();
-    let followed = BoardRef::FollowedFace(FollowedFaceId(1));
+    let followed = BoardRef::FollowedFace {
+        link: link_id,
+        id: FollowedFaceId(1),
+    };
 
     // Resolved followed face resolves cleanly in status and view geometry.
     assert_eq!(
@@ -419,7 +425,7 @@ fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
     // is reported as a warning and `dimensions::checks` emits no duplicate
     // fabrication-blocking `board.reference_lost`.
     let mut lost_project = engine.project().clone();
-    if let Some(link) = lost_project.assembly_link.as_deref_mut() {
+    if let Some(link) = lost_project.assembly_links.first_mut() {
         link.references[0].status = ReferenceStatus::Lost;
         link.references[0].note = "face removed".into();
     }
@@ -437,15 +443,15 @@ fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
             .any(|f| f.code == ASSEMBLY_REFERENCE_LOST)
     );
 
-    // `assembly.unlink` freezes `BoardRef::FollowedFace(1)` to `BoardRef::Board(sketch_ref)`
+    // `assembly.unlink` freezes `BoardRef::FollowedFace` to `BoardRef::Board(sketch_ref)`
     // while keeping the part's placement untouched and raising no lost-reference finding.
     let pos_before = engine
         .project()
         .placement_of(instance)
         .ok_or("placed")?
         .position;
-    apply(&mut engine, AssemblyCommand::Unlink)?;
-    assert!(engine.project().assembly_link.is_none());
+    apply(&mut engine, AssemblyCommand::Unlink { link: link_id })?;
+    assert!(engine.project().assembly_links.is_empty());
     assert_eq!(
         engine
             .project()

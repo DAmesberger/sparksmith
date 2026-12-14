@@ -155,7 +155,7 @@ fn track_clearance(project: &Project) -> f64 {
     })
     .get(&project.rules.effective())
     {
-        RuleValue::Length(mm) => mm,
+        RuleValue::Length(nm) => nm.to_mm_f64(),
         _ => 0.0,
     }
 }
@@ -243,27 +243,26 @@ fn polyline_length(points: &[Point]) -> f64 {
 /// Board coordinates of a local meander along `track`, its first and last
 /// legs drawn out to the track's ends.
 fn placed(track: &Track, local: &[Point]) -> Vec<Point> {
-    let length = crate::geometry::distance(track.start, track.end).max(1e-12);
-    let u = [
-        (track.end[0] - track.start[0]) / length,
-        (track.end[1] - track.start[1]) / length,
-    ];
+    let start = track.start_mm();
+    let end = track.end_mm();
+    let length = crate::geometry::distance(start, end).max(1e-12);
+    let u = [(end[0] - start[0]) / length, (end[1] - start[1]) / length];
     let n = [-u[1], u[0]];
     let mut out: Vec<Point> = local
         .iter()
         .map(|p| {
             [
-                track.start[0] + u[0] * p[0] + n[0] * p[1],
-                track.start[1] + u[1] * p[0] + n[1] * p[1],
+                start[0] + u[0] * p[0] + n[0] * p[1],
+                start[1] + u[1] * p[0] + n[1] * p[1],
             ]
         })
         .collect();
     // The ends are exactly the track's, so the joints there stay joined.
     if let Some(first) = out.first_mut() {
-        *first = track.start;
+        *first = start;
     }
     if let Some(last) = out.last_mut() {
-        *last = track.end;
+        *last = end;
     }
     out
 }
@@ -409,7 +408,7 @@ pub fn plan(
 ) -> Result<MeanderPlan> {
     let track = tuned_track(project, request.track)?;
     let want = wanted(project, graph, track, request.amount)?;
-    let width = track.width;
+    let width = track.width_mm();
     let s_min = min_spacing(project, width);
     let s = request
         .spacing
@@ -426,7 +425,7 @@ pub fn plan(
             "Meander amplitude must be 0.05–50 mm".into(),
         ));
     }
-    let length = crate::geometry::distance(track.start, track.end);
+    let length = crate::geometry::distance(track.start_mm(), track.end_mm());
     let index = project
         .tracks
         .iter()
@@ -547,8 +546,9 @@ fn check(
         })
         .filter(|r| r.ring.len() >= 3)
         .collect();
+    let width = track.width_mm();
     for w in points.windows(2) {
-        let seg = super::CopperRing::of_stadium(w[0], w[1], track.width);
+        let seg = super::CopperRing::of_stadium(w[0], w[1], width);
         if !matches!(
             edges.verdict(&seg, 0.0),
             super::board_edge::EdgeVerdict::Clear
@@ -562,9 +562,7 @@ fn check(
                 }
             }
         }
-        if let Some(text) =
-            obstacles.conflict(rules, track.net, track.layer, w[0], w[1], track.width)
-        {
+        if let Some(text) = obstacles.conflict(rules, track.net, track.layer, w[0], w[1], width) {
             return Err(Error::Conflict(text));
         }
     }
@@ -581,17 +579,18 @@ fn edits(track: &Track, points: &[Point]) -> RouteEditSet {
     let mut set = RouteEditSet::default();
     if let Some((start, end)) = segments.next() {
         set.replace.push(Track {
-            start,
-            end,
+            start: crate::units::PointNm::from_mm_f64_rounded(start).unwrap_or(track.start),
+            end: crate::units::PointNm::from_mm_f64_rounded(end).unwrap_or(track.end),
             ..track.clone()
         });
     }
+    let width = track.width_mm();
     set.add = segments
         .map(|(start, end)| RouteRequest {
             net: track.net,
             start,
             end,
-            width: track.width,
+            width,
             layer: track.layer,
         })
         .collect();
@@ -718,10 +717,12 @@ fn clip_span_to_region(track: &Track, from: f64, to: f64, region: &[Point]) -> O
     if region.len() < 3 || to <= from + MIN_SEGMENT_MM {
         return None;
     }
-    let total_len = crate::geometry::distance(track.start, track.end).max(1e-12);
-    let ux = (track.end[0] - track.start[0]) / total_len;
-    let uy = (track.end[1] - track.start[1]) / total_len;
-    let point_at = |u: f64| [track.start[0] + ux * u, track.start[1] + uy * u];
+    let t_start = track.start_mm();
+    let t_end = track.end_mm();
+    let total_len = crate::geometry::distance(t_start, t_end).max(1e-12);
+    let ux = (t_end[0] - t_start[0]) / total_len;
+    let uy = (t_end[1] - t_start[1]) / total_len;
+    let point_at = |u: f64| [t_start[0] + ux * u, t_start[1] + uy * u];
 
     let steps = (((to - from) / 0.1).ceil() as usize).clamp(16, 400);
     let mut best: Option<(f64, f64)> = None;
@@ -757,14 +758,16 @@ fn meander_stays_inside_region(track: &Track, points: &[Point], region: &[Point]
     if region.len() < 3 {
         return true;
     }
-    let total_len = crate::geometry::distance(track.start, track.end).max(1e-12);
-    let ux = (track.end[0] - track.start[0]) / total_len;
-    let uy = (track.end[1] - track.start[1]) / total_len;
-    let half_w = track.width * 0.5;
+    let t_start = track.start_mm();
+    let t_end = track.end_mm();
+    let total_len = crate::geometry::distance(t_start, t_end).max(1e-12);
+    let ux = (t_end[0] - t_start[0]) / total_len;
+    let uy = (t_end[1] - t_start[1]) / total_len;
+    let half_w = track.width_mm() * 0.5;
 
     let off_baseline = |p: Point| -> bool {
-        let dx = p[0] - track.start[0];
-        let dy = p[1] - track.start[1];
+        let dx = p[0] - t_start[0];
+        let dy = p[1] - t_start[1];
         let perp = (-uy * dx + ux * dy).abs();
         perp > 1e-4
     };
@@ -821,7 +824,7 @@ pub fn plan_in_region(
             "Length to add must be between 0.001 and 1000 mm".into(),
         ));
     }
-    let width = track.width;
+    let width = track.width_mm();
     let s_min = min_spacing(project, width);
     let s = spacing.unwrap_or_else(|| default_spacing(project, width));
     if !s.is_finite() || s + 1e-9 < s_min || s > 50.0 {
@@ -836,7 +839,7 @@ pub fn plan_in_region(
             "Meander amplitude must be 0.05–50 mm".into(),
         ));
     }
-    let length = crate::geometry::distance(track.start, track.end);
+    let length = crate::geometry::distance(track.start_mm(), track.end_mm());
     let index = project
         .tracks
         .iter()
@@ -935,31 +938,32 @@ pub fn plan_in_region(
 /// of `partner_net` on the same layer (so a differential-pair phase bump never
 /// narrows the coupling gap).
 pub fn side_away_from_partner(project: &Project, track: &Track, partner_net: Id) -> Option<Side> {
-    let len = crate::geometry::distance(track.start, track.end);
+    let t_start = track.start_mm();
+    let t_end = track.end_mm();
+    let len = crate::geometry::distance(t_start, t_end);
     if len < 1e-6 {
         return None;
     }
-    let ux = (track.end[0] - track.start[0]) / len;
-    let uy = (track.end[1] - track.start[1]) / len;
+    let ux = (t_end[0] - t_start[0]) / len;
+    let uy = (t_end[1] - t_start[1]) / len;
     let nx = -uy;
     let ny = ux;
-    let mid = [
-        0.5 * (track.start[0] + track.end[0]),
-        0.5 * (track.start[1] + track.end[1]),
-    ];
+    let mid = [0.5 * (t_start[0] + t_end[0]), 0.5 * (t_start[1] + t_end[1])];
 
     let mut nearest: Option<(f64, f64)> = None;
     for pt in &project.tracks {
         if pt.net != partner_net || pt.layer != track.layer {
             continue;
         }
-        let d = crate::geometry::segments_gap(track.start, track.end, pt.start, pt.end);
+        let pt_start = pt.start_mm();
+        let pt_end = pt.end_mm();
+        let d = crate::geometry::segments_gap(t_start, t_end, pt_start, pt_end);
         if d > 3.0 {
             continue;
         }
         let pmid = [
-            0.5 * (pt.start[0] + pt.end[0]),
-            0.5 * (pt.start[1] + pt.end[1]),
+            0.5 * (pt_start[0] + pt_end[0]),
+            0.5 * (pt_start[1] + pt_end[1]),
         ];
         let signed = (pmid[0] - mid[0]) * nx + (pmid[1] - mid[1]) * ny;
         if nearest.is_none_or(|(bd, _)| d < bd) {
@@ -994,8 +998,8 @@ pub fn plan_pair_phase_bump(
     let away = side_away_from_partner(project, track, partner_net);
     let mut spacings = vec![spacing];
     if spacing.is_none() {
-        let s_min = min_spacing(project, track.width);
-        if s_min + 1e-6 < default_spacing(project, track.width) {
+        let s_min = min_spacing(project, track.width_mm());
+        if s_min + 1e-6 < default_spacing(project, track.width_mm()) {
             spacings.push(Some(s_min));
         }
     }
@@ -1100,15 +1104,20 @@ pub fn plan_pair_tandem_meander(
     if !want_mm.is_finite() || want_mm <= LENGTH_TOLERANCE_MM {
         return Err(Error::Invalid("Length to add must be positive".into()));
     }
-    let pos_len = crate::geometry::distance(pos_t.start, pos_t.end);
-    let neg_len = crate::geometry::distance(neg_t.start, neg_t.end);
+    let pos_start = pos_t.start_mm();
+    let pos_end = pos_t.end_mm();
+    let pos_width = pos_t.width_mm();
+    let neg_start = neg_t.start_mm();
+    let neg_end = neg_t.end_mm();
+    let pos_len = crate::geometry::distance(pos_start, pos_end);
+    let neg_len = crate::geometry::distance(neg_start, neg_end);
     if pos_len < 1e-3 || neg_len < 1e-3 {
         return Err(Error::Invalid("Pair segments are too short to tune".into()));
     }
-    let ux = (pos_t.end[0] - pos_t.start[0]) / pos_len;
-    let uy = (pos_t.end[1] - pos_t.start[1]) / pos_len;
-    let n_ux = (neg_t.end[0] - neg_t.start[0]) / neg_len;
-    let n_uy = (neg_t.end[1] - neg_t.start[1]) / neg_len;
+    let ux = (pos_end[0] - pos_start[0]) / pos_len;
+    let uy = (pos_end[1] - pos_start[1]) / pos_len;
+    let n_ux = (neg_end[0] - neg_start[0]) / neg_len;
+    let n_uy = (neg_end[1] - neg_start[1]) / neg_len;
     let cross = (ux * n_uy - uy * n_ux).abs();
     if cross > 0.03 {
         return Err(Error::Invalid(
@@ -1117,17 +1126,17 @@ pub fn plan_pair_tandem_meander(
     }
     let neg_same_dir = ux * n_ux + uy * n_uy >= 0.0;
     let (neg_s, _neg_e) = if neg_same_dir {
-        (neg_t.start, neg_t.end)
+        (neg_start, neg_end)
     } else {
-        (neg_t.end, neg_t.start)
+        (neg_end, neg_start)
     };
     let nx = -uy;
     let ny = ux;
     // Signed lateral offset from pos line to neg line.
-    let neg_v = (neg_s[0] - pos_t.start[0]) * nx + (neg_s[1] - pos_t.start[1]) * ny;
+    let neg_v = (neg_s[0] - pos_start[0]) * nx + (neg_s[1] - pos_start[1]) * ny;
     let pitch = neg_v.abs();
     let half_pitch = 0.5 * pitch;
-    if pitch < pos_t.width * 0.5 || pitch > 4.0 {
+    if pitch < pos_width * 0.5 || pitch > 4.0 {
         return Err(Error::Invalid(
             "Pair segments are not coupled at a valid pitch".into(),
         ));
@@ -1148,7 +1157,7 @@ pub fn plan_pair_tandem_meander(
         .ok_or_else(|| Error::NotFound("unknown track".into()))?;
     let ((pf0, pf1), _) = free_stretch(graph, pos_idx, pos_len);
     let ((nf0, nf1), _) = free_stretch(graph, neg_idx, neg_len);
-    let proj = |p: Point| (p[0] - pos_t.start[0]) * ux + (p[1] - pos_t.start[1]) * uy;
+    let proj = |p: Point| (p[0] - pos_start[0]) * ux + (p[1] - pos_start[1]) * uy;
     let neg_u0 = proj(neg_s);
     let (n_lo, n_hi) = if neg_same_dir {
         (neg_u0 + nf0, neg_u0 + nf1)
@@ -1160,13 +1169,19 @@ pub fn plan_pair_tandem_meander(
 
     // Centerline origin at u = 0, midway between pos and neg.
     let center_origin = [
-        pos_t.start[0] + nx * (0.5 * neg_v),
-        pos_t.start[1] + ny * (0.5 * neg_v),
+        pos_start[0] + nx * (0.5 * neg_v),
+        pos_start[1] + ny * (0.5 * neg_v),
     ];
     let center_track = Track {
-        start: [center_origin[0] + ux * u_lo, center_origin[1] + uy * u_lo],
-        end: [center_origin[0] + ux * u_hi, center_origin[1] + uy * u_hi],
-        width: pos_t.width + pitch,
+        start: crate::units::PointNm::from_mm_f64_rounded([
+            center_origin[0] + ux * u_lo,
+            center_origin[1] + uy * u_lo,
+        ])?,
+        end: crate::units::PointNm::from_mm_f64_rounded([
+            center_origin[0] + ux * u_hi,
+            center_origin[1] + uy * u_hi,
+        ])?,
+        width_nm: crate::units::Nm::from_mm_f64_rounded(pos_width + pitch)?,
         ..pos_t.clone()
     };
     if let Some(poly) = region {
@@ -1181,11 +1196,11 @@ pub fn plan_pair_tandem_meander(
     }
 
     let span = u_hi - u_lo;
-    let envelope_w = pos_t.width + pitch;
-    let s_min = envelope_w + track_clearance(project).max(pos_t.width);
-    let s = spacing.map(|v| v.max(s_min)).unwrap_or_else(|| {
-        (envelope_w + track_clearance(project).max(2.0 * pos_t.width)).max(s_min)
-    });
+    let envelope_w = pos_width + pitch;
+    let s_min = envelope_w + track_clearance(project).max(pos_width);
+    let s = spacing
+        .map(|v| v.max(s_min))
+        .unwrap_or_else(|| (envelope_w + track_clearance(project).max(2.0 * pos_width)).max(s_min));
     let cap = amplitude.unwrap_or(3.0 * s);
     let margin = s.max(envelope_w);
     let room = span - 2.0 * margin;
@@ -1265,38 +1280,38 @@ pub fn plan_pair_tandem_meander(
             // Anchor exact ends so joints to neighboring tracks/pads remain exact.
             if pos_pts
                 .first()
-                .is_some_and(|&p| crate::geometry::distance(p, pos_t.start) > 1e-6)
+                .is_some_and(|&p| crate::geometry::distance(p, pos_start) > 1e-6)
             {
-                pos_pts.insert(0, pos_t.start);
+                pos_pts.insert(0, pos_start);
             } else if let Some(first) = pos_pts.first_mut() {
-                *first = pos_t.start;
+                *first = pos_start;
             }
             if pos_pts
                 .last()
-                .is_some_and(|&p| crate::geometry::distance(p, pos_t.end) > 1e-6)
+                .is_some_and(|&p| crate::geometry::distance(p, pos_end) > 1e-6)
             {
-                pos_pts.push(pos_t.end);
+                pos_pts.push(pos_end);
             } else if let Some(last) = pos_pts.last_mut() {
-                *last = pos_t.end;
+                *last = pos_end;
             }
             if !neg_same_dir {
                 neg_pts.reverse();
             }
             if neg_pts
                 .first()
-                .is_some_and(|&p| crate::geometry::distance(p, neg_t.start) > 1e-6)
+                .is_some_and(|&p| crate::geometry::distance(p, neg_start) > 1e-6)
             {
-                neg_pts.insert(0, neg_t.start);
+                neg_pts.insert(0, neg_start);
             } else if let Some(first) = neg_pts.first_mut() {
-                *first = neg_t.start;
+                *first = neg_start;
             }
             if neg_pts
                 .last()
-                .is_some_and(|&p| crate::geometry::distance(p, neg_t.end) > 1e-6)
+                .is_some_and(|&p| crate::geometry::distance(p, neg_end) > 1e-6)
             {
-                neg_pts.push(neg_t.end);
+                neg_pts.push(neg_end);
             } else if let Some(last) = neg_pts.last_mut() {
-                *last = neg_t.end;
+                *last = neg_end;
             }
 
             if let Some(poly) = region

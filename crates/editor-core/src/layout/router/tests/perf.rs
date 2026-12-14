@@ -31,14 +31,12 @@ const ROUTED: Id = 2;
 /// construction (via gap 0.67 mm, track to via 0.235 mm).
 fn dense() -> Fallible<Project> {
     let mut p = Engine::demo()?.project().clone();
-    layout::apply(
-        &mut p,
-        LayoutCommand::SetBoardSize {
-            size: [140.0, 160.0],
-        },
-    )?;
+    p.board_size = crate::units::PointNm::from_mm_f64_rounded([140.0, 160.0])?;
     let pads = layout::pads(&p);
     let near_part = |q: Point| pads.iter().any(|pad| distance(pad.position, q) < 3.0);
+    let drill_nm = crate::units::Nm::from_mm_f64_rounded(0.3)?;
+    let diameter_nm = crate::units::Nm::from_mm_f64_rounded(0.6)?;
+    let width_nm = crate::units::Nm::from_mm_f64_rounded(WIDTH)?;
     let mut vias = 0usize;
     for i in 0..GRID {
         for j in 0..GRID {
@@ -50,12 +48,13 @@ fn dense() -> Fallible<Project> {
             p.vias.push(Via {
                 id,
                 net: OBSTACLE_NETS[(i + j) % 2],
-                position: at,
-                drill: 0.3,
-                diameter: 0.6,
+                position: crate::units::PointNm::from_mm_f64_rounded(at)?,
+                drill_nm,
+                diameter_nm,
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             });
             vias += 1;
@@ -75,10 +74,11 @@ fn dense() -> Fallible<Project> {
             p.tracks.push(Track {
                 id,
                 net: OBSTACLE_NETS[(row + k) % 2],
-                start: [x, y],
-                end: [x + 5.0 * PITCH, y],
-                width: WIDTH,
+                start: crate::units::PointNm::from_mm_f64_rounded([x, y])?,
+                end: crate::units::PointNm::from_mm_f64_rounded([x + 5.0 * PITCH, y])?,
+                width_nm,
                 layer: Top,
+                teardrop: None,
                 locked: false,
             });
             tracks += 1;

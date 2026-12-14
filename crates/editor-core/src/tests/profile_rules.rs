@@ -5,11 +5,12 @@
 //! tolerance and floor.
 use crate::fabrication::{FabricationOptions, drill, excellon, job};
 use crate::layout::{self, BoardDrawing, LayoutCommand, PlacedItem, ViaRequest};
-use crate::model::{CopperLayer, Project};
+use crate::model::{CopperLayer, Project, ViaTenting};
 use crate::rules::{
     self, CopperObject, DrillFiles, NetClassSpec, RuleKey, RuleProfile, RuleValue, RulesCommand,
     fixtures,
 };
+use crate::tests::support::nm;
 use crate::{Engine, Operation};
 
 type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -23,9 +24,19 @@ fn set(project: &mut Project, key: RuleKey, value: RuleValue) -> Fallible<()> {
 fn a_new_via_is_tented_as_the_profile_says() -> Fallible<()> {
     let mut project = Engine::demo()?.project().clone();
     let net = project.nets.first().map(|n| n.id).ok_or("no net")?;
-    assert!(layout::class_via(&project, net, [1.0, 1.0]).tented);
-    set(&mut project, RuleKey::TentVias, RuleValue::Flag(false))?;
-    assert!(!layout::class_via(&project, net, [1.0, 1.0]).tented);
+    assert_eq!(
+        layout::class_via(&project, net, [1.0, 1.0]).tenting,
+        ViaTenting::Both
+    );
+    set(
+        &mut project,
+        RuleKey::ViaTenting,
+        RuleValue::ViaTenting(ViaTenting::None),
+    )?;
+    assert_eq!(
+        layout::class_via(&project, net, [1.0, 1.0]).tenting,
+        ViaTenting::None
+    );
     Ok(())
 }
 
@@ -47,11 +58,11 @@ fn a_via_drill_is_held_to_the_min_drill_rule_not_a_fixed_floor() -> Fallible<()>
             engine.revision(),
             Operation::Rules(RulesCommand::SetOverride {
                 key,
-                value: RuleValue::Length(mm),
+                value: RuleValue::Length(nm(mm)),
             }),
         )?;
     }
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let via = ViaRequest {
         drill: 0.08,
         diameter: 0.3,
@@ -61,7 +72,7 @@ fn a_via_drill_is_held_to_the_min_drill_rule_not_a_fixed_floor() -> Fallible<()>
         engine.revision(),
         Operation::Layout(LayoutCommand::AddVia { via }),
     )?;
-    assert!(engine.project().vias.iter().any(|v| v.drill == 0.08));
+    assert!(engine.project().vias.iter().any(|v| v.drill_nm == nm(0.08)));
     Ok(())
 }
 
@@ -82,7 +93,7 @@ fn legend_strokes_follow_the_silkscreen_rules() -> Fallible<()> {
     set(
         &mut project,
         RuleKey::SilkLineWidthMin,
-        RuleValue::Length(0.3),
+        RuleValue::Length(nm(0.3)),
     )?;
     assert_eq!(width(&project), 0.3, "never thinner than the line rule");
     set(
@@ -99,7 +110,7 @@ fn legend_strokes_follow_the_silkscreen_rules() -> Fallible<()> {
 fn drilled(allowance: f64) -> Fallible<RuleProfile> {
     let mut p = fixtures::prototype()?;
     p.drill_files = DrillFiles::Drilled {
-        pth_allowance: allowance,
+        pth_allowance_nm: nm(allowance),
         source: "Test fixture.".into(),
     };
     Ok(p)
@@ -161,7 +172,7 @@ fn the_job_file_lists_the_mask_thickness_apart_from_the_board() -> Fallible<()> 
         .filter(|m| m["Type"] == "SolderMask")
         .collect();
     assert_eq!(masks.len(), 2);
-    let um = project.stackup.mask_um / 1000.0;
+    let um = project.stackup.mask_nm.to_mm_f64();
     assert!(masks.iter().all(|m| {
         m["Thickness"]
             .as_f64()
@@ -184,7 +195,7 @@ fn the_pair_gap_tolerance_is_the_pair_class_rule_else_the_profile() -> Fallible<
     set(
         &mut project,
         RuleKey::PairGapTolerance,
-        RuleValue::Length(0.04),
+        RuleValue::Length(nm(0.04)),
     )?;
     assert_eq!(layout::length::gap_tolerance(&project, net, 0.3), 0.04);
     set(
@@ -199,7 +210,7 @@ fn the_pair_gap_tolerance_is_the_pair_class_rule_else_the_profile() -> Fallible<
             class: NetClassSpec {
                 name: "USB".into(),
                 signal: rules::signal::SignalRules {
-                    pair_gap_tolerance: Some(0.01),
+                    pair_gap_tolerance_nm: Some(nm(0.01)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -231,7 +242,7 @@ fn the_tightest_pair_gap_is_the_track_clearance() -> Fallible<()> {
             a: CopperObject::Track,
             b: CopperObject::Track,
         },
-        RuleValue::Length(0.03),
+        RuleValue::Length(nm(0.03)),
     )?;
     let class = rules::apply(
         &mut project.rules,

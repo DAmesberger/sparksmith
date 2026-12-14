@@ -393,8 +393,8 @@ mod tests {
         SymbolRef, UnitId,
     };
     use crate::library::{
-        ComponentDefinition, DefinitionMeta, Outline, Published, Rotation, Segment,
-        SymbolDefinition, Terminal, TerminalClass, Unit,
+        ComponentDefinition, DefinitionMeta, Outline, Published, Rotation, SymbolDefinition,
+        Terminal, TerminalClass, Unit,
     };
     use crate::model::fill::{Fill, FillRegion, FillSpec};
     use crate::model::floorplan::{AreaMembers, LayerMap, PlanArea, PlanCorridor};
@@ -503,6 +503,7 @@ mod tests {
             no_connect: BTreeSet::new(),
             functions: BTreeMap::new(),
             part: None,
+            alternates: Vec::new(),
             pin_config: BTreeMap::new(),
             marking: Default::default(),
             text_placements: BTreeMap::new(),
@@ -674,8 +675,8 @@ mod tests {
                     name: "BUS0".into(),
                     nets: vec![n_lg],
                     pairs: Vec::new(),
-                    target: Some(25.0),
-                    tolerance: 0.5,
+                    target_nm: Some(crate::units::Nm::from_mm_f64_rounded(25.0)?),
+                    tolerance_nm: crate::units::Nm::from_mm_f64_rounded(0.5)?,
                 },
             },
         )?;
@@ -807,15 +808,13 @@ mod tests {
                 net: Some(n_fill),
                 layer: CopperLayer::Inner(1),
                 region: FillRegion::Board,
-                outline: Outline {
-                    start: [0.0, 0.0],
-                    segments: vec![
-                        Segment::Line { to: [10.0, 0.0] },
-                        Segment::Line { to: [10.0, 10.0] },
-                        Segment::Line { to: [0.0, 10.0] },
-                        Segment::Line { to: [0.0, 0.0] },
-                    ],
-                },
+                outline: Outline::from_polygon_mm(&[
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 10.0],
+                    [0.0, 10.0],
+                ])
+                .unwrap_or_default(),
                 priority: 0,
                 settings: Default::default(),
             },

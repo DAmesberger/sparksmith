@@ -50,7 +50,7 @@ impl Edge {
 
     fn same(self, other: Self) -> bool {
         self.radii == other.radii
-            && self.bulge == other.bulge
+            && (self.bulge - other.bulge).abs() < 1e-9
             && near(self.from, other.from)
             && near(self.to, other.to)
     }
@@ -65,13 +65,17 @@ impl Boundary {
     fn of(pad: &PlacedPad) -> Self {
         if let PadShape::Custom { outline } = &pad.pad.shape {
             let transform = pad.pad_transform();
-            let mut from = transform.apply(outline.start);
+            let mut from_nm = outline.start;
+            let mut from = transform.apply(from_nm.to_mm_f64());
             let edges = outline.segments.iter().map(|segment| {
-                let to = transform.apply(segment.to());
+                let to_nm = segment.to();
+                let to = transform.apply(to_nm.to_mm_f64());
                 let bulge = match *segment {
                     Segment::Line { .. } => 0.0,
-                    Segment::Arc { bulge, .. } if transform.mirror => -bulge,
-                    Segment::Arc { bulge, .. } => bulge,
+                    Segment::Arc(arc) => {
+                        let b = arc.to_bulge(from_nm);
+                        if transform.mirror { -b } else { b }
+                    }
                 };
                 let edge = Edge {
                     from,
@@ -79,6 +83,7 @@ impl Boundary {
                     radii: [0.0; 2],
                     bulge,
                 };
+                from_nm = to_nm;
                 from = to;
                 edge
             });

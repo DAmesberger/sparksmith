@@ -55,7 +55,12 @@ fn hopeful(all: &[&Fill], islands: &[FilledRegion], direct: &[bool]) -> Vec<bool
         .skip(1)
         .map(|f| {
             [FilledRegion {
-                outer: f.outline.flatten(FILL_CHORD_MM),
+                outer: f
+                    .outline
+                    .flatten(FILL_CHORD_MM)
+                    .into_iter()
+                    .filter_map(|p| crate::units::PointNm::from_mm_f64_rounded(p).ok())
+                    .collect(),
                 holes: Vec::new(),
             }]
         })

@@ -62,7 +62,6 @@ fn format_spans(spans: &[ClassSpan]) -> String {
 fn via_span_name(span: ViaSpan) -> String {
     match span {
         ViaSpan::Through => "through".to_owned(),
-        ViaSpan::Between { from, to } => format!("{}–{}", from.name(), to.name()),
         ViaSpan::Blind {
             start_layer,
             end_layer,
@@ -78,7 +77,7 @@ fn via_span_name(span: ViaSpan) -> String {
     }
 }
 
-fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>, layers: &[CopperLayer]) -> bool {
+fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>, _layers: &[CopperLayer]) -> bool {
     match spans {
         None => true,
         Some(allowed) => match span {
@@ -86,15 +85,6 @@ fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>, layers: &[CopperLaye
             ViaSpan::Microvia { .. } => allowed.contains(&ClassSpan::Microvia),
             ViaSpan::Blind { .. } => allowed.contains(&ClassSpan::Blind),
             ViaSpan::Buried { .. } => allowed.contains(&ClassSpan::Buried),
-            ViaSpan::Between { .. } => {
-                if span.is_blind(layers) {
-                    allowed.contains(&ClassSpan::Blind)
-                } else if span.is_buried(layers) {
-                    allowed.contains(&ClassSpan::Buried)
-                } else {
-                    allowed.contains(&ClassSpan::Through)
-                }
-            }
         },
     }
 }

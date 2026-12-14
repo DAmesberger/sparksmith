@@ -22,8 +22,8 @@ use crate::library::pinout::PublishedReview;
 use crate::library::symbol_style::SymbolConventions;
 use crate::library::{Drafts, Library, Published};
 use crate::model::assembly_link::{
-    AssemblyBinding, AssemblyCycle, AssemblyLink, ClearanceEnvelope, ClearanceGrid, Consumer,
-    FollowedFace, UnexportedUse,
+    AssemblyBinding, AssemblyCycle, AssemblyLink, AssemblyLinkId, ClearanceEnvelope, ClearanceGrid,
+    Consumer, FollowedFace, UnexportedUse,
 };
 use crate::model::board::BoardShape;
 use crate::model::dimension::ModelTrace;
@@ -37,18 +37,18 @@ use crate::model::sheet::{
 };
 use crate::model::{
     AssemblyVariants, Block, BoardText, ComponentInstance, Corner, Fabrication, Fill, Floorplan,
-    Junction, Keepout, Label, Net, PartDimension, Placement, Point, Project, SheetDrawing,
-    SheetSymbol, Stackup, SymbolOccurrence, Track, Via, Wire, WireEnd,
+    Junction, Keepout, Label, Net, PartDimension, Placement, Project, SheetDrawing, SheetSymbol,
+    Stackup, SymbolOccurrence, Track, Via, ViaTenting, Wire, WireEnd,
 };
 use crate::rules::current::CurrentRule;
 use crate::rules::netclass::{
     ClassClearance, NetClass, NetClassAssignment, NetClassPattern, NetProfileOverride,
 };
-use crate::rules::profile::{CaseData, EntryData, Missing, ProfileData, RuleProfile, Unclear};
+use crate::rules::profile::{CaseData, EntryData, Missing, ProfileData, RuleProfile, UnclearData};
 use crate::rules::signal::{DiffPair, LengthGroup};
 use crate::rules::{PadConnection, ProjectRules, RuleKey, RuleOverride, RuleValue};
 use crate::shared::Shared;
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use crate::validate;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,10 @@ pub enum LoadMode {
 /// == encode_tree(&f)`).
 pub fn encode_tree(file: &EditorFile) -> Result<FileSet> {
     file.validate()?;
+    encode_tree_unvalidated(file)
+}
+
+pub(super) fn encode_tree_unvalidated(file: &EditorFile) -> Result<FileSet> {
     let mut project = file.project.clone();
     order::sort(&mut project);
     let occurrence_parts = super::extract_occurrence_parts(&mut project);
@@ -125,7 +129,8 @@ pub fn encode_tree(file: &EditorFile) -> Result<FileSet> {
         harnesses,
         production,
         interface,
-        assembly_link,
+        assembly_links,
+        next_assembly_link,
         net_disagreements,
         refused_import_tracks,
         variants,
@@ -140,14 +145,24 @@ pub fn encode_tree(file: &EditorFile) -> Result<FileSet> {
     } = production;
 
     // 1. Root manifest & title block
+    let boards = vec![BoardManifestEntry {
+        id: "main".to_owned(),
+        name: name.clone(),
+        path: "boards/main".to_owned(),
+    }];
     let manifest = ProjectManifest {
+        kind: ProjectKind::Project,
         name,
         project_id,
         material_table,
+        boards,
+        format_pending: Vec::new(),
+        metadata: BTreeMap::new(),
         next: IdCounters {
             id: next_id,
             net: next_net,
             sheet: sheets.next,
+            assembly_link: next_assembly_link,
         },
     };
     put_doc(&mut files, &records::PROJECT_MANIFEST, version, &manifest)?;
@@ -263,9 +278,13 @@ pub fn encode_tree(file: &EditorFile) -> Result<FileSet> {
             )?;
         }
     }
-    if let Some(link) = assembly_link {
-        let stored = StoredAssemblyLink::from_link(*link);
-        put_doc(&mut files, &records::ASSEMBLY_LINK, version, &stored)?;
+    if !assembly_links.is_empty() {
+        let stored: Vec<StoredAssemblyLink> = assembly_links
+            .iter()
+            .cloned()
+            .map(StoredAssemblyLink::from_link)
+            .collect();
+        put_col(&mut files, &records::ASSEMBLY_LINKS, version, &stored)?;
     }
     if let Some(panel) = panel {
         put_doc(&mut files, &records::PANEL, version, &panel)?;
@@ -320,6 +339,13 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
         &records::PROJECT_MANIFEST,
         FILE_VERSION,
     )?;
+    if !manifest.format_pending.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "this file requires newer format features ({}); open it with forward-compatibility or upgrade {}",
+            manifest.format_pending.join(", "),
+            crate::product::NAME
+        )));
+    }
 
     let properties: ProjectProperties =
         read_doc_required(files, &mut remaining, &records::PROPERTIES, FILE_VERSION)?;
@@ -371,15 +397,15 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
         read_doc_optional(files, &mut remaining, &records::FLOORPLAN, FILE_VERSION)?
             .unwrap_or_default();
     let interface = decode_interface(files, &mut remaining, FILE_VERSION)?;
-    let assembly_link = read_doc_optional::<StoredAssemblyLink>(
+    let assembly_links: Vec<AssemblyLink> = read_col_optional::<StoredAssemblyLink>(
         files,
         &mut remaining,
-        &records::ASSEMBLY_LINK,
+        &records::ASSEMBLY_LINKS,
         FILE_VERSION,
     )?
+    .into_iter()
     .map(StoredAssemblyLink::into_link)
-    .transpose()?
-    .map(Box::new);
+    .collect::<Result<Vec<_>>>()?;
     let panel: Option<PanelSpec> =
         read_doc_optional(files, &mut remaining, &records::PANEL, FILE_VERSION)?;
     let variants: AssemblyVariants =
@@ -399,6 +425,14 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
 
     // Drafts
     let drafts = decode_drafts(files, &mut remaining, FILE_VERSION)?;
+
+    // Allow unified project-tree optional sections (multi-board assemblies,
+    // linked mechanical designs, and disposable cache thumbnails).
+    remaining.retain(|path| {
+        !(path.starts_with("cache/")
+            || (path.starts_with("assemblies/") && path.ends_with(".json"))
+            || (path.starts_with("mechanical/") && path.ends_with(".sc")))
+    });
 
     // Refuse any remaining unknown file by name.
     if let Some(extra) = remaining.iter().next() {
@@ -452,7 +486,8 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
             panel,
         },
         interface: Shared::new(interface),
-        assembly_link,
+        assembly_links: Shared::new(assembly_links),
+        next_assembly_link: manifest.next.assembly_link,
         net_disagreements: import_review.net_disagreements,
         refused_import_tracks: import_review.refused_import_tracks,
         variants,
@@ -481,21 +516,54 @@ pub fn decode_tree(files: &FileSet, mode: LoadMode) -> Result<EditorFile> {
 // Manifest, Board, Sheets, Interface, Import Review stored shapes
 // ---------------------------------------------------------------------------
 
+/// Whether the `.sparksmith` tree describes a full project (the default,
+/// with boards under `boards/<id>/`) or a single standalone board manifest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    #[default]
+    Project,
+    Board,
+}
+
+/// One board listed in `sparksmith-project.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardManifestEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+fn first_assembly_link_id() -> u32 {
+    1
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdCounters {
     id: Id,
     net: Id,
     sheet: u32,
+    #[serde(default = "first_assembly_link_id")]
+    assembly_link: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectManifest {
+    #[serde(default)]
+    kind: ProjectKind,
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     material_table: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    boards: Vec<BoardManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    format_pending: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, Value>,
     next: IdCounters,
 }
 
@@ -510,7 +578,7 @@ struct SheetsDocument {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardDocument {
-    size: Point,
+    size: PointNm,
     #[serde(default, skip_serializing_if = "BoardShape::is_rectangle")]
     shape: BoardShape,
     stackup: Stackup,
@@ -789,7 +857,7 @@ fn encode_sheets(
         )?;
     }
     for (sheet_id, items) in by_sheet {
-        let path = format!("schematic/sheet-{}.jsonl", sheet_id.0);
+        let path = format!("boards/main/schematic/sheet-{}.jsonl", sheet_id.0);
         let mut header = Map::new();
         header.insert("sheet".into(), Value::from(sheet_id.0));
         let bytes = layout::write_collection(&records::SHEET, version, &header, &items)?;
@@ -806,7 +874,7 @@ fn decode_sheets(
 ) -> Result<SheetItems> {
     let mut out = SheetItems::default();
     for sheet in sheets {
-        let path = format!("schematic/sheet-{}.jsonl", sheet.id.0);
+        let path = format!("boards/main/schematic/sheet-{}.jsonl", sheet.id.0);
         let bytes = take_required(files, remaining, &path)?;
         let parsed: CollectionFile<SheetRecord> =
             layout::read_collection(&path, bytes, &records::SHEET, version)?;
@@ -959,6 +1027,9 @@ struct StoredClearanceEnvelope {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAssemblyLink {
+    id: AssemblyLinkId,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    label: String,
     assembly_hint: String,
     design_hint: String,
     component: String,
@@ -987,6 +1058,8 @@ struct StoredAssemblyLink {
 impl StoredAssemblyLink {
     fn from_link(link: AssemblyLink) -> Self {
         let AssemblyLink {
+            id,
+            label,
             assembly_hint,
             design_hint,
             component,
@@ -1006,6 +1079,8 @@ impl StoredAssemblyLink {
             cells.into_iter().map(|c| c.map_or(-1, Nm::get)).collect()
         };
         Self {
+            id,
+            label,
             assembly_hint,
             design_hint,
             component,
@@ -1044,7 +1119,7 @@ impl StoredAssemblyLink {
                         Nm::new(v).map(Some)
                     } else {
                         Err(Error::Invalid(format!(
-                            "board/link.json: invalid clearance cell value {v}"
+                            "boards/main/assembly-links.jsonl: invalid clearance cell value {v}"
                         )))
                     }
                 })
@@ -1065,6 +1140,8 @@ impl StoredAssemblyLink {
             }),
         };
         Ok(AssemblyLink {
+            id: self.id,
+            label: self.label,
             assembly_hint: self.assembly_hint,
             design_hint: self.design_hint,
             component: self.component,
@@ -1086,15 +1163,16 @@ impl StoredAssemblyLink {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StoredRuleValue {
-    Length(f64),
-    Area(f64),
-    Angle(f64),
+    Length(Nm),
+    Area(u64),
+    Angle(Angle),
     Fraction(f64),
     Ratio(f64),
     RatioUnchecked,
     Count(u32),
     Flag(bool),
     Connection(PadConnection),
+    ViaTenting(ViaTenting),
 }
 
 impl From<RuleValue> for StoredRuleValue {
@@ -1109,6 +1187,7 @@ impl From<RuleValue> for StoredRuleValue {
             RuleValue::Count(n) => Self::Count(n),
             RuleValue::Flag(b) => Self::Flag(b),
             RuleValue::Connection(c) => Self::Connection(c),
+            RuleValue::ViaTenting(t) => Self::ViaTenting(t),
         }
     }
 }
@@ -1125,6 +1204,7 @@ impl From<StoredRuleValue> for RuleValue {
             StoredRuleValue::Count(n) => Self::Count(n),
             StoredRuleValue::Flag(b) => Self::Flag(b),
             StoredRuleValue::Connection(c) => Self::Connection(c),
+            StoredRuleValue::ViaTenting(t) => Self::ViaTenting(t),
         }
     }
 }
@@ -1186,7 +1266,7 @@ struct StoredCaseData {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unclear: Option<Unclear>,
+    unclear: Option<UnclearData>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1201,7 +1281,7 @@ struct StoredEntryData {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unclear: Option<Unclear>,
+    unclear: Option<UnclearData>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cases: Vec<StoredCaseData>,
 }
@@ -1911,7 +1991,7 @@ fn reorder_dimensions(dimensions: Vec<PartDimension>, order: &[Id]) -> Result<Ve
         dimensions.into_iter().map(|d| (d.id, d)).collect();
     if order.len() != by_id.len() {
         return Err(Error::Invalid(format!(
-            "board/board.json: dimension_order has {} ids, but board/dimensions.jsonl has {}",
+            "boards/main/board.json: dimension_order has {} ids, but boards/main/dimensions.jsonl has {}",
             order.len(),
             by_id.len()
         )));
@@ -1920,7 +2000,7 @@ fn reorder_dimensions(dimensions: Vec<PartDimension>, order: &[Id]) -> Result<Ve
     for id in order {
         let Some(dim) = by_id.remove(id) else {
             return Err(Error::Invalid(format!(
-                "board/board.json: dimension_order names unknown or duplicate dimension id {id}"
+                "boards/main/board.json: dimension_order names unknown or duplicate dimension id {id}"
             )));
         };
         ordered.push(dim);
@@ -1933,7 +2013,7 @@ fn unpack_model_traces(raw: Vec<IndexedModelTrace>) -> Result<Vec<ModelTrace>> {
     for (expected, item) in raw.into_iter().enumerate() {
         if item.index != expected as u64 {
             return Err(Error::Invalid(format!(
-                "board/model-traces.jsonl: expected index {expected}, found {}",
+                "boards/main/model-traces.jsonl: expected index {expected}, found {}",
                 item.index
             )));
         }

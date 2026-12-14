@@ -76,21 +76,24 @@ pub fn sync_onto_board(engine: &mut Engine) -> Result<()> {
     let before = engine.project().placements.len();
     apply(engine, Operation::Layout(LayoutCommand::Sync))?;
     let staged: Vec<_> = engine.project().placements[before..].to_vec();
-    let columns = ((engine.project().board_size[0] - 8.0) / 8.0)
+    let columns = ((engine.project().board_size_mm()[0] - 8.0) / 8.0)
         .floor()
         .max(1.0) as usize;
     for (i, placement) in staged.into_iter().enumerate() {
         let index = before + i;
         apply(
             engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance: placement.instance,
-                position: [
-                    8.0 + (index % columns) as f64 * 8.0,
-                    8.0 + (index / columns) as f64 * 8.0,
-                ],
-                rotation_deg: 0.0,
-                layer: placement.layer,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance: placement.instance,
+                    position: [
+                        8.0 + (index % columns) as f64 * 8.0,
+                        8.0 + (index / columns) as f64 * 8.0,
+                    ],
+                    rotation_deg: 0.0,
+                    layer: placement.layer,
+                }],
+                copper: None,
             }),
         )?;
     }
@@ -393,7 +396,8 @@ pub fn bodies(spec: &Spec<'_>, f: &Fixture) -> Vec<DraftEdit> {
         marking: None,
         review: None,
         value_template: None,
-        generic: None,
+        sim_models: Vec::new(),
+        thermal: None,
     };
     let symbol = SymbolDefinition {
         component: f.component,

@@ -3,19 +3,20 @@
 //! (docs/board-sketch-references.md §5.2–§5.5). Data only; the parts solve
 //! that turns them into placements lives in `layout::dimensions`, and the
 //! sketch solver behind it in the host's board evaluator.
-//!
-//! Part dimensions replaced the edge constraints of the first board sketch
-//! (docs/board-sketch-references.md §5.6).
-use crate::geometry::Point;
 use crate::ids::{Id, PackageRef, PadId};
 use crate::library::datum::DatumName;
 use crate::library::footprint_source::{DimKind, DimValue, GeomConstraint, SketchRef};
+use crate::model::assembly_link::AssemblyLinkId;
 use crate::model::board::ConstraintTarget;
+use crate::units::{ArcNm, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// References one part dimension names (1–3).
 pub const MAX_DIMENSION_REFS: usize = 3;
+
+/// Maximum `at_ppm` fraction along a curve (1.0 = 1_000_000 ppm).
+pub const POINT_ALONG_PPM_SCALE: u32 = 1_000_000;
 
 /// A dimension or constraint between board, assembly and part geometry.
 /// Only parts it names are solved; every other part keeps its stored pose.
@@ -61,24 +62,33 @@ impl PartDimension {
 
 /// What a part dimension holds: a driving dimension, a dimensionless
 /// geometric constraint, or a point at a fraction along a curve.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PartRelation {
     Dim(DimKind),
     Geom(GeomConstraint),
-    /// The point lies on the curve at `at` (0–1) of its length from its
-    /// start; Solidcraft's `PointAlong`.
+    /// The point lies on the curve at `at_ppm` / 1,000,000 (0..=1,000,000) of
+    /// its length from its start; Solidcraft's `PointAlong`.
     PointAlong {
-        at: f64,
+        at_ppm: u32,
     },
 }
 
 impl PartRelation {
+    /// Construct a `PointAlong` from a fraction in `0.0..=1.0`.
+    pub fn point_along_fraction(fraction: f64) -> Option<Self> {
+        if !(fraction.is_finite() && (0.0..=1.0).contains(&fraction)) {
+            return None;
+        }
+        let ppm = (fraction * f64::from(POINT_ALONG_PPM_SCALE)).round() as u32;
+        Some(Self::PointAlong {
+            at_ppm: ppm.min(POINT_ALONG_PPM_SCALE),
+        })
+    }
+
     /// Whether the relation sets a direction (an angle, parallel,
     /// perpendicular, horizontal, vertical or tangent), so it may turn the
-    /// parts it names. Every other relation places a point and never turns
-    /// a part: a part's rotation no direction holds keeps its stored value,
-    /// so two distances that only a turn would satisfy are a conflict.
+    /// parts it names.
     pub fn orients(self) -> bool {
         matches!(
             self,
@@ -95,20 +105,23 @@ impl PartRelation {
 }
 
 /// One reference of a part dimension.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardRef {
     /// A board-sketch point or curve, by its stable sketch id.
     Board(SketchRef),
     /// A feature of a placed part (or of a fill or keepout's origin).
     Part(FeatureRef),
-    /// A followed face (§7.2; slice S7).
-    FollowedFace(FollowedFaceId),
+    /// A followed face on a linked mechanical assembly.
+    FollowedFace {
+        link: AssemblyLinkId,
+        id: FollowedFaceId,
+    },
 }
 
 /// A feature of a placed part, rebuilt from the library
 /// snapshot (or the part's model design) for every solve and never stored.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "feature", deny_unknown_fields)]
 pub enum FeatureRef {
     /// The placement origin (footprint datum), or a fill's or keepout's
@@ -140,9 +153,8 @@ pub enum FeatureRef {
         name: Option<DatumName>,
     },
     /// A face of the part's part file, by body, persistent face name and a
-    /// pick point on it (model frame, mm), traced in the board plane by the
-    /// host ([`ModelTrace`]). A name the part does not have is refused with
-    /// its faces square to the board, each by name with a point on it.
+    /// pick point on it (model frame, nm), traced in the board plane by the
+    /// host ([`ModelTrace`]).
     Face { placement: Id, face: ModelFaceRef },
     /// An edge of the part's 3D model.
     Edge { placement: Id, edge: ModelEdgeRef },
@@ -215,7 +227,7 @@ pub enum End {
     End,
 }
 
-/// A followed face's identity in the project (slice S7).
+/// A followed face's identity within one assembly link.
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
@@ -259,30 +271,26 @@ model_name!(
     ModelEdgeName
 );
 
-/// A face of the package's own 3D model, in the model's frame (§6.2):
-/// re-found by name, checked against `pick` (a point on it, mm).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// A face of the package's own 3D model, in the model's frame:
+/// re-found by name, checked against `pick` (a point on it, nm).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelFaceRef {
     pub body: BodyName,
     pub face: FaceName,
-    pub pick: [f64; 3],
+    pub pick: [Nm; 3],
 }
 
 /// An edge of the package's own 3D model, in the model's frame.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEdgeRef {
     pub body: BodyName,
     pub edge: ModelEdgeName,
-    pub pick: [f64; 3],
+    pub pick: [Nm; 3],
 }
 
-/// How a reference resolves against its source (§5.5). Derived: a 3D
-/// model reference's status is the host's, kept in its [`ModelTrace`];
-/// every other one is read from the document. `Lost` and `Inexact`
-/// references are reported (`board.reference_lost`,
-/// `board.reference_inexact`), stop driving and keep their last geometry.
+/// How a reference resolves against its source.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceStatus {
@@ -295,40 +303,35 @@ pub enum ReferenceStatus {
 }
 
 /// A feature's geometry in its target's frame (part frame, before the
-/// placement mirrors and turns it), mm.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// placement mirrors and turns it), in whole nanometres.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "shape", deny_unknown_fields)]
 pub enum FeatureGeometry {
     Point {
-        at: Point,
+        at: PointNm,
     },
     Line {
-        a: Point,
-        b: Point,
+        a: PointNm,
+        b: PointNm,
     },
-    /// A bulge arc from `a` to `b` (as `library::Segment::Arc`).
+    /// A circular arc from `start` described by `arc`.
     Arc {
-        a: Point,
-        b: Point,
-        bulge: f64,
+        start: PointNm,
+        arc: ArcNm,
     },
     Circle {
-        center: Point,
-        radius: f64,
+        center: PointNm,
+        radius_nm: Nm,
     },
 }
 
 impl FeatureGeometry {
-    /// Every coordinate finite and in range, a radius positive.
+    /// Every coordinate in bounds, arc well-formed, radius positive.
     pub fn valid(&self) -> bool {
-        use crate::geometry::point_valid;
         match *self {
-            Self::Point { at } => point_valid(at),
-            Self::Line { a, b } => point_valid(a) && point_valid(b),
-            Self::Arc { a, b, bulge } => point_valid(a) && point_valid(b) && bulge.is_finite(),
-            Self::Circle { center, radius } => {
-                point_valid(center) && radius.is_finite() && radius > 0.0
-            }
+            Self::Point { .. } | Self::Line { .. } => true,
+            Self::Arc { start, arc } => arc.check(start).is_ok(),
+            Self::Circle { radius_nm, .. } => radius_nm > Nm::ZERO,
         }
     }
 }
@@ -336,15 +339,9 @@ impl FeatureGeometry {
 /// Bytes of a trace's note.
 pub const MAX_TRACE_NOTE: usize = 512;
 
-/// What the host found for one face, edge or vertex of a part's 3D model
-/// (docs/board-sketch-references.md §5.4, §5.5): its trace in the board
-/// plane and how it resolves. Written by the host's trace
-/// (`layout::dimensions::model::refresh`) whenever a dimension or the
-/// package it was traced in changes, and kept with the document like the
-/// solved board, so checks, fabrication preflight and the canvas read it
-/// without Solidcraft. A lost or inexact reference keeps the geometry it
-/// had last.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// What the host found for one face, edge or vertex of a part's 3D model:
+/// its trace in the board plane and how it resolves.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelTrace {
     /// The reference: a `face`, `edge` or `vertex` feature.
@@ -352,9 +349,7 @@ pub struct ModelTrace {
     /// The package revision it was traced in; `None` once the part is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<PackageRef>,
-    /// The model design it was traced on (`layout::dimensions::model::
-    /// design_key`): a new package revision with the same design keeps
-    /// its names exact, so only another design can make a name inexact.
+    /// The model design it was traced on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design: Option<crate::ids::ContentHash>,
     pub status: ReferenceStatus,

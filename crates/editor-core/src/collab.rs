@@ -11,7 +11,7 @@ use crate::diagnostics::{Error, Result};
 use crate::format;
 use crate::ids::{ContentHash, Id};
 use crate::instances::blocks::BlockCommand;
-use crate::layout::{LayoutCommand, RouteRequest};
+use crate::layout::LayoutCommand;
 use crate::library::Drafts;
 use crate::model::{LocalIdLease, Project, WireEnd};
 use crate::permission::Class;
@@ -990,7 +990,14 @@ fn compute_instance_inverse(
             let old = before.instance(*instance)?;
             vec![Operation::Instance(InstanceCommand::SetCompanion {
                 instance: *instance,
-                target: old.companion_of.clone(),
+                target: old.companion_of,
+            })]
+        }
+        InstanceCommand::SetAlternates { instance, .. } => {
+            let old = before.instance(*instance)?;
+            vec![Operation::Instance(InstanceCommand::SetAlternates {
+                instance: *instance,
+                alternates: old.alternates.clone(),
             })]
         }
         InstanceCommand::SetNoConnect {
@@ -1071,26 +1078,86 @@ fn compute_layout_inverse(
     outcome: &Outcome,
 ) -> Option<Vec<Operation>> {
     let inv = match cmd {
-        LayoutCommand::Move { instance, .. } => {
-            let old = before.placement_of(*instance)?;
-            vec![Operation::Layout(LayoutCommand::Move {
-                instance: *instance,
-                position: old.position,
-                rotation_deg: old.rotation_deg,
-                layer: old.layer,
+        LayoutCommand::MoveParts {
+            moves,
+            copper: None,
+        } => {
+            let mut back = Vec::with_capacity(moves.len());
+            for m in moves {
+                let old = before.placement_of(m.instance)?;
+                back.push(crate::layout::arrange::PartMove {
+                    instance: m.instance,
+                    position: old.position_mm(),
+                    rotation_deg: old.rotation_deg(),
+                    layer: old.layer,
+                });
+            }
+            if back.is_empty() {
+                return None;
+            }
+            vec![Operation::Layout(LayoutCommand::MoveParts {
+                moves: back,
+                copper: None,
             })]
         }
-        LayoutCommand::SetPlacementLock { instance, .. } => {
-            let old = before.placement_of(*instance)?;
-            vec![Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: *instance,
-                locked: old.locked,
-            })]
-        }
-        LayoutCommand::SetBoardSize { .. } => {
-            vec![Operation::Layout(LayoutCommand::SetBoardSize {
-                size: before.board_size,
-            })]
+        LayoutCommand::LockObjects { objects, .. } => {
+            let mut restore_locked = crate::layout::several::Objects::default();
+            let mut restore_unlocked = crate::layout::several::Objects::default();
+            for &id in &objects.parts {
+                let old = before.placement_of(id)?;
+                if old.locked {
+                    restore_locked.parts.push(id);
+                } else {
+                    restore_unlocked.parts.push(id);
+                }
+            }
+            for &id in &objects.tracks {
+                let old = before.tracks.iter().find(|t| t.id == id)?;
+                if old.locked {
+                    restore_locked.tracks.push(id);
+                } else {
+                    restore_unlocked.tracks.push(id);
+                }
+            }
+            for &id in &objects.vias {
+                let old = before.via(id)?;
+                if old.locked {
+                    restore_locked.vias.push(id);
+                } else {
+                    restore_unlocked.vias.push(id);
+                }
+            }
+            for &id in &objects.fills {
+                let old = before.fills.iter().find(|f| f.id == id)?;
+                if old.locked {
+                    restore_locked.fills.push(id);
+                } else {
+                    restore_unlocked.fills.push(id);
+                }
+            }
+            let has_any = |o: &crate::layout::several::Objects| {
+                !o.parts.is_empty()
+                    || !o.tracks.is_empty()
+                    || !o.vias.is_empty()
+                    || !o.fills.is_empty()
+            };
+            let mut ops = Vec::new();
+            if has_any(&restore_locked) {
+                ops.push(Operation::Layout(LayoutCommand::LockObjects {
+                    objects: restore_locked,
+                    locked: true,
+                }));
+            }
+            if has_any(&restore_unlocked) {
+                ops.push(Operation::Layout(LayoutCommand::LockObjects {
+                    objects: restore_unlocked,
+                    locked: false,
+                }));
+            }
+            if ops.is_empty() {
+                return None;
+            }
+            ops
         }
         LayoutCommand::SetFabrication(_) => {
             vec![Operation::Layout(LayoutCommand::SetFabrication(
@@ -1101,67 +1168,64 @@ fn compute_layout_inverse(
             let Outcome::ViaAdded { via } = outcome else {
                 return None;
             };
-            vec![Operation::Layout(LayoutCommand::DeleteVia { id: *via })]
+            vec![Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: crate::layout::several::Objects {
+                    vias: vec![*via],
+                    ..Default::default()
+                },
+            })]
         }
         LayoutCommand::MoveVia { id, .. } => {
             let old = before.via(*id)?;
             vec![Operation::Layout(LayoutCommand::MoveVia {
                 id: *id,
-                position: old.position,
+                position: old.position_mm(),
             })]
         }
-        LayoutCommand::SetViaLock { id, .. } => {
-            let old = before.via(*id)?;
-            vec![Operation::Layout(LayoutCommand::SetViaLock {
-                id: *id,
-                locked: old.locked,
-            })]
-        }
-        LayoutCommand::SetViaTented { id, .. } => {
-            let old = before.via(*id)?;
-            vec![Operation::Layout(LayoutCommand::SetViaTented {
-                id: *id,
-                tented: old.tented,
-            })]
+        LayoutCommand::ViaEdit { ids, .. } => {
+            let mut ops = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let old = before.via(id)?;
+                ops.push(Operation::Layout(LayoutCommand::ViaEdit {
+                    ids: vec![id],
+                    drill_nm: Some(old.drill_nm),
+                    diameter_nm: Some(old.diameter_nm),
+                    span: Some(old.span),
+                    tenting: Some(old.tenting),
+                    fill: Some(old.fill),
+                    backdrill: Some(old.backdrill),
+                }));
+            }
+            if ops.is_empty() {
+                return None;
+            }
+            ops
         }
         LayoutCommand::Route { .. } => {
             let before_ids: BTreeSet<Id> = before.tracks.iter().map(|t| t.id).collect();
-            let added: Vec<Operation> = after
+            let added: Vec<Id> = after
                 .tracks
                 .iter()
                 .filter(|t| !before_ids.contains(&t.id))
-                .map(|t| Operation::Layout(LayoutCommand::DeleteTrack { id: t.id }))
+                .map(|t| t.id)
                 .collect();
             if added.is_empty() {
                 return None;
             }
-            added
-        }
-        LayoutCommand::DeleteTrack { id } => {
-            let old = before.tracks.iter().find(|t| t.id == *id)?;
-            vec![Operation::Layout(LayoutCommand::Route {
-                request: RouteRequest {
-                    net: old.net,
-                    start: old.start,
-                    end: old.end,
-                    width: old.width,
-                    layer: old.layer,
+            vec![Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: crate::layout::several::Objects {
+                    tracks: added,
+                    ..Default::default()
                 },
-            })]
-        }
-        LayoutCommand::SetTrackLock { id, .. } => {
-            let old = before.tracks.iter().find(|t| t.id == *id)?;
-            vec![Operation::Layout(LayoutCommand::SetTrackLock {
-                id: *id,
-                locked: old.locked,
             })]
         }
         LayoutCommand::SetTrack { id, .. } => {
             let old = before.tracks.iter().find(|t| t.id == *id)?;
             vec![Operation::Layout(LayoutCommand::SetTrack {
                 id: *id,
-                width: Some(old.width),
+                width: Some(old.width_mm()),
                 layer: Some(old.layer),
+                teardrop: Some(old.teardrop),
             })]
         }
         _ => return None,
@@ -1456,11 +1520,14 @@ mod tests {
         // A moves R1; B moves R2 concurrently.
         let mut env1 = a
             .apply_local(
-                Operation::Layout(LayoutCommand::Move {
-                    instance: r1,
-                    position: [22.0, 12.0],
-                    rotation_deg: 90.0,
-                    layer: Layer::Top,
+                Operation::Layout(LayoutCommand::MoveParts {
+                    moves: vec![crate::layout::arrange::PartMove {
+                        instance: r1,
+                        position: [22.0, 12.0],
+                        rotation_deg: 90.0,
+                        layer: Layer::Top,
+                    }],
+                    copper: None,
                 }),
                 200,
             )?
@@ -1470,11 +1537,14 @@ mod tests {
 
         let mut env2 = b
             .apply_local(
-                Operation::Layout(LayoutCommand::Move {
-                    instance: r2,
-                    position: [34.0, 18.0],
-                    rotation_deg: 180.0,
-                    layer: Layer::Top,
+                Operation::Layout(LayoutCommand::MoveParts {
+                    moves: vec![crate::layout::arrange::PartMove {
+                        instance: r2,
+                        position: [34.0, 18.0],
+                        rotation_deg: 180.0,
+                        layer: Layer::Top,
+                    }],
+                    copper: None,
                 }),
                 201,
             )?
@@ -1503,10 +1573,10 @@ mod tests {
             .project()
             .placement_of(r2)
             .ok_or_else(|| Error::NotFound("R2 missing".into()))?;
-        assert_eq!(p_a_r1.position, [8.0, 8.0]);
-        assert_eq!(p_a_r1.rotation_deg, 0.0);
-        assert_eq!(p_a_r2.position, [34.0, 18.0]);
-        assert_eq!(p_a_r2.rotation_deg, 180.0);
+        assert_eq!(p_a_r1.position_mm(), [8.0, 8.0]);
+        assert_eq!(p_a_r1.rotation_deg(), 0.0);
+        assert_eq!(p_a_r2.position_mm(), [34.0, 18.0]);
+        assert_eq!(p_a_r2.rotation_deg(), 180.0);
         assert_eq!(a.canonical_project_sha256()?, b.canonical_project_sha256()?);
         Ok(())
     }

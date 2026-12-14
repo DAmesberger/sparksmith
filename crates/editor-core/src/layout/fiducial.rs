@@ -78,7 +78,7 @@ pub struct PlacedFiducial {
 /// it.
 pub fn placed_fiducials(project: &Project) -> Vec<PlacedFiducial> {
     let keepouts = placed_keepouts(project);
-    let board_mask = project.rules.effective().mask.expansion;
+    let board_mask = project.rules.effective().mask.expansion_nm.to_mm_f64();
     let mut out = Vec::new();
     for pad in placed_pads(project)
         .into_iter()
@@ -240,7 +240,7 @@ fn copper_findings(project: &Project, fiducials: &[PlacedFiducial]) -> Vec<Findi
         for t in project.tracks.iter().filter(|t| t.layer == layer) {
             if f.clear
                 .iter()
-                .any(|ring| stroke_enters(&[t.start, t.end], t.width, ring))
+                .any(|ring| stroke_enters(&[t.start_mm(), t.end_mm()], t.width_mm(), ring))
             {
                 out.push(Finding::new(
                     FindingCode::BoardFiducialCopper,
@@ -258,7 +258,7 @@ fn copper_findings(project: &Project, fiducials: &[PlacedFiducial]) -> Vec<Findi
         for v in project.vias.iter().filter(|v| v.on(layer, &layers)) {
             if f.clear
                 .iter()
-                .any(|ring| stroke_enters(&[v.position], v.diameter, ring))
+                .any(|ring| stroke_enters(&[v.position_mm()], v.diameter_mm(), ring))
             {
                 out.push(Finding::new(
                     FindingCode::BoardFiducialCopper,

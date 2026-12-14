@@ -337,7 +337,8 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 pin_rules: _,
                 marking,
                 review: _,
-                generic: _,
+                sim_models: _,
+                thermal: _,
             } = component;
             if let Some(marking) = marking {
                 marking_refs(marking, map)?;
@@ -747,8 +748,9 @@ pub fn named_assets(definition: &Definition) -> Result<Vec<ContentHash>> {
         return Ok(hashes.into_iter().collect());
     }
     if let Definition::Component(component) = definition {
-        let hashes: BTreeSet<ContentHash> =
+        let mut hashes: BTreeSet<ContentHash> =
             component.marking.iter().flat_map(|m| m.artwork()).collect();
+        hashes.extend(component.sim_models.iter().map(|m| m.asset));
         return Ok(hashes.into_iter().collect());
     }
     let Definition::Part(part) = definition else {

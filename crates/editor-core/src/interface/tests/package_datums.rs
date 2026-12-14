@@ -182,8 +182,8 @@ pub(super) fn a_part_file_opening_reaches_the_board_frame() -> Fallible {
                 .find(|p| p.instance == instance)
                 .ok_or("placement")?;
             placement.layer = layer;
-            placement.rotation_deg = rotation;
-            placement.position = [17.5, -6.25];
+            placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(rotation)?;
+            placement.position = crate::units::PointNm::from_mm_f64_rounded([17.5, -6.25])?;
             let placement = placement.clone();
             let datums = instance_datums(&project, instance)?;
             let [placed] = datums.as_slice() else {

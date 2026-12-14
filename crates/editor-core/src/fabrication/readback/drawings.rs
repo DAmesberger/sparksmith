@@ -116,7 +116,7 @@ fn design(
             .placements
             .iter()
             .filter(|p| p.layer == layer && project.instance(p.instance).is_some())
-            .map(|p| (p.instance, (p.position, p.rotation_deg)))
+            .map(|p| (p.instance, (p.position_mm(), p.rotation_deg())))
             .collect();
         let printed = data
             .sides

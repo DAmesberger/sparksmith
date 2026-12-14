@@ -22,9 +22,9 @@ use crate::interface::publish::{candidate, record};
 use crate::interface::{InterfaceCommand, Sidecar};
 use crate::issues::Severity;
 use crate::layout::LayoutCommand;
-use crate::model::assembly_link::{Consumer, UnexportedUse, UseKind};
+use crate::model::assembly_link::{AssemblyLinkId, Consumer, UnexportedUse, UseKind};
 use crate::model::interface::{MAX_PUBLISHED_FILES, Slot, Tier};
-use crate::{Engine, Operation};
+use crate::{Engine, Operation, Outcome};
 
 const SOURCE: InterfaceSourceId = InterfaceSourceId(0x005e_edb5);
 /// The linked design file's hash when the board read it.
@@ -56,6 +56,7 @@ fn publish(engine: &mut Engine, written: ContentHash) -> Fallible<Sidecar> {
 
 fn read(file_sha256: ContentHash, board: Option<ContentHash>) -> AssemblyRead {
     AssemblyRead {
+        label: String::new(),
         assembly_hint: "assembly.solidcraft".into(),
         design_hint: "board.solidcraft".into(),
         component: "Board".into(),
@@ -82,11 +83,14 @@ fn nudge(engine: &mut Engine) -> Fallible {
     let dx = if engine.revision() % 4 < 2 { 2.0 } else { -2.0 };
     apply(
         engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: [position[0] + dx, position[1]],
-            rotation_deg,
-            layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance,
+                position: [position[0] + dx, position[1]],
+                rotation_deg,
+                layer,
+            }],
+            copper: None,
         }),
     )?;
     Ok(())
@@ -101,16 +105,20 @@ fn codes(engine: &Engine) -> Vec<String> {
 
 /// The demo published once (file 1) and linked by a linked design holding
 /// that file.
-fn agreed() -> Fallible<Engine> {
+fn agreed() -> Fallible<(Engine, AssemblyLinkId)> {
     let mut engine = with_openings()?;
     publish(&mut engine, file(1))?;
-    apply(
-        &mut engine,
+    let revision = engine.revision();
+    let link = match engine.apply(
+        revision,
         Operation::Assembly(AssemblyCommand::RecordLink {
             read: read(LINKED_DESIGN, Some(file(1))),
         }),
-    )?;
-    Ok(engine)
+    )? {
+        Outcome::AssemblyLinkAdded { link } => link,
+        other => return Err(format!("expected AssemblyLinkAdded, got {other:?}").into()),
+    };
+    Ok((engine, link))
 }
 
 /// Conflict row "the linked design holds an older board": the hash on the
@@ -121,7 +129,7 @@ fn agreed() -> Fallible<Engine> {
 /// an older board without a revision.
 #[test]
 fn b5_a_linked_design_holding_an_older_board_is_reported() -> Fallible {
-    let mut engine = agreed()?;
+    let (mut engine, link) = agreed()?;
     assert!(codes(&engine).is_empty());
     assert_eq!(
         assembly_link::status(engine.project(), FileCheck::Found(LINKED_DESIGN)).state,
@@ -164,6 +172,7 @@ fn b5_a_linked_design_holding_an_older_board_is_reported() -> Fallible {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link,
             read: read(LINKED_DESIGN, Some(file(2))),
             resolve: Vec::new(),
         }),
@@ -172,7 +181,7 @@ fn b5_a_linked_design_holding_an_older_board_is_reported() -> Fallible {
 
     // A file this board never wrote.
     let mut project = engine.project().clone();
-    if let Some(link) = project.assembly_link.as_deref_mut() {
+    if let Some(link) = project.assembly_links.first_mut() {
         link.board_sha256 = Some(file(9));
     }
     assert_eq!(
@@ -203,7 +212,7 @@ fn b5_a_linked_design_holding_an_older_board_is_reported() -> Fallible {
 /// `board::fixed_tests`).
 #[test]
 fn b5_both_changed_asks_for_the_preview() -> Fallible {
-    let mut engine = agreed()?;
+    let (mut engine, link) = agreed()?;
     nudge(&mut engine)?;
     publish(&mut engine, file(2))?;
     let status = assembly_link::status(engine.project(), FileCheck::Found(EDITED));
@@ -219,7 +228,7 @@ fn b5_both_changed_asks_for_the_preview() -> Fallible {
     );
     // The linked design changed alone: only stale.
     let mut alone = engine.project().clone();
-    if let Some(link) = alone.assembly_link.as_deref_mut() {
+    if let Some(link) = alone.assembly_links.first_mut() {
         link.board_sha256 = Some(file(2));
     }
     let codes: Vec<String> = assembly_link::status(&alone, FileCheck::Found(EDITED))
@@ -234,6 +243,7 @@ fn b5_both_changed_asks_for_the_preview() -> Fallible {
     let stray = engine.apply(
         revision,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link,
             read: read(EDITED, Some(file(1))),
             resolve: vec![assembly_link::Resolution {
                 item: assembly_link::ConflictItem::Reference(
@@ -249,12 +259,15 @@ fn b5_both_changed_asks_for_the_preview() -> Fallible {
     assert_eq!(error.rule(), Some(ASSEMBLY_BOTH_CHANGED));
     assert_eq!(engine.revision(), revision);
     assert_eq!(*engine.project(), before);
-    assert!(assembly_link::conflicts(engine.project(), &read(EDITED, Some(file(1)))).is_empty());
+    assert!(
+        assembly_link::conflicts(engine.project(), link, &read(EDITED, Some(file(1)))).is_empty()
+    );
     // Nothing both changed: applied. The linked design still holds the
     // earlier board.
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link,
             read: read(EDITED, Some(file(1))),
             resolve: Vec::new(),
         }),
@@ -267,6 +280,7 @@ fn b5_both_changed_asks_for_the_preview() -> Fallible {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link,
             read: read(EDITED, Some(file(2))),
             resolve: Vec::new(),
         }),
@@ -382,7 +396,7 @@ fn b5_consumers_are_checked_by_slot() -> Fallible {
         .slot;
     for slot in [other, Slot(published.slot_count() + 7)] {
         let mut project = engine.project().clone();
-        if let Some(link) = project.assembly_link.as_deref_mut() {
+        if let Some(link) = project.assembly_links.first_mut() {
             link.consumers = vec![consumer(slot)];
         }
         let broken = assembly_link::broken(&project);

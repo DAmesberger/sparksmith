@@ -679,7 +679,8 @@ mod tests {
             _cancel: Option<&AtomicBool>,
         ) -> Result<PriorBatch, String> {
             let (cols, rows) = (40usize, 40usize);
-            let pitch = (project.board_size[0].max(project.board_size[1]) + 2.0) / 40.0;
+            let [bw, bh] = project.board_size_mm();
+            let pitch = (bw.max(bh) + 2.0) / 40.0;
             let n = rows * cols;
             let layers: Vec<PriorLayer> = project
                 .stackup

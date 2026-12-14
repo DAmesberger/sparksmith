@@ -47,9 +47,9 @@ fn inventory_copper(project: &Project, layer: CopperLayer, bitmap: &mut Bitmap) 
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
         bitmap.render(
             &Shape::Capsule {
-                a: track.start,
-                b: track.end,
-                r: track.width / 2.0,
+                a: track.start_mm(),
+                b: track.end_mm(),
+                r: track.width_mm() / 2.0,
             },
             true,
         );
@@ -58,16 +58,16 @@ fn inventory_copper(project: &Project, layer: CopperLayer, bitmap: &mut Bitmap) 
     for via in project.vias.iter().filter(|v| v.on(layer, &layers)) {
         bitmap.render(
             &Shape::Disc {
-                c: via.position,
-                r: via.diameter / 2.0,
+                c: via.position_mm(),
+                r: via.diameter_mm() / 2.0,
             },
             true,
         );
     }
     for fill in project.fills.iter().filter(|f| f.layer == layer) {
         for region in fill.computed.iter().flat_map(|c| &c.regions) {
-            let mut contours = vec![region.outer.clone()];
-            contours.extend(region.holes.iter().cloned());
+            let mut contours = vec![region.outer_mm()];
+            contours.extend(region.holes_mm());
             bitmap.render(&Shape::Poly { contours }, true);
         }
     }
@@ -268,7 +268,7 @@ fn keep_away(project: &Project, set: &FabricationSet) -> Fallible<(f64, f64)> {
                 .flat_map(|c| &c.regions)
                 .flat_map(|r| &r.outer)
             {
-                extent = extent.including(*p);
+                extent = extent.including(p.to_mm_f64());
             }
         }
         let mut wide = Bitmap::new(
@@ -324,7 +324,7 @@ fn keep_away(project: &Project, set: &FabricationSet) -> Fallible<(f64, f64)> {
         }
         for t in project.tracks.iter().filter(|t| t.layer == layer) {
             let gap = limits.clearance(CopperObject::Fill, None, CopperObject::Track, Some(t.net));
-            let (a, b, r) = (t.start, t.end, t.width / 2.0);
+            let (a, b, r) = (t.start_mm(), t.end_mm(), t.width_mm() / 2.0);
             conductors.push((
                 Shape::Capsule { a, b, r },
                 Shape::Capsule {
@@ -338,7 +338,7 @@ fn keep_away(project: &Project, set: &FabricationSet) -> Fallible<(f64, f64)> {
         let layers = project.stackup.layers();
         for v in project.vias.iter().filter(|v| v.on(layer, &layers)) {
             let gap = limits.clearance(CopperObject::Fill, None, CopperObject::Via, Some(v.net));
-            let (c, r) = (v.position, v.diameter / 2.0);
+            let (c, r) = (v.position_mm(), v.diameter_mm() / 2.0);
             conductors.push((
                 Shape::Disc { c, r },
                 Shape::Disc {
@@ -370,8 +370,8 @@ fn keep_away(project: &Project, set: &FabricationSet) -> Fallible<(f64, f64)> {
                 .filter(|f| f.layer == layer && net.is_some() && f.net == *net)
             {
                 for region in f.computed.iter().flat_map(|c| &c.regions) {
-                    let mut contours = vec![region.outer.clone()];
-                    contours.extend(region.holes.iter().cloned());
+                    let mut contours = vec![region.outer_mm()];
+                    contours.extend(region.holes_mm());
                     own.render(&Shape::Poly { contours }, true);
                 }
             }
@@ -412,8 +412,15 @@ fn plotted_fill_copper_keeps_away_from_other_copper_and_the_board_edge() -> Fall
     let mut island = Engine::showcase()?;
     let fill = island.project().fills.first().ok_or("a fill")?;
     let (id, mut copper) = (fill.id, fill.computed.clone().ok_or("copper")?);
+    let pt =
+        |x: f64, y: f64| crate::units::PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default();
     copper.regions.push(crate::model::fill::FilledRegion {
-        outer: vec![[90.0, 80.0], [91.0, 80.0], [91.0, 81.0], [90.0, 81.0]],
+        outer: vec![
+            pt(90.0, 80.0),
+            pt(91.0, 80.0),
+            pt(91.0, 81.0),
+            pt(90.0, 81.0),
+        ],
         holes: Vec::new(),
     });
     island.apply(
@@ -442,7 +449,7 @@ fn plotted_fill_copper_keeps_away_from_other_copper_and_the_board_edge() -> Fall
                 a: crate::rules::CopperObject::Fill,
                 b: crate::rules::CopperObject::Track,
             },
-            value: crate::rules::RuleValue::Length(0.2),
+            value: crate::rules::RuleValue::Length(crate::units::Nm::from_mm_f64_rounded(0.2)?),
         }),
     )?;
     let key = crate::layout::fill::inputs_key(gate.project(), g.fill)?;
@@ -453,7 +460,12 @@ fn plotted_fill_copper_keeps_away_from_other_copper_and_the_board_edge() -> Fall
             copper: Box::new(crate::model::fill::FilledCopper {
                 key,
                 regions: vec![crate::model::fill::FilledRegion {
-                    outer: vec![[46.0, 34.15], [54.0, 34.15], [54.0, 37.0], [46.0, 37.0]],
+                    outer: vec![
+                        pt(46.0, 34.15),
+                        pt(54.0, 34.15),
+                        pt(54.0, 37.0),
+                        pt(46.0, 37.0),
+                    ],
                     holes: Vec::new(),
                 }],
                 removed_islands: 0,

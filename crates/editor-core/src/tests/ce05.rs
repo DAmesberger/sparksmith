@@ -508,7 +508,7 @@ fn ce05_power_unit_decisions_and_regrouping_are_explicit() -> Result<()> {
     assert!((4..=6).all(|t| !wire_run(&engine, ep(u2, t)).is_empty()));
 
     // Save and reopen keeps pins, unit states and markers.
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project(), engine.project());
     assert_eq!(inspect(&reopened, u2)?, inspect(&engine, u2)?);
     Ok(())

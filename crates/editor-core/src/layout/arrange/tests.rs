@@ -49,11 +49,14 @@ fn three(at: [Point; 3]) -> Fallible<(Engine, [Id; 3])> {
 }
 
 fn mv(instance: Id, position: Point) -> Operation {
-    Operation::Layout(LayoutCommand::Move {
-        instance,
-        position,
-        rotation_deg: 0.0,
-        layer: Layer::Top,
+    Operation::Layout(LayoutCommand::MoveParts {
+        moves: vec![PartMove {
+            instance,
+            position,
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }],
+        copper: None,
     })
 }
 
@@ -150,7 +153,7 @@ fn distribute_leaves_equal_gaps_between_outlines() -> Fallible {
     assert!(near(gap(a, b), gap(b, c)), "{} vs {}", gap(a, b), gap(b, c));
     // Width 30 − 8 between the outer datums, three equal outlines: the
     // middle one's datum is halfway.
-    let r3_at = engine.project().placement_of(r3).ok_or("R3")?.position;
+    let r3_at = engine.project().placement_of(r3).ok_or("R3")?.position_mm();
     assert!(near(r3_at[0], 19.0) && near(r3_at[1], 4.0), "{r3_at:?}");
     engine.undo()?;
     assert_eq!(engine.project(), &start, "one undo step");
@@ -187,8 +190,11 @@ fn align_and_distribute_refuse_and_change_nothing() -> Fallible {
     assert!(refused(&mut engine, two)?.contains("at least 3"));
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -200,15 +206,21 @@ fn align_and_distribute_refuse_and_change_nothing() -> Fallible {
     // R3 is lowest: aligning bottoms leaves it, and locked it does not refuse.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: false,
         }),
     )?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r3,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r3],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -262,19 +274,24 @@ fn move_parts_carries_the_copper_between_them() -> Fallible {
     engine.apply(engine.revision(), moves([2.0, 3.0]))?;
     let track = engine.project().tracks.first().ok_or("no track")?;
     assert_eq!(engine.project().tracks.len(), 1);
+    let start_mm = track.start_mm();
+    let end_mm = track.end_mm();
     assert!(
-        near(track.start[0], 13.2)
-            && near(track.start[1], 13.0)
-            && near(track.end[0], 25.8)
-            && near(track.end[1], 13.0),
+        near(start_mm[0], 13.2)
+            && near(start_mm[1], 13.0)
+            && near(end_mm[0], 25.8)
+            && near(end_mm[1], 13.0),
         "{track:?}"
     );
     engine.undo()?;
     assert_eq!(engine.project(), &before, "one undo step");
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r2,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;

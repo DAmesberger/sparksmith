@@ -49,10 +49,12 @@ pub(super) fn place(
         physical(&refs),
         designator,
     )?;
+    let position = crate::units::PointNm::from_mm_f64_rounded(position)?;
+    let rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(rotation_deg)?;
     project.placements.push(Placement {
         instance,
         position,
-        rotation_deg,
+        rotation_mdeg,
         layer,
         locked: false,
         fill_override: Default::default(),

@@ -66,8 +66,8 @@ fn unit(a: Point, b: Point) -> Option<Point> {
 
 fn end_point(track: &Track, end: TrackEnd) -> Point {
     match end {
-        TrackEnd::Start => track.start,
-        TrackEnd::End => track.end,
+        TrackEnd::Start => track.start_mm(),
+        TrackEnd::End => track.end_mm(),
     }
 }
 
@@ -153,7 +153,7 @@ fn find_far_neighbor<'a>(
     let neighbor = project.tracks.get(other)?;
     if neighbor.locked
         || neighbor.layer != track.layer
-        || (neighbor.width - track.width).abs() > 1e-9
+        || (neighbor.width_mm() - track.width_mm()).abs() > 1e-9
     {
         return None;
     }
@@ -348,7 +348,7 @@ fn grip_corner<'a>(
         branches.push(Branch {
             anchor,
             fixed_prefix,
-            width: bt.width,
+            width: bt.width_mm(),
             orig_dir: unit(anchor, vertex),
             pins,
             far_neighbor,
@@ -376,9 +376,10 @@ fn grip_corner<'a>(
 
         // Start-side half of the split host track.
         let b_pins: Vec<Point> = before_pins.iter().map(|(_, p)| *p).collect();
+        let ht_start = ht.start_mm();
         let (b_prefix, b_anchor) = match b_pins.last().copied() {
-            Some(pin) => (Some(ht.start), pin),
-            None => (None, ht.start),
+            Some(pin) => (Some(ht_start), pin),
+            None => (None, ht_start),
         };
         let b_neighbor = b_prefix
             .is_none()
@@ -387,7 +388,7 @@ fn grip_corner<'a>(
         branches.push(Branch {
             anchor: b_anchor,
             fixed_prefix: b_prefix,
-            width: ht.width,
+            width: ht.width_mm(),
             orig_dir: unit(b_anchor, vertex),
             pins: b_pins,
             far_neighbor: b_neighbor,
@@ -395,9 +396,10 @@ fn grip_corner<'a>(
 
         // End-side half of the split host track.
         let a_pins: Vec<Point> = after_pins.iter().map(|(_, p)| *p).collect();
+        let ht_end = ht.end_mm();
         let (a_prefix, a_anchor) = match a_pins.last().copied() {
-            Some(pin) => (Some(ht.end), pin),
-            None => (None, ht.end),
+            Some(pin) => (Some(ht_end), pin),
+            None => (None, ht_end),
         };
         let a_neighbor = a_prefix
             .is_none()
@@ -406,7 +408,7 @@ fn grip_corner<'a>(
         branches.push(Branch {
             anchor: a_anchor,
             fixed_prefix: a_prefix,
-            width: ht.width,
+            width: ht.width_mm(),
             orig_dir: unit(a_anchor, vertex),
             pins: a_pins,
             far_neighbor: a_neighbor,
@@ -511,9 +513,9 @@ fn build_moved(
     let unchanged = orig.len() == segments.len()
         && orig.iter().all(|(_, t)| {
             segments.iter().any(|&(a, b, w)| {
-                (t.width - w).abs() < 1e-9
-                    && ((distance(t.start, a) < 1e-9 && distance(t.end, b) < 1e-9)
-                        || (distance(t.start, b) < 1e-9 && distance(t.end, a) < 1e-9))
+                (t.width_mm() - w).abs() < 1e-9
+                    && ((distance(t.start_mm(), a) < 1e-9 && distance(t.end_mm(), b) < 1e-9)
+                        || (distance(t.start_mm(), b) < 1e-9 && distance(t.end_mm(), a) < 1e-9))
             })
         });
 
@@ -530,10 +532,11 @@ fn build_moved(
             out.edits.replace.push(Track {
                 id: existing.id,
                 net,
-                start: a,
-                end: b,
-                width: w,
+                start: crate::units::PointNm::from_mm_f64_rounded(a).unwrap_or(existing.start),
+                end: crate::units::PointNm::from_mm_f64_rounded(b).unwrap_or(existing.end),
+                width_nm: crate::units::Nm::from_mm_f64_rounded(w).unwrap_or(existing.width_nm),
                 layer,
+                teardrop: existing.teardrop,
                 locked: false,
             });
             out.undo.replace.push((*existing).clone());
@@ -850,7 +853,7 @@ fn direct_candidates(grip: &CornerGrip<'_>, target: Point, posture: Posture) -> 
 fn leaves_pours(ctx: &Ctx<'_>, copper: &Moved) -> bool {
     let mut was = copper.hidden.iter().filter_map(|k| ctx.base_track(*k));
     was.any(|t| {
-        let met = pours_met(ctx.project, t.net, t.layer, &[(t.start, t.end)]);
+        let met = pours_met(ctx.project, t.net, t.layer, &[(t.start_mm(), t.end_mm())]);
         let now: Vec<(Point, Point)> = copper
             .pieces
             .iter()

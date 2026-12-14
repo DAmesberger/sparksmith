@@ -119,12 +119,12 @@ pub fn looser_choice(rules: &ProjectRules, key: RuleKey, value: f64) -> Option<S
                 continue;
             };
             if let RuleValue::Length(limit) = key.get(other.rules())
-                && value >= limit - 1e-9
+                && value >= limit.to_mm_f64() - 1e-9
             {
                 return Some(format!(
                     "{} allows {} mm under {}: {}",
                     profile.name,
-                    mm(limit),
+                    mm(limit.to_mm_f64()),
                     option.name,
                     choice.name
                 ));
@@ -142,7 +142,8 @@ pub fn cite(rules: &ProjectRules, key: RuleKey) -> String {
 /// The effective length of `key` with its cite (0 for a non-length key).
 pub fn need(rules: &ProjectRules, effective: &DesignRules, key: RuleKey) -> Need {
     let mm = match key.get(effective) {
-        RuleValue::Length(mm) | RuleValue::Area(mm) => mm,
+        RuleValue::Length(nm) => nm.to_mm_f64(),
+        RuleValue::Area(um2) => um2 as f64 / 1_000_000.0,
         _ => 0.0,
     };
     let source = rules.source_of(key);
@@ -276,12 +277,13 @@ impl<'a> BoardRules<'a> {
     /// how far apart the board checks look for a pair to compare.
     pub fn max_clearance(&self) -> f64 {
         let pairs = self.pairs.iter().flatten().copied();
-        let classes = self
-            .project
-            .net_classes
-            .iter()
-            .flat_map(|c| c.clearance.into_iter().chain(c.fill_clearance));
-        let class_pairs = self.project.class_clearances.iter().map(|p| p.mm);
+        let classes = self.project.net_classes.iter().flat_map(|c| {
+            c.clearance_nm
+                .into_iter()
+                .chain(c.fill_clearance_nm)
+                .map(crate::units::Nm::to_mm_f64)
+        });
+        let class_pairs = self.project.class_clearances.iter().map(|p| p.mm());
         pairs
             .chain(classes)
             .chain(class_pairs)
@@ -349,7 +351,7 @@ impl<'a> BoardRules<'a> {
             && let (Some(ca), Some(cb)) = (ca, cb)
             && let Some(pair) = self.project.class_clearances.iter().find(|p| p.is(ca, cb))
         {
-            best = best.max(pair.mm);
+            best = best.max(pair.mm());
         }
         best
     }
@@ -367,7 +369,7 @@ impl<'a> BoardRules<'a> {
             .find(|p| p.isolation && p.is(ca, cb))?;
         let name = |c| self.project.class(c).map_or("?", |c| c.name.as_str());
         Some(Need {
-            mm: pair.mm,
+            mm: pair.mm(),
             source: format!("net classes {} and {}", name(pair.a), name(pair.b)),
             rule: "isolation".into(),
             profile_rule: None,
@@ -428,17 +430,17 @@ mod tests {
         NetClass {
             id: NetClassId(id),
             name: name.into(),
-            track_width: None,
-            track_width_min: None,
-            clearance,
-            fill_clearance: None,
-            via_drill: None,
-            via_diameter: None,
+            track_width_nm: None,
+            track_width_min_nm: None,
+            clearance_nm: clearance.and_then(|v| crate::units::Nm::from_mm_f64_rounded(v).ok()),
+            fill_clearance_nm: None,
+            via_drill_nm: None,
+            via_diameter_nm: None,
             vias: None,
             layers: None,
             moved_layers: Vec::new(),
-            diff_pair_width: None,
-            diff_pair_gap: None,
+            diff_pair_width_nm: None,
+            diff_pair_gap_nm: None,
             fill_connection: None,
             signal: Default::default(),
             electrical: None,
@@ -465,12 +467,12 @@ mod tests {
                 a: CopperObject::PthHole,
                 b: CopperObject::Pad,
             },
-            value: RuleValue::Length(0.4),
+            value: RuleValue::Length(crate::units::Nm::const_new(400_000)),
         });
         project.rules.net_classes = vec![
             class(1, "Power", Some(0.3)),
             NetClass {
-                fill_clearance: Some(0.35),
+                fill_clearance_nm: Some(crate::units::Nm::const_new(350_000)),
                 ..class(2, "Signal", None)
             },
         ];
@@ -487,7 +489,7 @@ mod tests {
         project.rules.class_clearances = vec![ClassClearance {
             a: NetClassId(1),
             b: NetClassId(2),
-            mm: 0.5,
+            nm: crate::units::Nm::const_new(500_000),
             isolation: false,
         }];
         let limits = BoardRules::of(&project);

@@ -418,9 +418,10 @@ fn widen_spurious_neckdowns(
         if !nominal.is_finite() || nominal <= 0.0 {
             continue;
         }
+        let nominal_nm = crate::units::Nm::from_mm_f64_rounded(nominal).unwrap_or_default();
         let mut narrow_by_layer: BTreeMap<CopperLayer, Vec<Id>> = BTreeMap::new();
         for t in &project.tracks {
-            if t.net == net && !t.locked && t.width + 1e-4 < nominal {
+            if t.net == net && !t.locked && t.width_mm() + 1e-4 < nominal {
                 narrow_by_layer.entry(t.layer).or_default().push(t.id);
             }
         }
@@ -442,7 +443,7 @@ fn widen_spurious_neckdowns(
                 let mut trial = project.clone();
                 for t in &mut trial.tracks {
                     if id_set.contains(&t.id) {
-                        t.width = nominal;
+                        t.width_nm = nominal_nm;
                     }
                 }
                 if router::check_committed(&trial, &id_set, &BTreeSet::new()).is_ok()
@@ -466,10 +467,10 @@ fn widen_spurious_neckdowns(
                 let Some(tr) = trial.tracks.iter_mut().find(|t| t.id == tid) else {
                     continue;
                 };
-                if tr.width + 1e-4 >= nominal {
+                if tr.width_mm() + 1e-4 >= nominal {
                     continue;
                 }
-                tr.width = nominal;
+                tr.width_nm = nominal_nm;
                 let mut changed = BTreeSet::new();
                 changed.insert(tid);
                 if router::check_committed(&trial, &changed, &BTreeSet::new()).is_ok()
@@ -672,8 +673,8 @@ fn eliminate_redundant_vias(
             if let Some(probe) = route_single_layer_replacement(
                 &trial,
                 net,
-                jog.via_a.position,
-                jog.via_b.position,
+                jog.via_a.position_mm(),
+                jog.via_b.position_mm(),
                 jog.width,
                 jog.main_layer,
                 old_total,
@@ -734,13 +735,13 @@ fn find_collapsible_via_branch(
 
     let mut adj_2d: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
     for (idx, t) in net_tracks.iter().enumerate() {
-        adj_2d.entry(quant_pt(t.start)).or_default().push(idx);
-        adj_2d.entry(quant_pt(t.end)).or_default().push(idx);
+        adj_2d.entry(quant_pt(t.start_mm())).or_default().push(idx);
+        adj_2d.entry(quant_pt(t.end_mm())).or_default().push(idx);
     }
 
     let mut via_by_q: BTreeMap<(i64, i64), usize> = BTreeMap::new();
     for (vi, v) in net_vias.iter().enumerate() {
-        via_by_q.insert(quant_pt(v.position), vi);
+        via_by_q.insert(quant_pt(v.position_mm()), vi);
     }
 
     let is_interior_node = |q: (i64, i64)| -> bool {
@@ -760,7 +761,7 @@ fn find_collapsible_via_branch(
         }
         if let Some(&vi) = via_by_q.get(&q) {
             let v = net_vias[vi];
-            if v.locked || via_touches_own_fill(project, net, v.position) {
+            if v.locked || via_touches_own_fill(project, net, v.position_mm()) {
                 return false;
             }
             v.on(t0.layer, &stack) && v.on(t1.layer, &stack)
@@ -784,7 +785,7 @@ fn find_collapsible_via_branch(
 
     for (vi, _) in sorted_vias {
         let seed_via = net_vias[vi];
-        let q_seed = quant_pt(seed_via.position);
+        let q_seed = quant_pt(seed_via.position_mm());
         if !is_interior_node(q_seed) {
             continue;
         }
@@ -813,12 +814,14 @@ fn find_collapsible_via_branch(
                 if !branch_tracks.insert(tr.id) {
                     return None;
                 }
-                branch_len += distance(tr.start, tr.end);
-                width = width.max(tr.width);
-                let (next_pt, next_q) = if quant_pt(tr.start) == prev_q {
-                    (tr.end, quant_pt(tr.end))
+                let tr_start = tr.start_mm();
+                let tr_end = tr.end_mm();
+                branch_len += distance(tr_start, tr_end);
+                width = width.max(tr.width_mm());
+                let (next_pt, next_q) = if quant_pt(tr_start) == prev_q {
+                    (tr_end, quant_pt(tr_end))
                 } else {
-                    (tr.start, quant_pt(tr.start))
+                    (tr_start, quant_pt(tr_start))
                 };
                 if !is_interior_node(next_q) {
                     return Some((next_q, next_pt, tr.layer));
@@ -911,7 +914,9 @@ fn find_redundant_via_jog(
     let vias: Vec<&Via> = project
         .vias
         .iter()
-        .filter(|v| v.net == net && !v.locked && !via_touches_own_fill(project, net, v.position))
+        .filter(|v| {
+            v.net == net && !v.locked && !via_touches_own_fill(project, net, v.position_mm())
+        })
         .collect();
     if vias.len() < 2 {
         return None;
@@ -922,9 +927,10 @@ fn find_redundant_via_jog(
     // Group tracks touching each via by layer.
     let via_layers = |v: &Via| -> BTreeMap<CopperLayer, Vec<&Track>> {
         let mut by_l: BTreeMap<CopperLayer, Vec<&Track>> = BTreeMap::new();
-        let tol = (v.diameter * 0.5).max(0.05);
+        let tol = (v.diameter_mm() * 0.5).max(0.05);
+        let v_pos = v.position_mm();
         for &t in &net_tracks {
-            if distance(t.start, v.position) <= tol || distance(t.end, v.position) <= tol {
+            if distance(t.start_mm(), v_pos) <= tol || distance(t.end_mm(), v_pos) <= tol {
                 by_l.entry(t.layer).or_default().push(t);
             }
         }
@@ -964,8 +970,8 @@ fn find_redundant_via_jog(
                 let pad_off_main_at_via = pads.iter().any(|p| {
                     p.net == net
                         && !p.on(main_layer)
-                        && (distance(p.position, va.position) <= va.diameter
-                            || distance(p.position, vb.position) <= vb.diameter)
+                        && (distance(p.position, va.position_mm()) <= va.diameter_mm()
+                            || distance(p.position, vb.position_mm()) <= vb.diameter_mm())
                 });
                 if pad_off_main_at_via {
                     continue;
@@ -1028,12 +1034,14 @@ fn trace_isolated_excursion(
     let mut width = 0.0_f64;
     let mut reached_b = false;
 
+    let va_pos = va.position_mm();
+    let vb_pos = vb.position_mm();
     // Seed with every off-main layer track incident to `va`.
     for &t in &off_tracks {
-        if distance(t.start, va.position) <= 0.05 || distance(t.end, va.position) <= 0.05 {
-            let key = (t.layer, quant_pt(va.position));
+        if distance(t.start_mm(), va_pos) <= 0.05 || distance(t.end_mm(), va_pos) <= 0.05 {
+            let key = (t.layer, quant_pt(va_pos));
             if visited_nodes.insert(key) {
-                frontier.push((t.layer, va.position));
+                frontier.push((t.layer, va_pos));
             }
         }
     }
@@ -1046,10 +1054,12 @@ fn trace_isolated_excursion(
             if t.layer != cur_layer || visited_tracks.contains(&t.id) {
                 continue;
             }
-            let other = if distance(t.start, pt) <= 0.05 {
-                t.end
-            } else if distance(t.end, pt) <= 0.05 {
-                t.start
+            let t_start = t.start_mm();
+            let t_end = t.end_mm();
+            let other = if distance(t_start, pt) <= 0.05 {
+                t_end
+            } else if distance(t_end, pt) <= 0.05 {
+                t_start
             } else {
                 continue;
             };
@@ -1057,13 +1067,13 @@ fn trace_isolated_excursion(
                 return None;
             }
             visited_tracks.insert(t.id);
-            width = width.max(t.width);
+            width = width.max(t.width_mm());
 
-            if distance(other, vb.position) <= 0.05 {
+            if distance(other, vb_pos) <= 0.05 {
                 reached_b = true;
                 continue;
             }
-            if distance(other, va.position) <= 0.05 {
+            if distance(other, va_pos) <= 0.05 {
                 continue;
             }
 
@@ -1076,33 +1086,37 @@ fn trace_isolated_excursion(
             }
             if net_tracks.iter().any(|mt| {
                 mt.layer == main_layer
-                    && (distance(mt.start, other) <= 0.05 || distance(mt.end, other) <= 0.05)
+                    && (distance(mt.start_mm(), other) <= 0.05
+                        || distance(mt.end_mm(), other) <= 0.05)
             }) {
                 return None;
             }
 
             // If an intermediate via sits at `other`, traverse across it if unlocked and not a plane stitch.
             if let Some(&iv) = all_net_vias.iter().find(|v| {
-                v.id != va.id && v.id != vb.id && distance(v.position, other) <= v.diameter * 0.6
+                v.id != va.id
+                    && v.id != vb.id
+                    && distance(v.position_mm(), other) <= v.diameter_mm() * 0.6
             }) {
-                if iv.locked || via_touches_own_fill(project, net, iv.position) {
+                let iv_pos = iv.position_mm();
+                if iv.locked || via_touches_own_fill(project, net, iv_pos) {
                     return None;
                 }
                 if pads
                     .iter()
-                    .any(|p| p.net == net && distance(p.position, iv.position) <= iv.diameter)
+                    .any(|p| p.net == net && distance(p.position, iv_pos) <= iv.diameter_mm())
                 {
                     return None;
                 }
                 interior_vias.insert(iv.id);
                 for &ot in &off_tracks {
                     if !visited_tracks.contains(&ot.id)
-                        && (distance(ot.start, iv.position) <= 0.05
-                            || distance(ot.end, iv.position) <= 0.05)
+                        && (distance(ot.start_mm(), iv_pos) <= 0.05
+                            || distance(ot.end_mm(), iv_pos) <= 0.05)
                     {
-                        let nkey = (ot.layer, quant_pt(iv.position));
+                        let nkey = (ot.layer, quant_pt(iv_pos));
                         if visited_nodes.insert(nkey) {
-                            frontier.push((ot.layer, iv.position));
+                            frontier.push((ot.layer, iv_pos));
                         }
                     }
                 }
@@ -1120,21 +1134,21 @@ fn trace_isolated_excursion(
     }
 
     // Verify no unvisited off-main track touches `va`, `vb`, or any interior node.
-    let qa = quant_pt(va.position);
-    let qb = quant_pt(vb.position);
+    let qa = quant_pt(va_pos);
+    let qb = quant_pt(vb_pos);
     let mut interior_qs: BTreeSet<(i64, i64)> = BTreeSet::new();
     for &t in &off_tracks {
         if visited_tracks.contains(&t.id) {
-            interior_qs.insert(quant_pt(t.start));
-            interior_qs.insert(quant_pt(t.end));
+            interior_qs.insert(quant_pt(t.start_mm()));
+            interior_qs.insert(quant_pt(t.end_mm()));
         }
     }
     for &t in &off_tracks {
         if visited_tracks.contains(&t.id) {
             continue;
         }
-        let qs = quant_pt(t.start);
-        let qe = quant_pt(t.end);
+        let qs = quant_pt(t.start_mm());
+        let qe = quant_pt(t.end_mm());
         if qs == qa
             || qe == qa
             || qs == qb
@@ -1183,7 +1197,7 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
         if v.net != net {
             continue;
         }
-        let q = quant_pt(v.position);
+        let q = quant_pt(v.position_mm());
         for &l in &layers {
             if v.on(l, &layers) {
                 fixed_anchors.insert((l, q));
@@ -1204,8 +1218,8 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
         tracks.sort_by_key(|t| t.id);
         let mut adj: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
         for (idx, t) in tracks.iter().enumerate() {
-            adj.entry(quant_pt(t.start)).or_default().push(idx);
-            adj.entry(quant_pt(t.end)).or_default().push(idx);
+            adj.entry(quant_pt(t.start_mm())).or_default().push(idx);
+            adj.entry(quant_pt(t.end_mm())).or_default().push(idx);
         }
 
         let is_junction = |q: (i64, i64), width: f64| -> bool {
@@ -1222,8 +1236,8 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
             let t1 = tracks[inc[1]];
             t0.locked
                 || t1.locked
-                || (t0.width - width).abs() > 1e-9
-                || (t1.width - width).abs() > 1e-9
+                || (t0.width_mm() - width).abs() > 1e-9
+                || (t1.width_mm() - width).abs() > 1e-9
         };
 
         let mut used = vec![false; tracks.len()];
@@ -1231,10 +1245,11 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
             if used[start_idx] || tracks[start_idx].locked {
                 continue;
             }
-            let w = tracks[start_idx].width;
+            let w = tracks[start_idx].width_mm();
             // Walk backward to one chain end, then forward to the other.
             let mut chain_indices: Vec<usize> = vec![start_idx];
-            let mut chain_pts: Vec<Point> = vec![tracks[start_idx].start, tracks[start_idx].end];
+            let mut chain_pts: Vec<Point> =
+                vec![tracks[start_idx].start_mm(), tracks[start_idx].end_mm()];
             used[start_idx] = true;
 
             // Extend forward from the tail.
@@ -1250,10 +1265,10 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
                 };
                 used[next_idx] = true;
                 let nt = tracks[next_idx];
-                let next_pt = if quant_pt(nt.start) == qt {
-                    nt.end
+                let next_pt = if quant_pt(nt.start_mm()) == qt {
+                    nt.end_mm()
                 } else {
-                    nt.start
+                    nt.start_mm()
                 };
                 chain_indices.push(next_idx);
                 chain_pts.push(next_pt);
@@ -1272,10 +1287,10 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
                 };
                 used[prev_idx] = true;
                 let pt = tracks[prev_idx];
-                let prev_pt = if quant_pt(pt.end) == qh {
-                    pt.start
+                let prev_pt = if quant_pt(pt.end_mm()) == qh {
+                    pt.start_mm()
                 } else {
-                    pt.end
+                    pt.end_mm()
                 };
                 chain_indices.insert(0, prev_idx);
                 chain_pts.insert(0, prev_pt);
@@ -2082,21 +2097,25 @@ fn net_vertex_tracks(
 ) -> BTreeMap<(CopperLayer, (i64, i64)), Vec<usize>> {
     let mut out: BTreeMap<(CopperLayer, (i64, i64)), Vec<usize>> = BTreeMap::new();
     for (i, t) in project.tracks.iter().enumerate() {
-        if t.net != net || distance(t.start, t.end) < 1e-6 {
+        let start = t.start_mm();
+        let end = t.end_mm();
+        if t.net != net || distance(start, end) < 1e-6 {
             continue;
         }
-        out.entry((t.layer, quant_pt(t.start))).or_default().push(i);
-        out.entry((t.layer, quant_pt(t.end))).or_default().push(i);
+        out.entry((t.layer, quant_pt(start))).or_default().push(i);
+        out.entry((t.layer, quant_pt(end))).or_default().push(i);
     }
     out
 }
 
 /// Unit direction of track `t` leaving the vertex `q`.
 fn outgoing_dir(t: &Track, q: (i64, i64)) -> Option<(Point, Point)> {
-    if quant_pt(t.start) == q {
-        unit(t.start, t.end).map(|u| (u, t.end))
+    let start = t.start_mm();
+    let end = t.end_mm();
+    if quant_pt(start) == q {
+        unit(start, end).map(|u| (u, end))
     } else {
-        unit(t.end, t.start).map(|u| (u, t.start))
+        unit(end, start).map(|u| (u, start))
     }
 }
 
@@ -2148,22 +2167,24 @@ fn acute_rewrites(ta: &Track, tb: &Track, v: Point, simple_vertex: bool) -> Vec<
     let pb_len = distance(p, b);
     // Foot of the short leg's far end on the long leg: replaces the acute
     // notch with a right-angle branch.
+    let ta_w = ta.width_mm();
+    let tb_w = tb.width_mm();
     if t >= MIN_SEGMENT_MM && pb_len >= MIN_SEGMENT_MM {
         if t + MIN_SEGMENT_MM < len_a {
             if simple_vertex {
-                out.push((vec![ta.id, tb.id], vec![(a, p, ta.width), (p, b, tb.width)]));
+                out.push((vec![ta.id, tb.id], vec![(a, p, ta_w), (p, b, tb_w)]));
             } else {
                 out.push((
                     vec![ta.id, tb.id],
-                    vec![(v, p, ta.width), (p, a, ta.width), (p, b, tb.width)],
+                    vec![(v, p, ta_w), (p, a, ta_w), (p, b, tb_w)],
                 ));
             }
         } else if (t - len_a).abs() <= MIN_SEGMENT_MM && simple_vertex {
-            out.push((vec![ta.id, tb.id], vec![(a, b, tb.width.min(ta.width))]));
+            out.push((vec![ta.id, tb.id], vec![(a, b, tb_w.min(ta_w))]));
         }
     }
     // Direct octilinear bridge between the two far ends.
-    let w = ta.width.min(tb.width);
+    let w = ta_w.min(tb_w);
     for bridge in [octilinear_bridge(a, b), octilinear_bridge_alt(a, b)] {
         let segs: Vec<(Point, Point, f64)> = bridge.windows(2).map(|s| (s[0], s[1], w)).collect();
         if simple_vertex {
@@ -2207,7 +2228,7 @@ fn acute_fixes(project: &Project, net: Id, obstacles: &Obstacles) -> Vec<AcuteFi
     for v in project.vias.iter().filter(|v| v.net == net) {
         for &l in &stack {
             if v.on(l, &stack) {
-                anchors.insert((l, quant_pt(v.position)));
+                anchors.insert((l, quant_pt(v.position_mm())));
             }
         }
     }
@@ -2286,15 +2307,17 @@ fn acute_fixes(project: &Project, net: Id, obstacles: &Obstacles) -> Vec<AcuteFi
                 if dot(d0, d1) <= ACUTE_DOT {
                     continue;
                 }
-                let (ta, tb) = if distance(t0.start, t0.end) >= distance(t1.start, t1.end) {
+                let (ta, tb) = if distance(t0.start_mm(), t0.end_mm())
+                    >= distance(t1.start_mm(), t1.end_mm())
+                {
                     (t0, t1)
                 } else {
                     (t1, t0)
                 };
-                let v = if quant_pt(ta.start) == q {
-                    ta.start
+                let v = if quant_pt(ta.start_mm()) == q {
+                    ta.start_mm()
                 } else {
-                    ta.end
+                    ta.end_mm()
                 };
                 let simple = idxs.len() == 2 && !anchors.contains(&(layer, q));
                 for (remove, segs) in acute_rewrites(ta, tb, v, simple) {
@@ -2399,7 +2422,7 @@ fn foldback_edits(project: &Project, net: Id) -> Vec<RouteEditSet> {
         .vias
         .iter()
         .filter(|v| v.net == net)
-        .map(|v| quant_pt(v.position))
+        .map(|v| quant_pt(v.position_mm()))
         .collect();
     let pads: BTreeSet<(CopperLayer, (i64, i64))> = layout::pads(project)
         .into_iter()
@@ -2430,13 +2453,14 @@ fn foldback_edits(project: &Project, net: Id) -> Vec<RouteEditSet> {
                 if dot(d0, d1) <= FOLDBACK_DOT {
                     continue;
                 }
-                let (long, short, far_long, far_short) =
-                    if distance(t0.start, t0.end) >= distance(t1.start, t1.end) {
-                        (t0, t1, f0, f1)
-                    } else {
-                        (t1, t0, f1, f0)
-                    };
-                if short.width > long.width + 1e-9 {
+                let (long, short, far_long, far_short) = if distance(t0.start_mm(), t0.end_mm())
+                    >= distance(t1.start_mm(), t1.end_mm())
+                {
+                    (t0, t1, f0, f1)
+                } else {
+                    (t1, t0, f1, f0)
+                };
+                if short.width_mm() > long.width_mm() + 1e-9 {
                     continue;
                 }
                 let mut edits = RouteEditSet::default();
@@ -2452,7 +2476,7 @@ fn foldback_edits(project: &Project, net: Id) -> Vec<RouteEditSet> {
                             net,
                             start: far_short,
                             end: far_long,
-                            width: long.width,
+                            width: long.width_mm(),
                             layer,
                         });
                     }
@@ -3080,7 +3104,7 @@ fn total_track_length(project: &Project) -> f64 {
     project
         .tracks
         .iter()
-        .map(|t| distance(t.start, t.end))
+        .map(|t| distance(t.start_mm(), t.end_mm()))
         .sum()
 }
 
@@ -3336,8 +3360,11 @@ mod tests {
         let wall_id = p.tracks[0].id;
         apply(
             &mut p,
-            LayoutCommand::SetTrackLock {
-                id: wall_id,
+            LayoutCommand::LockObjects {
+                objects: crate::layout::several::Objects {
+                    tracks: vec![wall_id],
+                    ..Default::default()
+                },
                 locked: true,
             },
         )?;
@@ -3366,8 +3393,8 @@ mod tests {
         let max_y_mid = p
             .tracks
             .iter()
-            .filter(|t| t.net == 1 && (t.start[1] - t.end[1]).abs() < 1e-4)
-            .map(|t| t.start[1])
+            .filter(|t| t.net == 1 && (t.start_mm()[1] - t.end_mm()[1]).abs() < 1e-4)
+            .map(|t| t.start_mm()[1])
             .fold(0.0_f64, f64::max);
         assert!(
             max_y_mid > 28.55,
@@ -3457,8 +3484,11 @@ mod tests {
             if let Some(tid) = p.tracks.last().map(|t| t.id) {
                 apply(
                     &mut p,
-                    LayoutCommand::SetTrackLock {
-                        id: tid,
+                    LayoutCommand::LockObjects {
+                        objects: crate::layout::several::Objects {
+                            tracks: vec![tid],
+                            ..Default::default()
+                        },
                         locked: true,
                     },
                 )?;
@@ -3480,10 +3510,10 @@ mod tests {
         // Every remaining track segment must remain strictly octilinear.
         for t in &p.tracks {
             assert!(
-                is_octilinear_seg(t.start, t.end),
+                is_octilinear_seg(t.start_mm(), t.end_mm()),
                 "gloss introduced non-octilinear segment: {:?} -> {:?}",
-                t.start,
-                t.end
+                t.start_mm(),
+                t.end_mm()
             );
         }
         assert!(
@@ -3683,12 +3713,12 @@ mod tests {
         );
         for t in &p.tracks {
             assert!(
-                (t.width - nominal).abs() < 1e-4,
+                (t.width_mm() - nominal).abs() < 1e-4,
                 "expected all open-space tracks widened to nominal {nominal}, got {}",
-                t.width
+                t.width_mm()
             );
             assert!(
-                is_octilinear_seg(t.start, t.end),
+                is_octilinear_seg(t.start_mm(), t.end_mm()),
                 "expected strictly octilinear output"
             );
         }

@@ -287,7 +287,8 @@ fn mcu_component(lineages: &Mcu) -> ComponentDefinition {
         marking: None,
         review: None,
         value_template: None,
-        generic: None,
+        sim_models: Vec::new(),
+        thermal: None,
     }
 }
 
@@ -835,8 +836,7 @@ fn ce06_functions_are_selected_per_instance_and_checked_by_drive() -> Result<()>
     );
 
     // Save and reopen keep the arrays, IDs and selections.
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project(), engine.project());
     assert_eq!(
         inspect(&reopened, u1)?.functions,
@@ -1206,8 +1206,7 @@ fn function_declarations_persist_and_are_exposed_in_schemas() -> Result<()> {
     publish(&mut engine, m.all())?;
     let u1 = place_mcu(&mut engine, &m, "U1", 0.0)?;
     choose(&mut engine, u1, &[(1, Some(UART_TX)), (3, Some(UART_RX))])?;
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.document(), engine.document());
     let file = serde_json::to_value(engine.to_file())?;
     assert_eq!(
@@ -1219,7 +1218,7 @@ fn function_declarations_persist_and_are_exposed_in_schemas() -> Result<()> {
     let mut broken = file.clone();
     broken["project"]["library"]["components"][0]["definition"]["terminals"][1]["class"] =
         json!({"device_nc": {"functions": [], "design_default": null}});
-    assert!(format::decode(&serde_json::to_vec(&broken)?).is_err());
+    assert!(serde_json::from_value::<format::EditorFile>(broken).is_err());
     let schemas = serde_json::to_string(&crate::schemas())?;
     for name in [
         "instance.select_functions",

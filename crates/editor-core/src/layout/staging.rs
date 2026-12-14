@@ -42,8 +42,8 @@ pub(crate) fn stage(project: &mut Project, missing: Vec<Id>) -> Result<()> {
     for &instance in &missing {
         project.placements.push(Placement {
             instance,
-            position: [0.0, 0.0],
-            rotation_deg: 0.0,
+            position: crate::units::PointNm::ORIGIN,
+            rotation_mdeg: crate::units::Angle::ZERO,
             layer: Layer::Top,
             locked: false,
             fill_override: Default::default(),
@@ -123,7 +123,7 @@ pub(crate) fn stage(project: &mut Project, missing: Vec<Id>) -> Result<()> {
     }
     for placement in &mut project.placements[existing..] {
         if let Some(at) = positions.get(&placement.instance) {
-            placement.position = *at;
+            placement.position = crate::units::PointNm::from_mm_f64_rounded(*at)?;
         }
     }
     Ok(())
@@ -189,14 +189,14 @@ pub fn part_boxes(project: &Project) -> BTreeMap<Id, Bounds> {
 /// vias, fills and keepouts.
 fn board_objects(project: &Project) -> impl Iterator<Item = Bounds> + '_ {
     let tracks = project.tracks.iter().map(|t| {
-        Bounds::point(t.start)
-            .including(t.end)
-            .inflated(t.width / 2.0)
+        Bounds::point(t.start_mm())
+            .including(t.end_mm())
+            .inflated(t.width_mm() / 2.0)
     });
     let vias = project
         .vias
         .iter()
-        .map(|v| Bounds::point(v.position).inflated(v.diameter / 2.0));
+        .map(|v| Bounds::point(v.position_mm()).inflated(v.diameter_mm() / 2.0));
     let fills = project.fills.iter().map(|f| outline_bounds(&f.outline));
     let keepouts = project.keepouts.iter().map(|k| outline_bounds(&k.outline));
     tracks.chain(vias).chain(fills).chain(keepouts)

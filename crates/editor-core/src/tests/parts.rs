@@ -618,7 +618,7 @@ fn ce07_a_reference_without_a_url_keeps_its_identity_and_attached_copy() -> Resu
     })?;
     let r2 = publish(&mut s.engine, vec![r1.id])?;
     assert_eq!(r2[0].revision, Revision(2));
-    let reopened = Engine::from_file(format::decode(&format::encode(&s.engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&s.engine.to_file())?)?;
     assert_eq!(reopened.document(), s.engine.document());
     let library = &reopened.project().library;
     let reference = |revision| {
@@ -1277,8 +1277,14 @@ fn a_dangling_part_pin_is_rejected_when_a_document_is_read() -> Result<()> {
     let r1 = placed(&mut s, "R1", "10k")?;
     assign(&mut s.engine, vec![r1], Some(ten))?;
     let mut file = s.engine.to_file();
-    let bytes = format::encode(&file)?;
-    let text = String::from_utf8(bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+    let tree = format::encode_tree(&file)?;
+    let text: String = tree
+        .iter()
+        .filter_map(|(_, b)| match b {
+            format::files::FileBytes::Text(s) => Some(String::from_utf8_lossy(s)),
+            _ => None,
+        })
+        .collect();
     assert!(text.contains("\"part\""), "the pin persists");
     file.project.library.parts.clear();
     assert!(Engine::from_file(file).is_err());

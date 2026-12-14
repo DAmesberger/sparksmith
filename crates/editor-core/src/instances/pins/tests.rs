@@ -635,10 +635,17 @@ fn pin_config_is_validated_against_declared_options() -> Result<()> {
         Some(&led)
     );
     let saved = engine.to_file();
-    let text = String::from_utf8(crate::format::encode(&saved)?)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let tree = crate::format::encode_tree(&saved)?;
+    let instances_bytes = tree
+        .get(crate::format::records::INSTANCES.path)
+        .ok_or_else(|| Error::Invalid("missing instances".into()))?
+        .as_slice();
+    let text = String::from_utf8_lossy(instances_bytes);
     assert!(text.contains("\"pin_config\"") && text.contains("LED_RED"));
-    let reopened = Engine::from_file(crate::format::decode(text.as_bytes())?)?;
+    let reopened = Engine::from_file(crate::format::decode_tree(
+        &tree,
+        crate::format::LoadMode::Full,
+    )?)?;
     assert_eq!(
         reopened.project().instances[0]
             .pin_config
@@ -979,20 +986,40 @@ fn a_document_with_a_config_on_a_missing_terminal_is_refused() -> Result<()> {
         )],
     )?;
     // Terminal 2 → 77 in the saved document: no such terminal.
-    let bytes = crate::format::encode(&engine.to_file())?;
-    assert!(Engine::from_file(crate::format::decode(&bytes)?).is_ok());
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(e.to_string()))?;
-    let config = value
-        .pointer_mut("/project/instances/0/pin_config")
+    let mut tree = crate::format::encode_tree(&engine.to_file())?;
+    assert!(
+        Engine::from_file(crate::format::decode_tree(
+            &tree,
+            crate::format::LoadMode::Full
+        )?)
+        .is_ok()
+    );
+    let path = crate::format::records::INSTANCES.path;
+    let raw = String::from_utf8(
+        tree.get(path)
+            .ok_or_else(|| Error::Invalid("missing instances".into()))?
+            .as_slice()
+            .to_vec(),
+    )
+    .map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    assert!(lines.len() >= 2);
+    let mut row: serde_json::Value =
+        serde_json::from_str(&lines[1]).map_err(|e| Error::Invalid(e.to_string()))?;
+    let config = row
+        .get_mut("pin_config")
         .and_then(|c| c.as_object_mut())
         .ok_or(Error::Invalid("pin_config missing".into()))?;
     let entry = config
         .remove("2")
         .ok_or(Error::Invalid("terminal 2".into()))?;
     config.insert("77".into(), entry);
-    let bytes = serde_json::to_vec(&value).map_err(|e| Error::Invalid(e.to_string()))?;
-    let reopened = crate::format::decode(&bytes).and_then(Engine::from_file);
+    lines[1] = serde_json::to_string(&row).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut mutated = lines.join("\n");
+    mutated.push('\n');
+    tree.insert_text(path, mutated.into_bytes())?;
+    let reopened = crate::format::decode_tree(&tree, crate::format::LoadMode::Full)
+        .and_then(Engine::from_file);
     assert!(reopened.is_err());
     Ok(())
 }

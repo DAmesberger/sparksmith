@@ -493,7 +493,7 @@ fn extract_window(
         }
         let near = window_midpoints
             .iter()
-            .any(|&m| crate::geometry::segments_gap(m, m, t.start, t.end) <= 1.2);
+            .any(|&m| crate::geometry::segments_gap(m, m, t.start_mm(), t.end_mm()) <= 1.2);
         if near {
             *net_overlap.entry(t.net).or_default() += 1;
         }
@@ -1998,7 +1998,7 @@ mod tests {
         project.tracks.clear();
         project.vias.clear();
         project.fills.clear();
-        project.board_size = [50.0, 40.0];
+        project.board_size = PointNm::from_mm_f64_rounded([50.0, 40.0])?;
         // Single-layer Top routing constraint via 2-layer board with Bottom keepout,
         // so all nets must negotiate the exact slotted wall on Top!
         project.stackup = Stackup::preset(2)?;
@@ -2049,8 +2049,8 @@ mod tests {
         *project.placements = vec![
             Placement {
                 instance: 910,
-                position: [10.0, 20.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([10.0, 20.0])?,
+                rotation_mdeg: crate::units::Angle::ZERO,
                 layer: Layer::Top,
                 locked: true,
                 fill_override: Default::default(),
@@ -2058,8 +2058,8 @@ mod tests {
             },
             Placement {
                 instance: 911,
-                position: [40.0, 20.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([40.0, 20.0])?,
+                rotation_mdeg: crate::units::Angle::ZERO,
                 layer: Layer::Top,
                 locked: true,
                 fill_override: Default::default(),
@@ -2191,8 +2191,8 @@ mod tests {
         project.instances.push(extra_inst);
         project.placements.push(Placement {
             instance: 912,
-            position: [44.0, 29.0],
-            rotation_deg: 0.0,
+            position: PointNm::from_mm_f64_rounded([44.0, 29.0])?,
+            rotation_mdeg: crate::units::Angle::ZERO,
             layer: Layer::Top,
             locked: true,
             fill_override: Default::default(),

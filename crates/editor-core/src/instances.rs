@@ -12,7 +12,9 @@ use crate::fields::{
     PropertyEdit, PropertyInput,
 };
 use crate::functions::{self, FunctionEdit, FunctionSelections, Resolution};
-use crate::ids::{ComponentRef, DefinitionId, Endpoint, FieldRef, Id, SheetId, TerminalId, UnitId};
+use crate::ids::{
+    ComponentRef, DefinitionId, Endpoint, FieldRef, Id, PartRef, SheetId, TerminalId, UnitId,
+};
 use crate::library::{
     BindingDefinition, ComponentDefinition, FieldView, FootprintDefinition, Library,
     PackageDefinition, Published, Rotation, SymbolDefinition, designator_prefix_valid,
@@ -372,67 +374,81 @@ pub fn designator_valid(designator: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Parse a companion target string such as `"U1"` or `"U1:VDD"` into
-/// `(designator, optional_pin)`.
-pub fn parse_companion_target(raw: &str) -> Option<(&str, Option<&str>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    match trimmed.split_once(':') {
-        Some((des, pin)) => {
-            let des = des.trim();
-            let pin = pin.trim();
-            if !designator_valid(des) || !designator_valid(pin) {
-                return None;
-            }
-            Some((des, Some(pin)))
-        }
-        None => designator_valid(trimmed).then_some((trimmed, None)),
-    }
-}
+/// Maximum number of alternate manufacturer Parts recorded on one instance.
+pub const MAX_ALTERNATES: usize = 32;
 
-/// Validate and normalize an optional companion target for `self_designator`.
-pub fn normalize_companion_target(
+fn check_companion(
+    project: &Project,
+    self_id: Id,
     self_designator: &str,
-    target: Option<String>,
-) -> Result<Option<String>> {
-    let Some(raw) = target else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let Some((des, pin)) = parse_companion_target(trimmed) else {
-        return Err(invalid(
-            "Companion target must be a designator such as U1 or U1:VDD without spaces.".into(),
-        ));
-    };
-    if des.eq_ignore_ascii_case(self_designator.trim()) {
-        return Err(invalid(format!(
-            "{self_designator} cannot be a companion of itself."
-        )));
-    }
-    Ok(Some(match pin {
-        Some(p) => format!("{des}:{p}"),
-        None => des.to_owned(),
-    }))
-}
-
-fn check_companion(self_designator: &str, target: Option<&str>) -> Result<()> {
-    let Some(raw) = target else {
+    target: Option<crate::model::CompanionTarget>,
+) -> Result<()> {
+    let Some(target) = target else {
         return Ok(());
     };
-    let Some((des, _)) = parse_companion_target(raw) else {
-        return Err(invalid(format!(
-            "{self_designator}: companion target must be a designator such as U1 or U1:VDD without spaces."
-        )));
-    };
-    if des.eq_ignore_ascii_case(self_designator.trim()) {
+    if target.instance == self_id {
         return Err(invalid(format!(
             "{self_designator} cannot be a companion of itself."
         )));
+    }
+    let Some(host) = project.instance(target.instance) else {
+        return Err(Error::NotFound(format!(
+            "{self_designator}: companion target instance {} does not exist.",
+            target.instance
+        )));
+    };
+    if let Some(terminal) = target.terminal {
+        let has_terminal = project
+            .library
+            .component(host.component)
+            .is_some_and(|c| c.definition.terminal(terminal).is_some());
+        if !has_terminal {
+            return Err(invalid(format!(
+                "{self_designator}: companion target {} has no terminal {}.",
+                host.designator, terminal
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_alternates(
+    library: &Library,
+    instance: &ComponentInstance,
+    alternates: &[PartRef],
+) -> Result<()> {
+    let name = &instance.designator;
+    if alternates.len() > MAX_ALTERNATES {
+        return Err(Error::Limit(format!(
+            "{name}: at most {MAX_ALTERNATES} alternate parts per instance."
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for part_ref in alternates {
+        if !seen.insert(*part_ref) {
+            return Err(invalid(format!(
+                "{name}: alternate part {part_ref} is listed twice."
+            )));
+        }
+        let Some(published) = library.part(*part_ref) else {
+            return Err(Error::NotFound(format!(
+                "{name}: alternate part {part_ref} is not in the project library."
+            )));
+        };
+        if published.definition.component != instance.component {
+            return Err(invalid(format!(
+                "{name}: alternate part {} does not implement component {}.",
+                published.definition.mpn, instance.component
+            )));
+        }
+        if let Some(physical) = instance.physical
+            && published.definition.binding.id != physical.binding
+        {
+            return Err(invalid(format!(
+                "{name}: alternate part {} uses a different footprint binding.",
+                published.definition.mpn
+            )));
+        }
     }
     Ok(())
 }
@@ -552,8 +568,9 @@ fn check_with<'a>(
     }
     check_properties(&project.library, component, instance)?;
     part::check_part(&project.library, instance)?;
+    check_alternates(&project.library, instance, &instance.alternates)?;
     check_marking(&project.library, instance.id, name, &instance.marking)?;
-    check_companion(name, instance.companion_of.as_deref())?;
+    check_companion(project, instance.id, name, instance.companion_of)?;
     let mut placed = BTreeSet::new();
     for occurrence in occurrences {
         if symbol.unit(occurrence.unit).is_none() {
@@ -1023,6 +1040,7 @@ pub fn place(project: &mut Project, request: NewInstance) -> Result<(Id, Id)> {
         no_connect: BTreeSet::new(),
         functions: FunctionSelections::new(),
         part: None,
+        alternates: Vec::new(),
         pin_config: Default::default(),
         marking: Default::default(),
         text_placements: Default::default(),
@@ -1105,6 +1123,7 @@ pub fn place_off_sheet(
         no_connect: BTreeSet::new(),
         functions: FunctionSelections::new(),
         part: None,
+        alternates: Vec::new(),
         pin_config: Default::default(),
         marking: Default::default(),
         text_placements: Default::default(),
@@ -1247,43 +1266,24 @@ pub(crate) fn retarget(project: &mut Project, id: Id, target: Retarget) -> Resul
 
 /// Reannotate. Every identity stays; only the label changes.
 pub fn set_designator(project: &mut Project, id: Id, designator: String) -> Result<()> {
-    let old = instance_mut(project, id)?.designator.clone();
-    instance_mut(project, id)?.designator = designator.clone();
-    check_designators(project)?;
-    // Keep any companion_of references pointing at `old` in sync with the rename.
-    if !old.eq_ignore_ascii_case(&designator) {
-        for other in &mut project.instances {
-            if other.id == id {
-                continue;
-            }
-            if let Some(raw) = other.companion_of.as_deref()
-                && let Some((des, pin)) = parse_companion_target(raw)
-                && des.eq_ignore_ascii_case(&old)
-            {
-                other.companion_of = Some(match pin {
-                    Some(p) => format!("{designator}:{p}"),
-                    None => designator.clone(),
-                });
-            }
-        }
-    }
-    let self_companion = project
-        .instance(id)
-        .and_then(|i| i.companion_of.as_deref())
-        .map(str::to_owned);
-    check_companion(&designator, self_companion.as_deref())
+    instance_mut(project, id)?.designator = designator;
+    check_designators(project)
 }
 
 /// Tag an instance as a physical companion / decoupling part of another
-/// designator (e.g. `"U1"` or `"U1:VDD"`), or clear the tag with `None`.
-pub fn set_companion(project: &mut Project, id: Id, target: Option<String>) -> Result<()> {
+/// instance (and optional terminal), or clear the tag with `None`.
+pub fn set_companion(
+    project: &mut Project,
+    id: Id,
+    target: Option<crate::model::CompanionTarget>,
+) -> Result<()> {
     let self_des = project
         .instance(id)
         .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?
         .designator
         .clone();
-    let normalized = normalize_companion_target(&self_des, target)?;
-    instance_mut(project, id)?.companion_of = normalized;
+    check_companion(project, id, &self_des, target)?;
+    instance_mut(project, id)?.companion_of = target;
     Ok(())
 }
 
@@ -1291,13 +1291,36 @@ pub fn set_companion(project: &mut Project, id: Id, target: Option<String>) -> R
 pub(crate) fn companion_restated(
     project: &Project,
     id: Id,
-    target: &Option<String>,
+    target: Option<crate::model::CompanionTarget>,
 ) -> Result<bool> {
     let inst = project
         .instance(id)
         .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?;
-    let normalized = normalize_companion_target(&inst.designator, target.clone())?;
-    Ok(inst.companion_of == normalized)
+    check_companion(project, id, &inst.designator, target)?;
+    Ok(inst.companion_of == target)
+}
+
+/// Set the ordered list of approved alternate manufacturer Parts for an instance.
+pub fn set_alternates(project: &mut Project, id: Id, alternates: Vec<PartRef>) -> Result<()> {
+    let inst = project
+        .instance(id)
+        .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?;
+    check_alternates(&project.library, inst, &alternates)?;
+    instance_mut(project, id)?.alternates = alternates;
+    Ok(())
+}
+
+/// Whether `instance.set_alternates` restates the instance's current alternates list.
+pub(crate) fn alternates_restated(
+    project: &Project,
+    id: Id,
+    alternates: &[PartRef],
+) -> Result<bool> {
+    let inst = project
+        .instance(id)
+        .ok_or_else(|| Error::NotFound("Unknown component instance.".into()))?;
+    check_alternates(&project.library, inst, alternates)?;
+    Ok(inst.alternates == alternates)
 }
 
 /// Apply up to 64 field edits to one instance's overrides as one batch.

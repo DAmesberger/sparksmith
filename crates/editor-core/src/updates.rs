@@ -544,6 +544,10 @@ fn kind_label(pad: &Pad) -> &'static str {
         (PadKind::NonPlatedHole, _) => "non-plated hole",
         (PadKind::Fiducial, _) => "fiducial",
         (PadKind::Mechanical, _) => "mechanical",
+        (PadKind::ExposedThermal, crate::library::PadSide::Top) => "exposed thermal",
+        (PadKind::ExposedThermal, crate::library::PadSide::Bottom) => {
+            "exposed thermal on the opposite side"
+        }
     }
 }
 
@@ -925,11 +929,26 @@ pub fn stage(project: &mut Project, change: &InstanceChange, policy: EditPolicy)
                 physical.insert(local);
             }
             schematic::detach_instance(project, local, policy)?;
-            for id in physical {
-                layout::detach_instance(project, id, policy)?;
-                instances::remove(project, id)?;
+            for id in &physical {
+                layout::detach_instance(project, *id, policy)?;
+                instances::remove(project, *id)?;
+            }
+            for other in project.instances.iter_mut() {
+                if other
+                    .companion_of
+                    .is_some_and(|target| physical.contains(&target.instance))
+                {
+                    other.companion_of = None;
+                }
             }
             project.sheets.locals.retain(|i| i.id != local);
+            for other in &mut project.sheets.locals {
+                if other.companion_of.is_some_and(|target| {
+                    physical.contains(&target.instance) || target.instance == local
+                }) {
+                    other.companion_of = None;
+                }
+            }
             Ok(())
         }
         InstanceChange::SetPhysical { instance, choice } => {
@@ -3001,12 +3020,12 @@ pub(crate) fn preview(
                     ),
                     format!(
                         "Remove the PCB placement of {designator} at {:?} mm.",
-                        placement.position
+                        placement.position_mm()
                     ),
                 );
             } else if replacement.is_some_and(|r| {
                 r.position != placement.position
-                    || r.rotation_deg != placement.rotation_deg
+                    || r.rotation_mdeg != placement.rotation_mdeg
                     || r.layer != placement.layer
             }) {
                 plan.detail(
@@ -3051,7 +3070,9 @@ pub(crate) fn preview(
                 ),
                 format!(
                     "Add the PCB placement of {designator} at {:?} mm, {}°, {:?}.",
-                    placement.position, placement.rotation_deg, placement.layer
+                    placement.position_mm(),
+                    placement.rotation_deg(),
+                    placement.layer
                 ),
             );
         }
@@ -3302,7 +3323,9 @@ pub(crate) fn preview(
             continue;
         };
         let net_name = project.net_name(track.net).to_owned();
-        let length_mm = (track.end[0] - track.start[0]).hypot(track.end[1] - track.start[1]);
+        let start = track.start_mm();
+        let end = track.end_mm();
+        let length_mm = (end[0] - start[0]).hypot(end[1] - start[1]);
         let line = match (reason, pad) {
             (ConflictReason::Clearance, Some(key)) => format!(
                 "Track on {net_name} would touch {} of another net",

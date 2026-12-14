@@ -118,7 +118,7 @@ pub fn file(
         materials.push(json!({"Type": "Legend", "Name": "Top legend", "Color": legend_colour(fab.silkscreen_colour)}));
     }
     if stackup.mask_top {
-        materials.push(json!({"Type": "SolderMask", "Name": "Top solder mask", "Color": mask_colour(fab.mask_colour), "Thickness": mm(stackup.mask_um / 1000.0)}));
+        materials.push(json!({"Type": "SolderMask", "Name": "Top solder mask", "Color": mask_colour(fab.mask_colour), "Thickness": mm(stackup.mask_nm.to_mm_f64())}));
     }
     let layers = stackup.layers();
     for (i, layer) in layers.iter().enumerate() {
@@ -126,15 +126,23 @@ pub fn file(
             materials.push(json!({
                 "Type": "Copper",
                 "Name": format!("{} copper", layer.name()),
-                "Thickness": mm(foil.thickness_um / 1000.0),
+                "Thickness": mm(foil.thickness_mm()),
             }));
         }
         if let Some(d) = stackup.dielectrics.get(i) {
+            let kind_name = match d.kind {
+                DielectricKind::Core => "Core",
+                DielectricKind::Prepreg => "Prepreg",
+                DielectricKind::FlexCore => "Flex core",
+                DielectricKind::Coverlay => "Coverlay",
+                DielectricKind::Adhesive => "Adhesive",
+                DielectricKind::Stiffener => "Stiffener",
+            };
             let mut row = json!({
                 "Type": "Dielectric",
-                "Name": format!("{} {}", match d.kind { DielectricKind::Core => "Core", DielectricKind::Prepreg => "Prepreg" }, i + 1),
+                "Name": format!("{kind_name} {}", i + 1),
                 "Material": "FR4",
-                "Thickness": mm(d.thickness_mm),
+                "Thickness": mm(d.thickness_mm()),
             });
             // The glass, and the fabricator's stackup the layer is of.
             let glass = d.glass.designation().map(|g| format!("{g} glass"));
@@ -147,7 +155,7 @@ pub fn file(
         }
     }
     if stackup.mask_bottom {
-        materials.push(json!({"Type": "SolderMask", "Name": "Bottom solder mask", "Color": mask_colour(fab.mask_colour), "Thickness": mm(stackup.mask_um / 1000.0)}));
+        materials.push(json!({"Type": "SolderMask", "Name": "Bottom solder mask", "Color": mask_colour(fab.mask_colour), "Thickness": mm(stackup.mask_nm.to_mm_f64())}));
     }
     if stackup.silkscreen_bottom {
         materials.push(json!({"Type": "Legend", "Name": "Bottom legend", "Color": legend_colour(fab.silkscreen_colour)}));
@@ -172,7 +180,7 @@ pub fn file(
             "TrackToTrack": mm(c.get(CopperObject::Track, CopperObject::Track)),
             "TrackToRegion": mm(c.get(CopperObject::Track, CopperObject::Fill)),
             "RegionToRegion": mm(c.get(CopperObject::Fill, CopperObject::Fill)),
-            "MinLineWidth": mm(rules.copper.track_width_min),
+            "MinLineWidth": mm(rules.copper.track_width_min_nm.to_mm_f64()),
         }],
         "FilesAttributes": files_attributes,
         "MaterialStackup": materials,

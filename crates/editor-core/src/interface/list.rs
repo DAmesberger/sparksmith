@@ -19,6 +19,7 @@ use crate::model::board::BoardShape;
 use crate::model::dimension::{BoardRef, BoxSide, FeatureRef, ReferenceStatus};
 use crate::model::interface::{AutoRule, DatumOwner, DatumRole, InterfaceDatum, InterfaceTable};
 use crate::model::{Layer, Project};
+use crate::units::{ArcNm, Nm, PointNm};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
@@ -105,16 +106,16 @@ fn body_height(project: &Project, instance: Id) -> Option<f64> {
     Some(physical.package.definition.envelope()[2])
 }
 
-fn rectangle(min: Point, max: Point) -> Outline {
+fn rectangle(min: PointNm, max: PointNm) -> Outline {
     Outline {
         start: min,
         segments: vec![
             Segment::Line {
-                to: [max[0], min[1]],
+                to: PointNm::new(max.x_nm, min.y_nm),
             },
             Segment::Line { to: max },
             Segment::Line {
-                to: [min[0], max[1]],
+                to: PointNm::new(min.x_nm, max.y_nm),
             },
             Segment::Line { to: min },
         ],
@@ -175,7 +176,7 @@ fn side_height(project: &Project, layer: Layer) -> DatumGeometry {
 /// run backwards, so it keeps its winding in the frame. Mirroring negates
 /// an arc's bulge and so does running it backwards, so bulges stay.
 fn turned_over(outline: &Outline) -> Outline {
-    let flip = |p: Point| [p[0], -p[1]];
+    let flip = |p: PointNm| PointNm::new(p.x_nm, Nm::const_new(-p.y_nm.get()));
     // The loop's points: its start, then each segment's end.
     let mut points = vec![outline.start];
     points.extend(outline.segments.iter().map(Segment::to));
@@ -187,10 +188,11 @@ fn turned_over(outline: &Outline) -> Outline {
         .rev()
         .map(|(segment, from)| match segment {
             Segment::Line { .. } => Segment::Line { to: flip(*from) },
-            Segment::Arc { bulge, .. } => Segment::Arc {
-                to: flip(*from),
-                bulge: *bulge,
-            },
+            Segment::Arc(arc) => Segment::Arc(ArcNm {
+                end: flip(*from),
+                centre: flip(arc.centre),
+                direction: arc.direction,
+            }),
         })
         .collect();
     Outline {
@@ -248,11 +250,15 @@ fn feature_geometry(g: FeatureGeometry, z: f64, normal: Vec3) -> Option<DatumGeo
         diameter,
     };
     match g {
-        FeatureGeometry::Point { at } => Some(axis(at, None)),
-        FeatureGeometry::Circle { center, radius } => Some(axis(center, Some(2.0 * radius))),
-        FeatureGeometry::Arc { a, b, bulge } => crate::model::board::arc_geometry(a, b, bulge)
+        FeatureGeometry::Point { at } => Some(axis(at.to_mm_f64(), None)),
+        FeatureGeometry::Circle { center, radius_nm } => {
+            Some(axis(center.to_mm_f64(), Some(2.0 * radius_nm.to_mm_f64())))
+        }
+        FeatureGeometry::Arc { start, arc } => crate::model::board::arc_nm_geometry(start, &arc)
             .map(|arc| axis(arc.center, Some(2.0 * arc.radius))),
         FeatureGeometry::Line { a, b } => {
+            let a = a.to_mm_f64();
+            let b = b.to_mm_f64();
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let length = dx.hypot(dy);
             (length > 1e-9).then(|| DatumGeometry::Plane {
@@ -378,15 +384,14 @@ pub fn derive(project: &Project, datum: &InterfaceDatum) -> Derived {
         }
         (DatumOwner::Hole { id }, DatumRole::Hole) => {
             let board = project.board();
-            let axis = board
-                .holes
-                .iter()
-                .find(|h| h.id == *id)
-                .map(|h| DatumGeometry::Axis {
-                    point: Vec3([h.at[0], h.at[1], 0.0]),
+            let axis = board.holes.iter().find(|h| h.id == *id).map(|h| {
+                let at = h.at_mm();
+                DatumGeometry::Axis {
+                    point: Vec3([at[0], at[1], 0.0]),
                     direction: UP,
-                    diameter: Some(h.drill),
-                });
+                    diameter: Some(h.drill_mm()),
+                }
+            });
             found(kind, axis)
         }
         (DatumOwner::Instance { id }, DatumRole::PartFrame) => found(

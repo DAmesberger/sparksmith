@@ -163,11 +163,14 @@ fn apply_single_op(
                 if let Some(refusal) = layout::move_refusal(candidate, *instance, None) {
                     return Err(refusal);
                 }
-                let cmd = LayoutCommand::Move {
-                    instance: *instance,
-                    position: position.to_mm_f64(),
-                    rotation_deg: rotation.to_degrees_f64(),
-                    layer: *side,
+                let cmd = LayoutCommand::MoveParts {
+                    moves: vec![crate::layout::arrange::PartMove {
+                        instance: *instance,
+                        position: position.to_mm_f64(),
+                        rotation_deg: rotation.to_degrees_f64(),
+                        layer: *side,
+                    }],
+                    copper: None,
                 };
                 layout::apply(candidate, cmd.clone())?;
                 outcome.layout_commands.push(cmd);
@@ -773,14 +776,14 @@ fn collect_part_metrics(before: &Project, after: &Project, out: &mut Vec<Proposa
         after.placements.iter().map(|p| (p.instance, p)).collect();
     for (&inst, &ap) in &a_placed {
         if let Some(&bp) = b_placed.get(&inst) {
-            let moved = distance(bp.position, ap.position) > METRIC_EPS_MM
-                || (bp.rotation_deg - ap.rotation_deg).abs() > METRIC_EPS_MM
+            let moved = distance(bp.position_mm(), ap.position_mm()) > METRIC_EPS_MM
+                || (bp.rotation_deg() - ap.rotation_deg()).abs() > METRIC_EPS_MM
                 || bp.layer != ap.layer;
             if moved {
                 out.push(ProposalMetric {
                     label: format!("Part {} placement", part_label(after, inst)),
-                    before: fmt_pose_mm(bp.position, bp.rotation_deg, bp.layer),
-                    after: fmt_pose_mm(ap.position, ap.rotation_deg, ap.layer),
+                    before: fmt_pose_mm(bp.position_mm(), bp.rotation_deg(), bp.layer),
+                    after: fmt_pose_mm(ap.position_mm(), ap.rotation_deg(), ap.layer),
                     improved: None,
                 });
             }
@@ -1021,11 +1024,11 @@ pub fn corridor_required_width_nm(
             let class_def = class.and_then(|c| project.rules.class(c));
             let pw = derived
                 .pair_width
-                .or(class_def.and_then(|c| c.diff_pair_width))
+                .or(class_def.and_then(|c| c.diff_pair_width_nm.map(Nm::to_mm_f64)))
                 .unwrap_or_else(|| project.rules.track_width(class).value);
             let pg = derived
                 .pair_gap
-                .or(class_def.and_then(|c| c.diff_pair_gap))
+                .or(class_def.and_then(|c| c.diff_pair_gap_nm.map(Nm::to_mm_f64)))
                 .unwrap_or_else(|| impedance::pair_gap_min(project));
             lanes.push(CorridorLane::Pair {
                 positive: pair.positive,
@@ -1301,8 +1304,8 @@ pub fn suggest_proposals_with_diagnostics(
                 rings: part_courtyard_rings_mm(
                     project,
                     p.instance,
-                    p.position,
-                    p.rotation_deg,
+                    p.position_mm(),
+                    p.rotation_deg(),
                     p.layer,
                 ),
             })
@@ -1492,9 +1495,7 @@ pub fn suggest_proposals_with_diagnostics(
                     if placement.locked {
                         continue;
                     }
-                    let Ok(pos_nm) = PointNm::from_mm_f64_rounded(placement.position) else {
-                        continue;
-                    };
+                    let pos_nm = placement.position;
                     let Ok(rot) = Angle::from_degrees_f64_rounded(*target_rotation_deg) else {
                         continue;
                     };
@@ -1541,9 +1542,7 @@ pub fn suggest_proposals_with_diagnostics(
                     let Ok(pos_nm) = PointNm::from_mm_f64_rounded(*target_position) else {
                         continue;
                     };
-                    let Ok(rot) = Angle::from_degrees_f64_rounded(placement.rotation_deg) else {
-                        continue;
-                    };
+                    let rot = placement.rotation_mdeg;
                     let req = ProposeRequest {
                         kind: ProposalKind::MovePart,
                         summary: format!(
@@ -2106,8 +2105,8 @@ mod closed_loop_tests {
         project.placements.extend([
             Placement {
                 instance: 501,
-                position: [12.0, 20.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([12.0, 20.0])?,
+                rotation_mdeg: Angle::ZERO,
                 layer: Layer::Top,
                 locked: true,
                 fill_override: Default::default(),
@@ -2115,8 +2114,8 @@ mod closed_loop_tests {
             },
             Placement {
                 instance: 502,
-                position: [28.0, 20.0],
-                rotation_deg: 180.0, // Seeded fault: twisted 180° -> 6 pairwise bus crossings!
+                position: PointNm::from_mm_f64_rounded([28.0, 20.0])?,
+                rotation_mdeg: Angle::from_degrees_f64_rounded(180.0)?, // Seeded fault: twisted 180° -> 6 pairwise bus crossings!
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -2267,8 +2266,8 @@ mod closed_loop_tests {
         *project.placements = vec![
             Placement {
                 instance: 601,
-                position: [12.0, 20.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([12.0, 20.0])?,
+                rotation_mdeg: Angle::ZERO,
                 layer: Layer::Top,
                 locked: true,
                 fill_override: Default::default(),
@@ -2276,8 +2275,8 @@ mod closed_loop_tests {
             },
             Placement {
                 instance: 602,
-                position: [28.0, 20.0],
-                rotation_deg: 0.0,
+                position: PointNm::from_mm_f64_rounded([28.0, 20.0])?,
+                rotation_mdeg: Angle::ZERO,
                 layer: Layer::Top,
                 locked: true,
                 fill_override: Default::default(),

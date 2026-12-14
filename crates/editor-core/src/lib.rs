@@ -128,7 +128,7 @@ impl Operation {
             Self::Variant(command) => command.command(),
             Self::Block(command) => command.command(),
             Self::Plan(command) => command.command(),
-            Self::Update(_) => "update",
+            Self::Update(_) => "project.apply_update",
         }
     }
 
@@ -152,6 +152,7 @@ impl Operation {
                 | L::SetTrack { .. }
                 | L::AddVia { .. }
                 | L::MoveVia { .. }
+                | L::ViaEdit { .. }
                 | L::RouteLayerChange { .. }
                 | L::RoutePair { .. }
                 | L::TuneLength { .. }
@@ -167,10 +168,11 @@ impl Operation {
     /// reviewed schematic edit is titled by the edit it applies ("Draw a
     /// wire"), not as an update (run 4, A7).
     pub fn title(&self) -> &'static str {
-        if let Self::Update(update) = self
-            && let updates::Change::Schematic { command } = &update.change
-        {
-            return Self::Schematic(command.clone()).title();
+        if let Self::Update(update) = self {
+            if let updates::Change::Schematic { command } = &update.change {
+                return Self::Schematic(command.clone()).title();
+            }
+            return "Apply an update";
         }
         permission::find(Self::entries(), self.command()).map_or("Change", |entry| entry.title)
     }
@@ -219,8 +221,6 @@ impl Operation {
         match self {
             Self::Layout(
                 L::Place { instance, .. }
-                | L::Move { instance, .. }
-                | L::SetPlacementLock { instance, .. }
                 | L::SetPart { instance, .. }
                 | L::RemovePart { instance },
             )
@@ -237,7 +237,8 @@ impl Operation {
                 | InstanceCommand::SetPinConfig { instance, .. }
                 | InstanceCommand::SetMarking { instance, .. }
                 | InstanceCommand::SetTextPlacement { instance, .. }
-                | InstanceCommand::SetCompanion { instance, .. },
+                | InstanceCommand::SetCompanion { instance, .. }
+                | InstanceCommand::SetAlternates { instance, .. },
             ) => Some(*instance),
             Self::Instance(InstanceCommand::AssignPart { instances, .. })
             | Self::Variant(instances::variants::VariantCommand::SetPopulation {
@@ -255,13 +256,6 @@ impl Operation {
 
     /// Every operation as declared beside its command enum, for discovery.
     pub fn entries() -> impl Iterator<Item = &'static permission::EntryDecl> {
-        // An applied update moves instances, wiring or routed copper: the
-        // person reviews its impact first.
-        const UPDATE: &[permission::EntryDecl] =
-            &[
-                permission::EntryDecl::new("update", "library", Class::Edit, "Apply an update")
-                    .review(),
-            ];
         [
             LibraryCommand::ENTRIES,
             InstanceCommand::ENTRIES,
@@ -277,7 +271,6 @@ impl Operation {
             instances::variants::VariantCommand::ENTRIES,
             instances::blocks::BlockCommand::ENTRIES,
             plan::PlanCommand::ENTRIES,
-            UPDATE,
         ]
         .into_iter()
         .flatten()
@@ -683,9 +676,9 @@ declare_entries!(Query in project {
     InspectLineage "library.inspect" Read "Inspect a lineage" [in library, link, returns(lineage)],
     Bom "project.bom" Read "Bill of materials" [link, returns(bom)],
     ResolveGroups "library.resolve_groups" Read "Group instances for purchasing" [in library, link, returns(resolve_groups)],
-    Ties "tie.list" Read "List deliberate net ties" [long,link,since(8, 0),returns(ties)],
-    Variants "variant.list" Read "List assembly variants" [link, since(7, 13), returns(variants)],
-    Substitutes "variant.substitutes" Read "Parts that fit a footprint" [link, since(7, 13), returns(substitutes)],
+    Ties "tie.list" Read "List deliberate net ties" [long, link, returns(ties)],
+    Variants "variant.list" Read "List assembly variants" [link, returns(variants)],
+    Substitutes "variant.substitutes" Read "Parts that fit a footprint" [link, returns(substitutes)],
     FootprintPreview "library.footprint_preview" Read "Preview a footprint" [in library, long, link, returns(footprint_preview)],
     UpdatesAvailable "library.updates_available" Read "List library updates" [in library, link, returns(updates_available)],
     PromotePreview "library.promote_preview" Read "Preview a promotion" [in library, link, returns(promote)],
@@ -695,8 +688,8 @@ declare_entries!(Query in project {
     PinoutPreview "library.pinout_preview" Read "Preview a pinout import" [in library, long, link, returns(pinout_plan)],
     SuggestPins "functions.suggest" Read "Suggest pin assignments" [in schematic, link, returns(suggest_pins)],
     PinReport "project.pin_report" Read "Pin report" [in schematic, link, returns(pin_report)],
-    CheckIntent "schematic.check_intent" Read "Check intended net connections" [in schematic, long, link, since(1, 10), returns(net_intent)],
-    PartPins "schematic.pins" Read "List parts' pins" [in schematic, link, since(1, 7), returns(part_pins)],
+    CheckIntent "schematic.check_intent" Read "Check intended net connections" [in schematic, long, link, returns(net_intent)],
+    PartPins "schematic.pins" Read "List parts' pins" [in schematic, link, returns(part_pins)],
     PinConfig "project.pin_config" Read "Firmware pin configuration" [in fab, link, returns(pin_config)],
     Marking "instance.marking" Read "Resolve an instance's marking" [in schematic, returns(marking)],
     RulesEffective "rules.effective" Read "Effective rules" [in rules, link, returns(rules)],
@@ -713,19 +706,19 @@ declare_entries!(Query in project {
     SheetScene "schematic.scene" Read "Sheet scene" [in schematic, link, returns(sheet_scene)],
     ImpedanceCalculate "impedance.calculate" Read "Calculate impedance" [in rules, returns(impedance)],
     ImpedanceTable "impedance.table" Read "Impedance table" [in rules, link, returns(impedance_table)],
-    SuggestPairs "diff_pair.suggest" Read "Suggest differential pairs" [in layout, link, since(2, 9), returns(pair_suggestions)],
-    Stackups "layout.stackups" Read "List fabricators' stackups" [in layout, link, since(3, 0), returns(stackups, stackup)],
+    SuggestPairs "diff_pair.suggest" Read "Suggest differential pairs" [in layout, link, returns(pair_suggestions)],
+    Stackups "layout.stackups" Read "List fabricators' stackups" [in layout, link, returns(stackups, stackup)],
     LengthReport "layout.length_report" Read "Length report" [in layout, link, returns(length_report)],
-    Pads "layout.pads" Read "List the pads to route between" [in layout, link, since(2, 1), returns(pads)],
-    Blocks "block.list" Read "List the blocks" [in project, link, since(11, 0), returns(blocks)],
-    EvaluateBlueprint "block.evaluate_blueprint" Read "Evaluate a block's blueprint" [in project, link, since(15, 0), returns(blueprint_evaluation)],
+    Pads "layout.pads" Read "List the pads to route between" [in layout, link, returns(pads)],
+    Blocks "block.list" Read "List the blocks" [in project, link, returns(blocks)],
+    EvaluateBlueprint "block.evaluate_blueprint" Read "Evaluate a block's blueprint" [in project, link, returns(blueprint_evaluation)],
     RoutePreview "layout.route_preview" Read "Preview a route" [in layout, link, returns(route_preview)],
     TrackDragPreview "layout.track_drag_preview" Read "Preview a track drag" [in layout, link, returns(route_preview)],
     TunePreview "layout.tune_preview" Read "Preview length tuning" [in layout, link, returns(tune_preview)],
-    RouteSpace "layout.route_space" Read "Inspect the routing space model" [in layout, link, since(5, 2), returns(route_space)],
+    RouteSpace "layout.route_space" Read "Inspect the routing space model" [in layout, link, returns(route_space)],
     Preflight "fabrication.preflight" Read "Production check" [in checks, long, link, returns(preflight)],
-    ProfileSuggestions "fabrication.profile_suggestions" Read "Suggest fab profiles" [in checks, long, link, since(1, 6), returns(profile_suggestions)],
-    PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, since(4, 0), returns(panel_suggestion)],
+    ProfileSuggestions "fabrication.profile_suggestions" Read "Suggest fab profiles" [in checks, long, link, returns(profile_suggestions)],
+    PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, returns(panel_suggestion)],
     InterfaceList "interface.list" Read "List the board interface" [in model3d, returns(interface_list)],
     AssemblyStatus "assembly.status" Read "Check the assembly link" [in model3d, returns(assembly_status)],
 });
@@ -2054,31 +2047,34 @@ impl Engine {
     /// (`interface::assembly_link`). Changes nothing here.
     pub fn assembly_preview(
         &self,
+        link: AssemblyLinkId,
         read: interface::assembly_link::AssemblyRead,
         evaluators: Evaluators<'_>,
     ) -> interface::assembly_link::AssemblyPreview {
-        use interface::assembly_link as link;
+        use interface::assembly_link as al;
         let project = self.project();
         let mut fork = self.fork();
         let revision = fork.revision();
         let hash = read.file_sha256;
-        let conflicts = link::conflicts(project, &read);
-        let resolve = link::linked_design_wins(&conflicts);
+        let conflicts = al::conflicts(project, link, &read);
+        let resolve = al::linked_design_wins(&conflicts);
         match fork.apply_hosted(
             revision,
-            Operation::Assembly(link::AssemblyCommand::RecordUpdate {
+            Operation::Assembly(al::AssemblyCommand::RecordUpdate {
+                link,
                 read: read.clone(),
                 resolve,
             }),
             evaluators,
         ) {
-            Ok(_) => link::with_both_sides(
+            Ok(_) => al::with_both_sides(
                 project,
+                link,
                 &read,
                 conflicts,
-                link::diff(project, fork.project(), revision, hash),
+                al::diff(project, fork.project(), link, revision, hash),
             ),
-            Err(error) => link::refused(project, revision, hash, &error),
+            Err(error) => al::refused(project, link, revision, hash, &error),
         }
     }
 
@@ -2181,12 +2177,7 @@ impl Engine {
         // geometry its references own.
         let assembly_command = matches!(operation, Operation::Assembly(_));
         let sheet_move = matches!(&operation, Operation::Schematic(c) if c.is_move());
-        let preserve_copper = matches!(
-            operation,
-            Operation::Board(_)
-                | Operation::Dimension(_)
-                | Operation::Layout(layout::LayoutCommand::SetBoardSize { .. })
-        );
+        let preserve_copper = matches!(operation, Operation::Board(_) | Operation::Dimension(_));
         // Recording a publish is no undo step, like a save: the files it
         // records stay written (docs/architecture/board-interface.md).
         let unrecorded = matches!(
@@ -2205,7 +2196,6 @@ impl Engine {
             _ => None,
         };
         let moved_parts: Vec<Id> = match &operation {
-            Operation::Layout(layout::LayoutCommand::Move { instance, .. }) => vec![*instance],
             Operation::Layout(layout::LayoutCommand::MoveParts { moves, .. }) => {
                 moves.iter().map(|m| m.instance).collect()
             }
@@ -2486,8 +2476,10 @@ impl Engine {
             }
             Operation::Assembly(command) => {
                 let project = Arc::make_mut(&mut candidate.project);
-                interface::assembly_link::apply(project, command, evaluators.board)?;
-                Outcome::None
+                match interface::assembly_link::apply(project, command, evaluators.board)? {
+                    Some(link) => Outcome::AssemblyLinkAdded { link },
+                    None => Outcome::None,
+                }
             }
             // Applied to a copy, so a command that restates the variants
             // takes no revision or undo step.
@@ -2722,7 +2714,7 @@ impl Engine {
         let mut candidate = current.as_ref().clone();
         candidate.rules = next;
         match layout::restack::reconcile_rules(&mut candidate, layout::restack::Foils::Follow) {
-            Ok(change) => impact.outer_copper_um = change,
+            Ok(change) => impact.outer_copper_nm = change,
             Err(error) => {
                 impact.refusal = Some(error.to_string());
                 return Ok(QueryResult::ProfileImpact(Box::new(impact)));

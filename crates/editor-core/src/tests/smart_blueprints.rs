@@ -743,15 +743,15 @@ fn ap6320x_scrambled_buck_auto_matches_all_slots_with_parallel_cap_tie_break_and
         .project()
         .placement_of(f.c20)
         .ok_or("c_bst unplaced")?;
-    assert!((c_bst_pl.position[0] - 22.0).abs() < 1e-3);
-    assert!((c_bst_pl.position[1] - 27.0).abs() < 1e-3);
+    assert!((c_bst_pl.position_mm()[0] - 22.0).abs() < 1e-3);
+    assert!((c_bst_pl.position_mm()[1] - 27.0).abs() < 1e-3);
     let l_sw_pl = f
         .engine
         .project()
         .placement_of(f.l2)
         .ok_or("l_sw unplaced")?;
-    assert!((l_sw_pl.position[0] - 29.5).abs() < 1e-3);
-    assert!((l_sw_pl.position[1] - 27.0).abs() < 1e-3);
+    assert!((l_sw_pl.position_mm()[0] - 29.5).abs() < 1e-3);
+    assert!((l_sw_pl.position_mm()[1] - 27.0).abs() < 1e-3);
 
     // Verify 0 DRC copper overlap/clearance/dangling errors and 0 open airwires on
     // the 3 blueprint-routed internal nets (BST, SW, FB).

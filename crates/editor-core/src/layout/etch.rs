@@ -42,9 +42,11 @@ pub(crate) fn checks_from(project: &Project, graph: &super::GraphSource<'_>) -> 
     let rules = project.rules.effective();
     let mut out = hatch_findings(project, &rules);
     let EtchRules {
-        copper_angle_min,
-        sliver_width_min,
+        copper_angle_min_mdeg,
+        sliver_width_min_nm,
     } = rules.etch;
+    let copper_angle_min = copper_angle_min_mdeg.to_degrees_f64();
+    let sliver_width_min = sliver_width_min_nm.to_mm_f64();
     if copper_angle_min > 0.0 {
         acute(project, graph.get(), copper_angle_min, &mut out);
     }
@@ -136,20 +138,25 @@ fn hatch_findings(project: &Project, rules: &crate::rules::DesignRules) -> Vec<F
         let Some(h) = f.settings.hatch else {
             continue;
         };
-        let width = f.settings.width_min.unwrap_or(rules.fill.width_min);
-        if h.width < width {
+        let width = f
+            .settings
+            .width_min_nm
+            .unwrap_or(rules.fill.width_min_nm)
+            .to_mm_f64();
+        let hatch_width = h.width_mm();
+        if hatch_width < width {
             out.push(
                 Finding::new(
                     FindingCode::BoardCopperSliver,
                     format!(
                         "{}: hatch lines {} mm wide < its min fill width {} mm",
                         crate::library::names::capitalised(&fill::fill_label(project, f)),
-                        mm(h.width),
+                        mm(hatch_width),
                         mm(width)
                     ),
                     vec![ObjectRef::Fill { id: f.id }],
                 )
-                .measuring([super::limits::at_least_mm(h.width, width)]),
+                .measuring([super::limits::at_least_mm(hatch_width, width)]),
             );
         }
     }

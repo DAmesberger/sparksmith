@@ -54,24 +54,24 @@ fn a_dragged_segment_moves_and_its_neighbours_stretch() -> Fallible {
     let moved = |id| plan.edits.replace.iter().find(|t| t.id == id);
     let m = moved(middle).ok_or("middle moved")?;
     assert!(
-        close(m.start, [26.0, 26.0]) && close(m.end, [34.0, 26.0]),
+        close(m.start_mm(), [26.0, 26.0]) && close(m.end_mm(), [34.0, 26.0]),
         "{m:?}"
     );
     let l = moved(left).ok_or("left stretched")?;
     assert!(
-        close(l.start, [20.0, 20.0]) && close(l.end, [26.0, 26.0]),
+        close(l.start_mm(), [20.0, 20.0]) && close(l.end_mm(), [26.0, 26.0]),
         "{l:?}"
     );
     let r = moved(right).ok_or("right stretched")?;
     assert!(
-        close(r.start, [34.0, 26.0]) && close(r.end, [40.0, 20.0]),
+        close(r.start_mm(), [34.0, 26.0]) && close(r.end_mm(), [40.0, 20.0]),
         "{r:?}"
     );
     assert!((dragged_by(&track_of(&p, middle)?, &plan) - 1.0).abs() < 1e-9);
     // The undo edits put every track back.
     assert_eq!(plan.undo.replace.len(), 3);
     commit(&mut p, &plan)?;
-    assert_eq!(track_of(&p, left)?.start, [20.0, 20.0]);
+    assert_eq!(track_of(&p, left)?.start_mm(), [20.0, 20.0]);
     Ok(())
 }
 
@@ -86,7 +86,7 @@ fn a_held_end_jogs_at_45_degrees_and_a_free_end_follows() -> Fallible {
     assert!(plan.reached, "{:?}", plan.blocked);
     let m = plan.edits.replace.first().ok_or("moved")?;
     assert!(
-        close(m.start, [21.0, 24.0]) && close(m.end, [30.0, 24.0]),
+        close(m.start_mm(), [21.0, 24.0]) && close(m.end_mm(), [30.0, 24.0]),
         "{m:?}"
     );
     let jogs: Vec<[Point; 2]> = plan.edits.add.iter().map(|r| [r.start, r.end]).collect();
@@ -127,8 +127,11 @@ fn a_blocked_drag_stops_at_the_last_legal_offset() -> Fallible {
     let wall = track(&mut p, C, [18.0, 27.0], [42.0, 27.0])?;
     apply(
         &mut p,
-        LayoutCommand::SetTrackLock {
-            id: wall,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![wall],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -215,8 +218,11 @@ fn track_drag_is_one_undo_step_and_refused_when_blocked() -> Fallible {
     // Locked against the wall at the clearance: no offset is legal.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: ids[3],
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![ids[3]],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -303,11 +309,15 @@ fn a_dragged_tracks_end_in_a_pour_stays_in_it() -> Fallible {
                 net: Some(A),
                 layer: Top,
                 outline: crate::library::Outline {
-                    start: corners[0],
+                    start: crate::units::PointNm::from_mm_f64_rounded(corners[0])?,
                     segments: [corners[1], corners[2], corners[3], corners[0]]
                         .into_iter()
-                        .map(|to| crate::library::Segment::Line { to })
-                        .collect(),
+                        .map(|to| {
+                            Ok::<_, crate::Error>(crate::library::Segment::Line {
+                                to: crate::units::PointNm::from_mm_f64_rounded(to)?,
+                            })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
                 },
                 priority: 0,
                 settings: crate::model::fill::FillSettings::default(),
@@ -323,11 +333,14 @@ fn a_dragged_tracks_end_in_a_pour_stays_in_it() -> Fallible {
     assert!(
         p.tracks
             .iter()
-            .any(|t| close(t.start, [31.0, 25.0]) || close(t.end, [31.0, 25.0])),
+            .any(|t| close(t.start_mm(), [31.0, 25.0]) || close(t.end_mm(), [31.0, 25.0])),
         "{:?}",
         p.tracks
     );
-    assert!(close(track_of(&p, id)?.start, [20.0, 28.0]), "the open end");
+    assert!(
+        close(track_of(&p, id)?.start_mm(), [20.0, 28.0]),
+        "the open end"
+    );
     Ok(())
 }
 
@@ -356,7 +369,7 @@ fn a_drag_along_the_track_is_no_edit() -> Fallible {
         };
         let mut moved = p.clone();
         commit(&mut moved, &run_drag(&p, &request))?;
-        assert!((track_of(&moved, id)?.start[1] - 25.02).abs() < 1e-9);
+        assert!((track_of(&moved, id)?.start_mm()[1] - 25.02).abs() < 1e-9);
     }
     Ok(())
 }

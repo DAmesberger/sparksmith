@@ -91,13 +91,13 @@ mod tests {
     #[test]
     fn rows_follow_the_declared_order() -> Fallible {
         let records = [
-            json!({"end": [1, 0], "id": 4, "layer": "top", "net": 6, "start": [0, 0], "width": 0.3}),
-            json!({"end": [2, 0], "id": 5, "layer": "top", "locked": true, "net": 6, "start": [1, 0], "width": 0.3}),
+            json!({"end": [1, 0], "id": 4, "layer": "top", "net": 6, "start": [0, 0], "width_nm": 300_000}),
+            json!({"end": [2, 0], "id": 5, "layer": "top", "locked": true, "net": 6, "start": [1, 0], "width_nm": 300_000}),
         ];
         let table = Table::from_records(41, order()?, None, &records, 3)?;
         assert_eq!(
             serde_json::to_string(&table)?,
-            r#"{"revision":41,"columns":["id","net","layer","width","start","end","locked"],"rows":[[4,6,"top",0.3,[0,0],[1,0],null],[5,6,"top",0.3,[1,0],[2,0],true]],"more":3}"#
+            r#"{"revision":41,"columns":["id","net","layer","width_nm","start","end","locked"],"rows":[[4,6,"top",300000,[0,0],[1,0],null],[5,6,"top",300000,[1,0],[2,0],true]],"more":3}"#
         );
         let narrow = Table::from_records(41, order()?, Some(&["layer", "id"]), &records, 0)?;
         assert_eq!(narrow.columns, ["id", "layer"]);

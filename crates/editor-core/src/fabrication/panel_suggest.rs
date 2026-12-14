@@ -327,12 +327,21 @@ pub(crate) fn outline_is_axis_aligned_rectangle(
         return false;
     }
     let mut pts = Vec::with_capacity(outline.segments.len() + 1);
-    pts.push(outline.start);
+    let mut from_nm = outline.start;
+    pts.push(from_nm.to_mm_f64());
     for seg in &outline.segments {
         match *seg {
-            Segment::Line { to } => pts.push(to),
-            Segment::Arc { bulge, .. } if bulge.abs() > 1e-6 => return false,
-            Segment::Arc { to, .. } => pts.push(to),
+            Segment::Line { to } => {
+                pts.push(to.to_mm_f64());
+                from_nm = to;
+            }
+            Segment::Arc(arc_nm) => {
+                if from_nm == arc_nm.end || arc_nm.to_bulge(from_nm).abs() > 1e-6 {
+                    return false;
+                }
+                pts.push(arc_nm.end.to_mm_f64());
+                from_nm = arc_nm.end;
+            }
         }
     }
     // Remove closing duplicate if closed back onto start.
@@ -499,13 +508,13 @@ fn min_copper_edge_gaps_mm(project: &Project, unit_bounds: Bounds) -> [f64; 4] {
     };
     for t in &project.tracks {
         consider(
-            Bounds::point(t.start)
-                .including(t.end)
-                .inflated(t.width * 0.5),
+            Bounds::point(t.start_mm())
+                .including(t.end_mm())
+                .inflated(t.width_mm() * 0.5),
         );
     }
     for v in &project.vias {
-        consider(Bounds::point(v.position).inflated(v.diameter * 0.5));
+        consider(Bounds::point(v.position_mm()).inflated(v.diameter_mm() * 0.5));
     }
     for pad in crate::layout::placed_pads(project) {
         if let Some(shape) = pad.pad.shape.grown(0.0, crate::library::CHECK_CHORD_MM) {
@@ -986,6 +995,11 @@ mod rectangular_vscore_tests {
     use crate::library::{Outline, Segment};
     use crate::model::NewBoard;
     use crate::model::board::{BoardSketch, SolvedBoard};
+    use crate::units::{ArcDirection, ArcNm, Nm, PointNm};
+
+    fn pt(x: f64, y: f64) -> PointNm {
+        PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default()
+    }
 
     #[test]
     fn sketched_35x25_rectangle_is_recognized_for_vscore() -> Result<()> {
@@ -994,12 +1008,12 @@ mod rectangular_vscore_tests {
             ..NewBoard::fixture()
         });
         let outer = Outline {
-            start: [0.0, 0.0],
+            start: pt(0.0, 0.0),
             segments: vec![
-                Segment::Line { to: [35.0, 0.0] },
-                Segment::Line { to: [35.0, 25.0] },
-                Segment::Line { to: [0.0, 25.0] },
-                Segment::Line { to: [0.0, 0.0] },
+                Segment::Line { to: pt(35.0, 0.0) },
+                Segment::Line { to: pt(35.0, 25.0) },
+                Segment::Line { to: pt(0.0, 25.0) },
+                Segment::Line { to: pt(0.0, 0.0) },
             ],
         };
         assert!(outline_is_axis_aligned_rectangle(&outer, 1e-3));
@@ -1007,7 +1021,7 @@ mod rectangular_vscore_tests {
             engine: "test".into(),
             rev: "0".into(),
         };
-        let mut solved = SolvedBoard::rectangle([35.0, 25.0]);
+        let mut solved = SolvedBoard::rectangle(pt(35.0, 25.0));
         solved.outer = outer;
         project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
             evaluator: evaluator.clone(),
@@ -1025,7 +1039,7 @@ mod rectangular_vscore_tests {
             },
             solved,
             current: true,
-            outline_fit: 0.01,
+            outline_fit_nm: Nm::from_mm_f64_rounded(0.01)?,
             fault: None,
             idle: Vec::new(),
         }));
@@ -1049,35 +1063,37 @@ mod rectangular_vscore_tests {
     #[test]
     fn sketched_rounded_or_notched_outline_still_refuses_vscore() -> Result<()> {
         let rounded = Outline {
-            start: [2.0, 0.0],
+            start: pt(2.0, 0.0),
             segments: vec![
-                Segment::Line { to: [33.0, 0.0] },
-                Segment::Arc {
-                    to: [35.0, 2.0],
-                    bulge: 0.41421356,
-                },
-                Segment::Line { to: [35.0, 25.0] },
-                Segment::Line { to: [0.0, 25.0] },
-                Segment::Line { to: [0.0, 2.0] },
-                Segment::Arc {
-                    to: [2.0, 0.0],
-                    bulge: 0.41421356,
-                },
+                Segment::Line { to: pt(33.0, 0.0) },
+                Segment::Arc(ArcNm {
+                    end: pt(35.0, 2.0),
+                    centre: pt(33.0, 2.0),
+                    direction: ArcDirection::CounterClockwise,
+                }),
+                Segment::Line { to: pt(35.0, 25.0) },
+                Segment::Line { to: pt(0.0, 25.0) },
+                Segment::Line { to: pt(0.0, 2.0) },
+                Segment::Arc(ArcNm {
+                    end: pt(2.0, 0.0),
+                    centre: pt(2.0, 2.0),
+                    direction: ArcDirection::CounterClockwise,
+                }),
             ],
         };
         assert!(!outline_is_axis_aligned_rectangle(&rounded, 1e-3));
 
         let notched = Outline {
-            start: [0.0, 0.0],
+            start: pt(0.0, 0.0),
             segments: vec![
-                Segment::Line { to: [35.0, 0.0] },
-                Segment::Line { to: [35.0, 25.0] },
-                Segment::Line { to: [25.0, 25.0] },
-                Segment::Line { to: [25.0, 20.0] },
-                Segment::Line { to: [10.0, 20.0] },
-                Segment::Line { to: [10.0, 25.0] },
-                Segment::Line { to: [0.0, 25.0] },
-                Segment::Line { to: [0.0, 0.0] },
+                Segment::Line { to: pt(35.0, 0.0) },
+                Segment::Line { to: pt(35.0, 25.0) },
+                Segment::Line { to: pt(25.0, 25.0) },
+                Segment::Line { to: pt(25.0, 20.0) },
+                Segment::Line { to: pt(10.0, 20.0) },
+                Segment::Line { to: pt(10.0, 25.0) },
+                Segment::Line { to: pt(0.0, 25.0) },
+                Segment::Line { to: pt(0.0, 0.0) },
             ],
         };
         assert!(!outline_is_axis_aligned_rectangle(&notched, 1e-3));

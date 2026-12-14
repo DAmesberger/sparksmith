@@ -517,7 +517,7 @@ fn instances_are_independent_and_values_survive_undo_redo_and_reopen() -> Result
         Some(FieldValue::Enum(ChoiceId(2)))
     );
 
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.document(), engine.document());
     let resistance = effective(&reopened, r1, f.resistance)?;
     assert_eq!(
@@ -558,12 +558,18 @@ fn typed_values_survive_save_and_value_text_byte_exactly() -> Result<()> {
             text(f.tolerance, "±0.1%"),
         ],
     )?;
-    let saved = format::encode(&engine.to_file())?;
-    let json = String::from_utf8_lossy(&saved);
+    let tree = format::encode_tree(&engine.to_file())?;
+    let json: String = tree
+        .iter()
+        .filter_map(|(_, b)| match b {
+            format::files::FileBytes::Text(s) => Some(String::from_utf8_lossy(s)),
+            _ => None,
+        })
+        .collect();
     // 10 × 10⁻⁶ and 0.1 / 100 in f64 carry binary noise; the file does not.
     assert!(json.contains("\"0.00001\"") && json.contains("\"0.001\""));
     assert!(!json.contains("9.99999") && !json.contains("0.0010000"));
-    let reopened = Engine::from_file(format::decode(&saved)?)?;
+    let reopened = Engine::from_file(format::decode_tree(&tree, format::LoadMode::Full)?)?;
     assert_eq!(reopened.document(), engine.document());
     assert_eq!(
         effective(&reopened, r1, f.capacitance)?.value,

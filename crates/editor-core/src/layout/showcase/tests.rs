@@ -20,7 +20,7 @@ fn the_showcase_is_a_routed_four_layer_board_with_tented_and_open_vias() -> Resu
     let engine = Engine::showcase()?;
     let project = engine.project();
     assert_eq!(project.stackup, Stackup::preset(4)?);
-    assert_eq!(project.board_size, BOARD_MM);
+    assert_eq!(project.board_size_mm(), BOARD_MM);
     assert_eq!(project.placements.len(), 9);
     assert!(project.placements.iter().any(|p| p.layer == Layer::Bottom));
     for layer in project.stackup.layers() {
@@ -31,8 +31,8 @@ fn the_showcase_is_a_routed_four_layer_board_with_tented_and_open_vias() -> Resu
         );
     }
     assert!(project.vias.len() >= 10);
-    assert!(project.vias.iter().any(|v| v.tented));
-    assert!(project.vias.iter().filter(|v| !v.tented).count() >= 3);
+    assert!(project.vias.iter().any(|v| !v.tenting.is_none()));
+    assert!(project.vias.iter().filter(|v| v.tenting.is_none()).count() >= 3);
     // Wide ground traces under a bottom pour and an inner ground plane.
     let gnd = net(&engine, "GND")?;
     let pours: Vec<_> = project.fills.iter().map(|f| (f.net, f.layer)).collect();
@@ -49,7 +49,7 @@ fn the_showcase_is_a_routed_four_layer_board_with_tented_and_open_vias() -> Resu
         project
             .tracks
             .iter()
-            .any(|t| t.net == gnd && t.layer == CopperLayer::Bottom && t.width >= 1.0)
+            .any(|t| t.net == gnd && t.layer == CopperLayer::Bottom && t.width_mm() >= 1.0)
     );
     // Fully routed and clean: no electrical findings, no airwires, and of
     // the board only the open via in the QFN's exposed pad, which lies under
@@ -82,12 +82,17 @@ fn the_showcase_connects_through_its_vias() -> Result<()> {
         .project()
         .vias
         .iter()
-        .find(|v| v.net == scl && !v.tented)
+        .find(|v| v.net == scl && v.tenting.is_none())
         .map(|v| v.id)
         .ok_or_else(|| Error::NotFound("open SCL via".into()))?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::DeleteVia { id: via }),
+        Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: layout::several::Objects {
+                vias: vec![via],
+                ..Default::default()
+            },
+        }),
     )?;
     let airwires = layout::airwires(engine.project());
     assert_eq!(airwires.len(), 1);
@@ -198,7 +203,7 @@ fn the_showcase_is_named_and_its_pours_follow_a_wider_board() -> Result<()> {
                     .iter()
                     .flat_map(|c| &c.regions)
                     .flat_map(|r| &r.outer)
-                    .map(|p| p[0])
+                    .map(|p| p.to_mm_f64()[0])
                     .fold(f64::NEG_INFINITY, f64::max)
             })
             .collect()
@@ -211,7 +216,7 @@ fn the_showcase_is_named_and_its_pours_follow_a_wider_board() -> Result<()> {
     );
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetBoardSize { size: [w + 8.0, h] }),
+        Operation::Board(layout::outline::BoardCommand::SetRectangle { size: [w + 8.0, h] }),
     )?;
     engine.apply(
         engine.revision(),

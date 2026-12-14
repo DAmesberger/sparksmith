@@ -229,8 +229,9 @@ impl ReferencePlaneIndex {
             .dielectrics
             .iter()
             .map(|d| {
-                if d.thickness_mm.is_finite() && d.thickness_mm > 0.0 {
-                    d.thickness_mm
+                let thickness = d.thickness_mm();
+                if thickness.is_finite() && thickness > 0.0 {
+                    thickness
                 } else {
                     1.0
                 }
@@ -263,8 +264,13 @@ impl ReferencePlaneIndex {
                 .or_default();
             for region in &computed.regions {
                 let mut rings: Region = Vec::with_capacity(1 + region.holes.len());
-                rings.push(region.outer.clone());
-                rings.extend(region.holes.iter().cloned());
+                rings.push(region.outer.iter().map(|p| p.to_mm_f64()).collect());
+                rings.extend(
+                    region
+                        .holes
+                        .iter()
+                        .map(|h| h.iter().map(|p| p.to_mm_f64()).collect()),
+                );
                 entry.push(rings);
             }
         }
@@ -305,7 +311,7 @@ impl ReferencePlaneIndex {
                     ref_vias_by_net
                         .entry(via.net)
                         .or_default()
-                        .push((via.position, via.span));
+                        .push((via.position_mm(), via.span));
                 }
             }
             for pad in &all_pads {
@@ -714,14 +720,14 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
     let default_fill_clear = project
         .fills
         .iter()
-        .filter_map(|f| f.settings.clearance)
+        .filter_map(|f| f.settings.clearance_nm.map(crate::units::Nm::to_mm_f64))
         .fold(0.25_f64, f64::max)
         .min(0.45);
     let mut antipad_discs: Vec<(Point, f64)> = Vec::new();
     for via in &project.vias {
         antipad_discs.push((
-            via.position,
-            (via.diameter * 0.5 + default_fill_clear + 0.18).min(1.15),
+            via.position_mm(),
+            (via.diameter_mm() * 0.5 + default_fill_clear + 0.18).min(1.15),
         ));
     }
     for pad in graph.pads() {
@@ -743,7 +749,7 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
         vias_by_net
             .entry(via.net)
             .or_default()
-            .push((via.position, via.diameter * 0.5));
+            .push((via.position_mm(), via.diameter_mm() * 0.5));
     }
 
     // Track worst split / gap per `(net, layer)` so findings stay concise and deterministic.
@@ -780,7 +786,7 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
         } else {
             // Controlled-impedance nets without strict unbroken-ref flag still flag
             // wide plane voids while ignoring small antipad clearances.
-            MIN_GAP_REPORT_MM.max(track.width * 3.0)
+            MIN_GAP_REPORT_MM.max(track.width_mm() * 3.0)
         };
 
         let mut relief_discs = antipad_discs.clone();
@@ -793,8 +799,8 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
 
         match ref_index.check_segment_with_exclusions(
             track.layer,
-            track.start,
-            track.end,
+            track.start_mm(),
+            track.end_mm(),
             trim_a,
             trim_b,
             gap_thresh,
@@ -826,7 +832,7 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
             }
             ReturnPathStatus::Gap { .. } => {}
             ReturnPathStatus::NoAdjacentPlane if strict => {
-                let len = distance(track.start, track.end);
+                let len = distance(track.start_mm(), track.end_mm());
                 let entry = worst_gap.entry((track.net, track.layer)).or_insert((
                     len,
                     track.id,
@@ -903,6 +909,7 @@ pub fn net_reference_requirement(project: &Project, net: Id) -> (bool, bool) {
 /// trims ends that land on a pad or via of the same net so antipads and thermal
 /// reliefs directly beneath component pads are excluded from gap checks.
 fn pad_entry_trims(track: &Track, pads: &[&WorldPad], vias: &[(Point, f64)]) -> (f64, f64) {
+    let width = track.width_mm();
     let end_trim = |pt: Point| -> f64 {
         let mut trim = 0.0_f64;
         for pad in pads {
@@ -910,18 +917,18 @@ fn pad_entry_trims(track: &Track, pads: &[&WorldPad], vias: &[(Point, f64)]) -> 
                 continue;
             }
             let r = 0.5 * pad.size[0].max(pad.size[1]);
-            if distance(pt, pad.position) <= r + track.width + 0.15 {
+            if distance(pt, pad.position) <= r + width + 0.15 {
                 trim = trim.max((r + 0.25).max(MIN_PAD_TRIM_MM));
             }
         }
         for &(vpos, vr) in vias {
-            if distance(pt, vpos) <= vr + track.width + 0.15 {
+            if distance(pt, vpos) <= vr + width + 0.15 {
                 trim = trim.max((vr + 0.25).max(MIN_PAD_TRIM_MM));
             }
         }
         trim
     };
-    (end_trim(track.start), end_trim(track.end))
+    (end_trim(track.start_mm()), end_trim(track.end_mm()))
 }
 
 fn span_connects(span: ViaSpan, layer: CopperLayer, stack: &[CopperLayer]) -> bool {
@@ -961,7 +968,7 @@ pub fn check_via_return_stitching(
             let mut best: Option<f64> = None;
             for v in &project.vias {
                 if v.net == ref_a && v.on(fl, &ref_index.stack) && v.on(tl, &ref_index.stack) {
-                    let d = distance(via_pos, v.position);
+                    let d = distance(via_pos, v.position_mm());
                     best = Some(best.map_or(d, |cur| cur.min(d)));
                 }
             }
@@ -1028,14 +1035,14 @@ pub fn audit_return_paths(
     let default_fill_clear = project
         .fills
         .iter()
-        .filter_map(|f| f.settings.clearance)
+        .filter_map(|f| f.settings.clearance_nm.map(crate::units::Nm::to_mm_f64))
         .fold(0.25_f64, f64::max)
         .min(0.45);
     let mut antipad_discs: Vec<(Point, f64)> = Vec::new();
     for via in &project.vias {
         antipad_discs.push((
-            via.position,
-            (via.diameter * 0.5 + default_fill_clear + 0.18).min(1.15),
+            via.position_mm(),
+            (via.diameter_mm() * 0.5 + default_fill_clear + 0.18).min(1.15),
         ));
     }
     for pad in graph.pads() {
@@ -1056,7 +1063,7 @@ pub fn audit_return_paths(
         vias_by_net
             .entry(via.net)
             .or_default()
-            .push((via.position, via.diameter * 0.5));
+            .push((via.position_mm(), via.diameter_mm() * 0.5));
     }
     let mut tracks_by_net: BTreeMap<Id, Vec<&Track>> = BTreeMap::new();
     for track in &project.tracks {
@@ -1101,8 +1108,8 @@ pub fn audit_return_paths(
         }
         match ref_index.check_segment_with_exclusions(
             track.layer,
-            track.start,
-            track.end,
+            track.start_mm(),
+            track.end_mm(),
             trim_a,
             trim_b,
             MIN_GAP_REPORT_MM,
@@ -1133,10 +1140,11 @@ pub fn audit_return_paths(
         let Some(net_tracks) = tracks_by_net.get(&via.net) else {
             continue;
         };
-        let reach = via.diameter * 0.5 + 0.15;
+        let reach = via.diameter_mm() * 0.5 + 0.15;
+        let via_pos = via.position_mm();
         let mut touched_layers: Vec<CopperLayer> = Vec::new();
         for t in net_tracks {
-            if (distance(via.position, t.start) <= reach || distance(via.position, t.end) <= reach)
+            if (distance(via_pos, t.start_mm()) <= reach || distance(via_pos, t.end_mm()) <= reach)
                 && !touched_layers.contains(&t.layer)
             {
                 touched_layers.push(t.layer);
@@ -1151,12 +1159,7 @@ pub fn audit_return_paths(
         let from_layer = touched_layers[0];
         for &to_layer in &touched_layers[1..] {
             match check_via_return_stitching(
-                project,
-                &ref_index,
-                via.position,
-                from_layer,
-                to_layer,
-                radius,
+                project, &ref_index, via_pos, from_layer, to_layer, radius,
             ) {
                 ViaReturnStatus::SameReference => {}
                 ViaReturnStatus::Stitched => {
@@ -1213,18 +1216,26 @@ mod tests {
     use crate::rules::signal::SignalRules;
     use crate::{Engine, Operation, rules::RulesCommand};
 
-    fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
-        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    fn pt_nm(x: f64, y: f64) -> crate::units::PointNm {
+        crate::units::PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default()
+    }
+
+    fn nm(mm: f64) -> crate::units::Nm {
+        crate::units::Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+    }
+
+    fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<crate::units::PointNm> {
+        vec![pt_nm(x0, y0), pt_nm(x1, y0), pt_nm(x1, y1), pt_nm(x0, y1)]
     }
 
     fn rect_outline(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
         Outline {
-            start: [x0, y0],
+            start: pt_nm(x0, y0),
             segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
+                Segment::Line { to: pt_nm(x1, y0) },
+                Segment::Line { to: pt_nm(x1, y1) },
+                Segment::Line { to: pt_nm(x0, y1) },
+                Segment::Line { to: pt_nm(x0, y0) },
             ],
         }
     }
@@ -1315,10 +1326,11 @@ mod tests {
         project.tracks.push(Track {
             id: 8001,
             net: 2,
-            start: [8.0, 20.0],
-            end: [24.0, 20.0],
-            width: 0.2,
+            start: pt_nm(8.0, 20.0),
+            end: pt_nm(24.0, 20.0),
+            width_nm: nm(0.2),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         let graph = CopperGraph::of(&project);
@@ -1337,10 +1349,11 @@ mod tests {
         project.tracks.push(Track {
             id: 8002,
             net: 2,
-            start: [14.2, 5.0],
-            end: [15.8, 35.0],
-            width: 0.2,
+            start: pt_nm(14.2, 5.0),
+            end: pt_nm(15.8, 35.0),
+            width_nm: nm(0.2),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         let graph2 = CopperGraph::of(&project);
@@ -1358,10 +1371,11 @@ mod tests {
         project.tracks.push(Track {
             id: 8003,
             net: 2,
-            start: [2.0, 10.0],
-            end: [12.0, 10.0],
-            width: 0.2,
+            start: pt_nm(2.0, 10.0),
+            end: pt_nm(12.0, 10.0),
+            width_nm: nm(0.2),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         let graph3 = CopperGraph::of(&project);
@@ -1384,8 +1398,8 @@ mod tests {
         stack6.copper[1].plane = true;
         stack6.copper[3].plane = true;
         stack6.copper[4].plane = true;
-        stack6.dielectrics[1].thickness_mm = 0.10;
-        stack6.dielectrics[2].thickness_mm = 0.25;
+        stack6.dielectrics[1].thickness_nm = nm(0.10);
+        stack6.dielectrics[2].thickness_nm = nm(0.25);
         p.stackup = stack6;
 
         // Net 1 = GND, Net 3 = +3V3
@@ -1529,12 +1543,13 @@ mod tests {
         p.vias.push(crate::model::Via {
             id: 9301,
             net: 1,
-            position: [21.2, 20.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm(21.2, 20.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: ViaSpan::Through,
-            tented: true,
+            tenting: crate::model::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         assert_eq!(
@@ -1559,7 +1574,7 @@ mod tests {
             inst0.designator = "C1".into();
             let inst_id = inst0.id;
             if let Some(pl) = p.placements.iter_mut().find(|pl| pl.instance == inst_id) {
-                pl.position = [20.5, 20.0];
+                pl.position = pt_nm(20.5, 20.0);
             }
             for net in p.nets.iter_mut() {
                 net.terminals.retain(|ep| ep.instance != inst_id);
@@ -1608,30 +1623,33 @@ mod tests {
         p.tracks.push(Track {
             id: 9401,
             net: 2,
-            start: [2.0, 5.0],
-            end: [5.0, 5.0],
-            width: 0.2,
+            start: pt_nm(2.0, 5.0),
+            end: pt_nm(5.0, 5.0),
+            width_nm: nm(0.2),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         p.tracks.push(Track {
             id: 9402,
             net: 2,
-            start: [5.0, 5.0],
-            end: [8.0, 5.0],
-            width: 0.2,
+            start: pt_nm(5.0, 5.0),
+            end: pt_nm(8.0, 5.0),
+            width_nm: nm(0.2),
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
         p.vias.push(crate::model::Via {
             id: 9403,
             net: 2,
-            position: [5.0, 5.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt_nm(5.0, 5.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: ViaSpan::Through,
-            tented: true,
+            tenting: crate::model::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         let mut classes_slow = BTreeMap::new();

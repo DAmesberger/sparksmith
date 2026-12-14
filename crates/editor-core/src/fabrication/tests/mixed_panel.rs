@@ -24,19 +24,20 @@ use std::collections::BTreeMap;
 fn make_board(width_mm: f64, height_mm: f64, overhang_east: bool) -> Fallible<Project> {
     let engine = Engine::demo()?;
     let mut proj = engine.project().clone();
-    proj.board_size = [width_mm, height_mm];
+    proj.board_size = PointNm::from_mm_f64_rounded([width_mm, height_mm])?;
     // Move existing placements neatly inside the board (or onto east edge if overhanging).
     for (idx, p) in proj.placements.iter_mut().enumerate() {
-        if overhang_east && idx == 0 {
-            p.position = [width_mm, height_mm * 0.5];
+        let pos = if overhang_east && idx == 0 {
+            [width_mm, height_mm * 0.5]
         } else {
-            p.position = [width_mm * 0.35 + (idx as f64) * 6.0, height_mm * 0.5];
-        }
+            [width_mm * 0.35 + (idx as f64) * 6.0, height_mm * 0.5]
+        };
+        p.position = PointNm::from_mm_f64_rounded(pos)?;
     }
     // Keep tracks within the board too.
     for t in &mut proj.tracks {
-        t.start = [width_mm * 0.35, height_mm * 0.5];
-        t.end = [width_mm * 0.35 + 6.0, height_mm * 0.5];
+        t.start = PointNm::from_mm_f64_rounded([width_mm * 0.35, height_mm * 0.5])?;
+        t.end = PointNm::from_mm_f64_rounded([width_mm * 0.35 + 6.0, height_mm * 0.5])?;
     }
     proj.vias.clear();
     proj.fills.clear();

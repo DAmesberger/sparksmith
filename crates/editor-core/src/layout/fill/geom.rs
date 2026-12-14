@@ -226,11 +226,16 @@ impl RegionIndex {
 
     /// The index of stored fill islands (an outer ring and its holes each).
     pub(crate) fn filled(regions: &[crate::model::fill::FilledRegion]) -> Self {
-        Self::of_rings(
-            regions.iter().map(|r| {
-                std::iter::once(r.outer.as_slice()).chain(r.holes.iter().map(Vec::as_slice))
-            }),
-        )
+        let converted: Vec<Region> = regions
+            .iter()
+            .map(|r| {
+                let mut rings = Vec::with_capacity(1 + r.holes.len());
+                rings.push(r.outer_mm());
+                rings.extend(r.holes_mm());
+                rings
+            })
+            .collect();
+        Self::new(&converted)
     }
 
     /// The index of regions given as their rings, numbered in order.
