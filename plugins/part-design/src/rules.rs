@@ -435,15 +435,29 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
         "rule-clear" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Clear<'a> {
+            struct Doc<'a> {
                 handle: &'a str,
-                remove_rules: &'a [String],
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Rules<'a> {
+                remove: &'a [String],
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Clear<'a> {
+                doc: Doc<'a>,
+                rules: Rules<'a>,
             }
             call(
                 "assist.pinout_edit",
                 json(&Clear {
-                    handle: &state.pin_doc,
-                    remove_rules: &rules.written,
+                    doc: Doc {
+                        handle: &state.pin_doc,
+                    },
+                    rules: Rules {
+                        remove: &rules.written,
+                    },
                 }),
                 &["/handle"],
             )
@@ -815,10 +829,20 @@ fn edit_params(state: &State) -> String {
     }
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Edit<'a> {
+    struct Doc<'a> {
         handle: &'a str,
-        rules: Vec<Written<'a>>,
-        remove_rules: Vec<&'a str>,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Rules<'a> {
+        upsert: Vec<Written<'a>>,
+        remove: Vec<&'a str>,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Edit<'a> {
+        doc: Doc<'a>,
+        rules: Rules<'a>,
     }
     let rules: Vec<Written<'_>> = written_rules(&state.rules)
         .map(|r| Written {
@@ -827,7 +851,7 @@ fn edit_params(state: &State) -> String {
             source: r.sourced().then_some(Span { page: r.row.page }),
         })
         .collect();
-    let remove_rules = state
+    let remove = state
         .rules
         .written
         .iter()
@@ -835,9 +859,13 @@ fn edit_params(state: &State) -> String {
         .map(String::as_str)
         .collect();
     json(&Edit {
-        handle: &state.pin_doc,
-        rules,
-        remove_rules,
+        doc: Doc {
+            handle: &state.pin_doc,
+        },
+        rules: Rules {
+            upsert: rules,
+            remove,
+        },
     })
 }
 
@@ -1913,5 +1941,19 @@ mod tests {
         let pages = sections("=== page 1 ===\nA\n=== page 4 ===\nB\nC\n");
         assert_eq!(pages.get(&4).map(String::as_str), Some("B\nC\n"));
         assert_eq!(pages.get(&1).map(String::as_str), Some("A\n"));
+    }
+
+    #[test]
+    fn rule_edit_params_emit_nested_v02_schema() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.pin_doc = "pin_1".into();
+        state.rules.written = vec!["old_rule".into()];
+        let params = edit_params(&state);
+        assert!(params.contains(r#""doc":{"handle":"pin_1"}"#), "{params}");
+        assert!(
+            params.contains(r#""rules":{"remove":["old_rule"],"upsert":[]}"#),
+            "{params}"
+        );
+        Ok(())
     }
 }

@@ -290,9 +290,19 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Edit<'a> {
+            struct Doc<'a> {
                 handle: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Pins<'a> {
                 defaults: Vec<Patch<'a>>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Edit<'a> {
+                doc: Doc<'a>,
+                pins: Pins<'a>,
             }
             // Clear what an earlier answer wrote, then (for an edit) set
             // this answer's defaults: a pin with none is cleared too.
@@ -322,8 +332,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             call(
                 "assist.pinout_edit",
                 json(&Edit {
-                    handle: &state.pin_doc,
-                    defaults,
+                    doc: Doc {
+                        handle: &state.pin_doc,
+                    },
+                    pins: Pins { defaults },
                 }),
                 &["/handle"],
             )

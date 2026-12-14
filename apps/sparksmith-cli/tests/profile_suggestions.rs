@@ -56,17 +56,17 @@ fn session(
 }
 
 /// The prototype fixture as `id` of `fabricator`, its via annular ring
-/// minimum `ring`, written as a user profile file.
-fn write_profile(config: &Path, id: &str, fabricator: &str, ring: f64) -> Fallible {
+/// minimum `ring_nm`, written as a user profile file.
+fn write_profile(config: &Path, id: &str, fabricator: &str, ring_nm: i64) -> Fallible {
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(PROTOTYPE)?)?;
     let profile = file["fab_profile"].as_object_mut().ok_or("fab_profile")?;
     profile.insert("id".into(), json!(id));
     profile.insert("name".into(), json!(format!("Test {id}")));
     profile.insert("fabricator".into(), json!(fabricator));
     let rules = &mut file["fab_profile"]["rules"];
-    rules["via_annular_ring_min"]["value"] = json!(ring);
-    // The default via keeps the ring: a 0.3 mm drill.
-    rules["via_diameter_default"]["value"] = json!(0.3 + 2.0 * ring + 0.1);
+    rules["via_annular_ring_min"]["value"] = json!(ring_nm);
+    // The default via keeps the ring: a 0.3 mm (300_000 nm) drill.
+    rules["via_diameter_default"]["value"] = json!(300_000 + 2 * ring_nm + 100_000);
     let dir = config.join("fab-profiles");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(
@@ -92,9 +92,9 @@ fn suggestions_check_every_installed_profile_and_prefer_the_boards_fabricator() 
     let (config, cache) = (dir.path().join("config"), dir.path().join("cache"));
     // The board's profile asks 0.25 mm of via ring; the showcase's vias
     // have less. Two other profiles allow 0.1 mm, one of each fabricator.
-    write_profile(&config, "strict-a", "fab-a", 0.25)?;
-    write_profile(&config, "relaxed-a", "fab-a", 0.1)?;
-    write_profile(&config, "relaxed-b", "fab-b", 0.1)?;
+    write_profile(&config, "strict-a", "fab-a", 250_000)?;
+    write_profile(&config, "relaxed-a", "fab-a", 100_000)?;
+    write_profile(&config, "relaxed-b", "fab-b", 100_000)?;
     write_fabricator(&config, "fab-a", "Fab A")?;
     write_fabricator(&config, "fab-b", "Fab B")?;
     let board = dir.path().join("board.sparksmith");

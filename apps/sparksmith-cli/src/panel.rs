@@ -1,24 +1,33 @@
-//! `panel mixed`: heterogeneous / mixed-board smart panelization and merged
-//! Gerber X2 / Excellon / native multi-step ODB++ / unified CPL & BOM export.
+//! `panel mixed`: heterogeneous / mixed-board smart panelization and atomic
+//! staged Gerber X2 / Excellon / native multi-step ODB++ / unified CPL & BOM
+//! export via `sparksmith_io::fabrication::export_mixed_panel_staged`.
 use super::{Result, assembly, print};
 use serde_json::json;
-use sparksmith_core::fabrication::mixed_panel::{self, MixedBoardInput, MixedPanelSuggestRequest};
+use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
 use sparksmith_core::fabrication::{FabricationOptions, Outputs};
-use sparksmith_core::model::Project;
+use sparksmith_core::format::EditorFile;
+use sparksmith_core::layout::CheckSettings;
 use sparksmith_core::product::SHORT_NAME as CLI;
+use sparksmith_core::rules::RuleProfile;
 use sparksmith_core::units::Nm;
-use std::collections::BTreeMap;
+use sparksmith_io::fabrication::{
+    MixedPanelBoard, MixedPanelExportRequest, export_mixed_panel_staged, plan_mixed_panel,
+};
+use sparksmith_io::rule_profiles::{self, ProfileLibrary};
+use sparksmith_io::settings::UserDirs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// The usage line(s).
 pub const USAGE: &str =
     "panel mixed (--assembly FILE.sparksmith-asm.json | --board ID=FILE.sparksmith[:COUNT]...)
-      --out OUT_DIR [--odb] [--max-x MM] [--max-y MM] [--rail MM]
-      [--prefer auto|vscore|mouse_bite|hybrid] [--stem NAME]
+      --out OUT_DIR|OUT.zip [--zip] [--odb] [--profile ID] [--max-x MM] [--max-y MM]
+      [--rail MM] [--prefer auto|vscore|mouse_bite|hybrid] [--stem NAME]
                                    pack multiple distinct boards onto one shared fab panel
-                                   and write merged Gerber X2, V-score, routing, Excellon,
-                                   unified CPL/BOM, and optional multi-step ODB++ .tgz";
+                                   with real per-board preflight + readback and write merged
+                                   Gerber X2, V-score, routing, Excellon, unified CPL/BOM,
+                                   and optional multi-step ODB++ .tgz";
 
 /// Dispatch `panel <subcommand> ...`.
 pub fn run(args: &[String]) -> Result<()> {
@@ -61,11 +70,42 @@ fn parse_board_arg(raw: &str) -> Result<BoardArg> {
     })
 }
 
+fn resolve_profile(spec: &str) -> Result<RuleProfile> {
+    let p = Path::new(spec);
+    if p.is_file() {
+        return Ok(rule_profiles::read_profile_file(p)?);
+    }
+    let library = ProfileLibrary::from_dirs(&UserDirs::from_env()?)?;
+    Ok(library.get(spec)?)
+}
+
+fn refill_loaded_fills(project: &mut sparksmith_core::model::Project) -> Result<()> {
+    let mut cache = sparksmith_core::layout::fill::FillCache::default();
+    let computed = sparksmith_core::layout::fill::compute_stale(project, &mut cache)?;
+    for (id, copper) in computed {
+        if let Some(fill) = project.fills.iter_mut().find(|f| f.id == id) {
+            fill.computed = Some(copper);
+        }
+    }
+    Ok(())
+}
+
+struct LoadedBoard {
+    id: String,
+    prefix: String,
+    title: Option<String>,
+    project_path: Option<String>,
+    file: EditorFile,
+    count: u32,
+}
+
 fn run_mixed(args: &[String]) -> Result<()> {
     let mut assembly_path: Option<PathBuf> = None;
     let mut board_args: Vec<BoardArg> = Vec::new();
-    let mut out_dir: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut zip = false;
     let mut odb = false;
+    let mut profile_arg: Option<String> = None;
     let mut stem = String::from("mixed-panel");
     let mut request = MixedPanelSuggestRequest::default();
 
@@ -83,10 +123,17 @@ fn run_mixed(args: &[String]) -> Result<()> {
                 board_args.push(parse_board_arg(raw)?);
             }
             "--out" => {
-                let dir = flags.next().ok_or("--out requires a directory path")?;
-                out_dir = Some(PathBuf::from(dir));
+                let dir = flags
+                    .next()
+                    .ok_or("--out requires a directory or .zip path")?;
+                out_path = Some(PathBuf::from(dir));
             }
+            "--zip" => zip = true,
             "--odb" => odb = true,
+            "--profile" => match flags.next() {
+                Some(id) if !id.starts_with("--") => profile_arg = Some(id.clone()),
+                _ => return Err("--profile needs a profile id or file".into()),
+            },
             "--stem" => {
                 stem = flags.next().ok_or("--stem requires a name")?.clone();
             }
@@ -123,12 +170,24 @@ fn run_mixed(args: &[String]) -> Result<()> {
         }
     }
 
-    let out_dir =
-        out_dir.ok_or_else(|| format!("--out OUT_DIR is required; usage: {CLI} {USAGE}"))?;
+    let out_path = out_path
+        .ok_or_else(|| format!("--out OUT_DIR|OUT.zip is required; usage: {CLI} {USAGE}"))?;
+    if out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        zip = true;
+    }
 
-    let mut owned_projects: Vec<(String, String, Option<String>, Project, u32)> = Vec::new();
+    let profile = match profile_arg.as_deref() {
+        Some(spec) => Some(resolve_profile(spec)?),
+        None => None,
+    };
+
+    let mut owned_boards: Vec<LoadedBoard> = Vec::new();
     if let Some(asm_p) = &assembly_path {
-        let (spec, loaded) = assembly::load_assembly_and_projects(asm_p)?;
+        let (spec, mut loaded) = assembly::load_assembly_and_editor_files(asm_p)?;
         if stem == "mixed-panel" {
             let cleaned: String = spec
                 .name
@@ -151,58 +210,59 @@ fn run_mixed(args: &[String]) -> Result<()> {
                 .and_then(|d| d.counts.get(&b.id).copied())
                 .unwrap_or(1)
                 .max(1);
-            if let Some(proj) = loaded.get(&b.id) {
-                owned_projects.push((
-                    b.id.clone(),
-                    b.effective_prefix().to_owned(),
-                    Some(b.project_path.clone()),
-                    proj.clone(),
+            if let Some(mut file) = loaded.remove(&b.id) {
+                refill_loaded_fills(&mut file.project)?;
+                owned_boards.push(LoadedBoard {
+                    id: b.id.clone(),
+                    prefix: b.effective_prefix().to_owned(),
+                    title: b.title.clone(),
+                    project_path: b.project_path.clone(),
+                    file,
                     count,
-                ));
+                });
             }
         }
     }
     for ba in board_args {
-        let editor_file = sparksmith_io::persistence::read_project(&ba.path).map_err(|e| {
+        let mut editor_file = sparksmith_io::persistence::read_project(&ba.path).map_err(|e| {
             format!(
                 "cannot load board '{}' from '{}': {e}",
                 ba.id,
                 ba.path.display()
             )
         })?;
-        owned_projects.push((
-            ba.id.clone(),
-            ba.id,
-            Some(ba.path.display().to_string()),
-            editor_file.project,
-            ba.count,
-        ));
+        refill_loaded_fills(&mut editor_file.project)?;
+        owned_boards.push(LoadedBoard {
+            id: ba.id.clone(),
+            prefix: ba.id,
+            title: None,
+            project_path: Some(ba.path.display().to_string()),
+            file: editor_file,
+            count: ba.count,
+        });
     }
 
-    if owned_projects.is_empty() {
+    if owned_boards.is_empty() {
         return Err(format!(
             "specify --assembly FILE.sparksmith-asm.json or at least one --board ID=FILE.sparksmith; usage: {CLI} {USAGE}"
         )
         .into());
     }
 
-    let inputs: Vec<MixedBoardInput<'_>> = owned_projects
+    let boards: Vec<MixedPanelBoard<'_>> = owned_boards
         .iter()
-        .map(|(id, prefix, path, proj, count)| MixedBoardInput {
-            id: id.as_str(),
-            prefix: prefix.as_str(),
-            title: None,
-            project_path: path.as_deref(),
-            project: proj,
-            count: *count,
+        .map(|b| MixedPanelBoard {
+            id: b.id.as_str(),
+            prefix: b.prefix.as_str(),
+            title: b.title.as_deref(),
+            project_path: b.project_path.as_deref(),
+            project: &b.file.project,
+            drafts: &b.file.drafts,
+            count: b.count,
         })
         .collect();
-    let project_refs: BTreeMap<String, &Project> = owned_projects
-        .iter()
-        .map(|(id, _, _, proj, _)| (id.clone(), proj))
-        .collect();
 
-    let suggestion = mixed_panel::suggest_mixed(&inputs, &request)?;
+    let plan = plan_mixed_panel(&boards, &request)?;
     let opts = FabricationOptions {
         outputs: Outputs {
             odb,
@@ -210,19 +270,19 @@ fn run_mixed(args: &[String]) -> Result<()> {
         },
         ..FabricationOptions::default()
     };
-    let files =
-        mixed_panel::generate_mixed_panel(&project_refs, &suggestion.resolved, &opts, &stem)?;
-
-    std::fs::create_dir_all(&out_dir)?;
-    let mut written = Vec::with_capacity(files.len() + 1);
-    for f in &files {
-        let target = Path::new(&out_dir).join(&f.name);
-        std::fs::write(&target, &f.bytes)?;
-        written.push(f.name.clone());
-    }
-    let spec_path = Path::new(&out_dir).join(format!("{stem}-panel-spec.json"));
-    std::fs::write(&spec_path, serde_json::to_string_pretty(&suggestion.spec)?)?;
-    written.push(format!("{stem}-panel-spec.json"));
+    let export_req = MixedPanelExportRequest {
+        output: out_path.clone(),
+        zip,
+        stem,
+        profile,
+        options: opts,
+        boards: &boards,
+        plan: &plan,
+    };
+    let exported = export_mixed_panel_staged(&export_req, &CheckSettings::default(), &mut |_| {
+        ControlFlow::Continue(())
+    })?;
+    let suggestion = &plan.suggestion;
 
     print(&json!({
         "panel_width_mm": suggestion.panel_width_nm.to_mm_f64(),
@@ -236,8 +296,13 @@ fn run_mixed(args: &[String]) -> Result<()> {
         "tooling_holes": suggestion.resolved.tooling_holes.len(),
         "fiducials": suggestion.resolved.fiducials.len(),
         "check_findings": suggestion.check_findings,
-        "output_dir": out_dir.display().to_string(),
-        "files": written,
+        "input_fingerprint": exported.input_fingerprint,
+        "revision": exported.revision,
+        "output_dir": out_path.display().to_string(),
+        "zip": zip,
+        "files": exported.report.files,
+        "preflight": exported.report.preflight,
+        "board_preflights": exported.board_preflights,
     }))
 }
 
@@ -255,20 +320,28 @@ fn parse_pos_mm(arg: Option<&String>, flag: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
 
+    fn showcase_project() -> Result<sparksmith_core::model::Project> {
+        let engine = sparksmith_automation::session::showcase(
+            sparksmith_core::library::standards::Context::fixture()?,
+            &sparksmith_core::StackupPresets::fixture()?,
+            sparksmith_core::rules::fixtures::prototype()?,
+        )?;
+        Ok(engine.project().clone())
+    }
+
     #[test]
-    fn cli_panel_mixed_generates_gerbers_cpl_bom_and_odb() -> Result<()> {
+    fn cli_panel_mixed_staged_exports_directory_odb_and_zip() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let dir = tempfile::tempdir()?;
         let p1 = dir.path().join("main.sparksmith");
         let p2 = dir.path().join("sub.sparksmith");
         let out_dir = dir.path().join("panel-out");
+        let out_zip = dir.path().join("panel-out.zip");
 
-        let mut e1 = Engine::demo()?.project().clone();
-        e1.board_size = [50.0, 35.0];
-        let mut e2 = Engine::demo()?.project().clone();
-        e2.board_size = [30.0, 20.0];
+        let e1 = showcase_project()?;
+        let e2 = showcase_project()?;
 
         sparksmith_io::persistence::write_project(
             &p1,
@@ -305,6 +378,22 @@ mod tests {
         assert!(out_dir.join("duo-pos-top.csv").is_file());
         assert!(out_dir.join("duo-bom.csv").is_file());
         assert!(out_dir.join("duo-odb.tgz").is_file());
+
+        run(&[
+            "mixed".into(),
+            "--board".into(),
+            format!("B1={}", p1.display()),
+            "--board".into(),
+            format!("B2={}:2", p2.display()),
+            "--out".into(),
+            out_zip.display().to_string(),
+            "--zip".into(),
+            "--stem".into(),
+            "duo".into(),
+        ])?;
+        assert!(out_zip.is_file());
+        let zip_bytes = std::fs::read(&out_zip)?;
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
         Ok(())
     }
 }

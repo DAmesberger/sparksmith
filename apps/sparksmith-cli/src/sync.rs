@@ -1,24 +1,29 @@
 //! `sparksmith sync`: P6 Project Sync from the command line (`docs/parts-contract.md`,
-//! "Projects").
+//! "Projects"), wired to the shared policy-aware `sparksmith_assist::project_sync`
+//! engine so CLI and Desktop share one E2EE/visibility/fab-zip sync path.
 //!
 //! Subcommands:
-//! - `sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link]
-//!   [--licence SPDX] [--download] [--no-download] [--registry URL]`
+//! - `sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private]
+//!   [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]`
 //! - `sync list [--limit N] [--offset N] [--registry URL]`
 //! - `sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]`
 //! - `sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]`
-//! - `sync visibility <PUBLISHER/PROJECT> <private|public|link> [--registry URL]`
-use serde_json::json;
+//! - `sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]`
+use serde_json::{Value, json};
+use sparksmith_assist::e2ee::AccountKeypair;
+use sparksmith_assist::fab_order::{FabProvidersManifest, fetch_fab_providers_manifest};
 use sparksmith_assist::project_sync::{
-    LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName, SyncHash, SyncPage,
-    SyncProjectRef, SyncVisibility, UploadInput, build_contract_bom, build_upload,
-    parse_project_ref, suggest_project_slug,
+    InitialProjectSettings, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, PublicFabContext,
+    PushRevisionRequest, SyncBoardSlug, SyncEntryName, SyncHash, SyncPage, SyncProjectRef,
+    SyncSpdx, SyncUpdateProjectRequest, SyncVisibility, build_contract_bom, parse_project_ref,
+    suggest_project_slug,
 };
+use sparksmith_core::rules::RuleProfile;
 use sparksmith_io::settings::DEFAULT_REGISTRY_URL;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link] [--licence SPDX] [--download] [--registry URL]
+sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]
                                    sync a saved project revision with your Sparksmith account
   sync list [--limit N] [--offset N] [--registry URL]
                                    list projects synced to your Sparksmith account
@@ -26,16 +31,15 @@ sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link] [-
                                    list saved revisions of a synced project
   sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]
                                    download a verified revision as a new project file
-  sync visibility <PUBLISHER/PROJECT> <private|public|link> [--registry URL]
-                                   change a synced project's visibility";
+  sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]
+                                   change a synced project's visibility and sharing settings";
 
-pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link] [--licence SPDX] [--download] [--no-download] [--registry URL]";
+pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]";
 pub const LIST_USAGE: &str =
     "usage: sparksmith sync list [--limit N] [--offset N] [--registry URL]";
 pub const HISTORY_USAGE: &str = "usage: sparksmith sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]";
 pub const RESTORE_USAGE: &str = "usage: sparksmith sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]";
-pub const VISIBILITY_USAGE: &str =
-    "usage: sparksmith sync visibility <PUBLISHER/PROJECT> <private|public|link> [--registry URL]";
+pub const VISIBILITY_USAGE: &str = "usage: sparksmith sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -106,12 +110,26 @@ fn visibility_name(v: SyncVisibility) -> &'static str {
     }
 }
 
-fn push(args: &[String]) -> Result<()> {
+#[derive(Clone, Debug)]
+struct PushArgs {
+    file: PathBuf,
+    project_slug: Option<String>,
+    visibility: Option<SyncVisibility>,
+    licence: Option<String>,
+    download: Option<bool>,
+    e2ee: bool,
+    allow_browser_preview: bool,
+    registry: String,
+}
+
+fn parse_push_args(args: &[String]) -> Result<PushArgs> {
     let mut file: Option<PathBuf> = None;
     let mut project_slug: Option<String> = None;
     let mut visibility: Option<SyncVisibility> = None;
     let mut licence: Option<String> = None;
     let mut download: Option<bool> = None;
+    let mut e2ee = false;
+    let mut allow_browser_preview = false;
     let mut registry = DEFAULT_REGISTRY_URL.to_owned();
 
     let mut it = args.iter();
@@ -124,41 +142,147 @@ fn push(args: &[String]) -> Result<()> {
         match arg.as_str() {
             "--project" => project_slug = Some(next("--project")?),
             "--visibility" => visibility = Some(parse_visibility(&next("--visibility")?)?),
+            "--public" => visibility = Some(SyncVisibility::Public),
+            "--private" => visibility = Some(SyncVisibility::Private),
+            "--e2ee" => e2ee = true,
+            "--allow-browser-preview" => allow_browser_preview = true,
             "--licence" | "--license" => licence = Some(next(arg)?),
             "--download" => download = Some(true),
             "--no-download" => download = Some(false),
             "--registry" => registry = next("--registry")?,
             other if other.starts_with("--") || file.is_some() => {
-                return Err(
-                    format!("unexpected argument {other}\nusage: sparksmith {USAGE}").into(),
-                );
+                return Err(format!("unexpected argument {other}\n{PUSH_USAGE}").into());
             }
             _ => file = Some(PathBuf::from(arg)),
         }
     }
-    let path = file.ok_or_else(|| format!("sync push requires FILE.sparksmith\n{USAGE}"))?;
-    let abs = crate::normalize_absolute(&path)?;
+    let file = file.ok_or_else(|| format!("sync push requires FILE.sparksmith\n{PUSH_USAGE}"))?;
+    Ok(PushArgs {
+        file,
+        project_slug,
+        visibility,
+        licence,
+        download,
+        e2ee,
+        allow_browser_preview,
+        registry,
+    })
+}
+
+fn push(args: &[String]) -> Result<()> {
+    let opts = parse_push_args(args)?;
+    let client = ProjectSyncClient::from_keychain(&opts.registry)?;
+    let store_path = ProjectSyncStore::default_path()?;
+    let mut store = ProjectSyncStore::load_from(&store_path)?;
+    let shipped_profiles = sparksmith_io::rule_profiles::shipped_from_env().unwrap_or_default();
+    let manifest = fetch_fab_providers_manifest(Some(client.base_url()));
+    let reply = push_with_client(
+        &client,
+        &mut store,
+        &store_path,
+        &opts,
+        &shipped_profiles,
+        &manifest,
+        None,
+    )?;
+    crate::print(&reply)
+}
+
+fn write_unique_diverged_copy(
+    beside: &Path,
+    tag: &str,
+    sha: SyncHash,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let parent = beside.parent().unwrap_or_else(|| Path::new("."));
+    let stem = beside
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("board");
+    let ext = beside
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sparksmith_core::format::EXTENSION);
+    let short_sha: String = sha.to_string().chars().take(8).collect();
+    for attempt in 0u32..1000 {
+        let name = if attempt == 0 {
+            format!("{stem}-{tag}-{short_sha}.{ext}")
+        } else {
+            format!("{stem}-{tag}-{short_sha}-{attempt}.{ext}")
+        };
+        let candidate = parent.join(name);
+        match sparksmith_io::persistence::atomic_create(&candidate, bytes) {
+            Ok(()) => return Ok(candidate),
+            Err(sparksmith_io::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("could not allocate a unique sibling path for diverged account copy".into())
+}
+
+fn parse_spdx_opt(raw: Option<&str>) -> Result<Option<SyncSpdx>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Ok(Some(
+            SyncSpdx::parse(s).ok_or_else(|| format!("invalid licence '{s}'"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn push_with_client(
+    client: &ProjectSyncClient,
+    store: &mut ProjectSyncStore,
+    store_path: &Path,
+    opts: &PushArgs,
+    shipped_profiles: &[RuleProfile],
+    manifest: &FabProvidersManifest,
+    keypair: Option<&AccountKeypair>,
+) -> Result<Value> {
+    let abs = crate::normalize_absolute(&opts.file)?;
     if !abs.is_file() {
         return Err(format!("file not found: {}", abs.display()).into());
     }
+    if opts.e2ee && opts.visibility == Some(SyncVisibility::Public) {
+        return Err(
+            "Cannot enable --e2ee on a public project; use --visibility private (or --private)."
+                .into(),
+        );
+    }
 
-    let client = ProjectSyncClient::from_keychain(&registry)?;
-    let store_path = ProjectSyncStore::default_path()?;
-    let mut store = ProjectSyncStore::load_from(&store_path)?;
     let existing = store.get(&abs).cloned();
-
-    let (pref, parent, vis, lic, dl) = match existing {
+    let (pref, parent, initial_settings) = match existing.as_ref() {
         Some(rec) => {
-            let vis = visibility.unwrap_or(rec.visibility);
-            let lic = licence.or(rec.licence);
-            let dl = download.unwrap_or(rec.download);
-            (rec.project, Some(rec.last_sha256), vis, lic, dl)
+            // S3: Explicit settings flags on an existing project call PATCH /v1/projects/...
+            // via `update_project_settings(...)`; ordinary `sync push` without flags NEVER
+            // overwrites server-side privacy/licence/download!
+            if opts.visibility.is_some() || opts.licence.is_some() || opts.download.is_some() {
+                let update_req = SyncUpdateProjectRequest {
+                    visibility: opts.visibility,
+                    licence: parse_spdx_opt(opts.licence.as_deref())?,
+                    download: opts.download,
+                    ..Default::default()
+                };
+                let _ = client.update_project_settings(&rec.project, &update_req)?;
+            }
+            (rec.project.clone(), Some(rec.last_sha256), None)
         }
         None => {
-            // Rule 1 of docs/projects.md: first sync MUST explicitly state visibility.
-            let vis = visibility.ok_or(
-                "First sync requires an explicit --visibility <private|public|link> choice (never defaults to public).",
-            )?;
+            // Rule 1 of docs/projects.md: first sync MUST explicitly state visibility
+            // (or `--e2ee`, which strictly creates a private encrypted project).
+            let vis = match opts.visibility {
+                Some(v) => v,
+                None if opts.e2ee => SyncVisibility::Private,
+                None => {
+                    return Err(
+                        "First sync requires an explicit --visibility <private|public|link> choice (never defaults to public)."
+                            .into(),
+                    );
+                }
+            };
             let account = client.fetch_account()?;
             let publisher = account
                 .publisher
@@ -166,7 +290,7 @@ fn push(args: &[String]) -> Result<()> {
                     "Syncing projects requires a publisher name on your Sparksmith account first.",
                 )?
                 .slug;
-            let slug_raw = project_slug.unwrap_or_else(|| {
+            let slug_raw = opts.project_slug.clone().unwrap_or_else(|| {
                 let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
                 suggest_project_slug(stem)
             });
@@ -175,14 +299,12 @@ fn push(args: &[String]) -> Result<()> {
                     "invalid project slug {slug_raw:?} (use lowercase letters, digits, and hyphens)"
                 )
             })?;
-            let dl = download.unwrap_or(false);
-            (
-                SyncProjectRef { publisher, project },
-                None,
-                vis,
-                licence,
-                dl,
-            )
+            let init = InitialProjectSettings {
+                visibility: vis,
+                licence: opts.licence.as_deref(),
+                download: opts.download.unwrap_or(false),
+            };
+            (SyncProjectRef { publisher, project }, None, Some(init))
         }
     };
 
@@ -191,54 +313,98 @@ fn push(args: &[String]) -> Result<()> {
     let previews =
         sparksmith_solidcraft::project_preview::build_sync_previews(&editor_file.project, None)?;
     let bom = build_contract_bom(&editor_file.project)?;
-    let upload = build_upload(UploadInput {
+    let board_name = abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pref.project.as_str())
+        .to_owned();
+    let title = if editor_file.project.name.trim().is_empty() {
+        board_name.as_str()
+    } else {
+        editor_file.project.name.trim()
+    };
+    let remix_of = store.pending_remix(&abs).cloned();
+
+    match client.push_revision(PushRevisionRequest {
+        project_ref: pref.clone(),
+        board: SyncBoardSlug::main(),
+        title,
         parent,
-        visibility: vis,
-        licence: lic.as_deref(),
-        download: dl,
+        local_record: existing.as_ref(),
+        initial_settings,
+        request_e2ee: opts.e2ee,
+        allow_browser_preview: opts.allow_browser_preview,
         file_bytes: &file_bytes,
         model_glb: &previews.model_glb,
         top_png: &previews.top_png,
         bottom_png: &previews.bottom_png,
         bom,
-    })?;
-
-    match client.upload_revision(&pref, &upload) {
-        Ok(rev) => {
+        remix_of,
+        eco: None,
+        public_fab: Some(PublicFabContext {
+            project: &editor_file.project,
+            board_name: &board_name,
+            shipped_profiles,
+            manifest,
+        }),
+        keypair,
+        recipient_id: None,
+    }) {
+        Ok(pushed) => {
+            store.clear_pending_remix(&abs);
             store.set(
                 &abs,
                 LocalSyncRecord {
                     project: pref.clone(),
-                    last_sha256: rev.revision.sha256,
-                    visibility: vis,
-                    licence: lic,
-                    download: dl,
-                    uploaded_at: rev.revision.uploaded_at,
-                    e2ee_enabled: false,
+                    last_sha256: pushed.revision.revision.sha256,
+                    visibility: pushed.visibility,
+                    licence: pushed.licence.clone(),
+                    download: pushed.download,
+                    uploaded_at: pushed.revision.revision.uploaded_at,
+                    e2ee_enabled: pushed.e2ee_enabled,
                 },
             );
-            store.save_to(&store_path)?;
-            crate::print(&json!({
+            store.save_to(store_path)?;
+            let compat_providers: Vec<&str> = pushed
+                .compatible_fab_providers
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
+            Ok(json!({
                 "synced": true,
                 "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
-                "visibility": visibility_name(vis),
-                "sha256": rev.revision.sha256.to_string(),
-                "bytes": rev.revision.bytes,
-                "uploaded_at": rev.revision.uploaded_at,
-                "machine": rev.machine.as_str(),
-                "share_url": (vis != SyncVisibility::Private).then(|| client.share_url(&pref)),
+                "visibility": visibility_name(pushed.visibility),
+                "e2ee_enabled": pushed.e2ee_enabled,
+                "key_epoch": pushed.key_epoch,
+                "sha256": pushed.revision.revision.sha256.to_string(),
+                "bytes": pushed.revision.revision.bytes,
+                "uploaded_at": pushed.revision.revision.uploaded_at,
+                "machine": pushed.revision.machine.as_str(),
+                "share_url": (pushed.visibility != SyncVisibility::Private)
+                    .then(|| client.share_url(&pref)),
+                "public_fab_zip_sha256": pushed.public_fab_zip_sha256.map(|h| h.to_string()),
+                "compatible_fab_providers": compat_providers,
             }))
         }
         Err(err) if err.is_diverged() => {
             // Rule 3 of docs/projects.md: never overwrite or merge; fetch history
-            // and download the account's latest as a separate file beside `abs`.
+            // and download (decrypting transparently if E2EE) the account's latest
+            // as a separate file beside `abs`.
             let history = client.list_revisions(&pref, SyncPage::default())?;
             let account_copy = if let Some(latest) = history.revisions.first() {
-                Some(client.download_as_separate_file(
+                let bytes = client.download_board_revision_decrypted(
                     &pref,
+                    &SyncBoardSlug::main(),
                     latest.revision.sha256,
+                    None,
+                    keypair,
+                )?;
+                Some(write_unique_diverged_copy(
                     &abs,
                     "account",
+                    latest.revision.sha256,
+                    &bytes,
                 )?)
             } else {
                 None
@@ -358,34 +524,45 @@ fn restore(args: &[String]) -> Result<()> {
     let sha = SyncHash::parse(sha_spec.as_deref().ok_or("sync restore requires SHA256")?)
         .ok_or("invalid SHA-256 hex digest")?;
     let out = out.ok_or("sync restore requires --out NEW_FILE.sparksmith")?;
-    // Rule 4 of docs/projects.md: restore always writes a new file, never overwrites.
-    if out.exists() {
-        return Err(format!(
-            "{} already exists; restore writes to a new file and never overwrites",
-            out.display()
-        )
-        .into());
-    }
     let client = ProjectSyncClient::from_keychain(&registry)?;
-    let bytes = client.download_revision(&pref, sha)?;
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&out, &bytes)?;
-    crate::print(&json!({
+    let reply = restore_with_client(&client, &pref, sha, &out, None)?;
+    crate::print(&reply)
+}
+
+fn restore_with_client(
+    client: &ProjectSyncClient,
+    pref: &SyncProjectRef,
+    sha: SyncHash,
+    out: &Path,
+    keypair: Option<&AccountKeypair>,
+) -> Result<Value> {
+    // Rule 4 of docs/projects.md: restore always writes a new file, never overwrites.
+    // `restore_board_revision_to_path` queries `Route::BoardRevision` directly (works
+    // for revision 51+), transparently decrypts E2EE revisions, and publishes atomically
+    // without clobbering existing files.
+    let written = client.restore_board_revision_to_path(
+        pref,
+        &SyncBoardSlug::main(),
+        sha,
+        None,
+        keypair,
+        out,
+    )?;
+    let bytes = std::fs::metadata(&written)?.len();
+    Ok(json!({
         "restored": true,
         "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
         "sha256": sha.to_string(),
-        "bytes": bytes.len(),
-        "path": out.display().to_string(),
+        "bytes": bytes,
+        "path": written.display().to_string(),
     }))
 }
 
 fn set_visibility(args: &[String]) -> Result<()> {
     let mut project_spec: Option<String> = None;
     let mut vis_spec: Option<String> = None;
+    let mut licence: Option<String> = None;
+    let mut download: Option<bool> = None;
     let mut registry = DEFAULT_REGISTRY_URL.to_owned();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -395,6 +572,9 @@ fn set_visibility(args: &[String]) -> Result<()> {
                 .ok_or_else(|| format!("{flag} requires a value").into())
         };
         match arg.as_str() {
+            "--licence" | "--license" => licence = Some(next(arg)?),
+            "--download" => download = Some(true),
+            "--no-download" => download = Some(false),
             "--registry" => registry = next("--registry")?,
             other if other.starts_with("--") => {
                 return Err(format!("unexpected argument {other}").into());
@@ -414,17 +594,142 @@ fn set_visibility(args: &[String]) -> Result<()> {
             .as_deref()
             .ok_or("sync visibility requires private|public|link")?,
     )?;
+    let req = SyncUpdateProjectRequest {
+        visibility: Some(vis),
+        licence: parse_spdx_opt(licence.as_deref())?,
+        download,
+        ..Default::default()
+    };
     let client = ProjectSyncClient::from_keychain(&registry)?;
-    client.set_visibility(&pref, vis)?;
-    crate::print(&json!({
+    let reply = update_visibility_with_client(&client, &pref, &req)?;
+    crate::print(&reply)
+}
+
+fn update_visibility_with_client(
+    client: &ProjectSyncClient,
+    pref: &SyncProjectRef,
+    req: &SyncUpdateProjectRequest,
+) -> Result<Value> {
+    let updated = client.update_project_settings(pref, req)?;
+    Ok(json!({
         "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
-        "visibility": visibility_name(vis),
+        "visibility": visibility_name(updated.visibility),
+        "licence": updated.licence.as_ref().map(|l| l.as_str()),
+        "e2ee_enabled": updated.e2ee_enabled,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparksmith_assist::e2ee::{
+        DekRecipient, ProjectDek, encrypt_revision_bundle, project_aad_id,
+        wrap_dek_for_recipients_with_expected_epoch,
+    };
+    use sparksmith_assist::model::keys::Secret;
+    use sparksmith_core::format::{EditorFile, FILE_VERSION};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    type MockHubServer = (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>);
+
+    /// Minimal HTTP/1.1 mock server for deterministic CLI sync policy tests.
+    fn spawn_mock_hub(responses: Vec<(u16, &'static str, Vec<u8>)>) -> Result<MockHubServer> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handle = thread::spawn(move || {
+            for (status, ctype, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_length: usize = 0;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                if let Ok(mut guard) = seen_bg.lock() {
+                    guard.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    204 => "No Content",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        Ok((format!("http://{addr}"), seen, handle))
+    }
+
+    fn http_body(raw_req: &str) -> &str {
+        raw_req.split_once("\r\n\r\n").map_or("", |(_, b)| b)
+    }
+
+    fn sample_detail(publisher: &str, project: &str, vis: &str, e2ee: bool) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&json!({
+            "project": { "publisher": publisher, "project": project },
+            "title": "Board",
+            "description": "",
+            "visibility": vis,
+            "licence": if vis == "public" { Value::String("MIT".into()) } else { Value::Null },
+            "role": "owner",
+            "e2ee_enabled": e2ee,
+            "updated_at": 1_765_000_000u64
+        }))?)
+    }
+
+    fn write_fixture_board(path: &Path) -> Result<Vec<u8>> {
+        let engine = sparksmith_automation::session::showcase(
+            sparksmith_core::library::standards::Context::fixture()?,
+            &sparksmith_core::StackupPresets::fixture()?,
+            sparksmith_core::rules::fixtures::prototype()?,
+        )?;
+        sparksmith_io::persistence::write_project(
+            path,
+            &EditorFile {
+                version: FILE_VERSION,
+                project: engine.project().clone(),
+                drafts: Default::default(),
+            },
+        )?;
+        Ok(std::fs::read(path)?)
+    }
 
     #[test]
     fn sync_and_subcommand_help_flags_exit_ok() -> Result<()> {
@@ -441,6 +746,224 @@ mod tests {
             let owned: Vec<String> = argv.into_iter().map(String::from).collect();
             run(&owned)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_push_s3_preserves_server_privacy_and_visibility_uses_patch() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("sensor.sparksmith");
+        let store_path = dir.path().join("project-sync.json");
+        let file_bytes = write_fixture_board(&board_path)?;
+        let sha = sparksmith_core::fabrication::iso_utc(0);
+        let _ = sha;
+        let fake_hash =
+            SyncHash::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .ok_or("hash")?;
+        let pref = parse_project_ref("alice/sensor")?;
+
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": fake_hash.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_001_000u64
+            },
+            "machine": "Sparksmith CLI"
+        }))?;
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "sensor", "private", false)?,
+            ),
+            (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "enabled": false,
+                    "allow_browser_preview": false,
+                    "key_epoch": 0
+                }))?,
+            ),
+            (200, "application/json", rev_reply),
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "sensor", "public", false)?,
+            ),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_cli_s3").ok_or("tok")?)?;
+        let mut store = ProjectSyncStore::default();
+        // Local store stalely claims Public + download=true while Hub is Private!
+        store.set(
+            &board_path,
+            LocalSyncRecord {
+                project: pref.clone(),
+                last_sha256: fake_hash,
+                visibility: SyncVisibility::Public,
+                licence: Some("MIT".into()),
+                download: true,
+                uploaded_at: 1_765_000_000,
+                e2ee_enabled: false,
+            },
+        );
+        let opts = parse_push_args(&[board_path.display().to_string()])?;
+        let reply = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )?;
+        assert_eq!(reply["synced"], true);
+        assert_eq!(reply["visibility"], "private");
+        assert_eq!(reply["e2ee_enabled"], false);
+
+        // Explicit `sync visibility` calls PATCH /v1/projects/alice/sensor via update_project_settings.
+        let vis_reply = update_visibility_with_client(
+            &client,
+            &pref,
+            &SyncUpdateProjectRequest {
+                visibility: Some(SyncVisibility::Public),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(vis_reply["visibility"], "public");
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 4);
+        let upload_body = http_body(&reqs[2]);
+        assert!(
+            !upload_body.contains("\"visibility\""),
+            "ordinary CLI push MUST omit visibility: {upload_body}"
+        );
+        assert!(
+            !upload_body.contains("\"licence\""),
+            "ordinary CLI push MUST omit licence: {upload_body}"
+        );
+        assert!(
+            !upload_body.contains("\"download\""),
+            "ordinary CLI push MUST omit download: {upload_body}"
+        );
+        assert!(reqs[3].starts_with("PATCH /v1/projects/alice/sensor "));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_s4_e2ee_push_never_sends_plaintext_and_restore_decrypts_atomically() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("secret.sparksmith");
+        let store_path = dir.path().join("project-sync.json");
+        let file_bytes = write_fixture_board(&board_path)?;
+        let pref = parse_project_ref("alice/secret-board")?;
+        let kp = AccountKeypair::generate()?;
+        let dek = ProjectDek::generate()?;
+        let project_id = project_aad_id(&pref);
+        let recipients = [DekRecipient {
+            kind: sparksmith_assist::e2ee::HubRecipientKind::Account,
+            id: "alice".into(),
+            x25519_pub_b64: kp.public_key_b64(),
+        }];
+        let deks = wrap_dek_for_recipients_with_expected_epoch(
+            &dek,
+            &project_id,
+            1,
+            Some(0),
+            &recipients,
+        )?;
+        let bundle =
+            encrypt_revision_bundle(&dek, &pref, 1, &file_bytes, b"glb", b"top", b"bot", b"{}")?;
+        let cipher_sha = SyncHash::parse(&sparksmith_io::odb_archive::sha256_hex(
+            &bundle.project_ciphertext,
+        ))
+        .ok_or("cipher hash")?;
+
+        let rev_meta = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": cipher_sha.to_string(),
+                "bytes": bundle.project_ciphertext.len(),
+                "uploaded_at": 1_765_002_000u64,
+                "e2ee": bundle.envelopes.project,
+                "e2ee_assets": bundle.envelopes
+            },
+            "machine": "Sparksmith CLI"
+        }))?;
+        let policy_on = serde_json::to_vec(&json!({
+            "enabled": true,
+            "allow_browser_preview": false,
+            "key_epoch": 1
+        }))?;
+        let deks_json = serde_json::to_vec(&deks)?;
+
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            // Push sequence: detail, policy, deks, upload
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "secret-board", "private", true)?,
+            ),
+            (200, "application/json", policy_on),
+            (200, "application/json", deks_json.clone()),
+            (200, "application/json", rev_meta.clone()),
+            // Restore sequence: direct BoardRevision meta, file download, deks
+            (200, "application/json", rev_meta),
+            (200, "application/octet-stream", bundle.project_ciphertext),
+            (200, "application/json", deks_json),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_cli_s4").ok_or("tok")?)?;
+        let mut store = ProjectSyncStore::default();
+        store.set(
+            &board_path,
+            LocalSyncRecord {
+                project: pref.clone(),
+                last_sha256: cipher_sha,
+                visibility: SyncVisibility::Private,
+                licence: None,
+                download: false,
+                uploaded_at: 1_765_000_000,
+                e2ee_enabled: true,
+            },
+        );
+        // Push without even passing --e2ee: server policy + local record enforce E2EE!
+        let opts = parse_push_args(&[board_path.display().to_string()])?;
+        let reply = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            Some(&kp),
+        )?;
+        assert_eq!(reply["e2ee_enabled"], true);
+        assert_eq!(reply["key_epoch"], 1);
+        assert!(reply["public_fab_zip_sha256"].is_null());
+
+        // Restore via Route::BoardRevision + E2EE decryption + atomic no-overwrite.
+        let restored_path = dir.path().join("restored-secret.sparksmith");
+        let restore_reply =
+            restore_with_client(&client, &pref, cipher_sha, &restored_path, Some(&kp))?;
+        assert_eq!(restore_reply["restored"], true);
+        assert_eq!(std::fs::read(&restored_path)?, file_bytes);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 7);
+        let upload_body = http_body(&reqs[3]);
+        assert!(upload_body.contains("\"e2ee_assets\""));
+        assert!(upload_body.contains("\"encrypted_bom_b64\""));
+        assert!(!upload_body.contains("\"fab_zip\""));
+        // Verify restore queried direct Route::BoardRevision (works for revision 51+).
+        assert!(reqs[4].starts_with(&format!(
+            "GET /v1/projects/alice/secret-board/boards/main/revisions/{cipher_sha} "
+        )));
         Ok(())
     }
 }
