@@ -8,16 +8,17 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 9 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI, 5 project visibility changes, 6 project remixes, 7 public project showcase, connected hybrid natural-language search, additive plan/AI/shard fields and cooperative editing rooms, 8 Phase B board review workspaces, spatial notes, revision sign-offs, research docs + CAS assets, Phase C organizations, multi-PCB programs, rolled-up BOM and per-account/per-project AI privacy modes, 9 Beta 2.0/2.1 Zero-Knowledge E2EE private PCBs, ECO revisions & signed release milestones, canonical `/p/{slug}` parts metadata, AI category/phase ledger spend, and anonymized SparkRoute stuck-route reproducers & turn metrics), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 12 (this crate's, never on the wire; 12 introduces the clean-break holistic `Project` → `Boards + Assemblies + Mechanical 3D + Unified 2D/3D Review Notes` model, `BoardSlug`, `/boards/{board}/...`, `/assemblies/...`, `/bom`, and removes legacy `Program*` types and routes), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards (with optional `category` and `aliases` on `ShardEntry` since 1.7), search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
 | `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data; since 1.7 `collab_rooms`, `collab_editors`, `collab_guest_links`, `nl_search_per_month`), publisher and usage, bearer headers |
 | `ai` | the account's AI credit, search with AI (since 1.7 `semantic`, `included_per_month`, `included_remaining` on `AiSearchInfo`), connected natural-language search (`POST /v1/search/nl`), and per-account / per-project AI privacy mode preferences (`eu-sovereign`, `eu-hybrid`, `frontier`, since 1.8), money in nano-euros |
-| `collab` | cooperative editing rooms, distinct participant roles (`CollabRole`), disjoint `IdLease`, op envelopes, live presence and CAS binary assets (since 1.7) |
-| `review` | Phase B board review workspaces (`WorkspaceRole`, `WorkspaceSummary`), spatial review notes and replies, formal discipline revision sign-offs, and Markdown research docs with CAS attachments (since 1.8) |
-| `org` | Phase C organizations, per-seat billing counts, multi-PCB programs, cross-company program members, and rolled-up multi-board BOM JSON/CSV (since 1.8) |
+| `assembly` | holistic 3D assemblies, mechanical 3D assets (`.solidcraft`/`.step`/`.glb`), `BoardSubstrateKind`, `AssemblyPin`, `CreateAssemblyRequest`, `AssemblySnapshotReply`, and glTF 2.0 node prefix helpers (`pcb__`, `mech__`, `ic__`; since 1.12) |
+| `collab` | per-board cooperative editing rooms, distinct participant roles (`CollabRole`), disjoint `IdLease`, op envelopes, live presence and CAS binary assets |
+| `review` | unified 2D board + 3D assembly spatial review notes and replies (`NoteView::Assembly`, `board`, `assembly_rev`, `node_key`, `local_pos_mm`, `normal_dir`), formal discipline sign-offs (`ProjectReview`), and Markdown research docs with CAS attachments |
+| `org` | organizations, per-seat billing counts, org security policy, members, and `OrgDetailReply.projects` |
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
-| `project` | project revision uploads with their previews, ECO metadata (`RevisionEco`, `EngineeringScorecard`), signed release milestones (`MilestoneTag`), optional E2EE headers, the owner's revision history and project list, the typed BOM, the share page and its files |
+| `project` | holistic project detail & CRUD, boards (`BoardSummary`, `UpsertBoardRequest`), board revision uploads with previews, ECO metadata (`RevisionEco`, `EngineeringScorecard`), signed release milestones (`MilestoneTag`), optional E2EE headers, rolled-up BOM JSON/CSV, the share page and its files |
 | `e2ee` | Zero-Knowledge E2EE envelopes (`E2eeEnvelope`), canonical AAD builder, per-recipient wrapped DEKs (`WrappedDek`), project E2EE policy (`ProjectE2eePolicy`), and account E2EE keys (`AccountE2eeKeys`, since 1.9) |
 | `sparkroute_repro` | structurally anonymized SparkRoute stuck-route reproducers (`StuckRouteReproducer`, zero free-text PII/net names) and opt-in post-turn client timing metrics (`TurnMetrics`, since 1.9) |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
@@ -76,23 +77,36 @@ Visibility is `public`, `private` or `link`; trust (public versions that passed 
 
 AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request needs free credit or is refused with 402 `ai.no_credit`. The server works out what a request costs; a client shows the amounts it is given and never computes a price. `POST /v1/search/ai` charges nothing when the text is a query already or a plain search finds enough (`needed: false`), and nothing for a text asked before (`cached: true`). Purposes and credit kinds are open words, shown as they are. The relay's own routes that reserve and settle credit are internal to the server and not part of this contract.
 
-### Projects
+### Projects, Boards & Assemblies (1.12)
 
 | Route | Body, reply | Sign-in | Caching |
 | --- | --- | --- | --- |
-| `GET /v1/projects?limit=&offset=&sort=` | `PublicProjectsReply` (public showcase projects, `sort` = `updated` or `remixes`; preview `top.png` derived from `ShareFile::Top`; since 1.7) | never | revalidate |
+| `GET /v1/projects?limit=&offset=&sort=` | `PublicProjectsReply` (public showcase projects, `sort` = `updated` or `remixes`) | never | revalidate |
+| `POST /v1/projects` | `CreateProjectRequest`, `ProjectDetail` | always | never kept |
 | `GET /v1/account/projects?limit=&offset=` | `ProjectList` | always | never kept |
-| `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=` | `RevisionList` | the owner | never kept |
-| `POST /v1/projects/{publisher}/{project}/revisions` | `ProjectUpload` (the file and previews as base64, the BOM), `OwnerRevision` | the owner | never kept |
-| `GET /v1/projects/{publisher}/{project}/revisions/{sha256}` | the file's bytes (`application/octet-stream`) | the owner | immutable, private |
-| `DELETE /v1/projects/{publisher}/{project}` | none | the owner | never kept |
-| `POST /v1/projects/{publisher}/{project}/visibility` | `VisibilityRequest`, replies 204 (since 1.5) | the owner | never kept |
-| `GET /v1/share/{publisher}/{project}` | `SharePage` | never | revalidate |
-| `GET /v1/share/{publisher}/{project}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
-| `POST /v1/projects/{publisher}/{project}/collab` | `CollabJoinRequest`, `CollabJoinReply` (room id, `CollabRole`, base revision, `seq`, disjoint `IdLease`, session id, optional ws token, participants; since 1.7) | always | never kept |
-| `GET /v1/projects/{publisher}/{project}/collab/ws` | WebSocket stream of `CollabOpEnvelope` and `CollabPresence` (since 1.7) | always | never kept |
-| `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}` | content-addressed binary asset bytes (up to 64 MiB; since 1.7) | always | never kept |
-| `GET /v1/projects/{publisher}/{project}/collab/assets/{sha256}` | binary asset bytes (`application/octet-stream`; since 1.7) | always | immutable, private |
+| `GET /v1/projects/{pub}/{proj}` | `ProjectDetail` (`boards[]`, `latest_assembly?`, `members`, `docs`, `e2ee_enabled`, `ai_mode`, `open_notes`, `review_counts`) | when signed in | never kept |
+| `PATCH /v1/projects/{pub}/{proj}` | `UpdateProjectRequest`, `ProjectDetail` | always | never kept |
+| `DELETE /v1/projects/{pub}/{proj}` | none | always | never kept |
+| `GET /v1/projects/{pub}/{proj}/bom?format=json\|csv&assembly_rev=` | `RolledUpBom` JSON or CSV | when signed in | never kept |
+| `GET/POST/DELETE /v1/projects/{pub}/{proj}/members` | `ProjectMembersReply` / `InviteMemberRequest` → `MemberReply` | always | never kept |
+| `GET /v1/projects/{pub}/{proj}/boards` | `BoardListReply` | when signed in | never kept |
+| `PUT/DELETE /v1/projects/{pub}/{proj}/boards/{board}` | `UpsertBoardRequest` → `BoardReply` / 204 | always | never kept |
+| `GET /v1/projects/{pub}/{proj}/boards/{board}/revisions?limit=&offset=` | `RevisionList` | when signed in | never kept |
+| `POST /v1/projects/{pub}/{proj}/boards/{board}/revisions` | `ProjectUpload`, `OwnerRevision` | always | never kept |
+| `GET /v1/projects/{pub}/{proj}/boards/{board}/files/{sha256}` | binary file bytes (`application/octet-stream`) | when signed in | immutable, private |
+| `GET /v1/projects/{pub}/{proj}/boards/{board}/diff?from=&to=` | 4-way semantic & visual diff | when signed in | immutable, private |
+| `GET/POST /v1/projects/{pub}/{proj}/boards/{board}/milestones` | `MilestoneList` / `MilestoneTag` | when signed in / always | never kept |
+| `POST /v1/projects/{pub}/{proj}/boards/{board}/collab/join` | `CollabJoinRequest`, `CollabJoinReply` | always | never kept |
+| `GET /v1/projects/{pub}/{proj}/boards/{board}/collab/ws` | WebSocket stream of `CollabOpEnvelope` and `CollabPresence` | always | never kept |
+| `PUT/GET /v1/projects/{pub}/{proj}/boards/{board}/collab/assets/{sha256}` | CAS binary asset bytes (up to 64 MiB) | always | never kept / immutable, private |
+| `PUT/GET /v1/projects/{pub}/{proj}/assemblies/blobs/{sha256}` | CAS assembly/mechanical blob bytes (up to 32 MiB) | always / when signed in | never kept / immutable, private |
+| `POST/GET /v1/projects/{pub}/{proj}/assemblies` | `CreateAssemblyRequest` → `AssemblySnapshotReply` / `AssemblyListReply` | always / when signed in | never kept |
+| `GET /v1/projects/{pub}/{proj}/assemblies/{rev}` | `AssemblySnapshotReply` (`rev` = positive integer or `"latest"`) | when signed in | never kept |
+| `GET/POST /v1/projects/{pub}/{proj}/notes` (+ replies, status, delete) | Unified 2D board pins & 3D assembly pins (`ProjectNote`, `CreateNoteRequest`) | when signed in / always | never kept |
+| `GET/POST /v1/projects/{pub}/{proj}/reviews` | Discipline sign-offs targeting `board + revision_sha` or `assembly_rev` (`ProjectReview`, `CreateReviewRequest`) | when signed in / always | never kept |
+| `POST /v1/projects/{pub}/{proj}/visibility` | `VisibilityRequest`, replies 204 | always | never kept |
+| `GET /v1/share/{pub}/{proj}` | `SharePage` | never | revalidate |
+| `GET /v1/share/{pub}/{proj}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
 
 A revision is named by the SHA-256 of the file and names its parent; an upload whose parent is not the latest revision is refused with 409 `project.diverged`, and nothing is overwritten. The project takes the visibility, licence and download choice of its latest upload. The machine name is the owner's alone: it is only in `OwnerRevision`, which only the owner's routes send; `RevisionInfo`, which a share page carries, has no field for it.
 

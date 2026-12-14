@@ -74,7 +74,11 @@ pub const MAJOR: u32 = 1;
 /// 11: Unified in-app feedback issue reporting (`POST /v1/feedback/issues`,
 /// signed-in + rate-limited anonymous via `Auth::WhenSignedIn`,
 /// `CreateFeedbackIssueRequest`, `FeedbackIssueReceipt`, `feedback.rate_limited`).
-pub const MINOR: u32 = 11;
+/// 12: Clean-break holistic `Project` → `Boards + Assemblies + Mechanical 3D +
+/// Unified 2D/3D Review Notes & Discipline Sign-Offs` (`BoardSlug`, `assembly`
+/// module, `/boards/{board}/...`, `/assemblies/...`, `/bom`, project members,
+/// `OrgDetailReply.projects`, zero legacy `Program*` types or routes).
+pub const MINOR: u32 = 12;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

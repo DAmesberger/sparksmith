@@ -14,7 +14,7 @@ use sparksmith_core::Project;
 use sparksmith_hub_contract::account::Account;
 use sparksmith_hub_contract::e2ee::E2eeEnvelope;
 use sparksmith_hub_contract::hash::{base64_encode, bytes_hash};
-use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::{
     MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_MACHINE,
     MAX_PROJECT_BYTES,
@@ -467,26 +467,46 @@ impl ProjectSyncClient {
         self.get_json(&Route::MyProjects(page).target())
     }
 
-    /// `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=` — list revisions.
+    /// `GET /v1/projects/{publisher}/{project}/boards/main/revisions?limit=&offset=` — list revisions.
     pub fn list_revisions(
         &self,
         project: &ProjectRef,
         page: Page,
     ) -> Result<RevisionList, SyncError> {
-        self.get_json(&Route::Revisions(project.clone(), page).target())
+        self.list_board_revisions(project, &BoardSlug::main(), page)
     }
 
-    /// `POST /v1/projects/{publisher}/{project}/revisions` — upload a revision.
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions?limit=&offset=` — list board revisions.
+    pub fn list_board_revisions(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        page: Page,
+    ) -> Result<RevisionList, SyncError> {
+        self.get_json(&Route::BoardRevisions(project.clone(), board.clone(), page).target())
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/boards/main/revisions` — upload a revision.
     pub fn upload_revision(
         &self,
         project: &ProjectRef,
+        upload: &ProjectUpload,
+    ) -> Result<OwnerRevision, SyncError> {
+        self.upload_board_revision(project, &BoardSlug::main(), upload)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions` — upload a board revision.
+    pub fn upload_board_revision(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
         upload: &ProjectUpload,
     ) -> Result<OwnerRevision, SyncError> {
         let body = serde_json::to_vec(upload)
             .map_err(|e| SyncError::Config(format!("could not encode upload JSON: {e}")))?;
         let raw = self.request(
             "POST",
-            &Route::UploadRevision(project.clone()).path(),
+            &Route::UploadBoardRevision(project.clone(), board.clone()).path(),
             Some((&body, "application/json")),
             MAX_JSON_REPLY_BYTES,
         )?;
@@ -494,16 +514,27 @@ impl ProjectSyncClient {
             .map_err(|e| SyncError::Http(format!("invalid upload reply JSON: {e}")))
     }
 
-    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}` — download
+    /// `GET /v1/projects/{publisher}/{project}/boards/main/files/{sha256}` — download
     /// and verify the `.sparksmith` file's SHA-256 digest.
     pub fn download_revision(
         &self,
         project: &ProjectRef,
         sha256: ContentHash,
     ) -> Result<Vec<u8>, SyncError> {
+        self.download_board_revision(project, &BoardSlug::main(), sha256)
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/files/{sha256}` — download
+    /// and verify a board `.sparksmith` revision's SHA-256 digest.
+    pub fn download_board_revision(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        sha256: ContentHash,
+    ) -> Result<Vec<u8>, SyncError> {
         let bytes = self.request(
             "GET",
-            &Route::ProjectFile(project.clone(), sha256).path(),
+            &Route::BoardFile(project.clone(), board.clone(), sha256).path(),
             None,
             MAX_PROJECT_BYTES as u64 + 1024,
         )?;
@@ -1373,7 +1404,9 @@ mod tests {
         let _ = handle.join();
         let reqs = seen.lock().map_err(|_| "lock")?;
         assert_eq!(reqs.len(), 5);
-        assert!(reqs[0].starts_with("POST /v1/projects/alice/greenhouse-sensor/revisions "));
+        assert!(
+            reqs[0].starts_with("POST /v1/projects/alice/greenhouse-sensor/boards/main/revisions ")
+        );
         assert!(reqs[4].starts_with("POST /v1/projects/alice/greenhouse-sensor/visibility "));
         Ok(())
     }

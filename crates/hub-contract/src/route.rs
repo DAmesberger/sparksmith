@@ -1,25 +1,29 @@
 //! Every route: its method, path and query, whether it takes a sign-in, its
 //! limits and what may be kept of its reply.
 use crate::account::Role;
-use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
+use crate::assembly::AssemblyRev;
+use crate::ids::{BoardSlug, ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
-    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_BUNDLE_BYTES,
-    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_FEEDBACK_REPLY_BYTES,
-    MAX_FEEDBACK_REQUEST_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES, MAX_MANIFEST_BYTES,
-    MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES, MAX_REPRO_BYTES,
-    MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
+    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_ASSEMBLY_BLOB_BYTES, MAX_ASSEMBLY_REQUEST_BYTES,
+    MAX_BOM_BYTES, MAX_BUNDLE_BYTES, MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES,
+    MAX_FEEDBACK_REPLY_BYTES, MAX_FEEDBACK_REQUEST_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES,
+    MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
+    MAX_REPRO_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
     MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
-use crate::org::{BomFormat, OrgSlug, ProgramSlug};
-use crate::project::{ProjectRef, ProjectSort, PublicProjectsQuery, ShareFile};
+use crate::org::OrgSlug;
+use crate::project::{
+    BoardDiffQuery, BomFormat, ProjectBomQuery, ProjectRef, ProjectSort, PublicProjectsQuery,
+    ShareFile,
+};
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
-use crate::review::{DocSlug, NoteStatusFilter};
+use crate::review::{DocSlug, NoteStatusFilter, ProjectReviewsQuery};
 use crate::sign::Ed25519Key;
 
 /// The media type of every request and reply body but the files a
 /// [`Route::reply_media_type`] names.
 pub const MEDIA_TYPE: &str = "application/json";
-/// The media type of a rolled-up program BOM CSV reply.
+/// The media type of a rolled-up project BOM CSV reply.
 pub const CSV_MEDIA_TYPE: &str = "text/csv; charset=utf-8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +31,7 @@ pub enum Method {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
@@ -36,6 +41,7 @@ impl Method {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
+            Self::Patch => "PATCH",
             Self::Delete => "DELETE",
         }
     }
@@ -159,39 +165,100 @@ pub enum Route {
     /// `POST /v1/admin/projects/{publisher}/{project}/moderation`:
     /// [`crate::publish::ModerationRequest`].
     ModerateProject(ProjectRef),
+
+    // Holistic Projects (container, 1.12).
     /// `GET /v1/projects?limit=&offset=&sort=`:
     /// [`crate::project::PublicProjectsReply`] (1.7).
     PublicProjects(PublicProjectsQuery),
+    /// `POST /v1/projects`: [`crate::project::CreateProjectRequest`], replies
+    /// [`crate::project::ProjectDetail`] (1.12).
+    CreateProject,
     /// `GET /v1/account/projects?limit=&offset=`:
     /// [`crate::project::ProjectList`].
     MyProjects(Page),
-    /// `POST /v1/projects/{publisher}/{project}/collab`:
-    /// [`crate::collab::CollabJoinRequest`], replies
-    /// [`crate::collab::CollabJoinReply`] (1.7).
-    CollabJoin(ProjectRef),
-    /// `GET /v1/projects/{publisher}/{project}/collab/ws`: WebSocket
-    /// cooperative editing stream carrying [`crate::collab::CollabOpEnvelope`]
-    /// and [`crate::collab::CollabPresence`] (1.7).
-    CollabWs(ProjectRef),
-    /// `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}`: store a
-    /// content-addressed binary asset for a cooperative editing room (1.7).
-    CollabAssetPut(ProjectRef, ContentHash),
-    /// `GET /v1/projects/{publisher}/{project}/collab/assets/{sha256}`: fetch a
-    /// content-addressed binary asset for a cooperative editing room (1.7).
-    CollabAssetGet(ProjectRef, ContentHash),
-    /// `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=`:
-    /// [`crate::project::RevisionList`].
-    Revisions(ProjectRef, Page),
-    /// `POST /v1/projects/{publisher}/{project}/revisions`:
-    /// [`crate::project::ProjectUpload`], replies its
-    /// [`crate::project::OwnerRevision`].
-    UploadRevision(ProjectRef),
-    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}`: the
-    /// file's bytes, for its owner.
-    ProjectFile(ProjectRef, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}`:
+    /// [`crate::project::ProjectDetail`] (1.12).
+    ProjectDetail(ProjectRef),
+    /// `PATCH /v1/projects/{publisher}/{project}`:
+    /// [`crate::project::UpdateProjectRequest`], replies
+    /// [`crate::project::ProjectDetail`] (1.12).
+    UpdateProject(ProjectRef),
     /// `DELETE /v1/projects/{publisher}/{project}`: the project and every
-    /// revision, for good.
+    /// board, assembly, note, and doc, for good.
     DeleteProject(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/bom[?format=csv][&assembly_rev=]`:
+    /// [`crate::project::RolledUpBom`] JSON or CSV attachment (1.12).
+    ProjectBom(ProjectRef, ProjectBomQuery),
+    /// `GET /v1/projects/{publisher}/{project}/members`:
+    /// [`crate::project::ProjectMembersReply`] (1.12).
+    ProjectMembers(ProjectRef),
+    /// `POST /v1/projects/{publisher}/{project}/members`:
+    /// [`crate::org::InviteMemberRequest`], replies [`crate::org::MemberReply`] (1.12).
+    InviteProjectMember(ProjectRef),
+    /// `DELETE /v1/projects/{publisher}/{project}/members/{id}`: 204 No Content (1.12).
+    RemoveProjectMember(ProjectRef, u64),
+
+    // Boards (PCBs inside a Project, 1.12).
+    /// `GET /v1/projects/{publisher}/{project}/boards`:
+    /// [`crate::project::BoardListReply`] (1.12).
+    ListBoards(ProjectRef),
+    /// `PUT /v1/projects/{publisher}/{project}/boards/{board}`:
+    /// [`crate::project::UpsertBoardRequest`], replies [`crate::project::BoardReply`] (1.12).
+    UpsertBoard(ProjectRef, BoardSlug),
+    /// `DELETE /v1/projects/{publisher}/{project}/boards/{board}`: 204 No Content (1.12).
+    DeleteBoard(ProjectRef, BoardSlug),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions?limit=&offset=`:
+    /// [`crate::project::RevisionList`] (1.12).
+    BoardRevisions(ProjectRef, BoardSlug, Page),
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions`:
+    /// [`crate::project::ProjectUpload`], replies [`crate::project::OwnerRevision`] (1.12).
+    UploadBoardRevision(ProjectRef, BoardSlug),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/files/{sha256}`:
+    /// streams `.sparksmith`, `preview.glb`, or renders (1.12).
+    BoardFile(ProjectRef, BoardSlug, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/diff?from=&to=`:
+    /// 4-way semantic & visual diff (1.12).
+    BoardDiff(ProjectRef, BoardSlug, BoardDiffQuery),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/milestones`:
+    /// [`crate::project::MilestoneList`] (1.12).
+    BoardMilestones(ProjectRef, BoardSlug),
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/milestones`:
+    /// [`crate::project::MilestoneTag`] (1.12).
+    CreateBoardMilestone(ProjectRef, BoardSlug),
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join`:
+    /// [`crate::collab::CollabJoinRequest`], replies
+    /// [`crate::collab::CollabJoinReply`] (1.12).
+    BoardCollabJoin(ProjectRef, BoardSlug),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/ws`: WebSocket
+    /// cooperative editing stream carrying [`crate::collab::CollabOpEnvelope`]
+    /// and [`crate::collab::CollabPresence`] (1.12).
+    BoardCollabWs(ProjectRef, BoardSlug),
+    /// `PUT /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}`:
+    /// store a content-addressed binary asset for a board's co-op room (1.12).
+    BoardCollabAssetPut(ProjectRef, BoardSlug, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}`:
+    /// fetch a content-addressed binary asset for a board's co-op room (1.12).
+    BoardCollabAssetGet(ProjectRef, BoardSlug, ContentHash),
+
+    // Assemblies & Mechanical 3D Assets (1.12).
+    /// `PUT /v1/projects/{publisher}/{project}/assemblies/blobs/{sha256}`:
+    /// CAS blob upload (raw or AES-256-GCM ciphertext), replies
+    /// [`crate::assembly::AssemblyBlobReceipt`] (1.12).
+    UploadAssemblyBlob(ProjectRef, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}/assemblies/blobs/{sha256}`:
+    /// immutable CAS blob download (1.12).
+    AssemblyBlob(ProjectRef, ContentHash),
+    /// `POST /v1/projects/{publisher}/{project}/assemblies`:
+    /// [`crate::assembly::CreateAssemblyRequest`], replies
+    /// [`crate::assembly::AssemblySnapshotReply`] (1.12).
+    CreateAssembly(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/assemblies`:
+    /// [`crate::assembly::AssemblyListReply`] (1.12).
+    ListAssemblies(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/assemblies/{rev}`:
+    /// [`crate::assembly::AssemblySnapshotReply`] (`rev` = integer sequence or `"latest"`, 1.12).
+    AssemblyDetail(ProjectRef, AssemblyRev),
+
     /// `GET /v1/share/{publisher}/{project}`: [`crate::project::SharePage`].
     Share(ProjectRef),
     /// `GET /v1/share/{publisher}/{project}/{file}`: one [`ShareFile`].
@@ -206,157 +273,125 @@ pub enum Route {
     Export,
     /// `GET /v1/entries/{publisher}/{name}/{version}/manifest`: the
     /// version's entry manifest, its canonical bytes as the registry last
-    /// signed them (countersigned once it passed the gate). Anyone may ask
-    /// for a public or link version; a private one answers its owner only,
-    /// and 404 to anyone else, with `Cache-Control: private, no-store`. Its
-    /// trust and previews may change after review, so it is revalidated.
+    /// signed them (countersigned once it passed the gate).
     Manifest(EntryRef),
 
-    // Phase B — Board Review Workspace (1.8).
+    // Unified 2D + 3D Review Notes, Discipline Sign-Offs & Research Docs (1.12).
     /// `GET /v1/projects/{publisher}/{project}/workspace`:
-    /// [`crate::review::WorkspaceSummary`] (1.8).
+    /// [`crate::review::WorkspaceSummary`].
     ProjectWorkspace(ProjectRef),
     /// `GET /v1/projects/{publisher}/{project}/notes[?status=open|resolved|all]`:
-    /// [`crate::review::ProjectNotesReply`] (1.8).
+    /// [`crate::review::ProjectNotesReply`].
     ProjectNotes(ProjectRef, Option<NoteStatusFilter>),
     /// `POST /v1/projects/{publisher}/{project}/notes`:
     /// [`crate::review::CreateNoteRequest`], replies
-    /// [`crate::review::ProjectNoteReply`] (1.8).
+    /// [`crate::review::ProjectNoteReply`].
     CreateProjectNote(ProjectRef),
     /// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies`:
     /// [`crate::review::CreateNoteReplyRequest`], replies
-    /// [`crate::review::NoteReplyEnvelope`] (1.8).
+    /// [`crate::review::NoteReplyEnvelope`].
     CreateNoteReply(ProjectRef, u64),
     /// `POST /v1/projects/{publisher}/{project}/notes/{id}/status`:
     /// [`crate::review::UpdateNoteStatusRequest`], replies
-    /// [`crate::review::NoteStatusReply`] (1.8).
+    /// [`crate::review::NoteStatusReply`].
     UpdateNoteStatus(ProjectRef, u64),
-    /// `DELETE /v1/projects/{publisher}/{project}/notes/{id}`: 204 No Content (1.8).
+    /// `DELETE /v1/projects/{publisher}/{project}/notes/{id}`: 204 No Content.
     DeleteProjectNote(ProjectRef, u64),
-    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`:
-    /// [`crate::review::RevisionReviewsReply`] (1.8).
-    RevisionReviews(ProjectRef, ContentHash),
-    /// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`:
+    /// `GET /v1/projects/{publisher}/{project}/reviews[?board=&revision_sha=&assembly_rev=]`:
+    /// [`crate::review::ProjectReviewsReply`] (1.12).
+    ProjectReviews(ProjectRef, ProjectReviewsQuery),
+    /// `POST /v1/projects/{publisher}/{project}/reviews`:
     /// [`crate::review::CreateReviewRequest`], replies
-    /// [`crate::review::RevisionReviewReply`] (1.8).
-    CreateRevisionReview(ProjectRef, ContentHash),
+    /// [`crate::review::ProjectReviewReply`] (1.12).
+    CreateProjectReview(ProjectRef),
     /// `GET /v1/projects/{publisher}/{project}/docs`:
-    /// [`crate::review::ResearchDocsReply`] (1.8).
+    /// [`crate::review::ResearchDocsReply`].
     ProjectDocs(ProjectRef),
     /// `GET /v1/projects/{publisher}/{project}/docs/{slug}`:
-    /// [`crate::review::ResearchDocReply`] (1.8).
+    /// [`crate::review::ResearchDocReply`].
     ProjectDoc(ProjectRef, DocSlug),
     /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}`:
     /// [`crate::review::UpsertDocRequest`], replies
-    /// [`crate::review::ResearchDocReply`] (1.8).
+    /// [`crate::review::ResearchDocReply`].
     UpsertProjectDoc(ProjectRef, DocSlug),
-    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`: 204 No Content (1.8).
+    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`: 204 No Content.
     DeleteProjectDoc(ProjectRef, DocSlug),
     /// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets`: raw body
     /// up to 16 MiB with `Content-Type` and `X-Filename`, replies
-    /// [`crate::review::DocAssetReply`] (1.8).
+    /// [`crate::review::DocAssetReply`].
     UploadProjectDocAsset(ProjectRef, DocSlug),
     /// `GET /v1/projects/{publisher}/{project}/docs/{slug}/assets/{id}`: raw
-    /// bytes with `Content-Disposition: attachment` (1.8).
+    /// bytes with `Content-Disposition: attachment`.
     DownloadProjectDocAsset(ProjectRef, DocSlug, u64),
 
-    // Phase C — Organizations, Multi-PCB Programs & Rolled-Up BOM (1.8).
-    /// `GET /v1/orgs`: [`crate::org::OrgsReply`] (1.8).
+    // Organizations (cleaned up in 1.12 — zero `Program*` routes).
+    /// `GET /v1/orgs`: [`crate::org::OrgsReply`].
     Orgs,
     /// `POST /v1/orgs`: [`crate::org::CreateOrgRequest`], replies
-    /// [`crate::org::OrgReply`] (1.8).
+    /// [`crate::org::OrgReply`].
     CreateOrg,
-    /// `GET /v1/orgs/{org}`: [`crate::org::OrgDetailReply`] (1.8).
+    /// `GET /v1/orgs/{org}`: [`crate::org::OrgDetailReply`].
     OrgDetail(OrgSlug),
+    /// `DELETE /v1/orgs/{org}`: 204 No Content (1.12).
+    DeleteOrg(OrgSlug),
     /// `POST /v1/orgs/{org}/members`: [`crate::org::InviteMemberRequest`],
-    /// replies [`crate::org::MemberReply`] (1.8).
+    /// replies [`crate::org::MemberReply`].
     InviteOrgMember(OrgSlug),
-    /// `DELETE /v1/orgs/{org}/members/{id}`: 204 No Content (1.8).
+    /// `DELETE /v1/orgs/{org}/members/{id}`: 204 No Content.
     RemoveOrgMember(OrgSlug, u64),
-    /// `POST /v1/orgs/{org}/programs`: [`crate::org::CreateProgramRequest`],
-    /// replies [`crate::org::ProgramReply`] (1.8).
-    CreateProgram(OrgSlug),
-    /// `GET /v1/orgs/{org}/programs/{program}`: [`crate::org::ProgramDetail`] (1.8).
-    ProgramDetail(OrgSlug, ProgramSlug),
-    /// `POST /v1/orgs/{org}/programs/{program}/projects`:
-    /// [`crate::org::AddProgramProjectRequest`], replies
-    /// [`crate::org::ProgramBoardReply`] (1.8).
-    AddProgramProject(OrgSlug, ProgramSlug),
-    /// `DELETE /v1/orgs/{org}/programs/{program}/projects/{publisher}/{project}`:
-    /// 204 No Content (1.8).
-    RemoveProgramProject(OrgSlug, ProgramSlug, ProjectRef),
-    /// `POST /v1/orgs/{org}/programs/{program}/members`:
-    /// [`crate::org::InviteMemberRequest`], replies [`crate::org::MemberReply`] (1.8).
-    InviteProgramMember(OrgSlug, ProgramSlug),
-    /// `DELETE /v1/orgs/{org}/programs/{program}/members/{id}`: 204 No Content (1.8).
-    RemoveProgramMember(OrgSlug, ProgramSlug, u64),
-    /// `GET /v1/orgs/{org}/programs/{program}/bom[?format=csv]`:
-    /// [`crate::org::RolledUpBom`] JSON or CSV attachment (1.8).
-    ProgramBom(OrgSlug, ProgramSlug, BomFormat),
-    /// `GET /v1/orgs/{org}/programs/{program}/docs/{slug}`:
-    /// [`crate::review::ResearchDocReply`] (1.8).
-    ProgramDoc(OrgSlug, ProgramSlug, DocSlug),
-    /// `PUT /v1/orgs/{org}/programs/{program}/docs/{slug}`:
-    /// [`crate::review::UpsertDocRequest`], replies
-    /// [`crate::review::ResearchDocReply`] (1.8).
-    UpsertProgramDoc(OrgSlug, ProgramSlug, DocSlug),
-    /// `DELETE /v1/orgs/{org}/programs/{program}/docs/{slug}`: 204 No Content (1.8).
-    DeleteProgramDoc(OrgSlug, ProgramSlug, DocSlug),
+    /// `GET /v1/orgs/{org}/policy`: [`crate::org::OrgPolicy`] (1.12).
+    OrgPolicy(OrgSlug),
+    /// `PUT /v1/orgs/{org}/policy`: [`crate::org::OrgPolicy`] (1.12).
+    UpdateOrgPolicy(OrgSlug),
 
     // Account & Per-Project AI Privacy Mode Preferences (1.8).
-    /// `GET /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
+    /// `GET /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`].
     AccountAiPreferences,
-    /// `PUT /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
+    /// `PUT /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`].
     UpdateAccountAiPreferences,
     /// `GET /v1/projects/{publisher}/{project}/ai/preferences`:
-    /// [`crate::ai::ProjectAiPreferences`] (1.8).
+    /// [`crate::ai::ProjectAiPreferences`].
     ProjectAiPreferences(ProjectRef),
     /// `PUT /v1/projects/{publisher}/{project}/ai/preferences`:
     /// [`crate::ai::UpdateProjectAiPreferences`], replies
-    /// [`crate::ai::ProjectAiPreferences`] (1.8).
+    /// [`crate::ai::ProjectAiPreferences`].
     UpdateProjectAiPreferences(ProjectRef),
 
-    // Zero-Knowledge E2EE, ECO Milestones & Opt-In Telemetry (1.9).
-    /// `GET /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`] (1.9).
+    // Zero-Knowledge E2EE & Opt-In Telemetry (1.9).
+    /// `GET /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`].
     AccountE2eeKeys,
-    /// `PUT /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`] (1.9).
+    /// `PUT /v1/account/e2ee/keys`: [`crate::e2ee::AccountE2eeKeys`].
     UpdateAccountE2eeKeys,
     /// `GET /v1/projects/{publisher}/{project}/e2ee/policy`:
-    /// [`crate::e2ee::ProjectE2eePolicy`] (1.9).
+    /// [`crate::e2ee::ProjectE2eePolicy`].
     ProjectE2eePolicy(ProjectRef),
     /// `PUT /v1/projects/{publisher}/{project}/e2ee/policy`:
-    /// [`crate::e2ee::ProjectE2eePolicy`] (1.9).
+    /// [`crate::e2ee::ProjectE2eePolicy`].
     UpdateProjectE2eePolicy(ProjectRef),
     /// `GET /v1/projects/{publisher}/{project}/e2ee/deks`:
-    /// [`crate::e2ee::WrappedDekList`] (1.9).
+    /// [`crate::e2ee::WrappedDekList`].
     ProjectWrappedDeks(ProjectRef),
     /// `PUT /v1/projects/{publisher}/{project}/e2ee/deks`:
-    /// [`crate::e2ee::WrappedDekList`] (1.9).
+    /// [`crate::e2ee::WrappedDekList`].
     PutProjectWrappedDeks(ProjectRef),
-    /// `GET /v1/projects/{publisher}/{project}/milestones`:
-    /// [`crate::project::MilestoneList`] (1.9).
-    ProjectMilestones(ProjectRef),
-    /// `POST /v1/projects/{publisher}/{project}/milestones`:
-    /// [`crate::project::MilestoneTag`] (1.9).
-    CreateProjectMilestone(ProjectRef),
     /// `POST /v1/telemetry/sparkroute-reproducer`:
     /// [`crate::sparkroute_repro::StuckRouteReproducer`], replies
-    /// [`crate::sparkroute_repro::ReproducerReceipt`] (1.9).
+    /// [`crate::sparkroute_repro::ReproducerReceipt`].
     SparkrouteReproducers,
     /// `POST /v1/telemetry/turn-metrics`:
-    /// [`crate::sparkroute_repro::TurnMetrics`] (1.9).
+    /// [`crate::sparkroute_repro::TurnMetrics`].
     TelemetryTurnMetrics,
 
     // Reference blocks, out-of-sync WASM generators & part issue reporting (1.10).
     /// `GET /v1/entries/{publisher}/{name}/{version}/generator`:
-    /// [`crate::documents::GeneratorBundleReply`] (1.10).
+    /// [`crate::documents::GeneratorBundleReply`].
     GeneratorBundle(EntryRef),
     /// `POST /v1/entries/{publisher}/{name}/issues`:
     /// [`crate::issues::CreatePartIssueRequest`], replies
-    /// [`crate::issues::PartIssueSummary`] (1.10).
+    /// [`crate::issues::PartIssueSummary`].
     CreateEntryIssue(EntryId),
     /// `GET /v1/entries/{publisher}/{name}/issues?limit=&offset=`:
-    /// [`crate::issues::PartIssueList`] (1.10).
+    /// [`crate::issues::PartIssueList`].
     EntryIssues(EntryId, Page),
 
     // Unified in-app feedback issue reporting (1.11).
@@ -397,42 +432,45 @@ impl Route {
             | Self::Review(_)
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
-            | Self::CollabJoin(_)
-            | Self::UploadRevision(_)
+            | Self::CreateProject
+            | Self::InviteProjectMember(_)
+            | Self::UploadBoardRevision(..)
+            | Self::CreateBoardMilestone(..)
+            | Self::BoardCollabJoin(..)
+            | Self::CreateAssembly(_)
             | Self::Notice
             | Self::DataReport
             | Self::CreateProjectNote(_)
             | Self::CreateNoteReply(..)
             | Self::UpdateNoteStatus(..)
-            | Self::CreateRevisionReview(..)
+            | Self::CreateProjectReview(_)
             | Self::UploadProjectDocAsset(..)
             | Self::CreateOrg
             | Self::InviteOrgMember(_)
-            | Self::CreateProgram(_)
-            | Self::AddProgramProject(..)
-            | Self::InviteProgramMember(..)
-            | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_)
             | Self::CreateFeedbackIssue => Method::Post,
-            Self::CollabAssetPut(..)
+            Self::UpsertBoard(..)
+            | Self::BoardCollabAssetPut(..)
+            | Self::UploadAssemblyBlob(..)
             | Self::UpsertProjectDoc(..)
-            | Self::UpsertProgramDoc(..)
+            | Self::UpdateOrgPolicy(_)
             | Self::UpdateAccountAiPreferences
             | Self::UpdateProjectAiPreferences(_)
             | Self::UpdateAccountE2eeKeys
             | Self::UpdateProjectE2eePolicy(_)
             | Self::PutProjectWrappedDeks(_) => Method::Put,
+            Self::UpdateProject(_) => Method::Patch,
             Self::Revoke
             | Self::DeleteVersion(_)
             | Self::DeleteProject(_)
+            | Self::RemoveProjectMember(..)
+            | Self::DeleteBoard(..)
             | Self::DeleteProjectNote(..)
             | Self::DeleteProjectDoc(..)
-            | Self::RemoveOrgMember(..)
-            | Self::RemoveProgramProject(..)
-            | Self::RemoveProgramMember(..)
-            | Self::DeleteProgramDoc(..) => Method::Delete,
+            | Self::DeleteOrg(_)
+            | Self::RemoveOrgMember(..) => Method::Delete,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -445,31 +483,37 @@ impl Route {
             | Self::ReviewQueue(_)
             | Self::PublicProjects(_)
             | Self::MyProjects(_)
-            | Self::CollabWs(_)
-            | Self::CollabAssetGet(..)
-            | Self::Revisions(..)
-            | Self::ProjectFile(..)
+            | Self::ProjectDetail(_)
+            | Self::ProjectBom(..)
+            | Self::ProjectMembers(_)
+            | Self::ListBoards(_)
+            | Self::BoardRevisions(..)
+            | Self::BoardFile(..)
+            | Self::BoardDiff(..)
+            | Self::BoardMilestones(..)
+            | Self::BoardCollabWs(..)
+            | Self::BoardCollabAssetGet(..)
+            | Self::AssemblyBlob(..)
+            | Self::ListAssemblies(_)
+            | Self::AssemblyDetail(..)
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Export
             | Self::Manifest(_)
             | Self::ProjectWorkspace(_)
             | Self::ProjectNotes(..)
-            | Self::RevisionReviews(..)
+            | Self::ProjectReviews(..)
             | Self::ProjectDocs(_)
             | Self::ProjectDoc(..)
             | Self::DownloadProjectDocAsset(..)
             | Self::Orgs
             | Self::OrgDetail(_)
-            | Self::ProgramDetail(..)
-            | Self::ProgramBom(..)
-            | Self::ProgramDoc(..)
+            | Self::OrgPolicy(_)
             | Self::AccountAiPreferences
             | Self::ProjectAiPreferences(_)
             | Self::AccountE2eeKeys
             | Self::ProjectE2eePolicy(_)
             | Self::ProjectWrappedDeks(_)
-            | Self::ProjectMilestones(_)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..) => Method::Get,
         }
@@ -479,6 +523,9 @@ impl Route {
     pub fn path(&self) -> String {
         let part = |id: &EntryId| format!("/v1/parts/{}/{}", id.publisher, id.name);
         let project = |p: &ProjectRef| format!("/v1/projects/{}/{}", p.publisher, p.project);
+        let board = |p: &ProjectRef, b: &BoardSlug| {
+            format!("/v1/projects/{}/{}/boards/{b}", p.publisher, p.project)
+        };
         let share = |p: &ProjectRef| format!("/v1/share/{}/{}", p.publisher, p.project);
         let admin = |e: &EntryRef| {
             format!(
@@ -516,19 +563,37 @@ impl Route {
                 "/v1/admin/projects/{}/{}/moderation",
                 p.publisher, p.project
             ),
-            Self::PublicProjects(_) => "/v1/projects".into(),
+            Self::PublicProjects(_) | Self::CreateProject => "/v1/projects".into(),
             Self::MyProjects(_) => "/v1/account/projects".into(),
-            Self::CollabJoin(p) => format!("{}/collab", project(p)),
-            Self::CollabWs(p) => format!("{}/collab/ws", project(p)),
-            Self::CollabAssetPut(p, hash) | Self::CollabAssetGet(p, hash) => {
-                format!("{}/collab/assets/{hash}", project(p))
-            }
-            Self::Revisions(p, _) | Self::UploadRevision(p) => {
-                format!("{}/revisions", project(p))
-            }
-            Self::ProjectFile(p, hash) => format!("{}/revisions/{hash}", project(p)),
-            Self::DeleteProject(p) => project(p),
+            Self::ProjectDetail(p) | Self::UpdateProject(p) | Self::DeleteProject(p) => project(p),
             Self::ProjectVisibility(p) => format!("{}/visibility", project(p)),
+            Self::ProjectBom(p, _) => format!("{}/bom", project(p)),
+            Self::ProjectMembers(p) | Self::InviteProjectMember(p) => {
+                format!("{}/members", project(p))
+            }
+            Self::RemoveProjectMember(p, id) => format!("{}/members/{id}", project(p)),
+            Self::ListBoards(p) => format!("{}/boards", project(p)),
+            Self::UpsertBoard(p, b) | Self::DeleteBoard(p, b) => board(p, b),
+            Self::BoardRevisions(p, b, _) | Self::UploadBoardRevision(p, b) => {
+                format!("{}/revisions", board(p, b))
+            }
+            Self::BoardFile(p, b, hash) => format!("{}/files/{hash}", board(p, b)),
+            Self::BoardDiff(p, b, _) => format!("{}/diff", board(p, b)),
+            Self::BoardMilestones(p, b) | Self::CreateBoardMilestone(p, b) => {
+                format!("{}/milestones", board(p, b))
+            }
+            Self::BoardCollabJoin(p, b) => format!("{}/collab/join", board(p, b)),
+            Self::BoardCollabWs(p, b) => format!("{}/collab/ws", board(p, b)),
+            Self::BoardCollabAssetPut(p, b, hash) | Self::BoardCollabAssetGet(p, b, hash) => {
+                format!("{}/collab/assets/{hash}", board(p, b))
+            }
+            Self::UploadAssemblyBlob(p, hash) | Self::AssemblyBlob(p, hash) => {
+                format!("{}/assemblies/blobs/{hash}", project(p))
+            }
+            Self::CreateAssembly(p) | Self::ListAssemblies(p) => {
+                format!("{}/assemblies", project(p))
+            }
+            Self::AssemblyDetail(p, rev) => format!("{}/assemblies/{rev}", project(p)),
             Self::Share(p) => share(p),
             Self::ShareFile(p, file) => format!("{}/{}", share(p), file.file_name()),
             Self::Notice => "/v1/reports".into(),
@@ -545,8 +610,8 @@ impl Route {
             Self::CreateNoteReply(p, id) => format!("{}/notes/{id}/replies", project(p)),
             Self::UpdateNoteStatus(p, id) => format!("{}/notes/{id}/status", project(p)),
             Self::DeleteProjectNote(p, id) => format!("{}/notes/{id}", project(p)),
-            Self::RevisionReviews(p, hash) | Self::CreateRevisionReview(p, hash) => {
-                format!("{}/revisions/{hash}/reviews", project(p))
+            Self::ProjectReviews(p, _) | Self::CreateProjectReview(p) => {
+                format!("{}/reviews", project(p))
             }
             Self::ProjectDocs(p) => format!("{}/docs", project(p)),
             Self::ProjectDoc(p, slug)
@@ -557,32 +622,10 @@ impl Route {
                 format!("{}/docs/{slug}/assets/{id}", project(p))
             }
             Self::Orgs | Self::CreateOrg => "/v1/orgs".into(),
-            Self::OrgDetail(org) => format!("/v1/orgs/{org}"),
+            Self::OrgDetail(org) | Self::DeleteOrg(org) => format!("/v1/orgs/{org}"),
             Self::InviteOrgMember(org) => format!("/v1/orgs/{org}/members"),
             Self::RemoveOrgMember(org, id) => format!("/v1/orgs/{org}/members/{id}"),
-            Self::CreateProgram(org) => format!("/v1/orgs/{org}/programs"),
-            Self::ProgramDetail(org, prog) => format!("/v1/orgs/{org}/programs/{prog}"),
-            Self::AddProgramProject(org, prog) => {
-                format!("/v1/orgs/{org}/programs/{prog}/projects")
-            }
-            Self::RemoveProgramProject(org, prog, p) => {
-                format!(
-                    "/v1/orgs/{org}/programs/{prog}/projects/{}/{}",
-                    p.publisher, p.project
-                )
-            }
-            Self::InviteProgramMember(org, prog) => {
-                format!("/v1/orgs/{org}/programs/{prog}/members")
-            }
-            Self::RemoveProgramMember(org, prog, id) => {
-                format!("/v1/orgs/{org}/programs/{prog}/members/{id}")
-            }
-            Self::ProgramBom(org, prog, _) => format!("/v1/orgs/{org}/programs/{prog}/bom"),
-            Self::ProgramDoc(org, prog, slug)
-            | Self::UpsertProgramDoc(org, prog, slug)
-            | Self::DeleteProgramDoc(org, prog, slug) => {
-                format!("/v1/orgs/{org}/programs/{prog}/docs/{slug}")
-            }
+            Self::OrgPolicy(org) | Self::UpdateOrgPolicy(org) => format!("/v1/orgs/{org}/policy"),
             Self::AccountAiPreferences | Self::UpdateAccountAiPreferences => {
                 "/v1/account/ai/preferences".into()
             }
@@ -595,9 +638,6 @@ impl Route {
             }
             Self::ProjectWrappedDeks(p) | Self::PutProjectWrappedDeks(p) => {
                 format!("{}/e2ee/deks", project(p))
-            }
-            Self::ProjectMilestones(p) | Self::CreateProjectMilestone(p) => {
-                format!("{}/milestones", project(p))
             }
             Self::SparkrouteReproducers => "/v1/telemetry/sparkroute-reproducer".into(),
             Self::TelemetryTurnMetrics => "/v1/telemetry/turn-metrics".into(),
@@ -633,12 +673,45 @@ impl Route {
             Self::MyParts(p)
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
-            | Self::Revisions(_, p)
+            | Self::BoardRevisions(_, _, p)
             | Self::EntryIssues(_, p) => page(self.path(), p),
+            Self::BoardDiff(_, _, q) => {
+                format!("{}?from={}&to={}", self.path(), q.from, q.to)
+            }
+            Self::ProjectBom(_, q) => {
+                let mut params = Vec::new();
+                if q.format == BomFormat::Csv {
+                    params.push("format=csv".to_owned());
+                }
+                if let Some(rev) = q.assembly_rev {
+                    params.push(format!("assembly_rev={rev}"));
+                }
+                if params.is_empty() {
+                    self.path()
+                } else {
+                    format!("{}?{}", self.path(), params.join("&"))
+                }
+            }
             Self::ProjectNotes(_, Some(status)) => {
                 format!("{}?status={}", self.path(), status.as_str())
             }
-            Self::ProgramBom(_, _, BomFormat::Csv) => format!("{}?format=csv", self.path()),
+            Self::ProjectReviews(_, q) => {
+                let mut params = Vec::new();
+                if let Some(board) = &q.board {
+                    params.push(format!("board={board}"));
+                }
+                if let Some(sha) = q.revision_sha {
+                    params.push(format!("revision_sha={sha}"));
+                }
+                if let Some(rev) = q.assembly_rev {
+                    params.push(format!("assembly_rev={rev}"));
+                }
+                if params.is_empty() {
+                    self.path()
+                } else {
+                    format!("{}?{}", self.path(), params.join("&"))
+                }
+            }
             _ => self.path(),
         }
     }
@@ -649,7 +722,19 @@ impl Route {
             | Self::Manifest(_)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..)
-            | Self::CreateFeedbackIssue => Auth::WhenSignedIn,
+            | Self::CreateFeedbackIssue
+            | Self::ProjectDetail(_)
+            | Self::ProjectBom(..)
+            | Self::ListBoards(_)
+            | Self::BoardRevisions(..)
+            | Self::BoardFile(..)
+            | Self::BoardDiff(..)
+            | Self::BoardMilestones(..)
+            | Self::AssemblyBlob(..)
+            | Self::ListAssemblies(_)
+            | Self::AssemblyDetail(..)
+            | Self::ProjectNotes(..)
+            | Self::ProjectReviews(..) => Auth::WhenSignedIn,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -678,25 +763,31 @@ impl Route {
             | Self::Review(_)
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
+            | Self::CreateProject
             | Self::MyProjects(_)
-            | Self::CollabJoin(_)
-            | Self::CollabWs(_)
-            | Self::CollabAssetPut(..)
-            | Self::CollabAssetGet(..)
-            | Self::Revisions(..)
-            | Self::UploadRevision(_)
-            | Self::ProjectFile(..)
+            | Self::UpdateProject(_)
             | Self::DeleteProject(_)
+            | Self::ProjectMembers(_)
+            | Self::InviteProjectMember(_)
+            | Self::RemoveProjectMember(..)
+            | Self::UpsertBoard(..)
+            | Self::DeleteBoard(..)
+            | Self::UploadBoardRevision(..)
+            | Self::CreateBoardMilestone(..)
+            | Self::BoardCollabJoin(..)
+            | Self::BoardCollabWs(..)
+            | Self::BoardCollabAssetPut(..)
+            | Self::BoardCollabAssetGet(..)
+            | Self::UploadAssemblyBlob(..)
+            | Self::CreateAssembly(_)
             | Self::DataReport
             | Self::Export
             | Self::ProjectWorkspace(_)
-            | Self::ProjectNotes(..)
             | Self::CreateProjectNote(_)
             | Self::CreateNoteReply(..)
             | Self::UpdateNoteStatus(..)
             | Self::DeleteProjectNote(..)
-            | Self::RevisionReviews(..)
-            | Self::CreateRevisionReview(..)
+            | Self::CreateProjectReview(_)
             | Self::ProjectDocs(_)
             | Self::ProjectDoc(..)
             | Self::UpsertProjectDoc(..)
@@ -706,18 +797,11 @@ impl Route {
             | Self::Orgs
             | Self::CreateOrg
             | Self::OrgDetail(_)
+            | Self::DeleteOrg(_)
             | Self::InviteOrgMember(_)
             | Self::RemoveOrgMember(..)
-            | Self::CreateProgram(_)
-            | Self::ProgramDetail(..)
-            | Self::AddProgramProject(..)
-            | Self::RemoveProgramProject(..)
-            | Self::InviteProgramMember(..)
-            | Self::RemoveProgramMember(..)
-            | Self::ProgramBom(..)
-            | Self::ProgramDoc(..)
-            | Self::UpsertProgramDoc(..)
-            | Self::DeleteProgramDoc(..)
+            | Self::OrgPolicy(_)
+            | Self::UpdateOrgPolicy(_)
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
@@ -728,8 +812,6 @@ impl Route {
             | Self::UpdateProjectE2eePolicy(_)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
-            | Self::ProjectMilestones(_)
-            | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_) => Auth::Required,
@@ -758,25 +840,31 @@ impl Route {
             | Self::ReviewQueue(_)
             | Self::PublicProjects(_)
             | Self::MyProjects(_)
-            | Self::Revisions(..)
+            | Self::CreateProject
+            | Self::ProjectDetail(_)
+            | Self::UpdateProject(_)
+            | Self::ProjectMembers(_)
+            | Self::ListBoards(_)
+            | Self::BoardRevisions(..)
+            | Self::BoardDiff(..)
+            | Self::BoardMilestones(..)
+            | Self::ListAssemblies(_)
             | Self::ProjectNotes(..)
-            | Self::RevisionReviews(..)
+            | Self::ProjectReviews(..)
             | Self::ProjectDocs(_)
             | Self::ProjectDoc(..)
             | Self::UpsertProjectDoc(..)
             | Self::Orgs
             | Self::OrgDetail(_)
-            | Self::ProgramDetail(..)
-            | Self::ProgramDoc(..)
-            | Self::UpsertProgramDoc(..)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
-            | Self::ProjectMilestones(_)
             | Self::EntryIssues(..) => MAX_LIST_BYTES,
-            Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
-            Self::CollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::BoardFile(..) => MAX_PROJECT_BYTES as u64,
+            Self::BoardCollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::AssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
+            Self::CreateAssembly(_) | Self::AssemblyDetail(..) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
-            Self::ProgramBom(..) => MAX_BOM_BYTES,
+            Self::ProjectBom(..) => MAX_BOM_BYTES,
             Self::Share(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
@@ -799,11 +887,17 @@ impl Route {
             | Self::Review(_)
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
-            | Self::CollabJoin(_)
-            | Self::CollabWs(_)
-            | Self::CollabAssetPut(..)
-            | Self::UploadRevision(_)
             | Self::DeleteProject(_)
+            | Self::InviteProjectMember(_)
+            | Self::RemoveProjectMember(..)
+            | Self::UpsertBoard(..)
+            | Self::DeleteBoard(..)
+            | Self::UploadBoardRevision(..)
+            | Self::CreateBoardMilestone(..)
+            | Self::BoardCollabJoin(..)
+            | Self::BoardCollabWs(..)
+            | Self::BoardCollabAssetPut(..)
+            | Self::UploadAssemblyBlob(..)
             | Self::Notice
             | Self::DataReport
             | Self::ProjectWorkspace(_)
@@ -811,18 +905,15 @@ impl Route {
             | Self::CreateNoteReply(..)
             | Self::UpdateNoteStatus(..)
             | Self::DeleteProjectNote(..)
-            | Self::CreateRevisionReview(..)
+            | Self::CreateProjectReview(_)
             | Self::DeleteProjectDoc(..)
             | Self::UploadProjectDocAsset(..)
             | Self::CreateOrg
+            | Self::DeleteOrg(_)
             | Self::InviteOrgMember(_)
             | Self::RemoveOrgMember(..)
-            | Self::CreateProgram(_)
-            | Self::AddProgramProject(..)
-            | Self::RemoveProgramProject(..)
-            | Self::InviteProgramMember(..)
-            | Self::RemoveProgramMember(..)
-            | Self::DeleteProgramDoc(..)
+            | Self::OrgPolicy(_)
+            | Self::UpdateOrgPolicy(_)
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
@@ -831,7 +922,6 @@ impl Route {
             | Self::UpdateAccountE2eeKeys
             | Self::ProjectE2eePolicy(_)
             | Self::UpdateProjectE2eePolicy(_)
-            | Self::CreateProjectMilestone(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_) => MAX_ACCOUNT_BYTES,
@@ -842,16 +932,18 @@ impl Route {
     pub fn max_request(&self) -> u64 {
         match self {
             Self::Submit => MAX_SUBMISSION_BYTES,
-            Self::UploadRevision(_) => MAX_PROJECT_UPLOAD_BYTES,
-            Self::CollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
-            Self::UpsertProjectDoc(..) | Self::UpsertProgramDoc(..) => MAX_RESEARCH_DOC_BYTES,
+            Self::UploadBoardRevision(..) => MAX_PROJECT_UPLOAD_BYTES,
+            Self::BoardCollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::UploadAssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
+            Self::CreateAssembly(_) => MAX_ASSEMBLY_REQUEST_BYTES,
+            Self::UpsertProjectDoc(..) => MAX_RESEARCH_DOC_BYTES,
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
             Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
             Self::SparkrouteReproducers => MAX_REPRO_BYTES,
             Self::CreateFeedbackIssue => MAX_FEEDBACK_REQUEST_BYTES,
             Self::Notice | Self::DataReport | Self::CreateEntryIssue(_) => MAX_REPORT_BYTES,
             _ => match self.method() {
-                Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
+                Method::Post | Method::Put | Method::Patch => MAX_ACCOUNT_BYTES,
                 Method::Get | Method::Delete => 0,
             },
         }
@@ -867,9 +959,11 @@ impl Route {
             | Self::Manifest(_)
             | Self::EntryIssues(..) => Caching::Revalidate,
             Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
-            Self::Bundle(_) | Self::ProjectFile(..) | Self::CollabAssetGet(..) => {
-                Caching::ImmutablePrivate
-            }
+            Self::Bundle(_)
+            | Self::BoardFile(..)
+            | Self::BoardDiff(..)
+            | Self::BoardCollabAssetGet(..)
+            | Self::AssemblyBlob(..) => Caching::ImmutablePrivate,
             _ => Caching::Never,
         }
     }
@@ -878,11 +972,12 @@ impl Route {
     /// [`MEDIA_TYPE`].
     pub fn reply_media_type(&self) -> &'static str {
         match self {
-            Self::ProjectFile(..)
-            | Self::CollabAssetGet(..)
+            Self::BoardFile(..)
+            | Self::BoardCollabAssetGet(..)
+            | Self::AssemblyBlob(..)
             | Self::DownloadProjectDocAsset(..) => ShareFile::Project.media_type(),
             Self::ShareFile(_, file) => file.media_type(),
-            Self::ProgramBom(_, _, BomFormat::Csv) => CSV_MEDIA_TYPE,
+            Self::ProjectBom(_, q) if q.format == BomFormat::Csv => CSV_MEDIA_TYPE,
             _ => MEDIA_TYPE,
         }
     }
@@ -927,7 +1022,13 @@ impl Route {
             }
             "search/ai" => Self::SearchAi,
             "search/nl" => Self::SearchNl,
-            "projects" => Self::PublicProjects(public_projects_query(query)?),
+            "projects" => {
+                if method == Method::Post.as_str() {
+                    Self::CreateProject
+                } else {
+                    Self::PublicProjects(public_projects_query(query)?)
+                }
+            }
             "publisher" => Self::Publisher,
             "publisher/keys" => Self::PublisherKeys,
             "parts" => Self::Submit,
@@ -993,36 +1094,107 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["admin", "parts", p, n, "moderation"] => entry(p, n).map(Route::ModeratePart),
         ["admin", "parts", p, n, v, "review"] => version(entry(p, n), v).map(Route::Review),
         ["admin", "projects", p, n, "moderation"] => project(p, n).map(Route::ModerateProject),
-        ["projects", p, n] => project(p, n).map(Route::DeleteProject),
+
+        // Holistic project container routes (1.12).
+        ["projects", p, n] => project(p, n).map(|r| {
+            if method == Method::Patch.as_str() {
+                Route::UpdateProject(r)
+            } else if method == Method::Delete.as_str() {
+                Route::DeleteProject(r)
+            } else {
+                Route::ProjectDetail(r)
+            }
+        }),
         ["projects", p, n, "visibility"] => project(p, n).map(Route::ProjectVisibility),
-        ["projects", p, n, "collab"] => project(p, n).map(Route::CollabJoin),
-        ["projects", p, n, "collab", "ws"] => project(p, n).map(Route::CollabWs),
-        ["projects", p, n, "collab", "assets", hash] => {
-            project(p, n).zip(ContentHash::parse(hash)).map(|(r, h)| {
-                if method == Method::Put.as_str() {
-                    Route::CollabAssetPut(r, h)
-                } else {
-                    Route::CollabAssetGet(r, h)
-                }
-            })
-        }
-        ["projects", p, n, "revisions"] => match project(p, n) {
-            Some(r) if method == Method::Post.as_str() => Some(Route::UploadRevision(r)),
-            Some(r) => Some(Route::Revisions(r, page(query)?)),
+        ["projects", p, n, "bom"] => match project(p, n) {
+            Some(r) => Some(Route::ProjectBom(r, project_bom_query(query)?)),
             None => None,
         },
-        ["projects", p, n, "revisions", hash] => project(p, n)
+        ["projects", p, n, "members"] => project(p, n).map(|r| {
+            if method == Method::Post.as_str() {
+                Route::InviteProjectMember(r)
+            } else {
+                Route::ProjectMembers(r)
+            }
+        }),
+        ["projects", p, n, "members", id] => project(p, n)
+            .zip(id.parse::<u64>().ok())
+            .map(|(r, id)| Route::RemoveProjectMember(r, id)),
+
+        // Contained boards routes (`/v1/projects/{pub}/{proj}/boards/...`, 1.12).
+        ["projects", p, n, "boards"] => project(p, n).map(Route::ListBoards),
+        ["projects", p, n, "boards", b] => project(p, n).zip(BoardSlug::parse(b)).map(|(r, b)| {
+            if method == Method::Delete.as_str() {
+                Route::DeleteBoard(r, b)
+            } else {
+                Route::UpsertBoard(r, b)
+            }
+        }),
+        ["projects", p, n, "boards", b, "revisions"] => {
+            match project(p, n).zip(BoardSlug::parse(b)) {
+                Some((r, b)) if method == Method::Post.as_str() => {
+                    Some(Route::UploadBoardRevision(r, b))
+                }
+                Some((r, b)) => Some(Route::BoardRevisions(r, b, page(query)?)),
+                None => None,
+            }
+        }
+        ["projects", p, n, "boards", b, "files", hash] => project(p, n)
+            .zip(BoardSlug::parse(b))
             .zip(ContentHash::parse(hash))
-            .map(|(r, h)| Route::ProjectFile(r, h)),
-        ["projects", p, n, "revisions", hash, "reviews"] => {
-            project(p, n).zip(ContentHash::parse(hash)).map(|(r, h)| {
+            .map(|((r, b), h)| Route::BoardFile(r, b, h)),
+        ["projects", p, n, "boards", b, "diff"] => match project(p, n).zip(BoardSlug::parse(b)) {
+            Some((r, b)) => Some(Route::BoardDiff(r, b, board_diff_query(query)?)),
+            None => None,
+        },
+        ["projects", p, n, "boards", b, "milestones"] => {
+            project(p, n).zip(BoardSlug::parse(b)).map(|(r, b)| {
                 if method == Method::Post.as_str() {
-                    Route::CreateRevisionReview(r, h)
+                    Route::CreateBoardMilestone(r, b)
                 } else {
-                    Route::RevisionReviews(r, h)
+                    Route::BoardMilestones(r, b)
                 }
             })
         }
+        ["projects", p, n, "boards", b, "collab", "join"] => project(p, n)
+            .zip(BoardSlug::parse(b))
+            .map(|(r, b)| Route::BoardCollabJoin(r, b)),
+        ["projects", p, n, "boards", b, "collab", "ws"] => project(p, n)
+            .zip(BoardSlug::parse(b))
+            .map(|(r, b)| Route::BoardCollabWs(r, b)),
+        ["projects", p, n, "boards", b, "collab", "assets", hash] => project(p, n)
+            .zip(BoardSlug::parse(b))
+            .zip(ContentHash::parse(hash))
+            .map(|((r, b), h)| {
+                if method == Method::Put.as_str() {
+                    Route::BoardCollabAssetPut(r, b, h)
+                } else {
+                    Route::BoardCollabAssetGet(r, b, h)
+                }
+            }),
+
+        // Assemblies & mechanical 3D CAS blobs (1.12).
+        ["projects", p, n, "assemblies"] => project(p, n).map(|r| {
+            if method == Method::Post.as_str() {
+                Route::CreateAssembly(r)
+            } else {
+                Route::ListAssemblies(r)
+            }
+        }),
+        ["projects", p, n, "assemblies", "blobs", hash] => {
+            project(p, n).zip(ContentHash::parse(hash)).map(|(r, h)| {
+                if method == Method::Put.as_str() {
+                    Route::UploadAssemblyBlob(r, h)
+                } else {
+                    Route::AssemblyBlob(r, h)
+                }
+            })
+        }
+        ["projects", p, n, "assemblies", rev] => project(p, n)
+            .zip(AssemblyRev::parse(rev))
+            .map(|(r, rev)| Route::AssemblyDetail(r, rev)),
+
+        // Unified 2D + 3D Review Notes, Discipline Sign-Offs & Research Docs.
         ["projects", p, n, "workspace"] => project(p, n).map(Route::ProjectWorkspace),
         ["projects", p, n, "notes"] => match project(p, n) {
             Some(r) if method == Method::Post.as_str() => Some(Route::CreateProjectNote(r)),
@@ -1038,6 +1210,11 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["projects", p, n, "notes", id, "status"] => project(p, n)
             .zip(id.parse::<u64>().ok())
             .map(|(r, id)| Route::UpdateNoteStatus(r, id)),
+        ["projects", p, n, "reviews"] => match project(p, n) {
+            Some(r) if method == Method::Post.as_str() => Some(Route::CreateProjectReview(r)),
+            Some(r) => Some(Route::ProjectReviews(r, project_reviews_query(query)?)),
+            None => None,
+        },
         ["projects", p, n, "docs"] => project(p, n).map(Route::ProjectDocs),
         ["projects", p, n, "docs", slug] => {
             project(p, n).zip(DocSlug::parse(slug)).map(|(r, s)| {
@@ -1078,54 +1255,27 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
                 Route::ProjectWrappedDeks(r)
             }
         }),
-        ["projects", p, n, "milestones"] => project(p, n).map(|r| {
-            if method == Method::Post.as_str() {
-                Route::CreateProjectMilestone(r)
+
+        // Organizations (zero `Program*` routes).
+        ["orgs", org] => OrgSlug::parse(org).map(|o| {
+            if method == Method::Delete.as_str() {
+                Route::DeleteOrg(o)
             } else {
-                Route::ProjectMilestones(r)
+                Route::OrgDetail(o)
             }
         }),
-        ["orgs", org] => OrgSlug::parse(org).map(Route::OrgDetail),
         ["orgs", org, "members"] => OrgSlug::parse(org).map(Route::InviteOrgMember),
         ["orgs", org, "members", id] => OrgSlug::parse(org)
             .zip(id.parse::<u64>().ok())
             .map(|(o, id)| Route::RemoveOrgMember(o, id)),
-        ["orgs", org, "programs"] => OrgSlug::parse(org).map(Route::CreateProgram),
-        ["orgs", org, "programs", prog] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .map(|(o, pr)| Route::ProgramDetail(o, pr)),
-        ["orgs", org, "programs", prog, "projects"] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .map(|(o, pr)| Route::AddProgramProject(o, pr)),
-        ["orgs", org, "programs", prog, "projects", p, n] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .zip(project(p, n))
-            .map(|((o, pr), r)| Route::RemoveProgramProject(o, pr, r)),
-        ["orgs", org, "programs", prog, "members"] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .map(|(o, pr)| Route::InviteProgramMember(o, pr)),
-        ["orgs", org, "programs", prog, "members", id] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .zip(id.parse::<u64>().ok())
-            .map(|((o, pr), id)| Route::RemoveProgramMember(o, pr, id)),
-        ["orgs", org, "programs", prog, "bom"] => {
-            match OrgSlug::parse(org).zip(ProgramSlug::parse(prog)) {
-                Some((o, pr)) => Some(Route::ProgramBom(o, pr, bom_format_query(query)?)),
-                None => None,
+        ["orgs", org, "policy"] => OrgSlug::parse(org).map(|o| {
+            if method == Method::Put.as_str() {
+                Route::UpdateOrgPolicy(o)
+            } else {
+                Route::OrgPolicy(o)
             }
-        }
-        ["orgs", org, "programs", prog, "docs", slug] => OrgSlug::parse(org)
-            .zip(ProgramSlug::parse(prog))
-            .zip(DocSlug::parse(slug))
-            .map(|((o, pr), s)| {
-                if method == Method::Put.as_str() {
-                    Route::UpsertProgramDoc(o, pr, s)
-                } else if method == Method::Delete.as_str() {
-                    Route::DeleteProgramDoc(o, pr, s)
-                } else {
-                    Route::ProgramDoc(o, pr, s)
-                }
-            }),
+        }),
+
         ["share", p, n] => project(p, n).map(Route::Share),
         ["share", p, n, file] => project(p, n)
             .zip(ShareFile::parse(file))
@@ -1165,13 +1315,87 @@ fn note_status_query(query: &str) -> std::result::Result<Option<NoteStatusFilter
     Ok(out)
 }
 
-/// Optional `?format=json|csv` selector on rolled-up program BOM.
-fn bom_format_query(query: &str) -> std::result::Result<BomFormat, Refused> {
-    let mut out = BomFormat::Json;
+/// Optional `?format=json|csv&assembly_rev=N` query on rolled-up project BOM.
+fn project_bom_query(query: &str) -> std::result::Result<ProjectBomQuery, Refused> {
+    let mut out = ProjectBomQuery::default();
     for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
-        if name == "format" {
-            out = BomFormat::parse(value)
-                .ok_or_else(|| Refused::Invalid("format must be json or csv".into()))?;
+        match name {
+            "format" => {
+                out.format = BomFormat::parse(value)
+                    .ok_or_else(|| Refused::Invalid("format must be json or csv".into()))?;
+            }
+            "assembly_rev" => {
+                let rev = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        Refused::Invalid("assembly_rev must be a positive integer".into())
+                    })?;
+                out.assembly_rev = Some(rev);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Required `?from={sha256}&to={sha256}` query on board 4-way diff.
+fn board_diff_query(query: &str) -> std::result::Result<BoardDiffQuery, Refused> {
+    let mut from = None;
+    let mut to = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match name {
+            "from" => {
+                from = Some(ContentHash::parse(value).ok_or_else(|| {
+                    Refused::Invalid("from must be a 64-character lower-case SHA-256 hex".into())
+                })?);
+            }
+            "to" => {
+                to = Some(ContentHash::parse(value).ok_or_else(|| {
+                    Refused::Invalid("to must be a 64-character lower-case SHA-256 hex".into())
+                })?);
+            }
+            _ => {}
+        }
+    }
+    match (from, to) {
+        (Some(from), Some(to)) => Ok(BoardDiffQuery { from, to }),
+        _ => Err(Refused::Invalid(
+            "board diff requires both from and to revision SHA-256 parameters".into(),
+        )),
+    }
+}
+
+/// Optional `?board=&revision_sha=&assembly_rev=` query on project reviews.
+fn project_reviews_query(query: &str) -> std::result::Result<ProjectReviewsQuery, Refused> {
+    let mut out = ProjectReviewsQuery::default();
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match name {
+            "board" => {
+                out.board =
+                    Some(BoardSlug::parse(value).ok_or_else(|| {
+                        Refused::Invalid("board must be a valid board slug".into())
+                    })?);
+            }
+            "revision_sha" => {
+                out.revision_sha = Some(ContentHash::parse(value).ok_or_else(|| {
+                    Refused::Invalid(
+                        "revision_sha must be a 64-character lower-case SHA-256 hex".into(),
+                    )
+                })?);
+            }
+            "assembly_rev" => {
+                let rev = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        Refused::Invalid("assembly_rev must be a positive integer".into())
+                    })?;
+                out.assembly_rev = Some(rev);
+            }
+            _ => {}
         }
     }
     Ok(out)

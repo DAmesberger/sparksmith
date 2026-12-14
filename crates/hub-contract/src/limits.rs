@@ -207,6 +207,25 @@ pub const MAX_FEEDBACK_REQUEST_BYTES: u64 = 4_500_000;
 /// Bytes of a `POST /v1/feedback/issues` reply body (16 KiB).
 pub const MAX_FEEDBACK_REPLY_BYTES: u64 = 16 * 1024;
 
+// Holistic projects, boards, assemblies & mechanical 3D assets (contract 1.12).
+
+/// Maximum boards contained inside a single holistic project.
+pub const MAX_BOARDS_PER_PROJECT: usize = 128;
+/// Characters of a board role label (e.g. `"Main Controller"`).
+pub const MAX_BOARD_ROLE: usize = 128;
+/// Bytes of a Studio PBR `assembly.glb` blob uploaded via CAS (32 MiB).
+pub const MAX_ASSEMBLY_GLB_BYTES: u64 = 32 * 1024 * 1024;
+/// Bytes of a single mechanical 3D asset blob (`.solidcraft`/`.step`/`.glb`, 16 MiB).
+pub const MAX_MECHANICAL_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum CAS blob size on `/assemblies/blobs/{sha256}` (32 MiB).
+pub const MAX_ASSEMBLY_BLOB_BYTES: u64 = MAX_ASSEMBLY_GLB_BYTES;
+/// Bytes of a `POST /v1/projects/{pub}/{proj}/assemblies` request or reply (16 MiB).
+pub const MAX_ASSEMBLY_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum child pins (`pcb` + `mechanical`) in one assembly snapshot.
+pub const MAX_ASSEMBLY_PINS: usize = 512;
+/// Characters of a 3D review pin glTF `node_key` (`pcb__<id>`, `mech__<id>`, `ic__<id>`).
+pub const MAX_NOTE_NODE_KEY: usize = 128;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

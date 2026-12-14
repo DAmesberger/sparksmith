@@ -1,15 +1,16 @@
-//! Phase B — Board Review Workspace (contract 1.8): workspace summary,
-//! spatial and general review notes, threaded replies, formal discipline
-//! revision sign-offs, and Markdown research docs with CAS attachments.
-use crate::ids::ContentHash;
-use crate::limits::MAX_NAME;
+//! Unified 2D + 3D Project Review Workspace (contract 1.12): workspace
+//! summary, spatial 2D board pins & 3D assembly pins, threaded replies,
+//! formal discipline sign-offs, and Markdown research docs with CAS attachments.
+use crate::ids::{BoardSlug, ContentHash};
+use crate::limits::{MAX_NAME, MAX_NOTE_NODE_KEY, MAX_REASON};
 use crate::project::{OwnerRevision, ProjectRef};
 use crate::publish::{Spdx, Visibility, is_slug};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// A validated slug for a project or program research document (1–64 lowercase
-/// ASCII letters and digits in words joined by single `-`).
+/// A validated slug for a project research document (1–64 lowercase ASCII
+/// letters and digits in words joined by single `-`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct DocSlug(String);
@@ -45,7 +46,7 @@ impl TryFrom<String> for DocSlug {
     }
 }
 
-/// Workspace and organization role hierarchy (1.8).
+/// Workspace and organization role hierarchy.
 ///
 /// Hierarchy: `Viewer < Reviewer (free) < Editor (paid seat) < Admin < Owner`.
 #[derive(
@@ -84,13 +85,13 @@ impl WorkspaceRole {
     }
 
     /// Whether this role may create review notes, replies, status updates, and
-    /// formal revision sign-offs (`Reviewer+`).
+    /// formal discipline sign-offs (`Reviewer+`).
     pub fn can_review(self) -> bool {
         self >= Self::Reviewer
     }
 
     /// Whether this role may edit research docs, upload CAS attachments, or
-    /// modify project/program contents (`Editor+`).
+    /// modify project contents (`Editor+`).
     pub fn can_edit(self) -> bool {
         self >= Self::Editor
     }
@@ -108,7 +109,7 @@ impl WorkspaceRole {
     }
 }
 
-/// Review decision counts on a project's latest revision (1.8).
+/// Review decision counts on a project's latest revision or assembly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceReviewCounts {
     #[serde(default)]
@@ -117,7 +118,7 @@ pub struct WorkspaceReviewCounts {
     pub changes_requested: u64,
 }
 
-/// `GET /v1/projects/{publisher}/{project}/workspace` (1.8).
+/// `GET /v1/projects/{publisher}/{project}/workspace`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
     pub project: ProjectRef,
@@ -139,7 +140,7 @@ pub struct WorkspaceSummary {
     pub latest_reviews: WorkspaceReviewCounts,
 }
 
-/// Which workspace view a spatial or general board review note targets (1.8).
+/// Which workspace view a spatial or general project review note targets (1.12).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NoteView {
     #[default]
@@ -151,6 +152,8 @@ pub enum NoteView {
     Layout,
     #[serde(rename = "3d")]
     ThreeD,
+    #[serde(rename = "assembly")]
+    Assembly,
     #[serde(rename = "bom")]
     Bom,
 }
@@ -162,6 +165,7 @@ impl NoteView {
             Self::Schematic => "schematic",
             Self::Layout => "layout",
             Self::ThreeD => "3d",
+            Self::Assembly => "assembly",
             Self::Bom => "bom",
         }
     }
@@ -172,13 +176,14 @@ impl NoteView {
             "schematic" => Some(Self::Schematic),
             "layout" => Some(Self::Layout),
             "3d" => Some(Self::ThreeD),
+            "assembly" => Some(Self::Assembly),
             "bom" => Some(Self::Bom),
             _ => None,
         }
     }
 }
 
-/// Lifecycle status of a board review note (1.8).
+/// Lifecycle status of a project review note.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteStatus {
@@ -205,7 +210,7 @@ impl NoteStatus {
 }
 
 /// Optional `?status=open|resolved|all` filter on
-/// `GET /v1/projects/{publisher}/{project}/notes` (1.8).
+/// `GET /v1/projects/{publisher}/{project}/notes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteStatusFilter {
@@ -234,7 +239,7 @@ impl NoteStatusFilter {
     }
 }
 
-/// One threaded reply attached to a [`ProjectNote`] (1.8).
+/// One threaded reply attached to a [`ProjectNote`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteReply {
     pub id: u64,
@@ -243,24 +248,39 @@ pub struct NoteReply {
     pub created_at: u64,
 }
 
-/// One spatial or general board review note (1.8).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One unified 2D board or 3D assembly review note (1.12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectNote {
     pub id: u64,
+    /// Target board slug inside the project for 2D/single-board pins (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_sha: Option<ContentHash>,
+    /// Target assembly revision sequence for 3D assembly pins (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_rev: Option<u64>,
     #[serde(default)]
     pub view: NoteView,
-    /// Optional X coordinate in integer nanometres.
+    /// Optional 2D X coordinate in integer nanometres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_nm: Option<i64>,
-    /// Optional Y coordinate in integer nanometres.
+    /// Optional 2D Y coordinate in integer nanometres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refdes: Option<String>,
+    /// Target glTF 2.0 node key (`pcb__<id>`, `mech__<id>`, `ic__<id>`) for 3D pins (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    /// Member-local 3D pin coordinates in millimetres (glTF metres × 1000.0) (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pos_mm: Option<[f64; 3]>,
+    /// Member-local 3D surface normal direction at the pin anchor (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_dir: Option<[f32; 3]>,
     #[serde(default)]
     pub status: NoteStatus,
     pub author_email: String,
@@ -274,11 +294,15 @@ pub struct ProjectNote {
     pub replies: Vec<NoteReply>,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes` request (1.8).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `POST /v1/projects/{publisher}/{project}/notes` request (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CreateNoteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_sha: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_rev: Option<u64>,
     #[serde(default)]
     pub view: NoteView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,48 +313,93 @@ pub struct CreateNoteRequest {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refdes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pos_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_dir: Option<[f32; 3]>,
     pub body: String,
 }
 
-/// `GET /v1/projects/{publisher}/{project}/notes` reply (1.8).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl CreateNoteRequest {
+    /// Validate note body, optional 3D node key length, and finite coordinates.
+    pub fn check(&self) -> Result<()> {
+        if self.body.trim().is_empty() {
+            return Err(Error::Invalid("note body must not be empty".into()));
+        }
+        if self.body.chars().count() > MAX_REASON {
+            return Err(Error::TooLarge(format!(
+                "note body exceeds {MAX_REASON} characters"
+            )));
+        }
+        if let Some(key) = &self.node_key {
+            if key.trim().is_empty() {
+                return Err(Error::Invalid("note node_key must not be empty".into()));
+            }
+            if key.chars().count() > MAX_NOTE_NODE_KEY {
+                return Err(Error::TooLarge(format!(
+                    "note node_key exceeds {MAX_NOTE_NODE_KEY} characters"
+                )));
+            }
+        }
+        if let Some(pos) = self.local_pos_mm
+            && !pos.iter().all(|v| v.is_finite())
+        {
+            return Err(Error::Invalid(
+                "note local_pos_mm coordinates must be finite".into(),
+            ));
+        }
+        if let Some(dir) = self.normal_dir
+            && !dir.iter().all(|v| v.is_finite())
+        {
+            return Err(Error::Invalid(
+                "note normal_dir components must be finite".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `GET /v1/projects/{publisher}/{project}/notes` reply.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectNotesReply {
     #[serde(default)]
     pub notes: Vec<ProjectNote>,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes` reply (1.8).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `POST /v1/projects/{publisher}/{project}/notes` reply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectNoteReply {
     pub note: ProjectNote,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies` request (1.8).
+/// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies` request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateNoteReplyRequest {
     pub body: String,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies` reply (1.8).
+/// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies` reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteReplyEnvelope {
     pub reply: NoteReply,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes/{id}/status` request (1.8).
+/// `POST /v1/projects/{publisher}/{project}/notes/{id}/status` request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateNoteStatusRequest {
     pub status: NoteStatus,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/notes/{id}/status` reply (1.8).
+/// `POST /v1/projects/{publisher}/{project}/notes/{id}/status` reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteStatusReply {
     pub id: u64,
     pub status: NoteStatus,
 }
 
-/// Engineering discipline for a formal revision sign-off (1.8).
+/// Engineering discipline for a formal project/board/assembly sign-off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDiscipline {
@@ -376,7 +445,7 @@ impl ReviewDiscipline {
     }
 }
 
-/// Decision of a formal revision sign-off (1.8).
+/// Decision of a formal discipline sign-off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDecision {
@@ -404,20 +473,40 @@ impl ReviewDecision {
     }
 }
 
-/// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews` request (1.8).
+/// Optional query filters for `GET /v1/projects/{pub}/{proj}/reviews` (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProjectReviewsQuery {
+    pub board: Option<BoardSlug>,
+    pub revision_sha: Option<ContentHash>,
+    pub assembly_rev: Option<u64>,
+}
+
+/// `POST /v1/projects/{publisher}/{project}/reviews` request (1.12):
+/// targets either `board + revision_sha` OR `assembly_rev`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateReviewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_sha: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_rev: Option<u64>,
     pub discipline: ReviewDiscipline,
     pub decision: ReviewDecision,
     #[serde(default)]
     pub summary: String,
 }
 
-/// One formal revision sign-off record (1.8).
+/// One formal discipline sign-off record targeting a board revision or an assembly snapshot (1.12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevisionReview {
+pub struct ProjectReview {
     pub id: u64,
-    pub revision_sha: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_sha: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_rev: Option<u64>,
     pub reviewer_email: String,
     pub discipline: ReviewDiscipline,
     pub decision: ReviewDecision,
@@ -426,24 +515,24 @@ pub struct RevisionReview {
     pub created_at: u64,
 }
 
-/// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews` reply (1.8).
+/// `GET /v1/projects/{publisher}/{project}/reviews` reply (1.12).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevisionReviewsReply {
+pub struct ProjectReviewsReply {
     #[serde(default)]
-    pub reviews: Vec<RevisionReview>,
+    pub reviews: Vec<ProjectReview>,
     #[serde(default)]
     pub approved: u64,
     #[serde(default)]
     pub changes_requested: u64,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews` reply (1.8).
+/// `POST /v1/projects/{publisher}/{project}/reviews` reply (1.12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevisionReviewReply {
-    pub review: RevisionReview,
+pub struct ProjectReviewReply {
+    pub review: ProjectReview,
 }
 
-/// Content-addressed binary attachment on a research document (1.8).
+/// Content-addressed binary attachment on a research document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocAsset {
     pub id: u64,
@@ -454,7 +543,7 @@ pub struct DocAsset {
     pub created_at: u64,
 }
 
-/// Summary row for a Markdown research document (1.8).
+/// Summary row for a Markdown research document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDocSummary {
     pub id: u64,
@@ -467,7 +556,7 @@ pub struct ResearchDocSummary {
     pub asset_count: u64,
 }
 
-/// Full Markdown research document with its CAS attachments (1.8).
+/// Full Markdown research document with its CAS attachments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDoc {
     pub id: u64,
@@ -482,27 +571,27 @@ pub struct ResearchDoc {
     pub assets: Vec<DocAsset>,
 }
 
-/// `GET /v1/projects/{publisher}/{project}/docs` reply (1.8).
+/// `GET /v1/projects/{publisher}/{project}/docs` reply.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDocsReply {
     #[serde(default)]
     pub docs: Vec<ResearchDocSummary>,
 }
 
-/// `GET` / `PUT` single research document reply (1.8).
+/// `GET` / `PUT` single research document reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDocReply {
     pub doc: ResearchDoc,
 }
 
-/// `PUT` research document request (1.8).
+/// `PUT` research document request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertDocRequest {
     pub title: String,
     pub body_md: String,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets` reply (1.8).
+/// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets` reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocAssetReply {
     pub asset: DocAsset,

@@ -15,11 +15,12 @@
 //! | [`documents`] | index, shard, search reply, bundle reply |
 //! | [`account`] | device sign-in, account, token, role, plan (data) and its limits |
 //! | [`ai`] | AI credit, search with AI, natural-language search, and AI privacy preferences |
-//! | [`collab`] | cooperative editing rooms, operations, presence and CAS assets |
-//! | [`review`] | Phase B board review workspaces, spatial notes, sign-offs, research docs & CAS assets |
-//! | [`org`] | Phase C organizations, multi-PCB programs, members and rolled-up BOM |
+//! | [`assembly`] | holistic 3D assemblies, mechanical 3D assets, and glTF 2.0 node conventions (contract 1.12) |
+//! | [`collab`] | per-board cooperative editing rooms, operations, presence and CAS assets |
+//! | [`review`] | unified 2D + 3D spatial review notes, discipline sign-offs, research docs & CAS assets |
+//! | [`org`] | organizations, members, org security policy, and org projects |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
-//! | [`project`] | project revisions, ECO metadata, signed milestones, previews, BOM, share page |
+//! | [`project`] | holistic projects, boards, revisions, ECO metadata, signed milestones, rolled-up BOM, share page |
 //! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys |
 //! | [`feedback`] | unified in-app feedback & bug reporting (`POST /v1/feedback/issues`, contract 1.11) |
 //! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
@@ -32,6 +33,7 @@
 #![forbid(unsafe_code)]
 pub mod account;
 pub mod ai;
+pub mod assembly;
 pub mod collab;
 pub mod documents;
 pub mod e2ee;

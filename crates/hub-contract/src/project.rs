@@ -1,19 +1,24 @@
-//! Projects online: revisions of a saved `.sparksmith` file, the previews
-//! the app makes when it syncs, the typed BOM and the share page's data
-//! (`docs/parts-contract.md`, "Projects").
+//! Holistic hardware projects online (contract 1.12): a single `Project`
+//! container owning boards (PCBs), 3D assemblies, mechanical assets, revisions,
+//! ECO metadata, signed milestones, rolled-up BOM, and share pages.
 //!
 //! A revision is named by the SHA-256 of the file's bytes and names its
-//! parent; the server refuses one whose parent is not the project's latest
+//! parent; the server refuses one whose parent is not the board's latest
 //! ([`crate::status::codes::PROJECT_DIVERGED`]), so nothing is overwritten.
+use crate::ai::AiPrivacyMode;
+use crate::assembly::{AssemblySummary, BoardSubstrateKind};
 use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy};
 use crate::hash::base64_decode;
-use crate::ids::ContentHash;
+use crate::ids::{BoardSlug, ContentHash};
 use crate::limits::{
-    MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_LABEL,
-    MAX_LIST_ROWS, MAX_MACHINE, MAX_MILESTONE_SIGNOFFS, MAX_NAME, MAX_PREVIEW_MODEL_BYTES,
-    MAX_PROJECT_BYTES, MAX_REASON, MAX_RENDER_BYTES, MAX_TITLE,
+    MAX_BOARD_ROLE, MAX_BOARDS_PER_PROJECT, MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES,
+    MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_LABEL, MAX_LIST_ROWS, MAX_MACHINE, MAX_MILESTONE_SIGNOFFS,
+    MAX_NAME, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_REASON, MAX_RENDER_BYTES,
+    MAX_SUMMARY, MAX_TITLE,
 };
+use crate::org::{MemberRow, OrgSlug};
 use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visibility};
+use crate::review::{ResearchDocSummary, WorkspaceReviewCounts, WorkspaceRole};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +33,317 @@ pub struct ProjectRef {
     pub project: EntryName,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/revisions`: one saved file and
+fn default_qty_one() -> u32 {
+    1
+}
+
+/// Summary of one PCB board contained inside a holistic [`ProjectDetail`] (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSummary {
+    pub board: BoardSlug,
+    pub title: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub substrate: BoardSubstrateKind,
+    #[serde(default = "default_qty_one")]
+    pub quantity_per_unit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_sha256: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_uploaded_at: Option<u64>,
+    #[serde(default)]
+    pub revisions: u64,
+    #[serde(default)]
+    pub open_notes: u64,
+    #[serde(default)]
+    pub approved_reviews: u64,
+}
+
+/// `GET /v1/projects/{pub}/{proj}/boards` reply (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardListReply {
+    #[serde(default)]
+    pub boards: Vec<BoardSummary>,
+}
+
+impl BoardListReply {
+    pub fn check(&self) -> Result<()> {
+        if self.boards.len() > MAX_BOARDS_PER_PROJECT {
+            return Err(Error::TooLarge(format!(
+                "a project holds at most {MAX_BOARDS_PER_PROJECT} boards"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `PUT /v1/projects/{pub}/{proj}/boards/{board}` request (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertBoardRequest {
+    pub title: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub substrate: BoardSubstrateKind,
+    #[serde(default = "default_qty_one")]
+    pub quantity_per_unit: u32,
+}
+
+impl UpsertBoardRequest {
+    pub fn check(&self) -> Result<()> {
+        if self.title.trim().is_empty() {
+            return Err(Error::Invalid("board title must not be empty".into()));
+        }
+        if self.title.chars().count() > MAX_TITLE {
+            return Err(Error::TooLarge(format!(
+                "board title exceeds {MAX_TITLE} characters"
+            )));
+        }
+        if self.role.chars().count() > MAX_BOARD_ROLE {
+            return Err(Error::TooLarge(format!(
+                "board role exceeds {MAX_BOARD_ROLE} characters"
+            )));
+        }
+        if self.quantity_per_unit == 0 {
+            return Err(Error::Invalid(
+                "board quantity_per_unit must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `PUT /v1/projects/{pub}/{proj}/boards/{board}` reply (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardReply {
+    pub board: BoardSummary,
+}
+
+/// Compact summary of a holistic project returned in org listings (`OrgDetailReply.projects`) (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub project: ProjectRef,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub visibility: Visibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<OrgSlug>,
+    #[serde(default)]
+    pub board_count: u64,
+    #[serde(default)]
+    pub doc_count: u64,
+    #[serde(default)]
+    pub member_count: u64,
+    #[serde(default)]
+    pub open_notes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_assembly: Option<AssemblySummary>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// `POST /v1/projects` request: create a holistic hardware project (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub publisher: PublisherSlug,
+    pub project: EntryName,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub visibility: Visibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<OrgSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+}
+
+impl CreateProjectRequest {
+    pub fn check(&self) -> Result<()> {
+        if self.title.trim().is_empty() {
+            return Err(Error::Invalid("project title must not be empty".into()));
+        }
+        if self.title.chars().count() > MAX_TITLE {
+            return Err(Error::TooLarge(format!(
+                "project title exceeds {MAX_TITLE} characters"
+            )));
+        }
+        if self.description.chars().count() > MAX_SUMMARY {
+            return Err(Error::TooLarge(format!(
+                "project description exceeds {MAX_SUMMARY} characters"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `PATCH /v1/projects/{pub}/{proj}` request: update project metadata (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProjectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<OrgSlug>,
+}
+
+impl UpdateProjectRequest {
+    pub fn check(&self) -> Result<()> {
+        if let Some(title) = &self.title {
+            if title.trim().is_empty() {
+                return Err(Error::Invalid("project title must not be empty".into()));
+            }
+            if title.chars().count() > MAX_TITLE {
+                return Err(Error::TooLarge(format!(
+                    "project title exceeds {MAX_TITLE} characters"
+                )));
+            }
+        }
+        if let Some(description) = &self.description
+            && description.chars().count() > MAX_SUMMARY
+        {
+            return Err(Error::TooLarge(format!(
+                "project description exceeds {MAX_SUMMARY} characters"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `GET /v1/projects/{pub}/{proj}` reply: full holistic project detail (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDetail {
+    pub project: ProjectRef,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub visibility: Visibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<OrgSlug>,
+    pub role: WorkspaceRole,
+    #[serde(default)]
+    pub boards: Vec<BoardSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_assembly: Option<AssemblySummary>,
+    #[serde(default)]
+    pub members: Vec<MemberRow>,
+    #[serde(default)]
+    pub docs: Vec<ResearchDocSummary>,
+    #[serde(default)]
+    pub e2ee_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_mode: Option<AiPrivacyMode>,
+    #[serde(default)]
+    pub open_notes: u64,
+    #[serde(default)]
+    pub review_counts: WorkspaceReviewCounts,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// `GET /v1/projects/{pub}/{proj}/members` reply (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMembersReply {
+    #[serde(default)]
+    pub members: Vec<MemberRow>,
+}
+
+/// Query parameters for `GET /v1/projects/{pub}/{proj}/boards/{board}/diff?from=&to=` (1.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BoardDiffQuery {
+    pub from: ContentHash,
+    pub to: ContentHash,
+}
+
+/// Format query parameter for `GET /v1/projects/{pub}/{proj}/bom` (1.12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BomFormat {
+    #[default]
+    Json,
+    Csv,
+}
+
+impl BomFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "json" => Some(Self::Json),
+            "csv" => Some(Self::Csv),
+            _ => None,
+        }
+    }
+}
+
+/// Query parameters for `GET /v1/projects/{pub}/{proj}/bom?format=json|csv&assembly_rev=` (1.12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProjectBomQuery {
+    pub format: BomFormat,
+    pub assembly_rev: Option<u64>,
+}
+
+/// Per-board usage breakdown for one [`RolledUpBomLine`] (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolledUpBomBoard {
+    /// Board slug inside this project (e.g. `"main"`, `"esc"`).
+    pub board: BoardSlug,
+    #[serde(default)]
+    pub board_role: String,
+    #[serde(default)]
+    pub quantity_per_unit: u32,
+    #[serde(default)]
+    pub board_quantity: u32,
+    #[serde(default)]
+    pub designators: Vec<String>,
+}
+
+/// One aggregated component line across all boards and assets in a project (1.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolledUpBomLine {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    pub fitted: bool,
+    pub total_quantity: u32,
+    #[serde(default)]
+    pub boards: Vec<RolledUpBomBoard>,
+}
+
+/// `GET /v1/projects/{pub}/{proj}/bom` JSON reply (1.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolledUpBom {
+    /// `"publisher/project"` identifier of the project.
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_rev: Option<u64>,
+    #[serde(default)]
+    pub boards_included: u64,
+    #[serde(default)]
+    pub unique_lines: u64,
+    #[serde(default)]
+    pub total_fitted_parts: u64,
+    #[serde(default)]
+    pub lines: Vec<RolledUpBomLine>,
+}
+
+/// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions`: one saved file and
 /// its previews. The project takes the visibility, licence and download
 /// choice of its latest upload. The same bytes as the latest revision add
 /// none and only change those settings.
@@ -216,7 +531,7 @@ impl MilestoneTag {
     }
 }
 
-/// `GET /v1/projects/{publisher}/{project}/milestones` reply (1.9).
+/// `GET /v1/projects/{publisher}/{project}/boards/{board}/milestones` reply (1.12).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MilestoneList {
     #[serde(default)]
@@ -339,7 +654,7 @@ pub struct OwnerRevision {
     pub machine: Text<MAX_MACHINE>,
 }
 
-/// `GET /v1/projects/{publisher}/{project}/revisions` (the owner's): one
+/// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions` (the owner's): one
 /// page, newest first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevisionList {
@@ -355,6 +670,9 @@ pub struct ProjectRow {
     pub latest: OwnerRevision,
     /// Revisions in its history.
     pub revisions: usize,
+    /// Optional owning organization slug (1.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<OrgSlug>,
     /// Optional project E2EE policy summary (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<ProjectE2eePolicy>,

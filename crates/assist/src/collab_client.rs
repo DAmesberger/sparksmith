@@ -1,8 +1,8 @@
-//! Paid-tier cooperative editing network client (`parts-contract 1.7`):
-//! - Room join via [`Route::CollabJoin`]
-//! - Live RFC 6455 WebSocket stream via [`Route::CollabWs`] (`ws://` / `wss://`)
+//! Paid-tier per-board cooperative editing network client (`hub-contract 1.12`):
+//! - Room join via [`Route::BoardCollabJoin`]
+//! - Live RFC 6455 WebSocket stream via [`Route::BoardCollabWs`] (`ws://` / `wss://`)
 //! - Out-of-band CAS binary asset pre-upload & verified fetch via
-//!   [`Route::CollabAssetPut`] and [`Route::CollabAssetGet`]
+//!   [`Route::BoardCollabAssetPut`] and [`Route::BoardCollabAssetGet`]
 //! - Reconnect catch-up from `last_server_seq`, automatic disjoint ID-lease
 //!   renewal, and graceful non-blocking Team-tier entitlement handling
 //!   (`collab.plan`).
@@ -23,7 +23,7 @@ use sparksmith_core::{Engine, Operation, Outcome};
 pub use sparksmith_hub_contract::account::Token as CollabToken;
 pub use sparksmith_hub_contract::collab::{CollabAssetReceipt, CollabJoinReply, CollabJoinRequest};
 use sparksmith_hub_contract::hash::bytes_hash;
-use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::route::Route;
@@ -103,7 +103,7 @@ impl CollabError {
     }
 }
 
-/// JSON message frames exchanged over `Route::CollabWs`.
+/// JSON message frames exchanged over `Route::BoardCollabWs`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -172,7 +172,7 @@ impl CollabHttpClient {
         self.endpoint.base()
     }
 
-    /// `POST /v1/projects/{publisher}/{project}/collab` (`Route::CollabJoin`).
+    /// `POST /v1/projects/{publisher}/{project}/boards/main/collab/join` (`Route::BoardCollabJoin`).
     pub fn join_room(
         &self,
         project: &ProjectRef,
@@ -182,7 +182,7 @@ impl CollabHttpClient {
             .map_err(|e| CollabError::Config(format!("could not encode room join request: {e}")))?;
         let raw = self.request(
             "POST",
-            &Route::CollabJoin(project.clone()).path(),
+            &Route::BoardCollabJoin(project.clone(), BoardSlug::main()).path(),
             Some((&body, "application/json")),
             MAX_COLLAB_JSON_BYTES,
         )?;
@@ -190,7 +190,7 @@ impl CollabHttpClient {
             .map_err(|e| CollabError::Offline(format!("invalid room join reply JSON: {e}")))
     }
 
-    /// `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}` (`Route::CollabAssetPut`).
+    /// `PUT /v1/projects/{publisher}/{project}/boards/main/collab/assets/{sha256}` (`Route::BoardCollabAssetPut`).
     pub fn upload_asset(
         &self,
         project: &ProjectRef,
@@ -207,7 +207,7 @@ impl CollabHttpClient {
         let sha256 = bytes_hash(bytes);
         let raw = self.request(
             "PUT",
-            &Route::CollabAssetPut(project.clone(), sha256).path(),
+            &Route::BoardCollabAssetPut(project.clone(), BoardSlug::main(), sha256).path(),
             Some((bytes, "application/octet-stream")),
             MAX_COLLAB_JSON_BYTES,
         )?;
@@ -222,7 +222,7 @@ impl CollabHttpClient {
         Ok(receipt)
     }
 
-    /// `GET /v1/projects/{publisher}/{project}/collab/assets/{sha256}` (`Route::CollabAssetGet`).
+    /// `GET /v1/projects/{publisher}/{project}/boards/main/collab/assets/{sha256}` (`Route::BoardCollabAssetGet`).
     pub fn download_asset(
         &self,
         project: &ProjectRef,
@@ -230,7 +230,7 @@ impl CollabHttpClient {
     ) -> Result<Vec<u8>, CollabError> {
         let bytes = self.request(
             "GET",
-            &Route::CollabAssetGet(project.clone(), sha256).path(),
+            &Route::BoardCollabAssetGet(project.clone(), BoardSlug::main(), sha256).path(),
             None,
             MAX_COLLAB_ASSET_BYTES + 1024,
         )?;
@@ -260,7 +260,7 @@ impl CollabHttpClient {
                 "unsupported endpoint scheme for WebSocket: {base}"
             )));
         };
-        let path = Route::CollabWs(project.clone()).path();
+        let path = Route::BoardCollabWs(project.clone(), BoardSlug::main()).path();
         Ok(format!(
             "{ws_base}{path}?room_id={room_id}&session_id={session_id}&after_seq={after_seq}"
         ))
@@ -434,8 +434,8 @@ pub struct CollabRoomClient {
 }
 
 impl CollabRoomClient {
-    /// Join a cooperative editing room via `Route::CollabJoin` and open its
-    /// WebSocket stream via `Route::CollabWs`.
+    /// Join a cooperative editing room via `Route::BoardCollabJoin` and open its
+    /// WebSocket stream via `Route::BoardCollabWs`.
     pub fn connect(
         http: CollabHttpClient,
         project: ProjectRef,
@@ -499,7 +499,7 @@ impl CollabRoomClient {
     }
 
     /// Pre-upload one or more binary blobs to the room's CAS store
-    /// (`Route::CollabAssetPut`) before submitting an op that references them.
+    /// (`Route::BoardCollabAssetPut`) before submitting an op that references them.
     pub fn pre_upload_assets(&self, blobs: &[&[u8]]) -> Result<Vec<ContentHash>, CollabError> {
         if !self.session.role().can_edit() {
             return Err(CollabError::ReadOnly {
@@ -515,7 +515,7 @@ impl CollabRoomClient {
     }
 
     /// Download and SHA-256 verify a content-addressed binary asset
-    /// (`Route::CollabAssetGet`).
+    /// (`Route::BoardCollabAssetGet`).
     pub fn download_asset(&self, sha256: ContentHash) -> Result<Vec<u8>, CollabError> {
         self.http.download_asset(&self.project, sha256)
     }
@@ -934,8 +934,8 @@ mod tests {
         }
         leftover.truncate(content_len);
 
-        // POST /v1/projects/{pub}/{proj}/collab
-        if method == "POST" && path.ends_with("/collab") {
+        // POST /v1/projects/{pub}/{proj}/boards/{board}/collab/join
+        if method == "POST" && path.ends_with("/collab/join") {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.plan_denied {
                 let body = ErrorBody::new(
@@ -967,6 +967,7 @@ mod tests {
             let reply = CollabJoinReply {
                 room_id: guard.room_id.clone(),
                 project: guard.project.clone(),
+                board: Some(BoardSlug::main()),
                 role,
                 base_revision: guard.base_revision,
                 seq: guard.next_seq,

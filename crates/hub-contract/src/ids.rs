@@ -1,5 +1,7 @@
 //! The identities of a library, a lineage and a revision, and the content
 //! hash. The core uses these types as its own.
+use crate::limits::MAX_NAME;
+use crate::publish::is_slug;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -157,5 +159,61 @@ impl TryFrom<String> for ContentHash {
     type Error = String;
     fn try_from(text: String) -> std::result::Result<Self, String> {
         Self::parse(&text).ok_or_else(|| "a content hash must be 64 lower-case hex digits".into())
+    }
+}
+
+/// Default board slug created implicitly for single-board projects (1.12).
+pub const DEFAULT_BOARD_SLUG: &str = "main";
+
+/// A validated board slug inside a holistic [`crate::project::ProjectRef`]
+/// (`1..=64` lower-case ASCII letters and digits in words joined by single `-`,
+/// defaulting to `"main"`, contract 1.12).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+#[cfg_attr(feature = "schema", schemars(with = "String"))]
+pub struct BoardSlug(String);
+
+impl BoardSlug {
+    pub fn parse(text: &str) -> Option<Self> {
+        is_slug(text, MAX_NAME).then(|| Self(text.to_owned()))
+    }
+
+    /// The default `"main"` board slug used for single-PCB project sync.
+    pub fn main() -> Self {
+        Self(DEFAULT_BOARD_SLUG.to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for BoardSlug {
+    fn default() -> Self {
+        Self::main()
+    }
+}
+
+impl fmt::Display for BoardSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<BoardSlug> for String {
+    fn from(value: BoardSlug) -> String {
+        value.0
+    }
+}
+
+impl TryFrom<String> for BoardSlug {
+    type Error = String;
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        Self::parse(&text).ok_or_else(|| {
+            format!(
+                "a board slug is 1–{MAX_NAME} lower-case letters and digits, words joined by single '-'"
+            )
+        })
     }
 }

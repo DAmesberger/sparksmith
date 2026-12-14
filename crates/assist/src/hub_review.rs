@@ -10,7 +10,7 @@ use crate::http::{Agents, Next, Silence};
 use crate::model::Endpoint;
 use crate::model::keys::Secret;
 use serde::de::DeserializeOwned;
-use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::{MAX_DOC_ASSET_BYTES, MAX_RESEARCH_DOC_BYTES};
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::route::{Method, Route};
@@ -31,9 +31,9 @@ pub use sparksmith_hub_contract::publish::{EntryId, EntryRef, Page};
 pub use sparksmith_hub_contract::review::{
     CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DocAsset, DocAssetReply,
     DocSlug, NoteReply, NoteReplyEnvelope, NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView,
-    ProjectNote, ProjectNoteReply, ProjectNotesReply, ResearchDoc, ResearchDocReply,
-    ResearchDocSummary, ResearchDocsReply, ReviewDecision, ReviewDiscipline, RevisionReview,
-    RevisionReviewReply, RevisionReviewsReply, UpdateNoteStatusRequest, UpsertDocRequest,
+    ProjectNote, ProjectNoteReply, ProjectNotesReply, ProjectReview, ProjectReviewReply,
+    ProjectReviewsQuery, ProjectReviewsReply, ResearchDoc, ResearchDocReply, ResearchDocSummary,
+    ResearchDocsReply, ReviewDecision, ReviewDiscipline, UpdateNoteStatusRequest, UpsertDocRequest,
     WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary,
 };
 
@@ -129,16 +129,6 @@ impl HubTransport {
         let raw = self.request(route, body.map(|b| (b, "application/json")), &[])?;
         sparksmith_hub_contract::decode_reply(route, &raw)
             .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))
-    }
-
-    pub(crate) fn raw_get_json<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        max_reply: u64,
-    ) -> Result<T, HubError> {
-        let raw = self.request_raw(Method::Get, path, None, &[], max_reply)?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| HubError::Http(format!("invalid reply for {path}: {e}")))
     }
 
     pub(crate) fn request(
@@ -284,6 +274,22 @@ fn send_once(
             let (bytes, ct) = body.unwrap_or((&[], "application/json"));
             let mut req = agent
                 .put(url)
+                .config()
+                .timeout_per_read(after)
+                .timeout_connect(after)
+                .timeout_resolve(after)
+                .build()
+                .header("authorization", bearer)
+                .header("content-type", ct);
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.send(bytes).map_err(map_err)?
+        }
+        Method::Patch => {
+            let (bytes, ct) = body.unwrap_or((&[], "application/json"));
+            let mut req = agent
+                .patch(url)
                 .config()
                 .timeout_per_read(after)
                 .timeout_connect(after)
@@ -448,30 +454,62 @@ impl HubReviewClient {
         Ok(())
     }
 
-    // --- Phase B: Formal Revision Sign-Offs ---
+    // --- Unified Discipline Sign-Offs (1.12) ---
 
-    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`
+    /// `GET /v1/projects/{publisher}/{project}/reviews[?board=&revision_sha=&assembly_rev=]`
+    pub fn list_project_reviews(
+        &self,
+        project: &ProjectRef,
+        query: ProjectReviewsQuery,
+    ) -> Result<ProjectReviewsReply, HubError> {
+        let route = Route::ProjectReviews(project.clone(), query);
+        self.transport.json(&route, None)
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/reviews?board=main&revision_sha={sha256}`
     pub fn list_revision_reviews(
         &self,
         project: &ProjectRef,
         sha256: ContentHash,
-    ) -> Result<RevisionReviewsReply, HubError> {
-        let route = Route::RevisionReviews(project.clone(), sha256);
-        self.transport.json(&route, None)
+    ) -> Result<ProjectReviewsReply, HubError> {
+        self.list_project_reviews(
+            project,
+            ProjectReviewsQuery {
+                board: Some(BoardSlug::main()),
+                revision_sha: Some(sha256),
+                assembly_rev: None,
+            },
+        )
     }
 
-    /// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews` (`Reviewer+`)
+    /// `POST /v1/projects/{publisher}/{project}/reviews` (`Reviewer+`)
+    pub fn create_project_review(
+        &self,
+        project: &ProjectRef,
+        req: &CreateReviewRequest,
+    ) -> Result<ProjectReview, HubError> {
+        let route = Route::CreateProjectReview(project.clone());
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode review request: {e}")))?;
+        let reply: ProjectReviewReply = self.transport.json(&route, Some(&body))?;
+        Ok(reply.review)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/reviews` targeting `board=main` + `revision_sha` (`Reviewer+`)
     pub fn create_revision_review(
         &self,
         project: &ProjectRef,
         sha256: ContentHash,
         req: &CreateReviewRequest,
-    ) -> Result<RevisionReview, HubError> {
-        let route = Route::CreateRevisionReview(project.clone(), sha256);
-        let body = serde_json::to_vec(req)
-            .map_err(|e| HubError::Config(format!("cannot encode review request: {e}")))?;
-        let reply: RevisionReviewReply = self.transport.json(&route, Some(&body))?;
-        Ok(reply.review)
+    ) -> Result<ProjectReview, HubError> {
+        let mut full = req.clone();
+        if full.board.is_none() && full.assembly_rev.is_none() {
+            full.board = Some(BoardSlug::main());
+        }
+        if full.revision_sha.is_none() && full.assembly_rev.is_none() {
+            full.revision_sha = Some(sha256);
+        }
+        self.create_project_review(project, &full)
     }
 
     // --- Phase B: Markdown Research Docs & CAS Attachments ---
@@ -1041,6 +1079,7 @@ mod tests {
         let created = client.create_note(
             &pref,
             &CreateNoteRequest {
+                board: Some(BoardSlug::main()),
                 revision_sha: Some(sha),
                 view: NoteView::Layout,
                 x_nm: Some(12_500_000),
@@ -1048,6 +1087,7 @@ mod tests {
                 layer: Some("F.Cu".into()),
                 refdes: Some("U1".into()),
                 body: "Move U1 decoupling cap C4 closer to pin 3.".into(),
+                ..Default::default()
             },
         )?;
         assert_eq!(created.id, 1);
@@ -1071,6 +1111,7 @@ mod tests {
                 discipline: ReviewDiscipline::Dfm,
                 decision: ReviewDecision::ChangesRequested,
                 summary: "Increase annular ring.".into(),
+                ..Default::default()
             },
         )?;
         assert_eq!(rev_new.decision, ReviewDecision::ChangesRequested);

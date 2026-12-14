@@ -1,30 +1,31 @@
-//! Phase C Organizations, Multi-PCB Programs, Cross-Company Collaborators, and
-//! Rolled-Up Multi-Board BOM HTTP client (`sparksmith-hub-contract` 1.8).
+//! Organizations, Holistic Projects, Cross-Company Collaborators, and
+//! Rolled-Up Project BOM HTTP client (`sparksmith-hub-contract` 1.12).
 //!
 //! Offline-first & zero-account invariant:
 //! - [`HubOrgClient::from_keychain_optional`] returns `None` silently when
 //!   signed out or offline.
 //! - `*_or_empty` / `*_or_offline` helpers silently return empty results so
-//!   the Org & Program UI stays completely hidden when offline or unsigned-in.
+//!   the Org & Project UI stays completely hidden when offline or unsigned-in.
 use crate::hub_review::{HubError, HubTransport};
 use crate::model::keys::Secret;
-use sparksmith_hub_contract::limits::{MAX_ACCOUNT_BYTES, MAX_RESEARCH_DOC_BYTES};
 use sparksmith_hub_contract::project::ProjectRef;
-use sparksmith_hub_contract::review::{
-    DocSlug, ResearchDoc, ResearchDocReply, UpsertDocRequest, WorkspaceRole,
-};
+use sparksmith_hub_contract::review::WorkspaceRole;
 use sparksmith_hub_contract::route::Route;
 
+pub use sparksmith_hub_contract::assembly::BoardSubstrateKind;
+pub use sparksmith_hub_contract::ids::BoardSlug;
 pub use sparksmith_hub_contract::org::{
-    AddProgramProjectRequest, BomFormat, CreateOrgRequest, CreateProgramRequest,
-    InviteMemberRequest, MemberReply, MemberRow, OrgDetailReply, OrgPolicy, OrgReply, OrgSlug,
-    OrgSummary, OrgsReply, ProgramBoard, ProgramBoardReply, ProgramDetail, ProgramHeader,
-    ProgramOrgRef, ProgramReply, ProgramSlug, ProgramSummary, RolledUpBom, RolledUpBomBoard,
-    RolledUpBomLine,
+    CreateOrgRequest, InviteMemberRequest, MemberReply, MemberRow, OrgDetailReply, OrgPolicy,
+    OrgReply, OrgSlug, OrgSummary, OrgsReply,
+};
+pub use sparksmith_hub_contract::project::{
+    BoardListReply, BoardReply, BoardSummary, BomFormat, CreateProjectRequest, ProjectBomQuery,
+    ProjectDetail, ProjectMembersReply, ProjectSummary, RolledUpBom, RolledUpBomBoard,
+    RolledUpBomLine, UpdateProjectRequest, UpsertBoardRequest,
 };
 
-/// Synchronous HTTP client for Phase C `/v1/orgs/...` routes on
-/// `hub.sparksmith.io`.
+/// Synchronous HTTP client for `/v1/orgs/...` and holistic project container
+/// routes on `hub.sparksmith.io`.
 #[derive(Clone)]
 pub struct HubOrgClient {
     transport: HubTransport,
@@ -86,11 +87,30 @@ impl HubOrgClient {
         self.transport.json(&route, None)
     }
 
-    /// `GET /v1/orgs/{org}/policy` (contract 1.9: org-level `require_e2ee` &
-    /// optional offline `escrow_pubkey_b64`).
+    /// `DELETE /v1/orgs/{org}`
+    pub fn delete_org(&self, org: &OrgSlug) -> Result<(), HubError> {
+        let route = Route::DeleteOrg(org.clone());
+        let _ = self.transport.request(&route, None, &[])?;
+        Ok(())
+    }
+
+    /// `GET /v1/orgs/{org}/policy` (org-level `require_e2ee` & optional offline
+    /// `escrow_pubkey_b64`).
     pub fn get_org_policy(&self, org: &OrgSlug) -> Result<OrgPolicy, HubError> {
-        let path = format!("/v1/orgs/{org}/policy");
-        self.transport.raw_get_json(&path, MAX_ACCOUNT_BYTES)
+        let route = Route::OrgPolicy(org.clone());
+        self.transport.json(&route, None)
+    }
+
+    /// `PUT /v1/orgs/{org}/policy`
+    pub fn update_org_policy(
+        &self,
+        org: &OrgSlug,
+        policy: &OrgPolicy,
+    ) -> Result<OrgPolicy, HubError> {
+        let route = Route::UpdateOrgPolicy(org.clone());
+        let body = serde_json::to_vec(policy)
+            .map_err(|e| HubError::Config(format!("cannot encode org policy: {e}")))?;
+        self.transport.json(&route, Some(&body))
     }
 
     /// Offline-safe org policy fetch: falls back to `OrgPolicy::default()` when
@@ -123,184 +143,149 @@ impl HubOrgClient {
         Ok(())
     }
 
-    // --- Multi-PCB Programs ---
+    // --- Holistic Projects & Rolled-Up BOM (1.12) ---
 
-    /// `POST /v1/orgs/{org}/programs` (`Editor+`)
-    pub fn create_program(
-        &self,
-        org: &OrgSlug,
-        slug: &str,
-        name: &str,
-        description: &str,
-    ) -> Result<ProgramSummary, HubError> {
-        let route = Route::CreateProgram(org.clone());
-        let body = serde_json::to_vec(&CreateProgramRequest {
-            slug: slug.to_owned(),
-            name: name.to_owned(),
-            description: description.to_owned(),
-        })
-        .map_err(|e| HubError::Config(format!("cannot encode program request: {e}")))?;
-        let reply: ProgramReply = self.transport.json(&route, Some(&body))?;
-        Ok(reply.program)
+    /// `POST /v1/projects`
+    pub fn create_project(&self, req: &CreateProjectRequest) -> Result<ProjectDetail, HubError> {
+        req.check()
+            .map_err(|e| HubError::Config(format!("invalid create project request: {e}")))?;
+        let route = Route::CreateProject;
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode create project request: {e}")))?;
+        self.transport.json(&route, Some(&body))
     }
 
-    /// `GET /v1/orgs/{org}/programs/{program}`
-    pub fn get_program(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-    ) -> Result<ProgramDetail, HubError> {
-        let route = Route::ProgramDetail(org.clone(), program.clone());
+    /// `GET /v1/projects/{pub}/{proj}`
+    pub fn get_project(&self, project: &ProjectRef) -> Result<ProjectDetail, HubError> {
+        let route = Route::ProjectDetail(project.clone());
         self.transport.json(&route, None)
     }
 
     /// Offline-safe wrapper returning `None` on failure.
-    pub fn get_program_or_offline(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-    ) -> Option<ProgramDetail> {
-        self.get_program(org, program).ok()
+    pub fn get_project_or_offline(&self, project: &ProjectRef) -> Option<ProjectDetail> {
+        self.get_project(project).ok()
     }
 
-    /// `POST /v1/orgs/{org}/programs/{program}/projects` (`Editor+`)
-    pub fn add_program_project(
+    /// `PATCH /v1/projects/{pub}/{proj}` (`Admin+`)
+    pub fn update_project(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-        req: &AddProgramProjectRequest,
-    ) -> Result<ProgramBoard, HubError> {
-        let route = Route::AddProgramProject(org.clone(), program.clone());
-        let body = serde_json::to_vec(req)
-            .map_err(|e| HubError::Config(format!("cannot encode add board request: {e}")))?;
-        let reply: ProgramBoardReply = self.transport.json(&route, Some(&body))?;
-        Ok(reply.board)
-    }
-
-    /// `DELETE /v1/orgs/{org}/programs/{program}/projects/{publisher}/{project}` (`Editor+`)
-    pub fn remove_program_project(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
         project: &ProjectRef,
-    ) -> Result<(), HubError> {
-        let route = Route::RemoveProgramProject(org.clone(), program.clone(), project.clone());
-        let _ = self.transport.request(&route, None, &[])?;
-        Ok(())
+        req: &UpdateProjectRequest,
+    ) -> Result<ProjectDetail, HubError> {
+        req.check()
+            .map_err(|e| HubError::Config(format!("invalid update project request: {e}")))?;
+        let route = Route::UpdateProject(project.clone());
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode update project request: {e}")))?;
+        self.transport.json(&route, Some(&body))
     }
 
-    /// `POST /v1/orgs/{org}/programs/{program}/members` (`Admin+`)
-    pub fn invite_program_member(
+    /// `GET /v1/projects/{pub}/{proj}/members` (`Viewer+`)
+    pub fn list_project_members(&self, project: &ProjectRef) -> Result<Vec<MemberRow>, HubError> {
+        let route = Route::ProjectMembers(project.clone());
+        let reply: ProjectMembersReply = self.transport.json(&route, None)?;
+        Ok(reply.members)
+    }
+
+    /// `POST /v1/projects/{pub}/{proj}/members` (`Admin+`)
+    pub fn invite_project_member(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
+        project: &ProjectRef,
         email: &str,
         role: WorkspaceRole,
     ) -> Result<MemberRow, HubError> {
-        let route = Route::InviteProgramMember(org.clone(), program.clone());
+        let route = Route::InviteProjectMember(project.clone());
         let body = serde_json::to_vec(&InviteMemberRequest {
             email: email.to_owned(),
             role,
         })
-        .map_err(|e| HubError::Config(format!("cannot encode program member invite: {e}")))?;
+        .map_err(|e| HubError::Config(format!("cannot encode project member invite: {e}")))?;
         let reply: MemberReply = self.transport.json(&route, Some(&body))?;
         Ok(reply.member)
     }
 
-    /// `DELETE /v1/orgs/{org}/programs/{program}/members/{id}` (`Admin+`)
-    pub fn remove_program_member(
+    /// `DELETE /v1/projects/{pub}/{proj}/members/{id}` (`Admin+`)
+    pub fn remove_project_member(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
+        project: &ProjectRef,
         member_id: u64,
     ) -> Result<(), HubError> {
-        let route = Route::RemoveProgramMember(org.clone(), program.clone(), member_id);
+        let route = Route::RemoveProjectMember(project.clone(), member_id);
         let _ = self.transport.request(&route, None, &[])?;
         Ok(())
     }
 
-    // --- Rolled-Up Multi-Board BOM ---
+    /// `GET /v1/projects/{pub}/{proj}/boards`
+    pub fn list_boards(&self, project: &ProjectRef) -> Result<Vec<BoardSummary>, HubError> {
+        let route = Route::ListBoards(project.clone());
+        let reply: BoardListReply = self.transport.json(&route, None)?;
+        Ok(reply.boards)
+    }
 
-    /// `GET /v1/orgs/{org}/programs/{program}/bom` (JSON)
-    pub fn fetch_program_bom(
+    /// `PUT /v1/projects/{pub}/{proj}/boards/{board}` (`Editor+`)
+    pub fn upsert_board(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        req: &UpsertBoardRequest,
+    ) -> Result<BoardSummary, HubError> {
+        req.check()
+            .map_err(|e| HubError::Config(format!("invalid board metadata: {e}")))?;
+        let route = Route::UpsertBoard(project.clone(), board.clone());
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode board request: {e}")))?;
+        let reply: BoardReply = self.transport.json(&route, Some(&body))?;
+        Ok(reply.board)
+    }
+
+    /// `DELETE /v1/projects/{pub}/{proj}/boards/{board}` (`Admin+`)
+    pub fn delete_board(&self, project: &ProjectRef, board: &BoardSlug) -> Result<(), HubError> {
+        let route = Route::DeleteBoard(project.clone(), board.clone());
+        let _ = self.transport.request(&route, None, &[])?;
+        Ok(())
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/bom` (JSON)
+    pub fn fetch_project_bom(
+        &self,
+        project: &ProjectRef,
+        assembly_rev: Option<u64>,
     ) -> Result<RolledUpBom, HubError> {
-        let route = Route::ProgramBom(org.clone(), program.clone(), BomFormat::Json);
+        let route = Route::ProjectBom(
+            project.clone(),
+            ProjectBomQuery {
+                format: BomFormat::Json,
+                assembly_rev,
+            },
+        );
         self.transport.json(&route, None)
     }
 
     /// Offline-safe wrapper returning `None` on failure.
-    pub fn fetch_program_bom_or_offline(
+    pub fn fetch_project_bom_or_offline(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
+        project: &ProjectRef,
+        assembly_rev: Option<u64>,
     ) -> Option<RolledUpBom> {
-        self.fetch_program_bom(org, program).ok()
+        self.fetch_project_bom(project, assembly_rev).ok()
     }
 
-    /// `GET /v1/orgs/{org}/programs/{program}/bom?format=csv`
-    pub fn fetch_program_bom_csv(
+    /// `GET /v1/projects/{pub}/{proj}/bom?format=csv`
+    pub fn fetch_project_bom_csv(
         &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
+        project: &ProjectRef,
+        assembly_rev: Option<u64>,
     ) -> Result<String, HubError> {
-        let route = Route::ProgramBom(org.clone(), program.clone(), BomFormat::Csv);
+        let route = Route::ProjectBom(
+            project.clone(),
+            ProjectBomQuery {
+                format: BomFormat::Csv,
+                assembly_rev,
+            },
+        );
         let raw = self.transport.request(&route, None, &[])?;
         String::from_utf8(raw)
-            .map_err(|e| HubError::Http(format!("program BOM CSV is not valid UTF-8: {e}")))
-    }
-
-    // --- Program Research Docs ---
-
-    /// `GET /v1/orgs/{org}/programs/{program}/docs/{slug}`
-    pub fn get_program_doc(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-        slug: &DocSlug,
-    ) -> Result<ResearchDoc, HubError> {
-        let route = Route::ProgramDoc(org.clone(), program.clone(), slug.clone());
-        let reply: ResearchDocReply = self.transport.json(&route, None)?;
-        Ok(reply.doc)
-    }
-
-    /// `PUT /v1/orgs/{org}/programs/{program}/docs/{slug}` (`Editor+`, max 512 KiB)
-    pub fn upsert_program_doc(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-        slug: &DocSlug,
-        title: &str,
-        body_md: &str,
-    ) -> Result<ResearchDoc, HubError> {
-        let route = Route::UpsertProgramDoc(org.clone(), program.clone(), slug.clone());
-        let body = serde_json::to_vec(&UpsertDocRequest {
-            title: title.to_owned(),
-            body_md: body_md.to_owned(),
-        })
-        .map_err(|e| HubError::Config(format!("cannot encode program doc: {e}")))?;
-        if (body.len() as u64) > MAX_RESEARCH_DOC_BYTES {
-            return Err(HubError::Config(format!(
-                "program research doc exceeds {} bytes",
-                MAX_RESEARCH_DOC_BYTES
-            )));
-        }
-        let reply: ResearchDocReply = self.transport.json(&route, Some(&body))?;
-        Ok(reply.doc)
-    }
-
-    /// `DELETE /v1/orgs/{org}/programs/{program}/docs/{slug}` (`Editor+`)
-    pub fn delete_program_doc(
-        &self,
-        org: &OrgSlug,
-        program: &ProgramSlug,
-        slug: &DocSlug,
-    ) -> Result<(), HubError> {
-        let route = Route::DeleteProgramDoc(org.clone(), program.clone(), slug.clone());
-        let _ = self.transport.request(&route, None, &[])?;
-        Ok(())
+            .map_err(|e| HubError::Http(format!("project BOM CSV is not valid UTF-8: {e}")))
     }
 }
 
@@ -365,24 +350,33 @@ mod tests {
     }
 
     #[test]
-    fn phase_c_orgs_programs_members_bom_json_csv_and_docs_wire_exact() -> TestResult {
-        let org_obj = r#"{ "id": 1, "slug": "acme-hw", "name": "Acme Hardware", "role": "owner", "seats": 3, "editor_seats_limit": 9, "editor_seats_used": 2, "program_count": 1, "member_count": 2, "created_at": 1765100000 }"#;
+    fn orgs_holistic_projects_members_and_bom_json_csv_wire_exact() -> TestResult {
+        let org_obj = r#"{ "id": 1, "slug": "acme-hw", "name": "Acme Hardware", "role": "owner", "seats": 3, "editor_seats_limit": 9, "editor_seats_used": 2, "project_count": 1, "member_count": 2, "created_at": 1765100000 }"#;
         let member_obj = r#"{ "id": 4, "email": "alice@company-b.com", "account_id": "acct_b", "display_name": "Alice", "role": "reviewer", "created_at": 1765100100, "accepted_at": 1765100200 }"#;
-        let prog_summary = r#"{ "id": 1, "slug": "drone-v2", "name": "Drone v2", "description": "Multi-board UAV", "board_count": 2, "doc_count": 1, "member_count": 2, "updated_at": 1765200500 }"#;
+        let proj_summary = r#"{ "project": { "publisher": "acme", "project": "drone-v2" }, "title": "Drone v2", "description": "Multi-board UAV", "visibility": "private", "org_slug": "acme-hw", "board_count": 2, "doc_count": 1, "member_count": 2, "open_notes": 1, "updated_at": 1765200500 }"#;
         let board_obj = format!(
-            r#"{{ "project": {{ "publisher": "acme", "project": "esc-4in1" }}, "board_role": "Motor ESC", "quantity_per_unit": 4, "visibility": "private", "latest_sha256": "{SAMPLE_SHA}", "latest_uploaded_at": 1765200100, "revisions": 3, "open_notes": 1, "approved_reviews": 1 }}"#
+            r#"{{ "board": "esc", "title": "4-in-1 ESC", "role": "Motor ESC", "substrate": "rigid", "quantity_per_unit": 4, "latest_sha256": "{SAMPLE_SHA}", "latest_uploaded_at": 1765200100, "revisions": 3, "open_notes": 1, "approved_reviews": 1 }}"#
         );
-        let program_detail = format!(
+        let project_detail = format!(
             r#"{{
-              "org": {{ "id": 1, "slug": "acme-hw", "name": "Acme Hardware" }},
-              "program": {{ "id": 1, "slug": "drone-v2", "name": "Drone v2", "description": "Multi-board UAV", "role": "owner" }},
+              "project": {{ "publisher": "acme", "project": "drone-v2" }},
+              "title": "Drone v2",
+              "description": "Multi-board UAV",
+              "visibility": "private",
+              "org_slug": "acme-hw",
+              "role": "owner",
               "boards": [{board_obj}],
               "members": [{member_obj}],
-              "docs": [{{ "id": 1, "slug": "interconnect", "title": "Harness & Interconnect", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "asset_count": 0 }}]
+              "docs": [{{ "id": 1, "slug": "interconnect", "title": "Harness & Interconnect", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "asset_count": 0 }}],
+              "e2ee_enabled": false,
+              "open_notes": 1,
+              "review_counts": {{ "approved": 1, "changes_requested": 0 }},
+              "updated_at": 1765200500
             }}"#
         );
         let bom_json = r#"{
-          "program": "drone-v2",
+          "project": "acme/drone-v2",
+          "assembly_rev": 1,
           "boards_included": 2,
           "unique_lines": 18,
           "total_fitted_parts": 31,
@@ -393,7 +387,7 @@ mod tests {
             "fitted": true,
             "total_quantity": 6,
             "boards": [{
-              "project": "acme/flight-ctrl",
+              "board": "main",
               "board_role": "Main Controller",
               "quantity_per_unit": 1,
               "board_quantity": 2,
@@ -401,8 +395,7 @@ mod tests {
             }]
           }]
         }"#;
-        let bom_csv = "part,summary,fitted,total_quantity,boards\npassives/r-10k-0402,10k 1% 0402,true,6,\"acme/flight-ctrl (R1, R2)\"\n";
-        let prog_doc = r##"{ "doc": { "id": 1, "slug": "interconnect", "title": "Harness", "body_md": "# Interconnect", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "assets": [] } }"##;
+        let bom_csv = "part,summary,fitted,total_quantity,boards\npassives/r-10k-0402,10k 1% 0402,true,6,\"main (R1, R2)\"\n";
 
         let (base, handle) = run_mock_server(vec![
             (
@@ -418,7 +411,7 @@ mod tests {
             (
                 200,
                 "application/json",
-                format!(r#"{{ "org": {org_obj}, "members": [{member_obj}], "programs": [{prog_summary}] }}"#)
+                format!(r#"{{ "org": {org_obj}, "members": [{member_obj}], "projects": [{proj_summary}] }}"#)
                     .into_bytes(),
             ),
             (
@@ -427,12 +420,7 @@ mod tests {
                 format!(r#"{{ "member": {member_obj} }}"#).into_bytes(),
             ),
             (204, "application/json", Vec::new()),
-            (
-                200,
-                "application/json",
-                format!(r#"{{ "program": {prog_summary} }}"#).into_bytes(),
-            ),
-            (200, "application/json", program_detail.into_bytes()),
+            (200, "application/json", project_detail.into_bytes()),
             (
                 200,
                 "application/json",
@@ -447,19 +435,15 @@ mod tests {
             (204, "application/json", Vec::new()),
             (200, "application/json", bom_json.as_bytes().to_vec()),
             (200, "text/csv; charset=utf-8", bom_csv.as_bytes().to_vec()),
-            (200, "application/json", prog_doc.as_bytes().to_vec()),
-            (200, "application/json", prog_doc.as_bytes().to_vec()),
-            (204, "application/json", Vec::new()),
         ])?;
 
         let client = HubOrgClient::new(&base, Secret::new("ssp_org_token").ok_or("token")?)?;
         let org = OrgSlug::parse("acme-hw").ok_or("org")?;
-        let prog = ProgramSlug::parse("drone-v2").ok_or("prog")?;
-        let doc_slug = DocSlug::parse("interconnect").ok_or("doc")?;
-        let esc_ref = ProjectRef {
+        let drone_ref = ProjectRef {
             publisher: PublisherSlug::parse("acme").ok_or("pub")?,
-            project: EntryName::parse("esc-4in1").ok_or("proj")?,
+            project: EntryName::parse("drone-v2").ok_or("proj")?,
         };
+        let esc_slug = BoardSlug::parse("esc").ok_or("board")?;
 
         let orgs = client.list_orgs()?;
         assert_eq!(orgs.len(), 1);
@@ -469,7 +453,7 @@ mod tests {
         assert_eq!(created_org.slug, "acme-hw");
 
         let detail = client.get_org(&org)?;
-        assert_eq!(detail.programs.len(), 1);
+        assert_eq!(detail.projects.len(), 1);
         assert_eq!(detail.members[0].role, WorkspaceRole::Reviewer);
 
         let invited =
@@ -477,74 +461,60 @@ mod tests {
         assert_eq!(invited.id, 4);
         client.remove_org_member(&org, 4)?;
 
-        let created_prog =
-            client.create_program(&org, "drone-v2", "Drone v2", "Multi-board UAV")?;
-        assert_eq!(created_prog.board_count, 2);
+        let proj_detail = client.get_project(&drone_ref)?;
+        assert_eq!(proj_detail.boards.len(), 1);
+        assert_eq!(proj_detail.boards[0].quantity_per_unit, 4);
 
-        let prog_detail = client.get_program(&org, &prog)?;
-        assert_eq!(prog_detail.boards.len(), 1);
-        assert_eq!(prog_detail.boards[0].quantity_per_unit, 4);
-
-        let added = client.add_program_project(
-            &org,
-            &prog,
-            &AddProgramProjectRequest {
-                publisher: esc_ref.publisher.clone(),
-                project: esc_ref.project.clone(),
-                board_role: "Motor ESC".into(),
+        let saved_board = client.upsert_board(
+            &drone_ref,
+            &esc_slug,
+            &UpsertBoardRequest {
+                title: "4-in-1 ESC".into(),
+                role: "Motor ESC".into(),
+                substrate: sparksmith_hub_contract::assembly::BoardSubstrateKind::Rigid,
                 quantity_per_unit: 4,
             },
         )?;
-        assert_eq!(added.board_role, "Motor ESC");
-        client.remove_program_project(&org, &prog, &esc_ref)?;
+        assert_eq!(saved_board.role, "Motor ESC");
+        client.delete_board(&drone_ref, &esc_slug)?;
 
-        let prog_member = client.invite_program_member(
-            &org,
-            &prog,
+        let proj_member = client.invite_project_member(
+            &drone_ref,
             "alice@company-b.com",
             WorkspaceRole::Reviewer,
         )?;
-        assert_eq!(prog_member.email, "alice@company-b.com");
-        client.remove_program_member(&org, &prog, 4)?;
+        assert_eq!(proj_member.email, "alice@company-b.com");
+        client.remove_project_member(&drone_ref, 4)?;
 
-        let bom = client.fetch_program_bom(&org, &prog)?;
+        let bom = client.fetch_project_bom(&drone_ref, None)?;
         assert_eq!(bom.boards_included, 2);
         assert_eq!(bom.total_fitted_parts, 31);
         assert_eq!(bom.lines[0].boards[0].designators, vec!["R1", "R2"]);
 
-        let csv = client.fetch_program_bom_csv(&org, &prog)?;
+        let csv = client.fetch_project_bom_csv(&drone_ref, None)?;
         assert!(csv.contains("passives/r-10k-0402"));
 
-        let doc = client.get_program_doc(&org, &prog, &doc_slug)?;
-        assert_eq!(doc.slug, "interconnect");
-        let saved_doc =
-            client.upsert_program_doc(&org, &prog, &doc_slug, "Harness", "# Interconnect")?;
-        assert_eq!(saved_doc.title, "Harness");
-        client.delete_program_doc(&org, &prog, &doc_slug)?;
-
         let recorded = handle.join().map_err(|_| "server thread panicked")?;
-        assert_eq!(recorded.len(), 16);
+        assert_eq!(recorded.len(), 12);
         assert_eq!(recorded[0], ("GET".into(), "/v1/orgs".into()));
         assert_eq!(recorded[1], ("POST".into(), "/v1/orgs".into()));
+        assert_eq!(
+            recorded[5],
+            ("GET".into(), "/v1/projects/acme/drone-v2".into())
+        );
+        assert_eq!(
+            recorded[6],
+            ("PUT".into(), "/v1/projects/acme/drone-v2/boards/esc".into())
+        );
+        assert_eq!(
+            recorded[10],
+            ("GET".into(), "/v1/projects/acme/drone-v2/bom".into())
+        );
         assert_eq!(
             recorded[11],
             (
                 "GET".into(),
-                "/v1/orgs/acme-hw/programs/drone-v2/bom".into()
-            )
-        );
-        assert_eq!(
-            recorded[12],
-            (
-                "GET".into(),
-                "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv".into()
-            )
-        );
-        assert_eq!(
-            recorded[15],
-            (
-                "DELETE".into(),
-                "/v1/orgs/acme-hw/programs/drone-v2/docs/interconnect".into()
+                "/v1/projects/acme/drone-v2/bom?format=csv".into()
             )
         );
         Ok(())

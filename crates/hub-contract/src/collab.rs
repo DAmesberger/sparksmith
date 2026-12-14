@@ -1,11 +1,12 @@
-//! Paid-tier cooperative editing (contract 1.7): room join, WebSocket op
-//! envelopes, live presence, disjoint local ID leases, and content-addressed
-//! binary assets scoped to `{publisher}/{project}` ([`ProjectRef`]).
+//! Paid-tier per-board cooperative editing (contract 1.12): room join,
+//! WebSocket op envelopes, live presence, disjoint local ID leases, and
+//! content-addressed binary assets scoped to
+//! `{publisher}/{project}/boards/{board}`.
 //!
 //! Participant permissions use [`CollabRole`], kept strictly separate from
 //! site moderation [`crate::account::Role`].
 use crate::account::Token;
-use crate::ids::ContentHash;
+use crate::ids::{BoardSlug, ContentHash};
 use crate::project::ProjectRef;
 use serde::{Deserialize, Serialize};
 
@@ -48,8 +49,8 @@ impl IdLease {
     }
 }
 
-/// `POST /v1/projects/{publisher}/{project}/collab`: request to open or join a
-/// cooperative editing room (1.7).
+/// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join`: request
+/// to open or join a board's cooperative editing room (1.12).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabJoinRequest {
     /// The project revision SHA-256 the client holds, if any.
@@ -63,12 +64,15 @@ pub struct CollabJoinRequest {
     pub client_name: String,
 }
 
-/// `POST /v1/projects/{publisher}/{project}/collab` reply (1.7).
+/// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` reply (1.12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabJoinReply {
     /// Opaque room identifier assigned by the server.
     pub room_id: String,
     pub project: ProjectRef,
+    /// Board slug inside the project (1.12; defaults to `"main"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
     pub role: CollabRole,
     /// Base project revision SHA-256 the room is anchored on.
     pub base_revision: ContentHash,
@@ -92,7 +96,7 @@ pub struct CollabJoinReply {
 }
 
 /// One cooperative editing operation envelope exchanged over
-/// `GET /v1/projects/{publisher}/{project}/collab/ws` (1.7).
+/// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/ws` (1.12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabOpEnvelope<P = serde_json::Value> {
     pub room_id: String,
@@ -150,7 +154,7 @@ pub struct CollabPresence {
 }
 
 /// Receipt returned when storing a content-addressed binary asset via
-/// `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}` (1.7).
+/// `PUT /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}` (1.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabAssetReceipt {
     pub sha256: ContentHash,
