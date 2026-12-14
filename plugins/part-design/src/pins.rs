@@ -427,16 +427,34 @@ struct Variant<'a> {
 
 #[derive(Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-struct Edit<'a> {
+struct EditDoc<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     handle: Option<&'a str>,
     new: bool,
     clear: bool,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct EditHeader<'a> {
     format: u32,
     device: Device<'a>,
     variants: Vec<Variant<'a>>,
     peripherals: Vec<Peripheral>,
-    pins: Vec<EditPin<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct EditPins<'a> {
+    upsert: Vec<EditPin<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Edit<'a> {
+    doc: EditDoc<'a>,
+    header: EditHeader<'a>,
+    pins: EditPins<'a>,
 }
 
 /// A function added to a row already in the working document: what does
@@ -855,9 +873,9 @@ pub fn more_params(state: &State, view: &str, cut: bool) -> Result<String, Strin
     let functions = more
         .get(usize::try_from(at).unwrap_or(usize::MAX))
         .ok_or("The rows' answer read again has fewer functions than it had.")?;
-    // Keys in canonical order: functions, then handle.
+    // Keys in canonical order: doc, then pins.
     Ok(format!(
-        "{{\"functions\":{functions},\"handle\":{}}}",
+        "{{\"doc\":{{\"handle\":{}}},\"pins\":{{\"add_functions\":{functions}}}}}",
         json(&state.pin_doc)
     ))
 }
@@ -1050,23 +1068,27 @@ fn chunk_edit(
     };
     let edit_of = |pins: Vec<EditPin>, peripherals: &[Peripheral]| {
         json(&Edit {
-            handle: (!first).then_some(state.pin_doc.as_str()),
-            new: first && state.pin_doc.is_empty(),
-            clear: first && !state.pin_doc.is_empty(),
-            format: 1,
-            device: Device {
-                name: &state.part,
-                reference: Reference {
-                    title: &state.pages.document,
-                },
+            doc: EditDoc {
+                handle: (!first).then_some(state.pin_doc.as_str()),
+                new: first && state.pin_doc.is_empty(),
+                clear: first && !state.pin_doc.is_empty(),
             },
-            variants: vec![Variant {
-                name: &state.code,
-                // The package's count when the model gave one, else the rows'.
-                terminal_count,
-            }],
-            peripherals: peripherals.to_vec(),
-            pins,
+            header: EditHeader {
+                format: 1,
+                device: Device {
+                    name: &state.part,
+                    reference: Reference {
+                        title: &state.pages.document,
+                    },
+                },
+                variants: vec![Variant {
+                    name: &state.code,
+                    // The package's count when the model gave one, else the rows'.
+                    terminal_count,
+                }],
+                peripherals: peripherals.to_vec(),
+            },
+            pins: EditPins { upsert: pins },
         })
     };
     let mut params = edit_of(pins.clone(), &chunk.peripherals);
@@ -2236,13 +2258,25 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
         .collect();
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Fix<'a> {
+    struct Doc<'a> {
         handle: &'a str,
-        pins: Vec<EditPin<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Pins<'a> {
+        upsert: Vec<EditPin<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fix<'a> {
+        doc: Doc<'a>,
+        pins: Pins<'a>,
     }
     json(&Fix {
-        handle: &state.pin_doc,
-        pins,
+        doc: Doc {
+            handle: &state.pin_doc,
+        },
+        pins: Pins { upsert: pins },
     })
 }
 
@@ -2499,5 +2533,47 @@ mod nc_tests {
         assert!(no_type("\u{2014}"));
         assert!(no_type("-"));
         assert!(!no_type("4"));
+    }
+
+    #[test]
+    fn pinout_edit_emits_nested_v02_schema() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.code = "SOT-23-6".into();
+        state.terminals = 6;
+        state.pages.pin_table = 3;
+        state.pin_doc = "pin_1".into();
+        let answer =
+            r#"{"peripherals":[],"pins":[{"code":"","functions":[],"name":"GND","number":"1"}]}"#;
+        let edited = edit_params(&state, answer)?;
+        assert!(
+            edited
+                .params
+                .contains(r#""doc":{"clear":true,"new":false}"#),
+            "{}",
+            edited.params
+        );
+        assert!(edited.params.contains(r#""header":{"#), "{}", edited.params);
+        assert!(
+            edited.params.contains(r#""pins":{"upsert":["#),
+            "{}",
+            edited.params
+        );
+
+        let fixed = fix_params(
+            &state,
+            &[Seen {
+                number: "1".into(),
+                name: "GND".into(),
+                code: String::new(),
+                labels: Vec::new(),
+                codes: Vec::new(),
+                pages: Vec::new(),
+                directions: Vec::new(),
+                functions: Vec::new(),
+            }],
+        );
+        assert!(fixed.contains(r#""doc":{"handle":"pin_1"}"#), "{fixed}");
+        assert!(fixed.contains(r#""pins":{"upsert":["#), "{fixed}");
+        Ok(())
     }
 }

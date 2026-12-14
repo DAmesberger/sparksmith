@@ -343,16 +343,19 @@ impl Change {
             "placement or wiring changed",
         )?;
         require(
-            after.board_size == self.outline_mm && after.board_shape == before.board_shape,
+            after.board_size
+                == sparksmith_core::units::PointNm::from_mm_f64_rounded(self.outline_mm)?
+                && after.board_shape == before.board_shape,
             "incorrect board outline",
         )?;
         require(
             before.tracks.len() == self.tracks && after.tracks.len() == self.tracks,
             "incorrect track count",
         )?;
+        let expected_width = sparksmith_core::units::Nm::from_mm_f64_rounded(self.width_mm)?;
         for original in before.tracks.iter() {
             let mut expected = original.clone();
-            expected.width = self.width_mm;
+            expected.width_nm = expected_width;
             require(
                 after.tracks.contains(&expected),
                 "track geometry, ID, net, layer or width differs",
@@ -373,12 +376,16 @@ mod tests {
         let spec: Change = serde_json::from_slice(&std::fs::read(folder.join("expected.json"))?)?;
         let before = sparksmith_io::read_project(&folder.join("start.sparksmith"))?.project;
         let mut revised = before.clone();
-        revised.board_size = spec.outline_mm;
+        revised.board_size = sparksmith_core::units::PointNm::from_mm_f64_rounded(spec.outline_mm)?;
+        let width_nm = sparksmith_core::units::Nm::from_mm_f64_rounded(spec.width_mm)?;
         for track in revised.tracks.iter_mut() {
-            track.width = spec.width_mm;
+            track.width_nm = width_nm;
         }
         spec.topology(&before, &revised)?;
-        revised.tracks.first_mut().ok_or("fixture track")?.end[0] += 1.0;
+        let first = revised.tracks.first_mut().ok_or("fixture track")?;
+        let mut end_mm = first.end.to_mm_f64();
+        end_mm[0] += 1.0;
+        first.end = sparksmith_core::units::PointNm::from_mm_f64_rounded(end_mm)?;
         assert!(spec.topology(&before, &revised).is_err());
         Ok(())
     }

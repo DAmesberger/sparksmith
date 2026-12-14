@@ -337,7 +337,7 @@ fn build(client: &mut Client, folder: &Path) -> Fallible {
     .map(|(from, to)| json!({"op": "schematic.connect", "params": {"from": from, "to": to}}));
     client.apply(json!(wires))?;
     client.apply(json!([
-        {"op": "layout.set_board_size", "params": {"size": [30.0, 20.0]}},
+        {"op": "board.set_rectangle", "params": {"size": [30.0, 20.0]}},
         {"op": "layout.sync", "params": {}},
     ]))?;
     let moves: Vec<Value> = [
@@ -348,11 +348,10 @@ fn build(client: &mut Client, folder: &Path) -> Fallible {
     .iter()
     .zip(&instances)
     .map(|((at, rotation), instance)| {
-        json!({"op": "layout.move", "params": {"instance": instance, "position": at,
-                "rotation_deg": rotation, "layer": "Top"}})
+        json!({"instance": instance, "position": at, "rotation_deg": rotation, "layer": "top"})
     })
     .collect();
-    client.apply(json!(moves))?;
+    client.apply(json!([{"op": "layout.move_parts", "params": {"moves": moves}}]))?;
     let pads = client.query("layout.pads", json!({}))?["result"].clone();
     let (vin, j1) = pad(&pads, "J1", "1")?;
     let (_, r1a) = pad(&pads, "R1", "1")?;
@@ -372,13 +371,13 @@ fn build(client: &mut Client, folder: &Path) -> Fallible {
     for (net, path) in paths {
         for leg in path.windows(2) {
             routes.push(json!({"op": "layout.route", "params": {"request": {
-                "net": net, "start": leg[0], "end": leg[1], "width": 0.25, "layer": "Top"}}}));
+                "net": net, "start": leg[0], "end": leg[1], "width": 0.25, "layer": "top"}}}));
         }
     }
     client.apply(json!(routes))?;
     client.apply(json!([
         {"op": "fill.add", "params": {"fill": {
-            "layer": "Bottom", "net": gnd, "region": "board", "name": "GND"}}},
+            "layer": "bottom", "net": gnd, "region": "board", "name": "GND"}}},
         {"op": "fill.refill", "params": {"target": {"fills": "all"}}},
     ]))?;
 
@@ -391,13 +390,22 @@ fn build(client: &mut Client, folder: &Path) -> Fallible {
     let (first, rest) = pins.split_at(40);
     client.query(
         "assist.pinout_edit",
-        json!({"format": pinout["format"], "device": pinout["device"],
-            "variants": pinout["variants"], "peripherals": pinout["peripherals"],
-            "pins": first}),
+        json!({
+            "header": {
+                "format": pinout["format"],
+                "device": pinout["device"],
+                "variants": pinout["variants"],
+                "peripherals": pinout["peripherals"],
+            },
+            "pins": {"upsert": first},
+        }),
     )?;
     client.query(
         "assist.pinout_edit",
-        json!({"pins": rest, "rules": pinout["rules"]}),
+        json!({
+            "pins": {"upsert": rest},
+            "rules": {"upsert": pinout["rules"]},
+        }),
     )?;
     let plan = client.query(
         "assist.pinout_preview",

@@ -75,8 +75,12 @@ fn the_production_check_resolves_a_profile_id_through_the_library() -> Fallible 
         [
             "test-fine",
             "test-prototype",
+            "aisler-2-layer",
+            "aisler-4-layer",
             "jlcpcb-2-layer",
             "jlcpcb-4-layer",
+            "oshpark-2-layer",
+            "oshpark-4-layer",
             "pcbway-2-layer",
             "pcbway-4-layer",
             "standard"
@@ -161,8 +165,12 @@ fn a_new_project_takes_the_shipped_standard_profile_unless_one_is_named() -> Fal
         ids,
         [
             "standard",
+            "aisler-2-layer",
+            "aisler-4-layer",
             "jlcpcb-2-layer",
             "jlcpcb-4-layer",
+            "oshpark-2-layer",
+            "oshpark-4-layer",
             "pcbway-2-layer",
             "pcbway-4-layer"
         ],
@@ -300,7 +308,7 @@ fn a_session_previews_and_sets_fab_options() -> Fallible {
     let after = &after["result"]["result"];
     assert_eq!(after["profile"]["chosen"]["limits"], "minimum", "{after}");
     assert_eq!(
-        after["effective"]["holes"]["pth_annular_ring_min"], 0.18,
+        after["effective"]["holes"]["pth_annular_ring_min_nm"], 180_000,
         "{after}"
     );
     Ok(())

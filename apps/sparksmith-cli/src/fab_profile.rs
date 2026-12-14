@@ -141,8 +141,12 @@ mod tests {
         assert_eq!(
             kinds(&listed),
             [
+                pair("aisler-2-layer", "shipped"),
+                pair("aisler-4-layer", "shipped"),
                 pair("jlcpcb-2-layer", "shipped"),
                 pair("jlcpcb-4-layer", "shipped"),
+                pair("oshpark-2-layer", "shipped"),
+                pair("oshpark-4-layer", "shipped"),
                 pair("pcbway-2-layer", "shipped"),
                 pair("pcbway-4-layer", "shipped"),
                 pair("standard", "shipped"),
@@ -167,7 +171,11 @@ mod tests {
             kinds(&listed),
             [
                 pair("jlcpcb-2-layer", "user"),
+                pair("aisler-2-layer", "shipped"),
+                pair("aisler-4-layer", "shipped"),
                 pair("jlcpcb-4-layer", "shipped"),
+                pair("oshpark-2-layer", "shipped"),
+                pair("oshpark-4-layer", "shipped"),
                 pair("pcbway-2-layer", "shipped"),
                 pair("pcbway-4-layer", "shipped"),
                 pair("standard", "shipped"),

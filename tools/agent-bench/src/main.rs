@@ -599,10 +599,12 @@ mod tests {
                     .first_mut()
                     .ok_or("missing fixture track")?;
                 let mut second = track.clone();
-                let middle = [
-                    f64::midpoint(track.start[0], track.end[0]),
-                    f64::midpoint(track.start[1], track.end[1]),
-                ];
+                let start_mm = track.start.to_mm_f64();
+                let end_mm = track.end.to_mm_f64();
+                let middle = sparksmith_core::units::PointNm::from_mm_f64_rounded([
+                    f64::midpoint(start_mm[0], end_mm[0]),
+                    f64::midpoint(start_mm[1], end_mm[1]),
+                ])?;
                 track.end = middle;
                 second.id = id;
                 second.start = middle;
@@ -623,7 +625,10 @@ mod tests {
                     "an unchanged board still has the identified defect"
                 );
                 let mut tampered = sparksmith_io::read_project(&saved)?;
-                tampered.project.board_size[0] += 1.0;
+                let mut size_mm = tampered.project.board_size.to_mm_f64();
+                size_mm[0] += 1.0;
+                tampered.project.board_size =
+                    sparksmith_core::units::PointNm::from_mm_f64_rounded(size_mm)?;
                 let unrelated = root.path().join("unrelated-board-edit.sparksmith");
                 sparksmith_io::persistence::create_project(&unrelated, &tampered)?;
                 assert!(task.expected.verify(Some(&start), &unrelated).is_err());
