@@ -21,6 +21,7 @@ use sparksmith_core::instances;
 use sparksmith_core::layout::{self, CURVE_SLACK_MM};
 use sparksmith_core::model::{CopperLayer, Project};
 use sparksmith_core::rules::{ClearanceSide, CopperObject};
+use sparksmith_core::units::{Nm as CoreNm, PointNm};
 
 use crate::board::model::{
     self as bm, Board, LayerMask, NO_FOOTPRINT, Nm, PinType, Pt, RulesSource, Shape,
@@ -49,6 +50,22 @@ pub fn layer_slots(project: &Project) -> Option<Vec<(CopperLayer, u8)>> {
                 (l, slot)
             })
             .collect(),
+    )
+}
+
+/// A stored `sparksmith_core::units::Nm` (±2 m, fits `i32`) as model `Nm`.
+fn core_nm(nm: CoreNm) -> Nm {
+    nm.get().clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as Nm
+}
+
+/// Core stored nanometres (y up) → model nanometres (y down), saturating.
+fn pt_nm(p: PointNm) -> Pt {
+    Pt::new(
+        core_nm(p.x_nm),
+        p.y_nm
+            .get()
+            .saturating_neg()
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as Nm,
     )
 }
 
@@ -160,23 +177,27 @@ pub fn board_of(project: &Project) -> Option<Adapted> {
     // Rules: classes, board defaults.
     let rules = &project.rules;
     let mm = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map(len_nm);
+    let pos_nm = |v: Option<CoreNm>| v.filter(|x| x.get() > 0).map(core_nm);
     let mut class_index = BTreeMap::new();
     for (i, c) in rules.net_classes.iter().enumerate() {
         let side = ClearanceSide {
             object: CopperObject::Track,
             class: Some(c.id),
         };
-        let clearance = c
-            .clearance
-            .or_else(|| Some(rules.clearance(side, side).value));
+        let clearance = match c.clearance_nm {
+            Some(v) => pos_nm(Some(v)),
+            None => mm(Some(rules.clearance(side, side).value)),
+        };
+        let track_width = match c.track_width_nm {
+            Some(v) => pos_nm(Some(v)),
+            None => mm(Some(rules.track_width(Some(c.id)).value)),
+        };
         b.classes.push(bm::NetClass {
             name: c.name.clone(),
-            clearance: mm(clearance),
-            track_width: mm(c
-                .track_width
-                .or_else(|| Some(rules.track_width(Some(c.id)).value))),
-            diff_pair_width: mm(c.diff_pair_width),
-            diff_pair_gap: mm(c.diff_pair_gap),
+            clearance,
+            track_width,
+            diff_pair_width: pos_nm(c.diff_pair_width_nm),
+            diff_pair_gap: pos_nm(c.diff_pair_gap_nm),
         });
         class_index.insert(c.id, u16::try_from(i).unwrap_or(u16::MAX));
     }
@@ -226,8 +247,8 @@ pub fn board_of(project: &Project) -> Option<Adapted> {
         );
         b.footprints.push(bm::Footprint {
             reference,
-            at: to_nm(pl.position),
-            rotation: pl.rotation_deg as f32,
+            at: pt_nm(pl.position),
+            rotation: pl.rotation_deg() as f32,
             bottom: pl.layer == sparksmith_core::model::Layer::Bottom,
             courtyard: Vec::new(),
         });
@@ -285,12 +306,12 @@ pub fn board_of(project: &Project) -> Option<Adapted> {
             footprint: NO_FOOTPRINT,
             name: String::new(),
             net: 0,
-            at: to_nm(h.at),
+            at: pt_nm(h.at),
             layers: 0,
             shapes: Vec::new(),
             drill: Some(Shape::Circle {
-                c: to_nm(h.at),
-                r: len_nm(h.drill / 2.0),
+                c: pt_nm(h.at),
+                r: core_nm(h.drill_nm) / 2,
             }),
             pin_type: PinType::Unknown,
             pin_function: String::new(),
@@ -305,18 +326,18 @@ pub fn board_of(project: &Project) -> Option<Adapted> {
         b.tracks.push(bm::Track {
             net: net_of(Some(t.net)),
             layer,
-            a: to_nm(t.start),
-            b: to_nm(t.end),
-            width: len_nm(t.width),
+            a: pt_nm(t.start),
+            b: pt_nm(t.end),
+            width: core_nm(t.width_nm),
             arc: false,
         });
     }
     for v in project.vias.iter() {
         b.vias.push(bm::Via {
             net: net_of(Some(v.net)),
-            at: to_nm(v.position),
-            diameter: len_nm(v.diameter),
-            drill: len_nm(v.drill),
+            at: pt_nm(v.position),
+            diameter: core_nm(v.diameter_nm),
+            drill: core_nm(v.drill_nm),
             layers: mask(&slots, |l| v.on(l, &all_layers)),
         });
     }
