@@ -45,7 +45,11 @@ const TOLERANCE: std::ops::RangeInclusive<f64> = 1e-8..=1e-3;
 
 /// Functions that match the shape but decide no connectivity: (file,
 /// function, why). A stale entry fails the check.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[];
+const EXCEPTIONS: &[(&str, &str, &str)] = &[(
+    "crates/editor-core/src/layout/pair.rs",
+    "route",
+    "matches a just-emitted RouteRequest in edits.add against its nm-quantized continuation (2 nm rounding slack, not copper connectivity)",
+)];
 
 /// What one function does.
 #[derive(Default)]

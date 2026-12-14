@@ -40,7 +40,7 @@ const SOURCE: (&str, &str, &str) = (
 const DERIVE: &[&str] = &["track_shape", "track_outline", "shape_contour"];
 
 /// Fields that hold copper geometry in the document.
-const FIELDS: &[&str] = &["computed", "diameter"];
+const FIELDS: &[&str] = &["computed", "diameter", "diameter_nm"];
 
 /// Functions that read copper geometry for something other than drawing
 /// the document's copper: (file, function, why). A stale entry fails.

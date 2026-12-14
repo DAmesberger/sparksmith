@@ -1077,7 +1077,7 @@ fn measure_inference_ms(
         let _ = l6.predict(&state);
     }
     if let Some(ref l3a) = strategy.l3a {
-        let feats = extract_l3a_features(&[], &space, project.board_size);
+        let feats = extract_l3a_features(&[], &space, project.board_size.to_mm_f64());
         for f in &feats {
             let _ = l3a.order_key(f);
         }
