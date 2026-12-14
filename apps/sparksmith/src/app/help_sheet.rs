@@ -1025,6 +1025,8 @@ impl App {
             .or_else(|| self.palette.is_open().then(|| "panel/palette".into()));
         let opened = if let Some(id) = id {
             self.help.open_topic(&id)
+        } else if self.in_home() {
+            self.help.open_topic("guide/first-board")
         } else if let Some((code, fix)) =
             self.issues.selection_help(&self.engine, &self.selection())
         {

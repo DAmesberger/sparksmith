@@ -150,6 +150,26 @@ pub struct Chord {
     pub alt: bool,
 }
 
+/// Whether `key` is a desktop function key (`F1`–`F12`) that may arrive via
+/// either logical `key` or `physical_key` on Linux X11 / winit / Xvfb.
+pub fn is_function_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::F1
+            | egui::Key::F2
+            | egui::Key::F3
+            | egui::Key::F4
+            | egui::Key::F5
+            | egui::Key::F6
+            | egui::Key::F7
+            | egui::Key::F8
+            | egui::Key::F9
+            | egui::Key::F10
+            | egui::Key::F11
+            | egui::Key::F12
+    )
+}
+
 impl Chord {
     pub const fn key(key: egui::Key) -> Self {
         Self {
@@ -294,21 +314,7 @@ impl Chord {
     /// stale global modifier state never suppresses a clean key press.
     pub fn consume(self, ctx: &egui::Context) -> bool {
         ctx.input_mut(|i| {
-            let is_fn = matches!(
-                self.key,
-                egui::Key::F1
-                    | egui::Key::F2
-                    | egui::Key::F3
-                    | egui::Key::F4
-                    | egui::Key::F5
-                    | egui::Key::F6
-                    | egui::Key::F7
-                    | egui::Key::F8
-                    | egui::Key::F9
-                    | egui::Key::F10
-                    | egui::Key::F11
-                    | egui::Key::F12
-            );
+            let is_fn = is_function_key(self.key);
             let pos = i.events.iter().position(|event| {
                 matches!(
                     event,
@@ -316,9 +322,10 @@ impl Chord {
                         key,
                         physical_key,
                         pressed: true,
-                        repeat: false,
+                        repeat,
                         modifiers,
-                    } if (*key == self.key || (is_fn && *physical_key == Some(self.key)))
+                    } if (!*repeat || is_fn)
+                        && (*key == self.key || (is_fn && *physical_key == Some(self.key)))
                         && self.matches(*modifiers)
                 )
             });
@@ -479,6 +486,8 @@ pub enum AppCommand {
     Palette,
     Help,
     Shortcuts,
+    /// Return to the Home start screen (`file.home`).
+    Home,
     New,
     Open,
     /// Open a copy of the bundled example board.
@@ -743,7 +752,7 @@ impl Command {
                 A::Copy => "entry/schematic.copy",
                 A::Paste => "entry/schematic.paste",
                 A::SelectAll | A::FitView => "panel/properties",
-                A::ClearRecent | A::Quit | A::CloseWindow => "panel/files",
+                A::Home | A::ClearRecent | A::Quit | A::CloseWindow => "panel/files",
             },
             Action::Ribbon(Workspace::Pcb, RibbonEvent::Tool(id)) => match id {
                 "route" => "entry/layout.route_apply",
@@ -1442,6 +1451,9 @@ fn defaults() -> Vec<Command> {
             .chord(Chord::cmd(K::W))
             .icon("close")
             .keywords("exit quit"),
+        app("file.home", "Home", A::Home)
+            .icon("open")
+            .keywords("home start welcome screen recent projects"),
         app("file.new", "New project", A::New)
             .chord(Chord::cmd(K::N))
             .icon("new"),

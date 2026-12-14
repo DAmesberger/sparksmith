@@ -80,6 +80,8 @@ pub const APP: &[Entry] = &[
 ];
 
 pub const FILE: &[Entry] = &[
+    C("file.home", "Home"),
+    Sep,
     C("file.new", "New Project"),
     C("file.open", "Open…"),
     Entry::Recent,
@@ -174,6 +176,8 @@ pub const BAR: &[(&str, &[Entry])] = &[
 /// The in-window File menu, as Solidcraft's: the File items, then the
 /// app's own windows and Quit (Close Window is Quit in a one-window app).
 pub const IN_WINDOW_FILE: &[Entry] = &[
+    C("file.home", "Home"),
+    Sep,
     C("file.new", "New project"),
     C("file.open", "Open…"),
     Entry::Recent,

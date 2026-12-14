@@ -29,6 +29,19 @@ const LOGO_SIZE: f32 = 28.0;
 const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
 const PROMPT_DATA_ID: &str = "sparksmith-welcome-prompt-text";
 const PROMPT_EDIT_ID: &str = "sparksmith-welcome-prompt-edit";
+const PROMPT_FOCUS_ID: &str = "sparksmith-welcome-prompt-focus";
+
+/// Focusable egui ID of the Home hero composer text field.
+#[cfg(test)]
+pub(super) fn composer_id() -> egui::Id {
+    egui::Id::unique(PROMPT_EDIT_ID)
+}
+
+/// Request focus for the Home hero composer after pointer-click handling finishes.
+pub(super) fn request_composer_focus(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PROMPT_FOCUS_ID), true));
+    ctx.request_repaint();
+}
 const SHOW_ALL_RECENT_ID: &str = "sparksmith-home-show-all-recent";
 /// Default number of recent project cards shown before "Show all".
 const DEFAULT_RECENT_CARDS: usize = 2;
@@ -217,18 +230,26 @@ pub(super) fn show(
                     // 3. Quick starter prompt chips ("Try  [ESP32-S3...] [USB-C PD...] [RP2040...]")
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(t.space_8, t.space_6);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Try").size(t.font_small).color(t.text_dim),
-                            )
-                            .selectable(false),
+                        let try_font = egui::FontId::proportional(t.font_small);
+                        let try_galley =
+                            ui.painter()
+                                .layout_no_wrap("Try".to_owned(), try_font, t.text_dim);
+                        let (try_rect, _) = ui.allocate_exact_size(
+                            vec2(try_galley.size().x, t.control_height),
+                            Sense::hover(),
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                try_rect.left(),
+                                try_rect.center().y - try_galley.size().y * 0.5,
+                            ),
+                            try_galley,
+                            t.text_dim,
                         );
                         for (chip_label, full_prompt) in STARTER_PROMPTS {
                             if starter_chip(ui, chip_label).clicked() {
                                 prompt_text = full_prompt.to_owned();
-                                choice = Some(Choice::BuildBoardWithAi {
-                                    prompt: full_prompt.to_owned(),
-                                });
+                                request_composer_focus(&ctx);
                             }
                         }
                     });
@@ -339,13 +360,19 @@ fn render_composer(
             .hint_text("Describe the board: function, connectors, power, layers, size…")
             .char_limit(4000);
         let resp = ui.add(edit);
+        if ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(PROMPT_FOCUS_ID)))
+            .unwrap_or(false)
+        {
+            resp.request_focus();
+        }
 
         if had_focus && submit_hotkey && !prompt_text.trim().is_empty() {
             *choice = Some(Choice::BuildBoardWithAi {
                 prompt: prompt_text.trim().to_owned(),
             });
         }
-        let _ = resp;
 
         // Bottom control bar inside the composer card.
         ui.horizontal(|ui| {
@@ -412,7 +439,14 @@ fn render_composer(
 
 fn render_start_column(ui: &mut Ui, has_example: bool, choice: &mut Option<Choice>) {
     let t = Tokens::get();
-    section_caption(ui, "START");
+    let header_h = (t.font_small + t.space_8).max(20.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), header_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            section_caption(ui, "START");
+        },
+    );
     ui.add_space(t.space_8);
     ui.spacing_mut().item_spacing.y = t.space_4;
 
@@ -466,17 +500,22 @@ fn render_recent_column(
     let available: Vec<&RecentItem> = state.recent.iter().filter(|item| item.available).collect();
     let has_more = available.len() > DEFAULT_RECENT_CARDS;
 
-    ui.horizontal(|ui| {
-        section_caption(ui, "RECENT");
-        if has_more {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if *show_all { "Show fewer" } else { "Show all" };
-                if quiet_accent_link(ui, label).clicked() {
-                    *show_all = !*show_all;
-                }
-            });
-        }
-    });
+    let header_h = (t.font_small + t.space_8).max(20.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), header_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            section_caption(ui, "RECENT");
+            if has_more {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if *show_all { "Show fewer" } else { "Show all" };
+                    if quiet_accent_link(ui, label).clicked() {
+                        *show_all = !*show_all;
+                    }
+                });
+            }
+        },
+    );
     ui.add_space(t.space_8);
 
     // 1. Highlighted Crash Recovery row(s) FIRST when an unsaved recovery snapshot exists.
@@ -1292,6 +1331,129 @@ mod tests {
             ax.app.engine.project().name == "Recovered Sensor"
         })?;
         assert_eq!(ax2.app.stage, WorkspaceStage::Project);
+        Ok(())
+    }
+
+    #[test]
+    fn home_ux_fixes_top_bar_help_assistant_starter_chips_and_file_home() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
+        ax.app.enter_home();
+        ax.settle();
+
+        // P2-3: Dead Save / Undo / Redo / Browser icons are hidden on Home.
+        for label in [
+            "Save project",
+            "Undo",
+            "Redo",
+            "Show Browser",
+            "Hide Browser",
+        ] {
+            assert!(
+                ax.find_prefix(Role::Button, label).is_err(),
+                "{label} should be hidden on Home: {}",
+                ax.dump()
+            );
+        }
+
+        // P2-2: START and RECENT section captions align on the same Y baseline.
+        let start_y = ax.find(Role::Label, "START")?.rect.center().y;
+        let recent_y = ax.find(Role::Label, "RECENT")?.rect.center().y;
+        assert!(
+            (start_y - recent_y).abs() <= 1.0,
+            "START ({start_y}) and RECENT ({recent_y}) headers must align"
+        );
+
+        // P1-6: Clicking top-bar Assistant button on Home focuses the Home composer
+        // and does NOT spawn an Untitled project.
+        ax.click(Role::Button, "Show Assistant (⇧⌘A)")
+            .or_else(|_| ax.click(Role::Button, "Show Assistant (Ctrl+Shift+A)"))?;
+        ax.settle();
+        assert_eq!(
+            ax.app.stage,
+            WorkspaceStage::Home,
+            "Assistant button on Home must not dismiss Home"
+        );
+        assert_eq!(
+            ax.ctx.memory(|m| m.focused()),
+            Some(composer_id()),
+            "Assistant button on Home should focus the Home composer"
+        );
+
+        // P1-5: Top-bar "?" icon opens Offline Help (NOT Report Issue) while staying on Home.
+        ax.click(Role::Button, "Help (F1)")?;
+        ax.settle();
+        assert!(ax.app.help.open, "top-bar ? must open Offline Help");
+        assert!(
+            !ax.app.feedback_modal.open,
+            "top-bar ? must not open Report Issue"
+        );
+        assert!(ax.has(Role::Button, "Close help"));
+        ax.click(Role::Button, "Close help")?;
+        ax.settle();
+
+        // P1-5 & P2-7: Report Issue opened from Home records workspace='home' and closes on Esc.
+        ax.app.open_feedback_modal(
+            &ax.ctx.clone(),
+            sparksmith_assist::hub_review::FeedbackEntryPoint::HelpMenu,
+            None,
+        );
+        ax.until("feedback modal opened", |ax| ax.app.feedback_modal.open)?;
+        assert_eq!(ax.app.feedback_modal.workspace, "home");
+        assert!(ax.app.feedback_modal.repro_bundle_json.is_none());
+        ax.key(egui::Key::Escape);
+        ax.settle();
+        assert!(
+            !ax.app.feedback_modal.open,
+            "Escape must close the Report Issue modal"
+        );
+
+        // P1-7: Clicking a starter chip fills the Home composer and keeps Home open.
+        ax.click(Role::Button, "ESP32-S3 USB-C sensor node")?;
+        ax.settle();
+        assert_eq!(
+            ax.app.stage,
+            WorkspaceStage::Home,
+            "Starter chip must populate composer rather than bypassing it"
+        );
+        let stored_prompt = ax
+            .ctx
+            .data(|d| d.get_temp::<String>(egui::Id::unique(PROMPT_DATA_ID)))
+            .unwrap_or_default();
+        assert!(
+            stored_prompt.contains("ESP32-S3 USB-C sensor node"),
+            "Starter chip must populate Home composer text: {stored_prompt:?}"
+        );
+
+        // P1-7: Submitting to build-board and clicking Accept and continue with no AI model
+        // shows inline refusal + "Connect a model…" instead of silently doing nothing.
+        ax.click(Role::Button, "Start building →")?;
+        ax.settle();
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
+        ax.until("workflow card offered", |ax| {
+            ax.has(Role::Button, "Accept and continue")
+        })?;
+        ax.click(Role::Button, "Accept and continue")?;
+        ax.settle();
+        assert!(
+            ax.texts
+                .iter()
+                .any(|t| t.contains("Cannot start without an AI model")),
+            "Accept without a model must show inline refusal: {:?}",
+            ax.texts
+        );
+        assert!(
+            ax.has(Role::Button, "Connect a model…"),
+            "Inline Connect a model… button should be shown"
+        );
+
+        // P1-6: File › Home returns cleanly from Project to Home.
+        ax.app.run_command(&ax.ctx.clone(), "file.home");
+        ax.settle();
+        assert_eq!(ax.app.stage, WorkspaceStage::Home);
         Ok(())
     }
 }

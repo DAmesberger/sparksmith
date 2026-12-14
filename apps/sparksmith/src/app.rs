@@ -301,6 +301,8 @@ pub struct App {
     capture: Option<capture::CaptureDriver>,
     /// Last PCB block selection seen, for bidirectional cross-probe sync with Schematic.
     last_pcb_block: Option<sparksmith_core::Id>,
+    /// In-app UI theme preference (`System | Light | Dark`), persisted in `interface-prefs.json`.
+    pub(crate) theme_preference: settings_window::ThemePreference,
 }
 
 impl App {
@@ -318,7 +320,8 @@ impl App {
         // What a new project starts with (fab profile, stackup, board
         // size), from the shipped library, once.
         sparksmith_io::new_project::shipped()?;
-        follow_system_theme(&cc.egui_ctx, true);
+        let interface_prefs = settings_window::load_interface_prefs(None);
+        follow_system_theme(&cc.egui_ctx, interface_prefs.theme, true);
         // Solidcraft's icons and glyphs, which its UI kit draws only once
         // a host installs them (once per process).
         sparksmith_ui::icon_svg::install();
@@ -451,6 +454,9 @@ impl App {
             },
         );
         app.gpu_backend_label = gpu_backend_label;
+        app.theme_preference = interface_prefs.theme;
+        app.settings_window.theme_preference = interface_prefs.theme;
+        app.settings_window.auto_reload_linked_design = interface_prefs.auto_reload_linked_design;
         if start_in_home {
             app.enter_home();
         } else {
@@ -601,6 +607,7 @@ impl App {
             welcome: None,
             capture: capture::CaptureDriver::from_env(),
             last_pcb_block: None,
+            theme_preference: settings_window::ThemePreference::System,
         }
     }
 
@@ -2159,6 +2166,7 @@ impl App {
             thumbnails: _,
             capture: _,
             last_pcb_block,
+            theme_preference: _,
         } = self;
         *opening = engine.opening();
         autoroute.cancel();
@@ -2219,10 +2227,14 @@ impl App {
         } else {
             sparksmith_assist::hub_review::FeedbackCategory::UiUx
         };
-        let workspace = match self.workspace {
-            Workspace::Part => "part",
-            Workspace::Schematic => "schematic",
-            Workspace::Pcb => "pcb",
+        let workspace = if self.in_home() {
+            "home"
+        } else {
+            match self.workspace {
+                Workspace::Part => "part",
+                Workspace::Schematic => "schematic",
+                Workspace::Pcb => "pcb",
+            }
         }
         .to_owned();
         let mut open_panels = Vec::new();
@@ -2254,7 +2266,8 @@ impl App {
             self.extract_chat_feedback_context(chat_turn_id)
         };
 
-        let repro_bundle_json = if !locked_sovereign
+        let repro_bundle_json = if !self.in_home()
+            && !locked_sovereign
             && sparksmith_assist::reproducer::check_reproducer_upload_allowed(
                 privacy_mode,
                 locked_sovereign,
@@ -2901,6 +2914,8 @@ impl App {
 
     /// Enter the clean Home start screen without tearing down the lazy engine.
     pub(crate) fn enter_home(&mut self) {
+        self.assistant.open = false;
+        self.help.close();
         self.stage = WorkspaceStage::Home;
         self.welcome = Some(self.engine.revision());
     }
@@ -3053,7 +3068,7 @@ impl eframe::App for App {
         if self.steps.more() {
             ctx.request_repaint();
         }
-        follow_system_theme(&ctx, false);
+        follow_system_theme(&ctx, self.theme_preference, false);
         self.system_fonts(&ctx);
         crate::kit::text::fit_tooltips(&ctx);
         // An open right-click menu owns the keys; before anyone reads them.
@@ -3282,11 +3297,21 @@ fn updating_chip(
 /// would keep its launch theme. The window is left to follow the system,
 /// as Solidcraft's `prefs::sync_window_theme` does (MIT option; see
 /// ATTRIBUTION.md).
-fn follow_system_theme(ctx: &egui::Context, force: bool) {
+fn follow_system_theme(
+    ctx: &egui::Context,
+    preference: settings_window::ThemePreference,
+    force: bool,
+) {
     if force {
         ctx.options_mut(|o| o.sync_window_theme = false);
     }
-    let dark = ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark);
+    let dark = match preference {
+        settings_window::ThemePreference::Light => false,
+        settings_window::ThemePreference::Dark => true,
+        settings_window::ThemePreference::System => {
+            ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark)
+        }
+    };
     if force || dark != theme::is_dark() {
         theme::set_dark(dark);
         theme::apply(ctx);
@@ -3628,7 +3653,7 @@ mod theme_tests {
     #[test]
     fn following_the_system_theme_leaves_the_window_appearance_alone() {
         let ctx = egui::Context::default();
-        super::follow_system_theme(&ctx, true);
+        super::follow_system_theme(&ctx, super::settings_window::ThemePreference::System, true);
         for _ in 0..3 {
             let output = crate::test_frame::run(
                 &ctx,
@@ -3636,7 +3661,13 @@ mod theme_tests {
                     system_theme: Some(egui::Theme::Dark),
                     ..Default::default()
                 },
-                |ui| super::follow_system_theme(ui.ctx(), false),
+                |ui| {
+                    super::follow_system_theme(
+                        ui.ctx(),
+                        super::settings_window::ThemePreference::System,
+                        false,
+                    );
+                },
             );
             let told: Vec<_> = output
                 .viewport_output
@@ -3646,6 +3677,59 @@ mod theme_tests {
                 .collect();
             assert!(told.is_empty(), "{told:?}");
         }
+    }
+
+    #[test]
+    fn theme_preference_light_applies_immediately_and_persists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::settings_window::{
+            InterfacePrefs, ThemePreference, load_interface_prefs, save_interface_prefs,
+            search_settings,
+        };
+        let dir = tempfile::tempdir()?;
+        let prefs = InterfacePrefs {
+            auto_reload_linked_design: true,
+            theme: ThemePreference::Light,
+        };
+        save_interface_prefs(Some(dir.path()), prefs);
+        let reloaded = load_interface_prefs(Some(dir.path()));
+        assert_eq!(reloaded, prefs);
+
+        let ctx = egui::Context::default();
+        // Start in Dark with no system theme (Linux X11/Xvfb case).
+        super::follow_system_theme(&ctx, ThemePreference::System, true);
+        assert!(sparksmith_ui::theme::is_dark());
+
+        // Switching to Light applies Light visuals on the very next frame even
+        // when `system_theme` is `None`.
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                system_theme: None,
+                ..Default::default()
+            },
+            |ui| super::follow_system_theme(ui.ctx(), ThemePreference::Light, false),
+        );
+        assert!(
+            !sparksmith_ui::theme::is_dark(),
+            "ThemePreference::Light must switch Tokens to Light immediately"
+        );
+        assert_eq!(
+            ctx.theme(),
+            egui::Theme::Light,
+            "ThemePreference::Light must apply light egui visuals immediately"
+        );
+
+        // Live search for "theme" finds Interface › Theme.
+        let hits = search_settings("theme");
+        assert!(
+            hits.iter().any(|e| e.label == "Theme"),
+            "searching 'theme' should find Interface › Theme"
+        );
+
+        // Restore Dark so parallel tests in the same process aren't perturbed.
+        super::follow_system_theme(&ctx, ThemePreference::Dark, true);
+        Ok(())
     }
 }
 

@@ -155,32 +155,32 @@ pub(crate) fn setting_row<R>(
 
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::hover());
 
+    // Use `new_child` (not `scope_builder`) so neither column's shorter
+    // `min_rect` can rewind the parent `ui`'s vertical cursor backwards over
+    // wrapped multi-line descriptions.
     let left_rect = Rect::from_min_size(
         egui::pos2(rect.left(), rect.top() + pad_y),
         vec2(left_w, (rect.height() - 2.0 * pad_y).max(0.0)),
     );
-    let label_id = ui
-        .scope_builder(
-            UiBuilder::new()
-                .max_rect(left_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = t.space_2;
-                let extra = (left_rect.height() - text_h).max(0.0) * 0.5;
-                if extra > 0.5 {
-                    ui.add_space(extra);
-                }
-                let mut title_resp = ui.add(egui::Label::new(title_galley));
-                if help_topic.is_some() {
-                    title_resp = title_resp.on_hover_text(format!("{label} — press F1 for help"));
-                }
-                if let Some(desc) = desc_galley {
-                    ui.add(egui::Label::new(desc));
-                }
-                title_resp.id
-            },
-        )
-        .inner;
+    let mut left_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    left_ui.spacing_mut().item_spacing.y = t.space_2;
+    let extra = (left_rect.height() - text_h).max(0.0) * 0.5;
+    if extra > 0.5 {
+        left_ui.add_space(extra);
+    }
+    let mut title_resp = left_ui.add(egui::Label::new(title_galley));
+    if help_topic.is_some() {
+        title_resp = title_resp.on_hover_text(format!("{label} — press F1 for help"));
+    }
+    if let Some(desc) = desc_galley {
+        left_ui.add(egui::Label::new(desc));
+    }
+    let label_id = title_resp.id;
+    let left_bottom = left_ui.min_rect().bottom();
 
     let right_rect = Rect::from_min_max(
         egui::pos2(
@@ -189,27 +189,33 @@ pub(crate) fn setting_row<R>(
         ),
         rect.max,
     );
-    let result = ui
-        .scope_builder(
-            UiBuilder::new()
-                .id_salt(label)
-                .max_rect(right_rect)
-                .layout(Layout::right_to_left(Align::Center)),
-            |ui| {
-                ui.spacing_mut().text_edit_width = right_w;
-                if !label.is_empty() {
-                    ui.data_mut(|d| d.insert_temp(kit_row_label_id(), label_id));
-                }
-                let inner = control(ui);
-                if !label.is_empty() {
-                    ui.data_mut(|d| d.remove::<Id>(kit_row_label_id()));
-                }
-                inner
-            },
-        )
-        .inner;
+    let mut right_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt(label)
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right_ui.spacing_mut().text_edit_width = right_w;
+    if !label.is_empty() {
+        right_ui.data_mut(|d| d.insert_temp(kit_row_label_id(), label_id));
+    }
+    let result = control(&mut right_ui);
+    if !label.is_empty() {
+        right_ui.data_mut(|d| d.remove::<Id>(kit_row_label_id()));
+    }
+    let right_bottom = right_ui.min_rect().bottom();
 
-    decorate_row(ui, rect, label, help_topic);
+    let final_bottom = rect
+        .bottom()
+        .max(left_bottom + pad_y)
+        .max(right_bottom + pad_y);
+    if final_bottom > rect.bottom() {
+        let extra_h = (final_bottom - rect.bottom()).ceil();
+        let _ = ui.allocate_exact_size(vec2(total_w, extra_h), Sense::hover());
+    }
+    let full_rect = Rect::from_min_max(rect.min, egui::pos2(rect.right(), final_bottom));
+
+    decorate_row(ui, full_rect, label, help_topic);
     result
 }
 
@@ -544,4 +550,99 @@ pub(crate) fn rail_search_input(ui: &mut Ui, id: Id, query: &mut String) -> Resp
         query.clear();
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P1-1: Multi-line wrapped row descriptions (2-4 lines) must reserve their
+    /// full height so the divider and following row never overlap them.
+    #[test]
+    fn multiline_setting_rows_never_overlap_next_row_or_divider() {
+        let ctx = egui::Context::default();
+        let mut row1_rect = Rect::NOTHING;
+        let mut divider_rect = Rect::NOTHING;
+        let mut row2_rect = Rect::NOTHING;
+        let mut row3_rect = Rect::NOTHING;
+        let mut toggle_val = true;
+
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_width(540.0);
+            card(ui, "test-overlap-card", |ui| {
+                let y0 = ui.cursor().min.y;
+                setting_row(
+                    ui,
+                    "AI mode",
+                    "Sign in to your Sparksmith account to choose. The Free plan uses EU Sovereign; EU Hybrid and Frontier require Personal or Team.",
+                    None,
+                    310.0,
+                    |ui| {
+                        let _ = segmented(
+                            ui,
+                            "test-seg",
+                            0u8,
+                            &[
+                                (0u8, "EU Sovereign", None, false),
+                                (1u8, "EU Hybrid", None, false),
+                                (2u8, "Frontier", None, false),
+                            ],
+                        );
+                    },
+                );
+                let y1 = ui.cursor().min.y;
+                row1_rect = Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(540.0, y1));
+
+                divider(ui);
+                let y2 = ui.cursor().min.y;
+                divider_rect = Rect::from_min_max(egui::pos2(0.0, y1), egui::pos2(540.0, y2));
+
+                setting_row(
+                    ui,
+                    "Provider",
+                    "Sparksmith AI uses your account credit; other providers use your own key or local server",
+                    None,
+                    224.0,
+                    |ui| {
+                        let _ = ui_kit::button(ui, "Anthropic", ui_kit::Button::Normal);
+                    },
+                );
+                let y3 = ui.cursor().min.y;
+                row2_rect = Rect::from_min_max(egui::pos2(0.0, y2), egui::pos2(540.0, y3));
+
+                divider(ui);
+                let y4 = ui.cursor().min.y;
+                let _ = toggle_row(
+                    ui,
+                    "Hold for",
+                    "Delay before shortcut badges appear when holding the modifier key on desktop",
+                    None,
+                    &mut toggle_val,
+                );
+                let y5 = ui.cursor().min.y;
+                row3_rect = Rect::from_min_max(egui::pos2(0.0, y4), egui::pos2(540.0, y5));
+            });
+        });
+
+        assert!(
+            row1_rect.height() >= 70.0,
+            "4-line description row should expand vertically: {row1_rect:?}"
+        );
+        assert!(
+            row1_rect.bottom() <= divider_rect.top() + 0.01,
+            "row1 overlaps divider: row1={row1_rect:?}, divider={divider_rect:?}"
+        );
+        assert!(
+            divider_rect.bottom() <= row2_rect.top() + 0.01,
+            "divider overlaps row2: divider={divider_rect:?}, row2={row2_rect:?}"
+        );
+        assert!(
+            row1_rect.bottom() <= row2_rect.top() + 0.01,
+            "row1 overlaps row2: row1={row1_rect:?}, row2={row2_rect:?}"
+        );
+        assert!(
+            row2_rect.bottom() <= row3_rect.top() + 0.01,
+            "row2 overlaps row3: row2={row2_rect:?}, row3={row3_rect:?}"
+        );
+    }
 }

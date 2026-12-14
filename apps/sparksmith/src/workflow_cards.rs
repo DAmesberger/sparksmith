@@ -69,6 +69,8 @@ pub(crate) enum CardAction {
     PickProject { card: String, picker: ProjectPicker },
     /// Stop: the run ends at the next step boundary; what completed stays.
     Stop { run: String },
+    /// Open Settings › AI so the user can connect an AI model or sign in.
+    ConnectModel,
 }
 
 /// A document a datasheet field holds: read off the UI thread for its
@@ -110,6 +112,8 @@ enum Item {
         offer: Offer,
         fields: Vec<FieldEdit>,
         state: State,
+        /// Inline refusal shown on the card if accepting failed (e.g. no model connected).
+        error: Option<String>,
     },
     Run {
         run: String,
@@ -316,6 +320,7 @@ impl WorkflowCards {
                     offer: old,
                     fields: own,
                     state: State::Waiting,
+                    ..
                 } if old.workflow == offer.workflow => Some((idx, card.clone(), old, own)),
                 _ => None,
             });
@@ -350,6 +355,7 @@ impl WorkflowCards {
             offer,
             fields,
             state: State::Waiting,
+            error: None,
         });
         card
     }
@@ -563,16 +569,23 @@ impl WorkflowCards {
     }
 
     /// Card `card` was accepted but its run could not start: it asks again
-    /// (Accept and continue, Just chat). Returns its workflow's title.
-    pub(crate) fn reopen(&mut self, card: &str) -> Option<String> {
+    /// (Accept and continue, Just chat), showing an optional inline refusal
+    /// directly on the card. Returns its workflow's title.
+    pub(crate) fn reopen_with_error(
+        &mut self,
+        card: &str,
+        message: Option<String>,
+    ) -> Option<String> {
         self.items.iter_mut().find_map(|item| match item {
             Item::Offer {
                 card: c,
                 offer,
                 state,
+                error,
                 ..
             } if c == card => {
                 *state = State::Waiting;
+                *error = message.clone();
                 Some(offer.title.clone())
             }
             _ => None,
@@ -1211,6 +1224,7 @@ impl WorkflowCards {
                     offer,
                     fields,
                     state,
+                    error,
                 } => {
                     if let State::Answered(how) = state {
                         answered(ui, &offer.title, how, fields);
@@ -1225,9 +1239,30 @@ impl WorkflowCards {
                     let mut inputs = offer.inputs.clone();
                     let shown =
                         show_compact(ui, card, &view, fields, active, &candidates, &mut toggle);
+                    let mut connect_clicked = false;
+                    if let Some(msg) = error.as_deref() {
+                        ui.add_space(4.0);
+                        crate::kit::refusal_wrapped(ui, msg);
+                        ui.add_space(4.0);
+                        crate::kit::actions(ui, |ui| {
+                            if sparksmith_ui::ui_kit::button(
+                                ui,
+                                "Connect a model…",
+                                sparksmith_ui::ui_kit::Button::Primary,
+                            )
+                            .clicked()
+                            {
+                                connect_clicked = true;
+                            }
+                        });
+                    }
+                    if connect_clicked {
+                        return Some(CardAction::ConnectModel);
+                    }
                     match shown? {
                         Compact::Accept(values) => {
                             *state = State::Answered("Accepted");
+                            *error = None;
                             for field in fields.iter() {
                                 inputs.remove(&input_name(&field.card));
                             }
@@ -1240,6 +1275,7 @@ impl WorkflowCards {
                         }
                         Compact::Decline => {
                             *state = State::Answered("Just chat");
+                            *error = None;
                             Some(CardAction::JustChat { card: card.clone() })
                         }
                         Compact::Pick { input, accept } => Some(CardAction::PickFiles {

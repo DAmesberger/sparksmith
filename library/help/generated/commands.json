@@ -515,6 +515,26 @@
     ]
   },
   {
+    "id": "command/file.home",
+    "title": "Home",
+    "summary": "Home from any workspace.",
+    "since": "0.1.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "panel/files"
+    },
+    "keywords": [
+      "home",
+      "start",
+      "welcome",
+      "screen",
+      "recent",
+      "projects"
+    ]
+  },
+  {
     "id": "command/file.import-kicad",
     "title": "Import KiCad project…",
     "summary": "Import KiCad project from any workspace.",

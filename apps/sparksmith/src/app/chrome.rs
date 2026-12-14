@@ -172,6 +172,8 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     if cfg!(target_os = "macos") {
                         ui.add_space(TRAFFIC_LIGHTS);
+                    } else {
+                        ui.add_space(t.space_10);
                     }
                     ui.label(
                         egui::RichText::new(sparksmith_core::product::NAME)
@@ -181,36 +183,38 @@ impl App {
                     ui.add_space(t.space_8);
                     self.file_menu(ui);
                     let in_home = self.in_home();
-                    let save = self.with_shortcut("Save project", AppCommand::Save);
-                    let button = bar_icon(ui, "save", &save, !in_home && !self.files.busy());
-                    reveal::register(&ctx, Target::App(AppCommand::Save), button.rect);
-                    if button.clicked() {
-                        self.files.request(Action::Save);
-                    }
-                    let undo = self.with_shortcut("Undo", AppCommand::Undo);
-                    let button = bar_icon(ui, "undo", &undo, !in_home && self.engine.can_undo());
-                    reveal::register(&ctx, Target::App(AppCommand::Undo), button.rect);
-                    if button.clicked() {
-                        self.history(false);
-                    }
-                    let redo = self.with_shortcut("Redo", AppCommand::Redo);
-                    let button = bar_icon(ui, "redo", &redo, !in_home && self.engine.can_redo());
-                    reveal::register(&ctx, Target::App(AppCommand::Redo), button.rect);
-                    if button.clicked() {
-                        self.history(true);
-                    }
-                    let browser = self.with_shortcut(
-                        if self.browser_visible {
-                            "Hide Browser"
-                        } else {
-                            "Show Browser"
-                        },
-                        AppCommand::ToggleBrowser,
-                    );
-                    let button = bar_icon(ui, "list", &browser, !in_home);
-                    reveal::register(&ctx, Target::App(AppCommand::ToggleBrowser), button.rect);
-                    if button.clicked() {
-                        self.toggle_browser();
+                    if !in_home {
+                        let save = self.with_shortcut("Save project", AppCommand::Save);
+                        let button = bar_icon(ui, "save", &save, !self.files.busy());
+                        reveal::register(&ctx, Target::App(AppCommand::Save), button.rect);
+                        if button.clicked() {
+                            self.files.request(Action::Save);
+                        }
+                        let undo = self.with_shortcut("Undo", AppCommand::Undo);
+                        let button = bar_icon(ui, "undo", &undo, self.engine.can_undo());
+                        reveal::register(&ctx, Target::App(AppCommand::Undo), button.rect);
+                        if button.clicked() {
+                            self.history(false);
+                        }
+                        let redo = self.with_shortcut("Redo", AppCommand::Redo);
+                        let button = bar_icon(ui, "redo", &redo, self.engine.can_redo());
+                        reveal::register(&ctx, Target::App(AppCommand::Redo), button.rect);
+                        if button.clicked() {
+                            self.history(true);
+                        }
+                        let browser = self.with_shortcut(
+                            if self.browser_visible {
+                                "Hide Browser"
+                            } else {
+                                "Show Browser"
+                            },
+                            AppCommand::ToggleBrowser,
+                        );
+                        let button = bar_icon(ui, "list", &browser, true);
+                        reveal::register(&ctx, Target::App(AppCommand::ToggleBrowser), button.rect);
+                        if button.clicked() {
+                            self.toggle_browser();
+                        }
                     }
                     let palette = self.with_shortcut("Command palette", AppCommand::Palette);
                     let button = bar_icon(ui, "zoom", &palette, true);
@@ -237,20 +241,11 @@ impl App {
                     // then let `document_tab` fill and truncate the remaining middle.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(t.space_4);
-                        let report_tip =
-                            self.with_shortcut("Report UI Issue…", AppCommand::ReportIssue);
-                        let report_btn = bar_icon(ui, "help", &report_tip, true);
-                        reveal::register(
-                            &ctx,
-                            Target::App(AppCommand::ReportIssue),
-                            report_btn.rect,
-                        );
-                        if report_btn.clicked() {
-                            self.open_feedback_modal(
-                                &ctx,
-                                sparksmith_assist::hub_review::FeedbackEntryPoint::StatusBar,
-                                None,
-                            );
+                        let help_tip = self.with_shortcut("Help", AppCommand::Help);
+                        let help_btn = bar_icon(ui, "help", &help_tip, true);
+                        reveal::register(&ctx, Target::App(AppCommand::Help), help_btn.rect);
+                        if help_btn.clicked() {
+                            self.run_command(&ctx, "app.help");
                         }
                         self.account_status_chip(ui);
                         self.collab_presence_bar(ui);
@@ -452,7 +447,32 @@ impl App {
             .show(ui, |ui| {
                 if self.in_home() {
                     self.browser_visible = false;
-                    self.home_surface(ui);
+                    if self.help.open {
+                        let layout = layout(ui.max_rect(), BrowserMode::Hidden, self.browser_width);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(layout.canvas), |ui| {
+                            ui.set_clip_rect(layout.canvas);
+                            self.home_surface(ui);
+                        });
+                        let active = self.workspace_contexts();
+                        let fix = shell::column_card(
+                            &ctx,
+                            "help",
+                            layout.inspector,
+                            shell::COLUMN_CARD_INSET,
+                            |ui| {
+                                super::help_sheet::region(ui, ui.max_rect(), "panel/help", 1);
+                                self.help.show(ui, &self.engine, &self.registry, &active)
+                            },
+                        )
+                        .flatten();
+                        if let Some(fix) = fix {
+                            self.help.close();
+                            self.enter_project();
+                            self.fix(&ctx, fix);
+                        }
+                    } else {
+                        self.home_surface(ui);
+                    }
                     return;
                 }
                 let mut layout = layout(ui.max_rect(), self.browser, self.browser_width);
@@ -647,7 +667,14 @@ impl App {
                 }
                 super::welcome::Choice::BlankBoard => {
                     self.files.keep_recoveries_for_later();
-                    self.enter_project();
+                    let has_existing_project = self.files.path().is_some()
+                        || self.files.dirty()
+                        || !self.engine.project().instances.is_empty();
+                    if has_existing_project {
+                        self.files.request(crate::file_ui::Action::New);
+                    } else {
+                        self.enter_project();
+                    }
                 }
                 super::welcome::Choice::BuildBoardWithAi { prompt }
                 | super::welcome::Choice::AttachReference { prompt } => {

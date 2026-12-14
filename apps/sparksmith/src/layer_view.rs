@@ -339,14 +339,16 @@ pub fn button(
         .align_alternatives(&[])
         .gap(0.0)
         .show(|ui| {
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical()
                 .id_salt("layer-popover")
                 .min_scrolled_height(max_height)
                 .max_height(max_height)
                 .show(ui, |ui| {
                     crate::kit::form(ui, |ui| {
-                        ui.set_width(POPOVER_WIDTH);
-                        ui.set_max_width(POPOVER_WIDTH);
+                        let inner_w = POPOVER_WIDTH - t.space_8;
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
                         explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
@@ -356,6 +358,7 @@ pub fn button(
                         if let Some(pdn_controls) = pdn.as_mut() {
                             pdn_heatmap_rows(ui, pdn_controls);
                         }
+                        ui.add_space(t.space_8);
                     });
                 });
         });
@@ -481,7 +484,6 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
                 && *studio.backdrop != mode
             {
                 *studio.backdrop = mode;
-                *studio.studio_preset = mode.default_studio();
             }
         }
     });
@@ -503,16 +505,19 @@ fn studio_rows(ui: &mut Ui, studio: &mut StudioPopoverControls<'_>) {
             });
         }
         ui.add_space(t.space_4);
-        if sparksmith_ui::ui_kit::button(
-            ui,
-            "Export Studio Render…",
-            sparksmith_ui::ui_kit::Button::Normal,
-        )
-        .clicked()
-        {
-            *studio.export_studio_render = true;
-            ui.close();
-        }
+        ui.horizontal(|ui| {
+            if sparksmith_ui::ui_kit::button(
+                ui,
+                "Export Studio Render…",
+                sparksmith_ui::ui_kit::Button::Normal,
+            )
+            .clicked()
+            {
+                *studio.export_studio_render = true;
+                ui.close();
+            }
+            ui.add_space(t.space_8);
+        });
     }
     crate::kit::hint(
         ui,

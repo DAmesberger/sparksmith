@@ -38,6 +38,60 @@ const _: fn(&mut egui::Ui, &str, &str, fn(&mut egui::Ui)) = super::help_sheet::s
 
 const MAX_FILTER: usize = 128;
 
+/// In-app UI theme preference persisted in `interface-prefs.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub(crate) const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub(crate) const fn slug(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub(crate) fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// Interface preferences persisted in `<config>/interface-prefs.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InterfacePrefs {
+    pub(crate) auto_reload_linked_design: bool,
+    pub(crate) theme: ThemePreference,
+}
+
+impl Default for InterfacePrefs {
+    fn default() -> Self {
+        Self {
+            auto_reload_linked_design: true,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
 /// Category rail group heading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsGroup {
@@ -459,6 +513,21 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     // APP — Interface
     SearchEntry {
         page: SettingsPage::Interface,
+        label: "Theme",
+        description: "Follow the operating system appearance, or force Light or Dark theme",
+        keywords: &[
+            "interface",
+            "theme",
+            "appearance",
+            "light",
+            "dark",
+            "system",
+            "colour",
+            "color",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::Interface,
         label: "Group components by category",
         description: "Organise components under categories in the Browser",
         keywords: &["interface", "browser", "components", "flat", "category"],
@@ -667,6 +736,9 @@ pub(crate) struct SettingsWindow {
     /// Linked SolidCraft design auto-reload default (`interface-prefs.json`).
     pub auto_reload_linked_design: bool,
     pub auto_reload_changed: bool,
+    /// In-app UI theme preference (`interface-prefs.json`).
+    pub theme_preference: ThemePreference,
+    pub theme_changed: bool,
     interface_prefs_loaded: bool,
     /// The AI section (Settings › AI), read when the window opens.
     pub ai: super::settings_ai::AiPage,
@@ -789,6 +861,8 @@ impl Default for SettingsWindow {
             studio_changed: false,
             auto_reload_linked_design: true,
             auto_reload_changed: false,
+            theme_preference: ThemePreference::System,
+            theme_changed: false,
             interface_prefs_loaded: false,
             ai: Default::default(),
             libraries: LibrariesPage::default(),
@@ -1008,11 +1082,23 @@ impl SettingsWindow {
                 );
 
                 let query = self.search.trim().to_owned();
-                let matches = if query.is_empty() {
+                let setting_hits = if query.is_empty() {
                     Vec::new()
                 } else {
                     search_settings(&query)
                 };
+                let lower_query = query.to_lowercase();
+                let command_hits: Vec<&Command> = if query.is_empty() {
+                    Vec::new()
+                } else {
+                    registry
+                        .commands()
+                        .iter()
+                        .filter(|c| Registry::bindable(c) && matches(registry, c, &lower_query))
+                        .take(8)
+                        .collect()
+                };
+                let total_matches = setting_hits.len() + command_hits.len();
 
                 // Render left rail: live search input + DESIGN / SERVICES / APP groups.
                 let rail_inner = rail_rect.shrink2(egui::vec2(10.0, 10.0));
@@ -1058,7 +1144,13 @@ impl SettingsWindow {
                                     let page_hits = if query.is_empty() {
                                         0
                                     } else {
-                                        matches.iter().filter(|m| m.page == page).count()
+                                        let base =
+                                            setting_hits.iter().filter(|m| m.page == page).count();
+                                        if page == SettingsPage::Keyboard {
+                                            base + command_hits.len()
+                                        } else {
+                                            base
+                                        }
                                     };
                                     let active = query.is_empty() && self.page == page;
                                     let (btn_rect, resp) = ui.allocate_exact_size(
@@ -1148,25 +1240,22 @@ impl SettingsWindow {
                                     .font(type_face::semibold(t.font_page_heading))
                                     .color(t.form_ink),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let crumb = if query.is_empty() {
-                                        self.page.group().label().to_owned()
-                                    } else {
-                                        format!(
-                                            "{} match{}",
-                                            matches.len(),
-                                            if matches.len() == 1 { "" } else { "es" }
-                                        )
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(crumb)
-                                            .font(egui::FontId::proportional(t.font_small))
-                                            .color(t.form_dim),
-                                    );
-                                },
-                            );
+                            if !query.is_empty() {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let crumb = format!(
+                                            "{total_matches} match{}",
+                                            if total_matches == 1 { "" } else { "es" }
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(crumb)
+                                                .font(egui::FontId::proportional(t.font_small))
+                                                .color(t.form_dim),
+                                        );
+                                    },
+                                );
+                            }
                         });
                         ui.add_space(t.space_8);
 
@@ -1176,7 +1265,13 @@ impl SettingsWindow {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if !query.is_empty() {
-                                    self.show_search_results(ui, &query, &matches, registry);
+                                    self.show_search_results(
+                                        ui,
+                                        &query,
+                                        &setting_hits,
+                                        &command_hits,
+                                        registry,
+                                    );
                                     return;
                                 }
                                 match self.page {
@@ -1253,15 +1348,9 @@ impl SettingsWindow {
         ui: &mut egui::Ui,
         query: &str,
         hits: &[&'static SearchEntry],
+        command_hits: &[&Command],
         registry: &Registry,
     ) {
-        let lower = query.to_lowercase();
-        let command_hits: Vec<&Command> = registry
-            .commands()
-            .iter()
-            .filter(|c| Registry::bindable(c) && matches(registry, c, &lower))
-            .take(8)
-            .collect();
         if hits.is_empty() && command_hits.is_empty() {
             sc::card(ui, "settings-search-empty", |ui| {
                 sc::setting_row(
@@ -1375,6 +1464,31 @@ impl SettingsWindow {
     }
 
     fn show_interface(&mut self, ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
+        sc::group_heading(ui, "Appearance");
+        sc::card(ui, "settings-interface-appearance", |ui| {
+            let current = self.theme_preference;
+            sc::setting_row(
+                ui,
+                "Theme",
+                "Follow the operating system appearance, or force Light or Dark theme",
+                None,
+                210.0,
+                |ui| {
+                    let opts: Vec<(ThemePreference, &str, Option<&str>, bool)> =
+                        ThemePreference::ALL
+                            .into_iter()
+                            .map(|p| (p, p.label(), None, true))
+                            .collect();
+                    if let Some(picked) =
+                        sc::segmented(ui, "settings-interface-theme", current, &opts)
+                    {
+                        self.theme_preference = picked;
+                        self.theme_changed = true;
+                    }
+                },
+            );
+        });
+
         sc::group_heading(ui, "Browser");
         sc::card(ui, "settings-interface-browser", |ui| {
             self.lists_changed |= browser_rows(ui, &mut self.lists);
@@ -1396,7 +1510,6 @@ impl SettingsWindow {
                 &backdrops,
             ) && self.studio_backdrop != before_backdrop
             {
-                self.studio_preset = self.studio_backdrop.default_studio();
                 self.studio_changed = true;
             }
             sc::divider(ui);
@@ -1783,23 +1896,30 @@ fn interface_prefs_path(config_dir: Option<&std::path::Path>) -> Option<std::pat
     Some(dirs.settings_path().parent()?.join("interface-prefs.json"))
 }
 
-fn load_auto_reload_pref(config_dir: Option<&std::path::Path>) -> bool {
+pub(crate) fn load_interface_prefs(config_dir: Option<&std::path::Path>) -> InterfacePrefs {
     let Some(path) = interface_prefs_path(config_dir) else {
-        return true;
+        return InterfacePrefs::default();
     };
     let Ok(text) = std::fs::read_to_string(path) else {
-        return true;
+        return InterfacePrefs::default();
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return true;
+        return InterfacePrefs::default();
     };
-    value
-        .get("auto_reload_linked_design")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
+    InterfacePrefs {
+        auto_reload_linked_design: value
+            .get("auto_reload_linked_design")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        theme: value
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .and_then(ThemePreference::from_slug)
+            .unwrap_or_default(),
+    }
 }
 
-fn save_auto_reload_pref(config_dir: Option<&std::path::Path>, auto_reload: bool) {
+pub(crate) fn save_interface_prefs(config_dir: Option<&std::path::Path>, prefs: InterfacePrefs) {
     let Some(path) = interface_prefs_path(config_dir) else {
         return;
     };
@@ -1807,7 +1927,8 @@ fn save_auto_reload_pref(config_dir: Option<&std::path::Path>, auto_reload: bool
         let _ = std::fs::create_dir_all(parent);
     }
     let body = serde_json::json!({
-        "auto_reload_linked_design": auto_reload,
+        "auto_reload_linked_design": prefs.auto_reload_linked_design,
+        "theme": prefs.theme.slug(),
     });
     let _ = std::fs::write(path, format!("{body}\n"));
 }
@@ -1844,6 +1965,14 @@ impl super::App {
     /// One system window at a time, the newest; Esc closes it unless a
     /// key is being recorded in Settings.
     pub(super) fn system_windows(&mut self, ctx: &egui::Context) {
+        if self.feedback_modal.open
+            && !self.palette.is_open()
+            && !self.settings_window.is_recording()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.feedback_modal.open = false;
+            return;
+        }
         let now = self.open_system_windows();
         let escape = now.contains(&true)
             && !self.palette.is_open()
@@ -2032,10 +2161,15 @@ impl super::App {
         self.settings_window.studio_changed = false;
         if self.settings_window.open && !self.settings_window.interface_prefs_loaded {
             let cfg = self.settings_window.ai.config_dir();
-            self.settings_window.auto_reload_linked_design = load_auto_reload_pref(cfg.as_deref());
+            let prefs = load_interface_prefs(cfg.as_deref());
+            self.settings_window.auto_reload_linked_design = prefs.auto_reload_linked_design;
+            self.settings_window.theme_preference = self.theme_preference;
             self.settings_window.interface_prefs_loaded = true;
+        } else {
+            self.settings_window.theme_preference = self.theme_preference;
         }
         self.settings_window.auto_reload_changed = false;
+        self.settings_window.theme_changed = false;
         self.libraries_page();
         let reg_url = self.sources.registry_setting().url;
         let account_view = self.settings_window.libraries.account.clone();
@@ -2064,11 +2198,18 @@ impl super::App {
                 .set_studio_preset(self.settings_window.studio_preset);
             self.scene.viewport.save_studio_prefs();
         }
-        if self.settings_window.auto_reload_changed {
+        if self.settings_window.theme_changed {
+            self.theme_preference = self.settings_window.theme_preference;
+            super::follow_system_theme(ctx, self.theme_preference, true);
+        }
+        if self.settings_window.auto_reload_changed || self.settings_window.theme_changed {
             let cfg = self.settings_window.ai.config_dir();
-            save_auto_reload_pref(
+            save_interface_prefs(
                 cfg.as_deref(),
-                self.settings_window.auto_reload_linked_design,
+                InterfacePrefs {
+                    auto_reload_linked_design: self.settings_window.auto_reload_linked_design,
+                    theme: self.theme_preference,
+                },
             );
         }
         if let Some(mode) = self.settings_window.ai.take_default_mode_change() {
@@ -2331,28 +2472,40 @@ fn profile_choices() -> Vec<(Option<String>, String)> {
 /// Account & libraries page (`SERVICES › Account & libraries`): Hub sign-in,
 /// online parts registry, published parts, and OS-keychain E2EE keys.
 fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
-    if page.account.is_some() || page.account_note.is_some() {
-        sc::group_heading(ui, "Sparksmith account");
-        sc::card(ui, "settings-account-card", |ui| {
+    sc::group_heading(ui, "Sparksmith account");
+    sc::card(ui, "settings-account-card", |ui| {
+        if let Some(view) = &page.account {
             ui.add_space(6.0);
-            if let Some(view) = &page.account {
-                page.account_action =
-                    account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
-            }
-            if let Some((note, problem)) = &page.account_note {
-                kit::status(
-                    ui,
-                    note,
-                    if *problem {
-                        kit::Tone::Error
-                    } else {
-                        kit::Tone::Dim
-                    },
-                );
-            }
+            page.account_action =
+                account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
             ui.add_space(6.0);
-        });
-    }
+        } else {
+            sc::setting_row(
+                ui,
+                "Sparksmith Hub",
+                "Sign in to sync projects, use Sparksmith AI credits, and publish parts to the Hub",
+                None,
+                210.0,
+                |ui| {
+                    if kit::primary(ui, "Sign in to Sparksmith Hub", true).clicked() {
+                        page.account_action = Some(AccountAction::SignIn);
+                    }
+                },
+            );
+        }
+        if let Some((note, problem)) = &page.account_note {
+            kit::status(
+                ui,
+                note,
+                if *problem {
+                    kit::Tone::Error
+                } else {
+                    kit::Tone::Dim
+                },
+            );
+            ui.add_space(6.0);
+        }
+    });
 
     sc::group_heading(ui, "Online parts library");
     sc::card(ui, "settings-libraries-card", |ui| {

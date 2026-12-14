@@ -4,7 +4,7 @@
 
 [meta]
 schema_version = 1
-walked_ui_commands = 212
+walked_ui_commands = 213
 walked_panels = 16
 walked_core_operations = 15
 walked_core_queries = 53
@@ -23,6 +23,7 @@ unique_differentiator = false
 commands = [
     "app.quit",
     "file.clear-recent",
+    "file.home",
     "file.new",
     "file.open",
     "file.open-example",

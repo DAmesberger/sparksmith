@@ -851,12 +851,13 @@ impl FeedbackModal {
         let mut apply_recs = false;
         let mut attach_image = false;
 
-        let scroll_max_h = (ctx.content_rect().height() - 260.0).clamp(240.0, 560.0);
+        let scroll_max_h = (ctx.content_rect().height() - 250.0).clamp(240.0, 580.0);
         let closed = ui_kit::Window::new(
             egui::Id::unique("app-feedback-issue-modal"),
             "help",
             "Report Issue",
         )
+        .cards(1.85)
         .show_body(ctx, |ui| {
             if let Some(receipt) = &self.submitted {
                 kit::status(
@@ -920,7 +921,7 @@ impl FeedbackModal {
                             .hint_text(
                                 "What you expected vs. what happened, and any steps to reproduce…",
                             )
-                            .desired_rows(4)
+                            .desired_rows(3)
                             .char_limit(MAX_FEEDBACK_DESCRIPTION)
                             .desired_width(ui.available_width()),
                     );
@@ -1134,6 +1135,7 @@ impl FeedbackModal {
                             "Unsigned — anonymous reports are rate-limited per IP. Sign in to Sparksmith Hub for higher limits and follow-up.",
                         );
                     }
+                    ui.add_space(10.0);
                 });
 
             // Pinned footer outside the ScrollArea so expanding "Inspect payload…"
@@ -1162,7 +1164,10 @@ impl FeedbackModal {
                 if kit::primary(ui, send_label, ready).clicked() {
                     start_submit = true;
                 }
-                if ui_kit::button(ui, "Copy Markdown", Button::Normal).clicked() {
+                if ui_kit::button(ui, "Copy Markdown", Button::Normal)
+                    .on_hover_text("Copy the issue report as Markdown to your clipboard")
+                    .clicked()
+                {
                     copy_markdown = true;
                 }
                 let zip_label = if self.saving_zip {
@@ -1170,10 +1175,16 @@ impl FeedbackModal {
                 } else {
                     "Save Local .zip"
                 };
-                if ui_kit::button(ui, zip_label, Button::Enabled(!self.saving_zip)).clicked() {
+                if ui_kit::button(ui, zip_label, Button::Enabled(!self.saving_zip))
+                    .on_hover_text("Save the report, JSON payload, and selected attachments as a local .zip archive")
+                    .clicked()
+                {
                     save_zip = true;
                 }
-                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                if ui_kit::button(ui, "Cancel", Button::Normal)
+                    .on_hover_text("Close without sending (Esc)")
+                    .clicked()
+                {
                     self.open = false;
                 }
             });
@@ -1305,7 +1316,7 @@ fn render_screenshot_editor(
     let raw_w = (shot.raw.width().max(1)) as f32;
     let raw_h = (shot.raw.height().max(1)) as f32;
     let max_w = ui.available_width().clamp(240.0, 560.0);
-    let max_h = 260.0f32;
+    let max_h = 200.0f32;
     let scale = (max_w / raw_w).min(max_h / raw_h).min(1.0);
     let disp_size = egui::vec2((raw_w * scale).max(64.0), (raw_h * scale).max(48.0));
 

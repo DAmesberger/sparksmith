@@ -299,6 +299,12 @@ impl App {
             CardAction::PickProject { card, picker } => {
                 self.project_pick = Some((card, self.files.pick_project(&picker)));
             }
+            CardAction::ConnectModel => {
+                self.settings_window.ai.focus_connection();
+                if !self.settings_window.is_open() {
+                    self.settings_window.toggle();
+                }
+            }
             other => self.workflow_cards.outbox.push(other),
         }
     }
