@@ -5145,7 +5145,7 @@ mod tests {
         // 3. Degenerate zero-area board outline.
         let mut zero_area = make_base_board(StackupKind::TwoLayer)?;
         zero_area.board_shape = sparksmith_core::model::BoardShape::Rectangle;
-        zero_area.board_size = PointNm::from_nm(0, 0);
+        zero_area.board_size = PointNm::new(Nm(0), Nm(0));
         let rep_area = grade_project(&zero_area, "zero-area");
         assert!(!rep_area.pass);
         assert_eq!(rep_area.board_outline_area_mm2, 0.0);

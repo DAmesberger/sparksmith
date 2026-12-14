@@ -2189,28 +2189,31 @@ mod panel_plan_tests {
                     PanelSlot {
                         board_id: None,
                         origin: pt(0.0, 0.0),
-                        rotation_mdeg: Angle::ZERO,
+                        rotation_mdeg: sparksmith_core::units::Angle::ZERO,
                         array: None,
                         label: Some("A".into()),
                     },
                     PanelSlot {
                         board_id: None,
                         origin: pt(step, 0.0),
-                        rotation_mdeg: Angle::from_deg_i32(90).expect("90 deg"),
+                        rotation_mdeg: sparksmith_core::units::Angle::from_deg_i32(90)
+                            .expect("90 deg"),
                         array: None,
                         label: Some("B".into()),
                     },
                     PanelSlot {
                         board_id: None,
                         origin: pt(0.0, step),
-                        rotation_mdeg: Angle::from_deg_i32(180).expect("180 deg"),
+                        rotation_mdeg: sparksmith_core::units::Angle::from_deg_i32(180)
+                            .expect("180 deg"),
                         array: None,
                         label: Some("C".into()),
                     },
                     PanelSlot {
                         board_id: None,
                         origin: pt(step, step),
-                        rotation_mdeg: Angle::from_deg_i32(270).expect("270 deg"),
+                        rotation_mdeg: sparksmith_core::units::Angle::from_deg_i32(270)
+                            .expect("270 deg"),
                         array: None,
                         label: Some("D".into()),
                     },
