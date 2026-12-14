@@ -6,7 +6,7 @@
   },
   "fix": "Give the filled vias a drill of their own, or fill every via of that size",
   "fixed_by": [
-    "entry/layout.via_set"
+    "entry/layout.via_edit"
   ],
   "id": "finding/board.via_fill_told",
   "kind": "finding",

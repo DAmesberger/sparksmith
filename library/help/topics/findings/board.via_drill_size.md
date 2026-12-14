@@ -10,7 +10,7 @@
   "fix": "Enlarge the via drill",
   "fixed_by": [
     "entry/layout.add_via",
-    "entry/layout.via_delete"
+    "entry/layout.delete_objects"
   ],
   "rule_key": "drill_min",
   "title": "Via drill below the minimum diameter"

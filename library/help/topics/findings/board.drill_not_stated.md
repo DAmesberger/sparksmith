@@ -8,7 +8,7 @@
   "fix": "Waive with the fabricator's answer as the reason, or choose another profile",
   "fixed_by": [
     "entry/fabrication.waive",
-    "entry/layout.via_set",
+    "entry/layout.via_edit",
     "entry/rules.set_fab_profile"
   ],
   "id": "finding/board.drill_not_stated",

@@ -7,7 +7,7 @@
   "fix": "Route copper to the via or delete it",
   "fixed_by": [
     "entry/layout.route",
-    "entry/layout.via_delete"
+    "entry/layout.delete_objects"
   ],
   "id": "finding/board.via_dangling",
   "kind": "finding",

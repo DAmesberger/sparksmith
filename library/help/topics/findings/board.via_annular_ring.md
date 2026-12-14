@@ -11,7 +11,7 @@
   "fix": "Enlarge the via pad or shrink its drill",
   "fixed_by": [
     "entry/layout.add_via",
-    "entry/layout.via_delete"
+    "entry/layout.delete_objects"
   ],
   "rule_key": "via_annular_ring_min",
   "explanation": "For a round via, subtract the drill diameter from the pad diameter and divide by two. A larger pad leaves more copper around the drill. If you reduce the drill diameter, also check the minimum drill size and board thickness-to-drill ratio.",

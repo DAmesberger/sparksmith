@@ -7,7 +7,7 @@
   "explanation": "The profile states which fills the fabricator makes of a through via and the hole sizes it fills. This finding cannot be waived: no reason makes the fabricator able to build it.",
   "fix": "Leave the via open, change its drill, or choose a fab profile that makes it",
   "fixed_by": [
-    "entry/layout.via_set",
+    "entry/layout.via_edit",
     "entry/rules.set_fab_profile"
   ],
   "id": "finding/board.drill_not_made",
