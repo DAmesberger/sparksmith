@@ -20,6 +20,8 @@
 //! configuration only: nothing here starts it. Profiles are files: a
 //! built-in one is copied to edit, and the text is checked when it is
 //! saved.
+use super::settings_window::settings_cards as sc;
+use crate::assistant::AssistantMode;
 use crate::kit;
 use crate::online_library::{AccountAction, AccountView};
 use sparksmith_assist::AssistLibrary;
@@ -749,6 +751,11 @@ pub(crate) struct AiPage {
     ai_prefs: Option<account::AccountAiPreferences>,
     /// Newly chosen AI privacy mode to persist to Hub (claimed by the host).
     pending_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
+    /// Default assistant workflow mode (`Guided` | `Full auto`), mirrored live
+    /// with `App.assistant.conversation.mode`.
+    default_mode: AssistantMode,
+    /// Set when the user toggles Default mode in Settings › AI.
+    pending_default_mode: Option<AssistantMode>,
     /// The account's preferences were asked of the Hub since the window
     /// opened or the sign-in changed.
     ai_prefs_asked: bool,
@@ -788,6 +795,8 @@ impl Default for AiPage {
             account: AccountSnapshot::default(),
             ai_prefs: None,
             pending_ai_mode: None,
+            default_mode: AssistantMode::Guided,
+            pending_default_mode: None,
             ai_prefs_asked: false,
             ai_prefs_failed: false,
             ai_mode_focus: 0,
@@ -845,6 +854,16 @@ impl AiPage {
     /// Take an AI privacy mode change requested by the user in Settings › AI.
     pub fn take_ai_mode_change(&mut self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
         self.pending_ai_mode.take()
+    }
+
+    /// Mirror the active conversation's workflow mode (`Guided` | `Full auto`).
+    pub fn set_default_mode(&mut self, mode: AssistantMode) {
+        self.default_mode = mode;
+    }
+
+    /// Take a live Default mode change toggled by the user in Settings › AI.
+    pub fn take_default_mode_change(&mut self) -> Option<AssistantMode> {
+        self.pending_default_mode.take()
     }
 
     /// Read again when next shown: the window opened or closed. A key
@@ -950,10 +969,15 @@ impl AiPage {
         self.state.get_or_insert_with(|| State::read(config))
     }
 
-    /// Settings › Network: how long each kind of request may hear nothing.
-    /// Whether a wait changed.
-    pub fn network(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Settings › Network & advanced: network silence waits, external agent
+    /// configurations (until executable in chat), and advanced custom model
+    /// connections. Returns whether a network wait changed.
+    pub fn network_and_advanced(&mut self, ui: &mut egui::Ui) -> bool {
+        let keyring = self.keyring;
         let state = self.state();
+        if let Some(why) = &state.refusal {
+            kit::refusal_wrapped(ui, why);
+        }
         let (settings, shipped) = match (&state.settings, &state.shipped) {
             (Ok(settings), Ok(shipped)) => (settings.clone(), shipped.clone()),
             (Err(why), _) | (_, Err(why)) => {
@@ -961,31 +985,97 @@ impl AiPage {
                 return false;
             }
         };
-        kit::hint(
-            ui,
-            "When a server sends nothing for this long, the request is given up",
-            "What keeps arriving is never cut off, however slow. “No limit” waits until you stop it. The wait for a model's reply is each connection's own (AI › Advanced).",
-        );
+
+        // 1. Network timeouts
+        sc::group_heading(ui, "Network timeouts");
         let before = settings.network_or(&shipped);
         let mut now = before;
         let usual = shipped.network;
-        for (label, wait, usual) in [
-            ("Online library search", &mut now.search, usual.search),
-            ("Online library index", &mut now.index, usual.index),
-            ("Part download", &mut now.download, usual.download),
-            ("Account and sign-in", &mut now.account, usual.account),
-            ("Sign-out", &mut now.sign_out, usual.sign_out),
-            ("Counting a prompt's tokens", &mut now.count, usual.count),
-            ("Test connection", &mut now.check, usual.check),
-        ] {
-            wait_rows(ui, label, wait, usual, "s", &stored::SECONDS_RANGE);
+        sc::card(ui, "settings-network-card", |ui| {
+            let entries: [(&str, &str, &mut Wait, Wait); 7] = [
+                (
+                    "Online library search",
+                    "Wait before giving up on a registry search",
+                    &mut now.search,
+                    usual.search,
+                ),
+                (
+                    "Online library index",
+                    "Wait before giving up while reading index shards",
+                    &mut now.index,
+                    usual.index,
+                ),
+                (
+                    "Part download",
+                    "Wait before giving up on a part package download",
+                    &mut now.download,
+                    usual.download,
+                ),
+                (
+                    "Account and sign-in",
+                    "Wait for account credit and sign-in requests",
+                    &mut now.account,
+                    usual.account,
+                ),
+                (
+                    "Sign-out",
+                    "Wait when telling the registry you signed out",
+                    &mut now.sign_out,
+                    usual.sign_out,
+                ),
+                (
+                    "Counting a prompt's tokens",
+                    "Wait before giving up on token-count requests",
+                    &mut now.count,
+                    usual.count,
+                ),
+                (
+                    "Test connection",
+                    "Wait for a model's test reply",
+                    &mut now.check,
+                    usual.check,
+                ),
+            ];
+            for (idx, (label, desc, wait, usual)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    sc::divider(ui);
+                }
+                wait_card_rows(ui, label, desc, wait, usual, "s", &stored::SECONDS_RANGE);
+            }
+        });
+        let mut network_changed = false;
+        if now != before {
+            let mut next = settings.clone();
+            next.network = (now != shipped.network).then_some(now);
+            network_changed = state.commit(next);
         }
-        if now == before {
-            return false;
-        }
-        let mut next = settings;
-        next.network = (now != shipped.network).then_some(now);
-        state.commit(next)
+        let settings = match &state.settings {
+            Ok(s) => s.clone(),
+            Err(_) => return network_changed,
+        };
+
+        // 2. External agents (non-runnable in chat yet; moved out of primary AI setup)
+        sc::group_heading(ui, "External agents");
+        sc::card(ui, "settings-external-agents-card", |ui| {
+            external_agents_card(ui, state, &settings, &shipped);
+        });
+        let settings = match &state.settings {
+            Ok(s) => s.clone(),
+            Err(_) => return network_changed,
+        };
+
+        // 3. Advanced model connections
+        sc::group_heading(ui, "Advanced connections");
+        sc::card(ui, "settings-advanced-connections-card", |ui| {
+            connections(ui, state, &settings, &shipped, keyring);
+        });
+
+        sc::footer_note(
+            ui,
+            "When a server sends nothing for the configured wait, the request is given up. Streams that keep arriving are never cut off.",
+            None,
+        );
+        network_changed
     }
 
     /// Settings › Plugins: the installed workflows and each plugin's run
@@ -994,13 +1084,15 @@ impl AiPage {
         plugins_page::plugins(ui, self.state())
     }
 
-    /// The page, in the Settings window's AI section.
+    /// The Account-led AI page (`SERVICES › AI`).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let keyring = self.keyring;
         let checker = self.checker;
         let account_fetcher = self.account_fetcher;
         let focus = self.focus > 0;
         self.focus = self.focus.saturating_sub(1);
+        let ai_mode_focus = self.ai_mode_focus > 0;
+        self.ai_mode_focus = self.ai_mode_focus.saturating_sub(1);
         let mut connected = false;
         let config = self.config_dir();
         let state = self.state.get_or_insert_with(|| State::read(config));
@@ -1029,54 +1121,233 @@ impl AiPage {
                 return;
             }
         };
-        if focus {
-            kit::open_section(ui, CONNECTION);
+
+        let account_signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
+        let mut quick = match state.quick.take() {
+            Some(quick) => quick,
+            None => Quick::read(state, &settings, &shipped, keyring, account_signed_in),
+        };
+        // Provider choices on the primary AI page exclude non-runnable external
+        // agents (those live under Network & advanced).
+        let mut options: Vec<(Choice, String)> = shipped
+            .endpoint_presets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Choice::Model(i), p.title.clone()))
+            .collect();
+        if let Choice::Saved(i) = quick.choice
+            && let Some(e) = settings.endpoints.get(i)
+        {
+            options.push((quick.choice, format!("{} (from Advanced)", e.name)));
         }
-        kit::section(ui, CONNECTION, "Connection", true, None, |ui| {
-            connected = connection(
-                ui,
-                state,
-                &settings,
-                &shipped,
-                keyring,
-                checker,
-                account_fetcher,
-                account,
-                credit,
-                account_action,
-                focus,
-            );
-        });
-        // The privacy routing of the Sparksmith account (Beta.2 QA S1-12):
-        // always shown, so the choice and its plan lock can be found.
-        let signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
-        if self.ai_mode_focus > 0 {
-            self.ai_mode_focus -= 1;
-            kit::open_section(ui, AI_MODE);
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-        }
-        kit::section(ui, AI_MODE, "AI mode", true, None, |ui| {
-            match &mut self.ai_prefs {
-                Some(prefs) => {
-                    if let Some(chosen) = ai_mode_selector_ui(ui, prefs) {
-                        prefs.ai_mode = chosen;
-                        self.pending_ai_mode = Some(chosen);
-                    }
-                }
-                None => ai_mode_unknown_ui(ui, signed_in, self.ai_prefs_failed),
-            }
-            kit::note(ui, AI_MODE_SCOPE);
-        });
-        // Everything else is folded until the person opens it.
-        let count = settings.endpoints.len() + settings.agents.len();
-        kit::section(
+
+        let is_sparksmith_account = matches!(quick.choice, Choice::Model(_) | Choice::Saved(_))
+            && quick.draft.provider == Wire::SparksmithAccount;
+
+        // 1. Connection / Account card (leads with Account for Sparksmith AI).
+        sc::group_heading(
             ui,
-            "settings-ai-connections",
-            "Advanced",
-            false,
-            Some(count),
-            |ui| connections(ui, state, &settings, &shipped, keyring),
+            if is_sparksmith_account {
+                "Sparksmith Account"
+            } else {
+                "Connection"
+            },
         );
+        let mut ai_mode_drawn = false;
+        let mut chosen_mode = None;
+        sc::card(ui, CONNECTION, |ui| {
+            let mut choice = quick.choice;
+            if sc::choice_row(
+                ui,
+                "Provider",
+                "Sparksmith AI uses your account credit; other providers use your own key or local server",
+                None,
+                &mut choice,
+                &options,
+            ) {
+                quick = Quick::open(choice, state, &settings, &shipped, keyring);
+            }
+            let now_sparksmith = matches!(quick.choice, Choice::Model(_) | Choice::Saved(_))
+                && quick.draft.provider == Wire::SparksmithAccount;
+            sc::divider(ui);
+            connected = match quick.choice {
+                Choice::Agent(_) => {
+                    sc::setting_row(
+                        ui,
+                        "External agent",
+                        "External agents are configured under Network & advanced. Choose a model provider above to use the built-in chat.",
+                        None,
+                        120.0,
+                        |_| {},
+                    );
+                    false
+                }
+                Choice::Model(_) | Choice::Saved(_) if now_sparksmith => {
+                    ai_mode_drawn = true;
+                    sparksmith_account_card(
+                        ui,
+                        state,
+                        &settings,
+                        &shipped,
+                        keyring,
+                        checker,
+                        account_fetcher,
+                        account,
+                        credit,
+                        account_action,
+                        &mut self.ai_prefs,
+                        self.ai_prefs_failed,
+                        ai_mode_focus,
+                        &mut chosen_mode,
+                        &mut quick,
+                    )
+                }
+                Choice::Model(_) | Choice::Saved(_) => model_choice_card(
+                    ui, state, &settings, &shipped, keyring, checker, &mut quick, focus,
+                ),
+            };
+        });
+        if connected {
+            let check = std::mem::replace(&mut quick.check, Check::Idle);
+            if let Ok(now) = state.settings.clone() {
+                quick = Quick::read(state, &now, &shipped, keyring, account_signed_in);
+            }
+            quick.check = check;
+        }
+
+        // If the user is currently viewing an own-key or local provider, still
+        // show the Account AI mode card right below so EU Sovereign / EU Hybrid
+        // / Frontier and its plan lock remain immediately discoverable.
+        if !ai_mode_drawn {
+            if ai_mode_focus {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
+            sc::group_heading(ui, "AI mode");
+            sc::card(ui, AI_MODE, |ui| {
+                chosen_mode = ai_mode_card_row(
+                    ui,
+                    self.ai_prefs.as_ref(),
+                    account_signed_in,
+                    self.ai_prefs_failed,
+                );
+                ui.add_space(4.0);
+                kit::note(ui, AI_MODE_SCOPE);
+                ui.add_space(6.0);
+            });
+        }
+        if let Some(chosen) = chosen_mode {
+            if let Some(prefs) = self.ai_prefs.as_mut() {
+                prefs.ai_mode = chosen;
+            }
+            self.pending_ai_mode = Some(chosen);
+        }
+
+        // 2. Behaviour card — all settings here apply live immediately.
+        let settings = state.settings.clone().unwrap_or(settings);
+        sc::group_heading(ui, "Behaviour");
+        sc::card(ui, "settings-ai-behaviour", |ui| {
+            // Default mode: Guided | Full auto (live-synced with Assistant)
+            let mut mode = self.default_mode;
+            sc::setting_row(
+                ui,
+                "Default mode",
+                "Guided stops for review after each stage",
+                None,
+                190.0,
+                |ui| {
+                    if let Some(picked) = sc::segmented(
+                        ui,
+                        "settings-ai-default-mode",
+                        mode,
+                        &[
+                            (
+                                AssistantMode::Guided,
+                                "Guided",
+                                Some(
+                                    "Pause at engineering checkpoints to inspect, drag parts, or steer",
+                                ),
+                                true,
+                            ),
+                            (
+                                AssistantMode::FullAuto,
+                                "Full auto",
+                                Some("Run end-to-end without pausing at intermediate checkpoints"),
+                                true,
+                            ),
+                        ],
+                    ) {
+                        mode = picked;
+                    }
+                },
+            );
+            if mode != self.default_mode {
+                self.default_mode = mode;
+                self.pending_default_mode = Some(mode);
+            }
+
+            sc::divider(ui);
+
+            // Ask before changing the document (live-synced to permissions.edits)
+            let mut perms = settings.permissions_or(&shipped);
+            let mut ask_before_edits = !matches!(perms.edits, Rule::Always);
+            if sc::toggle_row(
+                ui,
+                "Ask before changing the document",
+                "Each edit the assistant proposes waits for Allow",
+                None,
+                &mut ask_before_edits,
+            ) {
+                perms.edits = if ask_before_edits {
+                    Rule::Ask
+                } else {
+                    Rule::Always
+                };
+                let mut next = settings.clone();
+                next.permissions = (perms != shipped.permissions).then_some(perms);
+                let _ = state.commit(next);
+            }
+
+            sc::divider(ui);
+
+            // Reasoning effort (live-synced for the active connection or current draft)
+            let mut reasoning = reasoning_page::current(&quick.draft);
+            let before_level = reasoning.default;
+            let levels: Vec<(
+                Option<sparksmith_assist::model::reasoning::Reasoning>,
+                String,
+            )> = std::iter::once((None, "Only when asked".to_owned()))
+                .chain(
+                    sparksmith_assist::model::reasoning::Reasoning::ALL
+                        .into_iter()
+                        .map(|l| (Some(l), reasoning_page::level_words(l).to_owned())),
+                )
+                .collect();
+            if sc::choice_row(
+                ui,
+                "Reasoning effort",
+                "Higher is slower and uses more credit",
+                None,
+                &mut reasoning.default,
+                &levels,
+            ) && reasoning.default != before_level
+            {
+                quick.draft.reasoning = Some(reasoning.clone());
+                if let Some(at) = quick.at
+                    && let Ok(mut next) = state.settings.clone()
+                    && let Some(slot) = next.endpoints.get_mut(at)
+                {
+                    slot.reasoning = Some(reasoning);
+                    let _ = state.commit(next);
+                }
+            }
+        });
+
+        state.quick = Some(quick);
+
+        // 3. Folded power-user controls (Permissions, Run limits, Profiles,
+        //    Privacy & AI Diagnostics).
+        let settings = state.settings.clone().unwrap_or(settings);
+        ui.add_space(8.0);
         kit::section(
             ui,
             "settings-ai-permissions",
@@ -1110,80 +1381,124 @@ impl AiPage {
             None,
             |ui| {
                 let mut enabled = settings.extended_telemetry;
-                kit::check(
+                if sc::toggle_row(
                     ui,
                     "Help improve Sparksmith AI (opt-in, 30-day max retention)",
+                    "Off by default. Automatically disabled on NDA-locked projects.",
+                    None,
                     &mut enabled,
-                );
-                kit::note(
-                    ui,
-                    "Off by default. When enabled, Sparksmith AI may retain your prompts, tool calls, and board diagnostics for up to 30 days to improve routing and harness quality. Automatically disabled on NDA-locked projects.",
-                );
-                if enabled != settings.extended_telemetry {
+                ) && enabled != settings.extended_telemetry
+                {
                     let mut next = settings.clone();
                     next.extended_telemetry = enabled;
                     let _ = state.commit(next);
                 }
             },
         );
+
+        sc::footer_note(
+            ui,
+            "Changes apply at once.",
+            Some((
+                "Learn how the assistant uses your project",
+                "guide/ai-setup",
+            )),
+        );
         self.connected |= connected;
     }
 }
 
+/// Clean card row for AI mode (`EU Sovereign | EU Hybrid | Frontier`) used both
+/// inside the Account-led card and as a standalone card when using an own key.
+fn ai_mode_card_row(
+    ui: &mut egui::Ui,
+    prefs: Option<&account::AccountAiPreferences>,
+    signed_in: bool,
+    failed: bool,
+) -> Option<sparksmith_assist::model::AiPrivacyMode> {
+    use sparksmith_assist::model::AiPrivacyMode;
+    let mut chosen = None;
+    let tip_locked = "Requires Personal or Team — manage on hub.sparksmith.io";
+    match prefs {
+        Some(prefs) => {
+            let any_locked = prefs.plan_locked_sovereign
+                || (!prefs.allowed_modes.is_empty()
+                    && AiPrivacyMode::ALL
+                        .iter()
+                        .any(|&m| !prefs.is_mode_allowed(m)));
+            let active_mode = if prefs.plan_locked_sovereign {
+                AiPrivacyMode::EuSovereign
+            } else {
+                prefs.ai_mode
+            };
+            sc::setting_row(
+                ui,
+                "AI mode",
+                "Where Sparksmith AI processes requests (EU Sovereign keeps them in the EU)",
+                None,
+                310.0,
+                |ui| {
+                    let opts: Vec<(AiPrivacyMode, &str, Option<&str>, bool)> = AiPrivacyMode::ALL
+                        .into_iter()
+                        .map(|mode| {
+                            let allowed = prefs.is_mode_allowed(mode);
+                            (
+                                mode,
+                                ai_mode_label(mode),
+                                (!allowed).then_some(tip_locked),
+                                allowed,
+                            )
+                        })
+                        .collect();
+                    chosen = sc::segmented(ui, "settings-ai-mode-seg", active_mode, &opts);
+                },
+            );
+            if any_locked {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Requires Personal or Team — manage on")
+                            .small()
+                            .weak(),
+                    );
+                    ui.hyperlink_to(
+                        egui::RichText::new("hub.sparksmith.io").small(),
+                        "https://hub.sparksmith.io/account",
+                    );
+                });
+                ui.add_space(4.0);
+            }
+        }
+        None => {
+            let note = match (signed_in, failed) {
+                (false, _) => AI_MODE_SIGNED_OUT,
+                (true, false) => AI_MODE_READING,
+                (true, true) => AI_MODE_UNREAD,
+            };
+            sc::setting_row(ui, "AI mode", note, None, 310.0, |ui| {
+                let opts: Vec<(AiPrivacyMode, &str, Option<&str>, bool)> = AiPrivacyMode::ALL
+                    .into_iter()
+                    .map(|mode| (mode, ai_mode_label(mode), None, false))
+                    .collect();
+                let _ = sc::segmented(
+                    ui,
+                    "settings-ai-mode-seg-disabled",
+                    AiPrivacyMode::EuSovereign,
+                    &opts,
+                );
+            });
+        }
+    }
+    chosen
+}
+
 /// Compact 3-way AI Mode selector honoring `plan_locked_sovereign` and
 /// `allowed_modes` without adding billing/ledger/expiry UI to Desktop.
+#[allow(dead_code)]
 pub(crate) fn ai_mode_selector_ui(
     ui: &mut egui::Ui,
     prefs: &account::AccountAiPreferences,
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
-    use sparksmith_assist::model::AiPrivacyMode;
-    let mut chosen = None;
-    let any_locked = prefs.plan_locked_sovereign
-        || (!prefs.allowed_modes.is_empty()
-            && AiPrivacyMode::ALL
-                .iter()
-                .any(|&m| !prefs.is_mode_allowed(m)));
-    kit::row(ui, "AI mode", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for mode in AiPrivacyMode::ALL {
-                let allowed = prefs.is_mode_allowed(mode);
-                let active = if prefs.plan_locked_sovereign {
-                    mode == AiPrivacyMode::EuSovereign
-                } else {
-                    prefs.ai_mode == mode
-                };
-                let style = if active {
-                    Button::Primary
-                } else {
-                    Button::Enabled(allowed)
-                };
-                let mut resp = ui_kit::button(ui, ai_mode_label(mode), style);
-                if !allowed {
-                    resp = resp.on_disabled_hover_text(
-                        "Requires Personal or Team — manage on hub.sparksmith.io",
-                    );
-                }
-                if allowed && !active && resp.clicked() {
-                    chosen = Some(mode);
-                }
-            }
-        });
-    });
-    if any_locked {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("Requires Personal or Team — manage on")
-                    .small()
-                    .weak(),
-            );
-            ui.hyperlink_to(
-                egui::RichText::new("hub.sparksmith.io").small(),
-                "https://hub.sparksmith.io/account",
-            );
-        });
-    }
-    ui.add_space(4.0);
-    chosen
+    ai_mode_card_row(ui, Some(prefs), true, false)
 }
 
 /// AI mode's section id.
@@ -1202,28 +1517,7 @@ pub(crate) const AI_MODE_READING: &str = "Reading your account's AI mode…";
 pub(crate) const AI_MODE_UNREAD: &str = "Your account's AI mode could not be read from \
      Sparksmith Hub. Check the connection, then open Settings again.";
 
-/// AI mode before the account's preferences are known: the three modes,
-/// none choosable, and why.
-fn ai_mode_unknown_ui(ui: &mut egui::Ui, signed_in: bool, failed: bool) {
-    use sparksmith_assist::model::AiPrivacyMode;
-    kit::row(ui, "AI mode", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for mode in AiPrivacyMode::ALL {
-                ui_kit::button(ui, ai_mode_label(mode), Button::Enabled(false));
-            }
-        });
-    });
-    kit::note(
-        ui,
-        match (signed_in, failed) {
-            (false, _) => AI_MODE_SIGNED_OUT,
-            (true, false) => AI_MODE_READING,
-            (true, true) => AI_MODE_UNREAD,
-        },
-    );
-}
-
-/// A mode as the selector names it.
+/// A mode as the selector names it (single canonical label set).
 fn ai_mode_label(mode: sparksmith_assist::model::AiPrivacyMode) -> &'static str {
     use sparksmith_assist::model::AiPrivacyMode;
     match mode {
@@ -1246,84 +1540,6 @@ const STORED: &str = "Key stored in the system keychain";
 /// The key field's id, for Paste and Connect a model….
 fn key_field_id() -> egui::Id {
     egui::Id::unique("settings-ai-key")
-}
-
-/// Connection: what the chat uses, in as few fields as it takes. Whether
-/// it saved what the chat uses.
-#[allow(clippy::too_many_arguments)]
-fn connection(
-    ui: &mut egui::Ui,
-    state: &mut State,
-    settings: &AssistSettings,
-    shipped: &Shipped,
-    keyring: Keyring,
-    checker: Checker,
-    account_fetcher: AccountAiFetcher,
-    account: &AccountSnapshot,
-    credit: &mut AccountCredit,
-    account_action: &mut Option<AccountAction>,
-    focus: bool,
-) -> bool {
-    let account_signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
-    let mut quick = match state.quick.take() {
-        Some(quick) => quick,
-        None => Quick::read(state, settings, shipped, keyring, account_signed_in),
-    };
-    // The choices: the shipped models, then the agents, then a connection
-    // of the person's own that none of them is.
-    let mut options: Vec<(Choice, String)> = shipped
-        .endpoint_presets
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (Choice::Model(i), p.title.clone()))
-        .chain(
-            shipped
-                .agent_presets
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (Choice::Agent(i), format!("{} on this computer", p.title))),
-        )
-        .collect();
-    if let Choice::Saved(i) = quick.choice
-        && let Some(e) = settings.endpoints.get(i)
-    {
-        options.push((quick.choice, format!("{} (from Advanced)", e.name)));
-    }
-    let mut choice = quick.choice;
-    if kit::choice_row(ui, "Use", &mut choice, &options) {
-        quick = Quick::open(choice, state, settings, shipped, keyring);
-    }
-    let saved = match quick.choice {
-        Choice::Agent(index) => agent_choice(ui, state, settings, shipped, index),
-        Choice::Model(_) | Choice::Saved(_) if quick.draft.provider == Wire::SparksmithAccount => {
-            sparksmith_account_choice(
-                ui,
-                state,
-                settings,
-                shipped,
-                keyring,
-                checker,
-                account_fetcher,
-                account,
-                credit,
-                account_action,
-                &mut quick,
-            )
-        }
-        Choice::Model(_) | Choice::Saved(_) => model_choice(
-            ui, state, settings, shipped, keyring, checker, &mut quick, focus,
-        ),
-    };
-    if saved {
-        // Read again from what was saved; the test's outcome stays.
-        let check = std::mem::replace(&mut quick.check, Check::Idle);
-        if let Ok(now) = state.settings.clone() {
-            quick = Quick::read(state, &now, shipped, keyring, account_signed_in);
-        }
-        quick.check = check;
-    }
-    state.quick = Some(quick);
-    saved
 }
 
 fn start_account_ai(
@@ -1351,11 +1567,10 @@ fn start_account_ai(
     AccountCredit::Loading(rx, cancel)
 }
 
-/// Built-in Sparksmith account provider: sign-in is the whole setup; displays
-/// prepaid balance & monthly spend from `GET /v1/account/ai` and enforces the
-/// Alpha 3 credit gate (`allowed && balance_neur > 0`).
+/// Account-led Sparksmith AI card: Account, Balance, This month, and AI mode
+/// directly at the top of Settings › AI (no Model or API Key rows).
 #[allow(clippy::too_many_arguments)]
-fn sparksmith_account_choice(
+fn sparksmith_account_card(
     ui: &mut egui::Ui,
     state: &mut State,
     settings: &AssistSettings,
@@ -1366,6 +1581,10 @@ fn sparksmith_account_choice(
     account_snap: &AccountSnapshot,
     credit: &mut AccountCredit,
     account_action: &mut Option<AccountAction>,
+    ai_prefs: &mut Option<account::AccountAiPreferences>,
+    ai_prefs_failed: bool,
+    ai_mode_focus: bool,
+    chosen_mode: &mut Option<sparksmith_assist::model::AiPrivacyMode>,
     quick: &mut Quick,
 ) -> bool {
     let signed_in_name = match &account_snap.view {
@@ -1377,32 +1596,52 @@ fn sparksmith_account_choice(
     if !signed_in {
         match &account_snap.view {
             Some(AccountView::Reading) => {
-                kit::status(ui, "Reading your Sparksmith account…", kit::Tone::Dim);
+                sc::setting_row(
+                    ui,
+                    "Account",
+                    "Reading your Sparksmith account…",
+                    None,
+                    120.0,
+                    |_| {},
+                );
             }
             Some(AccountView::Requesting | AccountView::Code(_)) => {
-                kit::status(
+                sc::setting_row(
                     ui,
-                    "Confirm sign-in in your browser (see Settings › Libraries)…",
-                    kit::Tone::Dim,
+                    "Account",
+                    "Confirm sign-in in your browser (see Account & libraries)…",
+                    None,
+                    120.0,
+                    |_| {},
                 );
             }
             _ => {
-                kit::note(ui, account::SIGNED_OUT_NOTE);
-                kit::actions(ui, |ui| {
+                sc::setting_row(ui, "Account", account::SIGNED_OUT_NOTE, None, 130.0, |ui| {
                     if kit::primary(ui, "Sign in…", true).clicked() {
                         *account_action = Some(AccountAction::SignIn);
                     }
                 });
             }
         }
+        sc::divider(ui);
+        if ai_mode_focus {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), false, ai_prefs_failed);
+        kit::note(ui, AI_MODE_SCOPE);
+        ui.add_space(6.0);
         return false;
     }
 
-    // Signed in: show account, fetch balance & monthly spend on first frame.
     let who = signed_in_name
         .flatten()
         .unwrap_or_else(|| "Signed in".to_owned());
-    kit::value_row(ui, "Account", &who);
+    sc::value_row(
+        ui,
+        "Account",
+        "Signed in to Sparksmith Hub — models are routed automatically",
+        &who,
+    );
 
     if matches!(credit, AccountCredit::Idle) {
         let silence = Network::silence(settings.network_or(shipped).account);
@@ -1426,7 +1665,6 @@ fn sparksmith_account_choice(
         }
     }
 
-    // Poll any in-flight Test connection.
     if let Check::Running(rx, _) = &quick.check {
         match rx.try_recv() {
             Ok(Ok(checked)) => quick.check = Check::Passed(checked, false),
@@ -1454,13 +1692,21 @@ fn sparksmith_account_choice(
             .as_deref()
             .is_none_or(|c| c == quick.draft.name);
 
+    sc::divider(ui);
+    let mut enabled_credit = false;
+    let mut disabled_reason: Option<&'static str> = None;
     match credit {
         AccountCredit::Idle | AccountCredit::Loading(..) => {
-            kit::status(ui, "Reading your AI credit balance…", kit::Tone::Dim);
+            sc::value_row(
+                ui,
+                "Balance",
+                "Prepaid AI credit on your Sparksmith account",
+                "Reading your AI credit balance…",
+            );
         }
         AccountCredit::Failed(why) => {
-            kit::refusal_wrapped(ui, why);
-            kit::actions(ui, |ui| {
+            let msg = why.clone();
+            sc::setting_row(ui, "Balance", &msg, None, 110.0, |ui| {
                 if ui_kit::button(ui, "Try again", Button::Normal).clicked() {
                     refresh = true;
                 }
@@ -1476,43 +1722,80 @@ fn sparksmith_account_choice(
             } else {
                 account::format_eur(ai.balance_neur)
             };
-            kit::value_row(ui, "Balance", &balance);
-            kit::value_row(ui, "This month", &account::format_eur(ai.month_neur));
+            sc::metric_row(
+                ui,
+                "Balance",
+                "Prepaid AI credit on your Sparksmith account",
+                &balance,
+                |ui| {
+                    if ui_kit::button(ui, "Refresh", Button::Small).clicked() {
+                        refresh = true;
+                    }
+                },
+            );
+            sc::divider(ui);
+            sc::metric_row(
+                ui,
+                "This month",
+                "AI credit used during the current billing month",
+                &account::format_eur(ai.month_neur),
+                |_| {},
+            );
 
-            let enabled = account::is_alpha3_enabled(ai);
-            let disabled_reason = if !ai.allowed {
+            enabled_credit = account::is_alpha3_enabled(ai);
+            if !ai.allowed {
                 kit::status(ui, account::NOT_ALLOWED_NOTE, kit::Tone::Warning);
-                Some(account::NOT_ALLOWED_NOTE)
+                disabled_reason = Some(account::NOT_ALLOWED_NOTE);
             } else if ai.balance_neur <= 0 {
                 kit::status(ui, account::ZERO_CREDIT_NOTE, kit::Tone::Warning);
-                Some(account::ZERO_CREDIT_NOTE)
-            } else {
-                None
-            };
-
-            kit::actions(ui, |ui| {
-                let response = kit::primary(ui, "Use Sparksmith account", enabled && !active);
-                use_it = response.clicked();
-                if let Some(why) = disabled_reason {
-                    response.on_disabled_hover_text(why);
-                }
-                if ui_kit::button(ui, "Test connection", Button::Enabled(enabled && !running))
-                    .on_hover_text(TEST_TIP)
-                    .clicked()
-                {
-                    test = true;
-                }
-                if running && ui_kit::button(ui, "Stop", Button::Normal).clicked() {
-                    stop = true;
-                }
-                if ui_kit::button(ui, "Refresh", Button::Normal).clicked() {
-                    refresh = true;
-                }
-            });
-
-            if active && enabled {
-                kit::note(ui, "Set: the chat uses your Sparksmith account.");
+                disabled_reason = Some(account::ZERO_CREDIT_NOTE);
             }
+        }
+    }
+
+    sc::divider(ui);
+    if ai_mode_focus {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), true, ai_prefs_failed);
+
+    if matches!(credit, AccountCredit::Ready(_)) {
+        sc::divider(ui);
+        let t = sparksmith_ui::theme::Tokens::get();
+        let (dot, status_text) = match &quick.check {
+            Check::Passed(_, _) => (Some(t.form_success), "Connected to Sparksmith AI."),
+            Check::Running(..) => (None, "Waiting for the model's answer…"),
+            Check::Failed(_) => (None, "Connection test failed"),
+            Check::Idle if active && enabled_credit => (
+                Some(t.form_success),
+                "Set: the chat uses your Sparksmith account.",
+            ),
+            Check::Idle => (None, "Ready to activate for the assistant"),
+        };
+        let test_label = if matches!(quick.check, Check::Passed(..)) {
+            "Test again"
+        } else {
+            "Test connection"
+        };
+        sc::status_action_row(ui, dot, status_text, |ui| {
+            if running && ui_kit::button(ui, "Stop", Button::Normal).clicked() {
+                stop = true;
+            }
+            if ui_kit::button(ui, test_label, Button::Enabled(enabled_credit && !running))
+                .on_hover_text(TEST_TIP)
+                .clicked()
+            {
+                test = true;
+            }
+            let response = kit::primary(ui, "Use Sparksmith account", enabled_credit && !active);
+            use_it = response.clicked();
+            if let Some(why) = disabled_reason {
+                response.on_disabled_hover_text(why);
+            }
+        });
+        if let Check::Failed(why) = &quick.check {
+            kit::refusal_wrapped(ui, &format!("Test failed: {why}"));
+            ui.add_space(4.0);
         }
     }
 
@@ -1534,18 +1817,6 @@ fn sparksmith_account_choice(
         quick.check = start_check(ui.ctx(), checker, &quick.draft, "", silence);
         ui.ctx().request_repaint();
     }
-    match &quick.check {
-        Check::Idle => {}
-        Check::Running(..) => {
-            kit::note(ui, "Waiting for the model's answer…");
-        }
-        Check::Passed(_, _) => {
-            kit::status(ui, "Connected to Sparksmith AI.", kit::Tone::Note);
-        }
-        Check::Failed(why) => {
-            kit::refusal_wrapped(ui, &format!("Test failed: {why}"));
-        }
-    }
 
     if !use_it {
         return false;
@@ -1561,65 +1832,11 @@ fn sparksmith_account_choice(
     saved
 }
 
-/// An agent as the connection: one click, no form. Whether it was saved.
-fn agent_choice(
-    ui: &mut egui::Ui,
-    state: &mut State,
-    settings: &AssistSettings,
-    shipped: &Shipped,
-    index: usize,
-) -> bool {
-    let Some(preset) = shipped.agent_presets.get(index) else {
-        return false;
-    };
-    let title = &preset.title;
-    let saved = settings
-        .agents
-        .iter()
-        .position(|a| a.command == preset.agent.command);
-    let active = saved
-        .and_then(|i| settings.agents.get(i))
-        .is_some_and(|a| settings.connection.as_deref() == Some(a.name.as_str()));
-    kit::hint(
-        ui,
-        &format!("Uses {title} as installed on this computer; it signs in itself"),
-        "Nothing to paste here: the agent keeps its own sign-in, and its key never comes to this app. Its command is under Advanced.",
-    );
-    kit::hint(
-        ui,
-        "The chat can't start agents yet; it uses a model until then",
-        "Agents in the chat come in a later version. Choose a model above to chat today.",
-    );
-    let mut clicked = false;
-    kit::actions(ui, |ui| {
-        clicked = kit::primary(ui, &format!("Use {title}"), !active).clicked();
-    });
-    if active {
-        kit::note(ui, &format!("Set: {title} is the connection."));
-    }
-    if !clicked {
-        return false;
-    }
-    let mut next = settings.clone();
-    let name = match saved.and_then(|i| next.agents.get(i)) {
-        Some(a) => a.name.clone(),
-        None => {
-            let mut agent = preset.agent.clone();
-            agent.name = settings.free_name(&agent.name);
-            let name = agent.name.clone();
-            next.agents.push(agent);
-            name
-        }
-    };
-    next.connection = Some(name);
-    state.commit(next)
-}
-
-/// A model as the connection: the server's address only for a server on
-/// this computer, one API key field for a hosted one, the model, Test
-/// connection and Save. Whether it was saved.
+/// Own-key (Anthropic / OpenAI) or Local provider card: Provider, optional
+/// Server address, API key (masked + Replace / Remove), Model, Test again
+/// status row, and a Save / Cancel draft footer.
 #[allow(clippy::too_many_arguments)]
-fn model_choice(
+fn model_choice_card(
     ui: &mut egui::Ui,
     state: &mut State,
     settings: &AssistSettings,
@@ -1638,43 +1855,53 @@ fn model_choice(
     };
     if preset_local {
         let parsed = quick.draft.endpoint();
-        let field = kit::checked_text_row(
+        let field = sc::text_row(
             ui,
             "Server address",
+            "The server's base URL, as its documentation gives it",
+            None,
             &mut quick.draft.base_url,
             "http://localhost:11434/v1",
             parsed.is_err(),
-        )
-        .on_hover_text("The server's base URL, as its documentation gives it");
+        );
         if let Err(why) = &parsed {
             kit::field_error(ui, &field, &why.to_string(), false);
         }
+        sc::divider(ui);
     }
     let local = quick.local();
-    // Plain HTTP to another computer: a server on the local network. No key
-    // is asked for or sent; the person is told the connection is unencrypted.
     let unencrypted = quick.draft.endpoint().is_ok_and(|e| e.is_unencrypted());
     let mut focus_key = focus;
     let mut changed = false;
     if unencrypted {
+        ui.add_space(6.0);
         kit::note(ui, UNENCRYPTED);
+        ui.add_space(6.0);
+        sc::divider(ui);
     } else if !local {
         if quick.stored && !quick.replacing {
             let mut replace = false;
             let mut remove = false;
-            // The key's state, then its two actions under it: one line is
-            // too narrow in a small window.
-            kit::value_row(ui, "API key", STORED);
-            kit::row(ui, "", |ui| {
-                ui.horizontal(|ui| {
-                    replace = ui_kit::button(ui, "Replace", Button::Small)
-                        .on_hover_text("Paste a new key in its place")
-                        .clicked();
+            sc::setting_row(
+                ui,
+                "API key",
+                "Stored in the system keychain, never in project files",
+                None,
+                320.0,
+                |ui| {
                     remove = ui_kit::button(ui, "Remove", Button::Small)
                         .on_hover_text("Remove the key from the system keychain")
                         .clicked();
-                });
-            });
+                    replace = ui_kit::button(ui, "Replace", Button::Small)
+                        .on_hover_text("Paste a new key in its place")
+                        .clicked();
+                    ui.label(
+                        egui::RichText::new(STORED)
+                            .small()
+                            .color(sparksmith_ui::theme::Tokens::get().form_dim),
+                    );
+                },
+            );
             if replace {
                 quick.replacing = true;
                 focus_key = true;
@@ -1695,18 +1922,20 @@ fn model_choice(
             }
         }
         if !quick.stored || quick.replacing {
-            key_row(ui, quick, focus_key);
+            key_card_row(ui, quick, focus_key);
         }
+        sc::divider(ui);
     }
-    kit::checked_text_row(
+    sc::text_row(
         ui,
         "Model",
+        "Used by the chat and the board workflow",
+        None,
         &mut quick.draft.model,
         "The model's name, as your provider lists it",
         false,
-    )
-    .on_hover_text("The model's id, exactly as the provider or server names it");
-    // What Test and Save need, and why not.
+    );
+
     let needs_key = !local && !unencrypted && !quick.stored && quick.key.trim().is_empty();
     let missing = if quick.draft.model.trim().is_empty() {
         Some("Type the model's name first")
@@ -1717,7 +1946,6 @@ fn model_choice(
     } else {
         None
     };
-    // Saved as it is and what the chat uses: nothing to save.
     let active = quick.key.trim().is_empty()
         && quick
             .at
@@ -1728,15 +1956,11 @@ fn model_choice(
             .connection
             .as_deref()
             .is_none_or(|c| c == quick.draft.name);
-    // Poll a running connection check before drawing the action buttons so
-    // the frame that displays the verdict also re-enables Test connection
-    // and hides Stop.
+
+    // Poll any running connection test before drawing status & buttons.
     if let Check::Running(rx, _) = &quick.check {
         match rx.try_recv() {
             Ok(Ok(checked)) => {
-                // A new connection's context is its shipped choice's, so
-                // the server's value goes in; a saved one's may be the
-                // person's, so it is only offered ([`context_rows`]).
                 let filled = quick.at.is_none()
                     && match (&checked.context, quick.draft.capabilities.as_mut()) {
                         (Some(reported), Some(c)) if c.context_tokens != reported.tokens => {
@@ -1754,61 +1978,55 @@ fn model_choice(
             }
         }
     }
+
     let running = matches!(quick.check, Check::Running(..));
     let mut save = false;
+    let mut cancel_draft = false;
     let mut test = false;
     let mut stop = false;
     let mut keep = false;
-    kit::actions(ui, |ui| {
-        let response = kit::primary(ui, "Save", missing.is_none() && !active);
-        save = response.clicked();
-        if let Some(why) = missing {
-            response.on_disabled_hover_text(why);
-        }
-        let response = ui_kit::button(
-            ui,
-            "Test connection",
-            Button::Enabled(missing.is_none() && !running),
-        )
-        .on_hover_text(TEST_TIP);
-        test = response.clicked();
+
+    sc::divider(ui);
+    let t = sparksmith_ui::theme::Tokens::get();
+    let (dot, status_text) = match &quick.check {
+        Check::Idle if active && (local || quick.stored) => (
+            Some(t.form_success),
+            format!("Set: the chat uses {}.", quick.draft.model.trim()),
+        ),
+        Check::Idle => (
+            None,
+            "Test sends one short message to check the key and model".to_owned(),
+        ),
+        Check::Running(..) => (None, "Waiting for the model's answer…".to_owned()),
+        Check::Passed(checked, _) => (
+            Some(t.form_success),
+            format!("Connected: {} answered.", checked.model),
+        ),
+        Check::Failed(_) => (None, "Connection test failed".to_owned()),
+    };
+    let test_label = if matches!(quick.check, Check::Passed(..)) {
+        "Test again"
+    } else {
+        "Test connection"
+    };
+    sc::status_action_row(ui, dot, &status_text, |ui| {
         if running && ui_kit::button(ui, "Stop", Button::Normal).clicked() {
             stop = true;
         }
-        if quick.replacing && ui_kit::button(ui, "Keep the stored key", Button::Normal).clicked() {
-            keep = true;
+        let mut resp = ui_kit::button(
+            ui,
+            test_label,
+            Button::Enabled(missing.is_none() && !running),
+        )
+        .on_hover_text(TEST_TIP);
+        if let Some(why) = missing {
+            resp = resp.on_disabled_hover_text(why);
         }
+        test = resp.clicked();
     });
-    kit::hint(
-        ui,
-        "Test sends one short message to check the key and model",
-        TEST_TIP,
-    );
-    if keep {
-        quick.replacing = false;
-        quick.key.clear();
-        quick.show = false;
-    }
-    if stop && let Check::Running(_, cancel) = &quick.check {
-        cancel.set();
-        quick.check = Check::Idle;
-    }
-    if test {
-        let silence = Network::silence(settings.network_or(shipped).check);
-        quick.check = start_check(ui.ctx(), checker, &quick.draft, &quick.key, silence);
-        ui.ctx().request_repaint();
-    }
+
     match &quick.check {
-        Check::Idle => {}
-        Check::Running(..) => {
-            kit::note(ui, "Waiting for the model's answer…");
-        }
         Check::Passed(checked, filled) => {
-            kit::status(
-                ui,
-                &format!("Connected: {} answered.", checked.model),
-                kit::Tone::Note,
-            );
             if let Some(check) = checked.reasoning {
                 let (words, tone) = reasoning_page::check_words(check);
                 kit::status(ui, &words, tone);
@@ -1823,12 +2041,51 @@ fn model_choice(
         Check::Failed(why) => {
             kit::refusal_wrapped(ui, &format!("Test failed: {why}"));
         }
+        Check::Idle | Check::Running(..) => {}
     }
-    if active && (local || quick.stored) {
-        kit::note(
-            ui,
-            &format!("Set: the chat uses {}.", quick.draft.model.trim()),
-        );
+
+    // Draft Save / Cancel footer — shown ONLY for own-key / local connection forms.
+    sc::divider(ui);
+    ui.add_space(t.space_8);
+    ui.horizontal(|ui| {
+        if quick.replacing && ui_kit::button(ui, "Keep the stored key", Button::Normal).clicked() {
+            keep = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let response = kit::primary(ui, "Save", missing.is_none() && !active);
+            save = response.clicked();
+            if let Some(why) = missing {
+                response.on_disabled_hover_text(why);
+            }
+            let dirty = !active || !quick.key.is_empty() || quick.replacing;
+            if ui_kit::button(ui, "Cancel", Button::Enabled(dirty))
+                .on_hover_text("Discard unsaved connection edits")
+                .clicked()
+            {
+                cancel_draft = true;
+            }
+        });
+    });
+    ui.add_space(t.space_8);
+
+    if keep {
+        quick.replacing = false;
+        quick.key.clear();
+        quick.show = false;
+    }
+    if cancel_draft {
+        let choice = quick.choice;
+        *quick = Quick::open(choice, state, settings, shipped, keyring);
+        return changed;
+    }
+    if stop && let Check::Running(_, cancel) = &quick.check {
+        cancel.set();
+        quick.check = Check::Idle;
+    }
+    if test {
+        let silence = Network::silence(settings.network_or(shipped).check);
+        quick.check = start_check(ui.ctx(), checker, &quick.draft, &quick.key, silence);
+        ui.ctx().request_repaint();
     }
     if !save {
         return changed;
@@ -1848,6 +2105,164 @@ fn model_choice(
         quick.replacing = false;
     }
     saved
+}
+
+/// External agents card under `SERVICES › Network & advanced`: presets for
+/// external CLI agents (configuration only until runnable in chat).
+fn external_agents_card(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    settings: &AssistSettings,
+    shipped: &Shipped,
+) {
+    let mut activate: Option<usize> = None;
+    for (idx, preset) in shipped.agent_presets.iter().enumerate() {
+        if idx > 0 {
+            sc::divider(ui);
+        }
+        let saved = settings
+            .agents
+            .iter()
+            .position(|a| a.command == preset.agent.command);
+        let active = saved
+            .and_then(|i| settings.agents.get(i))
+            .is_some_and(|a| settings.connection.as_deref() == Some(a.name.as_str()));
+        let desc = if active {
+            format!("Set: {} is the configured external agent.", preset.title)
+        } else {
+            format!(
+                "Uses {} as installed on this computer; it signs in itself. The chat can't start agents yet.",
+                preset.title
+            )
+        };
+        sc::setting_row(ui, &preset.title, &desc, None, 156.0, |ui| {
+            let label = format!("Use {}", preset.title);
+            if kit::primary(ui, &label, !active).clicked() {
+                activate = Some(idx);
+            }
+        });
+    }
+    if let Some(index) = activate
+        && let Some(preset) = shipped.agent_presets.get(index)
+    {
+        let saved = settings
+            .agents
+            .iter()
+            .position(|a| a.command == preset.agent.command);
+        let mut next = settings.clone();
+        let name = match saved.and_then(|i| next.agents.get(i)) {
+            Some(a) => a.name.clone(),
+            None => {
+                let mut agent = preset.agent.clone();
+                agent.name = settings.free_name(&agent.name);
+                let name = agent.name.clone();
+                next.agents.push(agent);
+                name
+            }
+        };
+        next.connection = Some(name);
+        let _ = state.commit(next);
+    }
+}
+
+/// Network wait row rendered inside a card (`Give up` / `No limit` + seconds).
+fn wait_card_rows(
+    ui: &mut egui::Ui,
+    label: &str,
+    description: &str,
+    wait: &mut Wait,
+    usual: Wait,
+    unit: &str,
+    range: &std::ops::RangeInclusive<u32>,
+) -> bool {
+    let before = *wait;
+    let mut limited = matches!(wait, Wait::Limit(_));
+    if sc::choice_row(
+        ui,
+        label,
+        description,
+        None,
+        &mut limited,
+        &[(true, "Give up".to_owned()), (false, "No limit".to_owned())],
+    ) {
+        *wait = match (limited, usual) {
+            (false, _) => Wait::NO_LIMIT,
+            (true, Wait::Limit(_)) => usual,
+            (true, Wait::Never(_)) => Wait::Limit(*range.start()),
+        };
+    }
+    if let Wait::Limit(after) = wait {
+        ui.push_id(label, |ui| {
+            let mut v = f64::from(*after);
+            if sc::number_row(
+                ui,
+                "After",
+                "Seconds of silence before giving up",
+                None,
+                &mut v,
+                unit,
+                f64::from(*range.start())..=f64::from(*range.end()),
+            ) {
+                *after = u32::try_from(whole(v)).unwrap_or(*range.end());
+            }
+        });
+    }
+    *wait != before
+}
+
+/// Masked API key row inside the Connection card with Paste and Show/Hide.
+fn key_card_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
+    let id = key_field_id();
+    let mut paste = false;
+    sc::setting_row(
+        ui,
+        "API key",
+        "Stored in the system keychain, never in project files",
+        None,
+        320.0,
+        |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(
+                    ui.available_width(),
+                    sparksmith_ui::theme::Tokens::get().control_height,
+                ),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let t = sparksmith_ui::theme::Tokens::get();
+                    let shown = if quick.show { "Hide" } else { "Show" };
+                    let buttons = 2.0 * (t.control_height * 2.2) + t.space_8;
+                    let width = (ui.available_width() - buttons).max(t.control_height);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut quick.key)
+                            .id(id)
+                            .password(!quick.show)
+                            .hint_text(key_hint(ui, width))
+                            .desired_width(width),
+                    );
+                    let response = kit::named_by_row(ui, response);
+                    if focus {
+                        response.request_focus();
+                    }
+                    paste = ui_kit::button(ui, "Paste", Button::Small)
+                        .on_hover_text("Paste the key from the clipboard")
+                        .clicked();
+                    if ui_kit::button(ui, shown, Button::Small)
+                        .on_hover_text(
+                            "Show or hide the key while you type it; it is never shown once saved",
+                        )
+                        .clicked()
+                    {
+                        quick.show = !quick.show;
+                    }
+                },
+            );
+        },
+    );
+    if paste {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
 }
 
 /// `n` with its thousands grouped: 262,144.
@@ -1958,54 +2373,6 @@ pub(super) fn key_hint(ui: &egui::Ui, width: f32) -> &'static str {
         .into_iter()
         .find(|hint| fits(hint))
         .unwrap_or("")
-}
-
-/// The masked API key field with Paste and Show (the typed key only).
-fn key_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
-    let id = key_field_id();
-    let mut paste = false;
-    kit::row(ui, "API key", |ui| {
-        ui.horizontal(|ui| {
-            let t = sparksmith_ui::theme::Tokens::get();
-            let shown = if quick.show { "Hide" } else { "Show" };
-            // Room for the two buttons after the field.
-            let buttons = 2.0 * (t.control_height * 2.2) + t.space_8;
-            let width = (ui.available_width() - buttons).max(t.control_height);
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut quick.key)
-                    .id(id)
-                    .password(!quick.show)
-                    .hint_text(key_hint(ui, width))
-                    .desired_width(width),
-            );
-            let response = kit::named_by_row(ui, response);
-            if focus {
-                response.request_focus();
-            }
-            paste = ui_kit::button(ui, "Paste", Button::Small)
-                .on_hover_text("Paste the key from the clipboard")
-                .clicked();
-            if ui_kit::button(ui, shown, Button::Small)
-                .on_hover_text(
-                    "Show or hide the key while you type it; it is never shown once saved",
-                )
-                .clicked()
-            {
-                quick.show = !quick.show;
-            }
-        });
-    });
-    if paste {
-        // The clipboard's text comes as a paste into the focused field.
-        ui.memory_mut(|m| m.request_focus(id));
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-    }
-    kit::hint(
-        ui,
-        "Kept in the system keychain when you save; never in a file",
-        "From your provider's account page. It is sent only to this provider, over HTTPS, and is never shown again once saved.",
-    );
 }
 
 /// Start Test connection off the UI thread.
@@ -2662,7 +3029,13 @@ fn permissions(ui: &mut egui::Ui, state: &mut State, settings: &AssistSettings, 
 fn limits(ui: &mut egui::Ui, state: &mut State, settings: &AssistSettings, shipped: &Shipped) {
     use workflow::{MAX_MINUTES, MAX_OUTPUT_TOKENS, MAX_REQUESTS, MAX_TOTAL_TOKENS};
     let mut on = settings.limits.is_some();
-    if kit::check_row(ui, "Limit model runs", &mut on) {
+    if sc::toggle_row(
+        ui,
+        "Limit model runs",
+        "Hold chat and workflow runs within your own request, token, and time limits",
+        None,
+        &mut on,
+    ) {
         let mut next = settings.clone();
         next.limits = on.then_some(shipped.limits_start);
         state.commit(next);
