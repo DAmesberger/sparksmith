@@ -11,6 +11,7 @@ use crate::model::CopperLayer::Top;
 use crate::{Engine, Operation, Query, QueryResult};
 
 mod committed;
+mod corner_drag;
 mod drag;
 mod joints;
 mod pair_drag;

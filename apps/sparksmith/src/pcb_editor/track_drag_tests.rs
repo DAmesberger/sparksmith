@@ -311,3 +311,198 @@ fn a_track_does_not_drag_without_a_profile() -> TestResult {
     assert!(send(&mut canvas, &mut editor, &engine, event).is_none());
     Ok(())
 }
+
+/// Press on a point and drag through `to`, frame by frame, with `mods`.
+fn press_at_and_move(
+    canvas: &mut Canvas,
+    editor: &mut PcbEditor,
+    engine: &Engine,
+    start: Point,
+    to: &[Point],
+    mods: egui::Modifiers,
+) {
+    let none = egui::Modifiers::NONE;
+    canvas.frame(editor, engine, vec![moved(editor, engine, start)], none);
+    canvas.frame(
+        editor,
+        engine,
+        vec![button(editor, engine, start, true)],
+        none,
+    );
+    for at in to {
+        canvas.frame(editor, engine, vec![moved(editor, engine, *at)], mods);
+    }
+}
+
+/// Pointer-dragging an interior trace corner previews live shove, springs
+/// back when retreating, and commits on release in one undo step.
+#[test]
+fn a_corner_drag_previews_live_shoves_and_commits_in_one_undo_step() -> TestResult {
+    let (mut engine, _, other) = setup()?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
+    let before = engine.project().tracks.clone();
+    let revision = engine.revision();
+
+    // Press right on the 45° interior corner at (25, 25) and drag across net 4.
+    press_at_and_move(
+        &mut canvas,
+        &mut editor,
+        &engine,
+        [25.0, 25.0],
+        &[[25.0, 26.0], [25.0, 28.0]],
+        egui::Modifiers::NONE,
+    );
+    assert!(editor.corner_drag.is_some(), "corner drag took priority");
+    assert!(editor.track_drag.is_none(), "not a segment normal drag");
+    assert!(
+        editor.shoved.0.contains(&other),
+        "shoved live during corner drag"
+    );
+    assert_eq!(
+        engine.revision(),
+        revision,
+        "preview does not mutate engine"
+    );
+
+    // Spring-back when moving back near the original corner.
+    let event = moved(&editor, &engine, [25.0, 25.5]);
+    send(&mut canvas, &mut editor, &engine, event);
+    assert!(
+        !editor.shoved.0.contains(&other),
+        "shoved track springs back"
+    );
+
+    // Drag back across net 4 and release to commit.
+    let event = moved(&editor, &engine, [25.0, 28.0]);
+    send(&mut canvas, &mut editor, &engine, event);
+    let event = button(&editor, &engine, [25.0, 28.0], false);
+    let release = send(&mut canvas, &mut editor, &engine, event);
+    let sent = edits(&release)?;
+    assert!(sent.replace.iter().any(|t| t.id == other), "{sent:?}");
+    canvas.apply(&mut editor, &mut engine, release)?;
+    assert_eq!(engine.revision(), revision + 1, "one atomic undo step");
+
+    // One undo restores every pre-drag track byte-for-byte.
+    engine.undo()?;
+    let mut now = engine.project().tracks.clone();
+    let mut was = before;
+    now.sort_by_key(|t| t.id);
+    was.sort_by_key(|t| t.id);
+    assert_eq!(now, was, "one undo restores exact pre-drag tracks");
+    Ok(())
+}
+
+/// Pressing Esc mid-drag on a trace corner cancels cleanly with zero state mutation.
+#[test]
+fn esc_cancels_a_corner_drag_with_zero_mutation() -> TestResult {
+    let (engine, _, other) = setup()?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
+    let before = engine.project().tracks.clone();
+    let revision = engine.revision();
+
+    press_at_and_move(
+        &mut canvas,
+        &mut editor,
+        &engine,
+        [25.0, 25.0],
+        &[[25.0, 26.5], [25.0, 28.0]],
+        egui::Modifiers::NONE,
+    );
+    assert!(editor.corner_drag.is_some());
+    assert!(editor.shoved.0.contains(&other));
+
+    canvas.key(
+        &mut editor,
+        &engine,
+        [25.0, 28.0],
+        egui::Key::Escape,
+        egui::Modifiers::NONE,
+    );
+    assert!(editor.corner_drag.is_none(), "Esc cancelled corner drag");
+    assert!(editor.shoved.0.is_empty(), "shoved preview cleared");
+
+    let event = button(&editor, &engine, [25.0, 28.0], false);
+    let release = send(&mut canvas, &mut editor, &engine, event);
+    assert!(release.is_none(), "release after Esc sends nothing");
+    assert_eq!(engine.revision(), revision);
+    assert_eq!(engine.project().tracks, before);
+    Ok(())
+}
+
+/// Corner drag snaps to the 0.5 mm grid by default and allows off-grid free
+/// movement while Alt is held.
+#[test]
+fn corner_drag_snaps_to_grid_and_alt_enables_free_move() -> TestResult {
+    let (engine, _, _) = setup()?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
+
+    press_at_and_move(
+        &mut canvas,
+        &mut editor,
+        &engine,
+        [25.0, 25.0],
+        &[[25.2, 26.2]],
+        egui::Modifiers::NONE,
+    );
+    let snapped = editor
+        .corner_drag
+        .as_ref()
+        .and_then(|d| d.planned.as_ref())
+        .map(|(_, req, _)| req.target)
+        .ok_or("planned snapped corner drag")?;
+    assert!(
+        (snapped[0] - 25.0).abs() < 1e-6 && (snapped[1] - 26.0).abs() < 1e-6,
+        "snapped to 0.5 mm grid: {snapped:?}"
+    );
+
+    // Holding Alt moves off-grid.
+    let event = moved(&editor, &engine, [25.2, 26.2]);
+    canvas.frame(&mut editor, &engine, vec![event], egui::Modifiers::ALT);
+    let free = editor
+        .corner_drag
+        .as_ref()
+        .and_then(|d| d.planned.as_ref())
+        .map(|(_, req, _)| req.target)
+        .ok_or("planned off-grid corner drag")?;
+    assert!(
+        (free[0] - 25.2).abs() < 0.02 && (free[1] - 26.2).abs() < 0.02,
+        "Alt allows off-grid target: {free:?}"
+    );
+    Ok(())
+}
+
+/// A via sitting on a trace corner always keeps drag priority over corner drag.
+#[test]
+fn a_via_on_a_trace_corner_never_loses_drag_to_corner_drag() -> TestResult {
+    let (mut engine, _, _) = setup()?;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::AddVia {
+            via: sparksmith_core::layout::ViaRequest::fixture(1, [25.0, 25.0]),
+        }),
+    )?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
+
+    press_at_and_move(
+        &mut canvas,
+        &mut editor,
+        &engine,
+        [25.0, 25.0],
+        &[[25.0, 26.0]],
+        egui::Modifiers::NONE,
+    );
+    assert!(
+        editor.corner_drag.is_none(),
+        "corner drag must not steal via drag"
+    );
+    assert!(editor.via_drag.is_some(), "via drag wins");
+    Ok(())
+}
