@@ -116,7 +116,7 @@ fn every_limit_is_at_least_as_strict_as_the_fabricators_standard_ones() -> Falli
             }
             let (ours, theirs) = (key.get(own.rules()), key.get(other.rules()));
             let strict = match (ours, theirs) {
-                (RuleValue::Length(a), RuleValue::Length(b)) => a + 1e-9 >= b,
+                (RuleValue::Length(a), RuleValue::Length(b)) => a.get() + 1 >= b.get(),
                 (RuleValue::Count(a), RuleValue::Count(b)) => a >= b,
                 (RuleValue::Ratio(a), RuleValue::Ratio(b)) => {
                     b.is_none_or(|b| a.is_some_and(|a| a <= b + 1e-9))
@@ -129,10 +129,12 @@ fn every_limit_is_at_least_as_strict_as_the_fabricators_standard_ones() -> Falli
     }
     // The defaults a tool starts from are allowed by the limits.
     let r = own.rules();
-    assert!(r.copper.track_width_default >= r.copper.track_width_min);
-    assert!(r.holes.via_drill_default >= r.holes.drill_min);
-    let ring = (r.holes.via_diameter_default - r.holes.via_drill_default) / 2.0;
-    assert!(ring + 1e-9 >= r.holes.via_annular_ring_min);
+    assert!(r.copper.track_width_default_nm >= r.copper.track_width_min_nm);
+    assert!(r.holes.via_drill_default_nm >= r.holes.drill_min_nm);
+    let ring = (r.holes.via_diameter_default_nm.to_mm_f64()
+        - r.holes.via_drill_default_nm.to_mm_f64())
+        / 2.0;
+    assert!(ring + 1e-9 >= r.holes.via_annular_ring_min_nm.to_mm_f64());
     Ok(())
 }
 

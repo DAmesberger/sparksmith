@@ -531,8 +531,8 @@ fn with_tracks(count: usize) -> Result<format::EditorFile> {
 /// snapshot and reopens unchanged.
 #[test]
 fn a_project_that_opens_from_a_compact_file_saves_and_recovers() -> Result<()> {
-    let file = with_tracks(70_000)?;
-    let indented = format::container_document_len(&file, usize::MAX)?;
+    let file = with_tracks(120_000)?;
+    let indented = format::tree_document_len(&file, usize::MAX)?;
     assert!(indented > OLD_SAVE_CAP, "indented {indented}");
     let dir = tempfile::tempdir()?;
     let opened = dir.path().join("compact.sparksmith");
@@ -583,7 +583,7 @@ fn a_project_authored_past_the_old_cap_saves_and_recovers() -> Result<()> {
         engine.apply_all_hosted(engine.revision(), operations, Default::default())?;
     }
     let file = engine.to_file();
-    let indented = format::container_document_len(&file, usize::MAX)?;
+    let indented = format::tree_document_len(&file, usize::MAX)?;
     assert!(indented > OLD_SAVE_CAP, "indented {indented}");
     let dir = tempfile::tempdir()?;
     let saved = dir.path().join("authored.sparksmith");
@@ -610,7 +610,7 @@ fn a_project_too_large_to_save_again_is_refused_at_open() -> Result<()> {
     let mut identified = file.clone();
     identified.project.production.project_id =
         Some("00000000-0000-4000-8000-000000000000".to_owned());
-    let len = format::container_document_len(&identified, usize::MAX)?;
+    let len = format::tree_document_len(&identified, usize::MAX)?;
     assert!(container::admit(&file, len).is_ok());
     let refused = container::admit(&file, len - 1)
         .err()
@@ -631,11 +631,11 @@ fn a_project_too_large_to_save_again_is_refused_at_open() -> Result<()> {
 fn a_project_whose_first_save_would_not_fit_is_refused_at_open() -> Result<()> {
     let file = with_tracks(10)?;
     assert!(file.project.production.project_id.is_none());
-    let bare = format::container_document_len(&file, usize::MAX)?;
+    let bare = format::tree_document_len(&file, usize::MAX)?;
     let mut identified = file.clone();
     identified.project.production.project_id =
         Some("00000000-0000-4000-8000-000000000000".to_owned());
-    let with_identity = format::container_document_len(&identified, usize::MAX)?;
+    let with_identity = format::tree_document_len(&identified, usize::MAX)?;
     assert!(with_identity > bare);
     let refused = container::admit(&file, bare)
         .err()
@@ -926,7 +926,7 @@ fn folder_project_round_trips_and_matches_zip_tree_digest() -> Result<()> {
     assert!(folder_path.is_dir());
     assert!(folder_path.join(".gitattributes").is_file());
     assert!(folder_path.join(format::MANIFEST_PATH).is_file());
-    assert!(folder_path.join("board/tracks.jsonl").is_file());
+    assert!(folder_path.join("boards/main/tracks.jsonl").is_file());
 
     // open_project and read_project auto-detect folder vs ZIP.
     let (reopened_folder, opened_id) = open_project(&folder_path)?;
@@ -962,8 +962,8 @@ fn folder_save_writes_only_changed_files_and_skips_unchanged_saves() -> Result<(
 
     let id1 = write_project_folder(&folder_path, &file)?;
     let manifest_ino = std::fs::metadata(folder_path.join(format::MANIFEST_PATH))?.ino();
-    let tracks_ino = std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino();
-    let nets_ino = std::fs::metadata(folder_path.join("circuit/nets.jsonl"))?.ino();
+    let tracks_ino = std::fs::metadata(folder_path.join("boards/main/tracks.jsonl"))?.ino();
+    let nets_ino = std::fs::metadata(folder_path.join("boards/main/circuit/nets.jsonl"))?.ino();
 
     // Unchanged save through save_project auto-detects folder and writes zero files.
     let id2 = save_project(&folder_path, &file, Some(id1))?;
@@ -973,20 +973,20 @@ fn folder_save_writes_only_changed_files_and_skips_unchanged_saves() -> Result<(
         manifest_ino
     );
     assert_eq!(
-        std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino(),
+        std::fs::metadata(folder_path.join("boards/main/tracks.jsonl"))?.ino(),
         tracks_ino
     );
 
-    // Edit ONE track: ONLY board/tracks.jsonl gets replaced.
+    // Edit ONE track: ONLY boards/main/tracks.jsonl gets replaced.
     if let Some(track) = file.project.tracks.first_mut() {
         track.locked = !track.locked;
     }
     let id3 = save_project(&folder_path, &file, Some(id2))?;
     assert_ne!(id3, id2);
     assert_ne!(
-        std::fs::metadata(folder_path.join("board/tracks.jsonl"))?.ino(),
+        std::fs::metadata(folder_path.join("boards/main/tracks.jsonl"))?.ino(),
         tracks_ino,
-        "changed board/tracks.jsonl must be replaced atomically"
+        "changed boards/main/tracks.jsonl must be replaced atomically"
     );
     assert_eq!(
         std::fs::metadata(folder_path.join(format::MANIFEST_PATH))?.ino(),
@@ -994,7 +994,7 @@ fn folder_save_writes_only_changed_files_and_skips_unchanged_saves() -> Result<(
         "unchanged manifest must not be rewritten"
     );
     assert_eq!(
-        std::fs::metadata(folder_path.join("circuit/nets.jsonl"))?.ino(),
+        std::fs::metadata(folder_path.join("boards/main/circuit/nets.jsonl"))?.ino(),
         nets_ino,
         "unchanged nets must not be rewritten"
     );
@@ -1015,7 +1015,7 @@ fn folder_ignores_git_and_ds_store_but_refuses_unknown_files_and_legacy_project_
     std::fs::write(folder_path.join(".git/HEAD"), b"ref: refs/heads/main\n")?;
     std::fs::write(folder_path.join(".gitignore"), b"*.bak\n")?;
     std::fs::write(folder_path.join(".DS_Store"), b"mac")?;
-    std::fs::write(folder_path.join("board/.DS_Store"), b"mac")?;
+    std::fs::write(folder_path.join("boards/main/.DS_Store"), b"mac")?;
     assert_eq!(read_project(&folder_path)?, file);
 
     // Unknown file is refused by name.
@@ -1048,7 +1048,37 @@ fn folder_ignores_git_and_ds_store_but_refuses_unknown_files_and_legacy_project_
     assert!(err.contains("scratch"), "{err}");
     std::fs::remove_dir(&empty_dir)?;
 
-    assert_eq!(read_project(&folder_path)?, file);
+    // Unified optional sections & disposable cache/thumbnail.{json,png} do not pollute FileSet::digest.
+    let (_, id_before) = open_project(&folder_path)?;
+    let thumb = ProjectThumbnail {
+        metadata_json: br#"{"width":128,"height":128}"#.to_vec(),
+        png_bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    };
+    let id_after_thumb = write_project_thumbnail(&folder_path, &thumb)?;
+    assert_eq!(id_after_thumb, id_before);
+    assert_eq!(read_project_thumbnail(&folder_path)?, Some(thumb.clone()));
+    std::fs::create_dir_all(folder_path.join("mechanical"))?;
+    std::fs::write(folder_path.join("mechanical/shell.sc"), b"// shell\n")?;
+    std::fs::create_dir_all(folder_path.join("assemblies"))?;
+    std::fs::write(
+        folder_path.join("assemblies/main.json"),
+        b"{\"version\":1}\n",
+    )?;
+    let (reopened, id_with_extras) = open_project(&folder_path)?;
+    assert_eq!(reopened, file);
+    // Saving with expected identity succeeds and preserves cache/mechanical/assemblies.
+    let mut edited = file.clone();
+    edited.project.name = "Edited Folder".into();
+    let _ = save_project(&folder_path, &edited, Some(id_with_extras))?;
+    assert_eq!(read_project_thumbnail(&folder_path)?, Some(thumb));
+    assert!(folder_path.join("mechanical/shell.sc").is_file());
+    assert!(folder_path.join("assemblies/main.json").is_file());
+    // Forward-compat folder open also works cleanly.
+    let (compat, _) = open_project_compat(&folder_path)?;
+    assert_eq!(compat.file, edited);
+    assert!(compat.warnings.is_empty());
+
+    assert_eq!(read_project(&folder_path)?, edited);
     Ok(())
 }
 

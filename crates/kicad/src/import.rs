@@ -217,8 +217,14 @@ pub fn import_into(
     };
     if let Some(stackup) = stackup {
         session.apply(
-            "layout.set_stackup",
-            Operation::Layout(LayoutCommand::SetStackup(stackup)),
+            "layout.edit_stackup",
+            Operation::Layout(LayoutCommand::EditStackup(
+                sparksmith_core::layout::restack::StackupEdit {
+                    stackup,
+                    moves: Vec::new(),
+                    removed: Vec::new(),
+                },
+            )),
         )?;
     }
     session.outline(&board, &mut report)?;
@@ -1428,12 +1434,17 @@ impl Session<'_> {
             "rules.set_fab_profile",
             Operation::Rules(RulesCommand::set_profile(profile.clone(), false)),
         )?;
-        let mut overrides = vec![(
-            RuleKey::MaskExpansion,
-            RuleValue::Length(board.setup.mask_margin as f64 / 1e6),
-        )];
+        let mut overrides = Vec::new();
+        if let Some(margin) = sparksmith_core::units::Nm::try_new(board.setup.mask_margin) {
+            overrides.push((RuleKey::MaskExpansion, RuleValue::Length(margin)));
+        }
         if let Some(open) = board.setup.vias_on_mask {
-            overrides.push((RuleKey::TentVias, RuleValue::Flag(!open)));
+            let tenting = if open {
+                sparksmith_core::model::ViaTenting::None
+            } else {
+                sparksmith_core::model::ViaTenting::Both
+            };
+            overrides.push((RuleKey::ViaTenting, RuleValue::ViaTenting(tenting)));
         }
         self.set_overrides(overrides, report);
         Ok(())
@@ -1466,14 +1477,17 @@ impl Session<'_> {
         // Every other class, by name.
         let mut classes: BTreeMap<String, NetClassId> = BTreeMap::new();
         for class in &rules.classes {
+            let to_nm = |v: Option<f64>| {
+                v.and_then(|mm| sparksmith_core::units::Nm::from_mm_f64_rounded(mm).ok())
+            };
             let spec = NetClassSpec {
                 name: class.name.clone(),
-                track_width: class.track_width,
-                clearance: class.clearance,
-                via_drill: class.via_drill,
-                via_diameter: class.via_diameter,
-                diff_pair_width: class.diff_pair_width,
-                diff_pair_gap: class.diff_pair_gap,
+                track_width_nm: to_nm(class.track_width),
+                clearance_nm: to_nm(class.clearance),
+                via_drill_nm: to_nm(class.via_drill),
+                via_diameter_nm: to_nm(class.via_diameter),
+                diff_pair_width_nm: to_nm(class.diff_pair_width),
+                diff_pair_gap_nm: to_nm(class.diff_pair_gap),
                 ..NetClassSpec::default()
             };
             match self.apply(
@@ -2173,7 +2187,8 @@ fn component_body(
         marking: None,
         review: None,
         value_template: None,
-        generic: None,
+        sim_models: Default::default(),
+        thermal: Default::default(),
         next_local: count.saturating_mul(2).saturating_add(1),
         designator_prefix: prefix.into(),
         terminals: named

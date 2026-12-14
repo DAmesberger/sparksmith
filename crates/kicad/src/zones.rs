@@ -24,10 +24,6 @@ use std::collections::BTreeMap;
 /// Spokes KiCad draws per thermal relief.
 const SPOKES: u32 = 4;
 
-fn mm(nm: crate::board::Nm) -> f64 {
-    nm as f64 / 1e6
-}
-
 /// The copper layers a zone's layer names cover (`F&B.Cu` and `*.Cu`
 /// included), in board order.
 fn layers(board: &Board, zone: &KZone) -> Vec<CopperLayer> {
@@ -78,21 +74,29 @@ fn outline(ring: &[Point]) -> Option<Outline> {
     if rest.len() < 2 {
         return None;
     }
-    let mut segments: Vec<Segment> = rest.iter().map(|p| Segment::Line { to: *p }).collect();
-    segments.push(Segment::Line { to: *first });
+    let first_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(*first).ok()?;
+    let mut segments: Vec<Segment> = Vec::with_capacity(rest.len() + 1);
+    for p in rest {
+        let to = sparksmith_core::units::PointNm::from_mm_f64_rounded(*p).ok()?;
+        segments.push(Segment::Line { to });
+    }
+    segments.push(Segment::Line { to: first_nm });
     Some(Outline {
-        start: *first,
+        start: first_nm,
         segments,
     })
 }
 
 fn settings(zone: &KZone, report: &mut Report) -> FillSettings {
-    let thermal = match (zone.thermal_gap, zone.thermal_bridge) {
-        (Some(gap), Some(width)) => Some(ThermalRelief {
-            spoke_width: mm(width),
+    let thermal = match (
+        zone.thermal_gap.and_then(Nm::try_new),
+        zone.thermal_bridge.and_then(Nm::try_new),
+    ) {
+        (Some(gap_nm), Some(spoke_width_nm)) => Some(ThermalRelief {
+            spoke_width_nm,
             spoke_count: SPOKES,
-            gap: mm(gap),
-            angle_deg: 0.0,
+            gap_nm,
+            angle_mdeg: sparksmith_core::units::Angle::ZERO,
         }),
         _ => None,
     };
@@ -109,8 +113,8 @@ fn settings(zone: &KZone, report: &mut Report) -> FillSettings {
         report.add(Case::ZoneSmoothing);
     }
     FillSettings {
-        clearance: zone.clearance.map(mm),
-        width_min: zone.min_thickness.map(mm),
+        clearance_nm: zone.clearance.and_then(Nm::try_new),
+        width_min_nm: zone.min_thickness.and_then(Nm::try_new),
         thermal,
         connections: PadConnections {
             smd: Some(smd),
@@ -119,10 +123,12 @@ fn settings(zone: &KZone, report: &mut Report) -> FillSettings {
             via: Some(PadConnection::Solid),
         },
         hatch: None,
-        // KiCad's island removal: 0 always, 1 never, 2 below an area.
+        // KiCad's island removal: 0 always, 1 never, 2 below an area (mm² -> µm²).
         islands: match zone.island_mode {
             Some(1) => IslandRemoval::Never,
-            Some(2) => IslandRemoval::BelowArea(zone.island_area_min.unwrap_or(0.0)),
+            Some(2) => IslandRemoval::BelowArea(
+                (zone.island_area_min.unwrap_or(0.0).max(0.0) * 1_000_000.0).round() as u64,
+            ),
             _ => IslandRemoval::Unconnected,
         },
     }

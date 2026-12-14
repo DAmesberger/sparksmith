@@ -44,7 +44,7 @@ fn every_shipped_stackup_loads_and_builds() -> Fallible<()> {
         }
         let board = Stackup::preset(s.copper_layers)?;
         let taken = s.stackup(&board)?;
-        let dielectrics: f64 = taken.dielectrics.iter().map(|d| d.thickness_mm).sum();
+        let dielectrics: f64 = taken.dielectrics.iter().map(|d| d.thickness_mm()).sum();
         let listed: f64 = s
             .layers
             .iter()
@@ -80,9 +80,9 @@ fn known_stackups_read_as_published() -> Fallible<()> {
     let all = load(&ShippedLibrary::for_checkout()?)?;
     let board = Stackup::preset(4)?;
     let a = find(&all, "jlc04161h-7628")?.stackup(&board)?;
-    let mm: Vec<f64> = a.dielectrics.iter().map(|d| d.thickness_mm).collect();
+    let mm: Vec<f64> = a.dielectrics.iter().map(|d| d.thickness_mm()).collect();
     assert_eq!(mm, [0.2104, 1.065, 0.2104]);
-    let um: Vec<f64> = a.copper.iter().map(|c| c.thickness_um).collect();
+    let um: Vec<f64> = a.copper.iter().map(|c| c.thickness_um()).collect();
     assert_eq!(um, [35.0, 15.2, 15.2, 35.0]);
     assert_eq!(a.dielectrics[1].kind, DielectricKind::Core);
     assert_eq!(a.dielectrics[1].glass, GlassStyle::Unspecified);
@@ -93,8 +93,8 @@ fn known_stackups_read_as_published() -> Fallible<()> {
     assert_eq!(b.index(CopperLayer::Bottom), Some(3));
     let c = find(&all, "pcbway-4-layer-0-8mm-1oz-1oz-30pc")?;
     let taken = c.stackup(&board)?;
-    assert_eq!(taken.dielectrics[0].thickness_mm, 0.1715);
-    assert_eq!(taken.copper[0].thickness_um, 35.0);
+    assert_eq!(taken.dielectrics[0].thickness_mm(), 0.1715);
+    assert_eq!(taken.copper[0].thickness_um(), 35.0);
     assert_eq!(c.layers_sum_mm, 0.727);
     assert_eq!(c.pressed_sum_mm(), 0.678);
     // A 7628 prepreg of a brand is 7628 glass.

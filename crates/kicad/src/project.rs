@@ -259,23 +259,26 @@ pub fn overrides(
     }
     let mut out = Vec::new();
     for (key, v, setting) in wanted {
+        let Ok(v_nm) = sparksmith_core::units::Nm::from_mm_f64_rounded(v) else {
+            continue;
+        };
         if is_limit(key)
             && let RuleValue::Length(fab) = key.get(profile)
-            && v < fab - 1e-9
+            && v < fab.to_mm_f64() - 1e-9
         {
             report.looser_rule(LooserRule {
                 rule: key.label(),
                 kicad_setting: setting,
                 kicad_mm: v,
-                profile_mm: fab,
+                profile_mm: fab.to_mm_f64(),
             });
             continue;
         }
         // The board's least clearance and the default class's both set a
         // copper pair: the larger governs.
         match out.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, RuleValue::Length(taken))) => *taken = taken.max(v),
-            _ => out.push((key, RuleValue::Length(v))),
+            Some((_, RuleValue::Length(taken))) => *taken = (*taken).max(v_nm),
+            _ => out.push((key, RuleValue::Length(v_nm))),
         }
     }
     out
@@ -350,7 +353,7 @@ mod tests {
         // Over a profile with 0.25 mm hole clearance and a 0.3 mm least
         // drill: the KiCad drill minimum (0.2) is looser and not taken.
         let mut profile = DesignRules::default();
-        profile.holes.drill_min = 0.3;
+        profile.holes.drill_min_nm = sparksmith_core::units::Nm::const_new(300_000);
         let mut report = Report::default();
         let overrides = overrides(&rules, &profile, &mut report);
         assert_eq!(report.count(Case::RuleLooserThanFab), 1);
@@ -383,9 +386,12 @@ mod tests {
                 a: CopperObject::Track,
                 b: CopperObject::BoardEdge
             },
-            RuleValue::Length(0.5)
+            RuleValue::Length(sparksmith_core::units::Nm::const_new(500_000))
         )));
-        assert!(overrides.contains(&(RuleKey::ViaDrillDefault, RuleValue::Length(0.3))));
+        assert!(overrides.contains(&(
+            RuleKey::ViaDrillDefault,
+            RuleValue::Length(sparksmith_core::units::Nm::const_new(300_000))
+        )));
         // Ten copper pairs, four edge, twelve hole and six hole-hole pairs,
         // three defaults.
         assert_eq!(overrides.len(), 10 + 4 + 12 + 6 + 3);
@@ -403,8 +409,12 @@ mod tests {
             b: CopperObject::Track,
         };
         let profile = DesignRules::default();
-        let RuleValue::Length(fab) = track.get(&profile) else {
+        let RuleValue::Length(fab_nm) = track.get(&profile) else {
             return Err("a clearance is a length".into());
+        };
+        let fab = fab_nm.to_mm_f64();
+        let nm = |mm: f64| {
+            sparksmith_core::units::Nm::from_mm_f64_rounded(mm).map_err(|e| e.to_string())
         };
         let file = |min: f64, class: Option<f64>| {
             let class = class.map_or(String::new(), |c| {
@@ -435,10 +445,10 @@ mod tests {
         let taken = overrides(&rules, &profile, &mut report);
         assert_eq!(report.count(Case::RuleLooserThanFab), 0);
         assert_eq!(taken.len(), 10);
-        assert!(taken.contains(&(track, RuleValue::Length(fab + 0.1))));
+        assert!(taken.contains(&(track, RuleValue::Length(nm(fab + 0.1)?))));
         let rules = read(file(fab + 0.1, Some(fab + 0.05)).as_bytes()).unwrap_or_default();
         let taken = overrides(&rules, &profile, &mut Report::default());
-        assert!(taken.contains(&(track, RuleValue::Length(fab + 0.1))));
+        assert!(taken.contains(&(track, RuleValue::Length(nm(fab + 0.1)?))));
         Ok(())
     }
 }

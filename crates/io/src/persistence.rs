@@ -32,10 +32,66 @@ pub fn check_project_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Disposable thumbnail metadata path inside a `.sparksmith` tree (excluded
+/// from `FileSet::digest`).
+pub const THUMBNAIL_JSON_PATH: &str = "cache/thumbnail.json";
+/// Disposable thumbnail PNG path inside a `.sparksmith` tree (excluded from
+/// `FileSet::digest`).
+pub const THUMBNAIL_PNG_PATH: &str = "cache/thumbnail.png";
+
+/// Disposable preview thumbnail stored under `cache/thumbnail.{json,png}` in
+/// either an F3 ZIP container or an F4 folder project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectThumbnail {
+    pub metadata_json: Vec<u8>,
+    pub png_bytes: Vec<u8>,
+}
+
 /// Read and validate a project container of the one format version;
 /// anything else is refused.
 pub fn read_project(path: &Path) -> Result<EditorFile> {
     Ok(open_project(path)?.0)
+}
+
+/// Read a project (F3 ZIP or F4 folder) with forward-compatibility fallback
+/// ([`format::decode_tree_compat`]), preserving newer fields/files and
+/// returning warnings instead of refusing newer versions or `format_pending`.
+pub fn read_project_compat(path: &Path) -> Result<format::DecodedTree> {
+    Ok(open_project_compat(path)?.0)
+}
+
+/// [`open_project`] with forward-compatibility fallback
+/// ([`format::decode_tree_compat`]).
+pub fn open_project_compat(path: &Path) -> Result<(format::DecodedTree, DiskIdentity)> {
+    check_project_path(path)?;
+    if folder::is_folder(path) {
+        return folder::open_folder_compat(path);
+    }
+    let mut file = File::open(path)?;
+    let identity = identity_of(&mut file)?;
+    let decoded = container::read_open_compat(file)?;
+    Ok((decoded, identity))
+}
+
+/// Read the disposable `cache/thumbnail.{json,png}` preview from an F3 ZIP
+/// container or F4 folder project without decompressing or parsing the design.
+pub fn read_project_thumbnail(path: &Path) -> Result<Option<ProjectThumbnail>> {
+    check_project_path(path)?;
+    if folder::is_folder(path) {
+        return folder::read_thumbnail(path);
+    }
+    container::read_thumbnail(path)
+}
+
+/// Atomically write or update the disposable `cache/thumbnail.{json,png}`
+/// preview in an existing F3 ZIP container or F4 folder project without
+/// altering `FileSet::digest`. Returns the updated [`DiskIdentity`].
+pub fn write_project_thumbnail(path: &Path, thumbnail: &ProjectThumbnail) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    if folder::is_folder(path) {
+        return folder::write_thumbnail(path, thumbnail);
+    }
+    container::write_thumbnail(path, thumbnail)
 }
 
 /// Validate, encode and atomically replace a project container, whatever
@@ -845,7 +901,7 @@ pub(crate) fn write_with(
 }
 
 /// The one publication primitive used by byte, container and path writers.
-fn persist(temporary: tempfile::TempPath, path: &Path, replace: bool) -> Result<()> {
+pub(crate) fn persist(temporary: tempfile::TempPath, path: &Path, replace: bool) -> Result<()> {
     if replace {
         replace_with(temporary, path)?;
     } else {

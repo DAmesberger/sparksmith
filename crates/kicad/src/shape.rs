@@ -11,10 +11,6 @@ use sparksmith_core::geometry::{Bounds, Point};
 use sparksmith_core::library::footprint_source::SketchEdit;
 use sparksmith_core::{CopperFoil, DielectricKind, Stackup};
 
-fn mm(nm: Nm) -> f64 {
-    nm as f64 / 1e6
-}
-
 /// The circle through three points, or `None` when they are in line.
 pub fn circle_through(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
     let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
@@ -128,9 +124,11 @@ pub fn stackup(board: &Board, presets: &StackupPresets, report: &mut Report) -> 
     }
     let mut stackup = presets.preset(copper.len()).ok()?;
     for (foil, thickness) in stackup.copper.iter_mut().zip(&copper) {
-        if let Some(t) = thickness {
+        if let Some(t) = thickness
+            && let Some(thickness_nm) = sparksmith_core::units::Nm::try_new(*t)
+        {
             *foil = CopperFoil {
-                thickness_um: mm(*t) * 1000.0,
+                thickness_nm,
                 plane: false,
             };
         }
@@ -191,8 +189,11 @@ pub fn stackup(board: &Board, presets: &StackupPresets, report: &mut Report) -> 
                 DielectricKind::Prepreg
             };
         }
-        if stated && thickness > 0 {
-            dielectric.thickness_mm = mm(thickness);
+        if stated
+            && thickness > 0
+            && let Some(thickness_nm) = sparksmith_core::units::Nm::try_new(thickness)
+        {
+            dielectric.thickness_nm = thickness_nm;
         }
         dielectric.dk = dk;
     }
@@ -209,8 +210,10 @@ pub fn stackup(board: &Board, presets: &StackupPresets, report: &mut Report) -> 
         })
     };
     let (top, bottom) = (mask(true), mask(false));
-    if let Some(um) = top.or(bottom) {
-        stackup.mask_um = um;
+    if let Some(um) = top.or(bottom)
+        && let Ok(mask_nm) = sparksmith_core::units::Nm::from_um_f64_rounded(um)
+    {
+        stackup.mask_nm = mask_nm;
     }
     if let (Some(top), Some(bottom)) = (top, bottom)
         && (top - bottom).abs() > 1e-6

@@ -278,7 +278,7 @@ fn missing_mismatched_unreferenced_legacy_and_unknown_entries_are_refused_by_nam
     assert!(refusal(read_container(&path)).contains("is a directory or a link"));
 
     // 11. Non-ZIP bytes refused as container.format.
-    std::fs::write(&path, format::encode(&file)?)?;
+    std::fs::write(&path, b"{\"format\":\"sparksmith/project\"}\n")?;
     assert!(refusal(read_container(&path)).contains("container.format"));
     std::fs::write(&path, b"PK")?;
     assert!(refusal(read_container(&path)).contains("container.format"));
@@ -404,5 +404,98 @@ fn encode_container_bytes_matches_write_container() -> Result<()> {
     let on_disk = std::fs::read(&path)?;
     let in_memory = encode_container_bytes(&file)?;
     assert_eq!(in_memory, on_disk);
+    Ok(())
+}
+
+#[test]
+fn f3_zip_resave_reuses_unchanged_asset_blobs_deterministically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reuse.sparksmith");
+    let a1 = packed(noise(64 * 1024, 11), "model/gltf-binary");
+    let a2 = packed(noise(32 * 1024, 12), "model/step");
+    let mut file = with_assets(vec![a1.clone(), a2.clone()])?;
+    write_container(&path, &file)?;
+
+    // Modify board metadata without touching packed assets, then re-save reusing existing ZIP.
+    file.project.name = "Blob Reuse Renamed".into();
+    let tree = format::encode_tree(&file)?;
+    let mut existing = open_verified_archive(File::open(&path)?)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let reused = fill_reusing(&mut out, &tree, None, Method::Deflated, Some(&mut existing))?;
+    assert_eq!(reused, 2, "expected both unchanged assets to be raw-copied");
+    assert_eq!(
+        out.into_inner(),
+        encode_container_bytes(&file)?,
+        "blob-reusing ZIP must be byte-for-byte identical to a fresh encode"
+    );
+    Ok(())
+}
+
+#[test]
+fn zip_thumbnail_cache_and_forward_compat_loading_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("thumb-compat.sparksmith");
+    let file = with_assets(vec![packed(noise(2048, 21), "model/gltf-binary")])?;
+    write_container(&path, &file)?;
+    let digest_before = format::encode_tree(&file)?.digest();
+
+    assert_eq!(crate::read_project_thumbnail(&path)?, None);
+    let thumb = ProjectThumbnail {
+        metadata_json: br#"{"width":256,"height":256,"revision":"abc"}"#.to_vec(),
+        png_bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+    };
+    crate::write_project_thumbnail(&path, &thumb)?;
+    assert_eq!(crate::read_project_thumbnail(&path)?, Some(thumb.clone()));
+
+    // Project still opens cleanly and FileSet::digest is unchanged by cache/thumbnail.*.
+    let reopened = read_container(&path)?;
+    assert_eq!(reopened, file);
+    let raw = read_raw_tree(File::open(&path)?, Role::Project, Load::Everything)?;
+    assert!(raw.tree.get(THUMBNAIL_JSON_PATH).is_some());
+    assert!(raw.tree.get(THUMBNAIL_PNG_PATH).is_some());
+    assert_eq!(raw.tree.digest(), digest_before);
+
+    // Unified optional sections (`assemblies/*.json`, `mechanical/*.sc`) also load cleanly.
+    let mut unified = format::encode_tree(&file)?;
+    unified.insert_text("assemblies/main.json", br#"{"version":1}"#.to_vec())?;
+    unified.insert_text("mechanical/shell.sc", b"// mechanical shell\n".to_vec())?;
+    raw_tree_zip(&path, &unified, &[])?;
+    assert_eq!(read_container(&path)?, file);
+
+    // Forward-compatibility loader opens a newer version + format_pending + extra file with warnings.
+    let mut newer = format::encode_tree(&file)?;
+    let manifest_text = std::str::from_utf8(
+        newer
+            .get(MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("manifest".into()))?
+            .as_slice(),
+    )
+    .map_err(|e| Error::Invalid(e.to_string()))?
+    .replace(
+        &format!("\"version\":{}", format::FILE_VERSION),
+        "\"version\":999,\"format_pending\":[\"future_feat\"],\"future_flag\":true",
+    );
+    newer.insert_text(MANIFEST_PATH, manifest_text.into_bytes())?;
+    newer.insert_text("future/extra.json", br#"{"hello":1}"#.to_vec())?;
+    raw_tree_zip(&path, &newer, &[])?;
+    // Strict open refuses it, compat open succeeds with warnings and preserved data.
+    assert!(read_container(&path).is_err());
+    let decoded = crate::read_project_compat(&path)?;
+    assert_eq!(decoded.file, file);
+    assert_eq!(decoded.warnings.file_version, 999);
+    assert_eq!(decoded.warnings.unknown_pending, vec!["future_feat"]);
+    assert_eq!(decoded.warnings.unknown_files, vec!["future/extra.json"]);
+    assert!(
+        decoded
+            .preserved
+            .extra_files
+            .contains_key("future/extra.json")
+    );
+    assert!(
+        decoded
+            .preserved
+            .extra_manifest_fields
+            .contains_key("future_flag")
+    );
     Ok(())
 }

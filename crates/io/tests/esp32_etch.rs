@@ -4,6 +4,7 @@
 //! are printed, not asserted: they are the board's, to fix or accept.
 use sparksmith_core::layout;
 use sparksmith_core::rules::{RuleKey, RuleValue, RulesCommand};
+use sparksmith_core::units::{Angle, Nm};
 use sparksmith_core::{Engine, Operation, Query, QueryResult};
 use std::path::Path;
 
@@ -31,7 +32,10 @@ fn preflight_codes(engine: &Engine) -> Fallible<Vec<String>> {
 fn the_example_has_no_etch_findings_under_its_own_rules() -> Fallible {
     let engine = engine()?;
     let etch = engine.project().rules.effective().etch;
-    assert_eq!((etch.copper_angle_min, etch.sliver_width_min), (0.0, 0.0));
+    assert_eq!(
+        (etch.copper_angle_min_mdeg, etch.sliver_width_min_nm),
+        (Angle::ZERO, Nm::ZERO)
+    );
     let checks = layout::checks(engine.project(), engine.check_settings());
     assert!(!checks.iter().any(|f| CODES.contains(&f.code.as_str())));
     let codes = preflight_codes(&engine)?;
@@ -49,10 +53,16 @@ fn the_example_has_no_etch_findings_under_its_own_rules() -> Fallible {
 fn the_example_under_set_etch_rules() -> Fallible {
     let mut engine = engine()?;
     let rules = engine.project().rules.effective();
-    let flow = 2.0 * rules.fill.clearance + rules.fill.width_min;
+    let flow = 2.0 * rules.fill.clearance_nm.to_mm_f64() + rules.fill.width_min_nm.to_mm_f64();
     for (key, value) in [
-        (RuleKey::CopperAngleMin, RuleValue::Angle(90.0)),
-        (RuleKey::SliverWidthMin, RuleValue::Length(flow)),
+        (
+            RuleKey::CopperAngleMin,
+            RuleValue::Angle(Angle::from_degrees_f64_rounded(90.0)?),
+        ),
+        (
+            RuleKey::SliverWidthMin,
+            RuleValue::Length(Nm::from_mm_f64_rounded(flow)?),
+        ),
     ] {
         engine.apply(
             engine.revision(),

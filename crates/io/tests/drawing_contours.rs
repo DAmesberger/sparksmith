@@ -13,7 +13,7 @@ use sparksmith_core::model::board::{
     BoardFeatureId, BoardShape, BoardSketch, CutoutKind, CutoutRole, SolvedCutout,
 };
 use sparksmith_core::rules::{RuleKey, RuleValue};
-use sparksmith_core::units::{Nm, PointNm};
+use sparksmith_core::units::{ArcNm, Nm, PointNm};
 use sparksmith_io::fab_drawings::{assembly_pdf, fabrication_pdf};
 use std::f64::consts::TAU;
 
@@ -26,17 +26,17 @@ fn end(i: usize, radius: f64, sign: f64) -> Point {
     [radius * a.cos(), radius * a.sin()]
 }
 
-fn scallops(radius: f64, sign: f64) -> Outline {
+fn scallops(radius: f64, sign: f64) -> Fallible<Outline> {
     let at = |i| end(i, radius, sign).map(|v| v + 200.0);
-    Outline {
-        start: at(0),
-        segments: (1..=EDGES)
-            .map(|i| Segment::Arc {
-                to: at(i),
-                bulge: sign,
-            })
-            .collect(),
+    let mut segments = Vec::with_capacity(EDGES);
+    for i in 1..=EDGES {
+        let arc = ArcNm::from_bulge_mm(at(i - 1), at(i), sign)?;
+        segments.push(Segment::Arc(arc));
     }
+    Ok(Outline {
+        start: PointNm::from_mm_f64_rounded(at(0))?,
+        segments,
+    })
 }
 
 // Sparksmith writes uncompressed PDF content streams. Select the two long
@@ -113,7 +113,7 @@ fn the_complete_outer_edge_and_cutout_survive_all_three_pdf_views() -> Fallible<
     let mut file = Engine::showcase()?.to_file();
     let p = &mut file.project;
     let mut solved = p.board().into_owned();
-    solved.outer = scallops(180.0, 1.0);
+    solved.outer = scallops(180.0, 1.0)?;
     solved.outer_curves.clear();
     solved.edges.clear();
     let curves: Vec<_> = (0..EDGES)
@@ -122,11 +122,11 @@ fn the_complete_outer_edge_and_cutout_survive_all_three_pdf_views() -> Fallible<
     solved.cutouts = vec![SolvedCutout {
         id: Some(BoardFeatureId(1)),
         kind: CutoutKind::Cutout,
-        outline: scallops(150.0, -1.0),
+        outline: scallops(150.0, -1.0)?,
         curves: curves.clone(),
     }];
-    p.board_size = solved.bounds().max;
-    let RuleValue::Length(outline_fit) = p.rules.resolve(RuleKey::BoardOutlineFit).value else {
+    p.board_size = PointNm::from_mm_f64_rounded(solved.bounds().max)?;
+    let RuleValue::Length(outline_fit_nm) = p.rules.resolve(RuleKey::BoardOutlineFit).value else {
         return Err("missing outline fit".into());
     };
     p.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
@@ -144,7 +144,7 @@ fn the_complete_outer_edge_and_cutout_survive_all_three_pdf_views() -> Fallible<
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit,
+        outline_fit_nm,
         fault: None,
         idle: vec![],
     }));

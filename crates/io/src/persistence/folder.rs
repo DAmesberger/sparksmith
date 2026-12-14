@@ -15,7 +15,10 @@
 //! root, `.DS_Store`, the save journal and `.sparksmith.lock`) is ignored;
 //! every other unknown file, folder or symlink is refused by name.
 use super::container::{self, Load};
-use super::{Conflict, DiskIdentity, HELD, InUse, parent_of, sync_directory};
+use super::{
+    Conflict, DiskIdentity, HELD, InUse, ProjectThumbnail, THUMBNAIL_JSON_PATH, THUMBNAIL_PNG_PATH,
+    parent_of, sync_directory,
+};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +28,7 @@ use sparksmith_core::format::files::{
 };
 use sparksmith_core::format::{
     self, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES, CONTAINER_MAX_BYTES,
-    CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, LoadMode, MANIFEST_PATH,
+    CONTAINER_MAX_DOCUMENT_BYTES, DecodedTree, EditorFile, LoadMode, MANIFEST_PATH,
 };
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::bundle::AssetBytes;
@@ -75,6 +78,74 @@ pub fn is_folder(path: &Path) -> bool {
 /// tree-digest [`DiskIdentity`].
 pub fn open_folder(path: &Path) -> Result<(EditorFile, DiskIdentity)> {
     read_folder(path, Load::Everything)
+}
+
+/// Open a folder project with forward-compatibility fallback
+/// (`decode_tree_compat`), preserving newer fields/files and returning
+/// warnings instead of refusing newer format versions or `format_pending` tags.
+pub fn open_folder_compat(path: &Path) -> Result<(DecodedTree, DiskIdentity)> {
+    if path.join(JOURNAL_FILE).exists() {
+        let _lock = acquire_exclusive_lock(path)?;
+        if path.join(JOURNAL_FILE).exists() {
+            replay_journal(path)?;
+        }
+    }
+
+    let _shared = try_shared_lock(path)?;
+    let (tree, mismatch) = read_fileset(path)?;
+    if tree.get(MANIFEST_PATH).is_none() {
+        return Err(Error::Invalid(format!(
+            "container.entry: the folder project has no {MANIFEST_PATH}"
+        )));
+    }
+    let identity = digest_identity(&tree)?;
+
+    if let Some((name, recorded, actual)) = mismatch {
+        let summary = format::decode_tree_compat(&tree, LoadMode::Summary)
+            .ok()
+            .map(|d| d.file);
+        return Err(container::changed_asset(
+            summary.as_ref(),
+            &name,
+            recorded,
+            actual,
+        ));
+    }
+
+    let decoded = format::decode_tree_compat(&tree, LoadMode::Full)?;
+    crate::generated::verify(&decoded.file)?;
+    container::admit(&decoded.file, CONTAINER_MAX_DOCUMENT_BYTES)?;
+    Ok((decoded, identity))
+}
+
+/// Read disposable `cache/thumbnail.{json,png}` from an F4 folder project.
+pub(crate) fn read_thumbnail(path: &Path) -> Result<Option<ProjectThumbnail>> {
+    let json_path = path.join(THUMBNAIL_JSON_PATH);
+    let png_path = path.join(THUMBNAIL_PNG_PATH);
+    if !json_path.is_file() || !png_path.is_file() {
+        return Ok(None);
+    }
+    let limit = MAX_DOCUMENT_BYTES as u64;
+    let metadata_json = read_file_bounded(&json_path, limit, THUMBNAIL_JSON_PATH)?;
+    let png_bytes = read_file_bounded(&png_path, limit, THUMBNAIL_PNG_PATH)?;
+    Ok(Some(ProjectThumbnail {
+        metadata_json,
+        png_bytes,
+    }))
+}
+
+/// Atomically write disposable `cache/thumbnail.{json,png}` inside an F4
+/// folder project without touching any design file or changing `FileSet::digest`.
+pub(crate) fn write_thumbnail(path: &Path, thumbnail: &ProjectThumbnail) -> Result<DiskIdentity> {
+    container::validate_thumbnail_bounds(thumbnail)?;
+    let _lock = acquire_exclusive_lock(path)?;
+    let cache_dir = path.join("cache");
+    fs::create_dir_all(&cache_dir)?;
+    super::atomic_write(&path.join(THUMBNAIL_JSON_PATH), &thumbnail.metadata_json)?;
+    super::atomic_write(&path.join(THUMBNAIL_PNG_PATH), &thumbnail.png_bytes)?;
+    sync_directory(&cache_dir)?;
+    let (_, identity) = scan_hashes(path)?;
+    Ok(identity)
 }
 
 /// Read a folder project without re-running embedded part generators
@@ -155,7 +226,12 @@ pub fn save_folder(
     }
     let to_delete: Vec<String> = current_files
         .keys()
-        .filter(|rel| tree.get(rel).is_none())
+        .filter(|rel| {
+            tree.get(rel).is_none()
+                && !rel.starts_with("cache/")
+                && !rel.starts_with("assemblies/")
+                && !rel.starts_with("mechanical/")
+        })
         .cloned()
         .collect();
 
@@ -535,8 +611,8 @@ fn read_fileset(root: &Path) -> Result<(FileSet, Option<AssetMismatch>)> {
         let kind = file_kind(&rel)?;
         let limit = match kind {
             FileKind::Collection => MAX_COLLECTION_BYTES as u64,
-            FileKind::Document => MAX_DOCUMENT_BYTES as u64,
-            FileKind::Asset => CONTAINER_MAX_ASSET_BYTES,
+            FileKind::Document | FileKind::Cache => MAX_DOCUMENT_BYTES as u64,
+            FileKind::Asset | FileKind::Mechanical => CONTAINER_MAX_ASSET_BYTES,
         };
         let bytes = read_file_bounded(&full, limit, &rel)?;
         total = total
@@ -568,7 +644,7 @@ fn read_fileset(root: &Path) -> Result<(FileSet, Option<AssetMismatch>)> {
                 }
                 tree.insert(&rel, FileBytes::Asset(asset))?;
             }
-            FileKind::Collection | FileKind::Document => {
+            FileKind::Collection | FileKind::Document | FileKind::Mechanical | FileKind::Cache => {
                 tree.insert_text(&rel, bytes)?;
             }
         }
@@ -582,10 +658,12 @@ fn scan_hashes(root: &Path) -> Result<(BTreeMap<String, String>, DiskIdentity)> 
     let mut listing = Vec::new();
     for (rel, full) in entries {
         let hex = hash_file(&full)?;
-        listing.extend_from_slice(hex.as_bytes());
-        listing.push(b' ');
-        listing.extend_from_slice(rel.as_bytes());
-        listing.push(b'\n');
+        if !rel.starts_with("cache/") {
+            listing.extend_from_slice(hex.as_bytes());
+            listing.push(b' ');
+            listing.extend_from_slice(rel.as_bytes());
+            listing.push(b'\n');
+        }
         map.insert(rel, hex);
     }
     let digest = ContentHash(Sha256::digest(&listing).into());

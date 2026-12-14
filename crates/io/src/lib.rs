@@ -5,6 +5,7 @@
 pub mod artwork;
 pub mod assembly_link;
 pub mod fab_drawings;
+pub mod fab_order;
 pub mod fab_stackups;
 pub mod fabrication;
 pub mod fabricators;
@@ -33,9 +34,11 @@ pub mod supply_cache;
 
 pub use persistence::container::encode_container_bytes;
 pub use persistence::{
-    Conflict, DiskIdentity, InUse, SavedDocument, UnsavedCopy, WriteProtected, create_project,
-    create_project_folder, open_project, read_project, same_file, save_document, save_project,
-    save_project_folder, write_project, write_project_folder,
+    Conflict, DiskIdentity, InUse, ProjectThumbnail, SavedDocument, THUMBNAIL_JSON_PATH,
+    THUMBNAIL_PNG_PATH, UnsavedCopy, WriteProtected, create_project, create_project_folder,
+    open_project, open_project_compat, read_project, read_project_compat, read_project_thumbnail,
+    same_file, save_document, save_project, save_project_folder, write_project,
+    write_project_folder, write_project_thumbnail,
 };
 
 #[derive(Debug, thiserror::Error)]
