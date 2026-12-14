@@ -7,7 +7,6 @@
 use super::Outcome;
 use crate::completeness;
 use crate::diagnostics::{Error, Finding, Result};
-use crate::ids::DefinitionId;
 use crate::library::drafts;
 use crate::library::pinout::{
     self, PinoutAccept, PinoutApplied, PinoutApply, PinoutDocument, PinoutPlan, PinoutTarget,
@@ -29,7 +28,7 @@ fn stage(
     let project = Arc::make_mut(&mut document.project);
     let library = std::mem::take(&mut project.library);
     let staged = {
-        let mut allocate = || project.allocate().map(DefinitionId);
+        let mut allocate = || project.allocate_definition();
         pinout::stage(
             &library,
             &document.drafts,

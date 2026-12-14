@@ -49,6 +49,7 @@ fn track(project: &mut Project, net: Id, layer: CopperLayer, a: Point, b: Point)
         end: pt(b),
         width_nm: nm(0.25),
         layer,
+        arc: None,
         teardrop: None,
         locked: false,
     });

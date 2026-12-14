@@ -864,7 +864,7 @@ pub fn instantiate_from_library(
     let mut lineage_map: BTreeMap<SourceLineageId, DefinitionId> = BTreeMap::new();
     {
         let mut library = std::mem::take(&mut project.library);
-        let mut allocate = || project.allocate().map(DefinitionId);
+        let mut allocate = || project.allocate_definition();
         let mut import_res = Ok(());
         for bundle in &snapshot.bundles {
             match import::import(&mut library, bundle, &mut allocate) {

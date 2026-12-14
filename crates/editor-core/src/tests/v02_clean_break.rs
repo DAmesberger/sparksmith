@@ -428,7 +428,7 @@ fn tier2_additive_types_and_unified_tree_optional_sections_roundtrip() -> Result
         end: pt([5.0, 5.0])?,
         width_nm: nm(2.0)?,
         radius_nm: nm(3.0)?,
-        angle_mdeg: 90_000,
+        angle_mdeg: crate::units::SignedAngle::new(90_000)?,
         k_factor_permille: 500,
     });
 

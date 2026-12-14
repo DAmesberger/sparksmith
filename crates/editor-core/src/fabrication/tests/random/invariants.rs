@@ -722,8 +722,8 @@ fn pad_gap(project: &Project, instance: Id, pad: PadId) -> Option<f64> {
         .pad_fill_overrides
         .iter()
         .find(|e| e.pad == pad)
-        .and_then(|e| e.settings.clearance);
-    own.or(placement.fill_override.clearance)
+        .and_then(|e| e.settings.clearance_nm);
+    own.or(placement.fill_override.clearance_nm)
         .map(|c| c.to_mm_f64())
 }
 

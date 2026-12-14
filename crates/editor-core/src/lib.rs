@@ -51,6 +51,7 @@ use library::part_refs::SampleRefs;
 use library::{Definition, DefinitionMeta, Drafts};
 pub use model::*;
 pub use permission::Class;
+pub use rules::CopperLayer;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use shared::Shared;

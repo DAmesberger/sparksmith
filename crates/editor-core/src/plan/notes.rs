@@ -338,7 +338,7 @@ fn eval_decoupling_notes(
         } else {
             rough_by_instance
                 .get(&link.target_instance)
-                .map(|r| (r.position.to_mm_f64(), r.rotation, r.side))
+                .map(|r| (r.position.to_mm_f64(), r.rotation_mdeg, r.side))
         };
         let (Some((cap_pos, cap_side)), Some((target_pos, target_rot, target_side))) =
             (cap_pose, target_pose)
@@ -3394,7 +3394,7 @@ pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
             let (min_nm, max_nm) = rotated_footprint_rect_nm(
                 rough.position.to_mm_f64(),
                 rough.position,
-                rough.rotation.to_degrees_f64(),
+                rough.rotation_mdeg.to_degrees_f64(),
                 env,
             );
             let avail = min_clearance_in_rect_nm(&clearances, rough.side, min_nm, max_nm);
@@ -3644,7 +3644,7 @@ mod eval_height_tests {
         let under = RoughPosition {
             instance: inst_id,
             position: PointNm::new(nm(8), nm(10)),
-            rotation: Angle::ZERO,
+            rotation_mdeg: Angle::ZERO,
             side: Layer::Top,
         };
         let note_under = eval_height(&proj, &under);

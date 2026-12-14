@@ -462,7 +462,7 @@ fn zip_thumbnail_cache_and_forward_compat_loading_work() -> Result<()> {
     raw_tree_zip(&path, &unified, &[])?;
     assert_eq!(read_container(&path)?, file);
 
-    // Forward-compatibility loader opens a newer version + format_pending + extra file with warnings.
+    // Forward-compatibility loader opens a newer version + extra field + extra file with warnings.
     let mut newer = format::encode_tree(&file)?;
     let manifest_text = std::str::from_utf8(
         newer
@@ -473,7 +473,7 @@ fn zip_thumbnail_cache_and_forward_compat_loading_work() -> Result<()> {
     .map_err(|e| Error::Invalid(e.to_string()))?
     .replace(
         &format!("\"version\":{}", format::FILE_VERSION),
-        "\"version\":999,\"format_pending\":[\"future_feat\"],\"future_flag\":true",
+        "\"version\":999,\"future_flag\":true",
     );
     newer.insert_text(MANIFEST_PATH, manifest_text.into_bytes())?;
     newer.insert_text("future/extra.json", br#"{"hello":1}"#.to_vec())?;
@@ -483,8 +483,8 @@ fn zip_thumbnail_cache_and_forward_compat_loading_work() -> Result<()> {
     let decoded = crate::read_project_compat(&path)?;
     assert_eq!(decoded.file, file);
     assert_eq!(decoded.warnings.file_version, 999);
-    assert_eq!(decoded.warnings.unknown_pending, vec!["future_feat"]);
     assert_eq!(decoded.warnings.unknown_files, vec!["future/extra.json"]);
+    assert!(decoded.has_preserved_newer());
     assert!(
         decoded
             .preserved

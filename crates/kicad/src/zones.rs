@@ -59,12 +59,12 @@ pub(crate) fn pad_override(z: &ZoneOverride, through_hole: Option<bool>) -> PadF
     };
     PadFillOverride {
         connection,
-        spoke_width: z.thermal_width.filter(|w| *w > 0).and_then(Nm::try_new),
-        spoke_angle: z
+        spoke_width_nm: z.thermal_width.filter(|w| *w > 0).and_then(Nm::try_new),
+        spoke_angle_mdeg: z
             .thermal_angle
             .and_then(|a| sparksmith_core::units::Angle::from_degrees_f64_rounded(a).ok()),
-        thermal_gap: z.thermal_gap.filter(|g| *g >= 0).and_then(Nm::try_new),
-        clearance: z.clearance.filter(|c| *c > 0).and_then(Nm::try_new),
+        thermal_gap_nm: z.thermal_gap.filter(|g| *g >= 0).and_then(Nm::try_new),
+        clearance_nm: z.clearance.filter(|c| *c > 0).and_then(Nm::try_new),
     }
 }
 

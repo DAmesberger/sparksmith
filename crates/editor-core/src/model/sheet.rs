@@ -148,7 +148,7 @@ pub struct SheetUse {
 /// Only the physical choices of a repeated part are stored per occurrence.
 /// The binding names its drawing-local component, which supplies every
 /// shared field when the file is read.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PhysicalPart {
     pub id: Id,
@@ -228,12 +228,20 @@ impl Sheets {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProjectProperties {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub revision: String,
     /// Free text, as the design's owner writes dates.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub company: String,
+    /// Custom title-block key/value fields (e.g. `"part_number"`, `"eco"`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom: std::collections::BTreeMap<String, String>,
 }
 
 impl ProjectProperties {

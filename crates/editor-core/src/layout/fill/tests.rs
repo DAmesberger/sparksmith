@@ -697,6 +697,7 @@ fn keepouts_clear_fill_copper_and_flag_tracks() -> Fallible<()> {
         end: pt([43.0, 25.0]),
         width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -728,6 +729,7 @@ fn stale_copper_is_checked_for_clearance() -> Fallible<()> {
         end: pt([42.0, 25.0]),
         width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -773,6 +775,7 @@ fn a_hole_through_stale_copper_is_reported() -> Fallible<()> {
         end: pt([2.0, 1.0]),
         width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -1088,6 +1091,7 @@ fn the_cache_key_ignores_edits_out_of_reach() -> Fallible<()> {
         end: pt([3.0, 1.0]),
         width_nm: nm(0.3),
         layer: CopperLayer::Top,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -1099,6 +1103,7 @@ fn the_cache_key_ignores_edits_out_of_reach() -> Fallible<()> {
         end: pt([40.0, 25.0]),
         width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -1585,7 +1590,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
     // names (above the rule's).
     let none = PadFillOverride {
         connection: Some(PadConnection::None),
-        clearance: Some(crate::units::Nm::from_mm_f64_rounded(0.6)?),
+        clearance_nm: Some(crate::units::Nm::from_mm_f64_rounded(0.6)?),
         ..Default::default()
     };
     set_override(&mut engine, instance, Some(pad), none)?;
@@ -1599,10 +1604,10 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
     // the turned spokes run, none along the fill's own spoke directions.
     let turned = PadFillOverride {
         connection: Some(PadConnection::Thermal),
-        spoke_angle: Some(crate::units::Angle::from_degrees_f64_rounded(
+        spoke_angle_mdeg: Some(crate::units::Angle::from_degrees_f64_rounded(
             t.angle_deg() + 45.0,
         )?),
-        spoke_width: Some(crate::units::Nm::from_mm_f64_rounded(
+        spoke_width_nm: Some(crate::units::Nm::from_mm_f64_rounded(
             t.spoke_width_mm() * 1.5,
         )?),
         ..Default::default()
@@ -1615,7 +1620,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
 
     // Empty settings remove the override; out-of-bounds ones are refused.
     let bad = PadFillOverride {
-        spoke_width: Some(crate::units::Nm::ZERO),
+        spoke_width_nm: Some(crate::units::Nm::ZERO),
         ..Default::default()
     };
     assert!(
@@ -2002,7 +2007,7 @@ fn round_pads_and_vias_take_the_round_pad_spoke_angle() -> Fallible<()> {
 
     // A pad's own override wins: the round pad's spokes along its axes.
     let along = PadFillOverride {
-        spoke_angle: Some(crate::units::Angle::from_degrees_f64_rounded(0.0)?),
+        spoke_angle_mdeg: Some(crate::units::Angle::from_degrees_f64_rounded(0.0)?),
         ..Default::default()
     };
     set_override(&mut engine, round_instance, Some(round_pad), along)?;

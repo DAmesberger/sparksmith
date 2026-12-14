@@ -69,6 +69,7 @@ fn add_track(project: &mut Project, net: Id, start: Point, end: Point) -> Result
         end: pt(end),
         width_nm: nm(0.2),
         layer: CopperLayer::Top,
+        arc: None,
         teardrop: None,
         locked: false,
     });
@@ -441,6 +442,7 @@ fn unplated_pad_hole_reports_same_net_copper_crossing_it() -> Result<()> {
         end: pt([centre[0] + 4.0, centre[1]]),
         width_nm: nm(0.25),
         layer: CopperLayer::Top,
+        arc: None,
         teardrop: None,
         locked: false,
     });

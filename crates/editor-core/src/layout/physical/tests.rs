@@ -72,6 +72,7 @@ fn track(id: Id, net: Id, layer: CopperLayer, start: Point, end: Point, width: f
         end: pt(end),
         width_nm: nm(width),
         layer,
+        arc: None,
         teardrop: None,
         locked: false,
     }

@@ -335,7 +335,7 @@ impl ResolvedMixedPanel {
             })?;
             let unit_w = meta.unit_bounds.size()[0];
             let unit_h = meta.unit_bounds.size()[1];
-            let rot = s.rotation_deg % 360;
+            let rot = s.rotation_deg() % 360;
             let (sw, sh) = if rot == 90 || rot == 270 {
                 (unit_h, unit_w)
             } else {
@@ -746,11 +746,11 @@ pub fn check_mixed_resolved(
             .as_ref()
             .and_then(|p| p.panel.as_ref())
         {
-            let vsc = limits.vscore_copper_clearance_nm as f64 / 1e6;
+            let vsc = limits.vscore_copper_clearance_nm.to_mm_f64();
             config.vscore_copper_clearance_mm = config.vscore_copper_clearance_mm.max(vsc);
-            let rb = limits.router_bit_dia_nm as f64 / 1e6;
+            let rb = limits.router_bit_dia_nm.to_mm_f64();
             config.router_bit_mm = config.router_bit_mm.max(rb);
-            let mr = limits.min_rail_width_nm as f64 / 1e6;
+            let mr = limits.min_rail_width_nm.to_mm_f64();
             config.min_rail_width_mm =
                 Some(config.min_rail_width_mm.map_or(mr, |prev| prev.max(mr)));
         }
@@ -1714,7 +1714,7 @@ fn build_mixed_spec(
                 Nm::new(s.origin_x_nm + shift_x)?,
                 Nm::new(s.origin_y_nm + shift_y)?,
             ),
-            rotation_deg: s.rotation_deg,
+            rotation_mdeg: crate::units::Angle::normalized(i64::from(s.rotation_deg) * 1_000),
             array: None,
             label: Some(label),
         });

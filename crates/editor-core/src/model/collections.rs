@@ -37,8 +37,9 @@ macro_rules! collections {
             (vias; 2; [|r| [r.id]]; [|r| r.id]),
             // The Dimensions list's order, set by `layout.dimension_order`.
             (part_dimensions; 2; [|r| [r.id]]; _),
-            // Rebuilt in the part dimensions' order on every edit.
-            (model_traces; 2; _; _),
+            // Sorted stably by canonical feature key so deleting trace #0
+            // does not rewrite subsequent lines in model-traces.jsonl.
+            (model_traces; 2; _; {crate::format::order::model_traces}),
             (fills; 2; [|r| [r.id]]; [|r| r.id]),
             (keepouts; 2; [|r| [r.id]]; [|r| r.id]),
             (board_texts; 2; [|r| [r.id]]; [|r| r.id]),
@@ -169,6 +170,7 @@ mod tests {
                     // Values, not collections of records.
                     "name",
                     "next_id",
+                    "next_definition_id",
                     "next_net",
                     "board_size",
                     "stackup",

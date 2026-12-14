@@ -502,6 +502,7 @@ pub fn commit_exact_blueprints(
                     end: end_nm,
                     width_nm,
                     layer: route.layer,
+                    arc: None,
                     teardrop: None,
                     locked: false,
                 });
@@ -958,6 +959,7 @@ mod tests {
             end: PointNm::from_mm_f64_rounded([16.0, 17.6])?,
             width_nm: crate::units::Nm::from_mm_f64_rounded(0.4)?,
             layer: CopperLayer::Top,
+            arc: None,
             teardrop: None,
             locked: true,
         });

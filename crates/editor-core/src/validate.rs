@@ -67,10 +67,19 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
     }
     schematic::sheets::check_properties(&p.properties)?;
     // Every collection, from its one declaration (`model::collections`).
+    // Board-local object IDs are allocated from `p.next_id`.
     let mut ids = BTreeSet::new();
-    for id in collections::global_ids(p) {
+    for id in collections::object_ids(p) {
         if id == 0 || id >= p.next_id || !ids.insert(id) {
             return Err(Error::Invalid("invalid global identity allocation".into()));
+        }
+    }
+    // Shared library definition lineages are allocated from `p.next_definition_id`.
+    for id in collections::lineages(p) {
+        if id == 0 || id >= p.next_definition_id {
+            return Err(Error::Invalid(
+                "invalid definition identity allocation".into(),
+            ));
         }
     }
     p.rules.validate()?;
@@ -128,9 +137,8 @@ pub fn edited_document(before: &Project, after: &Project, drafts: &Drafts) -> Re
 /// Draft invariants against an already valid project.
 pub fn drafts_only(p: &Project, drafts: &Drafts) -> Result<()> {
     library::drafts::validate(drafts, &p.library)?;
-    let objects: BTreeSet<Id> = collections::object_ids(p).collect();
     for draft in &drafts.items {
-        if draft.id.0 >= p.next_id || objects.contains(&draft.id.0) {
+        if draft.id.0 == 0 || draft.id.0 >= p.next_definition_id {
             return Err(Error::Invalid(format!(
                 "draft {} does not name an allocated definition lineage",
                 draft.id

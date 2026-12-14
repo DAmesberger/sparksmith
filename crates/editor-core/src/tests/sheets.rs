@@ -1127,6 +1127,7 @@ fn the_title_block_shows_properties_and_the_page() -> Result<()> {
                 date: "2026-11-02".into(),
                 author: "A. Designer".into(),
                 company: "Example".into(),
+                custom: Default::default(),
             },
         },
     )?;
@@ -1807,9 +1808,11 @@ fn single_use_files_gain_bindings_without_reallocating_physical_parts_or_nets() 
     let Hier { mut engine, .. } = hierarchy()?;
     sync_onto_board(&mut engine)?;
     let mut tree = format::encode_tree(&engine.to_file())?;
-    tree.remove(format::records::SHEET_USES.path);
+    let uses_path = format::records::SHEET_USES.resolve_path("boards/main");
+    let sheets_path = format::records::SHEETS.resolve_path("boards/main");
+    tree.remove(&uses_path);
     let sheets_bytes = tree
-        .get(format::records::SHEETS.path)
+        .get(&sheets_path)
         .ok_or_else(|| Error::Invalid("saved sheets".into()))?
         .as_slice();
     let mut sheets_doc: serde_json::Value = serde_json::from_slice(sheets_bytes)?;
@@ -1824,7 +1827,7 @@ fn single_use_files_gain_bindings_without_reallocating_physical_parts_or_nets() 
         format::FILE_VERSION,
         &sheets_doc,
     )?;
-    tree.insert_text(format::records::SHEETS.path, rewritten)?;
+    tree.insert_text(&sheets_path, rewritten)?;
     let reopened = Engine::from_file(format::decode_tree(&tree, format::LoadMode::Full)?)?;
     assert_eq!(reopened.project(), engine.project());
     Ok(())
@@ -1838,8 +1841,9 @@ fn repeated_files_require_a_physical_part_record_for_each_binding() -> Result<()
     let root = engine.project().sheets.first();
     put_sheet(&mut engine, root, child, "Second")?;
     let mut tree = format::encode_tree(&engine.to_file())?;
+    let parts_path = format::records::OCCURRENCE_PARTS.resolve_path("boards/main");
     let parts_text = std::str::from_utf8(
-        tree.get(format::records::OCCURRENCE_PARTS.path)
+        tree.get(&parts_path)
             .ok_or_else(|| Error::Invalid("saved parts".into()))?
             .as_slice(),
     )
@@ -1851,7 +1855,7 @@ fn repeated_files_require_a_physical_part_record_for_each_binding() -> Result<()
         .collect::<std::result::Result<_, _>>()?;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].get("properties").is_none());
-    tree.remove(format::records::OCCURRENCE_PARTS.path);
+    tree.remove(&parts_path);
     assert!(format::decode_tree(&tree, format::LoadMode::Full).is_err());
     Ok(())
 }

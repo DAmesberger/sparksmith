@@ -78,6 +78,7 @@ fn a_continuation_mitres_the_corner_between_steps() {
             end: pt(r.end),
             width_nm: nm(r.width),
             layer: r.layer,
+            arc: None,
             teardrop: None,
             locked: false,
         }
@@ -305,6 +306,7 @@ fn a_layer_change_has_room_wherever_the_route_stands() {
                         end: pt(t.end),
                         width_nm: nm(t.width),
                         layer: t.layer,
+                        arc: None,
                         teardrop: None,
                         locked: false,
                     })

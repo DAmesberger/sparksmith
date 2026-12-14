@@ -2769,6 +2769,7 @@ mod tests {
                     end: pt_nm([22.0, y]),
                     width_nm: nm(obs_size),
                     layer: CopperLayer::Top,
+                    arc: None,
                     teardrop: None,
                     locked: false,
                 });
@@ -2842,6 +2843,7 @@ mod tests {
                                     end: pt_nm([35.0, y]),
                                     width_nm: nm(width),
                                     layer: CopperLayer::Top,
+                                    arc: None,
                                     teardrop: None,
                                     locked: false,
                                 });
@@ -2936,6 +2938,7 @@ mod tests {
                     end: pt_nm([30.0, y]),
                     width_nm: nm(w),
                     layer: CopperLayer::Top,
+                    arc: None,
                     teardrop: None,
                     locked: false,
                 });

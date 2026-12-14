@@ -4,7 +4,6 @@
 //! `library.edit_package { SetModel }`.
 use super::Outcome;
 use crate::diagnostics::Result;
-use crate::ids::DefinitionId;
 use crate::library::drafts;
 use crate::library::model3d::{self, ImportModel};
 use crate::model::Document;
@@ -16,7 +15,7 @@ pub(crate) fn import_model(document: &mut Document, request: ImportModel) -> Res
     let (meta, definition) = model3d::import_model(&request)?;
     let fresh = model3d::assets_to_pack(&document.project.library, &request)?;
     let project = Arc::make_mut(&mut document.project);
-    let id = DefinitionId(project.allocate()?);
+    let id = project.allocate_definition()?;
     project.library.assets.extend(fresh);
     let drafts = Arc::make_mut(&mut document.drafts);
     drafts::create(drafts, &project.library, id, None, meta, definition)?;

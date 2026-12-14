@@ -26,7 +26,9 @@ pub(super) fn first_id() -> u32 {
 }
 
 /// The drill of a via, as a class names it.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ClassSpan {
     /// Through the whole board.
@@ -51,16 +53,23 @@ pub struct ClassVias {
     pub max: Option<u32>,
 }
 
-/// A copper layer by its name, written as the board's layers are (`"Top"`,
-/// `{"Inner": n}`, `"Bottom"`); one the stackup lacks allows nothing.
+/// A named copper layer of the board, top to bottom. Its identity is its
+/// name: `Inner(1)` is the first inner layer below the top, whatever the
+/// stackup's count. Serialised as `"top"`, `{"inner": n}` and `"bottom"`,
+/// so outer layers read as the board sides they are.
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
-pub enum ClassLayer {
+#[serde(rename_all = "snake_case")]
+pub enum CopperLayer {
     Top,
+    /// Inner layer `n`, counted from 1 below the top.
     Inner(u8),
     Bottom,
 }
+
+/// Type alias kept for net-class API ergonomics; identical to [`CopperLayer`].
+pub type ClassLayer = CopperLayer;
 
 /// Layers a class lists, at most: a 32-layer board's.
 const MAX_LAYERS: usize = 32;
@@ -385,7 +394,10 @@ fn class_problem(c: &NetClass) -> Option<String> {
         }
     }
     let spans = c.vias.iter().filter_map(|v| v.spans.as_ref());
-    if spans.into_iter().any(|s| s.len() > 1) {
+    if spans
+        .into_iter()
+        .any(|s| s.iter().collect::<BTreeSet<_>>().len() != s.len())
+    {
         return Some(format!(
             "net_class.vias: net class {name} lists a kind of via twice"
         ));

@@ -591,7 +591,7 @@ pub(crate) fn generate(
         Some(supplied) => {
             let model = match held {
                 Some(held) => held,
-                None => ModelRef::new(DefinitionId(project.allocate()?), Revision::FIRST),
+                None => ModelRef::new(project.allocate_definition()?, Revision::FIRST),
             };
             model_ref = Some(model);
             PackageModel::PartFile(Box::new(PartFileModel {
@@ -607,7 +607,7 @@ pub(crate) fn generate(
         None => {
             let mut fresh = Vec::with_capacity(scope.kinds().len());
             for _ in scope.kinds() {
-                fresh.push((DefinitionId(project.allocate()?), None));
+                fresh.push((project.allocate_definition()?, None));
             }
             fresh
         }

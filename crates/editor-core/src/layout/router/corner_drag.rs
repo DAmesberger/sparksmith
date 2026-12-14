@@ -536,6 +536,7 @@ fn build_moved(
                 end: crate::units::PointNm::from_mm_f64_rounded(b).unwrap_or(existing.end),
                 width_nm: crate::units::Nm::from_mm_f64_rounded(w).unwrap_or(existing.width_nm),
                 layer,
+                arc: None,
                 teardrop: existing.teardrop,
                 locked: false,
             });

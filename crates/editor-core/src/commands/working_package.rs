@@ -573,7 +573,7 @@ pub(crate) fn adopt_generated_package(
     generated: (&PackageDefinition, &FootprintDefinition),
     provenance: String,
 ) -> Result<Outcome> {
-    let fresh = DefinitionId(document.project.next_id);
+    let fresh = DefinitionId(document.project.next_definition_id);
     let Candidate {
         edits,
         created,
@@ -589,7 +589,7 @@ pub(crate) fn adopt_generated_package(
     )?;
     if let Some(created) = created {
         let project = Arc::make_mut(&mut document.project);
-        let id = DefinitionId(project.allocate()?);
+        let id = project.allocate_definition()?;
         if id != created.id {
             return Err(Error::Conflict(
                 "template.footprint: the footprint identity changed while it was planned".into(),

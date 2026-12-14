@@ -215,11 +215,11 @@ fn panel_suggest_and_panel_profile_limits() -> Fallible<()> {
     let mut file = engine.to_file();
     if let Some(ref mut profile) = file.project.rules.profile {
         profile.panel = Some(PanelProfileLimits {
-            min_rail_width_nm: 5_000_000,
-            max_panel_x_nm: 250_000_000,
-            max_panel_y_nm: 250_000_000,
-            vscore_copper_clearance_nm: 400_000,
-            router_bit_dia_nm: 2_000_000,
+            min_rail_width_nm: Nm::new(5_000_000)?,
+            max_panel_x_nm: Nm::new(250_000_000)?,
+            max_panel_y_nm: Nm::new(250_000_000)?,
+            vscore_copper_clearance_nm: Nm::new(400_000)?,
+            router_bit_dia_nm: Nm::new(2_000_000)?,
             min_panel_x_nm: None,
             min_panel_y_nm: None,
             source: "Test fabricator capability sheet".into(),

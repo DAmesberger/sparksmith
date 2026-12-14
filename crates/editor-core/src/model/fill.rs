@@ -75,20 +75,20 @@ pub struct PadFillOverride {
     /// Solid, thermal spokes or not joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<PadConnection>,
-    /// Thermal spoke width.
+    /// Thermal spoke width, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spoke_width: Option<Nm>,
-    /// First spoke's angle in the pad frame.
+    pub spoke_width_nm: Option<Nm>,
+    /// First spoke's angle in the pad frame, millidegrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spoke_angle: Option<Angle>,
-    /// Thermal relief gap between the pad and the fill.
+    pub spoke_angle_mdeg: Option<Angle>,
+    /// Thermal relief gap between the pad and the fill, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_gap: Option<Nm>,
+    pub thermal_gap_nm: Option<Nm>,
     /// Gap from fill copper to the pad where the fill does not join it, in
     /// place of the fill's own clearance; the clearance rules still set
     /// the floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clearance: Option<Nm>,
+    pub clearance_nm: Option<Nm>,
 }
 
 impl PadFillOverride {
@@ -100,34 +100,34 @@ impl PadFillOverride {
     pub fn over(self, under: Self) -> Self {
         Self {
             connection: self.connection.or(under.connection),
-            spoke_width: self.spoke_width.or(under.spoke_width),
-            spoke_angle: self.spoke_angle.or(under.spoke_angle),
-            thermal_gap: self.thermal_gap.or(under.thermal_gap),
-            clearance: self.clearance.or(under.clearance),
+            spoke_width_nm: self.spoke_width_nm.or(under.spoke_width_nm),
+            spoke_angle_mdeg: self.spoke_angle_mdeg.or(under.spoke_angle_mdeg),
+            thermal_gap_nm: self.thermal_gap_nm.or(under.thermal_gap_nm),
+            clearance_nm: self.clearance_nm.or(under.clearance_nm),
         }
     }
 
     /// Lengths within 0–[`crate::rules::MAX_RULE_NM`] (a spoke wider than 0).
     pub fn valid(&self) -> bool {
         let ok = |v: Option<Nm>| v.is_none_or(|v| v >= Nm::ZERO && v <= crate::rules::MAX_RULE_NM);
-        ok(self.spoke_width)
-            && self.spoke_width.is_none_or(|w| w > Nm::ZERO)
-            && ok(self.thermal_gap)
-            && ok(self.clearance)
+        ok(self.spoke_width_nm)
+            && self.spoke_width_nm.is_none_or(|w| w > Nm::ZERO)
+            && ok(self.thermal_gap_nm)
+            && ok(self.clearance_nm)
     }
 
     /// The clearance, mm.
     pub fn clearance_mm(&self) -> Option<f64> {
-        self.clearance.map(Nm::to_mm_f64)
+        self.clearance_nm.map(Nm::to_mm_f64)
     }
 
     /// The thermal relief `base` with this override's spoke and gap.
     pub fn thermal(&self, base: ThermalRelief) -> ThermalRelief {
         ThermalRelief {
-            spoke_width_nm: self.spoke_width.unwrap_or(base.spoke_width_nm),
+            spoke_width_nm: self.spoke_width_nm.unwrap_or(base.spoke_width_nm),
             spoke_count: base.spoke_count,
-            gap_nm: self.thermal_gap.unwrap_or(base.gap_nm),
-            angle_mdeg: self.spoke_angle.unwrap_or(base.angle_mdeg),
+            gap_nm: self.thermal_gap_nm.unwrap_or(base.gap_nm),
+            angle_mdeg: self.spoke_angle_mdeg.unwrap_or(base.angle_mdeg),
         }
     }
 
@@ -135,7 +135,7 @@ impl PadFillOverride {
     /// spoke, mm.
     pub fn reach_mm(&self) -> f64 {
         let mm = |v: Option<Nm>| v.map_or(0.0, Nm::to_mm_f64);
-        mm(self.clearance).max(mm(self.thermal_gap) + mm(self.spoke_width))
+        mm(self.clearance_nm).max(mm(self.thermal_gap_nm) + mm(self.spoke_width_nm))
     }
 }
 
@@ -237,7 +237,7 @@ pub struct Fill {
     pub priority: u32,
     #[serde(default)]
     pub settings: FillSettings,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
     /// The last computed copper. Derivable: refilled when its key no
     /// longer matches the inputs (`layout::fill::inputs_key`). Never

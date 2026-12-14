@@ -335,7 +335,7 @@ impl ResolvedPanel {
                 let mut idx = 0usize;
                 for s in spec_slots {
                     let base_origin = s.origin.to_mm_f64();
-                    let rot = s.rotation_deg % 360;
+                    let rot = s.rotation_deg() % 360;
                     let (sw, sh) = if rot == 90 || rot == 270 {
                         (unit_h, unit_w)
                     } else {
@@ -701,13 +701,13 @@ pub fn check_resolved(
         .as_ref()
         .and_then(|p| p.panel.as_ref())
     {
-        config.vscore_copper_clearance_mm = limits.vscore_copper_clearance_nm as f64 / 1e6;
-        config.router_bit_mm = limits.router_bit_dia_nm as f64 / 1e6;
-        config.min_rail_width_mm = Some(limits.min_rail_width_nm as f64 / 1e6);
-        config.max_panel_x_mm = Some(limits.max_panel_x_nm as f64 / 1e6);
-        config.max_panel_y_mm = Some(limits.max_panel_y_nm as f64 / 1e6);
-        config.min_panel_x_mm = limits.min_panel_x_nm.map(|v| v as f64 / 1e6);
-        config.min_panel_y_mm = limits.min_panel_y_nm.map(|v| v as f64 / 1e6);
+        config.vscore_copper_clearance_mm = limits.vscore_copper_clearance_nm.to_mm_f64();
+        config.router_bit_mm = limits.router_bit_dia_nm.to_mm_f64();
+        config.min_rail_width_mm = Some(limits.min_rail_width_nm.to_mm_f64());
+        config.max_panel_x_mm = Some(limits.max_panel_x_nm.to_mm_f64());
+        config.max_panel_y_mm = Some(limits.max_panel_y_nm.to_mm_f64());
+        config.min_panel_x_mm = limits.min_panel_x_nm.map(crate::units::Nm::to_mm_f64);
+        config.min_panel_y_mm = limits.min_panel_y_nm.map(crate::units::Nm::to_mm_f64);
     }
 
     let unit_copper = collect_unit_copper_boxes(project);

@@ -390,6 +390,13 @@ fn read_raw_tree(file: File, role: Role, load: Load) -> Result<ReadRawTree> {
             }
             declared_assets.insert(hash);
             tree.insert(&name, FileBytes::Asset(asset))?;
+        } else if (kind == FileKind::Mechanical && !name.ends_with(".interface.json"))
+            || (kind == FileKind::Cache && !name.ends_with(".json"))
+        {
+            let bytes = read_bounded(&mut entry, limit, &name)?;
+            total = add_total(total, bytes.len() as u64)?;
+            read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+            tree.insert_binary(&name, bytes)?;
         } else {
             let bytes = read_bounded(&mut entry, limit, &name)?;
             total = add_total(total, bytes.len() as u64)?;
@@ -440,12 +447,12 @@ pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> 
     let file = format::decode_tree(&tree, mode)?;
 
     if load == Load::Summary {
-        for asset in &file.project.library.assets {
-            if !declared_assets.remove(&asset.hash) {
+        let referenced = format::referenced_asset_hashes(&tree)?;
+        for hash in &referenced {
+            if !declared_assets.remove(hash) {
                 return Err(Error::Invalid(format!(
-                    "container.asset_missing: asset {} is missing from the container (expected entry {})",
-                    asset.hash,
-                    asset_name(asset.hash)
+                    "container.asset_missing: asset {hash} is missing from the container (expected entry {})",
+                    asset_name(*hash)
                 )));
             }
         }
@@ -605,9 +612,10 @@ fn fill<W: Write + Seek>(
 }
 
 /// Write the container's entries to `target`, raw-copying unchanged packed
-/// asset entries (`assets/sha256/*`) from `existing` when their compression
-/// method, size, deterministic metadata, and CRC-32 match. Returns the number
-/// of asset blobs raw-copied without re-deflation.
+/// asset entries (`assets/sha256/*`) and preserving existing unified-container
+/// sections (`assemblies/*`, `mechanical/*`, sibling `boards/<other>/*`, and
+/// `cache/*`) from `existing`. Returns the number of asset blobs raw-copied
+/// without re-deflation.
 pub(crate) fn fill_reusing<W: Write + Seek>(
     target: &mut W,
     tree: &FileSet,
@@ -615,8 +623,40 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
     assets: Method,
     mut existing: Option<&mut ZipArchive<File>>,
 ) -> Result<usize> {
+    let active_board_prefix = active_board_prefix(tree);
+    let mut preserved_names: Vec<String> = Vec::new();
+    let mut preserved_bytes: u64 = 0;
+    if let Some(archive) = existing.as_deref_mut() {
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).map_err(malformed)?;
+            let name = entry.name().map_err(malformed)?.into_owned();
+            if tree.get(&name).is_none()
+                && name != CONTAINER_RECOVERY
+                && is_preserved_container_entry(&name, &active_board_prefix)
+            {
+                preserved_bytes = add_total(preserved_bytes, entry.size())?;
+                preserved_names.push(name);
+            }
+        }
+        preserved_names.sort();
+    }
+    let total_entries = tree
+        .len()
+        .saturating_add(preserved_names.len())
+        .saturating_add(usize::from(recovery.is_some()));
+    if total_entries > CONTAINER_MAX_ENTRIES {
+        return Err(Error::TooLarge(format!(
+            "project container would hold more than {CONTAINER_MAX_ENTRIES} entries"
+        )));
+    }
+    let _ = add_total(
+        add_total(tree.total_bytes(), preserved_bytes)?,
+        recovery.map_or(0, |r| r.len() as u64),
+    )?;
+
     let mut zip = ZipWriter::new(target);
     let deflated = options(CompressionMethod::Deflated);
+    let stored = options(CompressionMethod::Stored);
     let asset_method = match assets {
         Method::Deflated => CompressionMethod::Deflated,
         Method::Stored => CompressionMethod::Stored,
@@ -625,7 +665,25 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
     let mut reused_assets = 0usize;
 
     let mut recovery_written = recovery.is_none();
+    let mut pres_idx = 0usize;
+
     for (path, bytes) in tree.iter() {
+        while pres_idx < preserved_names.len() && preserved_names[pres_idx].as_str() < path {
+            let pres = &preserved_names[pres_idx];
+            if !recovery_written && pres.as_str() > CONTAINER_RECOVERY {
+                if let Some(meta) = recovery {
+                    zip.start_file(CONTAINER_RECOVERY, deflated)
+                        .map_err(malformed)?;
+                    zip.write_all(meta)?;
+                }
+                recovery_written = true;
+            }
+            if let Some(archive) = existing.as_deref_mut() {
+                let entry = archive.by_name(pres).map_err(malformed)?;
+                zip.raw_copy_file(entry).map_err(malformed)?;
+            }
+            pres_idx += 1;
+        }
         if !recovery_written && path > CONTAINER_RECOVERY {
             if let Some(meta) = recovery {
                 zip.start_file(CONTAINER_RECOVERY, deflated)
@@ -643,10 +701,33 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
         }
         let opts = match bytes {
             FileBytes::Text(_) => deflated,
+            FileBytes::Binary(_) => {
+                if is_precompressed_binary(path) {
+                    stored
+                } else {
+                    deflated
+                }
+            }
             FileBytes::Asset(_) => asset_opts,
         };
         zip.start_file(path, opts).map_err(malformed)?;
         zip.write_all(bytes.as_slice())?;
+    }
+    while pres_idx < preserved_names.len() {
+        let pres = &preserved_names[pres_idx];
+        if !recovery_written && pres.as_str() > CONTAINER_RECOVERY {
+            if let Some(meta) = recovery {
+                zip.start_file(CONTAINER_RECOVERY, deflated)
+                    .map_err(malformed)?;
+                zip.write_all(meta)?;
+            }
+            recovery_written = true;
+        }
+        if let Some(archive) = existing.as_deref_mut() {
+            let entry = archive.by_name(pres).map_err(malformed)?;
+            zip.raw_copy_file(entry).map_err(malformed)?;
+        }
+        pres_idx += 1;
     }
     if !recovery_written && let Some(meta) = recovery {
         zip.start_file(CONTAINER_RECOVERY, deflated)
@@ -655,6 +736,40 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
     }
     zip.finish().map_err(malformed)?;
     Ok(reused_assets)
+}
+
+pub(super) fn active_board_prefix(tree: &FileSet) -> String {
+    for (path, _) in tree.iter() {
+        if let Some(rest) = path.strip_prefix("boards/")
+            && let Some((slug, _)) = rest.split_once('/')
+        {
+            return format!("boards/{slug}");
+        }
+    }
+    format!("boards/{}", format::DEFAULT_BOARD_ID)
+}
+
+pub(super) fn is_preserved_container_entry(path: &str, active_board_prefix: &str) -> bool {
+    if path.starts_with("cache/")
+        || path.starts_with("assemblies/")
+        || path.starts_with("mechanical/")
+    {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("boards/")
+        && let Some((slug, _)) = rest.split_once('/')
+        && format!("boards/{slug}") != active_board_prefix
+    {
+        return true;
+    }
+    false
+}
+
+fn is_precompressed_binary(path: &str) -> bool {
+    path.ends_with(".sc")
+        || path.ends_with(".solidcraft")
+        || path.ends_with(".glb")
+        || path.ends_with(".png")
 }
 
 fn try_raw_copy_asset<W: Write + Seek>(

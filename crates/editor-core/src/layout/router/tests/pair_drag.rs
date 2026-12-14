@@ -110,6 +110,7 @@ fn large(vias: usize) -> Fallible<(Project, DiffPair)> {
                 end: crate::units::PointNm::from_mm_f64_rounded([position[0] + 1.27, position[1]])?,
                 width_nm,
                 layer: Top,
+                arc: None,
                 teardrop: None,
                 locked: false,
             });

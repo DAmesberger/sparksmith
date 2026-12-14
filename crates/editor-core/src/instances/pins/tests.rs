@@ -637,7 +637,7 @@ fn pin_config_is_validated_against_declared_options() -> Result<()> {
     let saved = engine.to_file();
     let tree = crate::format::encode_tree(&saved)?;
     let instances_bytes = tree
-        .get(crate::format::records::INSTANCES.path)
+        .get(&crate::format::records::INSTANCES.resolve_path("boards/main"))
         .ok_or_else(|| Error::Invalid("missing instances".into()))?
         .as_slice();
     let text = String::from_utf8_lossy(instances_bytes);
@@ -994,9 +994,9 @@ fn a_document_with_a_config_on_a_missing_terminal_is_refused() -> Result<()> {
         )?)
         .is_ok()
     );
-    let path = crate::format::records::INSTANCES.path;
+    let path = crate::format::records::INSTANCES.resolve_path("boards/main");
     let raw = String::from_utf8(
-        tree.get(path)
+        tree.get(&path)
             .ok_or_else(|| Error::Invalid("missing instances".into()))?
             .as_slice()
             .to_vec(),
@@ -1017,7 +1017,7 @@ fn a_document_with_a_config_on_a_missing_terminal_is_refused() -> Result<()> {
     lines[1] = serde_json::to_string(&row).map_err(|e| Error::Invalid(e.to_string()))?;
     let mut mutated = lines.join("\n");
     mutated.push('\n');
-    tree.insert_text(path, mutated.into_bytes())?;
+    tree.insert_text(&path, mutated.into_bytes())?;
     let reopened = crate::format::decode_tree(&tree, crate::format::LoadMode::Full)
         .and_then(Engine::from_file);
     assert!(reopened.is_err());

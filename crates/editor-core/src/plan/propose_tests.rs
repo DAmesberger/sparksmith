@@ -312,7 +312,7 @@ mod tests {
             operations: vec![ProposalOp::MovePart {
                 instance: r1,
                 position: pnm(20.0, 20.0)?,
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
                 side: Layer::Top,
             }],
             notes_answered: Vec::new(),
@@ -434,13 +434,13 @@ mod tests {
                         ProposalOp::MovePart {
                             instance: r1,
                             position: pnm(12.0, 14.0)?,
-                            rotation: Angle::from_degrees_f64_rounded(90.0)?,
+                            rotation_mdeg: Angle::from_degrees_f64_rounded(90.0)?,
                             side: Layer::Top,
                         },
                         ProposalOp::MovePart {
                             instance: unplaced_id,
                             position: pnm(45.0, 25.0)?,
-                            rotation: Angle::ZERO,
+                            rotation_mdeg: Angle::ZERO,
                             side: Layer::Top,
                         },
                     ],
@@ -707,7 +707,7 @@ mod tests {
                 instance: unplaced,
                 side: Layer::Top,
                 position: r1_pos,
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             }],
         )?;
 
@@ -821,7 +821,7 @@ mod tests {
                 operations: vec![ProposalOp::MovePart {
                     instance: r1,
                     position: pnm(10.0, 22.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                     side: Layer::Top,
                 }],
                 notes_answered: Vec::new(),
@@ -838,7 +838,7 @@ mod tests {
                 operations: vec![ProposalOp::MovePart {
                     instance: r2,
                     position: pnm(20.0, 22.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                     side: Layer::Top,
                 }],
                 notes_answered: Vec::new(),

@@ -2154,6 +2154,7 @@ mod tests {
             end: pt_nm(49.2, 20.0),
             width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -2174,6 +2175,7 @@ mod tests {
                 end: pt_nm(30.0, 32.0),
                 width_nm: nm_mm(0.25),
                 layer: CopperLayer::Top,
+                arc: None,
                 teardrop: None,
                 locked: false,
             },
@@ -2184,6 +2186,7 @@ mod tests {
                 end: pt_nm(49.2, 20.0),
                 width_nm: nm_mm(0.25),
                 layer: CopperLayer::Top,
+                arc: None,
                 teardrop: None,
                 locked: false,
             },
@@ -2209,6 +2212,7 @@ mod tests {
             end: pt_nm(49.2, 20.0),
             width_nm: nm_mm(0.25),
             layer: CopperLayer::Bottom,
+            arc: None,
             teardrop: None,
             locked: false,
         });

@@ -726,7 +726,7 @@ fn pose_frame(pl: &Placement) -> Transform2 {
 fn local_frame(p: &BlueprintPlacement) -> Transform2 {
     Transform2 {
         translate: p.offset_nm.to_mm_f64(),
-        rotation_deg: f64::from(p.rotation_mdeg) / 1000.0,
+        rotation_deg: p.rotation_mdeg.to_degrees_f64(),
         mirror: p.side == Layer::Bottom,
     }
 }
@@ -1107,7 +1107,7 @@ pub fn capture_internal_blueprint(
         };
         let local_tf = member_tf.then(&inv_tf);
         let offset_nm = PointNm::from_mm_f64_rounded(local_tf.translate)?;
-        let rotation_mdeg = (local_tf.rotation_deg.rem_euclid(360.0) * 1000.0).round() as i32;
+        let rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(local_tf.rotation_deg)?;
         placements.push(BlueprintPlacement {
             slot: slot_name.clone(),
             offset_nm,
@@ -1809,6 +1809,7 @@ pub fn apply_blueprint(
                         end: PointNm::from_mm_f64_rounded(b)?,
                         width_nm: Nm::from_mm_f64_rounded(route.width_mm)?,
                         layer: route.layer,
+                        arc: None,
                         teardrop: None,
                         locked: false,
                     });

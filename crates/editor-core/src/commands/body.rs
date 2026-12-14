@@ -984,7 +984,7 @@ pub(crate) fn replace_body(
             let (mut model_meta, definition, fresh) = new_model
                 .ok_or_else(|| Error::Invalid("body.model: the body's model is missing".into()))?;
             let project = Arc::make_mut(&mut document.project);
-            let id = DefinitionId(project.allocate()?);
+            let id = project.allocate_definition()?;
             if project.library.assets.len() + fresh.len() > crate::library::bundle::MAX_ASSETS {
                 return Err(Error::Limit(format!(
                     "a project packs at most {} assets",

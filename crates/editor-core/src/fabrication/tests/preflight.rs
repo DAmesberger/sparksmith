@@ -299,6 +299,7 @@ fn copper_of_two_nets_that_touches_cannot_be_waived() -> Fallible<()> {
             end: crate::units::PointNm::from_mm_f64_rounded(end)?,
             width_nm: crate::units::Nm::from_mm_f64_rounded(0.3)?,
             layer: crate::model::CopperLayer::Top,
+            arc: None,
             teardrop: None,
             locked: false,
         });

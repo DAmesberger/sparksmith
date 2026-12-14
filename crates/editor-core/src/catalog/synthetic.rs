@@ -461,7 +461,7 @@ fn build(parts: usize, exact: bool, board: &NewBoard) -> Result<Project> {
     }
     Ok(Project {
         name: "Synthetic parts".into(),
-        next_id: ids.0,
+        next_definition_id: ids.0,
         library,
         ..Project::new(board)
     })

@@ -4,7 +4,7 @@
 //! and blueprint capture/application are `layout::blocks`'s.
 use crate::ids::{Id, SheetId};
 use crate::model::{CopperLayer, Layer};
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -157,7 +157,7 @@ pub struct BlueprintTerminal {
 pub struct BlueprintPlacement {
     pub slot: String,
     pub offset_nm: PointNm,
-    pub rotation_mdeg: i32,
+    pub rotation_mdeg: Angle,
     /// Relative side (`Top` = same side as block; `Bottom` = opposite side).
     pub side: Layer,
 }

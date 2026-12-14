@@ -33,6 +33,7 @@ pub(super) fn track(
         end: pt(end),
         width_nm: nm(0.3),
         layer,
+        arc: None,
         teardrop: None,
         locked: false,
     });

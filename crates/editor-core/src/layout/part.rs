@@ -6,7 +6,7 @@
 //! changes nothing.
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, point_valid};
-use crate::ids::{ComponentRef, DefinitionId, Endpoint, Id, TerminalId};
+use crate::ids::{ComponentRef, Endpoint, Id, TerminalId};
 use crate::instances;
 use crate::library::mechanical::{self, PartSpec, VariantRefs};
 use crate::model::{Layer, PhysicalChoice, Placement, Project};
@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 fn variant(project: &mut Project, part: &PartSpec) -> Result<VariantRefs> {
     let mut library = std::mem::take(&mut project.library);
-    let mut allocate = || project.allocate().map(DefinitionId);
+    let mut allocate = || project.allocate_definition();
     let made = mechanical::make_variant(&mut library, part, &mut allocate);
     project.library = library;
     Ok(made?.0)

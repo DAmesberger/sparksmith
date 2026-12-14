@@ -24,6 +24,7 @@ fn track(id: Id, net: Id, start: Point, end: Point, width: f64) -> Track {
         end: pt(end),
         width_nm: nm(width),
         layer: CopperLayer::Top,
+        arc: None,
         teardrop: None,
         locked: false,
     }

@@ -699,6 +699,7 @@ fn shoved(ctx: &Ctx<'_>, state: &State) -> Shoved {
                         width_nm: crate::units::Nm::from_mm_f64_rounded(line.width)
                             .unwrap_or(original.width_nm),
                         layer: line.layer,
+                        arc: None,
                         teardrop: original.teardrop,
                         locked: false,
                     });

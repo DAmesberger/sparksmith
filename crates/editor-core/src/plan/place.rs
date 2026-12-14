@@ -587,7 +587,10 @@ impl IntentIndex {
                     push_unique(idx.side_by_inst.entry(instance).or_default(), side);
                     idx.referenced_instances.insert(instance);
                 }
-                PlacementIntent::Orientation { instance, angle } => {
+                PlacementIntent::Orientation {
+                    instance,
+                    angle_mdeg: angle,
+                } => {
                     push_unique(idx.orientation_by_inst.entry(instance).or_default(), angle);
                     idx.referenced_instances.insert(instance);
                 }
@@ -1166,7 +1169,7 @@ pub fn compute_rough_positions(
             Pose {
                 position: rp.position,
                 side: rp.side,
-                rotation: rp.rotation,
+                rotation: rp.rotation_mdeg,
             },
         );
     }
@@ -1293,7 +1296,7 @@ fn solve_rough_poses(
                 Pose {
                     position: rp.position,
                     side: rp.side,
-                    rotation: rp.rotation,
+                    rotation: rp.rotation_mdeg,
                 },
             );
             used_points.insert((rp.side, rp.position));
@@ -1309,7 +1312,7 @@ fn solve_rough_poses(
             Pose {
                 position: rp.position,
                 side: rp.side,
-                rotation: rp.rotation,
+                rotation: rp.rotation_mdeg,
             },
         );
         used_points.insert((rp.side, rp.position));
@@ -1390,7 +1393,7 @@ fn solve_rough_poses(
                         instance: id,
                         side,
                         position: pos,
-                        rotation,
+                        rotation_mdeg: rotation,
                     },
                 );
             }
@@ -1443,7 +1446,7 @@ fn solve_rough_poses(
                         instance: id,
                         side,
                         position: pos,
-                        rotation,
+                        rotation_mdeg: rotation,
                     },
                 );
             }
@@ -1527,7 +1530,7 @@ fn solve_rough_poses(
                     instance: id,
                     side,
                     position: pos,
-                    rotation,
+                    rotation_mdeg: rotation,
                 },
             );
         }
@@ -1586,7 +1589,7 @@ fn solve_rough_poses(
                     instance: id,
                     side,
                     position: pos,
-                    rotation,
+                    rotation_mdeg: rotation,
                 },
             );
             progressed = true;
@@ -1643,7 +1646,7 @@ fn solve_rough_poses(
                 instance: id,
                 side,
                 position: pos,
-                rotation,
+                rotation_mdeg: rotation,
             },
         );
     }
@@ -2974,7 +2977,7 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
                 .orientation_by_inst
                 .get(&id)
                 .and_then(|v| v.first().copied())
-                .unwrap_or(rp.rotation);
+                .unwrap_or(rp.rotation_mdeg);
             target_poses.insert(
                 id,
                 Pose {
@@ -3013,7 +3016,7 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
                 Pose {
                     position: rp.position,
                     side: rp.side,
-                    rotation: rp.rotation,
+                    rotation: rp.rotation_mdeg,
                 },
             );
         }
@@ -4308,7 +4311,10 @@ fn evaluate_all_intents(
                     });
                 }
             }
-            PlacementIntent::Orientation { instance, angle } => {
+            PlacementIntent::Orientation {
+                instance,
+                angle_mdeg: angle,
+            } => {
                 if !evaluated_instances.contains(&instance) && !poses.contains_key(&instance) {
                     continue;
                 }

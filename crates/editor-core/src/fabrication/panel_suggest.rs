@@ -127,15 +127,15 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
     let max_x_nm = request
         .max_panel_x_nm
         .map(Nm::get)
-        .or_else(|| limits.map(|l| l.max_panel_x_nm))
+        .or_else(|| limits.map(|l| l.max_panel_x_nm.get()))
         .unwrap_or(DEFAULT_MAX_PANEL_NM);
     let max_y_nm = request
         .max_panel_y_nm
         .map(Nm::get)
-        .or_else(|| limits.map(|l| l.max_panel_y_nm))
+        .or_else(|| limits.map(|l| l.max_panel_y_nm.get()))
         .unwrap_or(DEFAULT_MAX_PANEL_NM);
     let min_rail_nm = limits
-        .map(|l| l.min_rail_width_nm)
+        .map(|l| l.min_rail_width_nm.get())
         .unwrap_or(DEFAULT_RAIL_WIDTH_NM)
         .max(DEFAULT_RAIL_WIDTH_NM);
     let rail_nm = request
@@ -144,10 +144,10 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
         .unwrap_or(min_rail_nm)
         .max(min_rail_nm);
     let vscore_clear_nm = limits
-        .map(|l| l.vscore_copper_clearance_nm)
+        .map(|l| l.vscore_copper_clearance_nm.get())
         .unwrap_or(DEFAULT_VSCORE_CLEARANCE_NM);
     let router_bit_nm = limits
-        .map(|l| l.router_bit_dia_nm)
+        .map(|l| l.router_bit_dia_nm.get())
         .unwrap_or(DEFAULT_ROUTER_BIT_NM);
 
     let overhangs = panel::unit_overhangs(project);

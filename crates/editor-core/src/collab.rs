@@ -669,6 +669,13 @@ impl CollabSession {
             kept.items.retain(|item| !closed.contains(&item.id));
             rebased.document.drafts = Arc::new(kept);
         }
+        // Keep `next_definition_id` above any surviving local private draft lineage.
+        if let Some(max_draft) = rebased.document.drafts.items.iter().map(|d| d.id.0).max()
+            && max_draft >= rebased.document.project.next_definition_id
+        {
+            Arc::make_mut(&mut rebased.document.project).next_definition_id =
+                max_draft.saturating_add(1);
+        }
 
         let mut surviving = VecDeque::with_capacity(self.pending_local.len());
         for pending in self.pending_local.drain(..) {
@@ -738,6 +745,7 @@ fn apply_payload_to_engine(
 ) -> Result<()> {
     let saved_drafts = if let Some(published) = &payload.published_drafts {
         let prev = engine.document.drafts.clone();
+        let prev_next_def = engine.document.project.next_definition_id;
         let mut merged = (*prev).clone();
         for item in &published.items {
             if let Some(existing) = merged.items.iter_mut().find(|d| d.id == item.id) {
@@ -746,8 +754,14 @@ fn apply_payload_to_engine(
                 merged.items.push(item.clone());
             }
         }
+        if let Some(max_draft) = merged.items.iter().map(|d| d.id.0).max()
+            && max_draft >= engine.document.project.next_definition_id
+        {
+            Arc::make_mut(&mut engine.document.project).next_definition_id =
+                max_draft.saturating_add(1);
+        }
         engine.document.drafts = Arc::new(merged);
-        Some(prev)
+        Some((prev, prev_next_def))
     } else {
         None
     };
@@ -758,10 +772,11 @@ fn apply_payload_to_engine(
     let res = engine.apply_hosted(rev, payload.operation.clone(), evaluators);
     Arc::make_mut(&mut engine.document.project).clear_id_lease();
 
-    if let Some(prev) = saved_drafts
+    if let Some((prev, prev_next_def)) = saved_drafts
         && res.is_err()
     {
         engine.document.drafts = prev;
+        Arc::make_mut(&mut engine.document.project).next_definition_id = prev_next_def;
     }
     res.map(|_| ())
 }

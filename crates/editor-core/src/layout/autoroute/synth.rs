@@ -804,6 +804,7 @@ pub fn apply_plan_to_clone(project: &Project, plan: &AutoroutePlan) -> Project {
             end: point_nm(add_t.end),
             width_nm: nm_mm(add_t.width),
             layer: add_t.layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -1366,6 +1367,12 @@ impl BoardBuilder {
         id
     }
 
+    fn alloc_definition_id(&mut self) -> DefinitionId {
+        let id = self.project.next_definition_id;
+        self.project.next_definition_id += 1;
+        DefinitionId(id)
+    }
+
     fn terminal_count(&self, part_idx: usize) -> usize {
         self.parts.get(part_idx).map_or(0, |p| p.terminals)
     }
@@ -1389,11 +1396,11 @@ impl BoardBuilder {
         pad_specs: &[(Point, Point)],
         envelope: [f64; 3],
     ) -> Result<usize> {
-        let comp_id = DefinitionId(self.alloc_id());
-        let sym_id = DefinitionId(self.alloc_id());
-        let pkg_id = DefinitionId(self.alloc_id());
-        let fp_id = DefinitionId(self.alloc_id());
-        let bind_id = DefinitionId(self.alloc_id());
+        let comp_id = self.alloc_definition_id();
+        let sym_id = self.alloc_definition_id();
+        let pkg_id = self.alloc_definition_id();
+        let fp_id = self.alloc_definition_id();
+        let bind_id = self.alloc_definition_id();
 
         let n = pad_specs.len();
         let meta = |label: &str| DefinitionMeta {

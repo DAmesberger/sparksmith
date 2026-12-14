@@ -437,7 +437,7 @@ fn map_library(project: &mut Project, clip: &ClipLibrary) -> Result<Option<Mappe
     let mut by_source: BTreeMap<SourceRevision, DefinitionRef> = BTreeMap::new();
     for bundle in &clip.bundles {
         let mut library = std::mem::take(&mut project.library);
-        let mut allocate = || project.allocate().map(DefinitionId);
+        let mut allocate = || project.allocate_definition();
         let report = import::import(&mut library, bundle, &mut allocate);
         project.library = library;
         for r in report?.revisions {

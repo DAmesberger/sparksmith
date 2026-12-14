@@ -944,6 +944,7 @@ fn tracks_on_removed_terminals_fail_validation_instead_of_retagging() -> Result<
         end: pt([6.0, 5.0]),
         width_nm: nm(0.3),
         layer: Layer::Top.into(),
+        arc: None,
         teardrop: None,
         locked: false,
     });

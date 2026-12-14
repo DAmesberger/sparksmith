@@ -78,6 +78,7 @@ fn dense() -> Fallible<Project> {
                 end: crate::units::PointNm::from_mm_f64_rounded([x + 5.0 * PITCH, y])?,
                 width_nm,
                 layer: Top,
+                arc: None,
                 teardrop: None,
                 locked: false,
             });

@@ -27,25 +27,27 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Where assets live, by the SHA-256 of their bytes.
 pub const ASSET_FOLDER: &str = "assets/sha256/";
 
-/// The bytes of one file: text the encoder wrote, or an asset shared with
-/// the document's library.
+/// The bytes of one file: UTF-8 text the encoder wrote, raw binary data
+/// (linked mechanical CAD files or disposable cache PNGs), or a content-addressed
+/// asset shared with the document's library.
 #[derive(Clone)]
 pub enum FileBytes {
     Text(Arc<[u8]>),
+    Binary(Arc<[u8]>),
     Asset(AssetBytes),
 }
 
 impl FileBytes {
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Text(bytes) => bytes,
+            Self::Text(bytes) | Self::Binary(bytes) => bytes,
             Self::Asset(asset) => asset.as_slice(),
         }
     }
 
     fn sha256_hex(&self) -> String {
         match self {
-            Self::Text(bytes) => {
+            Self::Text(bytes) | Self::Binary(bytes) => {
                 sparksmith_generator_abi::hex(&sparksmith_generator_abi::sha256(bytes))
             }
             Self::Asset(asset) => sparksmith_generator_abi::hex(&asset.hash().0),
@@ -74,7 +76,7 @@ pub enum FileKind {
     Document,
     /// `assets/sha256/<hash>`.
     Asset,
-    /// Linked mechanical design under `mechanical/*.sc`.
+    /// Linked mechanical design under `mechanical/*.{sc,solidcraft,step,glb,interface.json}`.
     Mechanical,
     /// Disposable cache file under `cache/*` (excluded from `FileSet::digest`).
     Cache,
@@ -136,7 +138,13 @@ pub fn file_kind(path: &str) -> Result<FileKind> {
     if path.starts_with("cache/") {
         return Ok(FileKind::Cache);
     }
-    if path.starts_with("mechanical/") && path.ends_with(".sc") {
+    if path.starts_with("mechanical/")
+        && (path.ends_with(".sc")
+            || path.ends_with(".solidcraft")
+            || path.ends_with(".step")
+            || path.ends_with(".glb")
+            || path.ends_with(".interface.json"))
+    {
         return Ok(FileKind::Mechanical);
     }
     if path.ends_with(".jsonl") {
@@ -145,7 +153,7 @@ pub fn file_kind(path: &str) -> Result<FileKind> {
         Ok(FileKind::Document)
     } else {
         refuse(
-            "is neither a .jsonl collection, a .json document, a mechanical .sc file, a cache entry nor an asset",
+            "is neither a .jsonl collection, a .json document, a mechanical design file, a cache entry nor an asset",
         )
     }
 }
@@ -215,6 +223,11 @@ impl FileSet {
     /// Add text the encoder wrote.
     pub fn insert_text(&mut self, path: &str, bytes: Vec<u8>) -> Result<()> {
         self.insert(path, FileBytes::Text(bytes.into()))
+    }
+
+    /// Add raw binary bytes (linked mechanical CAD files or disposable cache binaries).
+    pub fn insert_binary(&mut self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        self.insert(path, FileBytes::Binary(bytes.into()))
     }
 
     /// Add an asset at its content path, sharing its bytes.

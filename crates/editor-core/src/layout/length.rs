@@ -1199,6 +1199,7 @@ mod pin_delay_tests {
                 end: crate::units::PointNm::from_mm_f64_rounded([15.0, y]).unwrap_or_default(),
                 width_nm: Nm::from_mm_f64_rounded(0.25).unwrap_or_default(),
                 layer: CopperLayer::Top,
+                arc: None,
                 teardrop: None,
                 locked: false,
             });

@@ -4,6 +4,7 @@
 use crate::diagnostics::{Measured, ObjectRef, Sense, Unit};
 use crate::ids::DefinitionId;
 use crate::rules::requirement::number_against;
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -74,8 +75,8 @@ pub struct GivenFor {
 #[serde(deny_unknown_fields)]
 pub struct GivenVia {
     pub fill: super::ViaFill,
-    pub drill_nm: i64,
-    pub diameter_nm: i64,
+    pub drill_nm: Nm,
+    pub diameter_nm: Nm,
 }
 
 /// What a finding is of beside the objects it names: a waiver holds only
@@ -268,13 +269,16 @@ pub fn waiver_key(code: &str, objects: &[ObjectRef]) -> String {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Production {
-    /// The project's identity, RFC 4122-shaped (`8-4-4-4-12` lower-case
-    /// hex), as every manufacturing file states it (Gerber `.ProjectId`,
-    /// the job file's `GUID`): given once, when the project is first saved
-    /// ([`project_id_for`]), and kept through renames, edits and undo, so
-    /// two boards of one name differ and one board keeps its identity.
+    /// The container project's identity, RFC 4122-shaped (`8-4-4-4-12`
+    /// lower-case hex), given once when the project is first saved
+    /// ([`project_id_for`]) and kept through renames, edits and undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Optional per-board identity, RFC 4122-shaped (`8-4-4-4-12` lower-case
+    /// hex), used in Gerber X2 `%TF.ProjectId` and fabrication job files in
+    /// multi-board projects; falls back to [`Self::project_id`] when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
     /// In key order, keys unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waivers: Vec<Waiver>,
@@ -285,7 +289,16 @@ pub struct Production {
 
 impl Production {
     pub fn is_default(&self) -> bool {
-        self.project_id.is_none() && self.waivers.is_empty() && self.panel.is_none()
+        self.project_id.is_none()
+            && self.board_id.is_none()
+            && self.waivers.is_empty()
+            && self.panel.is_none()
+    }
+
+    /// Effective board manufacturing GUID: [`Self::board_id`] when set,
+    /// falling back to [`Self::project_id`] for single-board projects.
+    pub fn effective_board_id(&self) -> Option<&str> {
+        self.board_id.as_deref().or(self.project_id.as_deref())
     }
 
     /// The waiver of `key`, by binary search: keys are sorted on a valid
@@ -365,6 +378,7 @@ impl Production {
     /// ([`StoredKey::parse`]), unique and sorted.
     pub fn within_bounds(&self) -> bool {
         self.project_id.as_deref().is_none_or(is_guid)
+            && self.board_id.as_deref().is_none_or(is_guid)
             && self.waivers.iter().all(|w| {
                 !w.key.trim().is_empty()
                     && w.key.len() <= MAX_WAIVER_TEXT

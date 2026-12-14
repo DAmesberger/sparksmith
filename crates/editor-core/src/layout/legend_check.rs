@@ -262,6 +262,7 @@ pub fn legend_off_board(project: &Project) -> Vec<LegendOffBoard> {
                     end,
                     width_nm,
                     layer: CopperLayer::from(side),
+                    arc: None,
                     teardrop: None,
                     locked: false,
                 });

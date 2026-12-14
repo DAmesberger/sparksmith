@@ -52,6 +52,7 @@ fn board() -> Fallible<Project> {
             end: pt(end),
             width_nm: nm(0.4),
             layer,
+            arc: None,
             teardrop: None,
             locked: false,
         });
@@ -362,6 +363,7 @@ fn a_waiver_off_the_board_holds_only_as_far_as_it_was_accepted() -> Fallible<()>
                     end,
                     width_nm: nm(0.4),
                     layer: CopperLayer::Top,
+                    arc: None,
                     teardrop: None,
                     locked: false,
                 });

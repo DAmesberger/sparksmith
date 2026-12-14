@@ -1567,7 +1567,7 @@ fn legalize_and_score(
             instance: id,
             position: pos_nm,
             side,
-            rotation,
+            rotation_mdeg: rotation,
         });
     }
     fp.rough_positions.sort_by_key(|r| r.instance);

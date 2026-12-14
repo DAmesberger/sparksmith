@@ -355,6 +355,7 @@ fn the_fill_audit_counts_every_violation_beyond_its_rows() -> Result<()> {
             end: pt([x, 33.0]),
             width_nm: nm(0.1),
             layer: CopperLayer::Bottom,
+            arc: None,
             teardrop: None,
             locked: false,
         });

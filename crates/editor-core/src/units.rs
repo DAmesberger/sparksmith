@@ -314,6 +314,83 @@ impl JsonSchema for Angle {
     }
 }
 
+/// A signed angle in whole millidegrees, bounded to ±[`MILLIDEGREES_PER_TURN`]
+/// (`-360,000..=360,000`). Used for bend angles and signed angular deltas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SignedAngle(i32);
+
+impl SignedAngle {
+    pub const ZERO: Self = Self(0);
+
+    /// `millidegrees` when it is within `-360_000..=360_000`; usable in constants.
+    pub const fn try_new(millidegrees: i32) -> Option<Self> {
+        if millidegrees >= -MILLIDEGREES_PER_TURN && millidegrees <= MILLIDEGREES_PER_TURN {
+            Some(Self(millidegrees))
+        } else {
+            None
+        }
+    }
+
+    /// Refuses values outside `-360_000..=360_000`.
+    pub fn new(millidegrees: i32) -> Result<Self> {
+        Self::try_new(millidegrees).ok_or_else(|| {
+            Error::Invalid(format!(
+                "signed angle {millidegrees} millidegrees is outside ±{MILLIDEGREES_PER_TURN}"
+            ))
+        })
+    }
+
+    pub const fn get(self) -> i32 {
+        self.0
+    }
+
+    pub const fn millidegrees(self) -> i32 {
+        self.0
+    }
+
+    pub fn to_degrees_f64(self) -> f64 {
+        f64::from(self.0) / 1_000.0
+    }
+
+    /// Computed signed degrees rounded half away from zero to whole
+    /// millidegrees, refusing values outside ±360°.
+    pub fn from_degrees_f64_rounded(degrees: f64) -> Result<Self> {
+        if !degrees.is_finite() {
+            return Err(Error::Invalid(format!(
+                "signed angle {degrees}° is not finite"
+            )));
+        }
+        let mdeg = (degrees * 1_000.0).round();
+        if mdeg.abs() > f64::from(MILLIDEGREES_PER_TURN) {
+            return Err(Error::Invalid(format!(
+                "signed angle {degrees}° is outside ±360°"
+            )));
+        }
+        Self::new(mdeg as i32)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignedAngle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::new(i32::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for SignedAngle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SignedAngle".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "integer",
+            "description": "A signed angle in whole millidegrees (-360,000..=360,000).",
+            "minimum": -MILLIDEGREES_PER_TURN,
+            "maximum": MILLIDEGREES_PER_TURN
+        })
+    }
+}
+
 /// Which way an arc turns from its start to its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

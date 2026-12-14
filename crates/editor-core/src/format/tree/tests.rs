@@ -37,7 +37,7 @@ fn demo_and_showcase_round_trip_byte_for_byte() -> Fallible {
         let file = engine.to_file();
         let tree = round_trip(&file)?;
         assert!(tree.get(MANIFEST_PATH).is_some());
-        assert!(tree.get("properties.json").is_some());
+        assert!(tree.get("boards/main/properties.json").is_some());
         assert!(tree.get("boards/main/circuit/instances.jsonl").is_some());
         assert!(tree.get("boards/main/circuit/nets.jsonl").is_some());
         assert!(tree.get("boards/main/schematic/sheets.json").is_some());
@@ -172,13 +172,13 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
                 BlueprintPlacement {
                     slot: "r_in".into(),
                     offset_nm: PointNm::new(Nm::ZERO, Nm::ZERO),
-                    rotation_mdeg: 0,
+                    rotation_mdeg: Angle::ZERO,
                     side: Layer::Top,
                 },
                 BlueprintPlacement {
                     slot: "r_out".into(),
                     offset_nm: PointNm::new(Nm::new(5_000_000)?, Nm::new(0)?),
-                    rotation_mdeg: 90_000,
+                    rotation_mdeg: Angle::new(90_000)?,
                     side: Layer::Top,
                 },
             ],
@@ -394,17 +394,20 @@ fn part_dimensions_preserve_non_id_order_via_board_json() -> Fallible {
             .ok_or("missing board.json")?
             .as_slice(),
     )?;
-    assert!(board_text.contains(&format!("\"dimension_order\":[{d_high},{d_low}]")));
-    // boards/main/dimensions.jsonl itself is sorted ascending by id.
+    assert!(!board_text.contains("dimension_order"), "{board_text}");
+    // boards/main/dimensions.json preserves exact user list order [d_high, d_low] in Layout B.
     let dims_text = std::str::from_utf8(
-        tree.get("boards/main/dimensions.jsonl")
-            .ok_or("missing dimensions.jsonl")?
+        tree.get("boards/main/dimensions.json")
+            .ok_or("missing dimensions.json")?
             .as_slice(),
     )?;
-    let lines: Vec<&str> = dims_text.lines().collect();
-    assert_eq!(lines.len(), 3);
-    assert!(lines[1].starts_with(&format!("{{\"id\":{d_low},")));
-    assert!(lines[2].starts_with(&format!("{{\"id\":{d_high},")));
+    let pos_high = dims_text
+        .find(&format!("{{\"id\":{d_high},"))
+        .ok_or("missing d_high")?;
+    let pos_low = dims_text
+        .find(&format!("{{\"id\":{d_low},"))
+        .ok_or("missing d_low")?;
+    assert!(pos_high < pos_low, "{dims_text}");
 
     // Decoded order matches [d_high, d_low].
     let decoded = decode_tree(&tree, LoadMode::Full)?;
@@ -609,5 +612,610 @@ fn companion_of_round_trip() -> Fallible {
     );
     let decoded = decode_tree(&tree, LoadMode::Full)?;
     assert_eq!(decoded.project.instances[0].companion_of, Some(target));
+    Ok(())
+}
+
+#[test]
+fn multi_board_dynamic_slug_and_shared_lineage_allocator_round_trip() -> Fallible {
+    let mut ctrl = Engine::demo()?.to_file();
+    ctrl.project.name = "Multi-Board Product".into();
+    ctrl.project.production.project_id = Some("11111111-1111-4111-8111-111111111111".into());
+    ctrl.project.production.board_id = Some("22222222-2222-4222-8222-222222222222".into());
+    ctrl.project.properties.title = "Controller PCB".into();
+    ctrl.project
+        .properties
+        .custom
+        .insert("part_number".into(), "PN-CTRL-01".into());
+
+    let mut sensor = Engine::demo()?.to_file();
+    sensor.project.name = "Multi-Board Product".into();
+    sensor.project.production.project_id = Some("11111111-1111-4111-8111-111111111111".into());
+    sensor.project.production.board_id = Some("33333333-3333-4333-8333-333333333333".into());
+    sensor.project.properties.title = "Sensor Flex PCB".into();
+    sensor
+        .project
+        .properties
+        .custom
+        .insert("part_number".into(), "PN-SENS-02".into());
+    sensor.project.board_size = PointNm::new(Nm::new(30_000_000)?, Nm::new(20_000_000)?);
+
+    // Encode each board under its own dynamic slug (zero hardcoded "main").
+    let ctrl_tree = encode_tree_with_board_id(&ctrl, "controller")?;
+    let sensor_tree = encode_tree_with_board_id(&sensor, "sensor-flex")?;
+    assert!(ctrl_tree.get("boards/controller/board.json").is_some());
+    assert!(ctrl_tree.get("boards/controller/properties.json").is_some());
+    assert!(ctrl_tree.get("boards/main/board.json").is_none());
+
+    // Combine both boards into one unified multi-board FileSet.
+    let mut combined = ctrl_tree.clone();
+    for (path, bytes) in sensor_tree.iter() {
+        if path.starts_with("boards/sensor-flex/") {
+            combined.insert(path, bytes.clone())?;
+        }
+    }
+    let manifest_bytes = combined
+        .get(MANIFEST_PATH)
+        .ok_or("missing manifest")?
+        .as_slice();
+    let mut manifest: ProjectManifest = layout::read_document(
+        MANIFEST_PATH,
+        manifest_bytes,
+        &records::PROJECT_MANIFEST,
+        FILE_VERSION,
+    )?;
+    manifest.boards.push(BoardManifestEntry {
+        id: "sensor-flex".into(),
+        name: "Sensor Flex".into(),
+        path: "boards/sensor-flex".into(),
+    });
+    manifest.assemblies.push(AssemblyManifestEntry {
+        id: "main".into(),
+        name: "System Assembly".into(),
+        path: "assemblies/system.json".into(),
+    });
+    manifest.mechanical.push(MechanicalManifestEntry {
+        id: "shell".into(),
+        path: "mechanical/shell.solidcraft".into(),
+    });
+    let updated_manifest =
+        layout::write_document(&records::PROJECT_MANIFEST, FILE_VERSION, &manifest)?;
+    combined.insert_text(MANIFEST_PATH, updated_manifest)?;
+    combined.insert_text(
+        "assemblies/system.json",
+        b"{\"boards\":[\"controller\",\"sensor-flex\"]}\n".to_vec(),
+    )?;
+    combined.insert_binary(
+        "mechanical/shell.solidcraft",
+        b"PK\x03\x04solidcraft".to_vec(),
+    )?;
+
+    // Decode BOTH boards cleanly by board_id (and default None picks boards[0] = controller).
+    let decoded_default = decode_tree(&combined, LoadMode::Full)?;
+    assert_eq!(decoded_default, as_saved(ctrl.clone()));
+
+    let decoded_ctrl = decode_board_from_tree(&combined, Some("controller"), LoadMode::Full)?;
+    assert_eq!(decoded_ctrl, as_saved(ctrl));
+    assert_eq!(
+        decoded_ctrl.project.production.board_id.as_deref(),
+        Some("22222222-2222-4222-8222-222222222222")
+    );
+    assert_eq!(
+        decoded_ctrl
+            .project
+            .properties
+            .custom
+            .get("part_number")
+            .map(String::as_str),
+        Some("PN-CTRL-01")
+    );
+
+    let decoded_sensor = decode_board_from_tree(&combined, Some("sensor-flex"), LoadMode::Full)?;
+    assert_eq!(decoded_sensor, as_saved(sensor));
+    assert_eq!(
+        decoded_sensor.project.production.board_id.as_deref(),
+        Some("33333333-3333-4333-8333-333333333333")
+    );
+    assert_eq!(
+        decoded_sensor.project.board_size,
+        PointNm::new(Nm::new(30_000_000)?, Nm::new(20_000_000)?)
+    );
+    assert!(decode_board_from_tree(&combined, Some("missing"), LoadMode::Full).is_err());
+    Ok(())
+}
+
+#[test]
+fn mixed_board_panel_spec_with_boards_round_trips() -> Fallible {
+    use crate::model::panel::{
+        DepanelMethod, PanelBoardRef, PanelLayout, PanelSlot, PerimeterRails, SlotArray,
+    };
+    let mut file = Engine::demo()?.to_file();
+    file.project.production.panel = Some(PanelSpec {
+        layout: PanelLayout::Mixed {
+            slots: vec![
+                PanelSlot {
+                    board_id: Some("controller".into()),
+                    origin: PointNm::new(Nm::ZERO, Nm::new(5_000_000)?),
+                    rotation_mdeg: Angle::ZERO,
+                    array: None,
+                    label: Some("A1".into()),
+                },
+                PanelSlot {
+                    board_id: Some("sensor".into()),
+                    origin: PointNm::new(Nm::new(65_000_000)?, Nm::new(5_000_000)?),
+                    rotation_mdeg: Angle::new(90_000)?,
+                    array: Some(SlotArray {
+                        cols: 1,
+                        rows: 2,
+                        pitch_x_nm: Nm::new(25_000_000)?,
+                        pitch_y_nm: Nm::new(22_000_000)?,
+                    }),
+                    label: Some("B1".into()),
+                },
+            ],
+        },
+        depanel: DepanelMethod::Hybrid,
+        rails: PerimeterRails::top_bottom(Nm::new(5_000_000)?),
+        tooling_holes: Vec::new(),
+        fiducials: Vec::new(),
+        hybrid_mouse_bite: None,
+        hybrid_vscore_horizontal: Some(true),
+        hybrid_vscore_vertical: Some(false),
+        boards: vec![
+            PanelBoardRef {
+                id: "controller".into(),
+                project_path: None,
+                title: Some("Controller".into()),
+                prefix: Some("B1".into()),
+                width_nm: Nm::new(60_000_000)?,
+                height_nm: Nm::new(40_000_000)?,
+                count: 1,
+            },
+            PanelBoardRef {
+                id: "sensor".into(),
+                project_path: None,
+                title: Some("Sensor".into()),
+                prefix: Some("B2".into()),
+                width_nm: Nm::new(20_000_000)?,
+                height_nm: Nm::new(20_000_000)?,
+                count: 2,
+            },
+        ],
+        rationale: None,
+    });
+    let tree = round_trip(&file)?;
+    let panel_text = std::str::from_utf8(
+        tree.get("boards/main/panel.json")
+            .ok_or("missing panel.json")?
+            .as_slice(),
+    )?;
+    assert!(panel_text.contains("\"boards\":["), "{panel_text}");
+    assert!(
+        panel_text.contains("\"rotation_mdeg\":90000"),
+        "{panel_text}"
+    );
+    Ok(())
+}
+
+/// Schema-vs-`records.rs` completeness gate: EVERY DocumentLayout and EVERY
+/// Collection in `records.rs` must cover 100% of the JSON schema properties
+/// of its stored Rust type, so no future struct field can ever be omitted and
+/// crash on save.
+#[test]
+fn records_declarations_cover_every_document_and_collection_schema_field() -> Fallible {
+    fn schema_props<T: schemars::JsonSchema>() -> Result<BTreeSet<String>> {
+        let schema = schemars::schema_for!(T);
+        let props = schema
+            .as_value()
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or_else(|| Error::Invalid("schema has no properties".into()))?;
+        Ok(props.keys().cloned().collect())
+    }
+    fn check_doc<T: schemars::JsonSchema>(layout: &records::DocumentLayout) -> Fallible {
+        let actual = schema_props::<T>()?;
+        let declared: BTreeSet<String> = layout.fields.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(declared, actual, "DocumentLayout '{}'", layout.name);
+        Ok(())
+    }
+    fn check_col<T: schemars::JsonSchema>(
+        col: &records::Collection,
+        kind: Option<&str>,
+        left_out: &[&str],
+    ) -> Fallible {
+        let order = col
+            .record(kind)
+            .ok_or_else(|| format!("missing record order for {} {kind:?}", col.name))?;
+        let mut declared: BTreeSet<String> = order
+            .fields
+            .iter()
+            .filter(|f| Some(**f) != col.type_field)
+            .map(|s| (*s).to_owned())
+            .collect();
+        declared.extend(left_out.iter().map(|s| (*s).to_owned()));
+        let actual = schema_props::<T>()?;
+        assert_eq!(declared, actual, "Collection '{}' {kind:?}", col.name);
+        Ok(())
+    }
+
+    // All Layout B documents in tree.rs
+    check_doc::<ProjectManifest>(&records::PROJECT_MANIFEST)?;
+    check_doc::<ProjectProperties>(&records::PROPERTIES)?;
+    check_doc::<SheetsDocument>(&records::SHEETS)?;
+    check_doc::<BoardDocument>(&records::BOARD)?;
+    check_doc::<DimensionsDocument>(&records::DIMENSIONS)?;
+    check_doc::<Floorplan>(&records::FLOORPLAN)?;
+    check_doc::<InterfaceMeta>(&records::INTERFACE_META)?;
+    check_doc::<PanelSpec>(&records::PANEL)?;
+    check_doc::<AssemblyVariants>(&records::VARIANTS)?;
+    check_doc::<ImportReviewDocument>(&records::IMPORT_REVIEW)?;
+    check_doc::<StoredRules>(&records::RULES)?;
+    check_doc::<StoredProfile>(&records::RULE_PROFILE)?;
+    check_doc::<Published<crate::library::ComponentDefinition>>(&records::LIBRARY_REVISION)?;
+    check_doc::<DraftsDocument>(&records::DRAFTS_SETTINGS)?;
+    check_doc::<Draft>(&records::DRAFT_ITEM)?;
+
+    // All Layout A collections in tree.rs
+    check_col::<ComponentInstance>(&records::INSTANCES, None, &[])?;
+    check_col::<PhysicalPart>(&records::OCCURRENCE_PARTS, None, &[])?;
+    check_col::<Net>(&records::NETS, None, &[])?;
+    check_col::<Placement>(&records::PLACEMENTS, None, &[])?;
+    check_col::<Track>(&records::TRACKS, None, &[])?;
+    check_col::<Via>(&records::VIAS, None, &[])?;
+    check_col::<Fill>(&records::FILLS, None, &[])?;
+    check_col::<Keepout>(&records::KEEPOUTS, None, &[])?;
+    check_col::<Block>(&records::BLOCKS, None, &[])?;
+    check_col::<BoardText>(&records::BOARD_TEXTS, None, &[])?;
+    check_col::<ModelTrace>(&records::MODEL_TRACES, None, &[])?;
+    check_col::<InterfaceDatum>(&records::INTERFACE_DATUMS, None, &[])?;
+    check_col::<StoredAssemblyLink>(&records::ASSEMBLY_LINKS, None, &[])?;
+    check_col::<Waiver>(&records::WAIVERS, None, &[])?;
+    check_col::<SheetUse>(&records::SHEET_USES, None, &[])?;
+    check_col::<ComponentInstance>(&records::SHEET_LOCALS, None, &[])?;
+    check_col::<HarnessDefinition>(&records::HARNESSES, None, &[])?;
+    check_col::<OriginRecord>(&records::LIBRARY_ORIGINS, None, &[])?;
+    check_col::<AssetIndexRecord>(&records::LIBRARY_ASSETS, None, &[])?;
+    check_col::<GeneratedPart>(&records::LIBRARY_GENERATED, None, &[])?;
+    check_col::<PublishedReview>(&records::LIBRARY_REVIEWS, None, &[])?;
+    Ok(())
+}
+
+#[test]
+fn compat_loader_strips_nested_unknown_fields_and_refuses_required_features() -> Fallible {
+    use crate::format::{decode_tree_compat, merge_preserved_newer};
+
+    let file = Engine::demo()?.to_file();
+    let base_tree = encode_tree(&file)?;
+
+    // Synthetic v0.3 tree: nested unknown field in board.json stackup.dielectrics[0],
+    // top-level unknown field in board.json, and an unknown extra file.
+    let mut tree = base_tree.clone();
+    let mut board: Value = serde_json::from_slice(
+        tree.get("boards/main/board.json")
+            .ok_or("missing board.json")?
+            .as_slice(),
+    )?;
+    board["future_board_hint"] = serde_json::json!("impedance_v3");
+    board["stackup"]["dielectrics"][0]["future_flag"] = serde_json::json!(true);
+    let mut board_bytes = serde_json::to_vec_pretty(&board)?;
+    board_bytes.push(b'\n');
+    tree.insert_text("boards/main/board.json", board_bytes)?;
+    tree.insert_text("future/thermal_map.json", b"{\"version\":2}\n".to_vec())?;
+
+    // Strict decode refuses it even at version == FILE_VERSION.
+    assert!(decode_tree(&tree, LoadMode::Full).is_err());
+
+    // Compat loader succeeds even at version == FILE_VERSION, stripping both top-level
+    // and deeply nested unknown fields and preserving every stripped entry & extra file.
+    let decoded = decode_tree_compat(&tree, LoadMode::Full)?;
+    assert_eq!(decoded.file, as_saved(file.clone()));
+    assert!(decoded.has_preserved_newer());
+    assert!(decoded.preserved.requires_save_as_or_readonly());
+    assert_eq!(
+        decoded.warnings.unknown_files,
+        vec!["future/thermal_map.json"]
+    );
+    assert!(
+        decoded
+            .preserved
+            .stripped_fields
+            .iter()
+            .any(|f| f.path == "boards/main/board.json"
+                && f.pointer == "/stackup/dielectrics/0/future_flag"
+                && f.value == serde_json::json!(true)),
+        "missing nested stripped field: {:?}",
+        decoded.preserved.stripped_fields
+    );
+    assert!(
+        decoded
+            .preserved
+            .stripped_fields
+            .iter()
+            .any(|f| f.path == "boards/main/board.json"
+                && f.pointer == "/future_board_hint"
+                && f.value == serde_json::json!("impedance_v3")),
+        "missing top-level stripped field: {:?}",
+        decoded.preserved.stripped_fields
+    );
+
+    // merge_preserved_newer carries extra files forward without overwriting known entries.
+    let mut reencoded = encode_tree(&decoded.file)?;
+    merge_preserved_newer(&mut reencoded, &decoded.preserved)?;
+    assert!(reencoded.get("future/thermal_map.json").is_some());
+
+    // Unknown `required_features` MUST be refused cleanly by BOTH strict and compat loaders!
+    let mut req_tree = base_tree.clone();
+    let mut manifest: Value = serde_json::from_slice(
+        req_tree
+            .get(MANIFEST_PATH)
+            .ok_or("missing manifest")?
+            .as_slice(),
+    )?;
+    manifest["required_features"] = serde_json::json!(["copper.future_3d"]);
+    let mut m_bytes = serde_json::to_vec_pretty(&manifest)?;
+    m_bytes.push(b'\n');
+    req_tree.insert_text(MANIFEST_PATH, m_bytes)?;
+    assert!(matches!(
+        decode_tree(&req_tree, LoadMode::Full),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        decode_tree_compat(&req_tree, LoadMode::Full),
+        Err(Error::Unsupported(_))
+    ));
+
+    // Higher `min_reader_version` MUST also be hard-refused by BOTH loaders!
+    let mut min_tree = base_tree;
+    manifest
+        .as_object_mut()
+        .ok_or("obj")?
+        .remove("required_features");
+    manifest["min_reader_version"] = serde_json::json!(FILE_VERSION + 1);
+    let mut m2 = serde_json::to_vec_pretty(&manifest)?;
+    m2.push(b'\n');
+    min_tree.insert_text(MANIFEST_PATH, m2)?;
+    assert!(matches!(
+        decode_tree(&min_tree, LoadMode::Full),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        decode_tree_compat(&min_tree, LoadMode::Full),
+        Err(Error::Unsupported(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn full_65536_cell_clearance_grid_round_trips_as_asset_and_survives_compact() -> Fallible {
+    let mut file = Engine::demo()?.to_file();
+    let cols = 256u32;
+    let rows = 256u32;
+    let total = (cols * rows) as usize;
+    // Worst-case alternating values across all 65,536 cells.
+    let mut top_nm = Vec::with_capacity(total);
+    let mut bottom_nm = Vec::with_capacity(total);
+    for i in 0..total {
+        if i % 2 == 0 {
+            top_nm.push(Some(Nm::new(1_500_000 + (i as i64) * 10)?));
+            bottom_nm.push(None);
+        } else {
+            top_nm.push(None);
+            bottom_nm.push(Some(Nm::new(2_000_000 + (i as i64) * 5)?));
+        }
+    }
+    let link_id = file.project.allocate_assembly_link()?;
+    file.project.assembly_links.push(AssemblyLink {
+        id: link_id,
+        label: "Full Grid".into(),
+        assembly_hint: "mechanical/case.solidcraft".into(),
+        design_hint: "board.solidcraft".into(),
+        component: "Board".into(),
+        file_sha256: ContentHash([7; 32]),
+        board_revision: Some(1),
+        references: Vec::new(),
+        bindings: Vec::new(),
+        consumers: Vec::new(),
+        board_sha256: None,
+        unexported: Vec::new(),
+        cycles: Vec::new(),
+        agreed: Vec::new(),
+        clearance: Some(ClearanceEnvelope {
+            source_sha256: Some(ContentHash([7; 32])),
+            grid: ClearanceGrid {
+                origin: PointNm::ORIGIN,
+                step_nm: Nm::new(250_000)?,
+                cols,
+                rows,
+                top_nm,
+                bottom_nm,
+            },
+        }),
+        next_ref: 1,
+    });
+
+    // Compaction never drops the ClearanceGrid.
+    let _report = crate::model::compact(&mut file.project, &file.drafts);
+    let tree = round_trip(&file)?;
+
+    // Line length in assembly-links.jsonl stays tiny (< 1 KiB vs 1 MiB limit).
+    let links_bytes = tree
+        .get("boards/main/assembly-links.jsonl")
+        .ok_or("missing assembly-links.jsonl")?
+        .as_slice();
+    let links_text = std::str::from_utf8(links_bytes)?;
+    for line in links_text.lines() {
+        assert!(line.len() < 1024, "line too long: {} bytes", line.len());
+    }
+    assert!(links_text.contains("\"cells_asset\":\""), "{links_text}");
+
+    // Summary mode also decodes cleanly and referenced_asset_hashes includes the blob.
+    let summary = decode_tree(&tree, LoadMode::Summary)?;
+    assert_eq!(summary.project.assembly_links.len(), 1);
+    let referenced = referenced_asset_hashes(&tree)?;
+    assert!(!referenced.is_empty());
+    Ok(())
+}
+
+#[test]
+fn signed_angle_track_arc_snake_case_enums_and_multi_span_netclass() -> Fallible {
+    use crate::model::Layer;
+    use crate::rules::netclass::{ClassSpan, ClassVias, NetClassId};
+    use crate::units::{ArcDirection, ArcNm, SignedAngle};
+
+    // 1. Layer and CopperLayer serialize in snake_case.
+    assert_eq!(serde_json::to_string(&Layer::Top)?, "\"top\"");
+    assert_eq!(serde_json::to_string(&Layer::Bottom)?, "\"bottom\"");
+    assert_eq!(serde_json::to_string(&CopperLayer::Top)?, "\"top\"");
+    assert_eq!(
+        serde_json::to_string(&CopperLayer::Inner(1))?,
+        "{\"inner\":1}"
+    );
+    assert_eq!(serde_json::to_string(&CopperLayer::Bottom)?, "\"bottom\"");
+
+    // 2. SignedAngle bounds and BendLine round-trip.
+    assert!(SignedAngle::new(-360_000).is_ok());
+    assert!(SignedAngle::new(360_000).is_ok());
+    assert!(SignedAngle::new(-360_001).is_err());
+    assert!(SignedAngle::new(360_001).is_err());
+    assert_eq!(SignedAngle::from_degrees_f64_rounded(-90.0)?.get(), -90_000);
+
+    // 3. Track.arc round-trips cleanly.
+    let mut file = Engine::demo()?.to_file();
+    let net = file.project.nets[0].id;
+    let id = file.project.allocate()?;
+    let start = PointNm::new(Nm::new(10_000_000)?, Nm::new(10_000_000)?);
+    let end = PointNm::new(Nm::new(15_000_000)?, Nm::new(15_000_000)?);
+    let centre = PointNm::new(Nm::new(15_000_000)?, Nm::new(10_000_000)?);
+    let arc = ArcNm {
+        end,
+        centre,
+        direction: ArcDirection::Clockwise,
+    };
+    arc.check(start)?;
+    file.project.tracks.push(Track {
+        id,
+        net,
+        start,
+        end,
+        width_nm: Nm::new(250_000)?,
+        layer: CopperLayer::Top,
+        arc: Some(arc),
+        teardrop: None,
+        locked: false,
+    });
+
+    // 4. Multi-span NetClass ([Through, Microvia]) is accepted cleanly; duplicates rejected.
+    let cid = NetClassId(file.project.rules.next_class);
+    file.project.rules.next_class += 1;
+    file.project.rules.net_classes.push(NetClass {
+        id: cid,
+        name: "HDI".into(),
+        track_width_nm: None,
+        track_width_min_nm: None,
+        clearance_nm: None,
+        fill_clearance_nm: None,
+        via_drill_nm: None,
+        via_diameter_nm: None,
+        vias: Some(ClassVias {
+            spans: Some(vec![ClassSpan::Through, ClassSpan::Microvia]),
+            max: None,
+        }),
+        layers: Some(vec![CopperLayer::Top, CopperLayer::Bottom]),
+        moved_layers: Vec::new(),
+        diff_pair_width_nm: None,
+        diff_pair_gap_nm: None,
+        fill_connection: None,
+        signal: Default::default(),
+        electrical: None,
+    });
+
+    let tree = round_trip(&file)?;
+    let tracks_text = std::str::from_utf8(
+        tree.get("boards/main/tracks.jsonl")
+            .ok_or("missing tracks.jsonl")?
+            .as_slice(),
+    )?;
+    assert!(tracks_text.contains("\"arc\":{"), "{tracks_text}");
+    assert!(tracks_text.contains("\"layer\":\"top\""), "{tracks_text}");
+    assert!(!tracks_text.contains("\"locked\":false"), "{tracks_text}");
+
+    // Duplicate spans must still be rejected!
+    let mut bad = file;
+    if let Some(nc) = bad.project.rules.net_classes.last_mut() {
+        nc.vias = Some(ClassVias {
+            spans: Some(vec![ClassSpan::Through, ClassSpan::Through]),
+            max: None,
+        });
+    }
+    assert!(bad.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn model_traces_are_stably_keyed_without_positional_index() -> Fallible {
+    use crate::model::dimension::{
+        BodyName, FaceName, FeatureRef, ModelFaceRef, ModelTrace, ReferenceStatus,
+    };
+
+    let mut file = Engine::demo()?.to_file();
+    let placement = file.project.placements[0].instance;
+    let trace_a = ModelTrace {
+        feature: FeatureRef::Face {
+            placement,
+            face: ModelFaceRef {
+                body: BodyName("body_a".into()),
+                face: FaceName("top".into()),
+                pick: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
+            },
+        },
+        package: None,
+        design: None,
+        status: ReferenceStatus::Lost,
+        geometry: None,
+        note: "alpha".into(),
+    };
+    let trace_b = ModelTrace {
+        feature: FeatureRef::Face {
+            placement,
+            face: ModelFaceRef {
+                body: BodyName("body_b".into()),
+                face: FaceName("front".into()),
+                pick: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
+            },
+        },
+        package: None,
+        design: None,
+        status: ReferenceStatus::Lost,
+        geometry: None,
+        note: "beta".into(),
+    };
+    file.project.model_traces = vec![trace_b.clone(), trace_a.clone()].into();
+    let tree_both = round_trip(&file)?;
+    let both_lines: Vec<String> = std::str::from_utf8(
+        tree_both
+            .get("boards/main/model-traces.jsonl")
+            .ok_or("missing model-traces.jsonl")?
+            .as_slice(),
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(both_lines.len(), 3);
+    assert!(!both_lines[1].contains("\"index\":"));
+    assert!(!both_lines[2].contains("\"index\":"));
+
+    // Deleting trace #0 (`body_a`) leaves trace `body_b`'s line byte-identical!
+    file.project.model_traces = vec![trace_b].into();
+    let tree_one = round_trip(&file)?;
+    let one_lines: Vec<String> = std::str::from_utf8(
+        tree_one
+            .get("boards/main/model-traces.jsonl")
+            .ok_or("missing model-traces.jsonl")?
+            .as_slice(),
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(one_lines.len(), 2);
+    assert_eq!(one_lines[1], both_lines[2]);
     Ok(())
 }

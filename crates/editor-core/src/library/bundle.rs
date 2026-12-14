@@ -758,13 +758,7 @@ pub fn named_assets(definition: &Definition) -> Result<Vec<ContentHash>> {
     };
     let mut out: BTreeSet<ContentHash> = part.top_mark.iter().flat_map(|m| m.artwork()).collect();
     for reference in &part.references {
-        if let Some(text) = &reference.asset {
-            let hash = ContentHash::parse(text).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "reference {} names asset ‘{text}’, which is not a lower-case SHA-256",
-                    reference.id
-                ))
-            })?;
+        if let Some(hash) = reference.asset {
             out.insert(hash);
         }
     }
@@ -1264,10 +1258,10 @@ pub fn asset_findings(library: &Library) -> Vec<Finding> {
     let mut out = Vec::new();
     for part in &library.parts {
         for reference in &part.definition.references {
-            let Some(text) = &reference.asset else {
+            let Some(hash) = reference.asset else {
                 continue;
             };
-            if ContentHash::parse(text).is_some_and(|h| packed.contains(&h)) {
+            if packed.contains(&hash) {
                 continue;
             }
             out.push(Finding::new(

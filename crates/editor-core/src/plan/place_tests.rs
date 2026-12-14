@@ -242,7 +242,7 @@ mod tests {
                 },
                 PlacementIntent::Orientation {
                     instance: p_area,
-                    angle: Angle::new(90_000)?,
+                    angle_mdeg: Angle::new(90_000)?,
                 },
                 PlacementIntent::Near {
                     instance: p_near,
@@ -297,7 +297,7 @@ mod tests {
         assert!(area_mm[0] >= 35.0 && area_mm[0] <= 55.0);
         assert!(area_mm[1] >= 10.0 && area_mm[1] <= 30.0);
         assert_eq!(rp_area.side, Layer::Bottom);
-        assert_eq!(rp_area.rotation, Angle::new(90_000)?);
+        assert_eq!(rp_area.rotation_mdeg, Angle::new(90_000)?);
 
         // 4. Near R1 (at [8, 8]) within 6 mm.
         let rp_near = by_id(p_near)?.position.to_mm_f64();
@@ -341,13 +341,13 @@ mod tests {
                     instance: placed_r2,
                     side: Layer::Top,
                     position: pnm(25.0, 25.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: unplaced,
                     side: Layer::Top,
                     position: pnm(30.0, 20.0)?,
-                    rotation: Angle::new(180_000)?,
+                    rotation_mdeg: Angle::new(180_000)?,
                 },
             ],
         };
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(report.positions.len(), 1);
         assert_eq!(report.positions[0].instance, unplaced);
         assert_eq!(report.positions[0].position, pnm(30.0, 20.0)?);
-        assert_eq!(report.positions[0].rotation, Angle::new(180_000)?);
+        assert_eq!(report.positions[0].rotation_mdeg, Angle::new(180_000)?);
 
         // Explicit position outside the board outline is refused.
         let bad_req = RoughPlaceRequest {
@@ -365,7 +365,7 @@ mod tests {
                 instance: unplaced,
                 side: Layer::Top,
                 position: pnm(90.0, 20.0)?,
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             }],
         };
         assert!(compute_rough_positions(engine.project(), &bad_req).is_err());
@@ -378,7 +378,7 @@ mod tests {
                 instance: placed_r1,
                 side: Layer::Top,
                 position: pnm(20.0, 20.0)?,
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             }],
         );
         assert!(bad_apply.is_err());
@@ -435,25 +435,25 @@ mod tests {
                     instance: u0,
                     side: Layer::Top,
                     position: pnm(8.0, 8.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: u1,
                     side: Layer::Top,
                     position: pnm(45.0, 20.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: u2,
                     side: Layer::Top,
                     position: pnm(45.0, 20.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: u3,
                     side: Layer::Top,
                     position: pnm(27.0, 22.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
             ],
         )?;
@@ -755,7 +755,7 @@ mod tests {
                     instance: u_interior,
                     side: Layer::Top,
                     position: edge_pos,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 rough_edge.positions[0].clone(),
             ],
@@ -967,7 +967,7 @@ mod tests {
             instance: c4,
             side: Layer::Top,
             position: pnm(u1_pos[0] + 1.0, u1_pos[1])?,
-            rotation: Angle::ZERO,
+            rotation_mdeg: Angle::ZERO,
         };
         apply_rough_positions(&mut proj, &[rough_on_pad])?;
 
@@ -1131,19 +1131,19 @@ mod tests {
                     instance: sw1,
                     side: Layer::Top,
                     position: pnm(22.0, 20.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: sw2,
                     side: Layer::Top,
                     position: pnm(30.0, 20.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
                 RoughPosition {
                     instance: d1,
                     side: Layer::Top,
                     position: pnm(26.0, 34.0)?,
-                    rotation: Angle::ZERO,
+                    rotation_mdeg: Angle::ZERO,
                 },
             ],
         )?;
