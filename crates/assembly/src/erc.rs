@@ -756,21 +756,18 @@ fn check_3d_collisions_and_clearance(
         }
     }
 
-    // Check optional linked mechanical design keep-in envelope.
-    if let Some(lm) = &spec.linked_mechanical
-        && let Some([lo_nm, hi_nm]) = lm.inner_bounds_nm
-    {
-        let keep_in = Aabb3 {
-            min: [
-                lo_nm[0].to_mm_f64(),
-                lo_nm[1].to_mm_f64(),
-                lo_nm[2].to_mm_f64(),
-            ],
-            max: [
-                hi_nm[0].to_mm_f64(),
-                hi_nm[1].to_mm_f64(),
-                hi_nm[2].to_mm_f64(),
-            ],
+    // Check all linked mechanical design keep-in envelopes.
+    for lm in &spec.linked_mechanicals {
+        let Some(keep_in) = resolved
+            .mechanicals
+            .get(&lm.id)
+            .and_then(|rm| rm.inner_bounds)
+        else {
+            continue;
+        };
+        let mech_label = match lm.name.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) if name != lm.id => format!("{name} ({})", lm.id),
+            _ => lm.id.clone(),
         };
         for vol in &volumes {
             let outside = (0..3).any(|k| {
@@ -781,9 +778,8 @@ fn check_3d_collisions_and_clearance(
                     code: "assembly.linked_mechanical_violation".into(),
                     severity: FindingSeverity::Error,
                     message: format!(
-                        "{} extends outside linked mechanical design '{}' keep-in bounds",
-                        vol.label,
-                        lm.name.as_deref().unwrap_or(lm.design_path.as_str())
+                        "{} extends outside linked mechanical design '{mech_label}' keep-in bounds",
+                        vol.label
                     ),
                     hint: Some("Adjust board placement or component height to fit within the linked mechanical design.".into()),
                     boards: vec![vol.board_id.clone()],
