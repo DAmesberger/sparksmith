@@ -160,6 +160,316 @@ pub fn check(
     if going { Ok(found) } else { Err(stopped()) }
 }
 
+/// Read back `{stem}-fabrication.pdf` alone against `set` (used for the `fab/`
+/// folder of a multi-variant archive).
+pub fn check_fabrication_drawing(
+    set: &Set<'_>,
+    files: &[(String, Vec<u8>)],
+) -> Result<Vec<Mismatch>> {
+    let project = set.snapshot.project();
+    let stem = super::base_name(project, set.options)?;
+    let mut ask = |_: &str| true;
+    let mut reading = Reading {
+        project,
+        options: set.options,
+        identity: set.identity,
+        stem,
+        files: files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect(),
+        seen: BTreeSet::new(),
+        found: Vec::new(),
+        go: &mut ask,
+    };
+    if let Some(drawing) = set.drawing
+        && let Err(e) = drawings::check_fabrication_only(&mut reading, drawing)
+    {
+        reading.say(
+            "fabrication.pdf",
+            None,
+            &format!("what cannot be checked ({e})"),
+            "a readable fabrication drawing",
+        );
+    }
+    Ok(reading.found)
+}
+
+/// Read back `{stem}-assembly.pdf` alone against `set` (used for each
+/// `variants/<slug>/` package of a multi-variant archive).
+pub fn check_assembly_drawing(set: &Set<'_>, files: &[(String, Vec<u8>)]) -> Result<Vec<Mismatch>> {
+    let project = set.snapshot.project();
+    let stem = super::base_name(project, set.options)?;
+    let mut ask = |_: &str| true;
+    let mut reading = Reading {
+        project,
+        options: set.options,
+        identity: set.identity,
+        stem,
+        files: files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect(),
+        seen: BTreeSet::new(),
+        found: Vec::new(),
+        go: &mut ask,
+    };
+    if let Some(drawing) = set.drawing
+        && let Err(e) = drawings::check_assembly_only(&mut reading, drawing)
+    {
+        reading.say(
+            "assembly.pdf",
+            None,
+            &format!("what cannot be checked ({e})"),
+            "a readable assembly drawing",
+        );
+    }
+    Ok(reading.found)
+}
+
+/// Read back a complete mixed-board panel set (Gerber X2 layers, per-span
+/// Excellon drills, unified panel CPL/BOM CSVs, optional multi-step ODB++
+/// archive, and optional `{stem}-panel-spec.json`) before publication.
+#[allow(clippy::too_many_arguments)]
+pub fn check_mixed_panel(
+    boards: &BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    options: &FabricationOptions,
+    identity: &Identity,
+    stem: &str,
+    files: &[(String, Vec<u8>)],
+    go: &mut dyn FnMut(&str) -> bool,
+) -> Result<Vec<Mismatch>> {
+    let ref_project = resolved
+        .boards
+        .keys()
+        .find_map(|bid| boards.get(bid).copied())
+        .ok_or_else(|| {
+            Error::Invalid("fabrication.mixed_panel: no boards in resolved panel".into())
+        })?;
+    let mut going = true;
+    let mut ask = |name: &str| {
+        going = going && go(name);
+        going
+    };
+    let mut reading = Reading {
+        project: ref_project,
+        options,
+        identity,
+        stem: stem.to_owned(),
+        files: BTreeMap::new(),
+        seen: BTreeSet::new(),
+        found: Vec::new(),
+        go: &mut ask,
+    };
+    for (name, bytes) in files {
+        if reading.files.insert(name.as_str(), bytes).is_some() {
+            reading.say(name, None, "this file twice", "it once");
+        }
+    }
+    if let Err(e) = read_mixed_panel(ref_project, boards, resolved, options, &mut reading) {
+        reading.say(
+            "The mixed-panel set",
+            None,
+            &format!("what cannot be checked ({e})"),
+            "a mixed panel that can",
+        );
+    }
+    let extra: Vec<String> = reading
+        .files
+        .keys()
+        .filter(|n| !reading.seen.contains(**n))
+        .map(|n| (*n).to_owned())
+        .collect();
+    for name in extra {
+        reading.say(&name, None, "this file", "no such file");
+    }
+    let found = std::mem::take(&mut reading.found);
+    drop(reading);
+    if going { Ok(found) } else { Err(stopped()) }
+}
+
+fn read_mixed_panel(
+    ref_project: &Project,
+    boards: &BTreeMap<String, &Project>,
+    resolved: &super::mixed_panel::ResolvedMixedPanel,
+    options: &FabricationOptions,
+    r: &mut Reading<'_, '_>,
+) -> Fallible<()> {
+    let outputs = options.outputs;
+    if outputs.gerber {
+        for (k, layer) in ref_project.stackup.layers().into_iter().enumerate() {
+            let n = k + 1;
+            let (suffix, side) = match layer {
+                crate::model::CopperLayer::Top => (format!("copper-l{n}-top.gbr"), "Top"),
+                crate::model::CopperLayer::Bottom => (format!("copper-l{n}-bottom.gbr"), "Bot"),
+                crate::model::CopperLayer::Inner(i) => (format!("copper-l{n}-inner{i}.gbr"), "Inr"),
+            };
+            let function = format!("Copper,L{n},{side}");
+            let _ = r.gerber(&suffix, &function, "Positive", true);
+        }
+        let stack = &ref_project.stackup;
+        for (word, code, masked, printed) in [
+            ("top", "Top", stack.mask_top, stack.silkscreen_top),
+            ("bottom", "Bot", stack.mask_bottom, stack.silkscreen_bottom),
+        ] {
+            if masked {
+                let _ = r.gerber(
+                    &format!("mask-{word}.gbr"),
+                    &format!("Soldermask,{code}"),
+                    "Negative",
+                    true,
+                );
+            }
+            let _ = r.gerber(
+                &format!("paste-{word}.gbr"),
+                &format!("Paste,{code}"),
+                "Positive",
+                false,
+            );
+            if printed {
+                let _ = r.gerber(
+                    &format!("legend-{word}.gbr"),
+                    &format!("Legend,{code}"),
+                    "Positive",
+                    false,
+                );
+            }
+        }
+        let _ = r.gerber("profile.gbr", "Profile,NP", "Positive", true);
+        if !resolved.vscores.is_empty()
+            && let Some((name, file)) = r.gerber("vscore.gbr", "Other,VScore", "Positive", true)
+        {
+            let draws = file
+                .objects
+                .iter()
+                .filter(|o| matches!(o.kind, gerber::Kind::Draw { .. }))
+                .count();
+            if draws != resolved.vscores.len() {
+                r.say(
+                    &name,
+                    None,
+                    &format!("{draws} V-score lines"),
+                    &format!("{} V-score lines", resolved.vscores.len()),
+                );
+            }
+        }
+        if !resolved.routed_slots.is_empty()
+            && let Some((name, file)) = r.gerber("rout.gbr", "Other,Routing", "Positive", true)
+        {
+            let draws = file
+                .objects
+                .iter()
+                .filter(|o| matches!(o.kind, gerber::Kind::Draw { .. }))
+                .count();
+            if draws != resolved.routed_slots.len() {
+                r.say(
+                    &name,
+                    None,
+                    &format!("{draws} routed slot lines"),
+                    &format!("{} routed slot lines", resolved.routed_slots.len()),
+                );
+            }
+        }
+    }
+    if outputs.drill {
+        drills::check_mixed_panel_drills(r, ref_project, boards, resolved)?;
+    }
+    if outputs.assembly {
+        let rows =
+            super::mixed_panel::mixed_panel_placement_rows(boards, resolved, &options.placement)
+                .map_err(|e| format!("mixed panel rows: {e}"))?;
+        for (side, suffix) in [
+            (crate::model::Layer::Top, "pos-top.csv"),
+            (crate::model::Layer::Bottom, "pos-bottom.csv"),
+        ] {
+            let expected = rows.iter().filter(|row| row.side == side).count();
+            let name = r.name(suffix);
+            if expected == 0 && !r.files.contains_key(name.as_str()) {
+                continue;
+            }
+            if let Some(text) = r.text(&name, expected > 0) {
+                match sparksmith_fabcheck::csv::records(text) {
+                    Ok(table) => {
+                        let actual = table.len().saturating_sub(1);
+                        if actual != expected {
+                            r.say(
+                                &name,
+                                None,
+                                &format!("{actual} placement rows"),
+                                &format!("{expected} placement rows"),
+                            );
+                        }
+                    }
+                    Err(e) => r.unreadable(&name, &e.to_string()),
+                }
+            }
+        }
+        for suffix in ["bom.csv", "bom-parts.csv"] {
+            let name = r.name(suffix);
+            if let Some(text) = r.text(&name, true)
+                && let Err(e) = sparksmith_fabcheck::csv::records(text)
+            {
+                r.unreadable(&name, &e.to_string());
+            }
+        }
+    }
+    if outputs.odb {
+        let name = r.name("odb.tgz");
+        if let Some(bytes) = r.bytes(&name, true) {
+            match sparksmith_fabcheck::odb::parse_tgz(bytes) {
+                Ok(archive) => {
+                    for meta in resolved.boards.values() {
+                        if !archive.steps.contains_key(&meta.step_name) {
+                            r.say(
+                                &name,
+                                None,
+                                "missing board step",
+                                &format!("ODB++ step '{}'", meta.step_name),
+                            );
+                        }
+                    }
+                    match archive.steps.get("panel") {
+                        Some(panel_step) => {
+                            if panel_step.header.step_repeats.len() != resolved.slots.len() {
+                                r.say(
+                                    &name,
+                                    None,
+                                    &format!(
+                                        "{} STEP-REPEAT entries",
+                                        panel_step.header.step_repeats.len()
+                                    ),
+                                    &format!("{} STEP-REPEAT entries", resolved.slots.len()),
+                                );
+                            }
+                        }
+                        None => r.say(&name, None, "missing 'panel' step", "panel step"),
+                    }
+                }
+                Err(e) => r.unreadable(&name, &e.to_string()),
+            }
+        }
+    }
+    // Optional panel spec JSON written alongside staged mixed-panel releases.
+    let spec_name = r.name("panel-spec.json");
+    if let Some(text) = r.text(&spec_name, false) {
+        match serde_json::from_str::<crate::model::panel::PanelSpec>(text) {
+            Ok(spec) => {
+                if let Err(e) = spec.validate() {
+                    r.say(
+                        &spec_name,
+                        None,
+                        &format!("invalid PanelSpec ({e})"),
+                        "a valid PanelSpec",
+                    );
+                }
+            }
+            Err(e) => r.unreadable(&spec_name, &e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn read(set: &Set<'_>, reading: &mut Reading<'_, '_>) -> Fallible<()> {
     let outputs = set.options.outputs;
     if outputs.gerber {

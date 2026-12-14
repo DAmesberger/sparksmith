@@ -67,6 +67,8 @@ pub struct VariantsManifest {
 /// One variant's generated assembly files and optional drawing data.
 #[derive(Clone, Debug)]
 pub struct VariantAssemblyPackage {
+    /// Variant identifier (`None` for the Default build).
+    pub variant_id: Option<Id>,
     pub summary: VariantSummary,
     /// Relative paths inside the archive (`variants/<slug>/...`).
     pub files: Vec<FabFile>,
@@ -274,6 +276,7 @@ pub fn build_variant_packages(
         });
 
         packages.push(VariantAssemblyPackage {
+            variant_id,
             summary,
             files,
             drawing: drawing_data,
@@ -306,4 +309,58 @@ pub fn root_manifest_file(
         bytes,
     };
     Ok((manifest, file))
+}
+
+/// Generate the shared bare-board fabrication files (Gerber X2, Excellon,
+/// `.gbrjob`, order notes, and optional ODB++ / IPC-2581) stamping the
+/// supplied `identity` (computed over the full multi-variant archive).
+pub fn generate_bare_files_with_identity(
+    snapshot: &ProductionSnapshot<'_>,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<Vec<FabFile>> {
+    let project = snapshot.project();
+    super::representable(project)?;
+    let resolved_panel = project
+        .production
+        .panel
+        .as_ref()
+        .map(|spec| ResolvedPanel::resolve(project, spec))
+        .transpose()?;
+    let mut files = Vec::new();
+    if options.outputs.gerber {
+        match resolved_panel.as_ref() {
+            Some(resolved) => {
+                files.extend(super::artwork::layers_panel(
+                    project, resolved, identity, options, stem,
+                )?);
+            }
+            None => files.extend(super::artwork::layers(project, identity, options, stem)?),
+        }
+    }
+    if options.outputs.drill {
+        match resolved_panel.as_ref() {
+            Some(resolved) => {
+                files.extend(super::excellon::files_panel(
+                    project, resolved, identity, options, stem,
+                )?);
+            }
+            None => files.extend(super::excellon::files(project, identity, options, stem)?),
+        }
+    }
+    if options.outputs.gerber {
+        let job = super::job::file(project, identity, options, stem, &files)?;
+        files.push(job);
+    }
+    if options.outputs.drill {
+        files.extend(super::order::file(project, identity, stem));
+    }
+    if options.outputs.odb {
+        files.push(super::odb::archive_file(project, identity, options, stem)?);
+    }
+    if options.outputs.ipc2581 {
+        files.push(super::ipc2581::file(project, identity, options, stem)?);
+    }
+    Ok(files)
 }

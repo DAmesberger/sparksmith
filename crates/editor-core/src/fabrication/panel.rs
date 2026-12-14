@@ -850,15 +850,25 @@ pub fn vscore_gerber(
 /// All drill holes of a panel: every unit board's holes transformed into every
 /// slot, plus panel tooling holes and mouse-bite NPTH perforation holes.
 pub fn panel_holes(project: &Project, resolved: &ResolvedPanel) -> Vec<DrillHole> {
-    let unit = drill::holes(project);
+    panel_span_holes(project, resolved)
+        .into_iter()
+        .map(|item| item.hole)
+        .collect()
+}
+
+/// All drill holes of a panel paired with their physical copper layer span:
+/// every unit board's spanned holes transformed into every slot, plus panel
+/// tooling holes and mouse-bite NPTH perforation holes (`ViaSpan::Through`).
+pub fn panel_span_holes(project: &Project, resolved: &ResolvedPanel) -> Vec<drill::SpanDrillHole> {
+    let unit = drill::span_holes(project);
     let mut out = Vec::with_capacity(
         unit.len() * resolved.slots.len()
             + resolved.tooling_holes.len()
             + resolved.mouse_bite_holes.len(),
     );
     for slot in &resolved.slots {
-        for hole in &unit {
-            let feature = match hole.feature {
+        for item in &unit {
+            let feature = match item.hole.feature {
                 HoleFeature::Round { at, diameter } => HoleFeature::Round {
                     at: slot.transform.apply(at),
                     diameter,
@@ -869,19 +879,30 @@ pub fn panel_holes(project: &Project, resolved: &ResolvedPanel) -> Vec<DrillHole
                     width,
                 },
             };
-            out.push(DrillHole {
-                feature,
-                plated: hole.plated,
-                function: hole.function,
-                fill: hole.fill,
-                net: hole.net,
-                component: hole.component,
-                pad: hole.pad.clone(),
+            out.push(drill::SpanDrillHole {
+                hole: DrillHole {
+                    feature,
+                    plated: item.hole.plated,
+                    function: item.hole.function,
+                    fill: item.hole.fill,
+                    net: item.hole.net,
+                    component: item.hole.component,
+                    pad: item.hole.pad.clone(),
+                },
+                span: item.span,
             });
         }
     }
-    out.extend(resolved.tooling_holes.iter().cloned());
-    out.extend(resolved.mouse_bite_holes.iter().cloned());
+    for hole in resolved
+        .tooling_holes
+        .iter()
+        .chain(&resolved.mouse_bite_holes)
+    {
+        out.push(drill::SpanDrillHole {
+            hole: hole.clone(),
+            span: crate::model::ViaSpan::Through,
+        });
+    }
     out
 }
 

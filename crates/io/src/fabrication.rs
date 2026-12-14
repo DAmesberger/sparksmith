@@ -7,12 +7,19 @@
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sparksmith_core::fabrication::mixed_panel::{
+    self, MixedBoardInput, MixedPanelSuggestRequest, MixedPanelSuggestion,
+};
+use sparksmith_core::fabrication::variants_archive::{self, VariantSummary, VariantsManifest};
 use sparksmith_core::fabrication::{
-    self, FabFile, FabricationOptions, FileGroup, PreflightReport, ProductionSnapshot, readback,
+    self, DrawingData, FabFile, FabricationOptions, FileGroup, Identity, Outputs, PreflightReport,
+    ProductionSnapshot, readback,
 };
 use sparksmith_core::library::Drafts;
 use sparksmith_core::rules::RuleProfile;
 use sparksmith_core::{Project, fabrication::preflight};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -82,6 +89,85 @@ pub struct VariantsExportReport {
     /// Every file in the archive, in order, with its relative path and size.
     pub files: Vec<WrittenFile>,
     pub timings: Vec<Timing>,
+}
+
+/// One distinct board supplied to the revision-bound mixed-panel planner
+/// ([`plan_mixed_panel`]) and atomic staged publisher ([`export_mixed_panel_staged`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MixedPanelBoard<'a> {
+    /// Stable board identifier (e.g. `"mainboard"`, `"B1"`).
+    pub id: &'a str,
+    /// Short designator prefix for unified CPL/BOM (e.g. `"B1"`).
+    pub prefix: &'a str,
+    /// Optional human-readable board title.
+    pub title: Option<&'a str>,
+    /// Optional project path stored in `PanelBoardRef::project_path`.
+    pub project_path: Option<&'a str>,
+    /// Loaded Sparksmith project for this board.
+    pub project: &'a Project,
+    /// Unpublished library drafts evaluated during preflight.
+    pub drafts: &'a Drafts,
+    /// Number of copies of this board on the shared panel.
+    pub count: u32,
+}
+
+impl<'a> MixedPanelBoard<'a> {
+    /// Convert to the core panelizer input descriptor.
+    pub fn as_core_input(&self) -> MixedBoardInput<'a> {
+        MixedBoardInput {
+            id: self.id,
+            prefix: self.prefix,
+            title: self.title,
+            project_path: self.project_path,
+            project: self.project,
+            count: self.count,
+        }
+    }
+}
+
+/// A revision-bound mixed-panel plan tying a [`MixedPanelSuggestion`] to the
+/// exact board contents, copy counts, and [`MixedPanelSuggestRequest`] used to
+/// compute it. Passing a stale plan to [`export_mixed_panel_staged`] is refused.
+#[derive(Clone, Debug)]
+pub struct MixedPanelPlan {
+    /// SHA-256 hex digest binding this plan to its exact board inputs and request.
+    pub input_fingerprint: String,
+    /// Suggest request parameters used to compute this plan.
+    pub request: MixedPanelSuggestRequest,
+    /// Resolved panel suggestion (`spec`, `resolved`, panel bounds, check findings).
+    pub suggestion: MixedPanelSuggestion,
+}
+
+/// Request for atomic staged mixed-panel export ([`export_mixed_panel_staged`]).
+#[derive(Clone, Debug)]
+pub struct MixedPanelExportRequest<'a> {
+    /// Destination folder (new or empty) or `.zip` file when `zip` is `true`.
+    pub output: PathBuf,
+    pub zip: bool,
+    /// File name stem (`[A-Za-z0-9_-]`, 1..=64 chars).
+    pub stem: String,
+    /// Optional fabrication profile checked against every participating board.
+    pub profile: Option<RuleProfile>,
+    /// Fabrication options (outputs, placement convention, creation date).
+    pub options: FabricationOptions,
+    /// Current board inputs to publish; verified against `plan.input_fingerprint`.
+    pub boards: &'a [MixedPanelBoard<'a>],
+    /// Revision-bound plan produced by [`plan_mixed_panel`].
+    pub plan: &'a MixedPanelPlan,
+}
+
+/// Verified outcome of [`export_mixed_panel_staged`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct MixedPanelExportResult {
+    /// Standard export report carrying the aggregated real preflight outcome,
+    /// destination path, written files, and timings.
+    pub report: ExportReport,
+    /// Per-board preflight reports keyed by board ID.
+    pub board_preflights: BTreeMap<String, PreflightReport>,
+    /// Verified input fingerprint matching the exported plan.
+    pub input_fingerprint: String,
+    /// Deterministic content-derived release revision stamped on the files.
+    pub revision: String,
 }
 
 /// Export progress: `step` of `total` named steps.
@@ -226,6 +312,12 @@ pub fn export(
 ///   assembly PDF drawing, and `manifest.json` with fitted/DNP/substituted
 ///   deltas relative to Default (`default` plus every named assembly variant).
 /// - `manifest.json`: root manifest indexing `fab/` and all variants.
+///
+/// Release identity (`Identity::revision`) is computed over EVERY delivered
+/// file across `fab/`, ALL variants, and root `manifest.json` with
+/// self-identifying fields (`guid`, `revision`, `creation_date`) omitted, and
+/// every bare-board file, drawing, and variant package is read back from the
+/// staged archive before publication.
 pub fn export_all_variants_archive(
     project: &Project,
     drafts: &Drafts,
@@ -264,97 +356,39 @@ pub fn export_all_variants_archive(
     }
 
     let stem = fabrication::base_name(snapshot.project(), &request.options)?;
-
-    // 1. Bare-board fabrication set (shared once under `fab/`).
-    step(2, "Making shared bare-board fabrication files")?;
-    let start = Instant::now();
-    let bare_options = FabricationOptions {
-        outputs: fabrication::Outputs {
+    let bare_options_for = |opts: &FabricationOptions| FabricationOptions {
+        outputs: Outputs {
             assembly: false,
             drawings: false,
-            ..request.options.outputs
+            ..opts.outputs
         },
-        ..request.options.clone()
+        ..opts.clone()
     };
-    let bare_set = fabrication::generate(&snapshot, &bare_options, checks)?;
-    timed("bare_board", start);
 
-    // 2. Mandatory read-back verification of the bare-board fabrication files.
-    const READING: &str = "Reading bare-board files back";
-    step(3, READING)?;
-    let start = Instant::now();
-    let bare_pairs: Vec<(String, Vec<u8>)> = bare_set
-        .files
-        .iter()
-        .map(|f| (f.name.clone(), f.bytes.clone()))
-        .collect();
-    let found = readback::check(
-        &readback::Set {
-            snapshot: &snapshot,
-            options: &bare_options,
-            identity: &bare_set.identity,
-            drawing: None,
-        },
-        &bare_pairs,
-        &mut |_| step(3, READING).is_ok(),
-    )?;
-    timed("read back", start);
-    if !found.is_empty() {
-        return Err(Error::Document(readback::refusal(&found)));
+    struct BuiltArchive {
+        all_files: Vec<FabFile>,
+        fab_names: Vec<String>,
+        bare_written: Vec<WrittenFile>,
+        fab_drawing: Option<DrawingData>,
+        packages: Vec<variants_archive::VariantAssemblyPackage>,
+        variant_entries: Vec<VariantExportEntry>,
+        variant_summaries: Vec<VariantSummary>,
     }
 
-    // 3. Assemble `fab/` files (including bare-board fabrication PDF when requested).
-    step(4, "Building per-variant assembly packages")?;
-    let start = Instant::now();
-    let mut all_files: Vec<FabFile> = Vec::new();
-    let mut fab_names: Vec<String> = Vec::new();
-    let mut bare_written: Vec<WrittenFile> = Vec::new();
+    let build_archive = |identity: &Identity, opts: &FabricationOptions| -> Result<BuiltArchive> {
+        let bare_opts = bare_options_for(opts);
+        let bare_files = variants_archive::generate_bare_files_with_identity(
+            &snapshot, identity, &bare_opts, &stem,
+        )?;
 
-    for mut f in bare_set.files {
-        f.name = format!("fab/{}", f.name);
-        fab_names.push(f.name.clone());
-        bare_written.push(WrittenFile {
-            name: f.name.clone(),
-            group: f.group,
-            description: f.description.clone(),
-            bytes: f.bytes.len(),
-        });
-        all_files.push(f);
-    }
-    if request.options.outputs.drawings {
-        let fab_drawing_data = fabrication::drawing::data(&snapshot, &bare_set.identity, checks)?;
-        let pdf_bytes = crate::fab_drawings::fabrication_pdf(&fab_drawing_data)?;
-        let fab_pdf = FabFile {
-            name: format!("fab/{stem}-fabrication.pdf"),
-            group: FileGroup::Drawing,
-            description: "Fabrication drawing (board outline, drills, stackup)".into(),
-            bytes: pdf_bytes,
-        };
-        fab_names.push(fab_pdf.name.clone());
-        bare_written.push(WrittenFile {
-            name: fab_pdf.name.clone(),
-            group: fab_pdf.group,
-            description: fab_pdf.description.clone(),
-            bytes: fab_pdf.bytes.len(),
-        });
-        all_files.push(fab_pdf);
-    }
+        let mut all_files: Vec<FabFile> = Vec::new();
+        let mut fab_names: Vec<String> = Vec::new();
+        let mut bare_written: Vec<WrittenFile> = Vec::new();
 
-    // 4. Per-variant assembly packages under `variants/<slug>/`.
-    let packages = fabrication::variants_archive::build_variant_packages(
-        &snapshot,
-        &bare_set.identity,
-        &request.options,
-        checks,
-        &stem,
-    )?;
-    let mut variant_summaries = Vec::with_capacity(packages.len());
-    let mut variant_entries = Vec::with_capacity(packages.len());
-
-    for pkg in packages {
-        let mut var_written = Vec::new();
-        for f in pkg.files {
-            var_written.push(WrittenFile {
+        for mut f in bare_files {
+            f.name = format!("fab/{}", f.name);
+            fab_names.push(f.name.clone());
+            bare_written.push(WrittenFile {
                 name: f.name.clone(),
                 group: f.group,
                 description: f.description.clone(),
@@ -362,56 +396,375 @@ pub fn export_all_variants_archive(
             });
             all_files.push(f);
         }
-        if let Some(drawing_data) = &pkg.drawing {
-            let pdf_bytes = crate::fab_drawings::assembly_pdf(drawing_data)?;
-            let asm_pdf = FabFile {
-                name: format!("variants/{}/{stem}-assembly.pdf", pkg.summary.slug),
+        let fab_drawing = if opts.outputs.drawings {
+            let fab_drawing_data = fabrication::drawing::data(&snapshot, identity, checks)?;
+            let pdf_bytes = crate::fab_drawings::fabrication_pdf(&fab_drawing_data)?;
+            let fab_pdf = FabFile {
+                name: format!("fab/{stem}-fabrication.pdf"),
                 group: FileGroup::Drawing,
-                description: format!("Assembly drawing ({})", pkg.summary.name),
+                description: "Fabrication drawing (board outline, drills, stackup)".into(),
                 bytes: pdf_bytes,
             };
-            var_written.push(WrittenFile {
-                name: asm_pdf.name.clone(),
-                group: asm_pdf.group,
-                description: asm_pdf.description.clone(),
-                bytes: asm_pdf.bytes.len(),
+            fab_names.push(fab_pdf.name.clone());
+            bare_written.push(WrittenFile {
+                name: fab_pdf.name.clone(),
+                group: fab_pdf.group,
+                description: fab_pdf.description.clone(),
+                bytes: fab_pdf.bytes.len(),
             });
-            all_files.push(asm_pdf);
-        }
-        variant_entries.push(VariantExportEntry {
-            slug: pkg.summary.slug.clone(),
-            name: pkg.summary.name.clone(),
-            is_default: pkg.summary.is_default,
-            fitted_count: pkg.summary.fitted_count,
-            dnp_count: pkg.summary.dnp_count,
-            substituted_count: pkg.summary.substituted_count,
-            delta_count: pkg.summary.deltas.len(),
-            files: var_written,
-        });
-        variant_summaries.push(pkg.summary);
-    }
+            all_files.push(fab_pdf);
+            Some(fab_drawing_data)
+        } else {
+            None
+        };
 
-    let (_, root_manifest) = fabrication::variants_archive::root_manifest_file(
-        &bare_set.identity,
-        fab_names,
-        variant_summaries,
-    )?;
-    all_files.push(root_manifest);
+        let packages =
+            variants_archive::build_variant_packages(&snapshot, identity, opts, checks, &stem)?;
+        let mut variant_summaries = Vec::with_capacity(packages.len());
+        let mut variant_entries = Vec::with_capacity(packages.len());
+
+        for pkg in &packages {
+            let mut var_written = Vec::new();
+            for f in &pkg.files {
+                var_written.push(WrittenFile {
+                    name: f.name.clone(),
+                    group: f.group,
+                    description: f.description.clone(),
+                    bytes: f.bytes.len(),
+                });
+                all_files.push(f.clone());
+            }
+            if let Some(drawing_data) = &pkg.drawing {
+                let pdf_bytes = crate::fab_drawings::assembly_pdf(drawing_data)?;
+                let asm_pdf = FabFile {
+                    name: format!("variants/{}/{stem}-assembly.pdf", pkg.summary.slug),
+                    group: FileGroup::Drawing,
+                    description: format!("Assembly drawing ({})", pkg.summary.name),
+                    bytes: pdf_bytes,
+                };
+                var_written.push(WrittenFile {
+                    name: asm_pdf.name.clone(),
+                    group: asm_pdf.group,
+                    description: asm_pdf.description.clone(),
+                    bytes: asm_pdf.bytes.len(),
+                });
+                all_files.push(asm_pdf);
+            }
+            variant_entries.push(VariantExportEntry {
+                slug: pkg.summary.slug.clone(),
+                name: pkg.summary.name.clone(),
+                is_default: pkg.summary.is_default,
+                fitted_count: pkg.summary.fitted_count,
+                dnp_count: pkg.summary.dnp_count,
+                substituted_count: pkg.summary.substituted_count,
+                delta_count: pkg.summary.deltas.len(),
+                files: var_written,
+            });
+            variant_summaries.push(pkg.summary.clone());
+        }
+
+        let (_, root_manifest) = variants_archive::root_manifest_file(
+            identity,
+            fab_names.clone(),
+            variant_summaries.clone(),
+        )?;
+        all_files.push(root_manifest);
+
+        Ok(BuiltArchive {
+            all_files,
+            fab_names,
+            bare_written,
+            fab_drawing,
+            packages,
+            variant_entries,
+            variant_summaries,
+        })
+    };
+
+    // Pass 1: Build every delivered file without self-identifying fields
+    // (`guid`, `revision`, `creation_date`) to compute the archive-wide
+    // release digest over `fab/`, ALL variants, and root `manifest.json`.
+    step(2, "Computing multi-variant release identity")?;
+    let start = Instant::now();
+    let unnamed = Identity {
+        name: snapshot.project().name.clone(),
+        ..Identity::default()
+    };
+    let undated = FabricationOptions {
+        creation_date: None,
+        ..request.options.clone()
+    };
+    let undated_archive = build_archive(&unnamed, &undated)?;
+    let digest = fabrication::release_digest(&undated_archive.all_files);
+    let identity = Identity {
+        name: snapshot.project().name.clone(),
+        guid: snapshot
+            .project()
+            .production
+            .effective_board_id()
+            .map(str::to_owned)
+            .unwrap_or_else(|| sparksmith_core::model::production::guid_of(&digest)),
+        revision: digest.iter().take(8).map(|b| format!("{b:02x}")).collect(),
+    };
+    timed("identity", start);
+
+    // Pass 2: Build the final delivered archive stamping the full-archive identity.
+    step(3, "Building bare-board and per-variant packages")?;
+    let start = Instant::now();
+    #[cfg_attr(not(any(test, feature = "seeded-faults")), allow(unused_mut))]
+    let mut built = build_archive(&identity, &request.options)?;
+    #[cfg(any(test, feature = "seeded-faults"))]
+    seeded::apply(&request.output, &mut built.all_files);
     timed("variants", start);
 
-    // 5. Stage and atomically release as folder or single ZIP.
+    // Stage and read back EVERY delivered file (bare board, fabrication PDF,
+    // every variant's assembly CSVs + manifest + assembly PDF, and root manifest)
+    // before atomic publication.
+    const READING: &str = "Reading bare-board and variant packages back";
+    step(4, READING)?;
+    let start = Instant::now();
+    let staged = Staged::of(&request.output, request.zip, &built.all_files)?;
+    let staged_files = staged.files()?;
+    timed("stage", start);
+
+    let start = Instant::now();
+    let mut found: Vec<readback::Mismatch> = Vec::new();
+    let fab_pdf_rel = format!("{stem}-fabrication.pdf");
+    let asm_pdf_rel = format!("{stem}-assembly.pdf");
+    let mut fab_pairs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut fab_pdf_pair: Option<(String, Vec<u8>)> = None;
+    let mut variant_buckets: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let mut root_manifest_bytes: Option<Vec<u8>> = None;
+
+    for (rel, bytes) in staged_files {
+        if rel == "manifest.json" {
+            root_manifest_bytes = Some(bytes);
+        } else if let Some(fab_rel) = rel.strip_prefix("fab/") {
+            if fab_rel == fab_pdf_rel {
+                fab_pdf_pair = Some((fab_rel.to_owned(), bytes));
+            } else {
+                fab_pairs.push((fab_rel.to_owned(), bytes));
+            }
+        } else if let Some(rest) = rel.strip_prefix("variants/")
+            && let Some((slug, var_rel)) = rest.split_once('/')
+        {
+            variant_buckets
+                .entry(slug.to_owned())
+                .or_default()
+                .push((var_rel.to_owned(), bytes));
+        } else {
+            found.push(readback::Mismatch {
+                file: rel,
+                at: None,
+                written: "an unexpected archive entry".into(),
+                design: "only fab/, variants/<slug>/, or manifest.json".into(),
+            });
+        }
+    }
+
+    // 1. Bare-board readback
+    let bare_opts = bare_options_for(&request.options);
+    found.extend(readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &bare_opts,
+            identity: &identity,
+            drawing: None,
+        },
+        &fab_pairs,
+        &mut |_| step(4, READING).is_ok(),
+    )?);
+
+    // 2. Bare-board fabrication PDF readback
+    if let Some(fab_drawing) = &built.fab_drawing {
+        let pdf_files: Vec<(String, Vec<u8>)> = fab_pdf_pair.into_iter().collect();
+        found.extend(readback::check_fabrication_drawing(
+            &readback::Set {
+                snapshot: &snapshot,
+                options: &request.options,
+                identity: &identity,
+                drawing: Some(fab_drawing),
+            },
+            &pdf_files,
+        )?);
+    } else if fab_pdf_pair.is_some() {
+        found.push(readback::Mismatch {
+            file: format!("fab/{fab_pdf_rel}"),
+            at: None,
+            written: "a fabrication drawing".into(),
+            design: "drawings disabled".into(),
+        });
+    }
+
+    // 3. Per-variant assembly CSV, manifest, and assembly PDF readback
+    let var_asm_opts = FabricationOptions {
+        outputs: Outputs {
+            gerber: false,
+            drill: false,
+            assembly: true,
+            drawings: false,
+            odb: false,
+            ipc2581: false,
+        },
+        ..request.options.clone()
+    };
+    for pkg in &built.packages {
+        let slug = &pkg.summary.slug;
+        let Some(bucket) = variant_buckets.remove(slug) else {
+            found.push(readback::Mismatch {
+                file: format!("variants/{slug}/"),
+                at: None,
+                written: "missing variant folder".into(),
+                design: format!("variant '{}'", pkg.summary.name),
+            });
+            continue;
+        };
+        let mut asm_pairs = Vec::new();
+        let mut asm_pdf_pair: Option<(String, Vec<u8>)> = None;
+        let mut var_manifest_bytes: Option<Vec<u8>> = None;
+        for (var_rel, bytes) in bucket {
+            if var_rel == "manifest.json" {
+                var_manifest_bytes = Some(bytes);
+            } else if var_rel == asm_pdf_rel {
+                asm_pdf_pair = Some((var_rel, bytes));
+            } else {
+                asm_pairs.push((var_rel, bytes));
+            }
+        }
+        match var_manifest_bytes {
+            Some(bytes) => match serde_json::from_slice::<VariantSummary>(&bytes) {
+                Ok(parsed) if parsed == pkg.summary => {}
+                Ok(_) => found.push(readback::Mismatch {
+                    file: format!("variants/{slug}/manifest.json"),
+                    at: None,
+                    written: "a manifest that differs from the variant summary".into(),
+                    design: format!("the summary of variant '{}'", pkg.summary.name),
+                }),
+                Err(e) => found.push(readback::Mismatch {
+                    file: format!("variants/{slug}/manifest.json"),
+                    at: None,
+                    written: format!("unreadable JSON ({e})"),
+                    design: "a valid VariantSummary".into(),
+                }),
+            },
+            None => found.push(readback::Mismatch {
+                file: format!("variants/{slug}/manifest.json"),
+                at: None,
+                written: "no manifest.json".into(),
+                design: "the variant manifest".into(),
+            }),
+        }
+
+        let var_proj = variants_archive::with_active_variant(snapshot.project(), pkg.variant_id);
+        let var_snap = ProductionSnapshot::resolve(&var_proj, None)?;
+        let var_found = readback::check(
+            &readback::Set {
+                snapshot: &var_snap,
+                options: &var_asm_opts,
+                identity: &identity,
+                drawing: None,
+            },
+            &asm_pairs,
+            &mut |_| step(4, READING).is_ok(),
+        )?;
+        for mut m in var_found {
+            m.file = format!("variants/{slug}/{}", m.file);
+            found.push(m);
+        }
+        if let Some(var_drawing) = &pkg.drawing {
+            let pdf_files: Vec<(String, Vec<u8>)> = asm_pdf_pair.into_iter().collect();
+            let pdf_found = readback::check_assembly_drawing(
+                &readback::Set {
+                    snapshot: &var_snap,
+                    options: &request.options,
+                    identity: &identity,
+                    drawing: Some(var_drawing),
+                },
+                &pdf_files,
+            )?;
+            for mut m in pdf_found {
+                m.file = format!("variants/{slug}/{}", m.file);
+                found.push(m);
+            }
+        } else if asm_pdf_pair.is_some() {
+            found.push(readback::Mismatch {
+                file: format!("variants/{slug}/{asm_pdf_rel}"),
+                at: None,
+                written: "an assembly drawing".into(),
+                design: "drawings disabled".into(),
+            });
+        }
+    }
+    for extra_slug in variant_buckets.keys() {
+        found.push(readback::Mismatch {
+            file: format!("variants/{extra_slug}/"),
+            at: None,
+            written: "an unexpected variant folder".into(),
+            design: "no such variant".into(),
+        });
+    }
+
+    // 4. Root manifest.json readback
+    match root_manifest_bytes {
+        Some(bytes) => match serde_json::from_slice::<VariantsManifest>(&bytes) {
+            Ok(parsed) => {
+                if parsed.project != identity.name
+                    || parsed.guid != identity.guid
+                    || parsed.revision != identity.revision
+                    || parsed.fab_files != built.fab_names
+                    || parsed.variants != built.variant_summaries
+                {
+                    found.push(readback::Mismatch {
+                        file: "manifest.json".into(),
+                        at: None,
+                        written: format!(
+                            "manifest rev '{}' ({} fab, {} variants)",
+                            parsed.revision,
+                            parsed.fab_files.len(),
+                            parsed.variants.len()
+                        ),
+                        design: format!(
+                            "manifest rev '{}' ({} fab, {} variants)",
+                            identity.revision,
+                            built.fab_names.len(),
+                            built.variant_summaries.len()
+                        ),
+                    });
+                }
+            }
+            Err(e) => found.push(readback::Mismatch {
+                file: "manifest.json".into(),
+                at: None,
+                written: format!("unreadable JSON ({e})"),
+                design: "a valid VariantsManifest".into(),
+            }),
+        },
+        None => found.push(readback::Mismatch {
+            file: "manifest.json".into(),
+            at: None,
+            written: "no root manifest.json".into(),
+            design: "root manifest.json".into(),
+        }),
+    }
+
+    timed("read back", start);
+    if !found.is_empty() {
+        return Err(Error::Document(readback::refusal(&found)));
+    }
+
+    // 5. Atomically release staged archive as folder or single ZIP.
     step(STEPS, "Saving")?;
     let start = Instant::now();
-    let staged = Staged::of(&request.output, request.zip, &all_files)?;
     staged.release(&request.output)?;
     timed("write", start);
 
     Ok(VariantsExportReport {
         preflight: report,
         output: request.output.display().to_string(),
-        bare_board_files: bare_written,
-        variants: variant_entries,
-        files: all_files
+        bare_board_files: built.bare_written,
+        variants: built.variant_entries,
+        files: built
+            .all_files
             .iter()
             .map(|f| WrittenFile {
                 name: f.name.clone(),
@@ -421,6 +774,261 @@ pub fn export_all_variants_archive(
             })
             .collect(),
         timings,
+    })
+}
+
+/// Compute a deterministic SHA-256 hex fingerprint over the complete set of
+/// mixed-panel inputs (every board's ID, prefix, copy count, and serialized
+/// project contents, plus the [`MixedPanelSuggestRequest`]).
+///
+/// Any edit to a participating board, copy count, rail width, panel size limit,
+/// or depanelization preference changes this fingerprint so stale plans are
+/// refused at publish time.
+pub fn mixed_panel_input_fingerprint(
+    boards: &[MixedPanelBoard<'_>],
+    request: &MixedPanelSuggestRequest,
+) -> Result<String> {
+    if boards.is_empty() {
+        return Err(Error::Document(sparksmith_core::Error::Invalid(
+            "fabrication.mixed_panel: at least one board is required".into(),
+        )));
+    }
+    let mut by_id: BTreeMap<&str, &MixedPanelBoard<'_>> = BTreeMap::new();
+    for b in boards {
+        if by_id.insert(b.id, b).is_some() {
+            return Err(Error::Document(sparksmith_core::Error::Invalid(format!(
+                "fabrication.mixed_panel: duplicate board id '{}'",
+                b.id
+            ))));
+        }
+    }
+    let req_bytes = serde_json::to_vec(request)
+        .map_err(|e| Error::Invalid(format!("fabrication.mixed_panel: serialize request: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"sparksmith mixed-panel input 1\0");
+    hasher.update((req_bytes.len() as u64).to_le_bytes());
+    hasher.update(&req_bytes);
+    for (id, board) in by_id {
+        let proj_bytes = serde_json::to_vec(board.project).map_err(|e| {
+            Error::Invalid(format!(
+                "fabrication.mixed_panel: serialize board '{id}': {e}"
+            ))
+        })?;
+        hasher.update((id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update((board.prefix.len() as u64).to_le_bytes());
+        hasher.update(board.prefix.as_bytes());
+        hasher.update(board.count.to_le_bytes());
+        hasher.update((proj_bytes.len() as u64).to_le_bytes());
+        hasher.update(&proj_bytes);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Compute a revision-bound [`MixedPanelPlan`] for `boards` and `request`.
+pub fn plan_mixed_panel(
+    boards: &[MixedPanelBoard<'_>],
+    request: &MixedPanelSuggestRequest,
+) -> Result<MixedPanelPlan> {
+    let input_fingerprint = mixed_panel_input_fingerprint(boards, request)?;
+    let core_inputs: Vec<MixedBoardInput<'_>> =
+        boards.iter().map(MixedPanelBoard::as_core_input).collect();
+    let suggestion = mixed_panel::suggest_mixed(&core_inputs, request)?;
+    Ok(MixedPanelPlan {
+        input_fingerprint,
+        request: request.clone(),
+        suggestion,
+    })
+}
+
+/// Single atomic staged mixed-panel publisher shared by desktop, assembly UI,
+/// and CLI:
+///
+/// 1. Validates the destination path (`check_output`: never overwrites an
+///    existing non-empty folder or existing ZIP).
+/// 2. Verifies `request.plan` matches the current board inputs and counts via
+///    [`mixed_panel_input_fingerprint`] (refusing stale plans!).
+/// 3. Resolves each participating board against `request.profile` and runs the
+///    real [`preflight::check`], refusing export when any board has unwaived
+///    blocking errors (never returning a dummy default preflight report).
+/// 4. Generates all mixed-panel outputs (Gerbers, per-span Excellon drills,
+///    unified CPL/BOM, optional multi-step ODB++, and `{stem}-panel-spec.json`)
+///    with a deterministic content-derived release identity.
+/// 5. Stages ALL files into a hidden temp folder beside the destination (or
+///    in-memory ZIP), runs full [`readback::check_mixed_panel`] BEFORE commit,
+///    and atomically moves the staged release into place — so any mid-export
+///    error leaves any existing destination completely untouched.
+pub fn export_mixed_panel_staged(
+    request: &MixedPanelExportRequest<'_>,
+    checks: &sparksmith_core::layout::CheckSettings,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+) -> Result<MixedPanelExportResult> {
+    let mut timings = Vec::new();
+    let mut timed = |step: &str, start: Instant| {
+        timings.push(Timing {
+            step: step.into(),
+            ms: start.elapsed().as_secs_f64() * 1000.0,
+        });
+    };
+    let mut step = |step: usize, label: &'static str| -> Result<()> {
+        let total = STEPS;
+        match progress(Progress { step, total, label }) {
+            ControlFlow::Continue(()) if !sparksmith_generators::cancel::requested() => Ok(()),
+            _ => Err(Error::Document(readback::stopped())),
+        }
+    };
+
+    check_output(&request.output, request.zip)?;
+    let valid_stem = !request.stem.is_empty()
+        && request.stem.len() <= 64
+        && request
+            .stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_stem {
+        return Err(Error::Document(sparksmith_core::Error::Invalid(
+            "fabrication.base_name: use letters, digits, - and _ (at most 64)".into(),
+        )));
+    }
+
+    // 1. Validate plan freshness against exact current board inputs and counts.
+    let actual_fingerprint = mixed_panel_input_fingerprint(request.boards, &request.plan.request)?;
+    if actual_fingerprint != request.plan.input_fingerprint {
+        return Err(Error::Document(sparksmith_core::Error::Conflict(
+            "fabrication.mixed_panel_stale: the mixed-panel plan does not match the current boards, counts, or panel limits; recalculate the plan before export".into(),
+        )));
+    }
+    let resolved = &request.plan.suggestion.resolved;
+    if resolved.boards.len() != request.boards.len() {
+        return Err(Error::Document(sparksmith_core::Error::Conflict(
+            "fabrication.mixed_panel_stale: the mixed-panel plan board list does not match the current boards".into(),
+        )));
+    }
+    for board in request.boards {
+        let Some(meta) = resolved.boards.get(board.id) else {
+            return Err(Error::Document(sparksmith_core::Error::Conflict(format!(
+                "fabrication.mixed_panel_stale: board '{}' is missing from the mixed-panel plan",
+                board.id
+            ))));
+        };
+        if meta.copy_count != board.count as usize {
+            return Err(Error::Document(sparksmith_core::Error::Conflict(format!(
+                "fabrication.mixed_panel_stale: board '{}' count changed ({} vs planned {}); recalculate the plan before export",
+                board.id, board.count, meta.copy_count
+            ))));
+        }
+    }
+
+    // 2. Run real preflight checks on every participating board.
+    step(1, "Checking participating boards")?;
+    let start = Instant::now();
+    let mut resolved_projects: Vec<(String, Project)> = Vec::with_capacity(request.boards.len());
+    let mut board_preflights: BTreeMap<String, PreflightReport> = BTreeMap::new();
+    let mut combined = PreflightReport::default();
+
+    for board in request.boards {
+        let snapshot = ProductionSnapshot::resolve(board.project, request.profile.as_ref())?;
+        let board_report = preflight::check(&snapshot, board.drafts, checks)?;
+        combined.errors += board_report.errors;
+        combined.warnings += board_report.warnings;
+        combined.waived += board_report.waived;
+        combined.blocking += board_report.blocking;
+        for mut item in board_report.items.clone() {
+            item.key = format!("{}:{}", board.id, item.key);
+            item.title = format!("[{}] {}", board.id, item.title);
+            combined.items.push(item);
+        }
+        if combined.profile.is_empty() && !board_report.profile.is_empty() {
+            combined.profile = board_report.profile.clone();
+        }
+        board_preflights.insert(board.id.to_owned(), board_report);
+        resolved_projects.push((board.id.to_owned(), snapshot.project().clone()));
+    }
+    timed("preflight", start);
+
+    if !combined.ready() {
+        return Err(Error::Document(sparksmith_core::Error::Conflict(format!(
+            "fabrication.blocked: {} unwaived error{} across the mixed-panel boards; fix or waive {} before export",
+            combined.blocking,
+            if combined.blocking == 1 { "" } else { "s" },
+            if combined.blocking == 1 { "it" } else { "them" },
+        ))));
+    }
+
+    // 3. Generate mixed-panel files with deterministic release identity.
+    step(2, "Making mixed-panel Gerber, drill, and assembly files")?;
+    let start = Instant::now();
+    let project_refs: BTreeMap<String, &Project> = resolved_projects
+        .iter()
+        .map(|(id, p)| (id.clone(), p))
+        .collect();
+    let gen_options = FabricationOptions {
+        base_name: Some(request.stem.clone()),
+        ..request.options.clone()
+    };
+    #[cfg_attr(not(any(test, feature = "seeded-faults")), allow(unused_mut))]
+    let (identity, mut files) = mixed_panel::generate_mixed_panel_set(
+        &project_refs,
+        resolved,
+        &request.plan.suggestion.spec,
+        &gen_options,
+        &request.stem,
+    )?;
+    #[cfg(any(test, feature = "seeded-faults"))]
+    seeded::apply(&request.output, &mut files);
+    timed("generate", start);
+
+    // 4. Stage ALL files into temp dir beside destination (or ZIP in memory)
+    // and run full readback verification BEFORE commit.
+    const READING: &str = "Reading mixed-panel files back";
+    step(3, "Staging mixed-panel files")?;
+    let start = Instant::now();
+    let staged = Staged::of(&request.output, request.zip, &files)?;
+    let written = staged.files()?;
+    timed("stage", start);
+
+    step(4, READING)?;
+    let start = Instant::now();
+    let found = readback::check_mixed_panel(
+        &project_refs,
+        resolved,
+        &gen_options,
+        &identity,
+        &request.stem,
+        &written,
+        &mut |_| step(4, READING).is_ok(),
+    )?;
+    timed("read back", start);
+    if !found.is_empty() {
+        return Err(Error::Document(readback::refusal(&found)));
+    }
+
+    // 5. Atomically publish into the destination.
+    step(STEPS, "Saving mixed-panel release")?;
+    let start = Instant::now();
+    staged.release(&request.output)?;
+    timed("write", start);
+
+    let report = ExportReport {
+        preflight: combined,
+        output: request.output.display().to_string(),
+        files: files
+            .iter()
+            .map(|f| WrittenFile {
+                name: f.name.clone(),
+                group: f.group,
+                description: f.description.clone(),
+                bytes: f.bytes.len(),
+            })
+            .collect(),
+        timings,
+    };
+    Ok(MixedPanelExportResult {
+        report,
+        board_preflights,
+        input_fingerprint: actual_fingerprint,
+        revision: identity.revision,
     })
 }
 
@@ -496,16 +1104,13 @@ impl Staged {
         stage_folder(output, files)
     }
 
-    /// Every file as it would be released, read from where it is staged.
+    /// Every file as it would be released, read from where it is staged
+    /// (walking nested subdirectories for multi-variant archives).
     fn files(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         match self {
             Self::Folder { folder, .. } => {
-                for entry in std::fs::read_dir(folder.path())? {
-                    let entry = entry?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    out.push((name, std::fs::read(entry.path())?));
-                }
+                collect_staged_dir(folder.path(), String::new(), &mut out)?;
                 out.sort();
             }
             Self::Zip(bytes) => {
@@ -550,6 +1155,26 @@ impl Staged {
             }
         }
     }
+}
+
+/// Recursively collect every staged file under `dir` with `/`-separated relative paths.
+fn collect_staged_dir(dir: &Path, prefix: String, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_staged_dir(&path, rel, out)?;
+        } else {
+            out.push((rel, std::fs::read(&path)?));
+        }
+    }
+    Ok(())
 }
 
 /// The folder `path` is in.
@@ -1538,6 +2163,414 @@ mod tests {
         std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o750))?;
         stage_folder(&chosen, &[])?.release(&chosen)?;
         assert_eq!(mode(&chosen)?, 0o750);
+        Ok(())
+    }
+
+    /// M2 regression: `export_mixed_panel_staged` refuses stale plans (count or
+    /// board edit), enforces real per-board preflight checks, and publishes a
+    /// verified staged folder and ZIP with real preflight reports.
+    #[test]
+    fn mixed_panel_staged_publishes_verified_release_and_rejects_stale_plan() -> Result<()> {
+        let board_a = sparksmith_core::Engine::showcase()?.project().clone();
+        let mut board_b = sparksmith_core::Engine::showcase()?.project().clone();
+        board_b.name = "Companion".into();
+        let drafts = Drafts::default();
+
+        let boards = [
+            MixedPanelBoard {
+                id: "main",
+                prefix: "B1",
+                title: Some("Main"),
+                project_path: None,
+                project: &board_a,
+                drafts: &drafts,
+                count: 1,
+            },
+            MixedPanelBoard {
+                id: "comp",
+                prefix: "B2",
+                title: Some("Companion"),
+                project_path: None,
+                project: &board_b,
+                drafts: &drafts,
+                count: 1,
+            },
+        ];
+        let suggest_req = MixedPanelSuggestRequest::default();
+        let plan = plan_mixed_panel(&boards, &suggest_req)?;
+
+        // 1. Changing a count after preview must refuse export as stale with nothing written.
+        let stale_dir = tempfile::tempdir()?;
+        let stale_boards = [
+            MixedPanelBoard {
+                count: 2,
+                ..boards[0]
+            },
+            boards[1],
+        ];
+        let stale_req = MixedPanelExportRequest {
+            output: stale_dir.path().join("panel"),
+            zip: false,
+            stem: "combo".into(),
+            profile: None,
+            options: FabricationOptions::default(),
+            boards: &stale_boards,
+            plan: &plan,
+        };
+        let err = export_mixed_panel_staged(&stale_req, &Default::default(), &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .err()
+        .ok_or_else(|| Error::Invalid("expected stale count refusal".into()))?;
+        assert!(
+            err.to_string().contains("does not match"),
+            "unexpected stale error: {err}"
+        );
+        assert_nothing(stale_dir.path(), "stale count")?;
+
+        // 2. Editing a board after preview must refuse export as stale with nothing written.
+        let mut edited_b = board_b.clone();
+        edited_b.name = "Companion Edited".into();
+        let edited_boards = [
+            boards[0],
+            MixedPanelBoard {
+                project: &edited_b,
+                ..boards[1]
+            },
+        ];
+        let edited_req = MixedPanelExportRequest {
+            output: stale_dir.path().join("panel-edited"),
+            zip: false,
+            stem: "combo".into(),
+            profile: None,
+            options: FabricationOptions::default(),
+            boards: &edited_boards,
+            plan: &plan,
+        };
+        assert!(
+            export_mixed_panel_staged(&edited_req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            },)
+            .is_err()
+        );
+        assert_nothing(stale_dir.path(), "edited board")?;
+
+        // 3. A blocking preflight error on a participating board must block export
+        //    (proving real preflight runs rather than returning a default dummy report).
+        let mut bad_b = board_b.clone();
+        let net = bad_b.tracks[0].net;
+        let id = bad_b.next_id;
+        bad_b.next_id += 1;
+        bad_b.tracks.push(sparksmith_core::model::Track {
+            id,
+            net,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([-15.0, -5.0])?,
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([-5.0, -5.0])?,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?,
+            layer: sparksmith_core::model::CopperLayer::Top,
+            arc: None,
+            locked: false,
+            teardrop: Default::default(),
+        });
+        let bad_boards = [
+            boards[0],
+            MixedPanelBoard {
+                project: &bad_b,
+                ..boards[1]
+            },
+        ];
+        let bad_plan = plan_mixed_panel(&bad_boards, &suggest_req)?;
+        let bad_req = MixedPanelExportRequest {
+            output: stale_dir.path().join("panel-blocked"),
+            zip: false,
+            stem: "combo".into(),
+            profile: None,
+            options: FabricationOptions::default(),
+            boards: &bad_boards,
+            plan: &bad_plan,
+        };
+        let blocked = export_mixed_panel_staged(&bad_req, &Default::default(), &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .err()
+        .ok_or_else(|| Error::Invalid("expected preflight block".into()))?;
+        assert!(
+            blocked.to_string().contains("unwaived error"),
+            "unexpected preflight error: {blocked}"
+        );
+        assert_nothing(stale_dir.path(), "preflight blocked")?;
+
+        // 4. Clean staged publish succeeds as folder and ZIP with real preflight reports.
+        let ok_dir = tempfile::tempdir()?;
+        for (name, zip) in [("panel-out", false), ("panel-out.zip", true)] {
+            let output = ok_dir.path().join(name);
+            let req = MixedPanelExportRequest {
+                output: output.clone(),
+                zip,
+                stem: "combo".into(),
+                profile: None,
+                options: FabricationOptions {
+                    outputs: Outputs {
+                        odb: true,
+                        ..Outputs::default()
+                    },
+                    ..FabricationOptions::default()
+                },
+                boards: &boards,
+                plan: &plan,
+            };
+            let result = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })?;
+            assert!(output.exists());
+            assert_eq!(result.input_fingerprint, plan.input_fingerprint);
+            assert_eq!(result.revision.len(), 16);
+            assert_eq!(result.board_preflights.len(), 2);
+            assert!(result.report.preflight.ready());
+            assert!(!result.report.preflight.profile.is_empty());
+            assert!(
+                result
+                    .report
+                    .files
+                    .iter()
+                    .any(|f| f.name == "combo-panel-spec.json")
+            );
+            assert!(
+                result
+                    .report
+                    .files
+                    .iter()
+                    .any(|f| f.name == "combo-odb.tgz")
+            );
+        }
+        Ok(())
+    }
+
+    /// M2 regression: an existing non-empty destination directory or a mid-export
+    /// write/readback failure leaves the existing destination 100% untouched.
+    #[test]
+    fn mixed_panel_staged_failure_keeps_existing_destination_intact() -> Result<()> {
+        let board = sparksmith_core::Engine::showcase()?.project().clone();
+        let drafts = Drafts::default();
+        let boards = [MixedPanelBoard {
+            id: "main",
+            prefix: "B1",
+            title: Some("Main"),
+            project_path: None,
+            project: &board,
+            drafts: &drafts,
+            count: 2,
+        }];
+        let plan = plan_mixed_panel(&boards, &MixedPanelSuggestRequest::default())?;
+
+        // 1. Existing non-empty destination directory stays 100% intact.
+        let dir = tempfile::tempdir()?;
+        let existing = dir.path().join("existing-panel");
+        std::fs::create_dir(&existing)?;
+        std::fs::write(existing.join("old-art.gbr"), b"OLD ARTWORK")?;
+        std::fs::write(existing.join("old-panel-spec.json"), b"{\"old\":true}")?;
+
+        let req_existing = MixedPanelExportRequest {
+            output: existing.clone(),
+            zip: false,
+            stem: "combo".into(),
+            profile: None,
+            options: FabricationOptions::default(),
+            boards: &boards,
+            plan: &plan,
+        };
+        assert!(
+            export_mixed_panel_staged(&req_existing, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            },)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(existing.join("old-art.gbr"))?, b"OLD ARTWORK");
+        assert_eq!(
+            std::fs::read(existing.join("old-panel-spec.json"))?,
+            b"{\"old\":true}"
+        );
+        // No leaked hidden staging directories beside `existing`.
+        let entries: Vec<_> =
+            std::fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(entries.len(), 1);
+
+        // 2. Simulated mid-export failure via seeded readback fault writes nothing.
+        let fault_dir = tempfile::tempdir()?;
+        let fault_out = fault_dir.path().join("faulted-panel");
+        seeded::seed(
+            &fault_out,
+            seeded::edit("combo-panel-spec.json", |_| "{not valid json".into()),
+        );
+        let req_fault = MixedPanelExportRequest {
+            output: fault_out,
+            zip: false,
+            stem: "combo".into(),
+            profile: None,
+            options: FabricationOptions::default(),
+            boards: &boards,
+            plan: &plan,
+        };
+        let err = export_mixed_panel_staged(&req_fault, &Default::default(), &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .err()
+        .ok_or_else(|| Error::Invalid("expected seeded readback failure".into()))?;
+        assert!(
+            err.to_string().contains("do not match the design"),
+            "unexpected fault error: {err}"
+        );
+        assert_nothing(fault_dir.path(), "seeded mixed-panel fault")?;
+
+        // 3. Invalid write-protected parent directory refuses cleanly without partial output.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tempfile::tempdir()?;
+            let locked = ro_dir.path().join("readonly");
+            std::fs::create_dir(&locked)?;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))?;
+            let req_ro = MixedPanelExportRequest {
+                output: locked.join("panel"),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: FabricationOptions::default(),
+                boards: &boards,
+                plan: &plan,
+            };
+            let res = export_mixed_panel_staged(&req_ro, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            });
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+            assert!(res.is_err());
+            assert_nothing(&locked, "readonly parent")?;
+        }
+        Ok(())
+    }
+
+    /// M4 regression: the all-variants archive release ID covers EVERY delivered
+    /// file across ALL variants — changing only an inactive variant's population
+    /// changes the release ID, repeating the exact export reproduces it, and
+    /// corrupting an inactive variant's file is rejected by readback.
+    #[test]
+    fn all_variants_release_id_tracks_inactive_variants_and_verifies_every_package() -> Result<()> {
+        use sparksmith_core::instances::variants::VariantCommand;
+        use sparksmith_core::model::Population;
+        use sparksmith_core::{Engine, Operation, Outcome};
+
+        let mut engine = Engine::showcase()?;
+        let inst_id = engine
+            .project()
+            .instances
+            .iter()
+            .find(|i| sparksmith_core::instances::on_bom(&engine.project().library, i))
+            .ok_or_else(|| Error::Invalid("showcase must have a BOM instance".into()))?
+            .id;
+        let lite_id = match engine.apply(
+            engine.revision(),
+            Operation::Variant(VariantCommand::Add {
+                name: "Lite".into(),
+                copy_of: None,
+            }),
+        )? {
+            Outcome::VariantAdded { variant } => variant,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "unexpected variant outcome: {other:?}"
+                )));
+            }
+        };
+        // Keep Default active (None); "Lite" is inactive.
+        assert_eq!(engine.project().variants.active, None);
+
+        let dir = tempfile::tempdir()?;
+        let export_rev = |project: &Project, name: &str| -> Result<String> {
+            let out = dir.path().join(name);
+            let req = ExportRequest {
+                output: out.clone(),
+                zip: false,
+                profile: None,
+                options: FabricationOptions {
+                    base_name: Some("vtest".into()),
+                    ..Default::default()
+                },
+            };
+            export_all_variants_archive(
+                project,
+                &Default::default(),
+                &req,
+                &Default::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )?;
+            let manifest: VariantsManifest =
+                serde_json::from_slice(&std::fs::read(out.join("manifest.json"))?)?;
+            // The shared .gbrjob under fab/ must carry the exact same archive revision.
+            let gbrjob: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(out.join("fab/vtest.gbrjob"))?)?;
+            assert_eq!(
+                gbrjob["GeneralSpecs"]["ProjectId"]["Revision"].as_str(),
+                Some(manifest.revision.as_str())
+            );
+            Ok(manifest.revision)
+        };
+
+        let rev_1 = export_rev(engine.project(), "run1")?;
+        let rev_2 = export_rev(engine.project(), "run2")?;
+        assert_eq!(
+            rev_1, rev_2,
+            "repeating exact export must reproduce release ID"
+        );
+
+        // Mutate ONLY the inactive "Lite" variant (Default remains active & unchanged).
+        engine.apply(
+            engine.revision(),
+            Operation::Variant(VariantCommand::SetPopulation {
+                instances: vec![inst_id],
+                variant: Some(lite_id),
+                population: Some(Population::NotPopulated),
+            }),
+        )?;
+        assert_eq!(engine.project().variants.active, None);
+
+        let rev_3 = export_rev(engine.project(), "run3")?;
+        assert_ne!(
+            rev_3, rev_1,
+            "changing only an inactive variant's population MUST change the archive release ID"
+        );
+
+        // Corrupting a file inside the inactive variant package must be rejected by readback!
+        let fault_dir = tempfile::tempdir()?;
+        let fault_out = fault_dir.path().join("faulted-variants");
+        seeded::seed(
+            &fault_out,
+            seeded::edit("variants/lite/vtest-bom.csv", |t| {
+                seeded::first(t, |l| !l.starts_with("Line,"), |_| None)
+            }),
+        );
+        let fault_req = ExportRequest {
+            output: fault_out,
+            zip: false,
+            profile: None,
+            options: FabricationOptions {
+                base_name: Some("vtest".into()),
+                ..Default::default()
+            },
+        };
+        let err = export_all_variants_archive(
+            engine.project(),
+            &Default::default(),
+            &fault_req,
+            &Default::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .err()
+        .ok_or_else(|| Error::Invalid("expected inactive-variant readback refusal".into()))?;
+        assert!(
+            err.to_string().contains("variants/lite/vtest-bom.csv"),
+            "unexpected readback error: {err}"
+        );
+        assert_nothing(fault_dir.path(), "faulted variant archive")?;
         Ok(())
     }
 }
