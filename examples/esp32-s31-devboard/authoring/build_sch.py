@@ -39,7 +39,13 @@ def build(s, L):
     sheet2 = r["result"]["outcome"].get("sheet") or r["result"]["outcome"].get("id")
     out["sheet2"] = sheet2
 
-    F = L["fields"]
+    F = dict(L["fields"])
+    field_names = {f["id"]: f["meta"]["name"] for f in lib.lib["fields"]}
+    for sel in lib.by[("components", L["led"]["component"])]["definition"]["fields"]:
+        fid = sel["field"]["id"]
+        if field_names.get(fid, "").lower() in ("colour", "color"):
+            F["colour"] = fid
+            break
     def place(key, des, at, sheet, values=()):
         part = L[key]
         props = [{"field": F[f], "input": {"input": "text", "value": v}} for f, v in values]
@@ -63,7 +69,7 @@ def build(s, L):
     place("c0805", "C1", [120.0, -80.0], 1, [("cap", "10u"), ("volt", "16V")])
     place("c0805", "C2", [180.0, -80.0], 1, [("cap", "22u"), ("volt", "10V")])
     place("r0603", "R2", [220.0, -50.0], 1, [("res", "470")])
-    place("led", "D1", [220.0, -80.0], 1)
+    place("led", "D1", [220.0, -80.0], 1, [("colour", "Green")] if "colour" in F else ())
     # Sheet 2: module, EN RC and buttons, user LED, decoupling, headers.
     place("module", "U1", [110.0, -120.0], sheet2)
     place("c0603", "C3", [40.0, -60.0], sheet2, [("cap", "100n"), ("volt", "16V")])
@@ -72,7 +78,7 @@ def build(s, L):
     place("sw", "SW1", [200.0, -100.0], sheet2)
     place("sw", "SW2", [200.0, -130.0], sheet2)
     place("r0603", "R3", [200.0, -160.0], sheet2, [("res", "470")])
-    place("led", "D2", [200.0, -180.0], sheet2)
+    place("led", "D2", [200.0, -180.0], sheet2, [("colour", "Green")] if "colour" in F else ())
     place("h12", "J2", [290.0, -60.0], sheet2)
     place("h12", "J3", [340.0, -60.0], sheet2)
     place("h4", "J4", [290.0, -140.0], sheet2)
@@ -152,12 +158,40 @@ def build(s, L):
                                      "no_connect": True}, "J1 SBU pins")
     out["no_connect_U1"] = len(nc)
 
-    # Purchasing: resolve each group to a Part found by the group's query.
+    # Purchasing: resolve each group to a Part found by the group's query
+    # whose specs satisfy the group's requirements.
+    from decimal import Decimal
+    parts_by_ref = {(p["id"], p["revision"]): p["definition"] for p in lib.lib["parts"]}
+
+    def meets(part_entry, reqs):
+        pdef = parts_by_ref.get((part_entry["lineage"], part_entry["revision"]))
+        if not pdef:
+            return not reqs
+        specs = {sp["field"]["id"]: sp for sp in pdef.get("specs", [])}
+        for req in reqs:
+            sp = specs.get(req["field"]["id"])
+            if not sp:
+                return False
+            rv = req["value"]
+            sv = sp["value"]
+            if rv.get("type") == "quantity" and sv.get("type") == "quantity":
+                r_si = Decimal(str(rv["value"]["si"]))
+                s_si = Decimal(str(sv["value"]["si"]))
+                meaning = sp.get("meaning")
+                if meaning == "minimum_rating":
+                    if s_si < r_si:
+                        return False
+                elif s_si != r_si:
+                    return False
+            elif rv != sv:
+                return False
+        return True
+
     groups = s.query("library.resolve_groups", {})
     out["groups"] = []
     for g in groups["result"]["groups"]:
         hits = s.query("library.search", {"query": g["query"], "limit": 100})["result"]["results"]
-        parts = [h["entry"] for h in hits if h["entry"]["kind"] == "part"]
+        parts = [h["entry"] for h in hits if h["entry"]["kind"] == "part" and meets(h["entry"], g.get("requirements", []))]
         out["groups"].append({"query": g["query"], "designators": g["designators"], "hits": [h["mpn"] for h in parts]})
         if parts:
             ref = {"id": parts[0]["lineage"], "revision": parts[0]["revision"]}

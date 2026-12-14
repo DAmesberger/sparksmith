@@ -2,12 +2,19 @@
 import math
 
 
+def _pt_mm(pt):
+    if isinstance(pt, dict):
+        return (pt["x_nm"] / 1e6, pt["y_nm"] / 1e6)
+    return (pt[0], pt[1])
+
+
 def xf(pt, pos, rot, bottom=False):
-    x, y = pt
+    x, y = _pt_mm(pt)
+    px, py = _pt_mm(pos)
     if bottom:
         x = -x
     c, s = math.cos(math.radians(rot)), math.sin(math.radians(rot))
-    return (round(pos[0] + c * x - s * y, 4), round(pos[1] + s * x + c * y, 4))
+    return (round(px + c * x - s * y, 4), round(py + s * x + c * y, 4))
 
 
 def pads(P):
@@ -32,8 +39,10 @@ def pads(P):
         fpref = next(f for f in b["footprints"] if f["id"] == inst["physical"]["footprint"])
         fp = fps[(fpref["id"], fpref["revision"])]
         pk2t = {m["package_terminal"]: m["terminal"] for m in b["mappings"]}
+        rot_deg = pl["rotation_mdeg"] / 1000.0 if "rotation_mdeg" in pl else pl["rotation_deg"]
+        is_bottom = pl["layer"].lower() == "bottom"
         for pad in fp["pads"]:
-            pos = xf(pad["position"], pl["position"], pl["rotation_deg"], pl["layer"] == "Bottom")
+            pos = xf(pad["position"], pl["position"], rot_deg, is_bottom)
             term = pk2t.get(pad.get("terminal"))
-            out.append((inst["designator"], pad["number"], pos, net_of.get((inst["id"], term)), pad, pl["rotation_deg"]))
+            out.append((inst["designator"], pad["number"], pos, net_of.get((inst["id"], term)), pad, rot_deg))
     return out

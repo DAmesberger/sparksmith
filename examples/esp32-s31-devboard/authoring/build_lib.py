@@ -1,5 +1,6 @@
 """Build the dev board's parts in the session (stage 1)."""
 from decimal import Decimal
+import re
 
 from stage_lib import *
 
@@ -22,21 +23,57 @@ def field(s, name, kind):
     return r["result"]["outcome"]["id"]
 
 
+def _rename_fields(value, swap):
+    if isinstance(value, dict):
+        return {k: (swap.get(v, v) if k == "field" and isinstance(v, int) else _rename_fields(v, swap))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rename_fields(v, swap) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"field:D(\d+)", lambda m: f"field:D{swap.get(int(m.group(1)), int(m.group(1)))}", value)
+    return value
+
+
 def set_fields(s, comp, fields, name=None, prov=None):
-    d = drafts(s)[comp]
-    d["definition"]["body"]["fields"] = [{"field": {"id": f, "revision": 1}, "default": None, "show_on_symbol": show}
-                                         for f, show in fields]
+    inspect = s.raw("project.inspect")["result"]
+    names = {f["id"]: f["meta"]["name"] for f in inspect["project"]["library"]["fields"]}
+    all_drafts = {}
+    for entry in inspect["drafts"]:
+        dr = entry.get("draft", entry)
+        all_drafts[dr["id"]] = dr
+        if dr["definition"].get("kind") == "field":
+            names[dr["id"]] = dr["meta"]["name"]
+    d = all_drafts[comp]
+    body = d["definition"]["body"]
+    authored = [{"field": {"id": f, "revision": 1}, "default": None, "show_on_symbol": show}
+                for f, show in fields]
+    generated = {names.get(f["field"]["id"]): i for i, f in enumerate(body["fields"])}
+    swap = {}
+    if generated:
+        for f in authored:
+            i = generated.get(names.get(f["field"]["id"]))
+            if i is not None:
+                swap[body["fields"][i]["field"]["id"]] = f["field"]["id"]
+                body["fields"][i] = f
+            else:
+                body["fields"].append(f)
+    else:
+        body["fields"] = authored
+    for key in ("marking", "value_template"):
+        if key in body:
+            body[key] = _rename_fields(body[key], swap)
     m = d["meta"]
     if name: m["name"] = name
     if prov: m["provenance"] = prov
     edit(s, [{"id": comp, "meta": m, "definition": d["definition"]}], f"fields of {comp}")
 
 
-def part(s, mpn, manufacturer, comp, binding, specs, ds_title, ds_url, ds_rev=None, desc="", rev=1):
+def part(s, mpn, manufacturer, comp, binding, specs, ds_title, ds_url, ds_rev=None, desc="", rev=1, raw_specs=()):
+    spec_items = [{"field": {"id": f, "revision": 1}, "value": {"type": "quantity", "value": {"si": format(Decimal(str(v)).normalize(), "f"), "display_unit": None}},
+                   "meaning": m} for f, v, m in specs] + list(raw_specs)
     body = {"next_local": 2, "manufacturer": manufacturer, "mpn": mpn,
             "component": {"id": comp, "revision": rev}, "binding": {"id": binding, "revision": rev},
-            "specs": [{"field": {"id": f, "revision": 1}, "value": {"type": "quantity", "value": {"si": format(Decimal(str(v)).normalize(), "f"), "display_unit": None}},
-                       "meaning": m} for f, v, m in specs],
+            "specs": spec_items,
             "references": [{"id": 1, "kind": "datasheet", "title": ds_title, "url": ds_url, "document_revision": ds_rev,
                             "asset": None, "licence": None,
                             "provenance": {"origin": None, "basis": {"basis": "authored"}, "licence": None}}],
@@ -327,13 +364,29 @@ def build(s):
         P.append(part(s, mpn, "Murata", c["component"], c["binding"],
                       [(F["cap"], farad, "exact_nominal"), (F["volt"], volt, "minimum_rating")], mur, url,
                       rev=c.get("revision", 1)))
+    # Find the LED generator's Colour field and its "Green" choice for APT1608SGC.
+    led_specs = []
+    lib_now = s.raw("project.inspect")["result"]["project"]["library"]
+    led_comp = next(c for c in lib_now["components"] if c["id"] == L["led"]["component"])
+    fields_by_id = {f["id"]: f for f in lib_now["fields"]}
+    for sel in led_comp["definition"]["fields"]:
+        fdef = fields_by_id.get(sel["field"]["id"])
+        if fdef and fdef["meta"]["name"].lower() in ("colour", "color"):
+            vt = fdef["definition"]["value_type"]
+            if vt.get("type") == "enum":
+                green = next((c["id"] for c in vt["choices"] if c["label"].lower() == "green"), None)
+                if green is not None:
+                    led_specs.append({"field": {"id": fdef["id"], "revision": fdef["revision"]},
+                                      "value": {"type": "enum", "value": green}, "meaning": "exact_nominal"})
+            break
+
     for key, mpn, man, ds in (("led", "APT1608SGC", "Kingbright", "apt1608"), ("sw", "B3U-1000P", "Omron", "b3u"),
                               ("ldo", "TLV75733PDBVR", "Texas Instruments", "tlv757p"),
                               ("esd", "TPD2E009DBZR", "Texas Instruments", "tpd2e009"),
                               ("usbc", "USB4105-GF-A", "GCT", "usb4105")):
         t, rev, url = DS[ds]
         P.append(part(s, mpn, man, L[key]["component"], L[key]["binding"], [], t, url, rev,
-                      rev=L[key].get("revision", 1)))
+                      rev=L[key].get("revision", 1), raw_specs=led_specs if key == "led" else ()))
     for key, mpn in (("h12", "TSW-112-07-G-S"), ("h4", "TSW-104-07-G-S")):
         P.append(part(s, mpn, "Samtec", L[key]["component"], L[key]["binding"], [],
                       "Samtec TSW through-hole 2.54 mm terminal strip", "https://www.samtec.com/products/tsw",

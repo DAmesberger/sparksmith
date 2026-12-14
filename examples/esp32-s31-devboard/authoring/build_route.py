@@ -2,7 +2,7 @@
 import json
 from geom import pads as world_pads
 
-TOP, BOT = "Top", "Bottom"
+TOP, BOT = "top", "bottom"
 SIG, PWR, USBW = 0.25, 0.5, 0.3
 
 
@@ -26,7 +26,7 @@ class Router:
 
     def via(self, net, at, drill=0.3, dia=0.6, fill=None):
         via = {"net": self.nets[net], "position": list(at), "drill": drill, "diameter": dia,
-               "span": "through", "tented": True}
+               "span": "through", "tenting": "both"}
         if fill:
             via["fill"] = fill
         r = self.s.op("layout.add_via", {"via": via}, f"via {net} {at}", ok_required=False)
@@ -162,13 +162,13 @@ def build(s, L, S, PCB):
     # --- fills ----------------------------------------------------------------
     # Each pour follows the board outline (`region: board`), so a board
     # parameter edit (width, height, corner_r) moves it with the board.
-    for name, net, layer in (("GND plane", "GND", {"Inner": 1}), ("3V3 plane", "+3V3", {"Inner": 2}),
+    for name, net, layer in (("GND plane", "GND", {"inner": 1}), ("3V3 plane", "+3V3", {"inner": 2}),
                              ("GND bottom", "GND", BOT), ("GND top", "GND", TOP)):
         spec = {"name": name, "net": nets[net], "layer": layer, "region": "board"}
         if layer == TOP:
             # Keep the top pour well away from the USB pair (and everything
             # else on top) so the pair stays a microstrip, not a coplanar line.
-            spec["settings"] = {"clearance": 0.4}
+            spec["settings"] = {"clearance_nm": 400_000}
         s.op("fill.add", {"fill": spec}, f"fill {name}")
     s.op("fill.refill", {"target": {"fills": "all"}}, "refill")
 
@@ -176,7 +176,7 @@ def build(s, L, S, PCB):
     # Footprint designators that print off the board, moved for this board
     # only: J2's to the inner side of its row (its footprint +y faces the left
     # edge at 90 degrees), U1's from past the top edge to the left of the module.
-    for des, offset in (("J2", [0.0, -4.4]), ("U1", [-12.4, -2.9])):
+    for des, offset in (("J2", {"x_nm": 0, "y_nm": -4_400_000}), ("U1", {"x_nm": -12_400_000, "y_nm": -2_900_000})):
         s.op("instance.set_text_placement", {"instance": S["instances"][des]["id"], "placement": {"offset": offset}},
              f"legend {des}")
     return R.short
