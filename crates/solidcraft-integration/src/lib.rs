@@ -111,7 +111,7 @@ pub(crate) mod test_units {
 
 /// The Solidcraft revision Sparksmith builds against: vanilla upstream
 /// `tangency-labs/solidcraft` (`main`).
-pub const SOLIDCRAFT_REVISION: &str = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92";
+pub const SOLIDCRAFT_REVISION: &str = "40189b920eb77d274d3266567b6ee34d5688bbdd";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

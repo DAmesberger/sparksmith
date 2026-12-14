@@ -27,7 +27,7 @@ use crate::footprint::edit::{self, Ref};
 use crate::footprint::params::{self, Values};
 use crate::footprint::{Outcome, problem};
 use solidcraft_engine::sketch::{
-    Analysis, ConstraintKind, CurveKind, Hold, Sketch, measure_dimension, solve_with,
+    Analysis, ConstraintKind, CurveKind, Hold, LinearAxis, Sketch, measure_dimension, solve_with,
 };
 use sparksmith_core::diagnostics::{Finding, ObjectRef, Result};
 use sparksmith_core::ids::Id;
@@ -390,6 +390,8 @@ fn relation(sk: &Sketch, kind: PartRelation, refs: &[Ref]) -> Outcome<Constraint
                     c: *c,
                     value: 0.0,
                     inside,
+                    far: false,
+                    axis: LinearAxis::Aligned,
                 };
                 sk.validate(&k).map_err(sketch_err)?;
                 Ok(k)

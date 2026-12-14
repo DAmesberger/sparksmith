@@ -336,9 +336,11 @@ pub(crate) fn add_import(
     if let Some(f) = session.doc_mut().feature_mut(id) {
         if let Some(component) = component {
             f.component = component;
+            if component != 0 {
+                f.made_component = Some(component);
+            }
         }
         f.body_names = names.to_vec();
-        f.inserted = true;
     }
     session.refresh();
     if let Some(error) = session.model.result(id).and_then(|r| r.error.clone()) {

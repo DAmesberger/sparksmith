@@ -111,27 +111,27 @@ wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "v
 # `clipboard`: egui's copies (Copy report, a BOM, ⌘C) reach the system
 # clipboard; without it egui-winit drops them.
 eframe ={ version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "accesskit", "clipboard"] }
-solidcraft-engine = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcraft-engine = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 # Solidcraft's colour rules (the sRGB transfer function), reached through sparksmith-solidcraft and
 # the vendored UI kit; the same revision.
-solidcraft-color = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcraft-color = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 # The vector types of Solidcraft's public API live in solidcore's record crate, which Solidcraft
 # vendors at solidcore/: the same upstream revision, so it is the copy Solidcraft builds with.
-solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 # Solidcraft's control channel (per-session token files, the loopback JSON-lines
 # server) for live MCP into the open window; the same revision, reached through
 # sparksmith-automation only.
-solidcraft-control = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcraft-control = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 # Solidcraft's shared viewport renderer: its shading models (surface, clear coat) and,
 # in the desktop app, its GPU pipelines and egui paint callbacks; the same revision.
-solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-solidcraft-viewport-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-solidcraft-viewport-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+solidcraft-viewport-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+solidcraft-viewport-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 # Solidcraft's vector geometry, widget registry and interface text, which the vendored UI kit
 # (crates/ui) draws with; the same revision.
-solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-solidcraft-ui-registry = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-solidcraft-ui-text = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+solidcraft-ui-registry = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+solidcraft-ui-text = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -196,13 +196,13 @@ overflow-checks = true
 # geometry fixes pinned to the exact same revision as its engine. Solidcraft vendors egui
 # (all of its crates) and winit; patch every one so there is one copy of each.
 [patch.crates-io]
-ecolor = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-eframe = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-egui-wgpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-egui-winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-egui_glow = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-emath = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-epaint = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-epaint_default_fonts = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
-winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92" }
+ecolor = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+eframe = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+egui-wgpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+egui-winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+egui_glow = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+emath = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+epaint = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+epaint_default_fonts = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
+winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "40189b920eb77d274d3266567b6ee34d5688bbdd" }
