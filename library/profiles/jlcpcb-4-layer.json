@@ -646,10 +646,6 @@
         "value": 0,
         "source": "JLCPCB does not publish this limit: 0, not checked."
       },
-      "tent_vias": {
-        "value": "both",
-        "source": "Profile author's choice (a default, not a JLCPCB limit)."
-      },
       "thermal_angle": {
         "value": 0,
         "source": "Profile author's choice (a default, not a JLCPCB limit): spokes along the pad's axes on every pad that is not round, so the spokes of a fine-pitch rectangular pad run into the pour, not a neighbour's clearance."
@@ -709,6 +705,10 @@
       },
       "via_drill_default": {
         "value": 300000,
+        "source": "Profile author's choice (a default, not a JLCPCB limit)."
+      },
+      "via_tenting": {
+        "value": "both",
         "source": "Profile author's choice (a default, not a JLCPCB limit)."
       }
     }

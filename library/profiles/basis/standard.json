@@ -63,7 +63,6 @@
   "silk_text_height_min": "profile_limit",
   "silk_text_stroke_share": "author_choice",
   "sliver_width_min": "author_choice",
-  "tent_vias": "author_choice",
   "thermal_angle": "author_choice",
   "thermal_angle_round": "author_choice",
   "thermal_gap": "author_choice",
@@ -76,5 +75,6 @@
   "track_width_min": "profile_limit",
   "via_annular_ring_min": "profile_limit",
   "via_diameter_default": "author_choice",
-  "via_drill_default": "author_choice"
+  "via_drill_default": "author_choice",
+  "via_tenting": "author_choice"
 }

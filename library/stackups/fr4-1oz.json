@@ -8,10 +8,10 @@
     "mask_nm": 12000,
     "mask_laminate_nm": 20000,
     "board_nm": 1600000,
-    "board_mm_up_to_layers": 10,
+    "board_nm_up_to_layers": 10,
     "board_nm_per_layer_above": 160000,
     "prepreg_nm": 200000,
-    "prepreg_mm_up_to_layers": 6,
+    "prepreg_nm_up_to_layers": 6,
     "prepreg_nm_above": 100000,
     "prepreg_glass": [
       { "from_nm": 200000, "glass": "style2116" },

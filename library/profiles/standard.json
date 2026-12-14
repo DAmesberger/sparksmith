@@ -5,7 +5,7 @@
     "name": "Standard",
     "source": {
       "publisher": "Sparksmith, from fabricators' published limits",
-      "document": "The strictest standard limit of JLCPCB, PCBWay, OSH Park and Eurocircuits",
+      "document": "The strictest standard limit of JLCPCB, PCBWay, OSH Park, AISLER and Eurocircuits",
       "date": "2026-11-24",
       "notes": "Rigid FR-4, 1.6 mm, 1 oz outer copper, 1, 2, 4 or 6 copper layers: one set of limits for a board not yet ordered anywhere. Each rule takes the strictest of the standard values that JLCPCB (recommended values, no surcharge), PCBWay (normal values, no surcharge), OSH Park and Eurocircuits (pattern class 6) publish, over the layer counts covered, and names the row that decides and what the others say. A rule none of them publishes is not checked. Rules marked as the author's choice are defaults, not limits. It has no options: the mask web is the one for the widest-web colours, and heavier outer copper is not covered (JLCPCB and Eurocircuits ask wider tracks and spacing at 2 oz; nothing checks the copper weight of the board). Other fabricators can ask more: AISLER's 2 layer HASL service asks 0.2 mm tracks, a 0.2 mm via ring, a 0.3 mm plated-hole ring and 0.25 mm from unplated holes to copper (https://community.aisler.net/t/2-layer-simple-design-rules/3735, read 2026-11-24); NextPCB asks 0.40 mm between pads with holes (https://www.nextpcb.com/pcb-capabilities, read 2026-11-24), which no rule here expresses. Choose your fabricator's own profile before ordering: its limits can be looser or stricter than these."
     },
@@ -76,8 +76,8 @@
         "source": "PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between pad or tarce and copper area\", 1OZ: \"0.2MM\" decides. Less strict: OSH Park 2 layer \"Trace Spacing\" \"6mil (0.1524mm)\"; Eurocircuits class 6 0.150 mm; JLCPCB \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\", \"Multilayer: 0.09 / 0.09 mm\". PCBWay gives no copper-area-to-copper-area row; its pad-or-trace-to-copper-area row applies."
       },
       "clearance_fill_npth_hole": {
-        "value": 200000,
-        "source": "JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
+        "value": 250000,
+        "source": "AISLER (https://community.aisler.net/t/2-layer-simple-design-rules/3735, read 2026-11-24; https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14), Min. Spacing NPTH to Copper: \"250 µm (10 mil)\" decides. Less strict: JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
       },
       "clearance_fill_pth_hole": {
         "value": 350000,
@@ -100,12 +100,12 @@
         "source": "PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between pad or tarce and copper area\", 1OZ: \"0.2MM\" decides. Less strict: OSH Park 2 layer \"Trace Spacing\" \"6mil (0.1524mm)\"; Eurocircuits class 6 0.150 mm; JLCPCB \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\", \"Multilayer: 0.09 / 0.09 mm\"."
       },
       "clearance_pad_npth_hole": {
-        "value": 200000,
-        "source": "PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\": both state copper, pads included, and agree. JLCPCB states \"NPTH to Track\" 0.2 mm and nothing for pads (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24). OSH Park gives no NPTH row."
+        "value": 250000,
+        "source": "AISLER (https://community.aisler.net/t/2-layer-simple-design-rules/3735, read 2026-11-24; https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14), Min. Spacing NPTH to Copper: \"250 µm (10 mil)\" decides. Less strict: PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\"; JLCPCB states \"NPTH to Track\" 0.2 mm and nothing for pads (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24). OSH Park gives no NPTH row."
       },
       "clearance_pad_pad": {
-        "value": 150000,
-        "source": "JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"SMD pad to pad clearance (different nets)\": \"0.15mm\"; Eurocircuits (https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/classification/, table of 07/05/2024, read 2026-11-24), pattern class 6, the finest one its table marks \"All Services\", OPP and IPP 0.150 mm. Less strict: PCBWay \"Normal Width between pads\" 1OZ \"0.12MM\". OSH Park publishes trace spacing only."
+        "value": 152400,
+        "source": "OSH Park 2 layer (https://docs.oshpark.com/services/two-layer/, read 2026-11-24), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\" decides. Less strict: JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"SMD pad to pad clearance (different nets)\": \"0.15mm\"; Eurocircuits (https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/classification/, table of 07/05/2024, read 2026-11-24), pattern class 6, the finest one its table marks \"All Services\", OPP and IPP 0.150 mm; AISLER Complex (ENIG) 0.125 mm; PCBWay \"Normal Width between pads\" 1OZ \"0.12MM\"."
       },
       "clearance_pad_pth_hole": {
         "value": 350000,
@@ -136,8 +136,8 @@
         "source": "PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between pad or tarce and copper area\", 1OZ: \"0.2MM\" decides. Less strict: OSH Park 2 layer \"Trace Spacing\" \"6mil (0.1524mm)\"; Eurocircuits class 6 0.150 mm; JLCPCB \"1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)\", \"Multilayer: 0.09 / 0.09 mm\"."
       },
       "clearance_track_npth_hole": {
-        "value": 200000,
-        "source": "JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
+        "value": 250000,
+        "source": "AISLER (https://community.aisler.net/t/2-layer-simple-design-rules/3735, read 2026-11-24; https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14), Min. Spacing NPTH to Copper: \"250 µm (10 mil)\" decides. Less strict: JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
       },
       "clearance_track_pad": {
         "value": 152400,
@@ -180,8 +180,8 @@
         "source": "Eurocircuits (https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/drilled-holes/, read 2026-11-24), \"The minimum drill hole to drill hole distance is 0.25mm (10mil), this is measured edge to edge of the drill TOOLSIZE\", and \"Plated Through Holes (PTH) TOOLSIZE = ENDSIZE + 0.100mm\": 0.25 + 2 × 0.05 = 0.35 mm between finished holes decides. Less strict: PCBWay Advanced PCB row 10, via (≤0.45mm) \"≥11MIL\" (0.2794 mm); JLCPCB \"Via Hole-to-Hole Spacing\": \"0.2mm\"; OSH Park \"5 mil (0.127mm) clearance is recommended between holes.\""
       },
       "clearance_via_npth_hole": {
-        "value": 200000,
-        "source": "JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
+        "value": 250000,
+        "source": "AISLER (https://community.aisler.net/t/2-layer-simple-design-rules/3735, read 2026-11-24; https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14), Min. Spacing NPTH to Copper: \"250 µm (10 mil)\" decides. Less strict: JLCPCB (https://jlcpcb.com/capabilities/pcb-capabilities, read 2026-11-24), Traces, \"NPTH to Track\": \"0.2mm\"; PCBWay (https://www.pcbway.com/pcb_prototype/PCB_Manufacturing_tolerances.html, read 2026-11-24), outer-layer table, \"Normal Width between NP holes and copper\", 1OZ: \"0.2mm\"; Eurocircuits class 6 IPI 0.200 mm \"of any unconnected hole(PTH/NPTH)\". OSH Park gives no NPTH row."
       },
       "clearance_via_pth_hole": {
         "value": 350000,
@@ -295,10 +295,6 @@
         "value": 0,
         "source": "None of the four fabricators publishes this limit: 0, not checked."
       },
-      "tent_vias": {
-        "value": "both",
-        "source": "Profile author's choice (a default, not a fabricator's limit)."
-      },
       "thermal_angle": {
         "value": 0,
         "source": "Profile author's choice (a default, not a fabricator's limit): spokes along the pad's axes on every pad that is not round, so the spokes of a fine-pitch rectangular pad run into the pour, not a neighbour's clearance."
@@ -350,6 +346,10 @@
       "via_drill_default": {
         "value": 300000,
         "source": "Profile author's choice (a default): the smallest drill the profile allows."
+      },
+      "via_tenting": {
+        "value": "both",
+        "source": "Profile author's choice (a default, not a fabricator's limit)."
       }
     }
   }
