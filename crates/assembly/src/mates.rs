@@ -117,10 +117,29 @@ pub struct ConnectorAnchor {
     pub layer: Layer,
 }
 
-/// Solved 3D transforms of all boards in an assembly.
+/// Resolved 3D placement and metadata of one linked mechanical design in
+/// assembly coordinates.
+#[derive(Clone, Debug)]
+pub struct ResolvedMechanical {
+    pub id: String,
+    pub design_path: String,
+    pub name: Option<String>,
+    /// Canonical glTF 2.0 node key (`mech__<id>`).
+    pub gltf_node_key: String,
+    /// Mechanical local frame (mm) → assembly 3D frame (mm).
+    pub transform: Transform3,
+    /// Default PBR opacity in `0.0..=1.0`.
+    pub default_opacity: f32,
+    /// Optional inner keep-in volume in assembly coordinates (mm).
+    pub inner_bounds: Option<Aabb3>,
+}
+
+/// Solved 3D transforms of all boards and linked mechanical designs in an assembly.
 #[derive(Clone, Debug)]
 pub struct ResolvedAssembly {
     pub boards: BTreeMap<String, ResolvedBoard>,
+    /// Solved linked mechanical designs keyed by `LinkedMechanicalRef::id`.
+    pub mechanicals: BTreeMap<String, ResolvedMechanical>,
     /// Topological solve order (roots first, mated children after parents).
     pub solve_order: Vec<String>,
 }
@@ -233,8 +252,40 @@ impl ResolvedAssembly {
             );
         }
 
+        let mut mechanicals: BTreeMap<String, ResolvedMechanical> = BTreeMap::new();
+        for lm in &spec.linked_mechanicals {
+            let tf = lm.transform_mm_deg();
+            let transform = Transform3::translation([tf[0], tf[1], tf[2]])
+                .then(&Transform3::intrinsic_xyz([tf[3], tf[4], tf[5]]));
+            let inner_bounds = lm.inner_bounds_nm.map(|[lo_nm, hi_nm]| Aabb3 {
+                min: [
+                    lo_nm[0].to_mm_f64(),
+                    lo_nm[1].to_mm_f64(),
+                    lo_nm[2].to_mm_f64(),
+                ],
+                max: [
+                    hi_nm[0].to_mm_f64(),
+                    hi_nm[1].to_mm_f64(),
+                    hi_nm[2].to_mm_f64(),
+                ],
+            });
+            mechanicals.insert(
+                lm.id.clone(),
+                ResolvedMechanical {
+                    id: lm.id.clone(),
+                    design_path: lm.design_path.clone(),
+                    name: lm.name.clone(),
+                    gltf_node_key: lm.gltf_node_key(),
+                    transform,
+                    default_opacity: lm.default_opacity_f32(),
+                    inner_bounds,
+                },
+            );
+        }
+
         Ok(Self {
             boards: resolved,
+            mechanicals,
             solve_order: order,
         })
     }

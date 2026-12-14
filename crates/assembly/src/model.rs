@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 pub const ASSEMBLY_SCHEMA_VERSION: u32 = 1;
 /// Maximum child boards in one assembly.
 pub const MAX_ASSEMBLY_BOARDS: usize = 64;
+/// Maximum linked mechanical designs in one assembly.
+pub const MAX_LINKED_MECHANICALS: usize = 64;
 /// Maximum interconnects in one assembly.
 pub const MAX_INTERCONNECTS: usize = 256;
 /// Maximum wires in a single wire harness.
@@ -34,9 +36,10 @@ pub struct AssemblySpec {
     pub description: Option<String>,
     /// Child boards participating in this assembly.
     pub boards: Vec<BoardEntry>,
-    /// Optional linked SolidCraft mechanical design reference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_mechanical: Option<LinkedMechanicalRef>,
+    /// Linked mechanical 3D designs (`.solidcraft`, `.step`, `.glb`) participating
+    /// in this assembly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_mechanicals: Vec<LinkedMechanicalRef>,
     /// Electrical & mechanical interconnects joining child boards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interconnects: Vec<Interconnect>,
@@ -112,6 +115,53 @@ impl AssemblySpec {
             }
         }
 
+        if self.linked_mechanicals.len() > MAX_LINKED_MECHANICALS {
+            return Err(format!(
+                "assembly: at most {MAX_LINKED_MECHANICALS} linked_mechanicals allowed"
+            ));
+        }
+        let mut mech_ids = BTreeSet::new();
+        for lm in &self.linked_mechanicals {
+            check_text("linked_mechanical.id", &lm.id, true)?;
+            if lm.id.trim().is_empty() {
+                return Err(
+                    "assembly: field 'linked_mechanical.id' must not be whitespace-only".into(),
+                );
+            }
+            if !mech_ids.insert(lm.id.as_str()) {
+                return Err(format!(
+                    "assembly: duplicate linked_mechanical id '{}'",
+                    lm.id
+                ));
+            }
+            check_text("linked_mechanical.design_path", &lm.design_path, true)?;
+            if lm.design_path.trim().is_empty() {
+                return Err(
+                    "assembly: field 'linked_mechanical.design_path' must not be whitespace-only"
+                        .into(),
+                );
+            }
+            if let Some(name) = &lm.name {
+                check_text("linked_mechanical.name", name, false)?;
+            }
+            if let Some(opacity) = lm.default_opacity
+                && opacity > 100
+            {
+                return Err(format!(
+                    "assembly: linked_mechanical '{}' default_opacity {} must be in 0–100",
+                    lm.id, opacity
+                ));
+            }
+            if let Some([lo, hi]) = lm.inner_bounds_nm
+                && (0..3).any(|k| lo[k].get() > hi[k].get())
+            {
+                return Err(format!(
+                    "assembly: linked_mechanical '{}' inner_bounds_nm min exceeds max",
+                    lm.id
+                ));
+            }
+        }
+
         if self.interconnects.len() > MAX_INTERCONNECTS {
             return Err(format!(
                 "assembly: at most {MAX_INTERCONNECTS} interconnects allowed"
@@ -137,6 +187,11 @@ impl AssemblySpec {
     /// Look up a board entry by id.
     pub fn board(&self, id: &str) -> Option<&BoardEntry> {
         self.boards.iter().find(|b| b.id == id)
+    }
+
+    /// Look up a linked mechanical reference by id.
+    pub fn linked_mechanical(&self, id: &str) -> Option<&LinkedMechanicalRef> {
+        self.linked_mechanicals.iter().find(|m| m.id == id)
     }
 }
 
@@ -470,17 +525,85 @@ impl MateConstraint {
     }
 }
 
-/// Reference to a linked SolidCraft mechanical design (`.solidcraft`) and its
-/// optional inner envelope bounds for mechanical clearance checking.
+/// Reference to a linked mechanical 3D design (`.solidcraft`, `.step`, or `.glb`)
+/// participating in the assembly, with optional rigid placement, default opacity,
+/// and inner keep-in envelope bounds for mechanical clearance checking.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkedMechanicalRef {
+    /// Unique identifier across `linked_mechanicals`, matching glTF node `mech__<id>`.
+    pub id: String,
+    /// Path to the mechanical design file (relative to the assembly file or absolute).
     pub design_path: String,
+    /// Optional human-readable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional 3D translation `[tx, ty, tz]` in assembly coordinates (nm).
+    #[serde(default, skip_serializing_if = "is_zero_nm3")]
+    pub origin_nm: [Nm; 3],
+    /// Optional intrinsic X → Y → Z Euler rotation `[rx, ry, rz]` in millidegrees.
+    #[serde(default, skip_serializing_if = "is_zero_angle3")]
+    pub rotation_mdeg: [Angle; 3],
+    /// Optional default PBR opacity percentage in `0..=100` (defaults to 100% opaque).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_opacity: Option<u8>,
     /// Optional inner keep-in volume `[min, max]` in assembly nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_bounds_nm: Option<[[Nm; 3]; 2]>,
+}
+
+fn is_zero_nm3(v: &[Nm; 3]) -> bool {
+    v.iter().all(|n| *n == Nm::ZERO)
+}
+
+fn is_zero_angle3(v: &[Angle; 3]) -> bool {
+    v.iter().all(|a| *a == Angle::ZERO)
+}
+
+impl LinkedMechanicalRef {
+    /// Create a minimal mechanical reference with identity transform and default opaque visibility.
+    pub fn new(id: impl Into<String>, design_path: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            design_path: design_path.into(),
+            name: None,
+            origin_nm: [Nm::ZERO; 3],
+            rotation_mdeg: [Angle::ZERO; 3],
+            default_opacity: None,
+            inner_bounds_nm: None,
+        }
+    }
+
+    /// Human-readable display label: `name` if set and non-empty, otherwise `id`.
+    pub fn display_label(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.id.as_str())
+    }
+
+    /// Canonical glTF 2.0 top-level node key (`mech__<id>`).
+    pub fn gltf_node_key(&self) -> String {
+        format!("mech__{}", self.id)
+    }
+
+    /// Default PBR opacity in `0.0..=1.0` (defaults to `1.0` when omitted).
+    pub fn default_opacity_f32(&self) -> f32 {
+        let pct = self.default_opacity.unwrap_or(100).min(100);
+        f32::from(pct) / 100.0
+    }
+
+    /// Rigid transform `[tx, ty, tz, rx, ry, rz]` in millimetres and degrees.
+    pub fn transform_mm_deg(&self) -> [f64; 6] {
+        [
+            self.origin_nm[0].to_mm_f64(),
+            self.origin_nm[1].to_mm_f64(),
+            self.origin_nm[2].to_mm_f64(),
+            self.rotation_mdeg[0].to_degrees_f64(),
+            self.rotation_mdeg[1].to_degrees_f64(),
+            self.rotation_mdeg[2].to_degrees_f64(),
+        ]
+    }
 }
 
 /// Optional per-board panelization defaults for exporting an assembly's boards

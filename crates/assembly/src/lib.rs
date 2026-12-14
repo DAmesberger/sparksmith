@@ -33,7 +33,7 @@ pub use interconnect::{
     ElectricalPinEdge, InterconnectContext, InterconnectModel, ResolvedInterconnect,
     collect_assembly_mesh_parts, resolve_all_interconnects,
 };
-pub use mates::{Aabb3, ConnectorAnchor, ResolvedAssembly, ResolvedBoard};
+pub use mates::{Aabb3, ConnectorAnchor, ResolvedAssembly, ResolvedBoard, ResolvedMechanical};
 pub use mesh::{
     AssemblyMaterialKind, AssemblyMeshPart, build_b2b_meshes, build_ffc_ribbon_meshes,
     build_wire_harness_meshes,

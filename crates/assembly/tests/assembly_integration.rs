@@ -4,10 +4,10 @@
 //! and assembly-to-mixed-panel bridge.
 use sparksmith_assembly::{
     AssemblyMaterialKind, AssemblyPanelDefaults, AssemblySpec, BoardEntry, BoardPlacement,
-    BoardSubstrate, BoardToBoardLink, ConductorKind, ContactSide, FfcCableType, FfcPinOrder,
-    FfcRibbonLink, FlexBendRegion, FlexStiffenerZone, FoldAxis, HarnessWire, Interconnect,
-    InterconnectContext, InterconnectModel, LinkedMechanicalRef, MateConstraint, NetDomain,
-    PinMapMode, ResolvedAssembly, WireHarnessLink, bom, build_flex_stiffener_meshes,
+    BoardSubstrate, BoardToBoardLink, BomItemKind, ConductorKind, ContactSide, FfcCableType,
+    FfcPinOrder, FfcRibbonLink, FlexBendRegion, FlexStiffenerZone, FoldAxis, HarnessWire,
+    Interconnect, InterconnectContext, InterconnectModel, LinkedMechanicalRef, MateConstraint,
+    NetDomain, PinMapMode, ResolvedAssembly, WireHarnessLink, bom, build_flex_stiffener_meshes,
     build_unified_bom, check_assembly, classify_net_name, collect_assembly_mesh_parts,
     fold_point_on_flex_board, generate_assembly_panel, suggest_assembly_panel,
 };
@@ -251,7 +251,7 @@ fn parametric_3d_mates_and_cycle_detection() -> Fallible {
                 substrate: BoardSubstrate::Rigid,
             },
         ],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: Vec::new(),
         min_clearance_nm: None,
         panel_defaults: None,
@@ -366,7 +366,7 @@ fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
                     substrate: BoardSubstrate::Rigid,
                 },
             ],
-            linked_mechanical: None,
+            linked_mechanicals: Vec::new(),
             interconnects: vec![Interconnect::FfcRibbon(FfcRibbonLink {
                 id: "FFC1".into(),
                 board_a: "main".into(),
@@ -477,7 +477,7 @@ fn cross_board_erc_catches_voltage_mismatch_missing_return_path_and_pin_count_mi
                 substrate: BoardSubstrate::Rigid,
             },
         ],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
             id: "HDR1".into(),
             board_a: "main".into(),
@@ -575,7 +575,7 @@ fn ffc_bend_radius_and_length_violations_detected() -> Fallible {
                     substrate: BoardSubstrate::Rigid,
                 },
             ],
-            linked_mechanical: None,
+            linked_mechanicals: Vec::new(),
             interconnects: vec![Interconnect::FfcRibbon(FfcRibbonLink {
                 id: "FFC_U".into(),
                 board_a: "bot".into(),
@@ -653,16 +653,20 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
     projects.insert("top".to_owned(), &top);
 
     let make_stack = |z_mm: f64, keep_in_z_max: Option<f64>| -> Fallible<AssemblySpec> {
-        let linked_mechanical = match keep_in_z_max {
-            Some(zmax) => Some(LinkedMechanicalRef {
+        let linked_mechanicals = match keep_in_z_max {
+            Some(zmax) => vec![LinkedMechanicalRef {
+                id: "chassis".into(),
                 design_path: "chassis.solidcraft".into(),
                 name: Some("Chassis".into()),
+                origin_nm: [Nm::ZERO; 3],
+                rotation_mdeg: [Angle::ZERO; 3],
+                default_opacity: Some(40),
                 inner_bounds_nm: Some([
                     [nm(-5.0)?, nm(-5.0)?, nm(-2.0)?],
                     [nm(60.0)?, nm(50.0)?, nm(zmax)?],
                 ]),
-            }),
-            None => None,
+            }],
+            None => Vec::new(),
         };
         Ok(AssemblySpec {
             schema_version: 1,
@@ -694,7 +698,7 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
                     substrate: BoardSubstrate::Rigid,
                 },
             ],
-            linked_mechanical,
+            linked_mechanicals,
             interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
                 id: "HDR1".into(),
                 board_a: "bot".into(),
@@ -792,7 +796,7 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
                 substrate: BoardSubstrate::Rigid,
             },
         ],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: vec![Interconnect::WireHarness(WireHarnessLink {
             id: "WH1".into(),
             name: "CAN Trunk Harness".into(),
@@ -960,6 +964,7 @@ fn schema_v1_backwards_compatibility_defaults_substrate_and_conductor_kind() -> 
 
     let spec: AssemblySpec = serde_json::from_str(legacy_json)?;
     spec.validate()?;
+    assert!(spec.linked_mechanicals.is_empty());
     assert_eq!(spec.boards[0].substrate, BoardSubstrate::Rigid);
     match &spec.interconnects[0] {
         Interconnect::WireHarness(h) => {
@@ -1148,7 +1153,7 @@ fn unified_interconnect_models_emit_watertight_3d_meshes() -> Fallible {
                 substrate: BoardSubstrate::Rigid,
             },
         ],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: vec![
             Interconnect::FfcRibbon(ffc.clone()),
             Interconnect::WireHarness(harness.clone()),
@@ -1394,7 +1399,7 @@ fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
                 }],
             },
         }],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: Vec::new(),
         min_clearance_nm: None,
         panel_defaults: None,
@@ -1432,7 +1437,7 @@ fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
                 }],
             },
         }],
-        linked_mechanical: None,
+        linked_mechanicals: Vec::new(),
         interconnects: Vec::new(),
         min_clearance_nm: None,
         panel_defaults: None,
@@ -1467,5 +1472,258 @@ fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
         &good_report.resolved_interconnects,
     );
     assert_eq!(all_parts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn multi_linked_mechanicals_validation_clearance_and_bom_rollup() -> Fallible {
+    let main = make_board_with_connector(
+        50.0,
+        40.0,
+        "J1",
+        [45.0, 20.0],
+        0.0,
+        Layer::Top,
+        &[Some("3V3"), Some("GND")],
+        Some(4.0),
+    )?;
+    let daughter = make_board_with_connector(
+        40.0,
+        30.0,
+        "J1",
+        [35.0, 15.0],
+        0.0,
+        Layer::Bottom,
+        &[Some("3V3"), Some("GND")],
+        Some(2.0),
+    )?;
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &main);
+    projects.insert("daughter".to_owned(), &daughter);
+
+    let make_spec = |top_z_max: f64, bot_z_min: f64| -> Fallible<AssemblySpec> {
+        Ok(AssemblySpec {
+            schema_version: 1,
+            name: "multi-mech-rig".into(),
+            description: Some("2 boards + top shell + bottom shell + heatsink + standoffs".into()),
+            boards: vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: Some("Mainboard".into()),
+                    prefix: Some("B1".into()),
+                    project_path: "main.sparksmith".into(),
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                },
+                BoardEntry {
+                    id: "daughter".into(),
+                    title: Some("Daughterboard".into()),
+                    prefix: Some("B2".into()),
+                    project_path: "daughter.sparksmith".into(),
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [nm(5.0)?, nm(5.0)?, nm(12.0)?],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                },
+            ],
+            linked_mechanicals: vec![
+                LinkedMechanicalRef {
+                    id: "shell-top".into(),
+                    design_path: "mech/shell_top.solidcraft".into(),
+                    name: Some("Top Shell".into()),
+                    origin_nm: [Nm::ZERO, Nm::ZERO, nm(18.0)?],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                    default_opacity: Some(35),
+                    inner_bounds_nm: Some([
+                        [nm(-5.0)?, nm(-5.0)?, nm(-5.0)?],
+                        [nm(60.0)?, nm(50.0)?, nm(top_z_max)?],
+                    ]),
+                },
+                LinkedMechanicalRef {
+                    id: "shell-bottom".into(),
+                    design_path: "mech/shell_bottom.solidcraft".into(),
+                    name: Some("Bottom Shell".into()),
+                    origin_nm: [Nm::ZERO, Nm::ZERO, nm(-2.0)?],
+                    rotation_mdeg: [Angle::ZERO, Angle::ZERO, deg(180.0)?],
+                    default_opacity: Some(100),
+                    inner_bounds_nm: Some([
+                        [nm(-5.0)?, nm(-5.0)?, nm(bot_z_min)?],
+                        [nm(60.0)?, nm(50.0)?, nm(40.0)?],
+                    ]),
+                },
+                LinkedMechanicalRef {
+                    id: "heatsink".into(),
+                    design_path: "mech/heatsink_extruded.step".into(),
+                    name: Some("Extruded Heatsink".into()),
+                    origin_nm: [nm(15.0)?, nm(10.0)?, nm(15.0)?],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                    default_opacity: None,
+                    inner_bounds_nm: None,
+                },
+                LinkedMechanicalRef {
+                    id: "standoff-1".into(),
+                    design_path: "mech/standoff_m3.step".into(),
+                    name: Some("M3 Standoff".into()),
+                    origin_nm: [nm(4.0)?, nm(4.0)?, Nm::ZERO],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                    default_opacity: None,
+                    inner_bounds_nm: None,
+                },
+                LinkedMechanicalRef {
+                    id: "standoff-2".into(),
+                    design_path: "mech/standoff_m3.step".into(),
+                    name: Some("M3 Standoff".into()),
+                    origin_nm: [nm(46.0)?, nm(36.0)?, Nm::ZERO],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                    default_opacity: None,
+                    inner_bounds_nm: None,
+                },
+            ],
+            interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
+                id: "HDR1".into(),
+                board_a: "main".into(),
+                connector_a: "J1".into(),
+                board_b: "daughter".into(),
+                connector_b: "J1".into(),
+                pin_map: PinMapMode::OneToOne,
+                isolated: false,
+            })],
+            min_clearance_nm: Some(nm(1.0)?),
+            panel_defaults: None,
+        })
+    };
+
+    // 1. Clean multi-mechanical assembly: serde round-trip, lookup, resolved glTF node keys & opacities.
+    let clean_spec = make_spec(25.0, -4.0)?;
+    clean_spec.validate()?;
+    let json = serde_json::to_string_pretty(&clean_spec)?;
+    let reparsed: AssemblySpec = serde_json::from_str(&json)?;
+    assert_eq!(reparsed, clean_spec);
+
+    let top_ref = clean_spec
+        .linked_mechanical("shell-top")
+        .ok_or("missing shell-top")?;
+    assert_eq!(top_ref.gltf_node_key(), "mech__shell-top");
+    assert!((top_ref.default_opacity_f32() - 0.35).abs() < 1e-6);
+    assert_eq!(top_ref.transform_mm_deg(), [0.0, 0.0, 18.0, 0.0, 0.0, 0.0]);
+
+    let hs_ref = clean_spec
+        .linked_mechanical("heatsink")
+        .ok_or("missing heatsink")?;
+    assert_eq!(hs_ref.gltf_node_key(), "mech__heatsink");
+    assert!((hs_ref.default_opacity_f32() - 1.0).abs() < 1e-6);
+
+    let solved = ResolvedAssembly::solve(&clean_spec, &projects)?;
+    assert_eq!(solved.mechanicals.len(), 5);
+    assert_eq!(
+        solved.mechanicals["shell-top"].gltf_node_key,
+        "mech__shell-top"
+    );
+    assert!((solved.mechanicals["shell-top"].default_opacity - 0.35).abs() < 1e-6);
+    assert!(solved.mechanicals["shell-bottom"].inner_bounds.is_some());
+    assert!(solved.mechanicals["heatsink"].inner_bounds.is_none());
+
+    let clean_report = check_assembly(&clean_spec, &projects)?;
+    assert!(
+        clean_report.passed(),
+        "expected clean multi-mechanical assembly, got {:?}",
+        clean_report.findings
+    );
+
+    // 2. Violating BOTH top shell ceiling (z_max = 10 mm) and bottom shell floor (z_min = 3 mm)
+    //    must report findings naming BOTH specific mechanical links!
+    let both_fail = check_assembly(&make_spec(10.0, 3.0)?, &projects)?;
+    assert!(!both_fail.passed());
+    let mech_findings: Vec<&str> = both_fail
+        .findings
+        .iter()
+        .filter(|f| f.code == "assembly.linked_mechanical_violation")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert!(
+        mech_findings
+            .iter()
+            .any(|m| m.contains("Top Shell (shell-top)")),
+        "expected finding naming Top Shell (shell-top), got {mech_findings:?}"
+    );
+    assert!(
+        mech_findings
+            .iter()
+            .any(|m| m.contains("Bottom Shell (shell-bottom)")),
+        "expected finding naming Bottom Shell (shell-bottom), got {mech_findings:?}"
+    );
+
+    // 3. Unified BOM rolls up all linked mechanical items as MechanicalPart, grouping identical parts!
+    let unified = build_unified_bom(&clean_spec, &projects)?;
+    let mech_rows: Vec<_> = unified
+        .lines
+        .iter()
+        .filter(|l| l.kind == BomItemKind::MechanicalPart)
+        .collect();
+    assert_eq!(
+        mech_rows.len(),
+        4,
+        "expected 4 grouped mechanical BOM rows (top, bottom, heatsink, 2x standoff), got {mech_rows:?}"
+    );
+    assert_eq!(mech_rows[0].designators, vec!["shell-top"]);
+    assert_eq!(mech_rows[0].value, "Top Shell");
+    assert_eq!(mech_rows[0].package, "SolidCraft");
+    assert_eq!(mech_rows[0].quantity, 1);
+    assert_eq!(mech_rows[1].designators, vec!["shell-bottom"]);
+    assert_eq!(mech_rows[2].designators, vec!["heatsink"]);
+    assert_eq!(mech_rows[2].package, "STEP");
+    assert_eq!(mech_rows[3].designators, vec!["standoff-1", "standoff-2"]);
+    assert_eq!(mech_rows[3].quantity, 2);
+
+    let csv = bom::unified_bom_csv(&unified);
+    assert!(
+        csv.contains("mechanical_part,1,shell-top,Top Shell,SolidCraft"),
+        "BOM CSV missing shell-top:\n{csv}"
+    );
+    assert!(
+        csv.contains("mechanical_part,2,standoff-1 standoff-2,M3 Standoff,STEP"),
+        "BOM CSV missing grouped standoffs:\n{csv}"
+    );
+
+    // 4. Validation rejects duplicate IDs, empty/blank IDs, empty design paths, opacity > 100, and inverted bounds.
+    let mut dup = clean_spec.clone();
+    dup.linked_mechanicals[1].id = "shell-top".into();
+    let err = dup.validate().err().ok_or("expected duplicate id error")?;
+    assert!(err.contains("duplicate linked_mechanical id"), "{err}");
+
+    let mut empty_id = clean_spec.clone();
+    empty_id.linked_mechanicals[0].id = "   ".into();
+    assert!(empty_id.validate().is_err());
+
+    let mut empty_path = clean_spec.clone();
+    empty_path.linked_mechanicals[0].design_path = String::new();
+    assert!(empty_path.validate().is_err());
+
+    let mut bad_opacity = clean_spec.clone();
+    bad_opacity.linked_mechanicals[0].default_opacity = Some(101);
+    let err = bad_opacity
+        .validate()
+        .err()
+        .ok_or("expected bad opacity error")?;
+    assert!(err.contains("default_opacity"), "{err}");
+
+    let mut inverted_bounds = clean_spec.clone();
+    inverted_bounds.linked_mechanicals[0].inner_bounds_nm = Some([
+        [nm(10.0)?, Nm::ZERO, Nm::ZERO],
+        [nm(5.0)?, nm(10.0)?, nm(10.0)?],
+    ]);
+    let err = inverted_bounds
+        .validate()
+        .err()
+        .ok_or("expected inverted bounds error")?;
+    assert!(err.contains("inner_bounds_nm"), "{err}");
+
     Ok(())
 }

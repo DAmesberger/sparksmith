@@ -20,6 +20,7 @@ pub enum BomItemKind {
     BoardComponent,
     FfcRibbon,
     WireHarness,
+    MechanicalPart,
 }
 
 /// One rolled-up line in the unified multi-board bill of materials.
@@ -128,6 +129,31 @@ pub fn build_unified_bom(
         }
     }
 
+    // 3. Roll up linked mechanical designs (grouping identical design_path + label).
+    let mut mech_lines: Vec<UnifiedBomLine> = Vec::new();
+    for lm in &spec.linked_mechanicals {
+        let value = lm.display_label().to_owned();
+        if let Some(existing) = mech_lines
+            .iter_mut()
+            .find(|row| row.notes == lm.design_path && row.value == value)
+        {
+            existing.quantity += 1;
+            existing.designators.push(lm.id.clone());
+        } else {
+            mech_lines.push(UnifiedBomLine {
+                kind: BomItemKind::MechanicalPart,
+                quantity: 1,
+                designators: vec![lm.id.clone()],
+                value,
+                package: mechanical_package_label(&lm.design_path).to_owned(),
+                manufacturer: String::new(),
+                mpn: String::new(),
+                notes: lm.design_path.clone(),
+            });
+        }
+    }
+    lines.extend(mech_lines);
+
     Ok(UnifiedAssemblyBom {
         assembly_name: spec.name.clone(),
         lines,
@@ -158,6 +184,7 @@ pub fn unified_bom_csv(bom: &UnifiedAssemblyBom) -> String {
             BomItemKind::BoardComponent => "component",
             BomItemKind::FfcRibbon => "ffc_ribbon",
             BomItemKind::WireHarness => "wire_harness",
+            BomItemKind::MechanicalPart => "mechanical_part",
         };
         csv_row(
             &mut out,
@@ -215,6 +242,18 @@ pub fn harness_cut_list_csv(bom: &UnifiedAssemblyBom) -> String {
         );
     }
     out
+}
+
+fn mechanical_package_label(design_path: &str) -> &'static str {
+    let ext = design_path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("solidcraft") => "SolidCraft",
+        Some("step" | "stp") => "STEP",
+        Some("glb" | "gltf") => "glTF",
+        _ => "Mechanical",
+    }
 }
 
 fn csv_row(out: &mut String, fields: &[&str]) {
