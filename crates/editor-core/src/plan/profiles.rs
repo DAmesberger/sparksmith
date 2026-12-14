@@ -396,8 +396,8 @@ fn lookup_catalog<'a>(
         target: entry.target.as_ref(),
         single_ended_ohms: entry.single_ended_ohms,
         max_rate_khz: entry.max_rate_khz,
-        max_length_mm: entry.max_length_mm,
-        max_skew_mm: entry.max_skew_mm,
+        max_length_mm: entry.max_length_nm.map(crate::units::Nm::to_mm_f64),
+        max_skew_mm: entry.max_skew_nm.map(crate::units::Nm::to_mm_f64),
         max_vias: entry.max_vias,
     })
 }

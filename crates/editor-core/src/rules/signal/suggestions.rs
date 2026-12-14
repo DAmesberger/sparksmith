@@ -6,6 +6,7 @@ use super::{
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::rules::ProjectRules;
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,12 +70,12 @@ pub struct PairCatalogEntry {
     /// Published maximum toggle or bit rate, kilohertz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rate_khz: Option<u64>,
-    /// Published maximum trace length, mm.
+    /// Published maximum trace length, nanometres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_length_mm: Option<f64>,
-    /// Published maximum intra-pair skew, mm.
+    pub max_length_nm: Option<Nm>,
+    /// Published maximum intra-pair skew, nanometres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_skew_mm: Option<f64>,
+    pub max_skew_nm: Option<Nm>,
     /// Published maximum vias per trace/pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_vias: Option<u16>,
@@ -181,19 +182,21 @@ impl PairCatalog {
                     "An interface catalog single-ended impedance target must be 10–200 Ω.".into(),
                 ));
             }
-            if let Some(len) = interface.max_length_mm
-                && !(len.is_finite() && len > 0.0 && len <= MAX_LENGTH_MM)
-            {
-                return Err(Error::Invalid(
-                    "An interface catalog max length must be in (0, 10000] mm.".into(),
-                ));
+            if let Some(len) = interface.max_length_nm {
+                let len_mm = len.to_mm_f64();
+                if !(len_mm > 0.0 && len_mm <= MAX_LENGTH_MM) {
+                    return Err(Error::Invalid(
+                        "An interface catalog max length must be in (0, 10000] mm.".into(),
+                    ));
+                }
             }
-            if let Some(skew) = interface.max_skew_mm
-                && !(skew.is_finite() && (0.0..=MAX_LENGTH_MM).contains(&skew))
-            {
-                return Err(Error::Invalid(
-                    "An interface catalog max skew must be in 0–10000 mm.".into(),
-                ));
+            if let Some(skew) = interface.max_skew_nm {
+                let skew_mm = skew.to_mm_f64();
+                if !(0.0..=MAX_LENGTH_MM).contains(&skew_mm) {
+                    return Err(Error::Invalid(
+                        "An interface catalog max skew must be in 0–10000 mm.".into(),
+                    ));
+                }
             }
             if let Some(target) = &interface.target {
                 target.check()?;

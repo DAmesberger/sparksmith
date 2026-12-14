@@ -6,7 +6,6 @@
 mod binding;
 pub mod bundle;
 pub mod categories;
-pub mod compact;
 mod component;
 pub mod datum;
 pub mod drafts;
@@ -44,7 +43,6 @@ pub mod tie;
 
 pub use binding::{BindingDefinition, PinDelay, SwapGroup, SwapGroupSource, TerminalMap};
 pub use bundle::{Bundle, OriginRecord, PackedAsset, RevisionRecord, SourceRevision};
-pub use compact::{CompactReport, compact};
 pub use component::{
     ComponentDefinition, MAX_DESIGNATOR_PREFIX, SimModelKind, SimModelRef, Terminal, TerminalClass,
     ThermalSpec, designator_prefix_valid,

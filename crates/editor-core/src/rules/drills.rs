@@ -71,6 +71,67 @@ impl ViaFill {
     }
 }
 
+/// Which sides of a via are covered by soldermask (tenting).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaTenting {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Both,
+}
+
+impl ViaTenting {
+    pub const ALL: [Self; 4] = [Self::None, Self::Top, Self::Bottom, Self::Both];
+
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Stored identifier (`"none"`, `"top"`, `"bottom"`, `"both"`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "none" => Some(Self::None),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Untented",
+            Self::Top => "Tented top",
+            Self::Bottom => "Tented bottom",
+            Self::Both => "Tented both sides",
+        }
+    }
+}
+
 /// How a drill is made.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

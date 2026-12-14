@@ -22,7 +22,6 @@
 //! shipped profiles are files in the shipped library that `sparksmith-io`
 //! reads (`rule_profiles::shipped_profiles`).
 use crate::diagnostics::{Error, Result};
-use crate::model::ViaTenting;
 use crate::units::{Angle, Nm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,7 +35,7 @@ pub mod profile;
 pub mod requirement;
 pub mod signal;
 
-pub use drills::{Charge, DrillRule, ViaFill};
+pub use drills::{Charge, DrillRule, ViaFill, ViaTenting};
 pub use fabricator::{FABRICATOR_FILE_FORMAT, Fabricator, FabricatorFile};
 pub use profile::{
     BoardSetting, ChoiceRequires, DrillFiles, FabChoice, FabOption, PROFILE_FILE_FORMAT,

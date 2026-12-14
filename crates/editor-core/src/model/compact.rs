@@ -1,10 +1,10 @@
 //! Library snapshot garbage collection (`library.compact`): prune unreferenced
 //! published revisions, origins, generated records, reviews and packed assets
 //! that nothing in the project or its drafts reaches.
-use super::bundle::{RefSite, named_assets, references};
-use super::{Definition, Drafts, Library};
+use super::Project;
 use crate::ids::{ContentHash, DefinitionKind, DefinitionRef};
-use crate::model::Project;
+use crate::library::bundle::{RefSite, named_assets, references};
+use crate::library::{Definition, Drafts, Library};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

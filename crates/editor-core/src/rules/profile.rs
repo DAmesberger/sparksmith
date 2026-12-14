@@ -42,10 +42,9 @@
 //! ```
 use super::{
     Charge, DesignRules, DrillRule, MAX_PROFILE_NOTES, MAX_PROFILE_TEXT, RuleKey, RuleOverride,
-    RuleValue, connection_from_name, connection_name, formula,
+    RuleValue, ViaTenting, connection_from_name, connection_name, formula,
 };
 use crate::diagnostics::{Error, Result};
-use crate::model::ViaTenting;
 use crate::units::{Angle, Nm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

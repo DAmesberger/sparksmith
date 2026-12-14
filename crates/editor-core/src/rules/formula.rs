@@ -5,9 +5,8 @@
 //! of operations and nesting depth. Every other rule is a variable named
 //! by [`RuleKey::name`]; a formula naming itself, directly or through
 //! others, is refused with the chain spelled out.
-use super::{DesignRules, RuleKey, RuleValue};
+use super::{DesignRules, RuleKey, RuleValue, ViaTenting};
 use crate::diagnostics::{Error, Result};
-use crate::model::ViaTenting;
 use crate::units::{Angle, Nm};
 use rhai::{Dynamic, Engine, EvalAltResult, Scope};
 use std::collections::{BTreeMap, BTreeSet};

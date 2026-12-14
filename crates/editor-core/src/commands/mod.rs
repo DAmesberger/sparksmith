@@ -255,7 +255,7 @@ pub enum Outcome {
     /// `library.compact`: how many unreferenced revisions and packed assets
     /// were removed.
     LibraryCompacted {
-        report: crate::library::CompactReport,
+        report: crate::model::CompactReport,
     },
     /// `assembly.record_link`: the new mechanical assembly link's id.
     AssemblyLinkAdded {

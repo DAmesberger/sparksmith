@@ -1219,7 +1219,8 @@ pub(crate) fn apply_library(
             super::body::replace_body(document, *request, None, evaluator)
         }
         LibraryCommand::Compact {} => {
-            let report = library::compact(Arc::make_mut(&mut document.project), &document.drafts);
+            let report =
+                crate::model::compact(Arc::make_mut(&mut document.project), &document.drafts);
             Ok(Outcome::LibraryCompacted { report })
         }
         LibraryCommand::DiscardDraft { id } => {
