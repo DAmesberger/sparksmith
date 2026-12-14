@@ -1,0 +1,85 @@
+name: CLA Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  cla:
+    name: Verify Contributor License Agreement
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event.issue.pull_request
+    steps:
+      - name: Check CLA sign-off
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request
+              ? context.payload.pull_request.number
+              : context.payload.issue.number;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            const author = pr.user?.login || "";
+            const exempt = new Set([
+              context.repo.owner.toLowerCase(),
+              "dependabot[bot]",
+              "github-actions[bot]",
+            ]);
+
+            if (exempt.has(author.toLowerCase())) {
+              core.info(`Author '${author}' is exempt from external CLA check.`);
+              return;
+            }
+
+            const phrase = "i have read and agree to the sparksmith contributor license agreement";
+            const body = (pr.body || "").toLowerCase();
+
+            // Accept explicit checked PR template box or standalone sign-off line in PR body
+            // (ignore an unchecked `- [ ] I have read and agree...` template line).
+            const signedInBody = body
+              .split(/\r?\n/)
+              .some((line) => {
+                const trimmed = line.trim();
+                if (!trimmed.includes(phrase)) return false;
+                if (/^[-*]\s*\[\s*\]/.test(trimmed)) return false;
+                return true;
+              });
+
+            if (signedInBody) {
+              core.info(`CLA sign-off found in PR #${prNumber} description by '${author}'.`);
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+
+            const signedInComment = comments.some(
+              (c) =>
+                (c.user?.login || "").toLowerCase() === author.toLowerCase() &&
+                (c.body || "").toLowerCase().includes(phrase),
+            );
+
+            if (signedInComment) {
+              core.info(`CLA sign-off comment found on PR #${prNumber} by '${author}'.`);
+              return;
+            }
+
+            core.setFailed(
+              `Missing CLA sign-off from @${author}. Please review CLA.md and either check the CLA box in the PR description or comment:\n\n` +
+                `I have read and agree to the Sparksmith Contributor License Agreement (CLA.md).`,
+            );

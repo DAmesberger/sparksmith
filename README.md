@@ -5,8 +5,8 @@ Parts, schematic, board layout, multi-board assemblies and photorealistic 3D in 
 
 Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a separate project.
 
-> **Open Source (`AGPL-3.0-only` + [Commercial License](COMMERCIAL-LICENSE.md)) — Your hardware is 100% yours.**
-> Everything you design in Sparksmith (schematics, PCBs, Gerbers, ODB++, IPC-2581, 3D models, BOMs, firmware pinmaps) belongs completely to you under whatever open or proprietary license you choose, with zero copyleft obligations. Shipped library footprints/symbols are `CC0-1.0`, and public plugin/Hub SDK crates are `MIT OR Apache-2.0`. See [Licence and attribution](#licence-and-attribution).
+> **Open Source (`AGPL-3.0-only` + [Commercial License](COMMERCIAL-LICENSE.md)).**
+> Sparksmith claims no rights over user designs or generated manufacturing outputs (schematics, PCBs, Gerbers, ODB++, IPC-2581, 3D models, BOMs, firmware pinmaps) — those belong to you under whatever open or proprietary license you choose. The `AGPL-3.0-only` license applies only to modifications, distribution, or network hosting of Sparksmith itself. Shipped library footprints/symbols are `CC0-1.0`, and public plugin/Hub SDK crates are `MIT OR Apache-2.0`. See [Licence and attribution](#licence-and-attribution).
 
 <img src="docs/media/highlight.webp" width="960" alt="Highlights: a board designed from schematic to 3D, a board parameter changed with everything following, a part dimensioned in 3D, the realistic view, and a track dragged with push-and-shove">
 
@@ -121,7 +121,7 @@ cargo run --locked --profile ci -p sparksmith -- examples/esp32-s31-devboard/esp
 ## Licence and attribution
 
 - **Sparksmith core software** (desktop app, CLI, engine, SparkRoute autorouter, `route-infer`, automation/MCP, assistant, UI, generators, and internal crates) is dual-licensed under the **[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE-AGPL-3.0)** or a **[Sparksmith Commercial License](COMMERCIAL-LICENSE.md)** (see [`LICENSE`](LICENSE)).
-- **Outputs you design are 100% yours.** Schematics, PCB layouts, Gerbers, ODB++, IPC-2581, 3D models, BOMs, and firmware pinmaps created with Sparksmith are yours under whatever open or commercial licence you choose, with zero AGPL obligations.
+- **User designs and outputs:** Sparksmith claims no rights over schematics, PCB layouts, Gerbers, ODB++, IPC-2581, 3D models, BOMs, or firmware pinmaps created with Sparksmith — those belong to you under whatever open or commercial licence you choose. The `AGPL-3.0-only` license applies only to modifications, distribution, or network hosting of Sparksmith itself.
 - **Public SDK, ABI & contract crates** (`crates/generator-abi`, `crates/generator-sdk`, `crates/hub-contract`) are dual-licensed under the **[MIT License](LICENSE-MIT)** or the **[Apache License, Version 2.0](LICENSE-APACHE)**, at your option, so third-party plugin and Hub authors have zero friction.
 - **Shipped library data** in [`library/`](library) is dedicated to the public domain under `CC0-1.0` (with shipped parametric part files under `MIT OR Apache-2.0`), apart from the compiled generator plugins and the assistant and help texts; see [library/LICENSE.md](library/LICENSE.md).
 - **Trained neural weights** (`*.safetensors`, `model.json`) are governed by the **[Sparksmith Model License](MODEL-LICENSE.md)** (free for personal and commercial PCB design inside Sparksmith; non-competing).
