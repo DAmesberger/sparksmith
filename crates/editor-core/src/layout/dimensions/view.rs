@@ -184,7 +184,14 @@ pub fn reference_geometry(
             .into_iter()
             .find(|(p, _)| p == point)
             .map(|(_, at)| FeatureGeometry::Point { at })?,
-        BoardRef::Board(_) | BoardRef::FollowedFace(_) => return None,
+        BoardRef::Board(_) => return None,
+        BoardRef::FollowedFace(id) => project
+            .assembly_link
+            .as_deref()?
+            .references
+            .iter()
+            .find(|f| f.id == *id)
+            .map(|f| f.geometry)?,
         BoardRef::Part(f) => {
             let local = if f.is_model() {
                 model::find(project, f).and_then(|t| t.geometry)?

@@ -345,3 +345,124 @@ fn b4_the_link_survives_save_and_reopen() -> Fallible {
     assert!(Engine::from_file(bad).is_err());
     Ok(())
 }
+
+/// Direct part-to-followed-face dimensions:
+/// - `reference_status` and `view::reference_geometry` resolve against the
+///   stored `FollowedFace`.
+/// - When a followed face becomes `Lost`, `assembly.reference_lost` is raised
+///   (warning, blocks publishing, never fabrication) and no duplicate
+///   fabrication-blocking `board.reference_lost` is emitted.
+/// - `assembly.unlink` freezes `BoardRef::FollowedFace` into
+///   `BoardRef::Board(face.sketch)` so the part keeps its solved pose and
+///   constraint cleanly with zero lost references; undo restores the link and
+///   the `FollowedFace` reference.
+#[test]
+fn direct_part_to_followed_face_status_lost_and_unlink_freeze() -> Fallible {
+    use crate::layout::dimensions;
+    use crate::library::datum::DatumName;
+    use crate::library::footprint_source::DimKind;
+    use crate::model::dimension::{BoardRef, FeatureRef, PartDimension, PartRelation};
+
+    let (mut engine, instance) = linked()?;
+    let sketch_ref = SketchRef::Curve(SketchCurveId("l99".into()));
+    let trace = FeatureGeometry::Line {
+        a: [21.0, 0.0],
+        b: [21.0, 10.0],
+    };
+    let mut file = engine.to_file();
+    {
+        let link = file.project.assembly_link.as_deref_mut().ok_or("linked")?;
+        link.references.push(FollowedFace {
+            id: FollowedFaceId(1),
+            body: BodyName("Opening guide".into()),
+            face: FaceName("F3:side:l1".into()),
+            pick: [Nm::new(21_000_000)?, Nm::new(5_000_000)?, Nm::ZERO],
+            name: "Opening guide · edge face".into(),
+            geometry: trace,
+            status: ReferenceStatus::Resolved,
+            note: String::new(),
+            sketch: sketch_ref.clone(),
+            built_on: Vec::new(),
+        });
+        link.next_ref = 2;
+        let dim_id = file.project.allocate()?;
+        file.project.part_dimensions.push(PartDimension {
+            id: dim_id,
+            kind: PartRelation::Dim(DimKind::Distance),
+            refs: vec![
+                BoardRef::Part(FeatureRef::Datum {
+                    placement: instance,
+                    name: Some(DatumName("opening".into())),
+                }),
+                BoardRef::FollowedFace(FollowedFaceId(1)),
+            ],
+            value: Some(crate::library::footprint_source::DimValue::Fixed(1.0)),
+            reference: false,
+        });
+    }
+    engine = Engine::from_file(file)?;
+    let before = engine.project().clone();
+    let followed = BoardRef::FollowedFace(FollowedFaceId(1));
+
+    // Resolved followed face resolves cleanly in status and view geometry.
+    assert_eq!(
+        dimensions::reference_status(engine.project(), None, &followed),
+        ReferenceStatus::Resolved
+    );
+    assert_eq!(
+        dimensions::view::reference_geometry(engine.project(), None, &followed),
+        Some((trace, ReferenceStatus::Resolved))
+    );
+    assert!(dimensions::checks(engine.project()).is_empty());
+
+    // When the followed face disappears (status == Lost), `assembly.reference_lost`
+    // is reported as a warning and `dimensions::checks` emits no duplicate
+    // fabrication-blocking `board.reference_lost`.
+    let mut lost_project = engine.project().clone();
+    if let Some(link) = lost_project.assembly_link.as_deref_mut() {
+        link.references[0].status = ReferenceStatus::Lost;
+        link.references[0].note = "face removed".into();
+    }
+    assert_eq!(
+        dimensions::reference_status(&lost_project, None, &followed),
+        ReferenceStatus::Lost
+    );
+    assert!(
+        dimensions::checks(&lost_project).is_empty(),
+        "assembly.reference_lost owns lost followed faces"
+    );
+    assert!(
+        assembly_link::checks(&lost_project)
+            .iter()
+            .any(|f| f.code == ASSEMBLY_REFERENCE_LOST)
+    );
+
+    // `assembly.unlink` freezes `BoardRef::FollowedFace(1)` to `BoardRef::Board(sketch_ref)`
+    // while keeping the part's placement untouched and raising no lost-reference finding.
+    let pos_before = engine
+        .project()
+        .placement_of(instance)
+        .ok_or("placed")?
+        .position;
+    apply(&mut engine, AssemblyCommand::Unlink)?;
+    assert!(engine.project().assembly_link.is_none());
+    assert_eq!(
+        engine
+            .project()
+            .placement_of(instance)
+            .ok_or("placed")?
+            .position,
+        pos_before
+    );
+    assert_eq!(
+        engine.project().part_dimensions[0].refs[1],
+        BoardRef::Board(sketch_ref),
+        "unlink freezes FollowedFace onto the plain fixed board-sketch entity"
+    );
+    assert!(dimensions::checks(engine.project()).is_empty());
+
+    // Undo restores the link and the original `FollowedFace` reference.
+    engine.undo()?;
+    assert_eq!(*engine.project(), before);
+    Ok(())
+}

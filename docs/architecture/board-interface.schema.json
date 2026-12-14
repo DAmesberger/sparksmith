@@ -3678,6 +3678,36 @@
           },
           {
             "additionalProperties": false,
+            "description": "A package datum declared on the part (e.g. `opening`, `axis_led`), or\n`frame` (or `None`) for the part's placement anchor.",
+            "properties": {
+              "feature": {
+                "const": "datum",
+                "type": "string"
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DatumName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "placement": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "feature",
+              "placement"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "A face of the part's part file, by body, persistent face name and a\npick point on it (model frame, mm), traced in the board plane by the\nhost ([`ModelTrace`]). A name the part does not have is refused with\nits faces square to the board, each by name with a point on it.",
             "properties": {
               "face": {
@@ -6062,6 +6092,10 @@
         ],
         "type": "object"
       },
+      "DatumName": {
+        "description": "A datum's name inside its owner (`opening`, `axis_led`, `top`): lower\ncase `[a-z][a-z0-9_]*`, at most [`MAX_DATUM_NAME`] bytes. It is part of\nthe datum's key and token, so it is identity, unlike the display name.",
+        "type": "string"
+      },
       "DatumOwner": {
         "description": "The object a datum belongs to. Identity only: never a designator, a\nname or a build order.",
         "oneOf": [
@@ -6354,6 +6388,36 @@
               "feature",
               "placement",
               "name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A package datum declared on the part (e.g. `opening`, `axis_led`), or\n`frame` (or `None`) for the part's placement anchor.",
+            "properties": {
+              "feature": {
+                "const": "datum",
+                "type": "string"
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DatumName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "placement": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "feature",
+              "placement"
             ],
             "type": "object"
           },

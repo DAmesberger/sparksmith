@@ -8,6 +8,7 @@
 //! (docs/board-sketch-references.md §5.6).
 use crate::geometry::Point;
 use crate::ids::{Id, PackageRef, PadId};
+use crate::library::datum::DatumName;
 use crate::library::footprint_source::{DimKind, DimValue, GeomConstraint, SketchRef};
 use crate::model::board::ConstraintTarget;
 use schemars::JsonSchema;
@@ -131,6 +132,13 @@ pub enum FeatureRef {
     },
     /// An anchor authored by name in the part's model design.
     Anchor { placement: Id, name: AnchorName },
+    /// A package datum declared on the part (e.g. `opening`, `axis_led`), or
+    /// `frame` (or `None`) for the part's placement anchor.
+    Datum {
+        placement: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<DatumName>,
+    },
     /// A face of the part's part file, by body, persistent face name and a
     /// pick point on it (model frame, mm), traced in the board plane by the
     /// host ([`ModelTrace`]). A name the part does not have is refused with
@@ -154,6 +162,7 @@ impl FeatureRef {
             Self::Pad { placement, .. }
             | Self::Courtyard { placement, .. }
             | Self::Anchor { placement, .. }
+            | Self::Datum { placement, .. }
             | Self::Face { placement, .. }
             | Self::Edge { placement, .. }
             | Self::Vertex { placement, .. } => ConstraintTarget::Placement(*placement),

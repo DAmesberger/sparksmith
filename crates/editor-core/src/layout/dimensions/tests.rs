@@ -450,3 +450,173 @@ fn a_board_edit_may_lay_a_plane_vias_stub_anew_but_not_lose_the_via() -> Fallibl
     }
     Ok(())
 }
+
+/// Package datum references serialize cleanly (with an optional datum name
+/// falling back to the placement anchor) and resolve to their 2D part-frame
+/// geometry (`opening` volume -> mating line, `frame` / omitted -> origin,
+/// missing datum -> `board.reference_lost`).
+#[test]
+fn package_datum_feature_refs_round_trip_and_resolve_geometry() -> Fallible<()> {
+    use crate::library::datum::{
+        DatumFrame, DatumName, DatumProfile, PackageDatum, PackageDatumGeometry, PackageDatumOrigin,
+    };
+    use crate::library::package_model::{PackageEdit, edit_package};
+    use crate::units::Nm;
+
+    let named = BoardRef::Part(FeatureRef::Datum {
+        placement: 5,
+        name: Some(DatumName("opening".into())),
+    });
+    let named_json = serde_json::to_value(&named)?;
+    assert_eq!(
+        named_json,
+        serde_json::json!({"part": {"feature": "datum", "placement": 5, "name": "opening"}})
+    );
+    assert_eq!(serde_json::from_value::<BoardRef>(named_json)?, named);
+
+    let fallback = BoardRef::Part(FeatureRef::Datum {
+        placement: 5,
+        name: None,
+    });
+    let fallback_json = serde_json::to_value(&fallback)?;
+    assert_eq!(
+        fallback_json,
+        serde_json::json!({"part": {"feature": "datum", "placement": 5}})
+    );
+    assert_eq!(serde_json::from_value::<BoardRef>(fallback_json)?, fallback);
+
+    // Invalid datum name fails structural validation.
+    let mut bad = to_right(5);
+    bad.refs[0] = BoardRef::Part(FeatureRef::Datum {
+        placement: 5,
+        name: Some(DatumName("Bad Name!".into())),
+    });
+    assert!(validate(&with(vec![bad])).is_err());
+
+    // Add an opening volume datum (vertical mating plane facing -Y, 8 mm wide)
+    // and an axis datum to the demo package, then verify `features::geometry`.
+    let engine = Engine::demo()?;
+    let mut project = engine.project().clone();
+    let part = project.placements.first().ok_or("no part")?.instance;
+    let instance = project.instance(part).ok_or("instance")?;
+    let pkg_ref = crate::instances::resolve(&project.library, instance)?
+        .physical
+        .ok_or("physical")?
+        .package;
+    let pkg_id = pkg_ref.id;
+    let pkg_rev = pkg_ref.revision;
+    let opening = PackageDatum {
+        name: DatumName("opening".into()),
+        geometry: PackageDatumGeometry::Volume {
+            frame: DatumFrame {
+                origin_nm: [Nm::ZERO, Nm::new(-3_000_000)?, Nm::new(2_000_000)?],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+            },
+            profile: DatumProfile::Rect {
+                size_nm: [Nm::new(8_000_000)?, Nm::new(2_500_000)?],
+                corner_radius_nm: Nm::new(1_250_000)?,
+            },
+            height_nm: Nm::new(2_000_000)?,
+        },
+        clearance_nm: Some(Nm::new(300_000)?),
+        external: true,
+        origin: PackageDatumOrigin::Authored,
+    };
+    let axis = PackageDatum {
+        name: DatumName("axis_led".into()),
+        geometry: PackageDatumGeometry::Axis {
+            point_nm: [Nm::new(1_500_000)?, Nm::new(-500_000)?, Nm::ZERO],
+            direction: [0.0, 0.0, 1.0],
+            diameter_nm: Some(Nm::new(2_000_000)?),
+        },
+        clearance_nm: None,
+        external: true,
+        origin: PackageDatumOrigin::Authored,
+    };
+    let entry = project
+        .library
+        .packages
+        .iter_mut()
+        .find(|p| p.id == pkg_id && p.revision == pkg_rev)
+        .ok_or("package entry")?;
+    entry.definition = edit_package(
+        &entry.definition,
+        &[PackageEdit::AddDatum(opening), PackageEdit::AddDatum(axis)],
+    )?;
+    let to_part = entry.definition.placement.transform();
+
+    // `frame` and `None` both fall back to the placement anchor at [0, 0].
+    for name in [None, Some(DatumName("frame".into()))] {
+        assert_eq!(
+            features::geometry(
+                &project,
+                &FeatureRef::Datum {
+                    placement: part,
+                    name,
+                }
+            )?,
+            FeatureGeometry::Point { at: [0.0, 0.0] }
+        );
+    }
+
+    // `opening` projects to a horizontal 8 mm line centred at the mating plane origin.
+    let opening_geom = features::geometry(
+        &project,
+        &FeatureRef::Datum {
+            placement: part,
+            name: Some(DatumName("opening".into())),
+        },
+    )?;
+    let expected_origin = to_part.apply([0.0, -3.0, 2.0]);
+    match opening_geom {
+        FeatureGeometry::Line { a, b } => {
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            assert!(
+                (mid[0] - expected_origin[0]).abs() < 1e-9,
+                "{opening_geom:?}"
+            );
+            assert!(
+                (mid[1] - expected_origin[1]).abs() < 1e-9,
+                "{opening_geom:?}"
+            );
+            assert!((len - 8.0).abs() < 1e-9, "{opening_geom:?}");
+        }
+        other => return Err(format!("expected mating line, got {other:?}").into()),
+    }
+
+    // `axis_led` projects to its axis centre point.
+    let axis_geom = features::geometry(
+        &project,
+        &FeatureRef::Datum {
+            placement: part,
+            name: Some(DatumName("axis_led".into())),
+        },
+    )?;
+    let expected_axis = to_part.apply([1.5, -0.5, 0.0]);
+    match axis_geom {
+        FeatureGeometry::Point { at } => {
+            assert!((at[0] - expected_axis[0]).abs() < 1e-9, "{axis_geom:?}");
+            assert!((at[1] - expected_axis[1]).abs() < 1e-9, "{axis_geom:?}");
+        }
+        other => return Err(format!("expected axis point, got {other:?}").into()),
+    }
+
+    // A missing package datum reports `board.reference_lost`.
+    let mut missing = to_right(part);
+    missing.refs[0] = BoardRef::Part(FeatureRef::Datum {
+        placement: part,
+        name: Some(DatumName("nonexistent".into())),
+    });
+    missing.id = project.allocate()?;
+    project.part_dimensions.push(missing);
+    let findings = checks(&project);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == REFERENCE_LOST && f.message.contains("datum ‘nonexistent’")),
+        "{findings:#?}"
+    );
+    Ok(())
+}

@@ -1117,3 +1117,571 @@ fn live_auto_reload_detects_disk_update_and_refreshes_clearance_hull() -> TestRe
     );
     Ok(())
 }
+
+/// The board sketch's `width` dimension and an end of its `right` edge, by
+/// their sketch ids.
+fn width_and_right(session: &Session) -> TestResult<(SketchConstraintId, SketchPointId)> {
+    let BoardShape::Sketch(sketch) = &session.engine().project().board_shape else {
+        return Err("a sketch board".into());
+    };
+    let stored: Value = serde_json::from_str(&sketch.sketch.0)?;
+    let width = stored["constraints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|k| k["param"] == "width")
+        .and_then(|k| k["id"].as_str())
+        .ok_or("the width dimension")?;
+    let right = &sketch
+        .edges
+        .iter()
+        .find(|e| e.name.0 == "right")
+        .ok_or("the right edge")?
+        .curve
+        .0;
+    let end = stored["curves"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == right.as_str())
+        .and_then(|c| c["a"].as_u64())
+        .and_then(|a| usize::try_from(a).ok())
+        .and_then(|a| stored["points"].get(a))
+        .and_then(|p| p["id"].as_str())
+        .ok_or("an end of the right edge")?;
+    Ok((SketchConstraintId(width.into()), SketchPointId(end.into())))
+}
+
+/// Find J1's existing X-axis dimension (`width / 2`) in the ESP32 example.
+fn j1_x_dimension_id(session: &Session, j1: u64) -> TestResult<u64> {
+    use sparksmith_core::model::board::ConstraintTarget;
+    use sparksmith_core::model::dimension::{BoardRef, FeatureRef};
+    session
+        .engine()
+        .project()
+        .part_dimensions
+        .iter()
+        .find(|d| {
+            d.refs.len() == 2
+                && matches!(
+                    d.refs.first(),
+                    Some(BoardRef::Part(FeatureRef::Origin {
+                        target: ConstraintTarget::Placement(p)
+                    })) if *p == j1
+                )
+                && matches!(d.refs.get(1), Some(BoardRef::Board(_)))
+                && matches!(d.value, Some(DimValue::Expr(_)))
+        })
+        .map(|d| d.id)
+        .ok_or_else(|| "J1's X dimension".into())
+}
+
+/// Simultaneous two-way backpropagation: a linked SolidCraft design owns both
+/// a right wall (driven by `outer_w`) and a connector opening guide (also
+/// shifted by `outer_w`). In Sparksmith, the board's `right` edge follows the
+/// wall at 0.5 mm clearance AND connector `J1` (`J1.opening`) is dimensioned
+/// directly 1.0 mm from the followed opening guide face.
+///
+/// Shifting `outer_w` by +3.0 mm in SolidCraft:
+/// - `assembly.preview` lists BOTH `"Board edge right, 3 mm along X"` and
+///   `"J1, 3 mm along X"` with zero `assembly.cycle` findings.
+/// - `assembly.update` moves BOTH the board's right edge and `J1` by +3.0 mm
+///   in ONE atomic undo step (`project.undo` restores both!).
+/// - Also verifies `assembly.unlink` freezes the direct constraint onto the
+///   plain fixed sketch geometry (keeping J1's pose with zero lost references)
+///   and a disappeared face in SolidCraft reports `assembly.reference_lost`
+///   without blocking fabrication or moving J1.
+#[test]
+fn direct_part_to_followed_face_backpropagates_board_and_connector_atomically() -> TestResult {
+    use sparksmith_core::layout::dimensions::DimensionCommand;
+    use sparksmith_core::library::datum::DatumName;
+    use sparksmith_core::model::dimension::{
+        BoardRef, FeatureRef, FollowedFaceId, PartDimensionSpec, PartRelation,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let design = dir.path().join("board.solidcraft");
+    let assembly_path = dir.path().join("assembly.solidcraft");
+    let mut session = open(dir.path())?;
+    let j1 = instance(&session, "J1")?;
+    let opening = format!("i{j1}.opening");
+    let (right_a, _) = edge(&session, "right")?;
+    let right_x = right_a[0];
+    let j1_start = position(&session, "J1")?;
+    publish(&mut session, &design, "interface")?;
+
+    // Build a linked SolidCraft design where `outer_w` shifts both the right
+    // wall (0.5 mm outside the board's right edge) and an independent connector
+    // opening guide face (1.0 mm to the right of J1's opening centre).
+    let save_assembly = |delta_x: f64, include_guide: bool| -> TestResult {
+        let mut doc = LinkedDesign::new("Assembly")?;
+        let bodies = doc.link(&design.display().to_string(), "Board")?;
+        assert!(bodies.iter().any(|b| b == &opening), "{bodies:?}");
+        doc.set_parameter("outer_w", &format!("{} mm", right_x + 0.5 + delta_x))?;
+        doc.solid_box(
+            "Right wall",
+            [right_x + 0.5 + delta_x, -2.0, -2.0],
+            [2.0, 70.0, 12.0],
+        )?;
+        if include_guide {
+            doc.solid_box(
+                "Opening guide",
+                [j1_start[0] + 1.0 + delta_x, -3.0, -2.0],
+                [2.0, 6.0, 12.0],
+            )?;
+        }
+        let errors = doc.feature_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        let _ = std::fs::remove_file(&assembly_path);
+        doc.save(crate::native_files::new_file(
+            &assembly_path.display().to_string(),
+        ))?;
+        Ok(())
+    };
+
+    let inner_x_face = |body: &str| -> TestResult<(String, [f64; 3])> {
+        let (mut doc, newer) = LinkedDesign::open(&assembly_path.display().to_string())?;
+        assert!(!newer);
+        let face = faces(&mut doc, body)?
+            .into_iter()
+            .find(|f| f.normal.is_some_and(|n| n[0] < -0.99))
+            .ok_or_else(|| format!("{body}'s inner -X face"))?;
+        Ok((face.name, face.point))
+    };
+
+    save_assembly(0.0, true)?;
+    link(&mut session, &assembly_path, &design)?;
+
+    // Follow both the right wall inner face and the opening guide face.
+    let (wall_face, wall_pick) = inner_x_face("Right wall")?;
+    let revision = session.engine().revision();
+    let followed_wall = ok(
+        &mut session,
+        json!({"command": "assembly.follow", "params": with(files(&assembly_path, &design), json!({
+            "body": "Right wall", "face": wall_face, "pick": wall_pick,
+            "name": "Right wall · inner face", "expected_revision": revision}))}),
+    )?;
+    let wall_curve = followed_wall["assembly"]["references"][0]["sketch"]["curve"]
+        .as_str()
+        .ok_or("wall fixed line")?
+        .to_owned();
+
+    let (guide_face, guide_pick) = inner_x_face("Opening guide")?;
+    let revision = session.engine().revision();
+    let followed_guide = ok(
+        &mut session,
+        json!({"command": "assembly.follow", "params": with(files(&assembly_path, &design), json!({
+            "body": "Opening guide", "face": guide_face, "pick": guide_pick,
+            "name": "Opening guide · inner face", "expected_revision": revision}))}),
+    )?;
+    let guide_ref_id = followed_guide["assembly"]["references"][1]["id"]
+        .as_u64()
+        .ok_or("guide ref id")? as u32;
+    assert_eq!(guide_ref_id, 2);
+
+    // 1. Constrain board's `right` edge 0.5 mm from the followed right wall
+    //    (replacing the `width` sketch constraint while keeping the `width`
+    //    parameter for derived board expressions).
+    let (width_constraint, right_end) = width_and_right(&session)?;
+    apply(
+        &mut session,
+        Operation::Board(BoardCommand::Edit {
+            edits: vec![
+                BoardEdit::Sketch {
+                    edit: SketchEdit::Delete {
+                        ids: vec![SketchRef::Constraint(width_constraint)],
+                    },
+                },
+                BoardEdit::Sketch {
+                    edit: SketchEdit::AddDimension {
+                        kind: DimKind::Distance,
+                        refs: vec![
+                            SketchRef::Point(right_end),
+                            SketchRef::Curve(SketchCurveId(wall_curve)),
+                        ],
+                        value: DimValue::Fixed(0.5),
+                    },
+                },
+            ],
+        }),
+    )?;
+    assert!((edge(&session, "right")?.0[0] - right_x).abs() <= 1e-9);
+
+    // 2. Replace J1's X dimension with a direct 1.0 mm constraint from
+    //    `J1.opening` to `BoardRef::FollowedFace(guide_ref_id)`.
+    let old_x_dim = j1_x_dimension_id(&session, j1)?;
+    apply(
+        &mut session,
+        Operation::Dimension(DimensionCommand::Delete { id: old_x_dim }),
+    )?;
+    apply(
+        &mut session,
+        Operation::Dimension(DimensionCommand::Add {
+            dimension: PartDimensionSpec {
+                kind: PartRelation::Dim(DimKind::Distance),
+                refs: vec![
+                    BoardRef::Part(FeatureRef::Datum {
+                        placement: j1,
+                        name: Some(DatumName("opening".into())),
+                    }),
+                    BoardRef::FollowedFace(FollowedFaceId(guide_ref_id)),
+                ],
+                value: Some(DimValue::Fixed(1.0)),
+                reference: false,
+            },
+        }),
+    )?;
+    let j1_before = position(&session, "J1")?;
+    assert!(
+        (j1_before[0] - j1_start[0]).abs() <= 1e-6 && (j1_before[1] - j1_start[1]).abs() <= 1e-6,
+        "J1 stays in place at initial 1.0 mm offset: {j1_before:?} vs {j1_start:?}"
+    );
+    assert_eq!(status(&mut session)?["state"], "linked");
+
+    // 3. Shift `outer_w` by +3.0 mm in SolidCraft -> BOTH board right edge and
+    //    J1 must backpropagate together!
+    save_assembly(3.0, true)?;
+    assert_eq!(inner_x_face("Right wall")?.0, wall_face);
+    assert_eq!(inner_x_face("Opening guide")?.0, guide_face);
+
+    let before_update = session.engine().project().clone();
+    let revision = session.engine().revision();
+    let preview = ok(
+        &mut session,
+        json!({"command": "assembly.preview", "params": files(&assembly_path, &design)}),
+    )?;
+    assert!(preview["refused"].is_null(), "{preview}");
+    assert_eq!(preview["changed"], true);
+    let preview_findings = preview["findings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !preview_findings
+            .iter()
+            .any(|f| f["code"] == "assembly.cycle"),
+        "no cycle expected: {preview_findings:?}"
+    );
+    let summaries: Vec<&str> = preview["objects"]
+        .as_array()
+        .ok_or("objects")?
+        .iter()
+        .filter_map(|o| o["summary"].as_str())
+        .collect();
+    assert!(
+        summaries.contains(&"Board edge right, 3 mm along X"),
+        "preview must report board right edge moving 3 mm along X: {summaries:?}"
+    );
+    assert!(
+        summaries.contains(&"J1, 3 mm along X"),
+        "preview must report J1 moving 3 mm along X: {summaries:?}"
+    );
+
+    // Apply in ONE atomic undo step.
+    ok(
+        &mut session,
+        json!({"command": "assembly.update", "params": with(files(&assembly_path, &design), json!({
+            "expect_hash": preview["expect_hash"], "expected_revision": revision}))}),
+    )?;
+    assert_eq!(session.engine().revision(), revision + 1, "one atomic step");
+    let (right_after_a, right_after_b) = edge(&session, "right")?;
+    assert!(
+        (right_after_a[0] - (right_x + 3.0)).abs() <= 1e-6
+            && (right_after_b[0] - (right_x + 3.0)).abs() <= 1e-6,
+        "board right edge moved +3 mm: {right_after_a:?} .. {right_after_b:?}"
+    );
+    let j1_after = position(&session, "J1")?;
+    assert!(
+        (j1_after[0] - (j1_before[0] + 3.0)).abs() <= 1e-6,
+        "J1 moved +3 mm along X: {j1_before:?} -> {j1_after:?}"
+    );
+    assert!(
+        (j1_after[1] - j1_before[1]).abs() <= 1e-6,
+        "J1 kept Y: {j1_before:?} -> {j1_after:?}"
+    );
+    assert_eq!(status(&mut session)?["state"], "linked");
+    assert!(preflight(&mut session, "assembly.cycle")?.is_empty());
+
+    // ONE undo restores BOTH the board right edge AND J1!
+    undo(&mut session)?;
+    assert_eq!(
+        *session.engine().project(),
+        before_update,
+        "one Ctrl+Z restores both board right edge and J1"
+    );
+
+    // Re-apply the +3 mm update, then verify `assembly.unlink` freezes the
+    // direct constraint cleanly (keeping J1's position, zero lost refs), and
+    // undo restores the live FollowedFace constraint.
+    let revision = session.engine().revision();
+    ok(
+        &mut session,
+        json!({"command": "assembly.update", "params": with(files(&assembly_path, &design), json!({
+            "expect_hash": preview["expect_hash"], "expected_revision": revision}))}),
+    )?;
+    let before_unlink = session.engine().project().clone();
+    apply(
+        &mut session,
+        Operation::Assembly(sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink),
+    )?;
+    assert!(session.engine().project().assembly_link.is_none());
+    assert_eq!(position(&session, "J1")?, j1_after);
+    assert!(preflight(&mut session, "board.reference_lost")?.is_empty());
+    assert!(preflight(&mut session, "assembly.reference_lost")?.is_empty());
+    undo(&mut session)?;
+    assert_eq!(*session.engine().project(), before_unlink);
+
+    // Finally, verify a disappeared followed face in SolidCraft reports
+    // `assembly.reference_lost` (warning, does not block fabrication) and keeps
+    // J1 at its solved position with zero `board.reference_lost`.
+    save_assembly(3.0, false)?;
+    let lost_preview = ok(
+        &mut session,
+        json!({"command": "assembly.preview", "params": files(&assembly_path, &design)}),
+    )?;
+    assert!(lost_preview["refused"].is_null(), "{lost_preview}");
+    let revision = session.engine().revision();
+    ok(
+        &mut session,
+        json!({"command": "assembly.update", "params": with(files(&assembly_path, &design), json!({
+            "expect_hash": lost_preview["expect_hash"], "expected_revision": revision}))}),
+    )?;
+    assert_eq!(
+        position(&session, "J1")?,
+        j1_after,
+        "J1 stays put when face disappears"
+    );
+    assert_eq!(status(&mut session)?["state"], "broken_reference");
+    let lost_items = preflight(&mut session, "assembly.reference_lost")?;
+    assert_eq!(lost_items.len(), 1, "{lost_items:?}");
+    assert_eq!(lost_items[0]["severity"], "warning");
+    assert!(
+        preflight(&mut session, "board.reference_lost")?.is_empty(),
+        "lost followed face is reported by assembly.reference_lost, not fabrication-blocking board.reference_lost"
+    );
+    Ok(())
+}
+
+/// Negative cycle test: when a linked SolidCraft design cuts `"USB opening"`
+/// from J1's own published `i<j1>.opening` datum AND J1 in Sparksmith directly
+/// follows a side face of that cutout, `assembly.cycle` triggers immediately
+/// as an unwaivable error naming `J1 opening` and `USB opening`. Removing the
+/// followed face cleanly drops the direct constraint, keeps J1's pose, and
+/// breaks the loop.
+#[test]
+fn direct_part_to_followed_face_cut_from_own_datum_triggers_assembly_cycle() -> TestResult {
+    use sparksmith_core::interface::assembly_link::AssemblyCommand;
+    use sparksmith_core::layout::dimensions::DimensionCommand;
+    use sparksmith_core::library::datum::DatumName;
+    use sparksmith_core::model::dimension::{
+        BoardRef, FeatureRef, FollowedFaceId, PartDimensionSpec, PartRelation,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let design = dir.path().join("board.solidcraft");
+    let assembly_path = dir.path().join("assembly.solidcraft");
+    let mut session = open(dir.path())?;
+    let j1 = instance(&session, "J1")?;
+    let opening = format!("i{j1}.opening");
+    let j1_before = position(&session, "J1")?;
+    publish(&mut session, &design, "interface")?;
+
+    // Build a linked design whose `"USB opening"` feature projects J1's
+    // published `i<j1>.opening` datum (its top face, a rectangle in XY) onto
+    // a horizontal plane and extrudes it vertically, giving planar vertical
+    // faces square to the board that depend on J1's opening by position.
+    let mut built = LinkedDesign::new("Assembly")?;
+    let bodies = built.link(&design.display().to_string(), "Board")?;
+    assert!(bodies.iter().any(|b| b == &opening), "{bodies:?}");
+    let top_of_opening = built
+        .faces(&opening)?
+        .into_iter()
+        .find(|f| f.normal.is_some_and(|n| n[2] > 0.99))
+        .ok_or("J1 opening's top planar face")?;
+    built.projected(
+        "USB opening",
+        [[0.0, 0.0, -2.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        &opening,
+        top_of_opening.point,
+        6.0,
+        sparksmith_solidcraft::linked_design::Operation::New,
+    )?;
+    let errors = built.feature_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+    built.save(crate::native_files::new_file(
+        &assembly_path.display().to_string(),
+    ))?;
+    link(&mut session, &assembly_path, &design)?;
+
+    // Follow a vertical side face of `"USB opening"` (normal along +X/-X).
+    let (mut doc, newer) = LinkedDesign::open(&assembly_path.display().to_string())?;
+    assert!(!newer);
+    let cutout_face = faces(&mut doc, "USB opening")?
+        .into_iter()
+        .find(|f| f.normal.is_some_and(|n| n[0] > 0.95))
+        .ok_or("a vertical side face of the USB opening feature")?;
+
+    let revision = session.engine().revision();
+    let followed = ok(
+        &mut session,
+        json!({"command": "assembly.follow", "params": with(files(&assembly_path, &design), json!({
+            "body": "USB opening", "face": cutout_face.name, "pick": cutout_face.point,
+            "name": "USB opening · side face", "expected_revision": revision}))}),
+    )?;
+    let cutout_ref = &followed["assembly"]["references"][0];
+    let cutout_ref_id = cutout_ref["id"].as_u64().ok_or("ref id")? as u32;
+    let built_on = cutout_ref["built_on"].as_array().ok_or("built_on")?;
+    assert!(
+        built_on
+            .iter()
+            .any(|c| c["feature"] == "USB opening" && c["token"] == opening.as_str()),
+        "cutout side face must be built on J1's opening datum: {built_on:?}"
+    );
+    // Before constraining J1 to it, there is no loop.
+    assert_eq!(status(&mut session)?["state"], "linked");
+
+    // Measure the current horizontal distance from J1's opening centre to the
+    // cutout side face, then replace J1's X dimension with a direct constraint
+    // to that followed face.
+    let dist_mm = (cutout_face.point[0] - j1_before[0]).abs();
+    let old_x_dim = j1_x_dimension_id(&session, j1)?;
+    apply(
+        &mut session,
+        Operation::Dimension(DimensionCommand::Delete { id: old_x_dim }),
+    )?;
+    apply(
+        &mut session,
+        Operation::Dimension(DimensionCommand::Add {
+            dimension: PartDimensionSpec {
+                kind: PartRelation::Dim(DimKind::Distance),
+                refs: vec![
+                    BoardRef::Part(FeatureRef::Datum {
+                        placement: j1,
+                        name: Some(DatumName("opening".into())),
+                    }),
+                    BoardRef::FollowedFace(FollowedFaceId(cutout_ref_id)),
+                ],
+                value: Some(DimValue::Fixed(dist_mm)),
+                reference: false,
+            },
+        }),
+    )?;
+
+    // `assembly.cycle` triggers immediately!
+    let looped = status(&mut session)?;
+    assert_eq!(looped["state"], "cycle", "{looped}");
+    assert_eq!(looped["words"], "board and linked design in a loop");
+    let cycle_findings: Vec<&Value> = looped["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["code"] == "assembly.cycle")
+        .collect();
+    let [cycle] = cycle_findings.as_slice() else {
+        return Err(format!("expected one assembly.cycle finding: {looped}").into());
+    };
+    let msg = cycle["message"].as_str().ok_or("cycle message")?;
+    assert!(
+        msg.contains("J1 opening")
+            && msg.contains("USB opening · side face")
+            && msg.contains("‘USB opening’"),
+        "{msg}"
+    );
+    assert_eq!(
+        cycle["objects"][0]["id"], j1,
+        "cycle finding locates J1: {cycle}"
+    );
+    let preflight_cycles = preflight(&mut session, "assembly.cycle")?;
+    let [item] = preflight_cycles.as_slice() else {
+        return Err(format!("preflight must list assembly.cycle: {preflight_cycles:?}").into());
+    };
+    assert_eq!(item["severity"], "error");
+
+    // Removing the followed face cleanly drops J1's direct constraint to it,
+    // keeps J1 at its solved position, and clears the cycle.
+    let j1_at_loop = position(&session, "J1")?;
+    apply(
+        &mut session,
+        Operation::Assembly(AssemblyCommand::RemoveReference {
+            id: FollowedFaceId(cutout_ref_id),
+        }),
+    )?;
+    assert_eq!(position(&session, "J1")?, j1_at_loop);
+    assert_eq!(status(&mut session)?["state"], "linked");
+    assert!(preflight(&mut session, "assembly.cycle")?.is_empty());
+    assert!(preflight(&mut session, "board.reference_lost")?.is_empty());
+
+    // Undo restores the reference, dimension, and cycle.
+    undo(&mut session)?;
+    assert_eq!(status(&mut session)?["state"], "cycle");
+    Ok(())
+}
+
+/// Direct part-to-followed-face constraint against a cylindrical axis point
+/// (followed boss axis -> `FeatureGeometry::Point`) using the fallback
+/// placement anchor (`FeatureRef::Datum { name: None }`) and explicit `frame`
+/// datum (`FeatureRef::Datum { name: Some("frame") }`).
+#[test]
+fn direct_part_to_followed_cylinder_axis_and_frame_fallback() -> TestResult {
+    use sparksmith_core::layout::dimensions::DimensionCommand;
+    use sparksmith_core::library::datum::DatumName;
+    use sparksmith_core::model::dimension::{
+        BoardRef, FeatureRef, FollowedFaceId, PartDimensionSpec, PartRelation,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let design = dir.path().join("board.solidcraft");
+    let assembly_path = dir.path().join("assembly.solidcraft");
+    let mut session = open(dir.path())?;
+    let j1 = instance(&session, "J1")?;
+    let opening = format!("i{j1}.opening");
+    publish(&mut session, &design, "interface")?;
+
+    // `linked_design` builds a cylindrical `"Boss"` under mounting hole 1
+    // (axis at [3.5, 3.5]). Follow its cylindrical wall (a Point trace in the
+    // board plane!) and constrain a free part's placement anchor (`name: None`
+    // and `name: Some("frame")`) directly to it.
+    save_linked_design(&design, &opening, FAR_WALL_Y, &assembly_path)?;
+    link(&mut session, &assembly_path, &design)?;
+
+    let (mut doc, newer) = LinkedDesign::open(&assembly_path.display().to_string())?;
+    assert!(!newer);
+    let cyl = faces(&mut doc, "Boss")?
+        .into_iter()
+        .find(|f| f.normal.is_none())
+        .ok_or("Boss cylindrical wall")?;
+
+    let revision = session.engine().revision();
+    let followed = ok(
+        &mut session,
+        json!({"command": "assembly.follow", "params": with(files(&assembly_path, &design), json!({
+            "body": "Boss", "face": cyl.name, "pick": cyl.point,
+            "name": "Boss · axis", "expected_revision": revision}))}),
+    )?;
+    let boss_ref = &followed["assembly"]["references"][0];
+    assert_eq!(boss_ref["geometry"]["shape"], "point", "{boss_ref}");
+    let boss_ref_id = boss_ref["id"].as_u64().ok_or("boss ref id")? as u32;
+
+    // Pick a part on the board (e.g. SW2) and check `FeatureRef::Datum` with
+    // `name: None` (fallback to placement anchor) and `name: Some("frame")`
+    // as reference dimensions against the followed cylinder axis point.
+    let sw2 = instance(&session, "SW2")?;
+    for name in [None, Some(DatumName("frame".into()))] {
+        apply(
+            &mut session,
+            Operation::Dimension(DimensionCommand::Add {
+                dimension: PartDimensionSpec {
+                    kind: PartRelation::Dim(DimKind::Distance),
+                    refs: vec![
+                        BoardRef::Part(FeatureRef::Datum {
+                            placement: sw2,
+                            name,
+                        }),
+                        BoardRef::FollowedFace(FollowedFaceId(boss_ref_id)),
+                    ],
+                    value: None,
+                    reference: true,
+                },
+            }),
+        )?;
+    }
+    assert!(preflight(&mut session, "board.reference_lost")?.is_empty());
+    Ok(())
+}

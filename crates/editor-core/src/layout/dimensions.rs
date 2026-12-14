@@ -28,11 +28,12 @@ use crate::library::footprint_source::{
 };
 use crate::library::{Outline, Segment};
 use crate::model::Project;
+use crate::model::assembly_link::FollowedFace;
 use crate::model::board::{BoardShape, BoardSketch, ConstraintTarget};
 pub use crate::model::dimension::FeatureGeometry;
 use crate::model::dimension::{
-    BoardRef, FeatureRef, MAX_DIMENSION_REFS, PartAxis, PartDimension, PartDimensionSpec,
-    PartRelation, ReferenceStatus,
+    BoardRef, FeatureRef, FollowedFaceId, MAX_DIMENSION_REFS, PartAxis, PartDimension,
+    PartDimensionSpec, PartRelation, ReferenceStatus,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -224,10 +225,27 @@ fn check_new(project: &Project, d: &PartDimension) -> Result<()> {
     let ids = board_ids(project);
     for r in &d.refs {
         match r {
-            BoardRef::FollowedFace(_) => {
-                return Err(Error::Unsupported(
-                    "layout.dimension: followed faces are not yet supported".into(),
-                ));
+            BoardRef::FollowedFace(id) => {
+                let face = followed_face(project, *id).ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "layout.dimension_reference: no followed face {}",
+                        id.0
+                    ))
+                })?;
+                if face.status == ReferenceStatus::Lost {
+                    return Err(Error::Conflict(format!(
+                        "layout.dimension_reference: {} is lost; pick it again before \
+                         dimensioning to it",
+                        face.name
+                    )));
+                }
+                if ids.as_ref().is_some_and(|ids| !ids.contains(&face.sketch)) {
+                    return Err(Error::NotFound(format!(
+                        "layout.dimension_reference: followed face {} has no geometry in the \
+                         board sketch",
+                        face.name
+                    )));
+                }
             }
             BoardRef::Board(SketchRef::Constraint(_)) => {
                 return Err(Error::Invalid(
@@ -293,28 +311,63 @@ pub fn board_ids(project: &Project) -> Option<BTreeSet<SketchRef>> {
     )
 }
 
+fn followed_face(project: &Project, id: FollowedFaceId) -> Option<&FollowedFace> {
+    project
+        .assembly_link
+        .as_deref()?
+        .references
+        .iter()
+        .find(|r| r.id == id)
+}
+
+/// Replace each `BoardRef::FollowedFace(id)` with the board-sketch entity
+/// (`BoardRef::Board(face.sketch)`) that holds its fixed trace, so the sketch
+/// solver constrains parts directly against that fixed geometry.
+fn resolve_followed_faces(project: &Project, d: &PartDimension) -> PartDimension {
+    let mut out = d.clone();
+    for r in &mut out.refs {
+        if let BoardRef::FollowedFace(id) = r
+            && let Some(face) = followed_face(project, *id)
+        {
+            *r = BoardRef::Board(face.sketch.clone());
+        }
+    }
+    out
+}
+
 /// How one reference resolves now (§5.5): a 3D model reference as its
-/// host trace says ([`model::status`]); any other one is found or lost.
+/// host trace says ([`model::status`]), a followed face as its assembly link
+/// snapshot says; any other one is found or lost.
 pub fn reference_status(
     project: &Project,
     ids: Option<&BTreeSet<SketchRef>>,
     r: &BoardRef,
 ) -> ReferenceStatus {
-    let found = match r {
-        BoardRef::Board(b) => ids.is_none_or(|ids| ids.contains(b)),
-        BoardRef::FollowedFace(_) => false,
+    match r {
+        BoardRef::Board(b) => {
+            if ids.is_none_or(|ids| ids.contains(b)) {
+                ReferenceStatus::Resolved
+            } else {
+                ReferenceStatus::Lost
+            }
+        }
+        BoardRef::FollowedFace(id) => match followed_face(project, *id) {
+            Some(face) if ids.is_none_or(|ids| ids.contains(&face.sketch)) => face.status,
+            _ => ReferenceStatus::Lost,
+        },
         BoardRef::Part(f) if f.is_model() => {
             if !features::target_exists(project, f.target()) {
                 return ReferenceStatus::Lost;
             }
-            return model::status(project, f);
+            model::status(project, f)
         }
-        BoardRef::Part(f) => features::geometry(project, f).is_ok(),
-    };
-    if found {
-        ReferenceStatus::Resolved
-    } else {
-        ReferenceStatus::Lost
+        BoardRef::Part(f) => {
+            if features::geometry(project, f).is_ok() {
+                ReferenceStatus::Resolved
+            } else {
+                ReferenceStatus::Lost
+            }
+        }
     }
 }
 
@@ -364,6 +417,15 @@ pub fn checks(project: &Project) -> Vec<Finding> {
             if status == ReferenceStatus::Resolved {
                 continue;
             }
+            // A followed face that still exists in the assembly link (as Lost
+            // or Inexact) is already reported by `interface::assembly_link::checks`
+            // as `assembly.reference_lost` / `assembly.reference_inexact` (which
+            // blocks publishing rather than fabrication output).
+            if let BoardRef::FollowedFace(id) = r
+                && followed_face(project, *id).is_some()
+            {
+                continue;
+            }
             let objects = target.map_or_else(|| vec![ObjectRef::Board], objects_of);
             if let BoardRef::Part(f) = r
                 && f.is_model()
@@ -389,6 +451,14 @@ pub fn checks(project: &Project) -> Vec<Finding> {
                 ),
                 BoardRef::Part(FeatureRef::Anchor { placement, name }) => format!(
                     "{} is dimensioned by anchor ‘{}’, which it no longer has",
+                    super::outline::part_name(project, *placement),
+                    name.0
+                ),
+                BoardRef::Part(FeatureRef::Datum {
+                    placement,
+                    name: Some(name),
+                }) => format!(
+                    "{} is dimensioned by datum ‘{}’, which it no longer has",
                     super::outline::part_name(project, *placement),
                     name.0
                 ),
@@ -621,6 +691,7 @@ fn untouched(before: &Project, after: &Project) -> bool {
     let (a, b) = (&before.library, &after.library);
     before.board_size == after.board_size
         && before.board_shape == after.board_shape
+        && before.assembly_link == after.assembly_link
         && same(&*before.part_dimensions, &*after.part_dimensions)
         && same(&*before.placements, &*after.placements)
         && same(&*before.instances, &*after.instances)
@@ -701,11 +772,16 @@ fn solve_component(
         BoardShape::Sketch(prev) if prev.as_ref() != board => Some(prev.as_ref()),
         _ => None,
     };
+    let resolved_dims: Vec<PartDimension> = c
+        .dimensions
+        .iter()
+        .map(|d| resolve_followed_faces(project, d))
+        .collect();
     let solution = evaluator.solve_parts(&PartsRequest {
         board,
         previous_board,
         parts: &parts,
-        dimensions: &c.dimensions,
+        dimensions: &resolved_dims,
         drags: &drags,
     })?;
     if matches!(
@@ -765,14 +841,17 @@ pub fn follow(
     let invalid = project.board_shape.invalid();
     let board_changed =
         before.board_size != project.board_size || before.board_shape != project.board_shape;
+    let before_ids = board_ids(before);
     let mut touched = Vec::new();
     for c in components(project) {
         if !board_changed || invalid.is_some() {
             let same_dims = c.dimensions.iter().all(|d| {
-                before
-                    .part_dimensions
-                    .iter()
-                    .any(|b| b.id == d.id && b == d)
+                let resolved_now = resolve_followed_faces(project, d);
+                before.part_dimensions.iter().any(|b| {
+                    b.id == d.id
+                        && resolves(before, before_ids.as_ref(), b)
+                        && resolve_followed_faces(before, b) == resolved_now
+                })
             });
             let parts_now = solve_parts(project, &c);
             if same_dims && parts_now.is_some() && solve_parts(before, &c) == parts_now {
@@ -1151,9 +1230,13 @@ pub fn dimensioned(project: &Project, to: Option<&SketchCurveId>) -> usize {
 /// How many objects are dimensioned to any of these board points and curves.
 pub fn dimensioned_to(project: &Project, any: &[SketchRef]) -> usize {
     held_count(project, |d| {
-        d.refs
-            .iter()
-            .any(|r| matches!(r, BoardRef::Board(k) if any.contains(k)))
+        d.refs.iter().any(|r| match r {
+            BoardRef::Board(k) => any.contains(k),
+            BoardRef::FollowedFace(id) => {
+                followed_face(project, *id).is_some_and(|f| any.contains(&f.sketch))
+            }
+            BoardRef::Part(_) => false,
+        })
     })
 }
 
@@ -1203,7 +1286,10 @@ pub fn held_at(
             continue;
         }
         let Some(edge) = d.refs.iter().find_map(|r| match r {
-            BoardRef::Board(SketchRef::Curve(c)) => edge_name(board, c),
+            BoardRef::Board(SketchRef::Curve(c)) => edge_name(board, c).map(edge_words),
+            BoardRef::FollowedFace(id) => {
+                followed_face(project, *id).map(|f| format!("the linked design's {}", f.name))
+            }
             _ => None,
         }) else {
             continue;
@@ -1216,7 +1302,6 @@ pub fn held_at(
                 Some(DimValue::Fixed(v)) => Some(*v),
                 _ => None,
             });
-        let edge = edge_words(edge);
         words.push(match value {
             Some(v) if v.abs() <= 5e-4 => format!("on {edge}"),
             Some(v) => format!("{} mm from {edge}", super::limits::mm(v.abs())),
@@ -1261,11 +1346,12 @@ fn reference_words(project: &Project, board: &BoardSketch, r: &BoardRef) -> Stri
             "a mounting hole".into()
         }
         BoardRef::Board(_) => "a board point".into(),
-        BoardRef::FollowedFace(_) => "the linked design".into(),
+        BoardRef::FollowedFace(id) => followed_face(project, *id)
+            .map_or_else(|| "the linked design".into(), |f| f.name.clone()),
         BoardRef::Part(f) => {
             let name = target_words(project, f.target());
             match f {
-                FeatureRef::Origin { .. } => name,
+                FeatureRef::Origin { .. } | FeatureRef::Datum { name: None, .. } => name,
                 FeatureRef::Axis { axis, .. } => format!(
                     "{name}'s {} axis",
                     match axis {
@@ -1282,6 +1368,9 @@ fn reference_words(project: &Project, board: &BoardSketch, r: &BoardRef) -> Stri
                 }
                 FeatureRef::Courtyard { .. } => format!("{name}'s courtyard"),
                 FeatureRef::Anchor { name: anchor, .. } => format!("{name}'s ‘{}’", anchor.0),
+                FeatureRef::Datum {
+                    name: Some(datum), ..
+                } => format!("{name}'s {}", datum.0),
                 FeatureRef::Face { .. } | FeatureRef::Edge { .. } | FeatureRef::Vertex { .. } => {
                     model_feature_words(project, f)
                 }
@@ -1428,6 +1517,7 @@ fn reference_well_formed(r: &BoardRef) -> bool {
             | FeatureRef::Pad { .. }
             | FeatureRef::Courtyard { .. } => true,
             FeatureRef::Anchor { name, .. } => name.valid(),
+            FeatureRef::Datum { name, .. } => name.as_ref().is_none_or(|n| n.valid()),
             FeatureRef::Face { face, .. } => {
                 face.body.valid() && face.face.valid() && pick(&face.pick)
             }

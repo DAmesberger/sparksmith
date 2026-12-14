@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "build-board",
-  "version": "1.13",
+  "version": "1.14",
   "harness_profile": "compact",
   "title": "Build board",
   "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
@@ -11,15 +11,15 @@
     "create a complete board end to end"
   ],
   "needs": [
-    {"module": "project", "major": 16, "minor": 0},
-    {"module": "library", "major": 11, "minor": 0},
-    {"module": "generators", "major": 9, "minor": 0},
-    {"module": "schematic", "major": 6, "minor": 0},
-    {"module": "rules", "major": 7, "minor": 0},
-    {"module": "plan", "major": 5, "minor": 0},
-    {"module": "layout", "major": 8, "minor": 0},
-    {"module": "checks", "major": 6, "minor": 0},
-    {"module": "fab", "major": 7, "minor": 0},
+    {"module": "project", "major": 17, "minor": 0},
+    {"module": "library", "major": 12, "minor": 0},
+    {"module": "generators", "major": 10, "minor": 0},
+    {"module": "schematic", "major": 7, "minor": 0},
+    {"module": "rules", "major": 8, "minor": 0},
+    {"module": "plan", "major": 6, "minor": 0},
+    {"module": "layout", "major": 9, "minor": 0},
+    {"module": "checks", "major": 7, "minor": 0},
+    {"module": "fab", "major": 8, "minor": 0},
     {"module": "assist", "major": 2, "minor": 6},
     {"module": "view", "major": 3, "minor": 2}
   ],

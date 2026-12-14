@@ -226,6 +226,7 @@ fn feature_kind(feature: &BoardRef) -> DatumKind {
         | BoardRef::Part(
             FeatureRef::Origin { .. }
             | FeatureRef::Anchor { .. }
+            | FeatureRef::Datum { name: None, .. }
             | FeatureRef::Vertex { .. }
             | FeatureRef::Courtyard { side: None, .. }
             | FeatureRef::Pad {
