@@ -82,7 +82,20 @@ pub const MAJOR: u32 = 1;
 /// `ShareFile::FabZip` (`fab.zip`), `MAX_FAB_ZIP_BYTES`, optional public-only
 /// `fab_zip` / `public_fab_zip_sha256` on `ProjectUpload` & `RevisionInfo`,
 /// and `fab_zip_bytes` / `fab_order_links` on `SharePage`).
-pub const MINOR: u32 = 13;
+/// 14: E2EE key-epoch concurrency control & atomic private project init
+/// (`expected_epoch` on `WrappedDekList` & `ProjectE2eePolicy`, `E2eeProjectInit`
+/// on `CreateProjectRequest`, `e2ee.epoch_conflict`, `e2ee.required`),
+/// optional `visibility`/`download` on `ProjectUpload` (preserving server
+/// settings by default) and `download` on `UpdateProjectRequest`, per-asset
+/// E2EE revision envelopes (`E2eeRevisionEnvelopes`, `E2eeBlobAsset`,
+/// `E2EE_REVISION_SCOPE`, `E2EE_ENVELOPE_HEADER`, `revision_aad`, `e2ee_assets`
+/// on `ProjectUpload` & `RevisionInfo`, `encrypted_bom_b64` on `ProjectUpload`),
+/// direct board revision lookup (`GET /v1/projects/{pub}/{proj}/boards/{board}/revisions/{sha256}`),
+/// board-scoped encrypted preview blob route
+/// (`GET /v1/web/projects/{pub}/{proj}/boards/{board}/e2ee/blobs/{sha256}/{asset}`),
+/// and unified co-edit WebSocket auth & tagged frame contract
+/// (`COLLAB_WS_TOKEN_HEADER`, `CollabWsFrame`).
+pub const MINOR: u32 = 14;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

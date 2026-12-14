@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -922,7 +922,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1245,7 +1245,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1490,7 +1490,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1637,7 +1637,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     };
     use crate::route::{Auth, Caching, Method};
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
 
     // 1. BoardSlug validation & default `"main"`.
     assert_eq!(BoardSlug::default().as_str(), DEFAULT_BOARD_SLUG);
@@ -1755,6 +1755,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
         visibility: Visibility::Private,
         org_slug: OrgSlug::parse("acme-hw"),
         licence: None,
+        e2ee_init: None,
     };
     create_proj.check()?;
     let update_proj = UpdateProjectRequest {
@@ -2067,7 +2068,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use std::str::FromStr;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 13));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
     assert_eq!(FAB_PROVIDERS_MANIFEST_PATH, "/v1/fab-providers.json");
     assert_eq!(FAB_PROVIDERS_SCHEMA_VERSION, 1);
     assert_eq!(MAX_FAB_ZIP_BYTES, 16 * 1024 * 1024);
@@ -2338,7 +2339,8 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     let e2ee_policy: ProjectE2eePolicy = serde_json::from_slice(vectors::PROJECT_E2EE_POLICY)?;
 
     let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
-    assert_eq!(upload.visibility, Visibility::Public);
+    assert_eq!(upload.visibility, Some(Visibility::Public));
+    assert_eq!(upload.download, Some(true));
     upload.fab_zip = Some(base64_encode(zip_bytes));
     upload.public_fab_zip_sha256 = Some(zip_sha);
     upload.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::OshPark];
@@ -2387,7 +2389,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     // Private / Link visibility + fab_zip or public_fab_zip_sha256 MUST be refused!
     for non_public in [Visibility::Private, Visibility::Link] {
         let mut non_pub_upload = upload.clone();
-        non_pub_upload.visibility = non_public;
+        non_pub_upload.visibility = Some(non_public);
         assert!(matches!(non_pub_upload.check(), Err(Error::Invalid(_))));
     }
 
@@ -2399,6 +2401,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         uploaded_at: 1_765_200_000,
         eco: None,
         e2ee: None,
+        e2ee_assets: None,
         public_fab_zip_sha256: Some(zip_sha),
     };
     rev_info.check()?;
@@ -2441,6 +2444,359 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         url: "https://evil.com/phish".into(),
     }];
     assert!(matches!(share_evil_link.check(), Err(Error::Invalid(_))));
+
+    Ok(())
+}
+
+#[test]
+fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
+    use crate::collab::{COLLAB_WS_TOKEN_HEADER, CollabWsFrame};
+    use crate::e2ee::{
+        E2EE_ENVELOPE_HEADER, E2EE_ENVELOPE_VERSION, E2EE_REVISION_SCOPE, E2eeBlobAsset,
+        E2eeBlobKind, E2eeCipher, E2eeEnvelope, E2eeProjectInit, E2eeRevisionEnvelopes,
+        ProjectE2eePolicy, RecipientKind, WrappedDek, WrappedDekList, aad, revision_aad,
+        revision_aad_for_asset,
+    };
+    use crate::hash::{base64_encode, bytes_hash};
+    use crate::ids::BoardSlug;
+    use crate::limits::{
+        MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_LIST_BYTES, MAX_PREVIEW_MODEL_BYTES,
+        MAX_PROJECT_BYTES, MAX_RENDER_BYTES,
+    };
+    use crate::project::{
+        CreateProjectRequest, ProjectRef, ProjectUpload, RevisionInfo, SharePage,
+        UpdateProjectRequest,
+    };
+    use crate::publish::{EntryName, PublisherSlug, Visibility};
+    use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
+    use crate::status::codes;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!(codes::E2EE_EPOCH_CONFLICT, "e2ee.epoch_conflict");
+    assert_eq!(codes::E2EE_REQUIRED, "e2ee.required");
+    assert_eq!(E2EE_REVISION_SCOPE, "revision");
+    assert_eq!(E2EE_ENVELOPE_HEADER, "x-sparksmith-e2ee-envelope");
+    assert_eq!(COLLAB_WS_TOKEN_HEADER, "x-sparksmith-ws-token");
+
+    // 1. Committed 1.14 golden vectors round-trip byte-for-byte.
+    round_trips::<E2eeRevisionEnvelopes>(vectors::E2EE_REVISION_ENVELOPES)?;
+    round_trips::<E2eeProjectInit>(vectors::E2EE_PROJECT_INIT)?;
+    round_trips::<Vec<CollabWsFrame>>(vectors::COLLAB_WS_FRAMES)?;
+
+    // 2. S1/S2: expected_epoch on WrappedDekList & ProjectE2eePolicy, multi-epoch retention,
+    // and atomic CreateProjectRequest::e2ee_init.
+    let init: E2eeProjectInit = serde_json::from_slice(vectors::E2EE_PROJECT_INIT)?;
+    init.check()?;
+    assert_eq!(init.policy.expected_epoch, Some(0));
+    assert_eq!(init.policy.key_epoch, 1);
+    assert_eq!(init.deks.expected_epoch, Some(0));
+    assert_eq!(init.deks.for_epoch(1).count(), 1);
+    assert_eq!(init.deks.for_epoch(2).count(), 0);
+
+    // Historical epochs retained alongside active epoch in WrappedDekList.
+    let mut rotated_deks = init.deks.clone();
+    rotated_deks.expected_epoch = Some(1);
+    rotated_deks.deks.push(WrappedDek {
+        recipient_kind: RecipientKind::Account,
+        recipient_id: "acct_1".into(),
+        key_epoch: 2,
+        ephemeral_x25519_pub_b64: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+        nonce_b64: "BQUFBQUFBQUFBQUF".into(),
+        wrapped_key_b64: "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYG".into(),
+    });
+    rotated_deks.check()?;
+    assert_eq!(rotated_deks.for_epoch(1).count(), 1);
+    assert_eq!(rotated_deks.for_epoch(2).count(), 1);
+    let rotated_back: WrappedDekList = serde_json::from_slice(&serde_json::to_vec(&rotated_deks)?)?;
+    assert_eq!(rotated_back, rotated_deks);
+
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("maker").ok_or("pub")?,
+        project: EntryName::parse("blinky").ok_or("proj")?,
+    };
+    let mut create_private_e2ee = CreateProjectRequest {
+        publisher: pref.publisher.clone(),
+        project: pref.project.clone(),
+        title: "Private E2EE Blinky".into(),
+        description: String::new(),
+        visibility: Visibility::Private,
+        org_slug: None,
+        licence: None,
+        e2ee_init: Some(init.clone()),
+    };
+    create_private_e2ee.check()?;
+    let create_bytes = serde_json::to_vec(&create_private_e2ee)?;
+    assert_eq!(
+        serde_json::from_slice::<CreateProjectRequest>(&create_bytes)?,
+        create_private_e2ee
+    );
+    assert_eq!(Route::CreateProject.max_request(), MAX_LIST_BYTES);
+
+    // Public project with e2ee_init MUST be refused.
+    create_private_e2ee.visibility = Visibility::Public;
+    assert!(matches!(
+        create_private_e2ee.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    // Invalid e2ee_init states MUST be refused.
+    let mut disabled_init = init.clone();
+    disabled_init.policy.enabled = false;
+    assert!(matches!(disabled_init.check(), Err(Error::Invalid(_))));
+
+    let mut zero_epoch_init = init.clone();
+    zero_epoch_init.policy.key_epoch = 0;
+    assert!(matches!(zero_epoch_init.check(), Err(Error::Invalid(_))));
+
+    let mut empty_deks_init = init.clone();
+    empty_deks_init.deks.deks.clear();
+    assert!(matches!(empty_deks_init.check(), Err(Error::Invalid(_))));
+
+    let mut mismatched_epoch_init = init;
+    mismatched_epoch_init.policy.key_epoch = 2;
+    assert!(matches!(
+        mismatched_epoch_init.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    // 3. S3: ProjectUpload omits visibility/licence/download by default;
+    // UpdateProjectRequest carries explicit download toggle.
+    let mut minimal_upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
+    minimal_upload.visibility = None;
+    minimal_upload.licence = None;
+    minimal_upload.download = None;
+    let minimal_json = serde_json::to_string(&minimal_upload)?;
+    assert!(!minimal_json.contains("\"visibility\""));
+    assert!(!minimal_json.contains("\"licence\""));
+    assert!(!minimal_json.contains("\"download\""));
+    let minimal_back: ProjectUpload = serde_json::from_str(&minimal_json)?;
+    assert_eq!(minimal_back, minimal_upload);
+    minimal_back.check()?;
+
+    let patch = UpdateProjectRequest {
+        visibility: Some(Visibility::Private),
+        download: Some(false),
+        ..Default::default()
+    };
+    patch.check()?;
+    let patch_json = serde_json::to_string(&patch)?;
+    assert!(patch_json.contains("\"download\":false"));
+    assert_eq!(
+        serde_json::from_str::<UpdateProjectRequest>(&patch_json)?,
+        patch
+    );
+
+    // 4. S5: Canonical AAD, E2eeBlobAsset, E2eeRevisionEnvelopes, encrypted_bom_b64.
+    assert_eq!(
+        revision_aad("maker", "blinky", E2eeBlobKind::Project, 2),
+        "sparksmith-e2ee-v1|maker/blinky|revision|project|2"
+    );
+    assert_eq!(
+        revision_aad("maker", "blinky", E2eeBlobKind::PreviewPng, 2),
+        aad(
+            "maker/blinky",
+            E2EE_REVISION_SCOPE,
+            E2eeBlobKind::PreviewPng,
+            2
+        )
+    );
+    for (asset, wire, kind, max) in [
+        (
+            E2eeBlobAsset::File,
+            "file",
+            E2eeBlobKind::Project,
+            MAX_PROJECT_BYTES as u64,
+        ),
+        (
+            E2eeBlobAsset::Top,
+            "top",
+            E2eeBlobKind::PreviewPng,
+            MAX_RENDER_BYTES as u64,
+        ),
+        (
+            E2eeBlobAsset::Bottom,
+            "bottom",
+            E2eeBlobKind::PreviewPng,
+            MAX_RENDER_BYTES as u64,
+        ),
+        (
+            E2eeBlobAsset::Model,
+            "model",
+            E2eeBlobKind::PreviewGlb,
+            MAX_PREVIEW_MODEL_BYTES as u64,
+        ),
+        (E2eeBlobAsset::Bom, "bom", E2eeBlobKind::Bom, MAX_BOM_BYTES),
+    ] {
+        assert_eq!(asset.as_str(), wire);
+        assert_eq!(asset.to_string(), wire);
+        assert_eq!(E2eeBlobAsset::parse(wire), Some(asset));
+        assert_eq!(asset.blob_kind(), kind);
+        assert_eq!(asset.max_bytes(), max);
+        assert_eq!(
+            revision_aad_for_asset("maker", "blinky", asset, 1),
+            format!("sparksmith-e2ee-v1|maker/blinky|revision|{kind}|1")
+        );
+    }
+
+    let envs: E2eeRevisionEnvelopes = serde_json::from_slice(vectors::E2EE_REVISION_ENVELOPES)?;
+    envs.check()?;
+    assert_eq!(envs.for_asset(E2eeBlobAsset::File), Some(&envs.project));
+    assert_eq!(envs.for_asset(E2eeBlobAsset::Top), envs.top.as_ref());
+    assert_eq!(envs.for_asset(E2eeBlobAsset::Bottom), envs.bottom.as_ref());
+    assert_eq!(envs.for_asset(E2eeBlobAsset::Model), envs.model.as_ref());
+    assert_eq!(envs.for_asset(E2eeBlobAsset::Bom), envs.bom.as_ref());
+
+    // Wrong blob_kind, mismatched epoch, and reused nonces MUST be rejected.
+    let mut bad_kind = envs.clone();
+    if let Some(top) = bad_kind.top.as_mut() {
+        top.blob_kind = E2eeBlobKind::Project;
+    }
+    assert!(matches!(bad_kind.check(), Err(Error::Invalid(_))));
+
+    let mut bad_epoch = envs.clone();
+    if let Some(model) = bad_epoch.model.as_mut() {
+        model.key_epoch = 9;
+    }
+    assert!(matches!(bad_epoch.check(), Err(Error::Invalid(_))));
+
+    let mut reused_nonce = envs.clone();
+    if let Some(bottom) = reused_nonce.bottom.as_mut() {
+        bottom.nonce_b64 = reused_nonce.project.nonce_b64.clone();
+    }
+    assert!(matches!(reused_nonce.check(), Err(Error::Invalid(_))));
+
+    // ProjectUpload with e2ee_assets + encrypted_bom_b64 decodes cleanly.
+    let bom_ct = b"encrypted-bom-ciphertext-bytes";
+    let mut e2ee_upload = minimal_upload.clone();
+    e2ee_upload.e2ee = Some(Box::new(envs.project.clone()));
+    e2ee_upload.e2ee_assets = Some(Box::new(envs.clone()));
+    e2ee_upload.encrypted_bom_b64 = Some(base64_encode(bom_ct));
+    assert!(e2ee_upload.is_e2ee());
+    e2ee_upload.check()?;
+    let decoded = e2ee_upload.decode()?;
+    assert_eq!(decoded.encrypted_bom.as_deref(), Some(bom_ct.as_slice()));
+
+    // Mismatched top-level e2ee vs e2ee_assets.project rejected.
+    let mut mismatch_upload = e2ee_upload.clone();
+    mismatch_upload.e2ee = Some(Box::new(E2eeEnvelope {
+        version: E2EE_ENVELOPE_VERSION,
+        cipher: E2eeCipher::Aes256Gcm,
+        key_epoch: 1,
+        nonce_b64: "ZZZZZZZZZZZZZZZZ".into(),
+        blob_kind: E2eeBlobKind::Project,
+    }));
+    assert!(matches!(mismatch_upload.check(), Err(Error::Invalid(_))));
+
+    // encrypted_bom_b64 without e2ee_assets.bom rejected.
+    let mut bom_no_env = minimal_upload.clone();
+    bom_no_env.encrypted_bom_b64 = Some(base64_encode(bom_ct));
+    assert!(matches!(bom_no_env.check(), Err(Error::Invalid(_))));
+
+    // Public fab ZIP forbidden when e2ee_assets is set (even if legacy e2ee is None).
+    let mut assets_with_fab = e2ee_upload.clone();
+    assets_with_fab.e2ee = None;
+    assets_with_fab.public_fab_zip_sha256 = Some(bytes_hash(b"zip"));
+    assert!(matches!(assets_with_fab.check(), Err(Error::Invalid(_))));
+
+    // RevisionInfo & SharePage enforce e2ee_assets invariants.
+    let mut rev_info = RevisionInfo {
+        sha256: bytes_hash(b"rev"),
+        parent: None,
+        bytes: 128,
+        uploaded_at: 1_765_200_000,
+        eco: None,
+        e2ee: Some(Box::new(envs.project.clone())),
+        e2ee_assets: Some(Box::new(envs.clone())),
+        public_fab_zip_sha256: None,
+    };
+    rev_info.check()?;
+    rev_info.public_fab_zip_sha256 = Some(bytes_hash(b"zip"));
+    assert!(matches!(rev_info.check(), Err(Error::Invalid(_))));
+
+    let mut share: SharePage = serde_json::from_slice(vectors::SHARE)?;
+    share.revision.e2ee_assets = Some(Box::new(envs));
+    share.fab_zip_bytes = Some(128);
+    assert!(matches!(share.check(), Err(Error::Invalid(_))));
+
+    // 5. C1: Unified tagged CollabWsFrame variants round-trip cleanly.
+    let frames: Vec<CollabWsFrame> = serde_json::from_slice(vectors::COLLAB_WS_FRAMES)?;
+    assert_eq!(frames.len(), 4);
+    assert!(matches!(frames[0], CollabWsFrame::Op(_)));
+    assert!(matches!(frames[1], CollabWsFrame::Presence(_)));
+    assert!(matches!(
+        &frames[2],
+        CollabWsFrame::Leave { session_id } if session_id == "sess-1"
+    ));
+    assert!(matches!(
+        &frames[3],
+        CollabWsFrame::Error { code, .. } if code == codes::COLLAB_READ_ONLY
+    ));
+    // Verify wire discriminator field is `"type"`.
+    let leave_json = serde_json::to_string(&frames[2])?;
+    assert_eq!(leave_json, r#"{"type":"leave","session_id":"sess-1"}"#);
+    // Reject untagged frames (no `"type"` discriminator).
+    assert!(serde_json::from_slice::<CollabWsFrame>(vectors::COLLAB_OP).is_err());
+
+    // 6. S4/C2/C3 & S5 routes: BoardRevision and BoardE2eeBlob.
+    let board = BoardSlug::parse("esc").ok_or("board")?;
+    let sha =
+        ContentHash::parse("24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93")
+            .ok_or("sha")?;
+
+    let rev_route = Route::BoardRevision(pref.clone(), board.clone(), sha);
+    assert_eq!(rev_route.method(), Method::Get);
+    assert_eq!(
+        rev_route.target(),
+        format!("/v1/projects/maker/blinky/boards/esc/revisions/{sha}")
+    );
+    assert_eq!(rev_route.auth(), Auth::WhenSignedIn);
+    assert_eq!(rev_route.caching(), Caching::ImmutablePrivate);
+    assert_eq!(rev_route.max_request(), 0);
+    assert_eq!(rev_route.max_reply(), MAX_ACCOUNT_BYTES);
+    assert_eq!(rev_route.reply_media_type(), MEDIA_TYPE);
+    assert_eq!(
+        Route::parse("GET", &rev_route.target()).map_err(|e| format!("{e:?}"))?,
+        rev_route
+    );
+    assert!(Route::parse("POST", &rev_route.target()).is_err());
+
+    for asset in E2eeBlobAsset::ALL {
+        let blob_route = Route::BoardE2eeBlob(pref.clone(), board.clone(), sha, asset);
+        assert_eq!(blob_route.method(), Method::Get);
+        assert_eq!(
+            blob_route.target(),
+            format!("/v1/web/projects/maker/blinky/boards/esc/e2ee/blobs/{sha}/{asset}")
+        );
+        assert_eq!(blob_route.auth(), Auth::Required);
+        assert_eq!(blob_route.caching(), Caching::Never);
+        assert_eq!(blob_route.max_request(), 0);
+        assert_eq!(blob_route.max_reply(), asset.max_bytes());
+        assert_eq!(blob_route.reply_media_type(), "application/octet-stream");
+        assert_eq!(
+            Route::parse("GET", &blob_route.target()).map_err(|e| format!("{e:?}"))?,
+            blob_route
+        );
+    }
+    assert!(
+        Route::parse(
+            "GET",
+            &format!("/v1/web/projects/maker/blinky/boards/esc/e2ee/blobs/{sha}/bad")
+        )
+        .is_err()
+    );
+    // Ensure policy expected_epoch round-trips cleanly.
+    let policy_with_expected = ProjectE2eePolicy {
+        enabled: true,
+        allow_browser_preview: true,
+        key_epoch: 2,
+        org_escrow_pubkey_b64: None,
+        expected_epoch: Some(1),
+    };
+    policy_with_expected.check()?;
+    assert_eq!(
+        serde_json::from_slice::<ProjectE2eePolicy>(&serde_json::to_vec(&policy_with_expected)?)?,
+        policy_with_expected
+    );
 
     Ok(())
 }
