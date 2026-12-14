@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "fabricator": {
+    "id": "oshpark",
+    "name": "OSH Park",
+    "website": "https://oshpark.com",
+    "source": "The publisher and site of the OSH Park service specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14)."
+  }
+}

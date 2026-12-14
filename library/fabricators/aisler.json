@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "fabricator": {
+    "id": "aisler",
+    "name": "AISLER",
+    "website": "https://aisler.net",
+    "source": "The publisher and site of the AISLER PCB design rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14)."
+  }
+}

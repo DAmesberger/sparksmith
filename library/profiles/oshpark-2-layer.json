@@ -1,0 +1,369 @@
+{
+  "format": 1,
+  "fab_profile": {
+    "id": "oshpark-2-layer",
+    "name": "OSH Park 2-layer",
+    "fabricator": "oshpark",
+    "source": {
+      "publisher": "OSH Park",
+      "document": "2 Layer Prototype Service Specifications",
+      "url": "https://docs.oshpark.com/services/two-layer/",
+      "date": "2026-12-14",
+      "notes": "Rigid FR-4 (175 Tg Kingboard KB6167F, UL 94 V-0), 2 layers, 63 mil (1.6 mm) nominal thickness with 1 oz copper (or 32 mil / 0.8 mm with 2 oz copper on the 2oz/0.8mm service, which keeps the same 6 mil trace/space, 10 mil drill and 5 mil annular ring limits), ENIG finish (IPC-4552), purple SMOBC soldermask both sides, high-resolution DLP silkscreen both sides. Filled+plated vias (via-in-pad) are not supported. Re-read https://docs.oshpark.com/services/two-layer/ before ordering."
+    },
+    "drill_files": {
+      "kind": "not_published",
+      "source": "OSH Park's 2-layer specification page (https://docs.oshpark.com/services/two-layer/, read 2026-12-14) specifies Excellon drill format and ±1 mil typical (±2.5 mil max) hole tolerance but does not state whether drill files list finished or drilled tool sizes."
+    },
+    "boards": {
+      "copper_layers": [
+        2
+      ],
+      "source": "OSH Park 2-layer services (https://docs.oshpark.com/services/two-layer/, read 2026-12-14)."
+    },
+    "drill_rules": [
+      {
+        "id": "through",
+        "kind": "mechanical",
+        "layers": {
+          "span": "board"
+        },
+        "fills": [
+          {
+            "fill": "none",
+            "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"Filled+Plated Vias (via-in-pad) | No\"."
+          }
+        ]
+      }
+    ],
+    "options": [
+      {
+        "id": "copper_weight",
+        "name": "Outer copper weight",
+        "default": "1oz",
+        "choices": [
+          {
+            "id": "1oz",
+            "name": "1 oz (35 µm, 1.6 mm FR-4)",
+            "outer_copper_nm": 35000
+          },
+          {
+            "id": "2oz",
+            "name": "2 oz (70 µm, 0.8 mm FR-4 service)",
+            "outer_copper_nm": 70000,
+            "requires": {
+              "board_thickness_max_nm": 800000
+            }
+          }
+        ],
+        "source": "OSH Park 2-layer standard Prototype/Super Swift/Medium Run uses 1 oz copper on 63 mil (1.6 mm) FR-4 (https://docs.oshpark.com/services/two-layer/, read 2026-12-14); the 2oz/0.8mm service uses 2 oz copper on 32 mil (0.8 mm) FR-4 with identical 6 mil trace/space, 10 mil drill and 5 mil annular ring limits."
+      }
+    ],
+    "rules": {
+      "aspect_ratio_max": {
+        "value": null,
+        "source": "OSH Park does not publish an aspect ratio limit: not checked."
+      },
+      "board_outline_fit": {
+        "value": 10000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "chip_gap_min": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "clearance_board_edge_board_edge": {
+        "value": 0,
+        "source": "Not a meaningful pair: 0."
+      },
+      "clearance_board_edge_npth_hole": {
+        "value": 0,
+        "source": "OSH Park does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_board_edge_pth_hole": {
+        "value": 0,
+        "source": "OSH Park does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_board_edge_via_hole": {
+        "value": 0,
+        "source": "OSH Park does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_fill_board_edge": {
+        "value": 381000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Board Edge Keepout\": \"15mil (0.381) from nominal board edge\"."
+      },
+      "clearance_fill_fill": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_fill_npth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish an NPTH-to-copper limit: 0, not checked."
+      },
+      "clearance_fill_pth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit: 0, not checked."
+      },
+      "clearance_fill_via_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit (only the 4-layer and 6-layer pages publish internal layer drill-to-copper clearance): 0, not checked."
+      },
+      "clearance_npth_hole_npth_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_pad_board_edge": {
+        "value": 381000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Board Edge Keepout\": \"15mil (0.381) from nominal board edge\"."
+      },
+      "clearance_pad_fill": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_pad_npth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish an NPTH-to-copper limit: 0, not checked."
+      },
+      "clearance_pad_pad": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_pad_pth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit: 0, not checked."
+      },
+      "clearance_pad_via": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_pad_via_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit (only the 4-layer and 6-layer pages publish internal layer drill-to-copper clearance): 0, not checked."
+      },
+      "clearance_pth_hole_npth_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_pth_hole_pth_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_track_board_edge": {
+        "value": 381000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Board Edge Keepout\": \"15mil (0.381) from nominal board edge\"."
+      },
+      "clearance_track_fill": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_track_npth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish an NPTH-to-copper limit: 0, not checked."
+      },
+      "clearance_track_pad": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_track_pth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit: 0, not checked."
+      },
+      "clearance_track_track": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_track_via": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_track_via_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit (only the 4-layer and 6-layer pages publish internal layer drill-to-copper clearance): 0, not checked."
+      },
+      "clearance_via_board_edge": {
+        "value": 381000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Board Edge Keepout\": \"15mil (0.381) from nominal board edge\"."
+      },
+      "clearance_via_fill": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_via_hole_npth_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_via_hole_pth_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_via_hole_via_hole": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"5 mil (0.127mm) clearance is recommended between holes.\""
+      },
+      "clearance_via_npth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish an NPTH-to-copper limit: 0, not checked."
+      },
+      "clearance_via_pth_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit: 0, not checked."
+      },
+      "clearance_via_via": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Spacing\": \"6mil (0.1524mm)\"."
+      },
+      "clearance_via_via_hole": {
+        "value": 0,
+        "source": "OSH Park 2-layer specifications do not publish a separate drill-to-copper limit (only the 4-layer and 6-layer pages publish internal layer drill-to-copper clearance): 0, not checked."
+      },
+      "copper_angle_min": {
+        "value": 0,
+        "source": "OSH Park does not publish this limit: 0, not checked."
+      },
+      "courtyard_clearance": {
+        "value": 0,
+        "source": "OSH Park does not publish this limit: 0, not checked."
+      },
+      "drill_min": {
+        "value": 254000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Minimum Drill Size\": \"10mil (0.254mm)\" (smaller holes are rounded up; max drilled hole 260 mil / 6.604 mm)."
+      },
+      "exposed_pad_clearance": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "fill_clearance": {
+        "value": 200000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "fill_connection": {
+        "value": "thermal",
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "fill_width_min": {
+        "formula": "track_width_min",
+        "source": "The narrowest copper the profile etches (its track width)."
+      },
+      "gull_wing_toe_shift": {
+        "value": 100000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "gull_wing_width_extra": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "island_area_min": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "mask_expansion": {
+        "value": 50800,
+        "source": "OSH Park KiCad Design Rules (https://docs.oshpark.com/design-tools/kicad/kicad-design-rules/, read 2026-12-14): recommended stop mask expansion 2 mil (0.0508 mm) for 2-layer boards (maximum soldermask alignment 3 mil / 0.0762 mm)."
+      },
+      "mask_web_min": {
+        "value": 101600,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Minimum soldermask web\": \"4 mil (0.1016mm)\"."
+      },
+      "npth_annular_ring_min": {
+        "value": 0,
+        "source": "OSH Park does not publish an unplated-hole annular ring limit: 0, not checked."
+      },
+      "pair_gap_tolerance": {
+        "value": 20000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "pair_gap_tolerance_share": {
+        "value": 0.1,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "paste_reduction": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "pth_annular_ring_min": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Minimum Annular Ring\": \"5mil (0.127mm)\"."
+      },
+      "silk_edge_clearance": {
+        "value": 0,
+        "source": "OSH Park does not publish a silkscreen-to-board-edge limit: 0, not checked."
+      },
+      "silk_line_width_min": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Silkscreen minimum line width\": \"5 mil (0.127mm) (recommended minimum)\" (3 mil / 0.0762 mm for short lines, text, and graphics; high-resolution DLP)."
+      },
+      "silk_pad_clearance": {
+        "value": 0,
+        "source": "OSH Park does not publish a numeric silkscreen-to-pad clearance: 0, not checked."
+      },
+      "silk_text_height_min": {
+        "value": 1000000,
+        "source": "Profile author's choice (a default; OSH Park publishes minimum silkscreen line width only, no minimum text height)."
+      },
+      "silk_text_stroke_share": {
+        "formula": "silk_line_width_min / silk_text_height_min",
+        "source": "Text at the least height prints at the least line width."
+      },
+      "sliver_width_min": {
+        "value": 0,
+        "source": "OSH Park does not publish this limit: 0, not checked."
+      },
+      "thermal_angle": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a OSH Park limit): spokes along the pad's axes on every pad that is not round, so the spokes of a fine-pitch rectangular pad run into the pour, not a neighbour's clearance."
+      },
+      "thermal_angle_round": {
+        "value": 45000,
+        "source": "Profile author's choice (a default, not a OSH Park limit): diagonal spokes on round pads and vias."
+      },
+      "thermal_gap": {
+        "value": 250000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "thermal_spoke_count": {
+        "value": 4,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "thermal_spoke_width": {
+        "value": 300000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "tht_drill_clearance": {
+        "value": 300000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "tht_land_extra": {
+        "value": 600000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "tht_land_gap": {
+        "value": 250000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a OSH Park value); the estimators do not read profiles yet."
+      },
+      "track_width_default": {
+        "value": 250000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "track_width_min": {
+        "value": 152400,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), Copper Specifications, \"Trace Width\": \"6mil (0.1524mm)\"."
+      },
+      "via_annular_ring_min": {
+        "value": 127000,
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14), \"Minimum Annular Ring\": \"5mil (0.127mm)\"."
+      },
+      "via_diameter_default": {
+        "formula": "via_drill_default + 2.0 * via_annular_ring_min",
+        "source": "A via pad with the least via ring on each side."
+      },
+      "via_drill_default": {
+        "value": 300000,
+        "source": "Profile author's choice (a default, not a OSH Park limit)."
+      },
+      "via_tenting": {
+        "value": "both",
+        "source": "OSH Park 2-layer specifications (https://docs.oshpark.com/services/two-layer/, read 2026-12-14): \"Via Tenting: Yes\" (completely filled/planarized hole not guaranteed); profile default tents both sides."
+      }
+    }
+  }
+}

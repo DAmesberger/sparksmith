@@ -1,0 +1,465 @@
+{
+  "format": 1,
+  "fab_profile": {
+    "id": "aisler-4-layer",
+    "name": "AISLER 4-layer",
+    "fabricator": "aisler",
+    "source": {
+      "publisher": "AISLER",
+      "document": "PCB Design Rules (4-Layer HD / 35 µm & 70 µm ENIG)",
+      "url": "https://community.aisler.net/t/pcb-design-rules/3731",
+      "date": "2026-12-14",
+      "notes": "Rigid FR-4 (Tg 150 °C), 4 layers, 1.6 mm or 0.8 mm thickness, ENIG surface finish (4.0–7.0 µm Ni / 0.05–0.1 µm Au), green Peters Elpemer AS 2467 SM-DG soldermask. Covers AISLER's pooled 4-layer 35 µm all-layer ENIG build (125 µm trace/space, 0.25 mm min via drill, 100 µm via / 200 µm PTH annular ring) and 70 µm outer / 35 µm inner copper option (175 µm outer trace/space). Blind, buried, micro and filled vias are not supported in standard pooling. Official EDA rule templates live at https://github.com/AislerHQ/aisler-support. Re-read AISLER's design rules before ordering."
+    },
+    "drill_files": {
+      "kind": "finished",
+      "source": "AISLER interprets drill diameters in CAD data as final finished hole diameters (endsize), automatically enlarging PTH drills > 0.45 mm to compensate for copper plating while leaving via drills ≤ 0.45 mm unadjusted (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14)."
+    },
+    "boards": {
+      "copper_layers": [
+        4
+      ],
+      "source": "AISLER 4-layer pooled PCB services (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14)."
+    },
+    "drill_rules": [
+      {
+        "id": "through",
+        "kind": "mechanical",
+        "layers": {
+          "span": "board"
+        },
+        "fills": [
+          {
+            "fill": "none",
+            "source": "AISLER standard 4-layer pooled vias are open through-holes; blind, buried, micro, plugged or filled vias require an individual quote outside standard pooling (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14)."
+          }
+        ]
+      }
+    ],
+    "options": [
+      {
+        "id": "copper_weight",
+        "name": "Outer copper weight",
+        "default": "1oz",
+        "choices": [
+          {
+            "id": "1oz",
+            "name": "1 oz (35 µm all layers)",
+            "outer_copper_nm": 35000
+          },
+          {
+            "id": "2oz",
+            "name": "2 oz outer (70 µm) / 1 oz inner (35 µm)",
+            "outer_copper_nm": 70000
+          }
+        ],
+        "source": "AISLER 4-Layer Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): 4-layer pools offer 35 µm on all layers or 70 µm outer with 35 µm inner. Default is 1 oz (35 µm)."
+      }
+    ],
+    "rules": {
+      "aspect_ratio_max": {
+        "value": null,
+        "source": "AISLER does not publish an aspect ratio limit: not checked."
+      },
+      "board_outline_fit": {
+        "value": 10000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "chip_gap_min": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "clearance_board_edge_board_edge": {
+        "value": 0,
+        "source": "Not a meaningful pair: 0."
+      },
+      "clearance_board_edge_npth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_board_edge_pth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_board_edge_via_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a hole-to-board-edge limit: 0, not checked."
+      },
+      "clearance_fill_board_edge": {
+        "value": 300000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Copper to Board Edge Clearance 300 µm (12 mil)."
+      },
+      "clearance_fill_fill": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_fill_npth_hole": {
+        "value": 250000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): NPTH to Copper Spacing 250 µm (10 mil); NPTH slots ask 300 µm."
+      },
+      "clearance_fill_pth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate plated-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_fill_via_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate via-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_npth_hole_npth_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_pad_board_edge": {
+        "value": 300000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Copper to Board Edge Clearance 300 µm (12 mil)."
+      },
+      "clearance_pad_fill": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_pad_npth_hole": {
+        "value": 250000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): NPTH to Copper Spacing 250 µm (10 mil); NPTH slots ask 300 µm."
+      },
+      "clearance_pad_pad": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_pad_pth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate plated-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_pad_via": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_pad_via_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate via-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_pth_hole_npth_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_pth_hole_pth_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_track_board_edge": {
+        "value": 300000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Copper to Board Edge Clearance 300 µm (12 mil)."
+      },
+      "clearance_track_fill": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_track_npth_hole": {
+        "value": 250000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): NPTH to Copper Spacing 250 µm (10 mil); NPTH slots ask 300 µm."
+      },
+      "clearance_track_pad": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_track_pth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate plated-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_track_track": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_track_via": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_track_via_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate via-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_via_board_edge": {
+        "value": 300000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Copper to Board Edge Clearance 300 µm (12 mil)."
+      },
+      "clearance_via_fill": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_via_hole_npth_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_via_hole_pth_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_via_hole_via_hole": {
+        "value": 300000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Drill Spacing (edge-to-edge) 300 µm (12 mil)."
+      },
+      "clearance_via_npth_hole": {
+        "value": 250000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): NPTH to Copper Spacing 250 µm (10 mil); NPTH slots ask 300 µm."
+      },
+      "clearance_via_pth_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate plated-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "clearance_via_via": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Copper Spacing 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "clearance_via_via_hole": {
+        "value": 0,
+        "source": "AISLER does not publish a separate via-hole-to-copper limit beyond copper spacing and annular ring: 0, not checked."
+      },
+      "copper_angle_min": {
+        "value": 0,
+        "source": "AISLER does not publish this limit: 0, not checked."
+      },
+      "courtyard_clearance": {
+        "value": 0,
+        "source": "AISLER does not publish this limit: 0, not checked."
+      },
+      "drill_min": {
+        "value": 250000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Via Drill Size 0.25 mm (10 mil; vias ≤ 0.45 mm, component PTH ≥ 0.5 mm)."
+      },
+      "exposed_pad_clearance": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "fill_clearance": {
+        "value": 200000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "fill_connection": {
+        "value": "thermal",
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "fill_width_min": {
+        "formula": "track_width_min",
+        "source": "The narrowest copper the profile etches (its track width)."
+      },
+      "gull_wing_toe_shift": {
+        "value": 100000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "gull_wing_width_extra": {
+        "value": 200000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "island_area_min": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "mask_expansion": {
+        "value": 50000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): suggested soldermask expansion 50 µm (2 mil); AISLER CAM adjusts openings automatically for registration."
+      },
+      "mask_web_min": {
+        "value": 100000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): minimum soldermask dam (web) width 100 µm (4 mil)."
+      },
+      "npth_annular_ring_min": {
+        "value": 0,
+        "source": "AISLER does not publish an unplated-hole annular ring limit: 0, not checked."
+      },
+      "pair_gap_tolerance": {
+        "value": 20000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "pair_gap_tolerance_share": {
+        "value": 0.1,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "paste_reduction": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "pth_annular_ring_min": {
+        "value": 200000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum PTH Annular Ring 200 µm (8 mil; component holes > 0.45 mm, min 0.5 mm, max 5.6 mm)."
+      },
+      "silk_edge_clearance": {
+        "value": 0,
+        "source": "AISLER does not publish a silkscreen-to-board-edge limit: 0, not checked."
+      },
+      "silk_line_width_min": {
+        "value": 150000,
+        "source": "AISLER PCB Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): minimum silkscreen line width 150 µm (6 mil); Peters SD2692 direct-printed ink, max 25% coverage per side."
+      },
+      "silk_pad_clearance": {
+        "value": 0,
+        "source": "AISLER does not permit silkscreen over pads and automatically clips silkscreen using soldermask openings as reference, publishing no numeric clearance (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): 0, not checked."
+      },
+      "silk_text_height_min": {
+        "value": 1000000,
+        "source": "Profile author's choice (a default; AISLER publishes minimum silkscreen line width only, no minimum text height)."
+      },
+      "silk_text_stroke_share": {
+        "formula": "silk_line_width_min / silk_text_height_min",
+        "source": "Text at the least height prints at the least line width."
+      },
+      "sliver_width_min": {
+        "value": 0,
+        "source": "AISLER does not publish this limit: 0, not checked."
+      },
+      "thermal_angle": {
+        "value": 0,
+        "source": "Profile author's choice (a default, not a AISLER limit): spokes along the pad's axes on every pad that is not round, so the spokes of a fine-pitch rectangular pad run into the pour, not a neighbour's clearance."
+      },
+      "thermal_angle_round": {
+        "value": 45000,
+        "source": "Profile author's choice (a default, not a AISLER limit): diagonal spokes on round pads and vias."
+      },
+      "thermal_gap": {
+        "value": 250000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "thermal_spoke_count": {
+        "value": 4,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "thermal_spoke_width": {
+        "value": 300000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "tht_drill_clearance": {
+        "value": 300000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "tht_land_extra": {
+        "value": 600000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "tht_land_gap": {
+        "value": 250000,
+        "source": "Sparksmith's land estimator margin (an original rule of thumb, not a AISLER value); the estimators do not read profiles yet."
+      },
+      "track_width_default": {
+        "value": 250000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "track_width_min": {
+        "value": 125000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Trace Width 125 µm (5 mil) on outer and inner layers.",
+        "cases": [
+          {
+            "when": {
+              "copper_weight": "2oz"
+            },
+            "value": 175000,
+            "source": "AISLER 4-Layer 70 µm outer / 35 µm inner ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Min. Trace Width 175 µm (7 mil) on outer layers (125 µm inner; outer limit held across all layers)."
+          }
+        ]
+      },
+      "via_annular_ring_min": {
+        "value": 100000,
+        "source": "AISLER 4-Layer 35 µm ENIG Design Rules (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14): Minimum Via Annular Ring 100 µm (4 mil; gives 0.45 mm finished via diameter on 0.25 mm drill)."
+      },
+      "via_diameter_default": {
+        "formula": "via_drill_default + 2.0 * via_annular_ring_min",
+        "source": "A via pad with the least via ring on each side."
+      },
+      "via_drill_default": {
+        "value": 300000,
+        "source": "Profile author's choice (a default, not a AISLER limit)."
+      },
+      "via_tenting": {
+        "value": "none",
+        "source": "AISLER standard pooled vias are not tented or plugged automatically (https://community.aisler.net/t/pcb-design-rules/3731, read 2026-12-14); open vias by default."
+      }
+    }
+  }
+}
