@@ -9,6 +9,70 @@ use crate::mates::{Aabb3, ResolvedBoard};
 use crate::mesh::{AssemblyMaterialKind, AssemblyMeshPart, MeshBuilder, normalize_or};
 use crate::model::{BoardEntry, FlexBendRegion, FlexStiffenerZone};
 use sparksmith_core::geometry::{Point3, Transform3};
+use sparksmith_core::model::{BendLine, Stackup};
+use sparksmith_core::units::{Angle, SignedAngle};
+use std::collections::BTreeSet;
+
+/// Convert a canonical `board.json` [`BendLine`] into an assembly [`FlexBendRegion`],
+/// optionally overriding its fold angle (e.g. `0` mdeg for a "Flat for Fab" view).
+pub fn bend_region_from_bend_line(
+    line: &BendLine,
+    angle_override: Option<SignedAngle>,
+) -> FlexBendRegion {
+    let dx = line.end.x_nm.to_mm_f64() - line.start.x_nm.to_mm_f64();
+    let dy = line.end.y_nm.to_mm_f64() - line.start.y_nm.to_mm_f64();
+    let axis_dir_mdeg = if dx.hypot(dy) <= 1e-12 {
+        Angle::ZERO
+    } else {
+        Angle::from_degrees_f64_rounded(dy.atan2(dx).to_degrees()).unwrap_or(Angle::ZERO)
+    };
+    FlexBendRegion {
+        id: format!("bend_line_{}", line.id),
+        bend_line_id: Some(line.id),
+        axis_origin_nm: [line.start.x_nm, line.start.y_nm],
+        axis_dir_mdeg,
+        bend_radius_nm: line.radius_nm,
+        bend_angle_mdeg: angle_override.unwrap_or(line.angle_mdeg),
+        min_bend_radius_nm: None,
+    }
+}
+
+/// Resolve the effective [`FlexBendRegion`] list for `board`, merging canonical
+/// `Stackup::bend_lines` from `board.json` with any assembly-level `substrate`
+/// bend regions and applying `board.bend_angle_overrides_mdeg`.
+///
+/// Any explicit [`FlexBendRegion`] carrying `bend_line_id: Some(id)` takes
+/// precedence over the stackup's `BendLine` with the same `id`, while still
+/// honoring `board.bend_angle_overrides_mdeg.get(&id)`.
+pub fn effective_bend_regions(
+    board: &BoardEntry,
+    stackup: Option<&Stackup>,
+) -> Vec<FlexBendRegion> {
+    let explicit = board.substrate.bend_regions();
+    let bound_ids: BTreeSet<u32> = explicit.iter().filter_map(|b| b.bend_line_id).collect();
+    let mut out = Vec::with_capacity(explicit.len() + stackup.map_or(0, |s| s.bend_lines.len()));
+
+    if let Some(st) = stackup {
+        for bl in &st.bend_lines {
+            if !bound_ids.contains(&bl.id) {
+                let ov = board.bend_angle_overrides_mdeg.get(&bl.id).copied();
+                out.push(bend_region_from_bend_line(bl, ov));
+            }
+        }
+    }
+
+    for region in explicit {
+        let mut r = region.clone();
+        if let Some(bl_id) = r.bend_line_id
+            && let Some(&ov) = board.bend_angle_overrides_mdeg.get(&bl_id)
+        {
+            r.bend_angle_mdeg = ov;
+        }
+        out.push(r);
+    }
+
+    out
+}
 
 /// Fold a single 3D vertex `(pt_mm, normal)` on a flat flex / rigid-flex board
 /// (in board local millimetres) smoothly around all `bends` using exact
@@ -122,15 +186,26 @@ pub fn validate_flex_board(
     board: &BoardEntry,
     board_bounds_mm: ([f64; 2], [f64; 2]),
 ) -> Vec<AssemblyFinding> {
+    validate_flex_board_with_stackup(board, None, board_bounds_mm)
+}
+
+/// Validate flex / rigid-flex bend radii, non-overlapping bend regions, and
+/// stiffener-vs-bend-zone clearance on `board`, including canonical
+/// `Stackup::bend_lines` and `board.bend_angle_overrides_mdeg`.
+pub fn validate_flex_board_with_stackup(
+    board: &BoardEntry,
+    stackup: Option<&Stackup>,
+    board_bounds_mm: ([f64; 2], [f64; 2]),
+) -> Vec<AssemblyFinding> {
     let mut findings = Vec::new();
-    let bends = board.substrate.bend_regions();
+    let bends = effective_bend_regions(board, stackup);
     let stiffeners = board.substrate.stiffeners();
     if bends.is_empty() && stiffeners.is_empty() {
         return findings;
     }
 
     // 1. Minimum bend radius check.
-    for b in bends {
+    for b in &bends {
         if let Some(min_r) = b.min_bend_radius_nm
             && b.bend_radius_nm < min_r
         {
@@ -242,7 +317,7 @@ pub fn build_flex_stiffener_meshes(
     if stiffeners.is_empty() {
         return Vec::new();
     }
-    let bends = board.substrate.bend_regions();
+    let bends = &resolved_board.effective_bends;
     let mut parts = Vec::with_capacity(stiffeners.len());
 
     for s in stiffeners {
@@ -406,14 +481,7 @@ struct PreparedBend {
 impl PreparedBend {
     fn from_region(r: &FlexBendRegion) -> Option<Self> {
         let radius = r.bend_radius_nm.to_mm_f64();
-        // `Angle` is normalized to `[0°, 360°)`; interpret `(180°, 360°)` as signed
-        // negative bends in `(-180°, 0°)` so `-90°` (stored as `270°`) folds toward `-Z`.
-        let raw_deg = r.bend_angle_mdeg.to_degrees_f64();
-        let signed_deg = if raw_deg > 180.0 {
-            raw_deg - 360.0
-        } else {
-            raw_deg
-        };
+        let signed_deg = r.bend_angle_mdeg.to_degrees_f64();
         let theta = signed_deg.to_radians();
         if radius <= 1e-6 || theta.abs() <= 1e-9 {
             return None;

@@ -1,15 +1,18 @@
 //! Multi-board parametric assembly document schema (`.sparksmith-asm.json`).
 //!
 //! Every stored length is an integer nanometre ([`Nm`]) and every stored angle
-//! is an integer millidegree ([`Angle`]) or exact quarter-turn degree.
+//! is an integer millidegree ([`Angle`] or [`SignedAngle`]).
 //! All types are pure and wasm-compatible (no filesystem or UI dependencies).
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sparksmith_core::units::{Angle, Nm};
-use std::collections::BTreeSet;
+use sparksmith_core::format::validate_board_slug;
+use sparksmith_core::units::{Angle, Nm, SignedAngle};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Current `.sparksmith-asm.json` schema version.
-pub const ASSEMBLY_SCHEMA_VERSION: u32 = 1;
+/// Layout B format identifier for Sparksmith multi-board assembly documents.
+pub const ASSEMBLY_FORMAT: &str = "sparksmith/assembly";
+/// Current `.sparksmith-asm.json` / `assemblies/*.json` format version.
+pub const ASSEMBLY_FORMAT_VERSION: u32 = 1;
 /// Maximum child boards in one assembly.
 pub const MAX_ASSEMBLY_BOARDS: usize = 64;
 /// Maximum linked mechanical designs in one assembly.
@@ -25,18 +28,22 @@ pub const MAX_FLEX_ZONES: usize = 64;
 /// Maximum string field length.
 pub const MAX_TEXT_BYTES: usize = 1024;
 
-/// Top-level multi-board parametric assembly manifest (`.sparksmith-asm.json`).
+/// Top-level multi-board parametric assembly manifest (Layout B JSON document).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblySpec {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
+    /// Layout B format tag (always [`ASSEMBLY_FORMAT`] = `"sparksmith/assembly"`).
+    #[serde(default = "default_assembly_format")]
+    pub format: String,
+    /// Layout B format version (always [`ASSEMBLY_FORMAT_VERSION`] = `1`).
+    #[serde(default = "default_assembly_version")]
+    pub version: u32,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Child boards participating in this assembly.
     pub boards: Vec<BoardEntry>,
-    /// Linked mechanical 3D designs (`.solidcraft`, `.step`, `.glb`) participating
+    /// Linked mechanical 3D designs (`.sc`, `.solidcraft`, `.step`, `.glb`) participating
     /// in this assembly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_mechanicals: Vec<LinkedMechanicalRef>,
@@ -53,17 +60,42 @@ pub struct AssemblySpec {
     pub panel_defaults: Option<AssemblyPanelDefaults>,
 }
 
-fn default_schema_version() -> u32 {
-    ASSEMBLY_SCHEMA_VERSION
+fn default_assembly_format() -> String {
+    ASSEMBLY_FORMAT.to_owned()
+}
+
+fn default_assembly_version() -> u32 {
+    ASSEMBLY_FORMAT_VERSION
 }
 
 impl AssemblySpec {
-    /// Structural validation of ids, bounds, references, and positive dimensions.
+    /// Create a new assembly manifest with canonical Layout B envelope headers.
+    pub fn new(name: impl Into<String>, boards: Vec<BoardEntry>) -> Self {
+        Self {
+            format: ASSEMBLY_FORMAT.to_owned(),
+            version: ASSEMBLY_FORMAT_VERSION,
+            name: name.into(),
+            description: None,
+            boards,
+            linked_mechanicals: Vec::new(),
+            interconnects: Vec::new(),
+            min_clearance_nm: None,
+            panel_defaults: None,
+        }
+    }
+
+    /// Structural validation of envelope, ids, slugs, bounds, references, and positive dimensions.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != ASSEMBLY_SCHEMA_VERSION {
+        if self.format != ASSEMBLY_FORMAT {
             return Err(format!(
-                "assembly: unsupported schema_version {} (expected {ASSEMBLY_SCHEMA_VERSION})",
-                self.schema_version
+                "assembly: unsupported format '{}' (expected '{ASSEMBLY_FORMAT}')",
+                self.format
+            ));
+        }
+        if self.version != ASSEMBLY_FORMAT_VERSION {
+            return Err(format!(
+                "assembly: unsupported format version {} (expected {ASSEMBLY_FORMAT_VERSION})",
+                self.version
             ));
         }
         check_text("name", &self.name, true)?;
@@ -78,10 +110,31 @@ impl AssemblySpec {
         let mut board_ids = BTreeSet::new();
         for b in &self.boards {
             check_text("board.id", &b.id, true)?;
+            if b.id.trim().is_empty() {
+                return Err("assembly: field 'board.id' must not be whitespace-only".into());
+            }
             if !board_ids.insert(b.id.as_str()) {
                 return Err(format!("assembly: duplicate board id '{}'", b.id));
             }
-            check_text("board.project_path", &b.project_path, true)?;
+            if b.board_id.is_none() && b.project_path.is_none() {
+                return Err(format!(
+                    "assembly: board '{}' must specify at least one of 'board_id' (in-container) or 'project_path' (external)",
+                    b.id
+                ));
+            }
+            if let Some(slug) = &b.board_id {
+                validate_board_slug(slug)
+                    .map_err(|e| format!("assembly: board '{}' has invalid board_id: {e}", b.id))?;
+            }
+            if let Some(path) = &b.project_path {
+                check_text("board.project_path", path, true)?;
+                if path.trim().is_empty() {
+                    return Err(format!(
+                        "assembly: board '{}' project_path must not be whitespace-only",
+                        b.id
+                    ));
+                }
+            }
             if let Some(t) = &b.title {
                 check_text("board.title", t, false)?;
             }
@@ -93,6 +146,12 @@ impl AssemblySpec {
             {
                 return Err(format!(
                     "assembly: board '{}' thickness_override_nm must be positive",
+                    b.id
+                ));
+            }
+            if b.bend_angle_overrides_mdeg.len() > MAX_FLEX_ZONES {
+                return Err(format!(
+                    "assembly: board '{}' exceeds {MAX_FLEX_ZONES} bend_angle_overrides_mdeg",
                     b.id
                 ));
             }
@@ -134,12 +193,28 @@ impl AssemblySpec {
                     lm.id
                 ));
             }
-            check_text("linked_mechanical.design_path", &lm.design_path, true)?;
-            if lm.design_path.trim().is_empty() {
-                return Err(
-                    "assembly: field 'linked_mechanical.design_path' must not be whitespace-only"
-                        .into(),
-                );
+            if lm.mechanical_id.is_none() && lm.design_path.is_none() {
+                return Err(format!(
+                    "assembly: linked_mechanical '{}' must specify at least one of 'mechanical_id' (in-container) or 'design_path' (external)",
+                    lm.id
+                ));
+            }
+            if let Some(mid) = &lm.mechanical_id {
+                validate_board_slug(mid).map_err(|e| {
+                    format!(
+                        "assembly: linked_mechanical '{}' has invalid mechanical_id: {e}",
+                        lm.id
+                    )
+                })?;
+            }
+            if let Some(path) = &lm.design_path {
+                check_text("linked_mechanical.design_path", path, true)?;
+                if path.trim().is_empty() {
+                    return Err(
+                        "assembly: field 'linked_mechanical.design_path' must not be whitespace-only"
+                            .into(),
+                    );
+                }
             }
             if let Some(name) = &lm.name {
                 check_text("linked_mechanical.name", name, false)?;
@@ -199,7 +274,7 @@ impl AssemblySpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BoardEntry {
-    /// Stable board identifier (e.g. `"mainboard"`, `"daughterboard"`, `"ui"`).
+    /// Stable board identifier within this assembly (e.g. `"mainboard"`, `"daughterboard"`, `"ui"`).
     pub id: String,
     /// Optional human-readable title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,9 +283,16 @@ pub struct BoardEntry {
     /// (defaults to `id`, e.g. `"B1"` -> `"B1:U1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    /// Path to the child `.sparksmith` project file (relative to the assembly
-    /// file or absolute).
-    pub project_path: String,
+    /// Sibling board slug inside the enclosing unified `.sparksmith` container
+    /// (`boards/<board_id>/`, matching `[a-z0-9][a-z0-9_-]{0,63}`).
+    /// At least one of `board_id` or `project_path` must be specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    /// Path to an external `.sparksmith` project file (relative to the assembly
+    /// file or absolute). At least one of `board_id` or `project_path` must be
+    /// specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
     /// 3D placement in assembly coordinates (explicit transform or parametric mate).
     pub placement: BoardPlacement,
     /// Optional PCB laminate thickness override in nm (defaults to the child
@@ -221,6 +303,26 @@ pub struct BoardEntry {
     /// rigid-flex circuit with parametric 3D bend regions and stiffener zones.
     #[serde(default, skip_serializing_if = "BoardSubstrate::is_rigid")]
     pub substrate: BoardSubstrate,
+    /// Optional per-configuration fold-angle overrides keyed by canonical
+    /// `BendLine::id` defined in the child board's `board.json`
+    /// (`Stackup::bend_lines`). Allows e.g. `"Flat for Fab"` (`0` mdeg) vs
+    /// `"Folded in Product"` (`-90_000` mdeg) without duplicating bend geometry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bend_angle_overrides_mdeg: BTreeMap<u32, SignedAngle>,
+}
+
+/// Distinguished source location of a child [`BoardEntry`]: either a sibling
+/// board inside the enclosing unified `.sparksmith` container (`boards/<slug>/`)
+/// or an external `.sparksmith` project file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardSourceRef<'a> {
+    /// Sibling board inside the enclosing `.sparksmith` container (`boards/<board_id>/`).
+    ContainerBoard { board_id: &'a str },
+    /// External `.sparksmith` project file (optionally naming a specific `board_id` slug inside it).
+    ExternalProject {
+        project_path: &'a str,
+        board_id: Option<&'a str>,
+    },
 }
 
 /// Substrate construction mode for a child [`BoardEntry`].
@@ -314,12 +416,20 @@ fn validate_flex_zones(
         ));
     }
     let mut bend_ids = BTreeSet::new();
+    let mut bend_line_ids = BTreeSet::new();
     for b in bend_regions {
         check_text("bend_region.id", &b.id, true)?;
         if !bend_ids.insert(b.id.as_str()) {
             return Err(format!(
                 "assembly: board '{board_id}' has duplicate bend_region id '{}'",
                 b.id
+            ));
+        }
+        if let Some(bl_id) = b.bend_line_id
+            && !bend_line_ids.insert(bl_id)
+        {
+            return Err(format!(
+                "assembly: board '{board_id}' has duplicate bend_line_id {bl_id}"
             ));
         }
         if b.bend_radius_nm.get() <= 0 {
@@ -368,14 +478,19 @@ fn validate_flex_zones(
 #[serde(deny_unknown_fields)]
 pub struct FlexBendRegion {
     pub id: String,
+    /// Optional canonical `BendLine::id` defined in the child board's `board.json`
+    /// (`Stackup::bend_lines`) that this assembly bend region binds to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_line_id: Option<u32>,
     /// Point on the in-plane bend line in board local coordinates (nm).
     pub axis_origin_nm: [Nm; 2],
     /// Direction of the in-plane bend line in the board XY plane (millidegrees).
     pub axis_dir_mdeg: Angle,
     /// Cylindrical neutral-axis bend radius (nm).
     pub bend_radius_nm: Nm,
-    /// Signed bend angle in millidegrees (positive bends toward +Z, negative toward -Z).
-    pub bend_angle_mdeg: Angle,
+    /// Signed bend angle in millidegrees (`-360_000..=360_000`; positive bends
+    /// toward `+Z`, negative bends toward `-Z`).
+    pub bend_angle_mdeg: SignedAngle,
     /// Optional manufacturer minimum bend radius in nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_bend_radius_nm: Option<Nm>,
@@ -399,6 +514,55 @@ pub struct FlexStiffenerZone {
 impl BoardEntry {
     pub fn effective_prefix(&self) -> &str {
         self.prefix.as_deref().unwrap_or(self.id.as_str())
+    }
+
+    /// Resolve whether this entry references a container-local sibling board
+    /// (`boards/<board_id>/`) or an external `.sparksmith` project.
+    pub fn source_ref(&self) -> Option<BoardSourceRef<'_>> {
+        if let Some(project_path) = self.project_path.as_deref() {
+            Some(BoardSourceRef::ExternalProject {
+                project_path,
+                board_id: self.board_id.as_deref(),
+            })
+        } else {
+            self.board_id
+                .as_deref()
+                .map(|board_id| BoardSourceRef::ContainerBoard { board_id })
+        }
+    }
+
+    /// `true` when this board is a container-local sibling (`board_id` set, no external `project_path`).
+    pub fn is_in_container(&self) -> bool {
+        self.board_id.is_some() && self.project_path.is_none()
+    }
+
+    /// `true` when this board points to an external `.sparksmith` project file.
+    pub fn is_external(&self) -> bool {
+        self.project_path.is_some()
+    }
+
+    /// Relative directory inside a unified `.sparksmith` container (`boards/<board_id>`),
+    /// when `board_id` is set.
+    pub fn container_board_dir(&self) -> Option<String> {
+        self.board_id
+            .as_deref()
+            .map(|slug| format!("boards/{slug}"))
+    }
+
+    /// Human-readable display label of the board's source path or container board directory.
+    pub fn source_display(&self) -> String {
+        match self.source_ref() {
+            Some(BoardSourceRef::ContainerBoard { board_id }) => format!("boards/{board_id}"),
+            Some(BoardSourceRef::ExternalProject {
+                project_path,
+                board_id: Some(board_id),
+            }) => format!("{project_path}#boards/{board_id}"),
+            Some(BoardSourceRef::ExternalProject {
+                project_path,
+                board_id: None,
+            }) => project_path.to_owned(),
+            None => self.id.clone(),
+        }
     }
 }
 
@@ -430,29 +594,29 @@ pub enum MateConstraint {
         parent_connector: String,
         child_connector: String,
         mated_height_nm: Nm,
-        /// In-plane rotation around Z (degrees, typically 0/90/180/270).
-        #[serde(default)]
-        rotation_deg: i32,
+        /// In-plane rotation around Z in millidegrees (typically `0`, `90_000`, `180_000`, `270_000`).
+        #[serde(default, skip_serializing_if = "is_zero_angle")]
+        rotation_mdeg: Angle,
         /// When `true`, child board is flipped 180° around X so its Top face
         /// faces the parent board's Top face (face-to-face mezzanine).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_to_face: bool,
     },
-    /// Right-angle (90°) board-to-board connector mate placing the child board
+    /// Right-angle (90° default) board-to-board connector mate placing the child board
     /// orthogonal to the parent board along the parent connector's axis.
     RightAngle {
         parent_board: String,
         parent_connector: String,
         child_connector: String,
         /// Fine offset from the mated connector anchor in parent frame (nm).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_zero_nm3")]
         offset_nm: [Nm; 3],
         /// Which axis the child board folds up around (`x` or `y`, default `x`).
         #[serde(default)]
         fold_axis: FoldAxis,
-        /// Tilt angle in degrees (defaults to 90°).
-        #[serde(default = "default_90")]
-        angle_deg: i32,
+        /// Signed tilt angle in millidegrees (defaults to `+90_000` = +90°).
+        #[serde(default = "default_right_angle_mdeg")]
+        angle_mdeg: SignedAngle,
     },
     /// Mounting-boss / standoff offset aligning a child datum point above a
     /// parent mounting datum point by `standoff_height_nm`.
@@ -461,13 +625,18 @@ pub enum MateConstraint {
         parent_datum_nm: [Nm; 3],
         child_datum_nm: [Nm; 3],
         standoff_height_nm: Nm,
-        #[serde(default)]
-        rotation_deg: i32,
+        /// In-plane rotation around Z in millidegrees (defaults to `0`).
+        #[serde(default, skip_serializing_if = "is_zero_angle")]
+        rotation_mdeg: Angle,
     },
 }
 
-fn default_90() -> i32 {
-    90
+fn default_right_angle_mdeg() -> SignedAngle {
+    SignedAngle::try_new(90_000).unwrap_or(SignedAngle::ZERO)
+}
+
+fn is_zero_angle(a: &Angle) -> bool {
+    *a == Angle::ZERO
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -484,6 +653,25 @@ impl MateConstraint {
             Self::StackedBoardToBoard { parent_board, .. }
             | Self::RightAngle { parent_board, .. }
             | Self::MountingBossOffset { parent_board, .. } => parent_board,
+        }
+    }
+
+    /// In-plane Z rotation in degrees for stacked or mounting-boss mates (`None` for right-angle).
+    pub fn rotation_deg(&self) -> Option<f64> {
+        match self {
+            Self::StackedBoardToBoard { rotation_mdeg, .. }
+            | Self::MountingBossOffset { rotation_mdeg, .. } => {
+                Some(rotation_mdeg.to_degrees_f64())
+            }
+            Self::RightAngle { .. } => None,
+        }
+    }
+
+    /// Signed tilt angle in degrees for right-angle mates (`None` for stacked/boss mates).
+    pub fn angle_deg(&self) -> Option<f64> {
+        match self {
+            Self::RightAngle { angle_mdeg, .. } => Some(angle_mdeg.to_degrees_f64()),
+            Self::StackedBoardToBoard { .. } | Self::MountingBossOffset { .. } => None,
         }
     }
 
@@ -525,7 +713,7 @@ impl MateConstraint {
     }
 }
 
-/// Reference to a linked mechanical 3D design (`.solidcraft`, `.step`, or `.glb`)
+/// Reference to a linked mechanical 3D design (`.sc`, `.solidcraft`, `.step`, or `.glb`)
 /// participating in the assembly, with optional rigid placement, default opacity,
 /// and inner keep-in envelope bounds for mechanical clearance checking.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -533,8 +721,16 @@ impl MateConstraint {
 pub struct LinkedMechanicalRef {
     /// Unique identifier across `linked_mechanicals`, matching glTF node `mech__<id>`.
     pub id: String,
-    /// Path to the mechanical design file (relative to the assembly file or absolute).
-    pub design_path: String,
+    /// In-container mechanical design slug inside the enclosing `.sparksmith`
+    /// container (`mechanical/<mechanical_id>.sc`, matching `[a-z0-9][a-z0-9_-]{0,63}`).
+    /// At least one of `mechanical_id` or `design_path` must be specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_id: Option<String>,
+    /// Path to an external mechanical design file (relative to the assembly file
+    /// or absolute). At least one of `mechanical_id` or `design_path` must be
+    /// specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_path: Option<String>,
     /// Optional human-readable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -552,6 +748,20 @@ pub struct LinkedMechanicalRef {
     pub inner_bounds_nm: Option<[[Nm; 3]; 2]>,
 }
 
+/// Distinguished source location of a [`LinkedMechanicalRef`]: either an asset
+/// stored inside the enclosing `.sparksmith` container (`mechanical/`) or an
+/// external CAD file path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MechanicalSourceRef<'a> {
+    /// Mechanical design inside the enclosing `.sparksmith` container (`mechanical/<mechanical_id>.sc`).
+    ContainerMechanical { mechanical_id: &'a str },
+    /// External mechanical design file (optionally paired with a container `mechanical_id`).
+    ExternalFile {
+        design_path: &'a str,
+        mechanical_id: Option<&'a str>,
+    },
+}
+
 fn is_zero_nm3(v: &[Nm; 3]) -> bool {
     v.iter().all(|n| *n == Nm::ZERO)
 }
@@ -561,16 +771,76 @@ fn is_zero_angle3(v: &[Angle; 3]) -> bool {
 }
 
 impl LinkedMechanicalRef {
-    /// Create a minimal mechanical reference with identity transform and default opaque visibility.
+    /// Create a minimal external mechanical reference with identity transform and default opaque visibility.
     pub fn new(id: impl Into<String>, design_path: impl Into<String>) -> Self {
         Self {
             id: id.into(),
-            design_path: design_path.into(),
+            mechanical_id: None,
+            design_path: Some(design_path.into()),
             name: None,
             origin_nm: [Nm::ZERO; 3],
             rotation_mdeg: [Angle::ZERO; 3],
             default_opacity: None,
             inner_bounds_nm: None,
+        }
+    }
+
+    /// Create a minimal in-container mechanical reference (`mechanical/<mechanical_id>.sc`)
+    /// with identity transform and default opaque visibility.
+    pub fn in_container(id: impl Into<String>, mechanical_id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            mechanical_id: Some(mechanical_id.into()),
+            design_path: None,
+            name: None,
+            origin_nm: [Nm::ZERO; 3],
+            rotation_mdeg: [Angle::ZERO; 3],
+            default_opacity: None,
+            inner_bounds_nm: None,
+        }
+    }
+
+    /// Resolve whether this mechanical reference is container-local or external.
+    pub fn source_ref(&self) -> Option<MechanicalSourceRef<'_>> {
+        if let Some(design_path) = self.design_path.as_deref() {
+            Some(MechanicalSourceRef::ExternalFile {
+                design_path,
+                mechanical_id: self.mechanical_id.as_deref(),
+            })
+        } else {
+            self.mechanical_id
+                .as_deref()
+                .map(|mechanical_id| MechanicalSourceRef::ContainerMechanical { mechanical_id })
+        }
+    }
+
+    /// `true` when this reference targets an in-container `mechanical/<mechanical_id>.sc` design.
+    pub fn is_in_container(&self) -> bool {
+        self.mechanical_id.is_some() && self.design_path.is_none()
+    }
+
+    /// `true` when this reference targets an external mechanical file path.
+    pub fn is_external(&self) -> bool {
+        self.design_path.is_some()
+    }
+
+    /// Default relative path inside the enclosing `.sparksmith` container
+    /// (`mechanical/<mechanical_id>.sc`) when `mechanical_id` is set.
+    pub fn container_mechanical_path(&self) -> Option<String> {
+        self.mechanical_id
+            .as_deref()
+            .map(|mid| format!("mechanical/{mid}.sc"))
+    }
+
+    /// Canonical source path/key used for BOM grouping and display:
+    /// `design_path` if external, otherwise `mechanical/<mechanical_id>.sc`, otherwise `id`.
+    pub fn source_key(&self) -> String {
+        if let Some(path) = self.design_path.as_deref() {
+            path.to_owned()
+        } else if let Some(mid) = self.mechanical_id.as_deref() {
+            format!("mechanical/{mid}.sc")
+        } else {
+            self.id.clone()
         }
     }
 

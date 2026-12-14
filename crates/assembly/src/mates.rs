@@ -5,9 +5,10 @@
 //! into a concrete [`Transform3`] mapping board coordinates (mm) to assembly
 //! coordinates (mm), detects mate cycles, and extracts exact 3D connector
 //! frames and board/component bounding volumes.
-use crate::flex::{fold_point_on_flex_board, folded_board_aabb};
+use crate::flex::{effective_bend_regions, fold_point_on_flex_board, folded_board_aabb};
 use crate::model::{
-    AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate, FoldAxis, MateConstraint,
+    AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate, FlexBendRegion, FoldAxis,
+    MateConstraint,
 };
 use sparksmith_core::geometry::{Point3, Transform3};
 use sparksmith_core::layout;
@@ -104,6 +105,9 @@ pub struct ResolvedBoard {
     pub thickness_mm: f64,
     /// Substrate construction (rigid, flex, or rigid-flex with bend regions).
     pub substrate: BoardSubstrate,
+    /// Effective bend regions (merging canonical `board.json` `Stackup::bend_lines`,
+    /// assembly substrate bends, and `bend_angle_overrides_mdeg`).
+    pub effective_bends: Vec<FlexBendRegion>,
     /// Substrate bounding volume in assembly coordinates (mm).
     pub substrate_aabb: Aabb3,
 }
@@ -122,7 +126,8 @@ pub struct ConnectorAnchor {
 #[derive(Clone, Debug)]
 pub struct ResolvedMechanical {
     pub id: String,
-    pub design_path: String,
+    pub mechanical_id: Option<String>,
+    pub design_path: Option<String>,
     pub name: Option<String>,
     /// Canonical glTF 2.0 node key (`mech__<id>`).
     pub gltf_node_key: String,
@@ -232,11 +237,12 @@ impl ResolvedAssembly {
             };
 
             let bounds = project.board().bounds();
+            let effective_bends = effective_bend_regions(entry, Some(&project.stackup));
             let substrate_aabb = folded_board_aabb(
                 bounds.min,
                 bounds.max,
                 thickness_mm,
-                entry.substrate.bend_regions(),
+                &effective_bends,
                 &transform,
             );
             resolved.insert(
@@ -247,6 +253,7 @@ impl ResolvedAssembly {
                     transform,
                     thickness_mm,
                     substrate: entry.substrate.clone(),
+                    effective_bends,
                     substrate_aabb,
                 },
             );
@@ -273,6 +280,7 @@ impl ResolvedAssembly {
                 lm.id.clone(),
                 ResolvedMechanical {
                     id: lm.id.clone(),
+                    mechanical_id: lm.mechanical_id.clone(),
                     design_path: lm.design_path.clone(),
                     name: lm.name.clone(),
                     gltf_node_key: lm.gltf_node_key(),
@@ -306,7 +314,7 @@ impl ResolvedAssembly {
             .copied()
             .ok_or_else(|| format!("assembly.mates: missing project for '{board_id}'"))?;
         let local = board_connector_anchor(project, connector_designator)?;
-        let bends = board.substrate.bend_regions();
+        let bends = &board.effective_bends;
         let local_frame = if bends.is_empty() {
             local.frame_in_board
         } else {
@@ -390,7 +398,7 @@ fn solve_mate(
             parent_connector,
             child_connector,
             mated_height_nm,
-            rotation_deg,
+            rotation_mdeg,
             face_to_face,
         } => {
             let parent_res = resolved.get(parent_board).ok_or_else(|| {
@@ -414,7 +422,7 @@ fn solve_mate(
             ];
 
             // Child orientation relative to parent: optional 180° face-to-face flip + Z rotation.
-            let mut rel_rot = Transform3::rot_z(f64::from(*rotation_deg));
+            let mut rel_rot = Transform3::rot_z(rotation_mdeg.to_degrees_f64());
             if *face_to_face {
                 rel_rot = rel_rot.then(&Transform3::rot_x(180.0));
             }
@@ -434,7 +442,7 @@ fn solve_mate(
             child_connector,
             offset_nm,
             fold_axis,
-            angle_deg,
+            angle_mdeg,
         } => {
             let parent_res = resolved.get(parent_board).ok_or_else(|| {
                 format!(
@@ -453,9 +461,10 @@ fn solve_mate(
             ];
             let p_pos = p_anchor.frame_in_board.translation;
             let target = [p_pos[0] + off[0], p_pos[1] + off[1], p_pos[2] + off[2]];
+            let angle_deg = angle_mdeg.to_degrees_f64();
             let fold = match fold_axis {
-                FoldAxis::X => Transform3::rot_x(f64::from(*angle_deg)),
-                FoldAxis::Y => Transform3::rot_y(f64::from(*angle_deg)),
+                FoldAxis::X => Transform3::rot_x(angle_deg),
+                FoldAxis::Y => Transform3::rot_y(angle_deg),
             };
             let c_rot = fold.apply_vector(c_anchor.frame_in_board.translation);
             let origin = [
@@ -471,7 +480,7 @@ fn solve_mate(
             parent_datum_nm,
             child_datum_nm,
             standoff_height_nm,
-            rotation_deg,
+            rotation_mdeg,
         } => {
             let parent_res = resolved.get(parent_board).ok_or_else(|| {
                 format!(
@@ -488,7 +497,7 @@ fn solve_mate(
                 child_datum_nm[1].to_mm_f64(),
                 child_datum_nm[2].to_mm_f64(),
             ];
-            let rot = Transform3::rot_z(f64::from(*rotation_deg));
+            let rot = Transform3::rot_z(rotation_mdeg.to_degrees_f64());
             let c_rot = rot.apply_vector(c_datum);
             let origin = [
                 p_datum[0] - c_rot[0],

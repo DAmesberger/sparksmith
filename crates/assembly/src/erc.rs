@@ -1,7 +1,7 @@
 //! Cross-board electrical connectivity, ERC, and 3D mechanical collision /
 //! clearance verification for multi-board assemblies.
 use crate::ffc::ResolvedFfc;
-use crate::flex::validate_flex_board;
+use crate::flex::validate_flex_board_with_stackup;
 use crate::harness::ResolvedHarness;
 use crate::interconnect::{
     ConnectorPins, ResolvedInterconnect, connector_pins_silent, resolve_all_interconnects,
@@ -128,7 +128,11 @@ pub fn check_assembly(
     for board in &spec.boards {
         if let Some(project) = projects.get(&board.id).copied() {
             let bounds = project.board().bounds();
-            findings.extend(validate_flex_board(board, (bounds.min, bounds.max)));
+            findings.extend(validate_flex_board_with_stackup(
+                board,
+                Some(&project.stackup),
+                (bounds.min, bounds.max),
+            ));
         }
     }
 

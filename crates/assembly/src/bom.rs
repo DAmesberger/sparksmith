@@ -129,13 +129,14 @@ pub fn build_unified_bom(
         }
     }
 
-    // 3. Roll up linked mechanical designs (grouping identical design_path + label).
+    // 3. Roll up linked mechanical designs (grouping identical source_key + label).
     let mut mech_lines: Vec<UnifiedBomLine> = Vec::new();
     for lm in &spec.linked_mechanicals {
         let value = lm.display_label().to_owned();
+        let source = lm.source_key();
         if let Some(existing) = mech_lines
             .iter_mut()
-            .find(|row| row.notes == lm.design_path && row.value == value)
+            .find(|row| row.notes == source && row.value == value)
         {
             existing.quantity += 1;
             existing.designators.push(lm.id.clone());
@@ -145,10 +146,10 @@ pub fn build_unified_bom(
                 quantity: 1,
                 designators: vec![lm.id.clone()],
                 value,
-                package: mechanical_package_label(&lm.design_path).to_owned(),
+                package: mechanical_package_label(&source).to_owned(),
                 manufacturer: String::new(),
                 mpn: String::new(),
-                notes: lm.design_path.clone(),
+                notes: source,
             });
         }
     }
@@ -249,7 +250,7 @@ fn mechanical_package_label(design_path: &str) -> &'static str {
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("solidcraft") => "SolidCraft",
+        Some("sc" | "solidcraft") => "SolidCraft",
         Some("step" | "stp") => "STEP",
         Some("glb" | "gltf") => "glTF",
         _ => "Mechanical",
