@@ -12,8 +12,8 @@ use egui::{
     pos2, vec2,
 };
 use sparksmith_assist::hub_review::{
-    DocAsset, NoteStatus, NoteView, ProjectNote, ResearchDoc, ResearchDocSummary, ReviewDecision,
-    ReviewDiscipline, RevisionReview, WorkspaceRole, WorkspaceSummary,
+    DocAsset, NoteStatus, NoteView, ProjectNote, ProjectReview, ResearchDoc, ResearchDocSummary,
+    ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
 };
 use sparksmith_ui::theme::{self, Tokens};
 use sparksmith_ui::ui_kit::{self, Button};
@@ -149,7 +149,7 @@ pub struct ReviewWorkspaceState {
     pub new_note_layer: String,
     pub new_note_body: String,
     pub reply_draft: String,
-    pub reviews: Vec<RevisionReview>,
+    pub reviews: Vec<ProjectReview>,
     pub approved_count: u64,
     pub changes_requested_count: u64,
     pub signoff_discipline: ReviewDiscipline,
@@ -519,9 +519,14 @@ pub fn format_note_location(note: &ProjectNote) -> Option<String> {
     if let Some(layer) = note.layer.as_deref().filter(|s| !s.is_empty()) {
         parts.push(layer.to_owned());
     }
+    if let Some(node_key) = note.node_key.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(node_key.to_owned());
+    }
     if let (Some(x_nm), Some(y_nm)) = (note.x_nm, note.y_nm) {
         let [x_mm, y_mm] = nm_to_mm(x_nm, y_nm);
         parts.push(format!("({x_mm:.2}, {y_mm:.2}) mm"));
+    } else if let Some([x_mm, y_mm, z_mm]) = note.local_pos_mm {
+        parts.push(format!("({x_mm:.2}, {y_mm:.2}, {z_mm:.2}) mm"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -532,6 +537,7 @@ fn view_label(view: NoteView) -> &'static str {
         NoteView::Schematic => "Schematic",
         NoteView::Layout => "PCB Layout",
         NoteView::ThreeD => "3D",
+        NoteView::Assembly => "3D Assembly",
         NoteView::Bom => "BOM",
     }
 }
@@ -1034,12 +1040,17 @@ mod tests {
     fn sample_note(id: u64, view: NoteView, status: NoteStatus) -> ProjectNote {
         ProjectNote {
             id,
+            board: None,
             revision_sha: SyncHash::parse(SAMPLE_SHA),
+            assembly_rev: None,
             view,
             x_nm: Some(12_500_000),
             y_nm: Some(-4_200_000),
             layer: Some("F.Cu".into()),
             refdes: Some("U1".into()),
+            node_key: None,
+            local_pos_mm: None,
+            normal_dir: None,
             status,
             author_email: "alice@company-b.com".into(),
             body: "Move U1 decoupling cap C4 closer to pin 3.".into(),

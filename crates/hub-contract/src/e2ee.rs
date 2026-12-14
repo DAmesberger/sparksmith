@@ -60,10 +60,13 @@ pub enum E2eeBlobKind {
     ResearchDoc,
     EcoMetadata,
     CollabFrame,
+    AssemblyGlb,
+    MechanicalBlob,
+    AssemblyManifest,
 }
 
 impl E2eeBlobKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Project,
         Self::ChangeSet,
         Self::PreviewGlb,
@@ -74,6 +77,9 @@ impl E2eeBlobKind {
         Self::ResearchDoc,
         Self::EcoMetadata,
         Self::CollabFrame,
+        Self::AssemblyGlb,
+        Self::MechanicalBlob,
+        Self::AssemblyManifest,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -88,6 +94,9 @@ impl E2eeBlobKind {
             Self::ResearchDoc => "research_doc",
             Self::EcoMetadata => "eco_metadata",
             Self::CollabFrame => "collab_frame",
+            Self::AssemblyGlb => "assembly_glb",
+            Self::MechanicalBlob => "mechanical_blob",
+            Self::AssemblyManifest => "assembly_manifest",
         }
     }
 

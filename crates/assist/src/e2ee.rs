@@ -931,9 +931,12 @@ impl HubE2eeClient {
         self.transport.json(&route, Some(&body))
     }
 
-    /// `GET /v1/projects/{pub}/{proj}/milestones`
+    /// `GET /v1/projects/{pub}/{proj}/boards/main/milestones`
     pub fn list_milestones(&self, project: &ProjectRef) -> Result<MilestoneList, HubError> {
-        let route = Route::ProjectMilestones(project.clone());
+        let route = Route::BoardMilestones(
+            project.clone(),
+            sparksmith_hub_contract::ids::BoardSlug::main(),
+        );
         match self.transport.json::<MilestoneList>(&route, None) {
             Ok(list) => Ok(list),
             Err(HubError::Api { status: 404, .. }) => Ok(MilestoneList::default()),
@@ -941,7 +944,7 @@ impl HubE2eeClient {
         }
     }
 
-    /// `POST /v1/projects/{pub}/{proj}/milestones`
+    /// `POST /v1/projects/{pub}/{proj}/boards/main/milestones`
     pub fn create_milestone(
         &self,
         project: &ProjectRef,
@@ -949,7 +952,10 @@ impl HubE2eeClient {
     ) -> Result<MilestoneTag, HubError> {
         tag.check()
             .map_err(|e| HubError::Config(format!("invalid milestone tag: {e}")))?;
-        let route = Route::CreateProjectMilestone(project.clone());
+        let route = Route::CreateBoardMilestone(
+            project.clone(),
+            sparksmith_hub_contract::ids::BoardSlug::main(),
+        );
         let body = serde_json::to_vec(tag)
             .map_err(|e| HubError::Config(format!("cannot encode milestone tag: {e}")))?;
         self.transport.json(&route, Some(&body))
@@ -1159,7 +1165,10 @@ mod tests {
                     expected_deks_json.clone(),
                 ),
                 ("GET /v1/projects/acme/flight/e2ee/deks", expected_deks_json),
-                ("GET /v1/projects/acme/flight/milestones", expected_ms_json),
+                (
+                    "GET /v1/projects/acme/flight/boards/main/milestones",
+                    expected_ms_json,
+                ),
             ];
             for (expected_prefix, body) in responses {
                 if let Ok((mut stream, _)) = listener.accept() {

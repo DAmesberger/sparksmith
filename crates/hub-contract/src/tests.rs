@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -642,7 +642,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     assert!(!format!("{join:?}").contains("ws-secret-token"));
 
     let hash = "24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93";
-    let asset_path = format!("/v1/projects/maker/blinky/collab/assets/{hash}");
+    let asset_path = format!("/v1/projects/maker/blinky/boards/main/collab/assets/{hash}");
     let put = Route::parse("PUT", &asset_path).map_err(|e| format!("{e:?}"))?;
     let get = Route::parse("GET", &asset_path).map_err(|e| format!("{e:?}"))?;
     assert_eq!(
@@ -688,17 +688,18 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     use crate::ai::{
         AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
     };
+    use crate::ids::BoardSlug;
     use crate::limits::{
         MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_DOC_ASSET_BYTES, MAX_LIST_BYTES,
         MAX_RESEARCH_DOC_BYTES,
     };
-    use crate::org::{BomFormat, OrgDetailReply, OrgSlug, ProgramDetail, ProgramSlug, RolledUpBom};
-    use crate::project::ProjectRef;
+    use crate::org::{OrgDetailReply, OrgSlug};
+    use crate::project::{BomFormat, ProjectBomQuery, ProjectDetail, ProjectRef, RolledUpBom};
     use crate::publish::{EntryName, PublisherSlug};
     use crate::review::{
         CreateNoteRequest, CreateReviewRequest, DocSlug, NoteStatus, NoteStatusFilter, NoteView,
-        ProjectNote, ResearchDoc, ReviewDecision, ReviewDiscipline, RevisionReview, WorkspaceRole,
-        WorkspaceSummary,
+        ProjectNote, ProjectReview, ProjectReviewsQuery, ResearchDoc, ReviewDecision,
+        ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
     };
     use crate::route::{Auth, CSV_MEDIA_TYPE, Caching, MEDIA_TYPE, Method};
 
@@ -717,6 +718,7 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
 
     // Exact enum wire encodings
     assert_eq!(serde_json::to_string(&NoteView::ThreeD)?, "\"3d\"");
+    assert_eq!(serde_json::to_string(&NoteView::Assembly)?, "\"assembly\"");
     assert_eq!(
         serde_json::to_string(&ReviewDecision::ChangesRequested)?,
         "\"changes_requested\""
@@ -748,7 +750,7 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     let locked: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":"eu-sovereign"}"#)?;
     assert_eq!(locked.ai_mode, Some(AiPrivacyMode::EuSovereign));
 
-    // Committed 1.8 wire vectors round-trip cleanly.
+    // Committed wire vectors round-trip cleanly.
     let ws: WorkspaceSummary = serde_json::from_slice(vectors::WORKSPACE_SUMMARY)?;
     assert_eq!(serde_json::to_vec(&ws)?, vectors::WORKSPACE_SUMMARY);
     let note: ProjectNote = serde_json::from_slice(vectors::PROJECT_NOTE)?;
@@ -756,14 +758,14 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     assert_eq!(note.view, NoteView::Layout);
     assert_eq!(note.status, NoteStatus::Open);
     assert_eq!(note.resolved_at, None);
-    let rev: RevisionReview = serde_json::from_slice(vectors::REVISION_REVIEW)?;
+    let rev: ProjectReview = serde_json::from_slice(vectors::REVISION_REVIEW)?;
     assert_eq!(serde_json::to_vec(&rev)?, vectors::REVISION_REVIEW);
     let doc: ResearchDoc = serde_json::from_slice(vectors::RESEARCH_DOC)?;
     assert_eq!(serde_json::to_vec(&doc)?, vectors::RESEARCH_DOC);
     let org_detail: OrgDetailReply = serde_json::from_slice(vectors::ORG_DETAIL)?;
     assert_eq!(serde_json::to_vec(&org_detail)?, vectors::ORG_DETAIL);
-    let prog_detail: ProgramDetail = serde_json::from_slice(vectors::PROGRAM_DETAIL)?;
-    assert_eq!(serde_json::to_vec(&prog_detail)?, vectors::PROGRAM_DETAIL);
+    let proj_detail: ProjectDetail = serde_json::from_slice(vectors::PROJECT_DETAIL)?;
+    assert_eq!(serde_json::to_vec(&proj_detail)?, vectors::PROJECT_DETAIL);
     let bom: RolledUpBom = serde_json::from_slice(vectors::ROLLED_UP_BOM)?;
     assert_eq!(serde_json::to_vec(&bom)?, vectors::ROLLED_UP_BOM);
     let acct_ai: AccountAiPreferences = serde_json::from_slice(vectors::ACCOUNT_AI_PREFS)?;
@@ -784,7 +786,7 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     assert_eq!(review_req.discipline, ReviewDiscipline::Ee);
     assert_eq!(review_req.decision, ReviewDecision::Approved);
 
-    // All Phase B, Phase C, and AI preference routes parse and round-trip target().
+    // All review, org, and AI preference routes parse and round-trip target().
     let pref = ProjectRef {
         publisher: PublisherSlug::parse("acme").ok_or("pub")?,
         project: EntryName::parse("flight-ctrl").ok_or("proj")?,
@@ -794,7 +796,6 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
             .ok_or("hash")?;
     let slug = DocSlug::parse("power-tree").ok_or("doc slug")?;
     let org = OrgSlug::parse("acme-hw").ok_or("org slug")?;
-    let prog = ProgramSlug::parse("drone-v2").ok_or("prog slug")?;
 
     let routes = [
         Route::ProjectWorkspace(pref.clone()),
@@ -804,8 +805,16 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         Route::CreateNoteReply(pref.clone(), 42),
         Route::UpdateNoteStatus(pref.clone(), 42),
         Route::DeleteProjectNote(pref.clone(), 42),
-        Route::RevisionReviews(pref.clone(), hash),
-        Route::CreateRevisionReview(pref.clone(), hash),
+        Route::ProjectReviews(pref.clone(), ProjectReviewsQuery::default()),
+        Route::ProjectReviews(
+            pref.clone(),
+            ProjectReviewsQuery {
+                board: Some(BoardSlug::main()),
+                revision_sha: Some(hash),
+                assembly_rev: None,
+            },
+        ),
+        Route::CreateProjectReview(pref.clone()),
         Route::ProjectDocs(pref.clone()),
         Route::ProjectDoc(pref.clone(), slug.clone()),
         Route::UpsertProjectDoc(pref.clone(), slug.clone()),
@@ -815,19 +824,19 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         Route::Orgs,
         Route::CreateOrg,
         Route::OrgDetail(org.clone()),
+        Route::DeleteOrg(org.clone()),
         Route::InviteOrgMember(org.clone()),
         Route::RemoveOrgMember(org.clone(), 9),
-        Route::CreateProgram(org.clone()),
-        Route::ProgramDetail(org.clone(), prog.clone()),
-        Route::AddProgramProject(org.clone(), prog.clone()),
-        Route::RemoveProgramProject(org.clone(), prog.clone(), pref.clone()),
-        Route::InviteProgramMember(org.clone(), prog.clone()),
-        Route::RemoveProgramMember(org.clone(), prog.clone(), 11),
-        Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Json),
-        Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Csv),
-        Route::ProgramDoc(org.clone(), prog.clone(), slug.clone()),
-        Route::UpsertProgramDoc(org.clone(), prog.clone(), slug.clone()),
-        Route::DeleteProgramDoc(org.clone(), prog.clone(), slug.clone()),
+        Route::OrgPolicy(org.clone()),
+        Route::UpdateOrgPolicy(org.clone()),
+        Route::ProjectBom(pref.clone(), ProjectBomQuery::default()),
+        Route::ProjectBom(
+            pref.clone(),
+            ProjectBomQuery {
+                format: BomFormat::Csv,
+                assembly_rev: Some(2),
+            },
+        ),
         Route::AccountAiPreferences,
         Route::UpdateAccountAiPreferences,
         Route::ProjectAiPreferences(pref.clone()),
@@ -837,8 +846,10 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         let parsed = Route::parse(route.method().as_str(), &route.target())
             .map_err(|e| format!("{route:?}: {e:?}"))?;
         assert_eq!(&parsed, route);
-        assert_eq!(route.auth(), Auth::Required);
         assert_eq!(route.caching(), Caching::Never);
+        if route.method() != Method::Get {
+            assert_eq!(route.auth(), Auth::Required);
+        }
     }
 
     // Specific bounds & media types
@@ -848,29 +859,43 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     let upload_asset = Route::UploadProjectDocAsset(pref.clone(), slug.clone());
     assert_eq!(upload_asset.max_request(), MAX_DOC_ASSET_BYTES);
     assert_eq!(upload_asset.max_reply(), MAX_ACCOUNT_BYTES);
-    let dl_asset = Route::DownloadProjectDocAsset(pref, slug, 7);
+    let dl_asset = Route::DownloadProjectDocAsset(pref.clone(), slug, 7);
     assert_eq!(dl_asset.max_reply(), MAX_DOC_ASSET_BYTES);
     assert_eq!(dl_asset.reply_media_type(), "application/octet-stream");
-    let bom_json = Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Json);
+    let bom_json = Route::ProjectBom(pref.clone(), ProjectBomQuery::default());
     assert_eq!(bom_json.max_reply(), MAX_BOM_BYTES);
     assert_eq!(bom_json.reply_media_type(), MEDIA_TYPE);
-    let bom_csv = Route::ProgramBom(org, prog, BomFormat::Csv);
+    let bom_csv = Route::ProjectBom(
+        pref,
+        ProjectBomQuery {
+            format: BomFormat::Csv,
+            assembly_rev: None,
+        },
+    );
     assert_eq!(
         bom_csv.target(),
-        "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv"
+        "/v1/projects/acme/flight-ctrl/bom?format=csv"
     );
     assert_eq!(bom_csv.reply_media_type(), CSV_MEDIA_TYPE);
     assert_eq!(bom_csv.method(), Method::Get);
 
-    // Invalid query parameters are refused
+    // Invalid query parameters and removed legacy Program routes are refused
     assert!(matches!(
         Route::parse("GET", "/v1/projects/acme/flight-ctrl/notes?status=bogus"),
         Err(Refused::Invalid(_))
     ));
     assert!(matches!(
-        Route::parse("GET", "/v1/orgs/acme-hw/programs/drone-v2/bom?format=xml"),
+        Route::parse("GET", "/v1/projects/acme/flight-ctrl/bom?format=xml"),
         Err(Refused::Invalid(_))
     ));
+    assert_eq!(
+        Route::parse("GET", "/v1/orgs/acme-hw/programs/drone-v2"),
+        Err(Refused::NotFound)
+    );
+    assert_eq!(
+        Route::parse("POST", "/v1/orgs/acme-hw/programs"),
+        Err(Refused::NotFound)
+    );
     Ok(())
 }
 
@@ -897,7 +922,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1152,14 +1177,14 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
             "/v1/projects/acme/flight-ctrl/e2ee/deks",
         ),
         (
-            Route::ProjectMilestones(pref.clone()),
+            Route::BoardMilestones(pref.clone(), crate::ids::BoardSlug::main()),
             Method::Get,
-            "/v1/projects/acme/flight-ctrl/milestones",
+            "/v1/projects/acme/flight-ctrl/boards/main/milestones",
         ),
         (
-            Route::CreateProjectMilestone(pref),
+            Route::CreateBoardMilestone(pref, crate::ids::BoardSlug::main()),
             Method::Post,
-            "/v1/projects/acme/flight-ctrl/milestones",
+            "/v1/projects/acme/flight-ctrl/boards/main/milestones",
         ),
         (
             Route::SparkrouteReproducers,
@@ -1175,7 +1200,9 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     for (route, expected_method, expected_target) in &routes_1_9 {
         assert_eq!(route.method(), *expected_method);
         assert_eq!(route.target(), *expected_target);
-        assert_eq!(route.auth(), Auth::Required);
+        if *expected_method != Method::Get {
+            assert_eq!(route.auth(), Auth::Required);
+        }
         assert_eq!(route.caching(), Caching::Never);
         let parsed = Route::parse(expected_method.as_str(), expected_target)
             .map_err(|e| format!("{expected_target}: {e:?}"))?;
@@ -1218,7 +1245,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1463,7 +1490,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 11));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1580,6 +1607,447 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     let mut repro = valid_req;
     repro.repro_bundle_json = Some("r".repeat(MAX_FEEDBACK_REPRO_BYTES + 1));
     assert!(matches!(repro.check(), Err(Error::TooLarge(_))));
+
+    Ok(())
+}
+
+#[test]
+fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible {
+    use crate::assembly::{
+        AssemblyBlobReceipt, AssemblyListReply, AssemblyPin, AssemblyRev, AssemblySnapshotReply,
+        AssemblySummary, BoardSubstrateKind, CreateAssemblyRequest, GLTF_NODE_PREFIX_IC,
+        GLTF_NODE_PREFIX_MECH, GLTF_NODE_PREFIX_PCB, MechanicalFormat, ic_node_key, mech_node_key,
+        pcb_node_key,
+    };
+    use crate::ids::{BoardSlug, DEFAULT_BOARD_SLUG};
+    use crate::limits::{
+        MAX_ACCOUNT_BYTES, MAX_ASSEMBLY_BLOB_BYTES, MAX_ASSEMBLY_REQUEST_BYTES, MAX_LIST_BYTES,
+        MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES,
+    };
+    use crate::org::OrgSlug;
+    use crate::project::{
+        BoardDiffQuery, BoardListReply, BoardReply, BoardSummary, BomFormat, CreateProjectRequest,
+        ProjectBomQuery, ProjectDetail, ProjectMembersReply, ProjectRef, ProjectSummary,
+        UpdateProjectRequest, UpsertBoardRequest,
+    };
+    use crate::publish::{EntryName, Page, PublisherSlug, Visibility};
+    use crate::review::{
+        CreateNoteRequest, CreateReviewRequest, NoteView, ProjectNote, ProjectReview,
+        ProjectReviewsQuery, ReviewDecision, ReviewDiscipline,
+    };
+    use crate::route::{Auth, Caching, Method};
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 12));
+
+    // 1. BoardSlug validation & default `"main"`.
+    assert_eq!(BoardSlug::default().as_str(), DEFAULT_BOARD_SLUG);
+    assert_eq!(BoardSlug::main().as_str(), "main");
+    for good in ["main", "a", "esc-4in1", "power-rail-2"] {
+        assert!(BoardSlug::parse(good).is_some(), "{good}");
+    }
+    let long = "b".repeat(65);
+    for bad in ["", "Main", "a--b", "-a", "a-", "a_b", long.as_str()] {
+        assert!(BoardSlug::parse(bad).is_none(), "{bad}");
+    }
+
+    // 2. glTF 2.0 node prefix helpers & enums.
+    assert_eq!(GLTF_NODE_PREFIX_PCB, "pcb__");
+    assert_eq!(GLTF_NODE_PREFIX_MECH, "mech__");
+    assert_eq!(GLTF_NODE_PREFIX_IC, "ic__");
+    assert_eq!(pcb_node_key("ctrl"), "pcb__ctrl");
+    assert_eq!(mech_node_key("shell-top"), "mech__shell-top");
+    assert_eq!(ic_node_key("ffc-1"), "ic__ffc-1");
+    for kind in BoardSubstrateKind::ALL {
+        assert_eq!(BoardSubstrateKind::parse(kind.as_str()), Some(kind));
+    }
+    for fmt in MechanicalFormat::ALL {
+        assert_eq!(MechanicalFormat::parse(fmt.as_str()), Some(fmt));
+        assert!(!fmt.file_extension().is_empty());
+    }
+
+    // 3. Committed AssemblySnapshotReply & ProjectDetail vectors round-trip byte-for-byte.
+    round_trips::<AssemblySnapshotReply>(vectors::ASSEMBLY_SNAPSHOT)?;
+    round_trips::<ProjectDetail>(vectors::PROJECT_DETAIL)?;
+
+    // 4. CreateAssemblyRequest + AssemblyPin validation & default_opacity.
+    let hash =
+        ContentHash::parse("24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93")
+            .ok_or("hash")?;
+    let mech_pin: AssemblyPin = serde_json::from_str(&format!(
+        r#"{{"kind":"mechanical","id":"shell-top","filename":"shell.solidcraft","format":"solidcraft","blob_sha256":"{hash}","transform_mm_deg":[0,0,10,0,0,0]}}"#
+    ))?;
+    match &mech_pin {
+        AssemblyPin::Mechanical {
+            default_opacity, ..
+        } => assert_eq!(*default_opacity, 1.0),
+        _ => return Err("expected mechanical pin".into()),
+    }
+    mech_pin.check()?;
+
+    let asm_req = CreateAssemblyRequest {
+        assembly_manifest: serde_json::json!({"format": 1, "name": "drone-asm"}),
+        child_pins: vec![
+            AssemblyPin::Pcb {
+                id: "ctrl".into(),
+                board: BoardSlug::main(),
+                revision_sha256: hash,
+                substrate: BoardSubstrateKind::RigidFlex,
+                transform_mm_deg: [0.0; 6],
+            },
+            mech_pin,
+        ],
+        preview_glb_sha256: hash,
+        erc_report: Some(serde_json::json!({"errors": 0})),
+        unified_bom: None,
+        net_index: None,
+        e2ee: None,
+    };
+    asm_req.check()?;
+    assert_eq!(
+        serde_json::from_slice::<CreateAssemblyRequest>(&serde_json::to_vec(&asm_req)?)?,
+        asm_req
+    );
+
+    let mut bad_asm = asm_req.clone();
+    bad_asm.child_pins.push(AssemblyPin::Mechanical {
+        id: "bad".into(),
+        filename: "shell.glb".into(),
+        format: MechanicalFormat::Glb,
+        blob_sha256: hash,
+        transform_mm_deg: [0.0; 6],
+        default_opacity: 1.5,
+    });
+    assert!(matches!(bad_asm.check(), Err(Error::Invalid(_))));
+
+    let asm_list = AssemblyListReply {
+        assemblies: vec![AssemblySummary {
+            rev: 1,
+            preview_glb_sha256: hash,
+            pcb_count: 1,
+            mechanical_count: 1,
+            erc_errors: 0,
+            created_at: 1_765_200_400,
+            author_email: Some("bob@acme.com".into()),
+            e2ee: None,
+        }],
+    };
+    asm_list.check()?;
+    let receipt = AssemblyBlobReceipt {
+        sha256: hash,
+        bytes: 4096,
+    };
+    assert_eq!(
+        serde_json::from_slice::<AssemblyBlobReceipt>(&serde_json::to_vec(&receipt)?)?,
+        receipt
+    );
+
+    // 5. Project & Board CRUD types.
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+        project: EntryName::parse("drone-v2").ok_or("proj")?,
+    };
+    let board = BoardSlug::parse("esc").ok_or("board")?;
+    let create_proj = CreateProjectRequest {
+        publisher: pref.publisher.clone(),
+        project: pref.project.clone(),
+        title: "Drone v2".into(),
+        description: "Holistic multi-board flight platform.".into(),
+        visibility: Visibility::Private,
+        org_slug: OrgSlug::parse("acme-hw"),
+        licence: None,
+    };
+    create_proj.check()?;
+    let update_proj = UpdateProjectRequest {
+        title: Some("Drone v2.1".into()),
+        ..Default::default()
+    };
+    update_proj.check()?;
+    let upsert_board = UpsertBoardRequest {
+        title: "4-in-1 ESC".into(),
+        role: "Motor ESC".into(),
+        substrate: BoardSubstrateKind::Rigid,
+        quantity_per_unit: 1,
+    };
+    upsert_board.check()?;
+    let board_reply = BoardReply {
+        board: BoardSummary {
+            board: board.clone(),
+            title: "4-in-1 ESC".into(),
+            role: "Motor ESC".into(),
+            substrate: BoardSubstrateKind::Rigid,
+            quantity_per_unit: 1,
+            latest_sha256: Some(hash),
+            latest_uploaded_at: Some(1_765_200_000),
+            revisions: 2,
+            open_notes: 0,
+            approved_reviews: 1,
+        },
+    };
+    let board_list = BoardListReply {
+        boards: vec![board_reply.board.clone()],
+    };
+    board_list.check()?;
+    let proj_summary = ProjectSummary {
+        project: pref.clone(),
+        title: "Drone v2".into(),
+        description: String::new(),
+        visibility: Visibility::Private,
+        licence: None,
+        org_slug: OrgSlug::parse("acme-hw"),
+        board_count: 2,
+        doc_count: 1,
+        member_count: 3,
+        open_notes: 1,
+        latest_assembly: Some(asm_list.assemblies[0].clone()),
+        updated_at: 1_765_200_500,
+    };
+    assert_eq!(
+        serde_json::from_slice::<ProjectSummary>(&serde_json::to_vec(&proj_summary)?)?,
+        proj_summary
+    );
+    let _members_reply = ProjectMembersReply::default();
+
+    // 6. Unified 2D + 3D ProjectNote & ProjectReview.
+    let note_3d = CreateNoteRequest {
+        board: None,
+        revision_sha: None,
+        assembly_rev: Some(1),
+        view: NoteView::Assembly,
+        x_nm: None,
+        y_nm: None,
+        layer: None,
+        refdes: None,
+        node_key: Some(mech_node_key("shell-top")),
+        local_pos_mm: Some([12.5, -4.2, 8.0]),
+        normal_dir: Some([0.0, 0.0, 1.0]),
+        body: "Increase standoff clearance by 0.5 mm.".into(),
+    };
+    note_3d.check()?;
+    assert_eq!(
+        serde_json::from_slice::<CreateNoteRequest>(&serde_json::to_vec(&note_3d)?)?,
+        note_3d
+    );
+    let mut bad_note_3d = note_3d.clone();
+    bad_note_3d.local_pos_mm = Some([f64::NAN, 0.0, 0.0]);
+    assert!(matches!(bad_note_3d.check(), Err(Error::Invalid(_))));
+    let note_out = ProjectNote {
+        id: 10,
+        board: None,
+        revision_sha: None,
+        assembly_rev: Some(1),
+        view: NoteView::Assembly,
+        x_nm: None,
+        y_nm: None,
+        layer: None,
+        refdes: None,
+        node_key: Some(mech_node_key("shell-top")),
+        local_pos_mm: Some([12.5, -4.2, 8.0]),
+        normal_dir: Some([0.0, 0.0, 1.0]),
+        status: crate::review::NoteStatus::Open,
+        author_email: "me@acme.com".into(),
+        body: "Increase standoff clearance by 0.5 mm.".into(),
+        created_at: 1_765_200_600,
+        updated_at: 1_765_200_600,
+        resolved_at: None,
+        replies: Vec::new(),
+    };
+    assert_eq!(
+        serde_json::from_slice::<ProjectNote>(&serde_json::to_vec(&note_out)?)?,
+        note_out
+    );
+
+    let asm_review = CreateReviewRequest {
+        board: None,
+        revision_sha: None,
+        assembly_rev: Some(1),
+        discipline: ReviewDiscipline::Me,
+        decision: ReviewDecision::Approved,
+        summary: "Mechanical shell clearance verified.".into(),
+    };
+    assert_eq!(
+        serde_json::from_slice::<CreateReviewRequest>(&serde_json::to_vec(&asm_review)?)?,
+        asm_review
+    );
+    let rev_out = ProjectReview {
+        id: 2,
+        board: None,
+        revision_sha: None,
+        assembly_rev: Some(1),
+        reviewer_email: "me@acme.com".into(),
+        discipline: ReviewDiscipline::Me,
+        decision: ReviewDecision::Approved,
+        summary: "Mechanical shell clearance verified.".into(),
+        created_at: 1_765_200_700,
+    };
+    assert_eq!(
+        serde_json::from_slice::<ProjectReview>(&serde_json::to_vec(&rev_out)?)?,
+        rev_out
+    );
+
+    // 7. All new 1.12 routes parse, round-trip target(), and enforce methods/bounds.
+    let routes_1_12 = [
+        (Route::CreateProject, Method::Post, "/v1/projects"),
+        (
+            Route::ProjectDetail(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2",
+        ),
+        (
+            Route::UpdateProject(pref.clone()),
+            Method::Patch,
+            "/v1/projects/acme/drone-v2",
+        ),
+        (
+            Route::ProjectMembers(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/members",
+        ),
+        (
+            Route::InviteProjectMember(pref.clone()),
+            Method::Post,
+            "/v1/projects/acme/drone-v2/members",
+        ),
+        (
+            Route::RemoveProjectMember(pref.clone(), 5),
+            Method::Delete,
+            "/v1/projects/acme/drone-v2/members/5",
+        ),
+        (
+            Route::ProjectBom(
+                pref.clone(),
+                ProjectBomQuery {
+                    format: BomFormat::Csv,
+                    assembly_rev: Some(3),
+                },
+            ),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/bom?format=csv&assembly_rev=3",
+        ),
+        (
+            Route::ListBoards(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/boards",
+        ),
+        (
+            Route::UpsertBoard(pref.clone(), board.clone()),
+            Method::Put,
+            "/v1/projects/acme/drone-v2/boards/esc",
+        ),
+        (
+            Route::DeleteBoard(pref.clone(), board.clone()),
+            Method::Delete,
+            "/v1/projects/acme/drone-v2/boards/esc",
+        ),
+        (
+            Route::BoardRevisions(pref.clone(), board.clone(), Page::default()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/boards/esc/revisions?limit=50&offset=0",
+        ),
+        (
+            Route::UploadBoardRevision(pref.clone(), board.clone()),
+            Method::Post,
+            "/v1/projects/acme/drone-v2/boards/esc/revisions",
+        ),
+        (
+            Route::BoardFile(pref.clone(), board.clone(), hash),
+            Method::Get,
+            &format!("/v1/projects/acme/drone-v2/boards/esc/files/{hash}"),
+        ),
+        (
+            Route::BoardDiff(
+                pref.clone(),
+                board.clone(),
+                BoardDiffQuery {
+                    from: hash,
+                    to: hash,
+                },
+            ),
+            Method::Get,
+            &format!("/v1/projects/acme/drone-v2/boards/esc/diff?from={hash}&to={hash}"),
+        ),
+        (
+            Route::BoardCollabJoin(pref.clone(), board.clone()),
+            Method::Post,
+            "/v1/projects/acme/drone-v2/boards/esc/collab/join",
+        ),
+        (
+            Route::BoardCollabWs(pref.clone(), board.clone()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/boards/esc/collab/ws",
+        ),
+        (
+            Route::UploadAssemblyBlob(pref.clone(), hash),
+            Method::Put,
+            &format!("/v1/projects/acme/drone-v2/assemblies/blobs/{hash}"),
+        ),
+        (
+            Route::AssemblyBlob(pref.clone(), hash),
+            Method::Get,
+            &format!("/v1/projects/acme/drone-v2/assemblies/blobs/{hash}"),
+        ),
+        (
+            Route::CreateAssembly(pref.clone()),
+            Method::Post,
+            "/v1/projects/acme/drone-v2/assemblies",
+        ),
+        (
+            Route::ListAssemblies(pref.clone()),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/assemblies",
+        ),
+        (
+            Route::AssemblyDetail(pref.clone(), AssemblyRev::Latest),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/assemblies/latest",
+        ),
+        (
+            Route::AssemblyDetail(pref.clone(), AssemblyRev::Seq(4)),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/assemblies/4",
+        ),
+        (
+            Route::ProjectReviews(
+                pref.clone(),
+                ProjectReviewsQuery {
+                    board: None,
+                    revision_sha: None,
+                    assembly_rev: Some(1),
+                },
+            ),
+            Method::Get,
+            "/v1/projects/acme/drone-v2/reviews?assembly_rev=1",
+        ),
+    ];
+    for (route, expected_method, expected_target) in &routes_1_12 {
+        assert_eq!(route.method(), *expected_method);
+        assert_eq!(route.target(), *expected_target);
+        let parsed = Route::parse(expected_method.as_str(), expected_target)
+            .map_err(|e| format!("{expected_target}: {e:?}"))?;
+        assert_eq!(&parsed, route);
+    }
+
+    // Bounds & caching checks on new routes.
+    let upload_blob = Route::UploadAssemblyBlob(pref.clone(), hash);
+    assert_eq!(upload_blob.max_request(), MAX_ASSEMBLY_BLOB_BYTES);
+    assert_eq!(upload_blob.max_reply(), MAX_ACCOUNT_BYTES);
+    let get_blob = Route::AssemblyBlob(pref.clone(), hash);
+    assert_eq!(get_blob.max_reply(), MAX_ASSEMBLY_BLOB_BYTES);
+    assert_eq!(get_blob.caching(), Caching::ImmutablePrivate);
+    assert_eq!(get_blob.auth(), Auth::WhenSignedIn);
+    let create_asm = Route::CreateAssembly(pref.clone());
+    assert_eq!(create_asm.max_request(), MAX_ASSEMBLY_REQUEST_BYTES);
+    assert_eq!(create_asm.max_reply(), MAX_ASSEMBLY_REQUEST_BYTES);
+    let board_file = Route::BoardFile(pref.clone(), board.clone(), hash);
+    assert_eq!(board_file.max_reply(), MAX_PROJECT_BYTES as u64);
+    assert_eq!(board_file.caching(), Caching::ImmutablePrivate);
+    let upload_rev = Route::UploadBoardRevision(pref.clone(), board);
+    assert_eq!(upload_rev.max_request(), MAX_PROJECT_UPLOAD_BYTES);
+    assert_eq!(Route::ListBoards(pref).max_reply(), MAX_LIST_BYTES);
+
+    // Invalid assembly revs and diff queries refused.
+    assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/assemblies/0").is_err());
+    assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/assemblies/01").is_err());
+    assert!(Route::parse("GET", "/v1/projects/acme/drone-v2/boards/main/diff").is_err());
 
     Ok(())
 }

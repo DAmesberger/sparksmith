@@ -25,13 +25,12 @@ use sparksmith_assist::e2ee::{
     unwrap_project_dek, wrap_dek_for_recipients,
 };
 use sparksmith_assist::hub_org::{
-    HubOrgClient, OrgDetailReply, OrgPolicy, OrgSlug, OrgSummary, ProgramDetail, ProgramSlug,
-    RolledUpBom,
+    HubOrgClient, OrgDetailReply, OrgPolicy, OrgSlug, OrgSummary, ProjectDetail, RolledUpBom,
 };
 use sparksmith_assist::hub_review::{
     AiPrivacyMode, CreateNoteRequest, CreateReviewRequest, DocSlug, HubReviewClient,
-    NoteStatusFilter, ProjectAiPreferences, ProjectNote, ResearchDoc, ResearchDocSummary,
-    RevisionReviewsReply, WorkspaceSummary,
+    NoteStatusFilter, ProjectAiPreferences, ProjectNote, ProjectReviewsReply, ResearchDoc,
+    ResearchDocSummary, WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
     DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
@@ -423,7 +422,7 @@ enum ReviewJobDone {
     LoadedWorkspace {
         summary: WorkspaceSummary,
         notes: Vec<ProjectNote>,
-        reviews: Option<RevisionReviewsReply>,
+        reviews: Option<ProjectReviewsReply>,
         docs: Vec<ResearchDocSummary>,
     },
     LoadedDoc(ResearchDoc),
@@ -449,8 +448,8 @@ enum ProgramJobDone {
         project_ai_prefs: Option<ProjectAiPreferences>,
     },
     LoadedOrgDetail(OrgDetailReply),
-    LoadedProgram {
-        detail: ProgramDetail,
+    LoadedProject {
+        detail: Box<ProjectDetail>,
         bom: Option<RolledUpBom>,
     },
     LoadedBom(RolledUpBom),
@@ -1247,7 +1246,7 @@ impl App {
             SyncTab::CurrentProject => "Sync project",
             SyncTab::BrowseHub => "Sparksmith Hub",
             SyncTab::Review => "Board Review",
-            SyncTab::Programs => "Programs & AI Privacy",
+            SyncTab::Programs => "Organizations & AI Privacy",
         };
 
         let closed = ui_kit::Window::new(
@@ -1291,7 +1290,7 @@ impl App {
                     } else {
                         Button::Normal
                     };
-                    if ui_kit::button(ui, "Programs", prog_btn).clicked() {
+                    if ui_kit::button(ui, "Organizations", prog_btn).clicked() {
                         self.project_sync.tab = SyncTab::Programs;
                         switch_to_programs = true;
                     }
@@ -2071,7 +2070,10 @@ impl App {
         if self.project_sync.is_test_offline_override() {
             return;
         }
-        if let ProgramHubAction::OpenProgramBoard { project, revision } = action {
+        if let ProgramHubAction::OpenProjectBoard {
+            project, revision, ..
+        } = action
+        {
             self.start_deep_link_open_project(ctx, project, revision);
             return;
         }
@@ -3046,8 +3048,8 @@ impl App {
                 ProgramJobDone::LoadedOrgDetail(detail) => {
                     self.project_sync.program_state.org_detail = Some(detail);
                 }
-                ProgramJobDone::LoadedProgram { detail, bom } => {
-                    self.project_sync.program_state.program_detail = Some(detail);
+                ProgramJobDone::LoadedProject { detail, bom } => {
+                    self.project_sync.program_state.project_detail = Some(*detail);
                     self.project_sync.program_state.rolled_up_bom = bom;
                 }
                 ProgramJobDone::LoadedBom(bom) => {
@@ -3444,6 +3446,7 @@ fn run_review_action_job(
                 layer,
                 refdes,
                 body,
+                ..Default::default()
             };
             match client.create_note(project, &req) {
                 Ok(n) => ReviewJobDone::Mutated(format!("Added review note #{}.", n.id)),
@@ -3477,6 +3480,7 @@ fn run_review_action_job(
                 discipline,
                 decision,
                 summary,
+                ..Default::default()
             };
             match client.create_revision_review(project, rec.last_sha256, &req) {
                 Ok(rev) => ReviewJobDone::Mutated(format!(
@@ -3621,47 +3625,24 @@ fn run_program_action_job(
             },
             None => ProgramJobDone::Failed(format!("Invalid organization slug '{org_slug}'.")),
         },
-        ProgramHubAction::SelectProgram {
-            org_slug,
-            program_slug,
-        } => {
-            let (Some(org), Some(prog)) =
-                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
-            else {
-                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
-            };
-            match org_client.get_program(&org, &prog) {
-                Ok(detail) => {
-                    let bom = org_client.fetch_program_bom_or_offline(&org, &prog);
-                    ProgramJobDone::LoadedProgram { detail, bom }
+        ProgramHubAction::SelectProject { project } => match org_client.get_project(&project) {
+            Ok(detail) => {
+                let bom = org_client.fetch_project_bom_or_offline(&project, None);
+                ProgramJobDone::LoadedProject {
+                    detail: Box::new(detail),
+                    bom,
                 }
-                Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
-        }
-        ProgramHubAction::RefreshBom {
-            org_slug,
-            program_slug,
-        } => {
-            let (Some(org), Some(prog)) =
-                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
-            else {
-                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
-            };
-            match org_client.fetch_program_bom(&org, &prog) {
+            Err(e) => ProgramJobDone::Failed(e.to_string()),
+        },
+        ProgramHubAction::RefreshBom { project } => {
+            match org_client.fetch_project_bom(&project, None) {
                 Ok(bom) => ProgramJobDone::LoadedBom(bom),
                 Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
         }
-        ProgramHubAction::ExportBomCsv {
-            org_slug,
-            program_slug,
-        } => {
-            let (Some(org), Some(prog)) =
-                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
-            else {
-                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
-            };
-            let csv = match org_client.fetch_program_bom_csv(&org, &prog) {
+        ProgramHubAction::ExportBomCsv { project } => {
+            let csv = match org_client.fetch_project_bom_csv(&project, None) {
                 Ok(c) => c,
                 Err(e) => return ProgramJobDone::Failed(e.to_string()),
             };
@@ -3669,7 +3650,7 @@ fn run_program_action_job(
                 Ok(d) => d,
                 Err(e) => return ProgramJobDone::Failed(e.to_string()),
             };
-            let path = dir.join(format!("{program_slug}-bom.csv"));
+            let path = dir.join(format!("{}-bom.csv", project.project.as_str()));
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, csv))
             {
                 return ProgramJobDone::Failed(format!("Could not write CSV: {e}"));
@@ -3694,7 +3675,7 @@ fn run_program_action_job(
                 Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
         }
-        ProgramHubAction::OpenProgramBoard { .. } => {
+        ProgramHubAction::OpenProjectBoard { .. } => {
             ProgramJobDone::Failed("Board open handled on UI thread.".into())
         }
     }

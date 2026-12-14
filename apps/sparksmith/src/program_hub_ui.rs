@@ -1,20 +1,20 @@
-//! Phase C Organizations, Multi-PCB Program Switcher, Rolled-Up Multi-Board BOM
-//! Table & CSV Export, and 3-Way EU Sovereign AI Privacy Mode Toggle with
-//! `locked_sovereign` Lock Badge.
+//! Organizations, Holistic Project Switcher, Rolled-Up Project BOM Table & CSV
+//! Export, and 3-Way EU Sovereign AI Privacy Mode Toggle with `locked_sovereign`
+//! Lock Badge (contract 1.12).
 //!
 //! Offline-first & zero-account invariant:
 //! - Completely hidden and unobtrusive when offline or unsigned-in.
 use crate::kit;
 use egui::{Color32, CornerRadius, FontId, Sense, Stroke, StrokeKind, Ui, vec2};
 use sparksmith_assist::hub_org::{
-    OrgDetailReply, OrgSummary, ProgramDetail, RolledUpBom, RolledUpBomLine,
+    BoardSlug, OrgDetailReply, OrgSummary, ProjectDetail, RolledUpBom, RolledUpBomLine,
 };
 use sparksmith_assist::hub_review::{AiPrivacyMode, ProjectAiPreferences};
 use sparksmith_assist::project_sync::{SyncHash, SyncProjectRef};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 
-/// Filter mode for the rolled-up multi-board BOM table.
+/// Filter mode for the rolled-up project BOM table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BomFitFilter {
     #[default]
@@ -23,42 +23,40 @@ pub enum BomFitFilter {
     DnpOnly,
 }
 
-/// Actions emitted by the Org / Multi-PCB Program / AI Privacy Mode UI.
+/// Actions emitted by the Organization / Project / AI Privacy Mode UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgramHubAction {
     RefreshOrgs,
     SelectOrg {
         org_slug: String,
     },
-    SelectProgram {
-        org_slug: String,
-        program_slug: String,
-    },
-    OpenProgramBoard {
+    SelectProject {
         project: SyncProjectRef,
+    },
+    OpenProjectBoard {
+        project: SyncProjectRef,
+        board: BoardSlug,
         revision: Option<SyncHash>,
     },
     RefreshBom {
-        org_slug: String,
-        program_slug: String,
+        project: SyncProjectRef,
     },
     ExportBomCsv {
-        org_slug: String,
-        program_slug: String,
+        project: SyncProjectRef,
     },
     SetAccountAiMode(AiPrivacyMode),
     SetProjectAiMode(Option<AiPrivacyMode>),
 }
 
-/// State of the Org & Multi-PCB Program Switcher and AI Privacy Mode panel.
+/// State of the Organization & Holistic Project Switcher and AI Privacy Mode panel.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramHubState {
     pub signed_in: bool,
     pub orgs: Vec<OrgSummary>,
     pub selected_org_slug: Option<String>,
     pub org_detail: Option<OrgDetailReply>,
-    pub selected_program_slug: Option<String>,
-    pub program_detail: Option<ProgramDetail>,
+    pub selected_project: Option<SyncProjectRef>,
+    pub project_detail: Option<ProjectDetail>,
     pub rolled_up_bom: Option<RolledUpBom>,
     pub bom_filter: BomFitFilter,
     pub bom_search: String,
@@ -166,7 +164,7 @@ fn format_boards_cell(line: &RolledUpBomLine) -> String {
         .iter()
         .map(|b| {
             let role = if b.board_role.is_empty() {
-                b.project.as_str()
+                b.board.as_str()
             } else {
                 b.board_role.as_str()
             };
@@ -202,7 +200,7 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
                     kit::note(
                         ui,
                         &format!(
-                            "Hub project {proj} is hard-locked to EU Sovereign routing. All AI requests for this board run exclusively on EU Sovereign infrastructure."
+                            "Hub project {proj} is hard-locked to EU Sovereign routing. All AI requests for this project run exclusively on EU Sovereign infrastructure."
                         ),
                     );
                 } else {
@@ -299,7 +297,7 @@ fn paint_lock_badge(ui: &mut Ui, text: &str) {
         .galley(rect.min + vec2(7.0, 3.0), galley, Color32::WHITE);
 }
 
-/// Render the rolled-up multi-board BOM table and CSV export action.
+/// Render the rolled-up project BOM table and CSV export action.
 ///
 /// Silent when `state.is_offline()`.
 pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<ProgramHubAction> {
@@ -310,25 +308,22 @@ pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Program
     let Some(bom) = state.rolled_up_bom.clone() else {
         return actions;
     };
-    let Some(org_slug) = state.selected_org_slug.clone() else {
-        return actions;
-    };
-    let Some(program_slug) = state.selected_program_slug.clone() else {
+    let Some(project) = state.selected_project.clone() else {
         return actions;
     };
 
     kit::section(
         ui,
-        "hub-program-rolled-up-bom",
-        "Rolled-Up Multi-Board BOM",
+        "hub-project-rolled-up-bom",
+        "Rolled-Up Project BOM",
         true,
         Some(bom.lines.len()),
         |ui| {
             kit::note(
                 ui,
                 &format!(
-                    "Program {} · {} boards · {} unique lines · {} total fitted parts",
-                    bom.program, bom.boards_included, bom.unique_lines, bom.total_fitted_parts
+                    "Project {} · {} boards · {} unique lines · {} total fitted parts",
+                    bom.project, bom.boards_included, bom.unique_lines, bom.total_fitted_parts
                 ),
             );
             let filter_opts = [
@@ -344,14 +339,12 @@ pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Program
             kit::actions(ui, |ui| {
                 if ui_kit::button(ui, "Refresh BOM", Button::Enabled(!state.busy)).clicked() {
                     actions.push(ProgramHubAction::RefreshBom {
-                        org_slug: org_slug.clone(),
-                        program_slug: program_slug.clone(),
+                        project: project.clone(),
                     });
                 }
                 if ui_kit::button(ui, "Export CSV", Button::Enabled(!state.busy)).clicked() {
                     actions.push(ProgramHubAction::ExportBomCsv {
-                        org_slug: org_slug.clone(),
-                        program_slug: program_slug.clone(),
+                        project: project.clone(),
                     });
                 }
             });
@@ -376,7 +369,7 @@ pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Program
                             .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
                         || line.key.to_ascii_lowercase().contains(&needle)
                         || line.boards.iter().any(|b| {
-                            b.project.to_ascii_lowercase().contains(&needle)
+                            b.board.as_str().to_ascii_lowercase().contains(&needle)
                                 || b.board_role.to_ascii_lowercase().contains(&needle)
                                 || b.designators
                                     .iter()
@@ -418,8 +411,8 @@ pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Program
     actions
 }
 
-/// Full Org & Multi-PCB Program Switcher + Rolled-Up BOM + AI Privacy Mode
-/// panel.
+/// Full Organization & Holistic Project Switcher + Rolled-Up BOM + AI Privacy
+/// Mode panel.
 ///
 /// Completely hidden when `state.is_offline()`.
 pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<ProgramHubAction> {
@@ -440,7 +433,7 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
     kit::section(
         ui,
         "hub-orgs-switcher",
-        "Organizations & Multi-PCB Programs",
+        "Organizations & Projects",
         true,
         Some(state.orgs.len()),
         |ui| {
@@ -454,22 +447,22 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
             if state.orgs.is_empty() {
                 kit::note(
                     ui,
-                    "No organizations loaded yet. Organizations group multi-PCB programs and cross-company reviewers.",
+                    "No organizations loaded yet. Organizations group shared projects, boards, and cross-company reviewers.",
                 );
             } else {
                 for org in &state.orgs {
                     let selected = state.selected_org_slug.as_deref() == Some(org.slug.as_str());
-                    let prog_word = if org.program_count == 1 {
-                        "program"
+                    let proj_word = if org.project_count == 1 {
+                        "project"
                     } else {
-                        "programs"
+                        "projects"
                     };
                     let summary = format!(
-                        "{} (/{}) · {} · {} {prog_word} · {}/{} editor seats (reviewers free)",
+                        "{} (/{}) · {} · {} {proj_word} · {}/{} editor seats (reviewers free)",
                         org.name,
                         org.slug,
                         org.role.as_str(),
-                        org.program_count,
+                        org.project_count,
                         org.editor_seats_used,
                         org.editor_seats_limit
                     );
@@ -487,24 +480,27 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
 
             if let Some(detail) = state.org_detail.clone() {
                 ui.add_space(6.0);
-                ui_kit::section_heading(ui, &format!("Programs in {}", detail.org.name));
-                if detail.programs.is_empty() {
-                    kit::note(ui, "No multi-PCB programs in this organization yet.");
+                ui_kit::section_heading(ui, &format!("Projects in {}", detail.org.name));
+                if detail.projects.is_empty() {
+                    kit::note(ui, "No projects in this organization yet.");
                 } else {
-                    for prog in &detail.programs {
-                        let selected =
-                            state.selected_program_slug.as_deref() == Some(prog.slug.as_str());
+                    for proj in &detail.projects {
+                        let selected = state.selected_project.as_ref() == Some(&proj.project);
                         let summary = format!(
-                            "{} · {} boards · {} members · {} docs",
-                            prog.name, prog.board_count, prog.member_count, prog.doc_count
+                            "{} ({}/{}) · {} boards · {} members · {} docs",
+                            proj.title,
+                            proj.project.publisher.as_str(),
+                            proj.project.project.as_str(),
+                            proj.board_count,
+                            proj.member_count,
+                            proj.doc_count
                         );
-                        ui.push_id(&prog.slug, |ui| {
+                        ui.push_id(proj.project.project.as_str(), |ui| {
                             let btn = if selected { "Selected" } else { "Open" };
                             if kit::summary_row(ui, &summary, (!state.busy).then_some(btn)) {
-                                state.selected_program_slug = Some(prog.slug.clone());
-                                actions.push(ProgramHubAction::SelectProgram {
-                                    org_slug: detail.org.slug.clone(),
-                                    program_slug: prog.slug.clone(),
+                                state.selected_project = Some(proj.project.clone());
+                                actions.push(ProgramHubAction::SelectProject {
+                                    project: proj.project.clone(),
                                 });
                             }
                         });
@@ -512,39 +508,31 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
                 }
             }
 
-            if let Some(program) = state.program_detail.clone() {
+            if let Some(project) = state.project_detail.clone() {
                 ui.add_space(6.0);
                 ui_kit::section_heading(
                     ui,
-                    &format!(
-                        "{} / {} — Boards ({})",
-                        program.org.name,
-                        program.program.name,
-                        program.boards.len()
-                    ),
+                    &format!("{} — Boards ({})", project.title, project.boards.len()),
                 );
-                if !program.program.description.is_empty() {
-                    kit::note(ui, &program.program.description);
+                if !project.description.is_empty() {
+                    kit::note(ui, &project.description);
                 }
-                for board in &program.boards {
-                    let slug = format!(
-                        "{}/{}",
-                        board.project.publisher.as_str(),
-                        board.project.project.as_str()
-                    );
-                    let role_prefix = if board.board_role.is_empty() {
-                        slug.clone()
+                for board in &project.boards {
+                    let slug = board.board.as_str();
+                    let role_prefix = if board.role.is_empty() {
+                        format!("{} ({slug})", board.title)
                     } else {
-                        format!("{} ({slug})", board.board_role)
+                        format!("{} ({slug})", board.role)
                     };
                     let summary = format!(
                         "{role_prefix} · ×{}/unit · {} open notes · {} approved",
                         board.quantity_per_unit, board.open_notes, board.approved_reviews
                     );
-                    ui.push_id(&slug, |ui| {
+                    ui.push_id(slug, |ui| {
                         if kit::summary_row(ui, &summary, (!state.busy).then_some("Open board")) {
-                            actions.push(ProgramHubAction::OpenProgramBoard {
-                                project: board.project.clone(),
+                            actions.push(ProgramHubAction::OpenProjectBoard {
+                                project: project.project.clone(),
+                                board: board.board.clone(),
                                 revision: board.latest_sha256,
                             });
                         }
@@ -562,14 +550,15 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
 mod tests {
     use super::*;
     use sparksmith_assist::hub_org::{
-        OrgSummary, ProgramBoard, ProgramHeader, ProgramOrgRef, ProgramSummary, RolledUpBomBoard,
+        BoardSummary, OrgSummary, ProjectDetail, ProjectSummary, RolledUpBomBoard,
     };
-    use sparksmith_assist::hub_review::WorkspaceRole;
+    use sparksmith_assist::hub_review::{WorkspaceReviewCounts, WorkspaceRole};
     use sparksmith_assist::project_sync::{SyncEntryName, SyncPublisherSlug, SyncVisibility};
 
     fn sample_bom() -> RolledUpBom {
         RolledUpBom {
-            program: "drone-v2".into(),
+            project: "acme/drone-v2".into(),
+            assembly_rev: Some(1),
             boards_included: 2,
             unique_lines: 2,
             total_fitted_parts: 6,
@@ -581,7 +570,7 @@ mod tests {
                     fitted: true,
                     total_quantity: 6,
                     boards: vec![RolledUpBomBoard {
-                        project: "acme/flight-ctrl".into(),
+                        board: BoardSlug::main(),
                         board_role: "Main Controller".into(),
                         quantity_per_unit: 1,
                         board_quantity: 2,
@@ -595,7 +584,7 @@ mod tests {
                     fitted: false,
                     total_quantity: 1,
                     boards: vec![RolledUpBomBoard {
-                        project: "acme/esc-4in1".into(),
+                        board: BoardSlug::parse("esc").unwrap_or_default(),
                         board_role: "Motor ESC".into(),
                         quantity_per_unit: 4,
                         board_quantity: 1,
@@ -651,8 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn program_hub_renders_orgs_programs_boards_and_bom() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn org_hub_renders_orgs_projects_boards_and_bom() -> Result<(), Box<dyn std::error::Error>> {
         let org = OrgSummary {
             id: 1,
             slug: "acme-hw".into(),
@@ -661,29 +649,35 @@ mod tests {
             seats: 3,
             editor_seats_limit: 9,
             editor_seats_used: 2,
-            program_count: 1,
+            project_count: 1,
             member_count: 2,
             created_at: 1_765_100_000,
             require_e2ee: false,
         };
-        let prog = ProgramSummary {
-            id: 1,
-            slug: "drone-v2".into(),
-            name: "Drone v2".into(),
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("drone-v2").ok_or("proj")?,
+        };
+        let proj = ProjectSummary {
+            project: pref.clone(),
+            title: "Drone v2".into(),
             description: "Multi-board UAV".into(),
+            visibility: SyncVisibility::Private,
+            licence: None,
+            org_slug: sparksmith_assist::hub_org::OrgSlug::parse("acme-hw"),
             board_count: 2,
             doc_count: 1,
             member_count: 2,
+            open_notes: 2,
+            latest_assembly: None,
             updated_at: 1_765_200_000,
         };
-        let board = ProgramBoard {
-            project: SyncProjectRef {
-                publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
-                project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
-            },
-            board_role: "Main Controller".into(),
+        let board = BoardSummary {
+            board: BoardSlug::main(),
+            title: "Flight Controller".into(),
+            role: "Main Controller".into(),
+            substrate: sparksmith_assist::hub_org::BoardSubstrateKind::Rigid,
             quantity_per_unit: 1,
-            visibility: SyncVisibility::Private,
             latest_sha256: None,
             latest_uploaded_at: None,
             revisions: 3,
@@ -697,25 +691,29 @@ mod tests {
             org_detail: Some(OrgDetailReply {
                 org,
                 members: Vec::new(),
-                programs: vec![prog],
+                projects: vec![proj],
             }),
-            selected_program_slug: Some("drone-v2".into()),
-            program_detail: Some(ProgramDetail {
-                org: ProgramOrgRef {
-                    id: 1,
-                    slug: "acme-hw".into(),
-                    name: "Acme Hardware".into(),
-                },
-                program: ProgramHeader {
-                    id: 1,
-                    slug: "drone-v2".into(),
-                    name: "Drone v2".into(),
-                    description: "Multi-board UAV".into(),
-                    role: WorkspaceRole::Owner,
-                },
+            selected_project: Some(pref.clone()),
+            project_detail: Some(ProjectDetail {
+                project: pref,
+                title: "Drone v2".into(),
+                description: "Multi-board UAV".into(),
+                visibility: SyncVisibility::Private,
+                licence: None,
+                org_slug: sparksmith_assist::hub_org::OrgSlug::parse("acme-hw"),
+                role: WorkspaceRole::Owner,
                 boards: vec![board],
+                latest_assembly: None,
                 members: Vec::new(),
                 docs: Vec::new(),
+                e2ee_enabled: false,
+                ai_mode: None,
+                open_notes: 2,
+                review_counts: WorkspaceReviewCounts {
+                    approved: 1,
+                    changes_requested: 0,
+                },
+                updated_at: 1_765_200_000,
             }),
             rolled_up_bom: Some(sample_bom()),
             ..Default::default()
