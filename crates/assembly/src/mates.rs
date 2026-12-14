@@ -5,7 +5,10 @@
 //! into a concrete [`Transform3`] mapping board coordinates (mm) to assembly
 //! coordinates (mm), detects mate cycles, and extracts exact 3D connector
 //! frames and board/component bounding volumes.
-use crate::model::{AssemblySpec, BoardEntry, BoardPlacement, FoldAxis, MateConstraint};
+use crate::flex::{fold_point_on_flex_board, folded_board_aabb};
+use crate::model::{
+    AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate, FoldAxis, MateConstraint,
+};
 use sparksmith_core::geometry::{Point3, Transform3};
 use sparksmith_core::layout;
 use sparksmith_core::model::{Layer, Project};
@@ -97,8 +100,10 @@ pub struct ResolvedBoard {
     pub prefix: String,
     /// Board local frame (mm) → assembly 3D frame (mm).
     pub transform: Transform3,
-    /// Board thickness in mm (from stackup or override).
+    /// Board thickness in mm (from override, flex substrate, or stackup).
     pub thickness_mm: f64,
+    /// Substrate construction (rigid, flex, or rigid-flex with bend regions).
+    pub substrate: BoardSubstrate,
     /// Substrate bounding volume in assembly coordinates (mm).
     pub substrate_aabb: Aabb3,
 }
@@ -184,6 +189,7 @@ impl ResolvedAssembly {
                 .ok_or_else(|| format!("assembly.mates: missing project for board '{bid}'"))?;
             let thickness_mm = entry
                 .thickness_override_nm
+                .or_else(|| entry.substrate.flex_thickness_nm())
                 .map_or_else(|| project.stackup.thickness_mm(), |t| t.to_mm_f64());
 
             let transform = match &entry.placement {
@@ -207,9 +213,11 @@ impl ResolvedAssembly {
             };
 
             let bounds = project.board().bounds();
-            let substrate_aabb = Aabb3::from_local_box(
-                [bounds.min[0], bounds.min[1], 0.0],
-                [bounds.max[0], bounds.max[1], thickness_mm],
+            let substrate_aabb = folded_board_aabb(
+                bounds.min,
+                bounds.max,
+                thickness_mm,
+                entry.substrate.bend_regions(),
                 &transform,
             );
             resolved.insert(
@@ -219,6 +227,7 @@ impl ResolvedAssembly {
                     prefix: entry.effective_prefix().to_owned(),
                     transform,
                     thickness_mm,
+                    substrate: entry.substrate.clone(),
                     substrate_aabb,
                 },
             );
@@ -246,8 +255,37 @@ impl ResolvedAssembly {
             .copied()
             .ok_or_else(|| format!("assembly.mates: missing project for '{board_id}'"))?;
         let local = board_connector_anchor(project, connector_designator)?;
+        let bends = board.substrate.bend_regions();
+        let local_frame = if bends.is_empty() {
+            local.frame_in_board
+        } else {
+            let p = local.frame_in_board.translation;
+            let (p_f, ax_f) = fold_point_on_flex_board(
+                p,
+                local.frame_in_board.apply_vector([1.0, 0.0, 0.0]),
+                bends,
+            );
+            let (_, ay_f) = fold_point_on_flex_board(
+                p,
+                local.frame_in_board.apply_vector([0.0, 1.0, 0.0]),
+                bends,
+            );
+            let (_, az_f) = fold_point_on_flex_board(
+                p,
+                local.frame_in_board.apply_vector([0.0, 0.0, 1.0]),
+                bends,
+            );
+            Transform3 {
+                rotation: [
+                    [ax_f[0], ay_f[0], az_f[0]],
+                    [ax_f[1], ay_f[1], az_f[1]],
+                    [ax_f[2], ay_f[2], az_f[2]],
+                ],
+                translation: p_f,
+            }
+        };
         Ok(ConnectorAnchor {
-            frame_in_board: board.transform.then(&local.frame_in_board),
+            frame_in_board: board.transform.then(&local_frame),
             layer: local.layer,
         })
     }

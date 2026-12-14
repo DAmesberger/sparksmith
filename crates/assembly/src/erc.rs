@@ -1,14 +1,17 @@
 //! Cross-board electrical connectivity, ERC, and 3D mechanical collision /
 //! clearance verification for multi-board assemblies.
-use crate::ffc::{FfcPinOrder, ResolvedFfc};
+use crate::ffc::ResolvedFfc;
+use crate::flex::validate_flex_board;
 use crate::harness::ResolvedHarness;
+use crate::interconnect::{
+    ConnectorPins, ResolvedInterconnect, connector_pins_silent, resolve_all_interconnects,
+};
 use crate::mates::{Aabb3, ResolvedAssembly};
-use crate::model::{AssemblySpec, Interconnect, MateConstraint, PinMapMode};
+use crate::model::{AssemblySpec, MateConstraint};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::completeness;
 use sparksmith_core::geometry::Point3;
-use sparksmith_core::ids::Endpoint;
 use sparksmith_core::instances;
 use sparksmith_core::layout;
 use sparksmith_core::library::PackageModel;
@@ -79,6 +82,8 @@ pub struct AssemblyCheckReport {
     pub board_count: usize,
     pub interconnect_count: usize,
     pub cross_board_nets: Vec<CrossBoardNet>,
+    #[serde(default)]
+    pub resolved_interconnects: Vec<ResolvedInterconnect>,
     pub resolved_ffcs: Vec<ResolvedFfc>,
     pub resolved_harnesses: Vec<ResolvedHarness>,
     pub findings: Vec<AssemblyFinding>,
@@ -109,451 +114,180 @@ impl AssemblyCheckReport {
     }
 }
 
-/// Run full parametric mate solving, FFC/harness resolution, cross-board
-/// electrical connectivity & ERC, and 3D bounding-volume collision/clearance
-/// checks on an assembly.
+/// Run full parametric mate solving, flex/rigid-flex validation, unified
+/// interconnect resolution, cross-board electrical connectivity & ERC, and 3D
+/// bounding-volume collision/clearance checks on an assembly.
 pub fn check_assembly(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
     let resolved = ResolvedAssembly::solve(spec, projects)?;
     let mut findings: Vec<AssemblyFinding> = Vec::new();
-    let mut resolved_ffcs: Vec<ResolvedFfc> = Vec::new();
-    let mut resolved_harnesses: Vec<ResolvedHarness> = Vec::new();
 
-    // Union-Find over `(board_id, net_name)` nodes.
-    let mut uf = NetUnionFind::default();
-    // Keep track of which interconnects merged which nodes.
-    let mut edge_links: Vec<(usize, usize, String)> = Vec::new();
-
-    for ic in &spec.interconnects {
-        match ic {
-            Interconnect::BoardToBoard(link) => {
-                let Some(pins_a) = connector_pins(
-                    projects,
-                    &link.board_a,
-                    &link.connector_a,
-                    &link.id,
-                    &mut findings,
-                ) else {
-                    continue;
-                };
-                let Some(pins_b) = connector_pins(
-                    projects,
-                    &link.board_b,
-                    &link.connector_b,
-                    &link.id,
-                    &mut findings,
-                ) else {
-                    continue;
-                };
-
-                let pairs = resolve_b2b_pairs(
-                    &link.id,
-                    &link.board_a,
-                    &link.connector_a,
-                    &pins_a,
-                    &link.board_b,
-                    &link.connector_b,
-                    &pins_b,
-                    &link.pin_map,
-                    &mut findings,
-                );
-
-                let mut signal_count = 0usize;
-                let mut ground_linked = false;
-                for (pa, pb) in pairs {
-                    let net_a = pins_a.net_of(&pa);
-                    let net_b = pins_b.net_of(&pb);
-                    match (net_a, net_b) {
-                        (Some(na), Some(nb)) => {
-                            let da = classify_net_name(&na);
-                            let db = classify_net_name(&nb);
-                            if da == NetDomain::Ground && db == NetDomain::Ground {
-                                ground_linked = true;
-                            } else if da == NetDomain::Signal || db == NetDomain::Signal {
-                                signal_count += 1;
-                            }
-                            let ia = uf.intern(&link.board_a, &na);
-                            let ib = uf.intern(&link.board_b, &nb);
-                            uf.union(ia, ib);
-                            edge_links.push((ia, ib, link.id.clone()));
-                        }
-                        (Some(na), None) => {
-                            findings.push(AssemblyFinding {
-                                code: "assembly.unconnected_pin".into(),
-                                severity: FindingSeverity::Warning,
-                                message: format!(
-                                    "Board-to-board '{}' connects {}:{} pin {} (net '{}') to unconnected {}:{} pin {}",
-                                    link.id, link.board_a, link.connector_a, pa, na, link.board_b, link.connector_b, pb
-                                ),
-                                hint: Some("Verify intended no-connect or route the mating pin on the target board.".into()),
-                                boards: vec![link.board_a.clone(), link.board_b.clone()],
-                                interconnect: Some(link.id.clone()),
-                                at_mm: None,
-                            });
-                        }
-                        (None, Some(nb)) => {
-                            findings.push(AssemblyFinding {
-                                code: "assembly.unconnected_pin".into(),
-                                severity: FindingSeverity::Warning,
-                                message: format!(
-                                    "Board-to-board '{}' connects unconnected {}:{} pin {} to {}:{} pin {} (net '{}')",
-                                    link.id, link.board_a, link.connector_a, pa, link.board_b, link.connector_b, pb, nb
-                                ),
-                                hint: Some("Verify intended no-connect or route the mating pin on the source board.".into()),
-                                boards: vec![link.board_a.clone(), link.board_b.clone()],
-                                interconnect: Some(link.id.clone()),
-                                at_mm: None,
-                            });
-                        }
-                        (None, None) => {}
-                    }
-                }
-
-                if !link.isolated && signal_count > 0 && !ground_linked {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.missing_return_path".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "Interconnect '{}' ({}:{} <-> {}:{}) carries {signal_count} signal net(s) with no GND return path",
-                            link.id, link.board_a, link.connector_a, link.board_b, link.connector_b
-                        ),
-                        hint: Some("Assign at least one pin pair on this interconnect to GND/VSS for signal return current.".into()),
-                        boards: vec![link.board_a.clone(), link.board_b.clone()],
-                        interconnect: Some(link.id.clone()),
-                        at_mm: None,
-                    });
-                }
-            }
-
-            Interconnect::FfcRibbon(link) => {
-                let res = ResolvedFfc::resolve(link, &resolved, projects)?;
-
-                // 1. Check bend radius violation.
-                if let Some(eff_r) = res.effective_bend_radius_mm
-                    && eff_r < res.min_bend_radius_mm - 1e-4
-                {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.ffc_bend_radius_violation".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "FFC '{}' effective bend radius {:.2} mm is below minimum {:.2} mm ({:?})",
-                            link.id, eff_r, res.min_bend_radius_mm, res.fold_topology
-                        ),
-                        hint: Some(format!(
-                            "Increase board spacing / Z-offset so bend radius >= {:.2} mm or select a thinner, more flexible FPC.",
-                            res.min_bend_radius_mm
-                        )),
-                        boards: vec![link.board_a.clone(), link.board_b.clone()],
-                        interconnect: Some(link.id.clone()),
-                        at_mm: None,
-                    });
-                }
-
-                // 2. Check nominal length vs geometric minimum required length.
-                if let Some(nom) = link.nominal_length_nm
-                    && nom.to_mm_f64() < res.min_required_length_mm - 1e-4
-                {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.ffc_length_insufficient".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "FFC '{}' nominal length {:.2} mm is shorter than minimum required {:.2} mm",
-                            link.id,
-                            nom.to_mm_f64(),
-                            res.min_required_length_mm
-                        ),
-                        hint: Some(format!(
-                            "Increase nominal_length_nm to at least {:.1} mm.",
-                            res.min_required_length_mm.ceil()
-                        )),
-                        boards: vec![link.board_a.clone(), link.board_b.clone()],
-                        interconnect: Some(link.id.clone()),
-                        at_mm: None,
-                    });
-                }
-
-                // 3. Check FFC pin reversal (`pin 1 <-> pin N`).
-                if res.pin_order == FfcPinOrder::Flipped && link.expect_pin1_to_pin1 {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.ffc_pin_reversal".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "FFC '{}' ({}:{} {:?} -> {}:{} {:?}, {:?}) reverses pin order (pin 1 <-> pin {}): {}",
-                            link.id,
-                            link.board_a,
-                            link.connector_a,
-                            link.contact_side_a,
-                            link.board_b,
-                            link.connector_b,
-                            link.contact_side_b,
-                            link.cable_type,
-                            link.pin_count,
-                            res.explanation
-                        ),
-                        hint: Some(
-                            "Switch cable_type between same_side_type_a and opposite_side_type_d, or change one connector between top_contact and bottom_contact."
-                                .into(),
-                        ),
-                        boards: vec![link.board_a.clone(), link.board_b.clone()],
-                        interconnect: Some(link.id.clone()),
-                        at_mm: None,
-                    });
-                }
-
-                // 4. Pin count & electrical net mapping across the resolved FFC pins.
-                let pins_a = connector_pins(
-                    projects,
-                    &link.board_a,
-                    &link.connector_a,
-                    &link.id,
-                    &mut findings,
-                );
-                let pins_b = connector_pins(
-                    projects,
-                    &link.board_b,
-                    &link.connector_b,
-                    &link.id,
-                    &mut findings,
-                );
-
-                if let (Some(pa), Some(pb)) = (pins_a, pins_b) {
-                    if pa.count() != link.pin_count as usize
-                        || pb.count() != link.pin_count as usize
-                    {
-                        findings.push(AssemblyFinding {
-                            code: "assembly.pin_count_mismatch".into(),
-                            severity: FindingSeverity::Error,
-                            message: format!(
-                                "FFC '{}' specifies {} pins, but {}:{} has {} and {}:{} has {}",
-                                link.id,
-                                link.pin_count,
-                                link.board_a,
-                                link.connector_a,
-                                pa.count(),
-                                link.board_b,
-                                link.connector_b,
-                                pb.count()
-                            ),
-                            hint: Some(
-                                "Match FFC pin_count and both ZIF connector footprints.".into(),
-                            ),
-                            boards: vec![link.board_a.clone(), link.board_b.clone()],
-                            interconnect: Some(link.id.clone()),
-                            at_mm: None,
-                        });
-                    }
-
-                    let mut signal_count = 0usize;
-                    let mut ground_linked = false;
-                    for &(pin_a, pin_b) in &res.pin_pairs {
-                        let key_a = pin_a.to_string();
-                        let key_b = pin_b.to_string();
-                        let net_a = pa.net_of(&key_a);
-                        let net_b = pb.net_of(&key_b);
-                        match (net_a, net_b) {
-                            (Some(na), Some(nb)) => {
-                                let da = classify_net_name(&na);
-                                let db = classify_net_name(&nb);
-                                if da == NetDomain::Ground && db == NetDomain::Ground {
-                                    ground_linked = true;
-                                } else if da == NetDomain::Signal || db == NetDomain::Signal {
-                                    signal_count += 1;
-                                }
-                                let ia = uf.intern(&link.board_a, &na);
-                                let ib = uf.intern(&link.board_b, &nb);
-                                uf.union(ia, ib);
-                                edge_links.push((ia, ib, link.id.clone()));
-                            }
-                            (Some(na), None) => {
-                                findings.push(AssemblyFinding {
-                                    code: "assembly.unconnected_pin".into(),
-                                    severity: FindingSeverity::Warning,
-                                    message: format!(
-                                        "FFC '{}' pin {} ({}:{} net '{}') maps to unconnected pin {} on {}:{}",
-                                        link.id, pin_a, link.board_a, link.connector_a, na, pin_b, link.board_b, link.connector_b
-                                    ),
-                                    hint: None,
-                                    boards: vec![link.board_a.clone(), link.board_b.clone()],
-                                    interconnect: Some(link.id.clone()),
-                                    at_mm: None,
-                                });
-                            }
-                            (None, Some(nb)) => {
-                                findings.push(AssemblyFinding {
-                                    code: "assembly.unconnected_pin".into(),
-                                    severity: FindingSeverity::Warning,
-                                    message: format!(
-                                        "FFC '{}' unconnected pin {} on {}:{} maps to pin {} ({}:{} net '{}')",
-                                        link.id, pin_a, link.board_a, link.connector_a, pin_b, link.board_b, link.connector_b, nb
-                                    ),
-                                    hint: None,
-                                    boards: vec![link.board_a.clone(), link.board_b.clone()],
-                                    interconnect: Some(link.id.clone()),
-                                    at_mm: None,
-                                });
-                            }
-                            (None, None) => {}
-                        }
-                    }
-
-                    if !link.isolated && signal_count > 0 && !ground_linked {
-                        findings.push(AssemblyFinding {
-                            code: "assembly.missing_return_path".into(),
-                            severity: FindingSeverity::Error,
-                            message: format!(
-                                "FFC '{}' ({}:{} <-> {}:{}) carries {signal_count} signal net(s) with no GND return path",
-                                link.id, link.board_a, link.connector_a, link.board_b, link.connector_b
-                            ),
-                            hint: Some("Add at least one GND conductor in the FFC pinout for signal return current.".into()),
-                            boards: vec![link.board_a.clone(), link.board_b.clone()],
-                            interconnect: Some(link.id.clone()),
-                            at_mm: None,
-                        });
-                    }
-                }
-
-                resolved_ffcs.push(res);
-            }
-
-            Interconnect::WireHarness(link) => {
-                let res = ResolvedHarness::resolve(link, &resolved, projects)?;
-                let mut signal_count = 0usize;
-                let mut ground_linked = false;
-                let mut touched_boards: BTreeSet<String> = BTreeSet::new();
-
-                for w in &link.wires {
-                    touched_boards.insert(w.from_board.clone());
-                    touched_boards.insert(w.to_board.clone());
-                    let pins_a = connector_pins(
-                        projects,
-                        &w.from_board,
-                        &w.from_connector,
-                        &link.id,
-                        &mut findings,
-                    );
-                    let pins_b = connector_pins(
-                        projects,
-                        &w.to_board,
-                        &w.to_connector,
-                        &link.id,
-                        &mut findings,
-                    );
-                    let (Some(pa), Some(pb)) = (pins_a, pins_b) else {
-                        continue;
-                    };
-                    if !pa.has_pin(&w.from_pin) {
-                        findings.push(AssemblyFinding {
-                            code: "assembly.pin_count_mismatch".into(),
-                            severity: FindingSeverity::Error,
-                            message: format!(
-                                "Harness '{}' wire '{}' references missing pin '{}' on {}:{}",
-                                link.id, w.wire_id, w.from_pin, w.from_board, w.from_connector
-                            ),
-                            hint: None,
-                            boards: vec![w.from_board.clone()],
-                            interconnect: Some(link.id.clone()),
-                            at_mm: None,
-                        });
-                        continue;
-                    }
-                    if !pb.has_pin(&w.to_pin) {
-                        findings.push(AssemblyFinding {
-                            code: "assembly.pin_count_mismatch".into(),
-                            severity: FindingSeverity::Error,
-                            message: format!(
-                                "Harness '{}' wire '{}' references missing pin '{}' on {}:{}",
-                                link.id, w.wire_id, w.to_pin, w.to_board, w.to_connector
-                            ),
-                            hint: None,
-                            boards: vec![w.to_board.clone()],
-                            interconnect: Some(link.id.clone()),
-                            at_mm: None,
-                        });
-                        continue;
-                    }
-                    match (pa.net_of(&w.from_pin), pb.net_of(&w.to_pin)) {
-                        (Some(na), Some(nb)) => {
-                            let da = classify_net_name(&na);
-                            let db = classify_net_name(&nb);
-                            if da == NetDomain::Ground && db == NetDomain::Ground {
-                                ground_linked = true;
-                            } else if da == NetDomain::Signal || db == NetDomain::Signal {
-                                signal_count += 1;
-                            }
-                            let ia = uf.intern(&w.from_board, &na);
-                            let ib = uf.intern(&w.to_board, &nb);
-                            uf.union(ia, ib);
-                            edge_links.push((ia, ib, link.id.clone()));
-                        }
-                        (Some(na), None) => {
-                            findings.push(AssemblyFinding {
-                                code: "assembly.unconnected_pin".into(),
-                                severity: FindingSeverity::Warning,
-                                message: format!(
-                                    "Harness '{}' wire '{}' connects {}:{} pin {} (net '{}') to unconnected {}:{} pin {}",
-                                    link.id, w.wire_id, w.from_board, w.from_connector, w.from_pin, na, w.to_board, w.to_connector, w.to_pin
-                                ),
-                                hint: None,
-                                boards: vec![w.from_board.clone(), w.to_board.clone()],
-                                interconnect: Some(link.id.clone()),
-                                at_mm: None,
-                            });
-                        }
-                        (None, Some(nb)) => {
-                            findings.push(AssemblyFinding {
-                                code: "assembly.unconnected_pin".into(),
-                                severity: FindingSeverity::Warning,
-                                message: format!(
-                                    "Harness '{}' wire '{}' connects unconnected {}:{} pin {} to {}:{} pin {} (net '{}')",
-                                    link.id, w.wire_id, w.from_board, w.from_connector, w.from_pin, w.to_board, w.to_connector, w.to_pin, nb
-                                ),
-                                hint: None,
-                                boards: vec![w.from_board.clone(), w.to_board.clone()],
-                                interconnect: Some(link.id.clone()),
-                                at_mm: None,
-                            });
-                        }
-                        (None, None) => {}
-                    }
-                }
-
-                if !link.isolated && signal_count > 0 && !ground_linked {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.missing_return_path".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "Wire harness '{}' carries {signal_count} signal net(s) with no GND return wire",
-                            link.id
-                        ),
-                        hint: Some("Add a ground return wire to this harness.".into()),
-                        boards: touched_boards.into_iter().collect(),
-                        interconnect: Some(link.id.clone()),
-                        at_mm: None,
-                    });
-                }
-
-                resolved_harnesses.push(res);
-            }
+    // 1. Validate flex & rigid-flex board substrates (bend radii, overlap, stiffeners).
+    for board in &spec.boards {
+        if let Some(project) = projects.get(&board.id).copied() {
+            let bounds = project.board().bounds();
+            findings.extend(validate_flex_board(board, (bounds.min, bounds.max)));
         }
     }
 
-    // Build merged cross-board nets and check voltage-domain mismatches & PWR-GND shorts!
+    // 2. Resolve every interconnect uniformly through `InterconnectModel`.
+    let resolved_interconnects = resolve_all_interconnects(spec, &resolved, projects)?;
+
+    // Union-Find over `(board_id, net_name)` nodes.
+    let mut uf = NetUnionFind::default();
+    let mut edge_links: Vec<(usize, usize, String)> = Vec::new();
+    let mut pin_cache: BTreeMap<(String, String), Option<ConnectorPins>> = BTreeMap::new();
+
+    for ric in &resolved_interconnects {
+        findings.extend(ric.mechanical_findings.iter().cloned());
+
+        let mut signal_count = 0usize;
+        let mut ground_linked = false;
+        let mut touched_boards: BTreeSet<String> = BTreeSet::new();
+
+        for edge in &ric.electrical_edges {
+            touched_boards.insert(edge.from_board.clone());
+            touched_boards.insert(edge.to_board.clone());
+
+            let net_a = pin_cache
+                .entry((edge.from_board.clone(), edge.from_connector.clone()))
+                .or_insert_with(|| {
+                    connector_pins_silent(projects, &edge.from_board, &edge.from_connector)
+                })
+                .as_ref()
+                .and_then(|p| p.net_of(&edge.from_pin));
+
+            let net_b = pin_cache
+                .entry((edge.to_board.clone(), edge.to_connector.clone()))
+                .or_insert_with(|| {
+                    connector_pins_silent(projects, &edge.to_board, &edge.to_connector)
+                })
+                .as_ref()
+                .and_then(|p| p.net_of(&edge.to_pin));
+
+            match (net_a, net_b) {
+                (Some(na), Some(nb)) => {
+                    let da = classify_net_name(&na);
+                    let db = classify_net_name(&nb);
+                    if da == NetDomain::Ground && db == NetDomain::Ground {
+                        ground_linked = true;
+                    } else if da == NetDomain::Signal || db == NetDomain::Signal {
+                        signal_count += 1;
+                    }
+                    let ia = uf.intern(&edge.from_board, &na);
+                    let ib = uf.intern(&edge.to_board, &nb);
+                    uf.union(ia, ib);
+                    edge_links.push((ia, ib, ric.id.clone()));
+                }
+                (Some(na), None) => {
+                    findings.push(AssemblyFinding {
+                        code: "assembly.unconnected_pin".into(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "{} '{}' ({}) connects {}:{} pin {} (net '{}') to unconnected {}:{} pin {}",
+                            ric.kind_label,
+                            ric.id,
+                            edge.label,
+                            edge.from_board,
+                            edge.from_connector,
+                            edge.from_pin,
+                            na,
+                            edge.to_board,
+                            edge.to_connector,
+                            edge.to_pin
+                        ),
+                        hint: Some(
+                            "Verify intended no-connect or route the mating pin on the target board."
+                                .into(),
+                        ),
+                        boards: vec![edge.from_board.clone(), edge.to_board.clone()],
+                        interconnect: Some(ric.id.clone()),
+                        at_mm: None,
+                    });
+                }
+                (None, Some(nb)) => {
+                    findings.push(AssemblyFinding {
+                        code: "assembly.unconnected_pin".into(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "{} '{}' ({}) connects unconnected {}:{} pin {} to {}:{} pin {} (net '{}')",
+                            ric.kind_label,
+                            ric.id,
+                            edge.label,
+                            edge.from_board,
+                            edge.from_connector,
+                            edge.from_pin,
+                            edge.to_board,
+                            edge.to_connector,
+                            edge.to_pin,
+                            nb
+                        ),
+                        hint: Some(
+                            "Verify intended no-connect or route the mating pin on the source board."
+                                .into(),
+                        ),
+                        boards: vec![edge.from_board.clone(), edge.to_board.clone()],
+                        interconnect: Some(ric.id.clone()),
+                        at_mm: None,
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+
+        if !ric.isolated && signal_count > 0 && !ground_linked {
+            findings.push(AssemblyFinding {
+                code: "assembly.missing_return_path".into(),
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{} '{}' carries {signal_count} signal net(s) with no GND return path",
+                    ric.kind_label, ric.id
+                ),
+                hint: Some(
+                    "Assign at least one conductor/pin pair on this interconnect to GND/VSS for signal return current."
+                        .into(),
+                ),
+                boards: touched_boards.into_iter().collect(),
+                interconnect: Some(ric.id.clone()),
+                at_mm: None,
+            });
+        }
+    }
+
+    // 3. Build merged cross-board nets and check voltage-domain mismatches & PWR-GND shorts.
     let cross_board_nets = build_cross_board_nets(&mut uf, &edge_links);
     check_merged_net_domains(&cross_board_nets, &mut findings);
 
-    // Run 3D bounding-volume collision & clearance checks between boards and bodies!
+    // 4. Run 3D bounding-volume collision & clearance checks between boards and bodies.
     let min_clearance_mm = spec
         .min_clearance_nm
         .map_or(DEFAULT_MIN_CLEARANCE_MM, |c| c.to_mm_f64());
-    check_3d_collisions_and_clearance(spec, &resolved, projects, min_clearance_mm, &mut findings);
+    check_3d_collisions_and_clearance(
+        spec,
+        &resolved,
+        &resolved_interconnects,
+        projects,
+        min_clearance_mm,
+        &mut findings,
+    );
+
+    let resolved_ffcs: Vec<ResolvedFfc> = resolved_interconnects
+        .iter()
+        .filter_map(|r| r.ffc_detail.clone())
+        .collect();
+    let resolved_harnesses: Vec<ResolvedHarness> = resolved_interconnects
+        .iter()
+        .filter_map(|r| r.harness_detail.clone())
+        .collect();
 
     Ok(AssemblyCheckReport {
         assembly_name: spec.name.clone(),
         board_count: spec.boards.len(),
         interconnect_count: spec.interconnects.len(),
         cross_board_nets,
+        resolved_interconnects,
         resolved_ffcs,
         resolved_harnesses,
         findings,
@@ -561,190 +295,8 @@ pub fn check_assembly(
 }
 
 // ---------------------------------------------------------------------------
-// Connector pin lookup & Union-Find net graph
+// Union-Find net graph
 // ---------------------------------------------------------------------------
-
-struct ConnectorPins {
-    /// Ordered pin keys (1-based index strings or terminal names) -> optional net name.
-    ordered: Vec<(String, Option<String>)>,
-    /// Case-insensitive lookup by pin number/name OR 1-based position string.
-    by_key: BTreeMap<String, Option<String>>,
-}
-
-impl ConnectorPins {
-    fn count(&self) -> usize {
-        self.ordered.len()
-    }
-
-    fn has_pin(&self, key: &str) -> bool {
-        self.by_key.contains_key(&key.to_ascii_uppercase())
-    }
-
-    fn net_of(&self, key: &str) -> Option<String> {
-        self.by_key
-            .get(&key.to_ascii_uppercase())
-            .and_then(|o| o.clone())
-    }
-}
-
-fn connector_pins(
-    projects: &BTreeMap<String, &Project>,
-    board_id: &str,
-    designator: &str,
-    ic_id: &str,
-    findings: &mut Vec<AssemblyFinding>,
-) -> Option<ConnectorPins> {
-    let project = projects.get(board_id).copied()?;
-    let Some(inst) = project
-        .instances
-        .iter()
-        .find(|i| i.designator.eq_ignore_ascii_case(designator))
-    else {
-        findings.push(AssemblyFinding {
-            code: "assembly.missing_connector".into(),
-            severity: FindingSeverity::Error,
-            message: format!(
-                "Interconnect '{ic_id}' references connector '{designator}' not found on board '{board_id}'"
-            ),
-            hint: None,
-            boards: vec![board_id.to_owned()],
-            interconnect: Some(ic_id.to_owned()),
-            at_mm: None,
-        });
-        return None;
-    };
-    let comp = project.library.component(inst.component)?;
-    let mut ordered = Vec::new();
-    let mut by_key: BTreeMap<String, Option<String>> = BTreeMap::new();
-
-    for (idx, term) in comp
-        .definition
-        .terminals
-        .iter()
-        .filter(|t| t.is_electrical())
-        .enumerate()
-    {
-        let ep = Endpoint {
-            instance: inst.id,
-            terminal: term.id,
-        };
-        let net_name = project
-            .net_of(ep)
-            .filter(|n| n.terminals.len() >= 2 || !n.name.is_empty())
-            .map(|n| n.name.clone());
-        let pos_key = (idx + 1).to_string();
-        ordered.push((pos_key.clone(), net_name.clone()));
-        by_key.insert(pos_key, net_name.clone());
-        by_key.insert(term.name.to_ascii_uppercase(), net_name);
-    }
-    Some(ConnectorPins { ordered, by_key })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_b2b_pairs(
-    ic_id: &str,
-    board_a: &str,
-    conn_a: &str,
-    pins_a: &ConnectorPins,
-    board_b: &str,
-    conn_b: &str,
-    pins_b: &ConnectorPins,
-    mode: &PinMapMode,
-    findings: &mut Vec<AssemblyFinding>,
-) -> Vec<(String, String)> {
-    match mode {
-        PinMapMode::OneToOne => {
-            if pins_a.count() != pins_b.count() {
-                findings.push(AssemblyFinding {
-                    code: "assembly.pin_count_mismatch".into(),
-                    severity: FindingSeverity::Error,
-                    message: format!(
-                        "Board-to-board '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
-                        ic_id,
-                        board_a,
-                        conn_a,
-                        pins_a.count(),
-                        board_b,
-                        conn_b,
-                        pins_b.count()
-                    ),
-                    hint: Some(
-                        "Use connectors with matching pin counts or provide an explicit pin_map."
-                            .into(),
-                    ),
-                    boards: vec![board_a.to_owned(), board_b.to_owned()],
-                    interconnect: Some(ic_id.to_owned()),
-                    at_mm: None,
-                });
-            }
-            let n = pins_a.count().min(pins_b.count());
-            (1..=n).map(|i| (i.to_string(), i.to_string())).collect()
-        }
-        PinMapMode::Reversed => {
-            if pins_a.count() != pins_b.count() {
-                findings.push(AssemblyFinding {
-                    code: "assembly.pin_count_mismatch".into(),
-                    severity: FindingSeverity::Error,
-                    message: format!(
-                        "Board-to-board '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
-                        ic_id,
-                        board_a,
-                        conn_a,
-                        pins_a.count(),
-                        board_b,
-                        conn_b,
-                        pins_b.count()
-                    ),
-                    hint: None,
-                    boards: vec![board_a.to_owned(), board_b.to_owned()],
-                    interconnect: Some(ic_id.to_owned()),
-                    at_mm: None,
-                });
-            }
-            let n = pins_a.count().min(pins_b.count());
-            (1..=n)
-                .map(|i| (i.to_string(), (n + 1 - i).to_string()))
-                .collect()
-        }
-        PinMapMode::Explicit(pairs) => {
-            let mut out = Vec::new();
-            for (pa, pb) in pairs {
-                if !pins_a.has_pin(pa) {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.pin_count_mismatch".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "Board-to-board '{}' explicit pin '{pa}' not found on {board_a}:{conn_a}",
-                            ic_id
-                        ),
-                        hint: None,
-                        boards: vec![board_a.to_owned()],
-                        interconnect: Some(ic_id.to_owned()),
-                        at_mm: None,
-                    });
-                    continue;
-                }
-                if !pins_b.has_pin(pb) {
-                    findings.push(AssemblyFinding {
-                        code: "assembly.pin_count_mismatch".into(),
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "Board-to-board '{}' explicit pin '{pb}' not found on {board_b}:{conn_b}",
-                            ic_id
-                        ),
-                        hint: None,
-                        boards: vec![board_b.to_owned()],
-                        interconnect: Some(ic_id.to_owned()),
-                        at_mm: None,
-                    });
-                    continue;
-                }
-                out.push((pa.clone(), pb.clone()));
-            }
-            out
-        }
-    }
-}
 
 #[derive(Default)]
 struct NetUnionFind {
@@ -1055,6 +607,7 @@ struct BodyVolume {
 fn check_3d_collisions_and_clearance(
     spec: &AssemblySpec,
     resolved: &ResolvedAssembly,
+    resolved_interconnects: &[ResolvedInterconnect],
     projects: &BTreeMap<String, &Project>,
     min_clearance_mm: f64,
     findings: &mut Vec<AssemblyFinding>,
@@ -1090,9 +643,9 @@ fn check_3d_collisions_and_clearance(
             }
         }
     }
-    for ic in &spec.interconnects {
-        if let Interconnect::BoardToBoard(l) = ic {
-            register_mate(&l.board_a, &l.connector_a, &l.board_b, &l.connector_b);
+    for ric in resolved_interconnects {
+        for ((b1, c1), (b2, c2)) in &ric.mated_connector_pairs {
+            register_mate(b1, c1, b2, c2);
         }
     }
 

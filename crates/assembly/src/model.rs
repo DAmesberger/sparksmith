@@ -18,6 +18,8 @@ pub const MAX_INTERCONNECTS: usize = 256;
 pub const MAX_HARNESS_WIRES: usize = 512;
 /// Maximum waypoints per routed harness or wire.
 pub const MAX_ROUTE_WAYPOINTS: usize = 128;
+/// Maximum flex bend regions or stiffener zones per board.
+pub const MAX_FLEX_ZONES: usize = 64;
 /// Maximum string field length.
 pub const MAX_TEXT_BYTES: usize = 1024;
 
@@ -91,6 +93,7 @@ impl AssemblySpec {
                     b.id
                 ));
             }
+            b.substrate.validate(&b.id)?;
         }
         // Check mate parent references exist.
         for b in &self.boards {
@@ -159,6 +162,183 @@ pub struct BoardEntry {
     /// project's stackup thickness).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_override_nm: Option<Nm>,
+    /// Substrate construction: standard rigid PCB, all-flex (FPC) circuit, or
+    /// rigid-flex circuit with parametric 3D bend regions and stiffener zones.
+    #[serde(default, skip_serializing_if = "BoardSubstrate::is_rigid")]
+    pub substrate: BoardSubstrate,
+}
+
+/// Substrate construction mode for a child [`BoardEntry`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BoardSubstrate {
+    #[default]
+    Rigid,
+    Flex {
+        #[serde(default = "default_flex_thickness")]
+        thickness_nm: Nm,
+        #[serde(default)]
+        bend_regions: Vec<FlexBendRegion>,
+        #[serde(default)]
+        stiffeners: Vec<FlexStiffenerZone>,
+    },
+    RigidFlex {
+        #[serde(default)]
+        bend_regions: Vec<FlexBendRegion>,
+        #[serde(default)]
+        stiffeners: Vec<FlexStiffenerZone>,
+    },
+}
+
+fn default_flex_thickness() -> Nm {
+    Nm::try_new(150_000).unwrap_or(Nm::ZERO)
+}
+
+impl BoardSubstrate {
+    pub fn is_rigid(&self) -> bool {
+        matches!(self, Self::Rigid)
+    }
+
+    pub fn bend_regions(&self) -> &[FlexBendRegion] {
+        match self {
+            Self::Rigid => &[],
+            Self::Flex { bend_regions, .. } | Self::RigidFlex { bend_regions, .. } => bend_regions,
+        }
+    }
+
+    pub fn stiffeners(&self) -> &[FlexStiffenerZone] {
+        match self {
+            Self::Rigid => &[],
+            Self::Flex { stiffeners, .. } | Self::RigidFlex { stiffeners, .. } => stiffeners,
+        }
+    }
+
+    pub fn flex_thickness_nm(&self) -> Option<Nm> {
+        match self {
+            Self::Flex { thickness_nm, .. } => Some(*thickness_nm),
+            Self::Rigid | Self::RigidFlex { .. } => None,
+        }
+    }
+
+    fn validate(&self, board_id: &str) -> Result<(), String> {
+        match self {
+            Self::Rigid => Ok(()),
+            Self::Flex {
+                thickness_nm,
+                bend_regions,
+                stiffeners,
+            } => {
+                if thickness_nm.get() <= 0 {
+                    return Err(format!(
+                        "assembly: flex board '{board_id}' thickness_nm must be positive"
+                    ));
+                }
+                validate_flex_zones(board_id, bend_regions, stiffeners)
+            }
+            Self::RigidFlex {
+                bend_regions,
+                stiffeners,
+            } => validate_flex_zones(board_id, bend_regions, stiffeners),
+        }
+    }
+}
+
+fn validate_flex_zones(
+    board_id: &str,
+    bend_regions: &[FlexBendRegion],
+    stiffeners: &[FlexStiffenerZone],
+) -> Result<(), String> {
+    if bend_regions.len() > MAX_FLEX_ZONES {
+        return Err(format!(
+            "assembly: board '{board_id}' exceeds {MAX_FLEX_ZONES} bend_regions"
+        ));
+    }
+    if stiffeners.len() > MAX_FLEX_ZONES {
+        return Err(format!(
+            "assembly: board '{board_id}' exceeds {MAX_FLEX_ZONES} stiffeners"
+        ));
+    }
+    let mut bend_ids = BTreeSet::new();
+    for b in bend_regions {
+        check_text("bend_region.id", &b.id, true)?;
+        if !bend_ids.insert(b.id.as_str()) {
+            return Err(format!(
+                "assembly: board '{board_id}' has duplicate bend_region id '{}'",
+                b.id
+            ));
+        }
+        if b.bend_radius_nm.get() <= 0 {
+            return Err(format!(
+                "assembly: board '{board_id}' bend_region '{}' bend_radius_nm must be positive",
+                b.id
+            ));
+        }
+        if let Some(min_r) = b.min_bend_radius_nm
+            && min_r.get() <= 0
+        {
+            return Err(format!(
+                "assembly: board '{board_id}' bend_region '{}' min_bend_radius_nm must be positive",
+                b.id
+            ));
+        }
+    }
+    let mut stiffener_ids = BTreeSet::new();
+    for s in stiffeners {
+        check_text("stiffener.id", &s.id, true)?;
+        if !stiffener_ids.insert(s.id.as_str()) {
+            return Err(format!(
+                "assembly: board '{board_id}' has duplicate stiffener id '{}'",
+                s.id
+            ));
+        }
+        if s.size_nm[0].get() <= 0 || s.size_nm[1].get() <= 0 {
+            return Err(format!(
+                "assembly: board '{board_id}' stiffener '{}' size_nm must be positive",
+                s.id
+            ));
+        }
+        if s.thickness_nm.get() <= 0 {
+            return Err(format!(
+                "assembly: board '{board_id}' stiffener '{}' thickness_nm must be positive",
+                s.id
+            ));
+        }
+        check_text("stiffener.material", &s.material, true)?;
+    }
+    Ok(())
+}
+
+/// Parametric cylindrical bend region on a flex or rigid-flex board substrate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlexBendRegion {
+    pub id: String,
+    /// Point on the in-plane bend line in board local coordinates (nm).
+    pub axis_origin_nm: [Nm; 2],
+    /// Direction of the in-plane bend line in the board XY plane (millidegrees).
+    pub axis_dir_mdeg: Angle,
+    /// Cylindrical neutral-axis bend radius (nm).
+    pub bend_radius_nm: Nm,
+    /// Signed bend angle in millidegrees (positive bends toward +Z, negative toward -Z).
+    pub bend_angle_mdeg: Angle,
+    /// Optional manufacturer minimum bend radius in nm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bend_radius_nm: Option<Nm>,
+}
+
+/// Rectangular mechanical stiffener laminated onto a flex or rigid-flex board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlexStiffenerZone {
+    pub id: String,
+    /// Bottom-left corner of the stiffener zone in board local coordinates (nm).
+    pub origin_nm: [Nm; 2],
+    /// Width and height `[w, h]` of the stiffener zone (nm).
+    pub size_nm: [Nm; 2],
+    /// Stiffener laminate thickness (nm).
+    pub thickness_nm: Nm,
+    /// Stiffener material (e.g. `"FR4"`, `"PI"`, `"SUS304"`).
+    pub material: String,
 }
 
 impl BoardEntry {
@@ -390,6 +570,9 @@ impl Interconnect {
             }
             Self::WireHarness(l) => {
                 check_text("harness.name", &l.name, true)?;
+                if let Some(sleeve) = &l.sleeve {
+                    check_text("harness.sleeve", sleeve, false)?;
+                }
                 if l.wires.is_empty() || l.wires.len() > MAX_HARNESS_WIRES {
                     return Err(format!(
                         "assembly: wire_harness '{}' must contain 1–{MAX_HARNESS_WIRES} wires",
@@ -528,6 +711,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Physical conductor construction for a wire/cable inside a [`WireHarnessLink`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConductorKind {
+    #[default]
+    DiscreteWire,
+    TwistedPair,
+    CoaxialShielded,
+}
+
 /// One individual conductor inside a [`WireHarnessLink`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -548,9 +741,12 @@ pub struct HarnessWire {
     /// Optional per-wire 3D waypoints overriding the harness trunk waypoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waypoints_override_nm: Option<Vec<[Nm; 3]>>,
+    /// Conductor construction (discrete wire, twisted pair, or shielded coaxial).
+    #[serde(default)]
+    pub conductor_kind: ConductorKind,
 }
 
-/// Multi-conductor point-to-point wire harness with 3D routed path waypoints.
+/// Multi-conductor point-to-point wire/cable harness with 3D routed path waypoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WireHarnessLink {
@@ -563,6 +759,9 @@ pub struct WireHarnessLink {
     /// Extra strip/crimp/service allowance per wire in nm (defaults to 10 mm).
     #[serde(default = "default_termination_allowance")]
     pub extra_termination_length_nm: Nm,
+    /// Optional outer protective sleeve / jacket specification (e.g. `"PET Braided 4mm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve: Option<String>,
     #[serde(default)]
     pub isolated: bool,
 }

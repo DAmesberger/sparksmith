@@ -156,7 +156,7 @@ fn run_bom(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparksmith_assembly::{BoardEntry, BoardPlacement, WireHarnessLink};
+    use sparksmith_assembly::{BoardEntry, BoardPlacement, BoardSubstrate, WireHarnessLink};
     use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
     use sparksmith_core::units::Angle;
@@ -206,6 +206,7 @@ mod tests {
                         rotation_mdeg: [Angle::ZERO; 3],
                     },
                     thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
                 },
                 BoardEntry {
                     id: "ui".into(),
@@ -217,6 +218,7 @@ mod tests {
                         rotation_mdeg: [Angle::ZERO; 3],
                     },
                     thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
                 },
             ],
             linked_mechanical: None,
