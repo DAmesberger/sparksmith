@@ -8019,6 +8019,7 @@ dependencies = [
  "keyring",
  "pdf-extract",
  "schemars",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "serde_path_to_error",

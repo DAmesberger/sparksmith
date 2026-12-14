@@ -20,6 +20,8 @@ pub mod anthropic;
 pub mod context;
 pub mod endpoint;
 pub mod keys;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_keychain;
 pub mod openai;
 pub mod profile;
 pub mod reasoning;

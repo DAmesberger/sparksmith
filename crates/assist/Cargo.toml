@@ -50,6 +50,10 @@ hayro = "0.9"
 gethostname = "1.1"
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Data Protection Keychain (`kSecUseDataProtectionKeychain`) on signed macOS builds.
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
+
 [dev-dependencies]
 # The contract's example documents and its conformance test.
 sparksmith-hub-contract = { workspace = true, features = ["test-fixtures"] }

@@ -55,6 +55,7 @@ The macOS package is signed with a Developer ID and notarized by Apple, so it op
 | `APPSTORE_API_KEY_P8` | The App Store Connect API key file (`AuthKey_<KEYID>.p8`), as it is |
 | `APPSTORE_API_KEY_ID` | That key's ID |
 | `APPSTORE_API_ISSUER_ID` | The issuer ID shown above the keys |
+| `MAC_PROVISIONING_PROFILE` | Optional Developer ID macOS provisioning profile for `io.sparksmith.app` (`.provisionprofile`, base64-encoded); enables Data Protection Keychain (`keychain-access-groups`) so macOS never shows Login Keychain ACL prompts |
 
 To set them up (owner, once; the certificate and the key never leave the owner's hands except into these secrets):
 
@@ -69,6 +70,7 @@ To set them up (owner, once; the certificate and the key never leave the owner's
    gh secret set APPSTORE_API_KEY_P8 -R DAmesberger/sparksmith < AuthKey_KEYID.p8
    gh secret set APPSTORE_API_KEY_ID -R DAmesberger/sparksmith
    gh secret set APPSTORE_API_ISSUER_ID -R DAmesberger/sparksmith
+   base64 -i Sparksmith_Developer_ID.provisionprofile | tr -d '\n' | gh secret set MAC_PROVISIONING_PROFILE -R DAmesberger/sparksmith
    ```
    `gh secret set` without input asks for the value and doesn't echo it.
 6. **Keep offline backups** of the `.p12` (with its password) and the `.p8`, then delete the copies on the machine.

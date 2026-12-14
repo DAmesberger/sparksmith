@@ -46,21 +46,12 @@ pub trait CredentialStore: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemCredentials;
 
-impl CredentialStore for SystemCredentials {
-    fn get(&self, env_var: &str, keyring_account: &str) -> Option<SupplySecret> {
-        if let Ok(value) = std::env::var(env_var)
-            && let Some(secret) = SupplySecret::new(&value)
-        {
-            return Some(secret);
-        }
-        let entry = keyring::Entry::new(KEYRING_SERVICE, keyring_account).ok()?;
-        let password = entry.get_password().ok()?;
-        SupplySecret::new(&password)
-    }
+fn get_from_legacy_keyring(keyring_account: &str) -> Option<String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, keyring_account).ok()?;
+    entry.get_password().ok()
 }
 
-/// Store a BYO supply credential in the OS keyring under [`KEYRING_SERVICE`].
-pub fn store_in_keyring(account: &str, secret: &SupplySecret) -> Result<(), String> {
+fn store_in_legacy_keyring(account: &str, secret: &SupplySecret) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| format!("Keyring entry could not be opened: {e}"))?;
     entry
@@ -68,14 +59,66 @@ pub fn store_in_keyring(account: &str, secret: &SupplySecret) -> Result<(), Stri
         .map_err(|e| format!("Keyring credential could not be stored: {e}"))
 }
 
-/// Delete a BYO supply credential from the OS keyring. Returns `true` if one existed.
-pub fn delete_from_keyring(account: &str) -> Result<bool, String> {
+fn delete_from_legacy_keyring(account: &str) -> Result<bool, String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| format!("Keyring entry could not be opened: {e}"))?;
     match entry.delete_credential() {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(e) => Err(format!("Keyring credential could not be removed: {e}")),
+    }
+}
+
+impl CredentialStore for SystemCredentials {
+    fn get(&self, env_var: &str, keyring_account: &str) -> Option<SupplySecret> {
+        if let Ok(value) = std::env::var(env_var)
+            && let Some(secret) = SupplySecret::new(&value)
+        {
+            return Some(secret);
+        }
+        #[cfg(target_os = "macos")]
+        let password = match crate::model::macos_keychain::get(KEYRING_SERVICE, keyring_account) {
+            crate::model::macos_keychain::ProtectedOutcome::Available(Ok(value)) => value?,
+            crate::model::macos_keychain::ProtectedOutcome::Available(Err(_)) => return None,
+            crate::model::macos_keychain::ProtectedOutcome::MissingEntitlement => {
+                get_from_legacy_keyring(keyring_account)?
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let password = get_from_legacy_keyring(keyring_account)?;
+        SupplySecret::new(&password)
+    }
+}
+
+/// Store a BYO supply credential in the OS keyring under [`KEYRING_SERVICE`].
+pub fn store_in_keyring(account: &str, secret: &SupplySecret) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::model::macos_keychain::resolve_or_fallback(
+            crate::model::macos_keychain::set(KEYRING_SERVICE, account, secret.expose()),
+            |e| format!("Keyring credential could not be stored: {e}"),
+            || store_in_legacy_keyring(account, secret),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        store_in_legacy_keyring(account, secret)
+    }
+}
+
+/// Delete a BYO supply credential from the OS keyring. Returns `true` if one existed.
+pub fn delete_from_keyring(account: &str) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::model::macos_keychain::resolve_or_fallback(
+            crate::model::macos_keychain::delete(KEYRING_SERVICE, account),
+            |e| format!("Keyring credential could not be removed: {e}"),
+            || delete_from_legacy_keyring(account),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        delete_from_legacy_keyring(account)
     }
 }
 
