@@ -26,6 +26,7 @@
 //! existing track shoves through the same code ([`drag::drag_plan`]).
 mod clean;
 mod corner;
+pub mod corner_drag;
 pub mod drag;
 mod hull;
 pub mod reroute;

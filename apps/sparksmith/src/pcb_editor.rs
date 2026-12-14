@@ -497,6 +497,8 @@ pub struct PcbEditor {
     via_position: Point,
     /// A track dragged with Select (`track_drag`).
     track_drag: Option<track_drag::TrackDrag>,
+    /// An interior trace corner dragged with Select (`track_drag`).
+    corner_drag: Option<track_drag::CornerDrag>,
     /// A silkscreen designator dragged with Select (`legend_edit`).
     legend_drag: Option<legend_edit::LegendDrag>,
     drag_airwires: Option<DragAirwires>,
@@ -752,6 +754,7 @@ impl Default for PcbEditor {
             drag: None,
             drag_position: None,
             track_drag: None,
+            corner_drag: None,
             legend_drag: None,
             via_drag: None,
             via_position: [0.0; 2],
@@ -1515,6 +1518,7 @@ impl PcbEditor {
         self.via_drag = None;
         self.box_from = None;
         self.track_drag = None;
+        self.corner_drag = None;
         self.legend_drag = None;
         self.drag_position = None;
         self.drag_airwires = None;
@@ -2663,6 +2667,7 @@ impl PcbEditor {
                     let idle = self.tool == Tool::Select
                         && self.drag.is_none()
                         && self.track_drag.is_none()
+                        && self.corner_drag.is_none()
                         && self.legend_drag.is_none()
                         && self.fill_drag.is_none();
                     if idle {
@@ -2861,7 +2866,9 @@ impl PcbEditor {
                     }
                     _ => None,
                 };
+                let corner_hit = self.corner_hit_at(project, view, start, hit);
                 let movable = matches!(hit, menu::Hit::Track(..) | menu::Hit::Block(_))
+                    || corner_hit.is_some()
                     || legend_wins.is_some()
                     || part.is_some()
                     || via.is_some();
@@ -2890,6 +2897,13 @@ impl PcbEditor {
                             format!("Can't move the selection with {name}: {why}"),
                             Vec::new(),
                         );
+                    }
+                } else if let Some(corner) = corner_hit
+                    .filter(|c| c.layer == self.layer || !matches!(hit, menu::Hit::Block(_)))
+                {
+                    self.select_hit(menu::Hit::Track(corner.track, corner.net));
+                    if self.needs_profile(&project.rules, "Can't drag the corner") {
+                        self.corner_drag = Some(track_drag::CornerDrag::of(corner));
                     }
                 } else if let menu::Hit::Block(id) = hit {
                     self.select_block(id);
@@ -2968,11 +2982,15 @@ impl PcbEditor {
             self.finish_box(project, picked, add);
         }
         if let Some(at) = cursor {
-            let alone = ui.input(|i| i.modifiers.alt);
-            self.plan_track_drag(project, engine.revision(), at, alone);
+            let alt = ui.input(|i| i.modifiers.alt);
+            self.plan_track_drag(project, engine.revision(), at, alt);
+            self.plan_corner_drag(project, engine.revision(), at, alt);
         }
         if response.drag_stopped_by(PointerButton::Primary) && self.track_drag.is_some() {
             operation = self.finish_track_drag(ui.ctx(), engine.revision());
+        }
+        if response.drag_stopped_by(PointerButton::Primary) && self.corner_drag.is_some() {
+            operation = self.finish_corner_drag(ui.ctx(), engine.revision());
         }
         if let (Some((placement, start)), Some(at)) = (&self.drag, cursor) {
             let to = snap([
@@ -3090,7 +3108,8 @@ impl PcbEditor {
             let _ = self.route_plan(project, engine.revision(), end);
         }
         self.shoved = self
-            .track_drag_moved(engine.revision())
+            .corner_drag_moved(engine.revision())
+            .or_else(|| self.track_drag_moved(engine.revision()))
             .unwrap_or_else(|| self.route_moved(engine.revision()));
         self.paint_board(&painter, view, project);
         self.paint_legend_drag(&painter, view, project);
@@ -3099,6 +3118,14 @@ impl PcbEditor {
             crate::schematic_editor::paint_box(&painter, bx.clone());
         }
         self.paint_fill_handles(&painter, view, project);
+        self.paint_corner_handles(
+            &painter,
+            view,
+            project,
+            pointer.filter(|_| response.hovered()),
+            tolerance,
+            metric,
+        );
         self.paint_fill_draw(&painter, view, cursor);
         hold_mark::paint_marks(&painter, &view, project, |id| !self.part_hidden(id));
         // Part dimensions, the body traces and the Dimension tool, as in
@@ -3137,6 +3164,7 @@ impl PcbEditor {
         }
         if let Some(at) = cursor {
             self.paint_track_drag(&painter, view, project, at);
+            self.paint_corner_drag(&painter, view, project, at);
         }
         if self.tool == Tool::Tune {
             self.paint_tune_preview(&painter, view, project, engine.revision(), pointer);
@@ -3174,6 +3202,13 @@ impl PcbEditor {
                     Tool::Text => "Text",
                     Tool::Tune => "Tune",
                     Tool::Dimension => "Dimension",
+                    Tool::Select if self.corner_drag.is_some() => {
+                        if cfg!(target_os = "macos") {
+                            "Drag corner (Option: off-grid) · Esc cancels"
+                        } else {
+                            "Drag corner (Alt: off-grid) · Esc cancels"
+                        }
+                    }
                     Tool::Select if self.dragging_pair_half(project) => {
                         if cfg!(target_os = "macos") {
                             "Drag the pair (Option: this half alone)"
