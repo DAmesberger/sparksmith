@@ -68,7 +68,11 @@ fn a_placed_builtin_reuses_its_variant_and_new_values_move_it() -> TestResult {
     let mut session = Session::new(Engine::default());
     let first = place(
         &mut session,
-        json!({"builtin": BODY, "position": [30.0, 30.0], "prefix": "MP"}),
+        json!({
+            "source": {"builtin": BODY},
+            "placement": {"position": [30.0, 30.0]},
+            "identity": {"prefix": "MP"},
+        }),
     );
     assert_eq!(first["ok"], true, "{first}");
     let outcome = &first["result"]["outcome"];
@@ -78,7 +82,11 @@ fn a_placed_builtin_reuses_its_variant_and_new_values_move_it() -> TestResult {
     assert_eq!(first["result"]["part"]["ok"], true);
     let second = place(
         &mut session,
-        json!({"builtin": BODY, "position": [60.0, 30.0], "prefix": "MP"}),
+        json!({
+            "source": {"builtin": BODY},
+            "placement": {"position": [60.0, 30.0]},
+            "identity": {"prefix": "MP"},
+        }),
     );
     assert_eq!(second["ok"], true, "{second}");
     let project = session.engine().project();
@@ -108,9 +116,17 @@ fn explicit_lands_make_mechanical_pads_and_refusals_change_nothing() -> TestResu
     let mut session = Session::new(Engine::default());
     let reply = place(
         &mut session,
-        json!({"builtin": BODY, "position": [30.0, 30.0], "pads": "terminals",
-            "lands": [{"name": "1", "at": [-8.0, 0.0], "shape": {"circle": {"diameter": 3.0, "hole": 1.6}}},
-                      {"name": "2", "at": [8.0, 0.0], "shape": {"hole": {"diameter": 2.0}}}]}),
+        json!({
+            "source": {"builtin": BODY},
+            "placement": {"position": [30.0, 30.0]},
+            "footprint": {
+                "pads": "terminals",
+                "lands": [
+                    {"name": "1", "at": [-8.0, 0.0], "shape": {"circle": {"diameter": 3.0, "hole": 1.6}}},
+                    {"name": "2", "at": [8.0, 0.0], "shape": {"hole": {"diameter": 2.0}}}
+                ]
+            }
+        }),
     );
     assert_eq!(reply["ok"], true, "{reply}");
     let project = session.engine().project();
@@ -122,10 +138,10 @@ fn explicit_lands_make_mechanical_pads_and_refusals_change_nothing() -> TestResu
     assert_eq!(component.terminals.len(), 1, "a hole lands no terminal");
     let before = revision(&session);
     for bad in [
-        json!({"builtin": "no-such-part", "position": [1.0, 1.0]}),
-        json!({"builtin": BODY, "position": [1.0, 1.0], "values": {"can_height": {"deg": 3.0}}}),
-        json!({"path": "/nonexistent/x.solidcraft", "position": [1.0, 1.0], "licence": "MIT"}),
-        json!({"builtin": BODY, "position": [1.0, 1.0], "prefix": "lower"}),
+        json!({"source": {"builtin": "no-such-part"}, "placement": {"position": [1.0, 1.0]}}),
+        json!({"source": {"builtin": BODY, "values": {"can_height": {"deg": 3.0}}}, "placement": {"position": [1.0, 1.0]}}),
+        json!({"source": {"path": "/nonexistent/x.solidcraft", "licence": "MIT"}, "placement": {"position": [1.0, 1.0]}}),
+        json!({"source": {"builtin": BODY}, "placement": {"position": [1.0, 1.0]}, "identity": {"prefix": "lower"}}),
     ] {
         let reply = place(&mut session, bad.clone());
         assert_eq!(reply["ok"], false, "{bad}: {reply}");
@@ -147,7 +163,10 @@ fn the_starter_set_builds_in_3d_and_reaches_the_outputs() -> TestResult {
         ("round-spacer", [40.5, 3.5]),
         ("finned-heatsink", [36.0, 15.0]),
     ] {
-        let reply = place(&mut session, json!({"builtin": builtin, "position": at}));
+        let reply = place(
+            &mut session,
+            json!({"source": {"builtin": builtin}, "placement": {"position": at}}),
+        );
         assert_eq!(reply["ok"], true, "{builtin}: {reply}");
     }
     let project = session.engine().project().clone();

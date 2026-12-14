@@ -317,15 +317,11 @@ mod tests {
 
     #[test]
     fn an_operation_s_example_is_an_apply_call() {
-        let why = check(
-            "layout.set_board_size",
-            &json!({"widht": 30.0}),
-            Sent::Apply,
-        )
-        .err()
-        .unwrap_or_default();
+        let why = check("board.set_rectangle", &json!({"widht": 30.0}), Sent::Apply)
+            .err()
+            .unwrap_or_default();
         assert!(why.contains("apply {"), "{why}");
-        assert!(why.contains(r#""op":"layout.set_board_size""#), "{why}");
+        assert!(why.contains(r#""op":"board.set_rectangle""#), "{why}");
     }
 
     #[test]

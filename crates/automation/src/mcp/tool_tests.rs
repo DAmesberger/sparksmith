@@ -107,7 +107,7 @@ fn revision(reply: &Value) -> Fallible<u64> {
 }
 
 fn board_size(size: [f64; 2]) -> Value {
-    json!({"op": "layout.set_board_size", "params": {"size": size}})
+    json!({"op": "board.set_rectangle", "params": {"size": size}})
 }
 
 /// The list is the six verbs in order, each with the annotations of its
@@ -194,18 +194,18 @@ fn a_misspelt_op_is_refused_with_the_nearest_names() -> Fallible<()> {
                 APPLY,
                 json!({"expected_revision": start, "operations": [
                     board_size([40.0, 30.0]),
-                    {"op": "layout.set_bord_size", "params": {"size": [50.0, 30.0]}}]}),
+                    {"op": "board.set_rectngle", "params": {"size": [50.0, 30.0]}}]}),
             )
             .await?;
         assert!(failed, "{refused}");
         assert_eq!(refused["code"], "catalog.unknown", "{refused}");
-        assert_eq!(refused["closest"][0], "layout.set_board_size", "{refused}");
+        assert_eq!(refused["closest"][0], "board.set_rectangle", "{refused}");
         let closest = refused["closest"].as_array().ok_or("closest names")?;
         assert!((1..=3).contains(&closest.len()), "{refused}");
         assert!(
             refused["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("did you mean layout.set_board_size")),
+                .is_some_and(|m| m.contains("did you mean board.set_rectangle")),
             "{refused}"
         );
         let after = c.ok(QUERY, at.clone()).await?;
@@ -220,10 +220,10 @@ fn a_misspelt_op_is_refused_with_the_nearest_names() -> Fallible<()> {
             .call(
                 APPLY,
                 json!({"expected_revision": start,
-                "operations": [{"op": "set_board_size", "params": {"size": [50.0, 30.0]}}]}),
+                "operations": [{"op": "set_rectangle", "params": {"size": [50.0, 30.0]}}]}),
             )
             .await?;
-        assert_eq!(refused["closest"][0], "layout.set_board_size", "{refused}");
+        assert_eq!(refused["closest"][0], "board.set_rectangle", "{refused}");
 
         // Nothing near: no guesses.
         let (refused, failed) = c
@@ -243,7 +243,10 @@ fn a_misspelt_op_is_refused_with_the_nearest_names() -> Fallible<()> {
             .await?;
         assert_eq!(revision(&applied)?, start + 1);
         let now = c.ok(QUERY, at).await?;
-        assert_eq!(now["value"], json!([50.0, 30.0]));
+        assert_eq!(
+            now["value"],
+            json!({"x_nm": 50_000_000, "y_nm": 30_000_000})
+        );
         c.close().await
     })?
 }
@@ -551,7 +554,7 @@ fn query_apply_and_act_run_through_the_gate() -> Fallible<()> {
             .await?;
         assert_eq!(
             board["value"],
-            json!([40.0, 30.0]),
+            json!({"x_nm": 40_000_000, "y_nm": 30_000_000}),
             "one undo took the whole batch"
         );
         let now = now + 2;
@@ -579,7 +582,7 @@ fn query_apply_and_act_run_through_the_gate() -> Fallible<()> {
             .await?;
         assert_eq!(
             (revision(&same)?, same["value"].clone()),
-            (now, json!([40.0, 30.0]))
+            (now, json!({"x_nm": 40_000_000, "y_nm": 30_000_000}))
         );
 
         // A dry run answers the change and keeps nothing.
@@ -601,7 +604,7 @@ fn query_apply_and_act_run_through_the_gate() -> Fallible<()> {
             .await?;
         assert_eq!(
             (revision(&same)?, same["value"].clone()),
-            (now, json!([40.0, 30.0]))
+            (now, json!({"x_nm": 40_000_000, "y_nm": 30_000_000}))
         );
 
         // Commands go alone; names reach only their own verb.
@@ -760,7 +763,10 @@ fn projects_are_kept_apart_by_handle() -> Fallible<()> {
             "params": {"at": "/project/board_size"}}),
             )
             .await?;
-        assert_eq!(board["value"], json!([25.0, 15.0]));
+        assert_eq!(
+            board["value"],
+            json!({"x_nm": 25_000_000, "y_nm": 15_000_000})
+        );
 
         // The gate still holds the folders: a failed open opens nothing.
         assert_eq!(
@@ -826,18 +832,21 @@ fn interleaved_reads_cannot_redirect_an_edit_or_save() -> Fallible<()> {
         for original in [&a, &b] {
             let after = c.ok(QUERY, inspect(&original["project"])).await?;
             assert_eq!(revision(&after)?, revision(original)?);
-            assert_eq!(after["value"], json!([49.0, 27.0]));
+            assert_eq!(
+                after["value"],
+                json!({"x_nm": 49_000_000, "y_nm": 27_000_000})
+            );
         }
         edit["project"] = a["project"].clone();
         c.ok(APPLY, edit.clone()).await?;
         assert_eq!(c.refused(APPLY, edit).await?, "stale_revision");
         assert_eq!(
             c.ok(QUERY, inspect(&a["project"])).await?["value"],
-            json!([47.0, 23.0])
+            json!({"x_nm": 47_000_000, "y_nm": 23_000_000})
         );
         assert_eq!(
             c.ok(QUERY, inspect(&b["project"])).await?["value"],
-            json!([49.0, 27.0])
+            json!({"x_nm": 49_000_000, "y_nm": 27_000_000})
         );
         c.close().await
     })?

@@ -1486,48 +1486,48 @@ mod build_board_tests {
         for expected_need in [
             Need {
                 module: "project".into(),
-                major: 17,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "schematic".into(),
-                major: 7,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "rules".into(),
-                major: 8,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "plan".into(),
-                major: 6,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "layout".into(),
-                major: 9,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "checks".into(),
-                major: 7,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "fab".into(),
-                major: 8,
+                major: 1,
                 minor: 0,
             },
             Need {
                 module: "assist".into(),
-                major: 2,
-                minor: 6,
+                major: 1,
+                minor: 0,
             },
             Need {
                 module: "view".into(),
-                major: 3,
-                minor: 2,
+                major: 1,
+                minor: 0,
             },
         ] {
             assert!(

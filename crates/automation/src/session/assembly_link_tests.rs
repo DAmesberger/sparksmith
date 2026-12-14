@@ -140,7 +140,7 @@ pub(super) fn edge(session: &Session, name: &str) -> TestResult<([f64; 2], [f64;
         .iter()
         .find(|e| e.name.0 == name)
         .ok_or(name.to_owned())?;
-    Ok((e.a, e.b))
+    Ok((e.a.to_mm_f64(), e.b.to_mm_f64()))
 }
 
 /// The board sketch's `height` dimension and an end of its `top` edge, by
@@ -184,7 +184,7 @@ pub(super) fn position(session: &Session, designator: &str) -> TestResult<[f64; 
         .project()
         .placement_of(id)
         .ok_or("placed")?
-        .position)
+        .position_mm())
 }
 
 /// Acceptance 6, as slice P1 decided it: deleting J1, the publish
@@ -541,7 +541,7 @@ fn b4_the_board_follows_the_linked_design_wall() -> TestResult {
     // A stale hash is refused, changing nothing.
     let stale = session.dispatch(json!({"command": "assembly.update", "params": with(
         files(&assembly_link, &design), json!({
-        "expect_hash": before.assembly_link.as_ref().ok_or("linked")?.file_sha256.to_string(),
+        "expect_hash": before.assembly_links.first().ok_or("linked")?.file_sha256.to_string(),
         "expected_revision": revision}))}));
     assert_eq!(stale["ok"], false, "{stale}");
     assert_eq!(session.engine().revision(), revision);
@@ -806,7 +806,7 @@ fn an_unfit_linked_publication_is_refused_unless_written_anyway() -> TestResult 
             .iter_mut()
             .next()
             .ok_or("the example has a track")?;
-        track.width += 0.1;
+        track.width_nm = sparksmith_core::units::Nm::new(track.width_nm.get() + 100_000)?;
         let plan = sparksmith_solidcraft::project::plan::of(&planned)?;
         sparksmith_solidcraft::project::plan::check(&plan, &model, &mut || Ok(()))?
     };
@@ -1042,8 +1042,8 @@ fn live_auto_reload_detects_disk_update_and_refreshes_clearance_hull() -> TestRe
     let initial_clearance = session
         .engine()
         .project()
-        .assembly_link
-        .as_deref()
+        .assembly_links
+        .first()
         .and_then(|l| l.clearance.as_ref())
         .ok_or("initial clearance envelope")?
         .grid
@@ -1098,8 +1098,8 @@ fn live_auto_reload_detects_disk_update_and_refreshes_clearance_hull() -> TestRe
     let updated_clearance = session
         .engine()
         .project()
-        .assembly_link
-        .as_deref()
+        .assembly_links
+        .first()
         .and_then(|l| l.clearance.as_ref())
         .ok_or("updated clearance envelope")?
         .grid
@@ -1314,6 +1314,13 @@ fn direct_part_to_followed_face_backpropagates_board_and_connector_atomically() 
         &mut session,
         Operation::Dimension(DimensionCommand::Delete { id: old_x_dim }),
     )?;
+    let link_id = session
+        .engine()
+        .project()
+        .assembly_links
+        .first()
+        .ok_or("linked")?
+        .id;
     apply(
         &mut session,
         Operation::Dimension(DimensionCommand::Add {
@@ -1324,7 +1331,10 @@ fn direct_part_to_followed_face_backpropagates_board_and_connector_atomically() 
                         placement: j1,
                         name: Some(DatumName("opening".into())),
                     }),
-                    BoardRef::FollowedFace(FollowedFaceId(guide_ref_id)),
+                    BoardRef::FollowedFace {
+                        link: link_id,
+                        id: FollowedFaceId(guide_ref_id),
+                    },
                 ],
                 value: Some(DimValue::Fixed(1.0)),
                 reference: false,
@@ -1419,9 +1429,11 @@ fn direct_part_to_followed_face_backpropagates_board_and_connector_atomically() 
     let before_unlink = session.engine().project().clone();
     apply(
         &mut session,
-        Operation::Assembly(sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink),
+        Operation::Assembly(
+            sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink { link: link_id },
+        ),
     )?;
-    assert!(session.engine().project().assembly_link.is_none());
+    assert!(session.engine().project().assembly_links.is_empty());
     assert_eq!(position(&session, "J1")?, j1_after);
     assert!(preflight(&mut session, "board.reference_lost")?.is_empty());
     assert!(preflight(&mut session, "assembly.reference_lost")?.is_empty());
@@ -1546,6 +1558,13 @@ fn direct_part_to_followed_face_cut_from_own_datum_triggers_assembly_cycle() -> 
         &mut session,
         Operation::Dimension(DimensionCommand::Delete { id: old_x_dim }),
     )?;
+    let link_id = session
+        .engine()
+        .project()
+        .assembly_links
+        .first()
+        .ok_or("linked")?
+        .id;
     apply(
         &mut session,
         Operation::Dimension(DimensionCommand::Add {
@@ -1556,7 +1575,10 @@ fn direct_part_to_followed_face_cut_from_own_datum_triggers_assembly_cycle() -> 
                         placement: j1,
                         name: Some(DatumName("opening".into())),
                     }),
-                    BoardRef::FollowedFace(FollowedFaceId(cutout_ref_id)),
+                    BoardRef::FollowedFace {
+                        link: link_id,
+                        id: FollowedFaceId(cutout_ref_id),
+                    },
                 ],
                 value: Some(DimValue::Fixed(dist_mm)),
                 reference: false,
@@ -1600,6 +1622,7 @@ fn direct_part_to_followed_face_cut_from_own_datum_triggers_assembly_cycle() -> 
     apply(
         &mut session,
         Operation::Assembly(AssemblyCommand::RemoveReference {
+            link: link_id,
             id: FollowedFaceId(cutout_ref_id),
         }),
     )?;
@@ -1663,6 +1686,13 @@ fn direct_part_to_followed_cylinder_axis_and_frame_fallback() -> TestResult {
     // `name: None` (fallback to placement anchor) and `name: Some("frame")`
     // as reference dimensions against the followed cylinder axis point.
     let sw2 = instance(&session, "SW2")?;
+    let link_id = session
+        .engine()
+        .project()
+        .assembly_links
+        .first()
+        .ok_or("linked")?
+        .id;
     for name in [None, Some(DatumName("frame".into()))] {
         apply(
             &mut session,
@@ -1674,7 +1704,10 @@ fn direct_part_to_followed_cylinder_axis_and_frame_fallback() -> TestResult {
                             placement: sw2,
                             name,
                         }),
-                        BoardRef::FollowedFace(FollowedFaceId(boss_ref_id)),
+                        BoardRef::FollowedFace {
+                            link: link_id,
+                            id: FollowedFaceId(boss_ref_id),
+                        },
                     ],
                     value: None,
                     reference: true,

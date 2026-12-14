@@ -208,21 +208,22 @@ fn a_small_board_is_built_routed_and_checked_through_the_verbs() -> Fallible {
         t.apply("schematic.connect", json!({"from": from, "to": to}))?;
     }
     // The board: 30 × 20 mm, origin at its lower-left corner.
-    t.apply("layout.set_board_size", json!({"size": [30.0, 20.0]}))?;
+    t.apply("board.set_rectangle", json!({"size": [30.0, 20.0]}))?;
     // Update PCB: an operation without parameters, sent with `{}`.
     t.apply("layout.sync", json!({}))?;
     // Sync placed every part; layout.place would now refuse ("component is
-    // already placed"), so layout.move puts them close together.
-    for (instance, at, rotation) in [
+    // already placed"), so layout.move_parts puts them close together.
+    let moves: Vec<Value> = [
         (j1, [5.0, 10.0], 90.0),
         (r1, [15.0, 6.0], 0.0),
         (d1, [24.0, 10.0], 270.0),
-    ] {
-        t.apply(
-            "layout.move",
-            json!({"instance": instance, "position": at, "rotation_deg": rotation, "layer": "Top"}),
-        )?;
-    }
+    ]
+    .into_iter()
+    .map(|(instance, at, rotation)| {
+        json!({"instance": instance, "position": at, "rotation_deg": rotation, "layer": "top"})
+    })
+    .collect();
+    t.apply("layout.move_parts", json!({"moves": moves}))?;
     // Pad centres on the board: placement position and rotation applied to
     // the footprint's pads (header pitch 2.54 mm, 0603 resistor ±0.725 mm,
     // 0603 LED ±0.825 mm). No query lists them; checked here against the
@@ -282,14 +283,14 @@ fn a_small_board_is_built_routed_and_checked_through_the_verbs() -> Fallible {
             t.apply(
                 "layout.route",
                 json!({"request": {"net": net, "start": leg[0], "end": leg[1],
-                    "width": 0.25, "layer": "Top"}}),
+                    "width": 0.25, "layer": "top"}}),
             )?;
         }
     }
     // A GND fill over the whole bottom; the header's plated pad joins it.
     t.apply(
         "fill.add",
-        json!({"fill": {"layer": "Bottom", "net": gnd, "region": "board", "name": "GND"}}),
+        json!({"fill": {"layer": "bottom", "net": gnd, "region": "board", "name": "GND"}}),
     )?;
     t.apply("fill.refill", json!({"target": {"fills": "all"}}))?;
     // The check: no errors, one warning (no fiducials) and nothing

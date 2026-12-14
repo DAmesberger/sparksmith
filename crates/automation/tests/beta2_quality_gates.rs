@@ -77,14 +77,14 @@ fn load_esp32_engine() -> Fallible<Engine> {
 
 fn strip_all_copper(session: &mut Session) -> Fallible<UnrouteReply> {
     let rev = session.engine().revision();
-    let val = session.execute(Request::Unroute(UnrouteParams {
-        request: UnrouteRequest {
+    let val = session.execute(Request::Unroute(UnrouteParams::from_request(
+        UnrouteRequest {
             all: true,
             ..Default::default()
         },
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+        rev,
+        false,
+    )))?;
     Ok(serde_json::from_value(val)?)
 }
 
@@ -458,7 +458,7 @@ fn signal_net_mst_and_routed_lengths(project: &Project) -> (f64, f64) {
         .tracks
         .iter()
         .filter(|t| active_nets.contains(&t.net))
-        .map(|t| distance(t.start, t.end))
+        .map(|t| distance(t.start_mm(), t.end_mm()))
         .sum();
     (mst_total, routed_total)
 }
@@ -655,8 +655,8 @@ fn add_quad_part(
             at,
             Placement {
                 instance: inst_id,
-                position: pos,
-                rotation_deg,
+                position: pnm(pos[0], pos[1]),
+                rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
                 layer: Layer::Top,
                 locked,
                 fill_override: Default::default(),
@@ -687,8 +687,8 @@ fn add_two_pin_part(
             at,
             Placement {
                 instance: inst_id,
-                position: pos,
-                rotation_deg,
+                position: pnm(pos[0], pos[1]),
+                rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -831,13 +831,13 @@ fn gate_1a_esp32_placement_block_arrange_and_pose_legality() -> Fallible {
                 instance: sw1,
                 side: Layer::Top,
                 position: pnm(mid_spine[0], mid_spine[1]),
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             },
             RoughPosition {
                 instance: sw2,
                 side: Layer::Top,
                 position: pnm(mid_spine[0] + 1.0, mid_spine[1]),
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             },
         ],
     )?;
@@ -892,7 +892,7 @@ fn gate_1a_esp32_placement_block_arrange_and_pose_legality() -> Fallible {
         let pl = proj
             .placement_of(non_member)
             .ok_or("missing placed switch")?;
-        let d = point_to_polyline_dist(pl.position, &spine_mm);
+        let d = point_to_polyline_dist(pl.position_mm(), &spine_mm);
         assert!(
             d >= 2.0,
             "non-member part {} encroached on USB_D fast lane corridor (dist={d:.2}mm, pos={:?})",
@@ -979,19 +979,19 @@ fn gate_1b_d1_inline_usb_spine_zero_twist_and_fewer_crossings() -> Fallible {
                 instance: sw1,
                 side: Layer::Top,
                 position: pnm(20.0, 26.0),
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             },
             RoughPosition {
                 instance: sw2,
                 side: Layer::Top,
                 position: pnm(32.0, 26.0),
-                rotation: Angle::ZERO,
+                rotation_mdeg: Angle::ZERO,
             },
             RoughPosition {
                 instance: d1,
                 side: Layer::Top,
                 position: pnm(26.0, 35.0),
-                rotation: Angle::new(180_000)?,
+                rotation_mdeg: Angle::new(180_000)?,
             },
         ],
     )?;
@@ -1015,11 +1015,14 @@ fn gate_1b_d1_inline_usb_spine_zero_twist_and_fewer_crossings() -> Fallible {
     let d1_before = proj.placement_of(d1).ok_or("missing D1 placement")?.clone();
     layout::apply(
         &mut proj,
-        LayoutCommand::Move {
-            instance: d1,
-            position: d1_before.position,
-            rotation_deg: 180.0,
-            layer: Layer::Top,
+        LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: d1,
+                position: d1_before.position_mm(),
+                rotation_deg: 180.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         },
     )?;
 
@@ -1045,7 +1048,7 @@ fn gate_1b_d1_inline_usb_spine_zero_twist_and_fewer_crossings() -> Fallible {
     // Non-members SW1 & SW2 completely clear of the y=26 ± 2 mm surface corridor.
     for non_member in [sw1, sw2] {
         let pl = proj.placement_of(non_member).ok_or("missing non-member")?;
-        let d = point_to_polyline_dist(pl.position, &spine);
+        let d = point_to_polyline_dist(pl.position_mm(), &spine);
         assert!(
             d >= 2.5,
             "non-member {non_member} encroached on USB_D corridor (dist={d:.2}mm, pos={:?})",
@@ -1057,12 +1060,11 @@ fn gate_1b_d1_inline_usb_spine_zero_twist_and_fewer_crossings() -> Fallible {
     let d1_after = proj
         .placement_of(d1)
         .ok_or("missing D1 after pose_solver")?;
+    let d1_pos = d1_after.position_mm();
     assert!(
-        (d1_after.position[1] - 26.0).abs() <= 1.5
-            && d1_after.position[0] > 10.0
-            && d1_after.position[0] < 42.0,
+        (d1_pos[1] - 26.0).abs() <= 1.5 && d1_pos[0] > 10.0 && d1_pos[0] < 42.0,
         "expected D1 inline between J1 and U1 along y=26 USB spine, got {:?}",
-        d1_after.position
+        d1_pos
     );
     assert!(
         opt.report.initial_diff_twists > 0,
@@ -1075,9 +1077,9 @@ fn gate_1b_d1_inline_usb_spine_zero_twist_and_fewer_crossings() -> Fallible {
         opt.report
     );
     assert!(
-        d1_after.rotation_deg.rem_euclid(360.0).abs() < 1e-3,
+        d1_after.rotation_deg().rem_euclid(360.0).abs() < 1e-3,
         "expected D1 untwisted at 0°, got {}°",
-        d1_after.rotation_deg
+        d1_after.rotation_deg()
     );
 
     // Lower airwire & body crossings than naive unrotated/twisted placement!
@@ -1119,11 +1121,11 @@ fn gate_2a_sparkroute_2_0_esp32_routing_quality_corridor_thermal_pad_and_detour(
     assert!(session.engine().project().vias.is_empty());
 
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
 
     // 1. 0 unrouted nets & 0 new DRC errors.
@@ -1181,7 +1183,8 @@ fn gate_2a_sparkroute_2_0_esp32_routing_quality_corridor_thermal_pad_and_detour(
         .project()
         .rules
         .signal(usb_class)
-        .pair_max_skew;
+        .pair_max_skew_nm
+        .map(|v| v.to_mm_f64());
     eprintln!(
         "Gate 2a USB_D raw post-autoroute: pos={raw_lp:.4}mm neg={raw_ln:.4}mm skew={raw_skew_mm:.4}mm (class pair_max_skew={class_max_skew:?})"
     );
@@ -1283,11 +1286,11 @@ fn gate_2a_sparkroute_2_0_esp32_routing_quality_corridor_thermal_pad_and_detour(
             t.layer == CopperLayer::Top
                 && t.net != dp.positive
                 && t.net != dp.negative
-                && segment_to_polyline_dist(t.start, t.end, &spine_mm)
+                && segment_to_polyline_dist(t.start_mm(), t.end_mm(), &spine_mm)
                     <= corridor_width_mm * 0.5 - 0.1
                 && !non_member_pads
                     .iter()
-                    .any(|&pp| distance(t.start, pp) <= 1.5 || distance(t.end, pp) <= 1.5)
+                    .any(|&pp| distance(t.start_mm(), pp) <= 1.5 || distance(t.end_mm(), pp) <= 1.5)
         })
         .collect();
     assert!(
@@ -1305,7 +1308,7 @@ fn gate_2a_sparkroute_2_0_esp32_routing_quality_corridor_thermal_pad_and_detour(
         .filter(|t| {
             t.layer == CopperLayer::Top
                 && t.net != gnd_id
-                && segment_intersects_polygon(t.start, t.end, &thermal_hull)
+                && segment_intersects_polygon(t.start_mm(), t.end_mm(), &thermal_hull)
         })
         .collect();
     assert!(

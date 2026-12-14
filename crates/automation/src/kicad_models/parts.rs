@@ -80,10 +80,6 @@ fn point(p: PointNm) -> [i64; 2] {
     [p.x_nm.get(), p.y_nm.get()]
 }
 
-fn mm_point(p: [f64; 2]) -> Result<[i64; 2], String> {
-    Ok([nm(p[0])?, nm(p[1])?])
-}
-
 /// A paste window as the ABI carries it.
 fn window(shape: &ShapeNm) -> Result<v1::Window, String> {
     Ok(match shape {
@@ -135,25 +131,34 @@ fn abi_pad(pad: &Pad, key: String, terminal: String) -> Result<v1::Pad, String> 
         PadShape::RoundRect { .. } => {
             return Err(format!("pad {} rounds only some corners", pad.number));
         }
-        PadShape::Custom { outline } => v1::PadShape::Outline {
-            start: mm_point(outline.start)?,
-            segments: outline
+        PadShape::Custom { outline } => {
+            let mut prev = outline.start;
+            let segments = outline
                 .segments
                 .iter()
                 .map(|segment| {
-                    Ok(match segment {
+                    let out = match segment {
                         Segment::Line { to } => v1::OutlineSegment {
-                            to: mm_point(*to)?,
+                            to: point(*to),
                             bulge_ppb: None,
                         },
-                        Segment::Arc { to, bulge } => v1::OutlineSegment {
-                            to: mm_point(*to)?,
-                            bulge_ppb: Some((bulge * 1e9).round() as i64),
-                        },
-                    })
+                        Segment::Arc(arc) => {
+                            let bulge = arc.to_bulge(prev);
+                            v1::OutlineSegment {
+                                to: point(arc.end),
+                                bulge_ppb: Some((bulge * 1e9).round() as i64),
+                            }
+                        }
+                    };
+                    prev = segment.to();
+                    Ok(out)
                 })
-                .collect::<Result<_, String>>()?,
-        },
+                .collect::<Result<_, String>>()?;
+            v1::PadShape::Outline {
+                start: point(outline.start),
+                segments,
+            }
+        }
     };
     let hole = pad.hole.map(|hole| v1::Hole {
         shape: match hole.shape {
@@ -195,7 +200,10 @@ fn abi_pad(pad: &Pad, key: String, terminal: String) -> Result<v1::Pad, String> 
             Some(sparksmith_core::library::FiducialRole::Local) => v1::PadKind::LocalFiducial,
             None => v1::PadKind::Fiducial,
         }),
-        PadKind::Smd | PadKind::PlatedThrough | PadKind::NonPlatedHole => None,
+        PadKind::Smd
+        | PadKind::PlatedThrough
+        | PadKind::NonPlatedHole
+        | PadKind::ExposedThermal => None,
     };
     Ok(v1::Pad {
         key,

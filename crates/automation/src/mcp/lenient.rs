@@ -309,8 +309,8 @@ mod tests {
         let mut params = json!({"edits": "[{\"id\": 5, \"meta\": {}, \"definition\": {}}]"});
         assert_eq!(read_params("library.edit", &mut params), Ok(()));
         assert!(params["edits"].is_array(), "{params}");
-        let mut params = json!({"pins": "[{\"row\": \"1\"}]"});
+        let mut params = json!({"pins": {"upsert": "[{\"row\": \"1\"}]"}});
         assert_eq!(read_params("assist.pinout_edit", &mut params), Ok(()));
-        assert!(params["pins"].is_array(), "{params}");
+        assert!(params["pins"]["upsert"].is_array(), "{params}");
     }
 }

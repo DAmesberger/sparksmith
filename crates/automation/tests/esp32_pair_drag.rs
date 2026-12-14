@@ -44,7 +44,10 @@ fn net_tracks(engine: &Engine, name: &str) -> Fallible<Vec<Track>> {
 
 /// A net's long coupled run below U3: its longest track, a +y run.
 fn long_run(engine: &Engine, name: &str) -> Fallible<Track> {
-    let length = |t: &Track| (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]);
+    let length = |t: &Track| {
+        let (a, b) = (t.start_mm(), t.end_mm());
+        (b[0] - a[0]).hypot(b[1] - a[1])
+    };
     let run = net_tracks(engine, name)?
         .into_iter()
         .max_by(|a, b| length(a).total_cmp(&length(b)))
@@ -68,7 +71,8 @@ fn short_run(engine: &Engine, name: &str) -> Fallible<Track> {
 
 /// `run`, checked to be a run along +y (the drags below move it in x).
 fn plus_y(name: &str, run: Track) -> Fallible<Track> {
-    if (run.start[0] - run.end[0]).abs() > 1e-9 || run.end[1] <= run.start[1] {
+    let (start, end) = (run.start_mm(), run.end_mm());
+    if (start[0] - end[0]).abs() > 1e-9 || end[1] <= start[1] {
         return Err(format!("{name}'s run is not along +y: {run:?}").into());
     }
     Ok(run)
@@ -163,11 +167,11 @@ fn dragging_one_usb_half_moves_both() -> Fallible {
     assert_eq!(engine.revision(), revision + 1, "one transaction");
     let (dn_now, dp_now) = (track(&engine, dn.id)?, track(&engine, dp.id)?);
     assert!(
-        (dn_now.start[0] - (dn.start[0] - 1.0)).abs() < 1e-6,
+        (dn_now.start_mm()[0] - (dn.start_mm()[0] - 1.0)).abs() < 1e-6,
         "{dn_now:?}"
     );
     assert!(
-        (dp_now.start[0] - (dp.start[0] - 1.0)).abs() < 1e-6,
+        (dp_now.start_mm()[0] - (dp.start_mm()[0] - 1.0)).abs() < 1e-6,
         "{dp_now:?}"
     );
     assert_eq!(issues(&mut engine)?, Vec::<String>::new());
@@ -205,8 +209,11 @@ fn a_locked_partner_refuses_a_drag_that_breaks_the_pair() -> Fallible {
     let (dn, dp) = long_runs(&engine)?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: dp.id,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![dp.id],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -233,8 +240,11 @@ fn a_locked_partner_lets_a_half_move_alone_within_the_pair_limits() -> Fallible 
     let (dn, dp) = short_runs(&engine)?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: dp.id,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: sparksmith_core::layout::several::Objects {
+                tracks: vec![dp.id],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -244,7 +254,7 @@ fn a_locked_partner_lets_a_half_move_alone_within_the_pair_limits() -> Fallible 
     engine.apply(engine.revision(), track_drag(dn.id, 0.3))?;
     let dn_now = track(&engine, dn.id)?;
     assert!(
-        (dn_now.end[0] - (dn.end[0] - 0.3)).abs() < 1e-6,
+        (dn_now.end_mm()[0] - (dn.end_mm()[0] - 0.3)).abs() < 1e-6,
         "{dn_now:?}"
     );
     assert_eq!(track(&engine, dp.id)?, dp, "the locked half stays");
@@ -287,7 +297,7 @@ fn layout_track_drag_over_the_session_moves_both_halves() -> Fallible {
     }))?;
     let moved = track(session.engine(), dp.id)?;
     assert!(
-        (moved.start[0] - (dp.start[0] - 1.0)).abs() < 1e-6,
+        (moved.start_mm()[0] - (dp.start_mm()[0] - 1.0)).abs() < 1e-6,
         "{moved:?}"
     );
     assert!(session.engine().project().tracks == direct.project().tracks);
@@ -327,7 +337,7 @@ fn a_half_dragged_alone_leaves_its_partner() -> Fallible {
     let mut engine = Engine::from_file(session.engine().to_file())?;
     let dn_now = track(&engine, dn.id)?;
     assert!(
-        (dn_now.start[0] - (dn.start[0] - 1.0)).abs() < 1e-6,
+        (dn_now.start_mm()[0] - (dn.start_mm()[0] - 1.0)).abs() < 1e-6,
         "{dn_now:?}"
     );
     assert_eq!(track(&engine, dp.id)?, dp, "the partner stays");

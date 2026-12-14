@@ -211,12 +211,12 @@ fn placed(session: &mut Session) -> TestResult {
             "position": [60.0, 0.0],
             "physical": {"binding": binding["id"], "footprint": footprint["id"]}}}}),
     )?;
-    let size = session.engine().project().board_size;
+    let size = session.engine().project().board_size_mm();
     apply(
         session,
         json!({"editor": "Layout", "operation": {"command": "layout.place", "params": {
             "instance": placed["instance"], "position": [size[0] / 2.0, size[1] / 2.0],
-            "rotation_deg": 0.0, "layer": "Top"}}}),
+            "rotation_deg": 0.0, "layer": "top"}}}),
     )?;
     Ok(())
 }

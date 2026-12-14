@@ -292,9 +292,9 @@ fn every_wave_b_preset_makes_a_part_passes_check_bodies() -> TestResult {
         "params": {
             "expected_revision": rev,
             "operation": {
-                "editor": "Layout",
+                "editor": "Board",
                 "operation": {
-                    "command": "layout.set_board_size",
+                    "command": "board.set_rectangle",
                     "params": {
                         "size": [140.0, 95.0]
                     }
@@ -404,7 +404,7 @@ fn every_wave_b_preset_makes_a_part_passes_check_bodies() -> TestResult {
                             "instance": inst,
                             "position": pos,
                             "rotation_deg": 0.0,
-                            "layer": "Top"
+                            "layer": "top"
                         }
                     }
                 }

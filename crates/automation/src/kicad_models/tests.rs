@@ -1105,7 +1105,7 @@ fn an_outline_with_a_stray_segment_is_imported() -> Fallible {
     };
     assert!(sketch.fault.is_some(), "the stray is reported");
     assert!(sketch.current);
-    assert_eq!(project.board_size, [120.0, 40.0]);
+    assert_eq!(project.board_size_mm(), [120.0, 40.0]);
     assert_eq!(project.board().outer.segments.len(), 4);
     assert!(sketch.parameters.is_empty() && sketch.solved.values.is_empty());
     assert_eq!(imported.report.count(Case::OutlineNotClosed), 1);
@@ -1155,7 +1155,7 @@ fn all_came_in(imported: &crate::kicad_import::KicadImport) -> Fallible {
     let project = imported.engine.project();
     assert_eq!(project.placements.len(), 2);
     assert!(sparksmith_core::layout::outside_board(project).is_empty());
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     for pad in sparksmith_core::layout::placed_pads(project) {
         let [x, y] = pad.center();
         assert!(x > 0.0 && y > 0.0 && x < w && y < h, "{x}, {y}");
@@ -1209,7 +1209,7 @@ fn a_board_without_an_outline_keeps_its_copper_and_is_no_board_yet() -> Fallible
     }
     no_production(&mut imported.engine, "board.shape_invalid")?;
     // A person's own rectangle is an outline.
-    let size = imported.engine.project().board_size;
+    let size = imported.engine.project().board_size_mm();
     let engine = &mut imported.engine;
     engine.apply_hosted(
         engine.revision(),

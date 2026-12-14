@@ -632,8 +632,8 @@ impl Session {
                     .iter_mut()
                     .find(|p| p.instance == entry.instance)
                 {
-                    existing.position = entry.position;
-                    existing.rotation_deg = entry.rotation_deg;
+                    existing.position = pos_nm;
+                    existing.rotation_mdeg = rot_angle;
                     existing.layer = entry.side;
                 } else {
                     let at = trial
@@ -643,8 +643,8 @@ impl Session {
                         at,
                         Placement {
                             instance: entry.instance,
-                            position: entry.position,
-                            rotation_deg: entry.rotation_deg,
+                            position: pos_nm,
+                            rotation_mdeg: rot_angle,
                             layer: entry.side,
                             locked: false,
                             fill_override: Default::default(),
@@ -654,11 +654,14 @@ impl Session {
                 }
 
                 let cmd = if relocated {
-                    LayoutCommand::Move {
-                        instance: entry.instance,
-                        position: entry.position,
-                        rotation_deg: entry.rotation_deg,
-                        layer: entry.side,
+                    LayoutCommand::MoveParts {
+                        moves: vec![sparksmith_core::layout::arrange::PartMove {
+                            instance: entry.instance,
+                            position: entry.position,
+                            rotation_deg: entry.rotation_deg,
+                            layer: entry.side,
+                        }],
+                        copper: None,
                     }
                 } else {
                     LayoutCommand::Place {

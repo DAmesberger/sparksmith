@@ -49,7 +49,7 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
         &mut session,
         "plan.area_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "Power",
             "points": [[0.0, 0.0], [30.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
             "uses": ["parts", "pour"],
@@ -62,7 +62,7 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
         &mut session,
         "plan.area_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "Digital",
             "points": [[30.0, 0.0], [60.0, 0.0], [60.0, 40.0], [30.0, 40.0]],
             "uses": ["parts", "routing"],
@@ -75,7 +75,7 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
     // Inspect via plan.get (full) and locate the shared edge.
     let full = session.respond(
         Caller::Operator,
-        json!({"command": "plan.get", "params": {"encoding": "full", "layers": ["Top"]}}),
+        json!({"command": "plan.get", "params": {"encoding": "full", "layers": ["top"]}}),
     );
     assert_eq!(full["ok"], true, "{full}");
     let top = &full["result"]["layers"][0];
@@ -95,7 +95,7 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
         &mut session,
         "plan.edge_reshape",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "edge": shared_edge,
             "bends": [[26.0, 15.0], [34.0, 25.0]]
         }),
@@ -104,7 +104,7 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
         &mut session,
         "plan.edge_lock",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "edges": [shared_edge],
             "locked": true
         }),
@@ -113,12 +113,12 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
         &mut session,
         "plan.corridor_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "USB_HS",
             "net_groups": [{"kind": "net", "net": net_id}],
             "spine": [[10.0, 20.0], [50.0, 20.0]],
             "width": "1.5mm",
-            "reference_layer": "Bottom",
+            "reference_layer": "bottom",
             "crossing": "forbid",
             "fast_lane": true
         }),
@@ -202,9 +202,9 @@ fn plan_get_full_compact_diff_and_container_roundtrip() -> Fallible<()> {
             "params": {
                 "expected_revision": rev_pre_resize,
                 "operation": {
-                    "editor": "Layout",
+                    "editor": "Board",
                     "operation": {
-                        "command": "layout.set_board_size",
+                        "command": "board.set_rectangle",
                         "params": {"size": [80.0, 50.0]}
                     }
                 }
@@ -352,7 +352,7 @@ fn plan_suggest_propose_notes_preview_and_decide_accepted() -> Fallible<()> {
         "Plan",
         "plan.corridor_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "NarrowBus",
             "net_groups": [
                 {"kind": "net", "net": net_a},
@@ -524,7 +524,7 @@ fn plan_rough_place_then_plan_place_dry_run_commit_and_single_undo() -> Fallible
         "Plan",
         "plan.area_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "Passives",
             "points": [[30.0, 5.0], [55.0, 5.0], [55.0, 35.0], [30.0, 35.0]],
             "uses": ["parts"],
@@ -619,7 +619,7 @@ fn autoroute_prefer_floorplan_and_route_report_left_corridor() -> Fallible<()> {
     let rev = session.engine().revision();
     let unrouted = session.dispatch(json!({
         "command": "layout.unroute",
-        "params": {"expected_revision": rev, "all": true}
+        "params": {"expected_revision": rev, "target": {"all": true}}
     }));
     assert_eq!(unrouted["ok"], true, "{unrouted}");
 
@@ -633,7 +633,7 @@ fn autoroute_prefer_floorplan_and_route_report_left_corridor() -> Fallible<()> {
         "Plan",
         "plan.corridor_add",
         json!({
-            "layer": "Top",
+            "layer": "top",
             "name": "NorthRibbon",
             "net_groups": [{"kind": "net", "net": net_2}],
             "spine": [[10.0, 34.0], [20.0, 34.0]],
@@ -647,8 +647,8 @@ fn autoroute_prefer_floorplan_and_route_report_left_corridor() -> Fallible<()> {
         "command": "layout.autoroute",
         "params": {
             "expected_revision": rev,
-            "nets": [net_2],
-            "prefer_floorplan": false
+            "target": {"nets": [net_2]},
+            "behavior": {"prefer_floorplan": false}
         }
     }));
     assert_eq!(routed_no_fp["ok"], true, "{routed_no_fp}");
@@ -681,8 +681,8 @@ fn autoroute_prefer_floorplan_and_route_report_left_corridor() -> Fallible<()> {
         "command": "layout.autoroute",
         "params": {
             "expected_revision": rev,
-            "nets": [net_2],
-            "prefer_floorplan": true
+            "target": {"nets": [net_2]},
+            "behavior": {"prefer_floorplan": true}
         }
     }));
     assert_eq!(routed_with_fp["ok"], true, "{routed_with_fp}");
@@ -795,7 +795,7 @@ fn sample_placements_atomic_commit_preserves_exact_option_poses_and_rejects_over
         let x_mm = row["position"]["x_nm"].as_i64().ok_or("x_nm")? as f64 / 1_000_000.0;
         let y_mm = row["position"]["y_nm"].as_i64().ok_or("y_nm")? as f64 / 1_000_000.0;
         let rot_deg = row["rotation"].as_i64().unwrap_or(0) as f64 / 1_000.0;
-        let side = row["side"].as_str().unwrap_or("Top");
+        let side = row["side"].as_str().unwrap_or("top");
         poses.push(json!({
             "instance": inst,
             "position": [x_mm, y_mm],
@@ -826,15 +826,16 @@ fn sample_placements_atomic_commit_preserves_exact_option_poses_and_rejects_over
             .project()
             .placement_of(inst)
             .ok_or("missing placement")?;
+        let pos = pl.position_mm();
         assert!(
-            (pl.position[0] - exp_x).abs() < 1e-4 && (pl.position[1] - exp_y).abs() < 1e-4,
+            (pos[0] - exp_x).abs() < 1e-4 && (pos[1] - exp_y).abs() < 1e-4,
             "part {inst} position {:?} did not match chosen option [{exp_x}, {exp_y}]",
-            pl.position
+            pos
         );
         assert!(
-            (pl.rotation_deg - exp_rot).abs() < 1e-3,
+            (pl.rotation_deg() - exp_rot).abs() < 1e-3,
             "part {inst} rotation {} did not match chosen option {exp_rot}",
-            pl.rotation_deg
+            pl.rotation_deg()
         );
     }
 
@@ -864,8 +865,8 @@ fn sample_placements_atomic_commit_preserves_exact_option_poses_and_rejects_over
             "params": {
                 "expected_revision": rev3,
                 "poses": [
-                    {"instance": poses[0]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "Top"},
-                    {"instance": poses[1]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "Top"}
+                    {"instance": poses[0]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "top"},
+                    {"instance": poses[1]["instance"], "position": [20.0, 20.0], "rotation_deg": 0.0, "side": "top"}
                 ],
                 "dry_run": false
             }

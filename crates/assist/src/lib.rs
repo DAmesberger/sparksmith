@@ -37,6 +37,7 @@ pub mod documents;
 pub mod e2ee;
 pub mod engine;
 pub mod escalation;
+pub mod fab_order;
 pub mod feedback;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;

@@ -160,12 +160,12 @@ pub struct DocumentPageParams {
     pub page: u32,
 }
 
-/// `assist.pinout_edit`: change a working pinout document, all or nothing.
+/// Working pinout document selection and reset flags for `assist.pinout_edit`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PinoutEditParams {
+pub struct PinoutDocControl {
     /// The working document; may be left out while there is one.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     /// Start another working document and answer with its handle.
     #[serde(default)]
@@ -173,46 +173,73 @@ pub struct PinoutEditParams {
     /// Empty the working document first.
     #[serde(default)]
     pub clear: bool,
-    #[serde(default)]
+}
+
+/// Top-level device, variant, and peripheral metadata patches for `assist.pinout_edit`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutHeaderPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Map<String, Value>>,
     /// Replaces the variants.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variants: Option<Vec<Map<String, Value>>>,
     /// Upserted by label.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peripherals: Vec<Map<String, Value>>,
+}
+
+/// Pin row, function, and default patches for `assist.pinout_edit`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutPinsPatch {
     /// Upserted by row key, at most 40 a call.
-    #[serde(default)]
-    pub pins: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert: Vec<Map<String, Value>>,
     /// Row keys to remove.
-    #[serde(default)]
-    pub remove_pins: Vec<Value>,
-    /// Upserted by label.
-    #[serde(default)]
-    pub rules: Vec<Map<String, Value>>,
-    /// Rule labels to remove.
-    #[serde(default)]
-    pub remove_rules: Vec<Value>,
-    /// Take functions out of rows already in the document, after the pins
-    /// above: what an earlier edit added and a later answer no longer
-    /// names. A row that is not there, a label it does not have, or the
-    /// row's default refuses the whole edit.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<Value>,
+    /// Take functions out of rows already in the document, after `upsert`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_functions: Vec<FunctionRef>,
-    /// Add a function to rows already in the document, after the removals
-    /// above: a pin tied off in one mode takes the tied state as a second
-    /// function. A row that is not there, a label the row has already, or
-    /// a row at its most functions refuses the whole edit.
-    #[serde(default)]
-    pub functions: Vec<FunctionPatch>,
-    /// Set (or, without `default`, clear) the default function of rows
-    /// already in the document, after the pins and functions above. A row
-    /// that is not there, or a default that is not one of that row's
-    /// function labels, refuses the whole edit.
-    #[serde(default)]
+    /// Add a function to rows already in the document, after `remove_functions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_functions: Vec<FunctionPatch>,
+    /// Set (or clear) the default function of rows already in the document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults: Vec<DefaultPatch>,
+}
+
+/// Pin-rule upsert and removal patches for `assist.pinout_edit`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutRulesPatch {
+    /// Upserted by label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert: Vec<Map<String, Value>>,
+    /// Rule labels to remove.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<Value>,
+}
+
+/// `assist.pinout_edit`: change a working pinout document, all or nothing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutEditParams {
+    /// Working document handle and new/clear lifecycle controls.
+    #[serde(default)]
+    pub doc: PinoutDocControl,
+    /// Format, device, variants, and peripherals metadata.
+    #[serde(default)]
+    pub header: PinoutHeaderPatch,
+    /// Pin row upserts/removals, per-row function patches, and defaults.
+    #[serde(default)]
+    pub pins: PinoutPinsPatch,
+    /// Pin rule upserts and removals.
+    #[serde(default)]
+    pub rules: PinoutRulesPatch,
 }
 
 /// One row's default function, by its label.
@@ -513,14 +540,14 @@ impl Session {
                 let locked_off_board: Vec<String> = project
                     .placements
                     .iter()
-                    .filter(|p| p.locked && is_off_board(p.position))
+                    .filter(|p| p.locked && is_off_board(p.position_mm()))
                     .map(|p| designator_of(p.instance))
                     .collect();
                 if !locked_off_board.is_empty() {
                     problems.push(FieldProblem {
                         at: "/project/placements".into(),
                         message: format!(
-                            "{} locked anchor(s) sit outside the board outline ({}): move each anchor onto the board with layout.move before calling layout.placement_lock",
+                            "{} locked anchor(s) sit outside the board outline ({}): move each anchor onto the board with layout.move_parts before calling layout.lock_objects",
                             locked_off_board.len(),
                             format_sample(&locked_off_board)
                         ),
@@ -537,7 +564,7 @@ impl Session {
                     let off_board: Vec<String> = project
                         .placements
                         .iter()
-                        .filter(|p| is_off_board(p.position))
+                        .filter(|p| is_off_board(p.position_mm()))
                         .map(|p| designator_of(p.instance))
                         .collect();
                     if !off_board.is_empty() {
@@ -752,7 +779,7 @@ impl Session {
 
     /// `assist.pinout_edit`: the working document changed all or nothing.
     pub(super) fn pinout_edit(&mut self, params: PinoutEditParams) -> Result<Value> {
-        if params.pins.len() > MAX_EDIT_PINS {
+        if params.pins.upsert.len() > MAX_EDIT_PINS {
             return Err(refused(
                 "assist.pinout_edit",
                 format!(
@@ -760,14 +787,14 @@ impl Session {
                 ),
             ));
         }
-        let handle = self.working_handle(params.handle.as_deref(), params.new, true)?;
+        let handle = self.working_handle(params.doc.handle.as_deref(), params.doc.new, true)?;
         let mut working = self
             .assist
             .working
             .get(&handle)
             .cloned()
             .unwrap_or_default();
-        let mut doc = if params.clear {
+        let mut doc = if params.doc.clear {
             Map::new()
         } else {
             std::mem::take(&mut working.pinout)
@@ -1058,13 +1085,13 @@ fn edit(
     renamed: &mut Vec<String>,
 ) -> std::result::Result<BTreeMap<&'static str, usize>, String> {
     let mut changes = BTreeMap::new();
-    if let Some(format) = params.format {
+    if let Some(format) = params.header.format {
         doc.insert("format".into(), format);
     }
-    if let Some(device) = params.device {
+    if let Some(device) = params.header.device {
         doc.insert("device".into(), Value::Object(device));
     }
-    if let Some(variants) = params.variants {
+    if let Some(variants) = params.header.variants {
         if variants.len() > MAX_PINOUT_VARIANTS {
             return Err(format!("at most {MAX_PINOUT_VARIANTS} variants"));
         }
@@ -1077,12 +1104,12 @@ fn edit(
         doc,
         "peripherals",
         "label",
-        params.peripherals,
+        params.header.peripherals,
         MAX_PINOUT_PERIPHERALS,
     )?;
     changes.insert("peripherals added", a);
     changes.insert("peripherals replaced", r);
-    let mut pins = params.pins;
+    let mut pins = params.pins.upsert;
     for pin in &mut pins {
         printed_numbers(pin)?;
     }
@@ -1090,23 +1117,26 @@ fn edit(
     let (a, r) = upsert(doc, "pins", "row", pins, MAX_PINOUT_PINS)?;
     changes.insert("pins added", a);
     changes.insert("pins replaced", r);
-    let (a, r) = upsert(doc, "rules", "label", params.rules, MAX_PINOUT_RULES)?;
+    let (a, r) = upsert(doc, "rules", "label", params.rules.upsert, MAX_PINOUT_RULES)?;
     changes.insert("rules added", a);
     changes.insert("rules replaced", r);
     changes.insert(
         "pins removed",
-        remove(doc, "pins", "row", &params.remove_pins),
+        remove(doc, "pins", "row", &params.pins.remove),
     );
     changes.insert(
         "rules removed",
-        remove(doc, "rules", "label", &params.remove_rules),
+        remove(doc, "rules", "label", &params.rules.remove),
     );
     changes.insert(
         "functions removed",
-        remove_functions(doc, &params.remove_functions)?,
+        remove_functions(doc, &params.pins.remove_functions)?,
     );
-    changes.insert("functions added", add_functions(doc, params.functions)?);
-    changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
+    changes.insert(
+        "functions added",
+        add_functions(doc, params.pins.add_functions)?,
+    );
+    changes.insert("defaults set", set_defaults(doc, &params.pins.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
 }
@@ -1725,7 +1755,9 @@ mod tests {
             .map(|i| i.designator.clone())
             .unwrap_or_default();
         assert!(!off_board_desig.is_empty());
-        project.placements[0].position = [500.0, -500.0];
+        project.placements[0].position =
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([500.0, -500.0])
+                .unwrap_or_default();
         project.placements[0].locked = true;
         let mut session = Session::new(Engine::from_file(EditorFile {
             version: FILE_VERSION,
@@ -1754,7 +1786,9 @@ mod tests {
         // With all demo parts on the board and tracks cleared:
         // placement_picker passes, autoroute_repair refuses until tracks exist.
         let mut project = demo.project().clone();
-        let center = project.board().bounds().center();
+        let center =
+            sparksmith_core::units::PointNm::from_mm_f64_rounded(project.board().bounds().center())
+                .unwrap_or_default();
         for p in &mut project.placements {
             p.position = center;
         }

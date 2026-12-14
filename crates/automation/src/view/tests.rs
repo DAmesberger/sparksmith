@@ -204,7 +204,7 @@ fn unknown_objects_and_misplaced_fields_change_nothing() -> Fallible {
         ),
         (
             "view.open",
-            json!({"workspace": "component", "definition": missing}),
+            json!({"workspace": "component", "definition": 999_999}),
             "view.not_a_draft",
         ),
     ] {

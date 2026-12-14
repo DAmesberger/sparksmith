@@ -33,7 +33,7 @@ fn add_via(session: &Session, revision: u64) -> Value {
     let net = session.engine().project().nets.first().map_or(0, |n| n.id);
     envelope(
         "layout.add_via",
-        json!({"via": {"net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tented": true}}),
+        json!({"via": {"net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tenting": "both"}}),
         Some(revision),
     )
 }
@@ -286,7 +286,7 @@ fn an_allowed_change_is_checked_again() -> Fallible {
     let mine = json!({"command": "project.apply", "params": {
         "expected_revision": revision,
         "operation": {"editor": "Layout", "operation": {"command": "layout.add_via", "params": {
-            "via": {"net": net, "position": [2.0, 2.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tented": true}
+            "via": {"net": net, "position": [2.0, 2.0], "drill": 0.3, "diameter": 0.6, "span": "through", "tenting": "both"}
         }}},
     }});
     assert_eq!(session.dispatch(mine)["ok"], true);
@@ -632,7 +632,7 @@ fn live_admit_and_run_rebase_stale_agent_edit_over_person_change() -> Fallible {
                     "drill": 0.3,
                     "diameter": 0.6,
                     "span": "through",
-                    "tented": true
+                    "tenting": "both"
                 }
             }
         }
@@ -651,7 +651,7 @@ fn live_admit_and_run_rebase_stale_agent_edit_over_person_change() -> Fallible {
                 "drill": 0.3,
                 "diameter": 0.6,
                 "span": "through",
-                "tented": true
+                "tenting": "both"
             }
         },
         "expected_revision": seen,
@@ -666,5 +666,163 @@ fn live_admit_and_run_rebase_stale_agent_edit_over_person_change() -> Fallible {
         json!({"from": seen, "onto": after_person}),
         "{rebased}"
     );
+    Ok(())
+}
+
+/// Slice B7: `Endpoint` with a `DocumentWatch` answers `control.subscribe`
+/// `{"changes": true}` and streams `publish_live` (`in_progress`) drag frames,
+/// `publish_features_live` diffs, and one-off events over loopback to
+/// `SolidCraftWatch`.
+#[test]
+fn slice_b7_live_subscribe_streams_drag_and_feature_changes() -> Fallible {
+    static WATCH: DocumentWatch = DocumentWatch::new();
+    let endpoint = Endpoint::start_with_watch(TEST_APP, Listen::Exact(0), &WATCH, || {})?;
+    let port = endpoint.port();
+    let token = ClientToken {
+        token: endpoint.token().to_owned(),
+        file: None,
+        app: TEST_APP,
+    };
+
+    let session = Session::new(Engine::demo()?);
+    let doc_id = document_id(&session);
+    let initial_rev = session.engine().revision();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+
+    // Server loop answering `control.subscribe` with the initial snapshot and
+    // seeding the baseline features on the watch right before replying.
+    let seed_doc = doc_id.clone();
+    let server = std::thread::spawn(move || {
+        let shown = crate::view::Fake::idle();
+        while !server_stop.load(Ordering::Acquire) {
+            let Some(request) = endpoint.next() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            if request.method == SUBSCRIBE {
+                endpoint.publish_features_live(
+                    &seed_doc,
+                    initial_rev,
+                    vec![
+                        KeptFeature {
+                            id: 10,
+                            component: 0,
+                            fingerprint: 100,
+                        },
+                        KeptFeature {
+                            id: 20,
+                            component: 1,
+                            fingerprint: 200,
+                        },
+                    ],
+                    false,
+                );
+            }
+            let reply = match admit(
+                &session,
+                &policy(),
+                &shown,
+                &request.method,
+                &request.params,
+            ) {
+                Verdict::Reply(reply) => reply,
+                Verdict::Run(_) | Verdict::Ask(_, _) => json!({"ok": false, "error": "unexpected"}),
+            };
+            let _ = request.reply.send(reply);
+        }
+        endpoint
+    });
+
+    let watch = SolidCraftWatch::connect(port, token, true, move || {
+        wake_counter.fetch_add(1, Ordering::Relaxed);
+    })
+    .map_err(|e| format!("watch connect failed: {e}"))?;
+    assert_eq!(watch.initial().document_id, doc_id);
+    assert_eq!(watch.initial().revision, initial_rev);
+    assert!(!watch.initial().in_progress);
+    assert!(watch.is_connected());
+
+    // 1. Live in-progress drag frame (revision moves + in_progress = true).
+    WATCH.publish_features_live(
+        &doc_id,
+        initial_rev + 1,
+        vec![
+            KeptFeature {
+                id: 10,
+                component: 0,
+                fingerprint: 100,
+            },
+            KeptFeature {
+                id: 20,
+                component: 1,
+                fingerprint: 201,
+            },
+            KeptFeature {
+                id: 30,
+                component: 1,
+                fingerprint: 300,
+            },
+        ],
+        true,
+    );
+    let first = watch
+        .recv_timeout(Duration::from_secs(5))
+        .ok_or("expected in-progress change event")?;
+    let SolidCraftWatchEvent::Changed(ev1) = first else {
+        return Err(format!("expected Changed, got {first:?}").into());
+    };
+    assert_eq!(ev1.document_id, doc_id);
+    assert_eq!(ev1.revision, initial_rev + 1);
+    assert!(ev1.in_progress, "drag start must set in_progress=true");
+    let diff = ev1.changes.ok_or("expected feature diff")?;
+    assert_eq!(diff.since, initial_rev);
+    assert_eq!(
+        diff.features.created,
+        vec![FeatureRef {
+            id: 30,
+            component: 1
+        }]
+    );
+    assert_eq!(
+        diff.features.changed,
+        vec![FeatureRef {
+            id: 20,
+            component: 1
+        }]
+    );
+    assert!(diff.features.deleted.is_empty());
+
+    // 2. End of drag on the SAME revision emits a clean settle frame with
+    //    `in_progress = false`.
+    WATCH.publish_live(&doc_id, initial_rev + 1, false);
+    let second = watch
+        .recv_timeout(Duration::from_secs(5))
+        .ok_or("expected settle event after drag end")?;
+    let SolidCraftWatchEvent::Changed(ev2) = second else {
+        return Err(format!("expected Changed settle event, got {second:?}").into());
+    };
+    assert_eq!(ev2.revision, initial_rev + 1);
+    assert!(!ev2.in_progress, "drag end must clear in_progress");
+
+    // 3. One-off posted custom event arrives in order.
+    WATCH.post("shell.published", json!({"path": "shell.solidcraft"}));
+    let third = watch
+        .recv_timeout(Duration::from_secs(5))
+        .ok_or("expected custom event")?;
+    assert_eq!(
+        third,
+        SolidCraftWatchEvent::Custom {
+            event: "shell.published".into(),
+            params: json!({"path": "shell.solidcraft"}),
+        }
+    );
+    assert!(wake_count.load(Ordering::Relaxed) >= 3);
+
+    watch.disconnect();
+    stop.store(true, Ordering::Release);
+    let _endpoint = server.join().map_err(|_| "server thread panicked")?;
     Ok(())
 }

@@ -145,9 +145,13 @@ fn operation_entries(root: &'static Value, entries: &mut Vec<Entry>) {
                 }
             }
             // A variant that is not itself a command family, such as
-            // `Update`: addressed by its editor's name in lower case.
+            // `Update`: addressed by its editor's name in lower case only if
+            // declared in `Operation::entries()` (undeclared internal variants
+            // like the superseded `update` are omitted from the public surface).
             None => {
-                let decl = declared(Operation::entries(), &editor.to_lowercase());
+                let Some(decl) = declared(Operation::entries(), &editor.to_lowercase()) else {
+                    continue;
+                };
                 entries.push(Entry {
                     reply: OnceLock::new(),
                     request: None,
@@ -157,14 +161,14 @@ fn operation_entries(root: &'static Value, entries: &mut Vec<Entry>) {
                         "operation": {"editor": editor, "operation": "<params>"},
                     })),
                     name: editor.to_lowercase(),
-                    title: decl.map_or("", |d| d.title),
+                    title: decl.title,
                     editor: Some(editor.to_owned()),
                     root,
                     params: content.clone(),
                     schema: content.clone(),
-                    class: decl.map_or(Class::Never, |d| d.class),
+                    class: decl.class,
                     takes_path: false,
-                    decl,
+                    decl: Some(decl),
                 });
             }
         }

@@ -221,7 +221,7 @@ fn refused_pinout_edits_do_not_allocate_working_documents() {
     let mut session = Session::default();
     for _ in 0..assist::MAX_WORKING * 2 {
         let reply = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-            "new": true, "pins": [{}]
+            "doc": {"new": true}, "pins": {"upsert": [{}]}
         }}));
         assert_eq!(reply["error"]["code"], "assist.pinout_edit", "{reply}");
         let preview = session.dispatch(json!({"command": "assist.pinout_preview", "params": {
@@ -230,28 +230,29 @@ fn refused_pinout_edits_do_not_allocate_working_documents() {
         assert_eq!(preview["error"]["code"], "assist.pinout_empty", "{preview}");
     }
     // Failed implicit allocation must not leave an ambiguous or empty slot either.
-    let failed =
-        session.dispatch(json!({"command": "assist.pinout_edit", "params": {"pins": [{}]}}));
+    let failed = session
+        .dispatch(json!({"command": "assist.pinout_edit", "params": {"pins": {"upsert": [{}]}}}));
     assert_eq!(failed["error"]["code"], "assist.pinout_edit", "{failed}");
     for index in 1..=assist::MAX_WORKING {
-        let reply =
-            session.dispatch(json!({"command": "assist.pinout_edit", "params": {"new": true}}));
+        let reply = session
+            .dispatch(json!({"command": "assist.pinout_edit", "params": {"doc": {"new": true}}}));
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["result"]["handle"], format!("pin_{index}"));
     }
-    let full = session.dispatch(json!({"command": "assist.pinout_edit", "params": {"new": true}}));
+    let full = session
+        .dispatch(json!({"command": "assist.pinout_edit", "params": {"doc": {"new": true}}}));
     assert_eq!(full["error"]["code"], "assist.limit", "{full}");
 
     let valid = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "handle": "pin_1", "pins": [{"row": "supply"}]
+        "doc": {"handle": "pin_1"}, "pins": {"upsert": [{"row": "supply"}]}
     }}));
     assert_eq!(valid["result"]["document"]["pins"], 1, "{valid}");
     let failed = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "handle": "pin_1", "clear": true, "pins": [{}]
+        "doc": {"handle": "pin_1", "clear": true}, "pins": {"upsert": [{}]}
     }}));
     assert_eq!(failed["error"]["code"], "assist.pinout_edit", "{failed}");
-    let unchanged =
-        session.dispatch(json!({"command": "assist.pinout_edit", "params": {"handle": "pin_1"}}));
+    let unchanged = session
+        .dispatch(json!({"command": "assist.pinout_edit", "params": {"doc": {"handle": "pin_1"}}}));
     assert_eq!(unchanged["result"]["document"], valid["result"]["document"]);
 }
 
@@ -366,7 +367,7 @@ fn catalog_matches_the_request_type() -> TestResult {
     // then rules.net_profiles, plan.notes, plan.place and plan.suggest; then
     // layout.tune_pairs, layout.fanout, plan.sample_placements, bom.supply_sync,
     // plan.apply_option and block.arrange; then block.instantiate_from_library.
-    assert_eq!(catalog.len(), 104);
+    assert_eq!(catalog.len(), 105);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -926,11 +927,14 @@ fn track_set_through_json_is_one_undo_step() -> TestResult {
         .map_or(0, |i| i.id);
     let mut ops = vec![Operation::Layout(LayoutCommand::Sync)];
     for (instance, x) in [(r1(session.engine()), 10.0), (r2, 25.0)] {
-        ops.push(Operation::Layout(LayoutCommand::Move {
-            instance,
-            position: [x, 10.0],
-            rotation_deg: 0.0,
-            layer: sparksmith_core::Layer::Top,
+        ops.push(Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance,
+                position: [x, 10.0],
+                rotation_deg: 0.0,
+                layer: sparksmith_core::Layer::Top,
+            }],
+            copper: None,
         }));
     }
     ops.push(Operation::Layout(LayoutCommand::Route {
@@ -959,7 +963,7 @@ fn track_set_through_json_is_one_undo_step() -> TestResult {
     assert_eq!(session.engine().project(), &before);
     let reply = session.dispatch(set(0.5, revision));
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["result"]["project"]["tracks"][0]["width"], 0.5);
+    assert_eq!(reply["result"]["project"]["tracks"][0]["width_nm"], 500_000);
     session.dispatch(json!({"command": "project.undo", "params": {"expected_revision": session.engine().revision()}}));
     assert_eq!(session.engine().project(), &before);
     assert!(schemas().to_string().contains("layout.track_set"));
@@ -1058,6 +1062,7 @@ fn every_document_changing_request_requires_an_expected_revision() {
         "project.save",
         "project.export_native",
         "project.export_fabrication",
+        "project.export_variants_archive",
         "library.source.add",
         "library.source.create",
         "library.source.personal",
@@ -1253,33 +1258,33 @@ fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
     };
     let made = edit(
         &mut session,
-        json!({"new": true, "pins": [
+        json!({"doc": {"new": true}, "pins": {"upsert": [
             {"row": "r5", "name": "IO5", "functions": [{"label": "gpio5"}, {"label": "spi_sck"}]},
-            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}]}]}),
+            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}]}]}}),
     );
     assert_eq!(made["ok"], true, "{made}");
     let handle = made["result"]["handle"].clone();
     let set = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r5", "default": "spi_sck"}]}}),
     );
     assert_eq!(set["result"]["changed"]["defaults set"], 1, "{set}");
     // The same default again changes nothing: it is stored.
     let again = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r5", "default": "spi_sck"}]}}),
     );
     assert_eq!(again["ok"], true, "{again}");
     assert!(
         again["result"]["changed"].get("defaults set").is_none(),
         "{again}"
     );
-    let before = edit(&mut session, json!({"handle": handle}));
+    let before = edit(&mut session, json!({"doc": {"handle": handle}}));
     // A row the document does not have.
     let unknown = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [
-            {"row": "r6", "default": "gpio6"}, {"row": "r9", "default": "gpio9"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [
+            {"row": "r6", "default": "gpio6"}, {"row": "r9", "default": "gpio9"}]}}),
     );
     assert_eq!(unknown["error"]["code"], "assist.pinout_edit", "{unknown}");
     assert!(
@@ -1289,7 +1294,7 @@ fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
     // A default that is not one of the row's functions, naming them.
     let foreign = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r5", "default": "uart_tx"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r5", "default": "uart_tx"}]}}),
     );
     assert_eq!(foreign["error"]["code"], "assist.pinout_edit", "{foreign}");
     assert!(
@@ -1300,16 +1305,16 @@ fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
     );
     // Both refusals left the document as it was: r6 has no default yet,
     // so setting it now is a change, and r5 still holds spi_sck.
-    let after = edit(&mut session, json!({"handle": handle}));
+    let after = edit(&mut session, json!({"doc": {"handle": handle}}));
     assert_eq!(after["result"]["document"], before["result"]["document"]);
     let r6 = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r6", "default": "gpio6"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r6", "default": "gpio6"}]}}),
     );
     assert_eq!(r6["result"]["changed"]["defaults set"], 1, "{r6}");
     let kept = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r5", "default": "spi_sck"}]}}),
     );
     assert!(
         kept["result"]["changed"].get("defaults set").is_none(),
@@ -1318,7 +1323,7 @@ fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
     // Without `default` the row has none again.
     let cleared = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r5"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r5"}]}}),
     );
     assert_eq!(cleared["result"]["changed"]["defaults set"], 1, "{cleared}");
 }
@@ -1343,50 +1348,52 @@ fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
         .collect();
     let made = edit(
         &mut session,
-        json!({"new": true, "pins": [
+        json!({"doc": {"new": true}, "pins": {"upsert": [
             {"row": "r1", "name": "IO0", "functions": [{"label": "IO0"}]},
-            {"row": "r2", "name": "IO2", "functions": full}]}),
+            {"row": "r2", "name": "IO2", "functions": full}]}}),
     );
     assert_eq!(made["ok"], true, "{made}");
     let handle = made["result"]["handle"].clone();
     let tied = json!({"label": "low", "direction": "input", "signal": "digital"});
     let added = edit(
         &mut session,
-        json!({"handle": handle, "functions": [
-                   {"row": "r1", "function": tied}, {"row": "r1", "function": {"label": "high"}}],
-               "defaults": [{"row": "r1", "default": "low"}]}),
+        json!({"doc": {"handle": handle}, "pins": {
+            "add_functions": [
+                {"row": "r1", "function": tied}, {"row": "r1", "function": {"label": "high"}}],
+            "defaults": [{"row": "r1", "default": "low"}]}}),
     );
     assert_eq!(added["ok"], true, "{added}");
     assert_eq!(added["result"]["changed"]["functions added"], 2, "{added}");
     assert_eq!(added["result"]["changed"]["defaults set"], 1, "{added}");
-    let before = edit(&mut session, json!({"handle": handle}));
-    let refused = |session: &mut Session, params: Value, says: &str| {
-        let mut params = params;
-        params["handle"] = handle.clone();
-        let reply = edit(session, params);
+    let before = edit(&mut session, json!({"doc": {"handle": handle}}));
+    let refused = |session: &mut Session, pins_patch: Value, says: &str| {
+        let reply = edit(
+            session,
+            json!({"doc": {"handle": handle.clone()}, "pins": pins_patch}),
+        );
         assert_eq!(reply["error"]["code"], "assist.pinout_edit", "{reply}");
         assert!(reply.to_string().contains(says), "{says}: {reply}");
     };
     // A row the document does not have, after one that would be added.
     refused(
         &mut session,
-        json!({"functions": [{"row": "r1", "function": {"label": "mid"}},
+        json!({"add_functions": [{"row": "r1", "function": {"label": "mid"}},
                              {"row": "r9", "function": {"label": "low"}}]}),
         "no row r9 in the document",
     );
     refused(
         &mut session,
-        json!({"functions": [{"row": "r1", "function": {"label": "low"}}]}),
+        json!({"add_functions": [{"row": "r1", "function": {"label": "low"}}]}),
         "row r1 has the function low already",
     );
     refused(
         &mut session,
-        json!({"functions": [{"row": "r1", "function": {"direction": "input"}}]}),
+        json!({"add_functions": [{"row": "r1", "function": {"direction": "input"}}]}),
         "the function added to row r1 needs a text label",
     );
     refused(
         &mut session,
-        json!({"functions": [{"row": "r2", "function": {"label": "low"}}]}),
+        json!({"add_functions": [{"row": "r2", "function": {"label": "low"}}]}),
         &format!("row r2 lists {most} functions, the most a row may list"),
     );
     // Taking out: a row that is not there, a label it does not have, and
@@ -1409,14 +1416,14 @@ fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
     // Every refusal left the document as it was: mid is not on r1 and high
     // still is, so adding the one and taking out the other are changes,
     // and a full row has room once one of its functions is out.
-    let after = edit(&mut session, json!({"handle": handle}));
+    let after = edit(&mut session, json!({"doc": {"handle": handle}}));
     assert_eq!(after["result"]["document"], before["result"]["document"]);
     let changed = edit(
         &mut session,
-        json!({"handle": handle,
+        json!({"doc": {"handle": handle}, "pins": {
                "remove_functions": [{"row": "r1", "label": "high"}, {"row": "r2", "label": "f0"}],
-               "functions": [{"row": "r1", "function": {"label": "mid"}},
-                             {"row": "r2", "function": {"label": "low"}}]}),
+               "add_functions": [{"row": "r1", "function": {"label": "mid"}},
+                             {"row": "r2", "function": {"label": "low"}}]}}),
     );
     assert_eq!(
         changed["result"]["changed"]["functions removed"], 2,
@@ -1428,7 +1435,7 @@ fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
     );
     let gone = edit(
         &mut session,
-        json!({"handle": handle, "defaults": [{"row": "r1", "default": "high"}]}),
+        json!({"doc": {"handle": handle}, "pins": {"defaults": [{"row": "r1", "default": "high"}]}}),
     );
     assert!(
         gone.to_string()
@@ -1451,11 +1458,11 @@ fn pinout_rows_give_a_run_of_the_working_document_in_order() {
     let made = call(
         &mut session,
         "assist.pinout_edit",
-        json!({"new": true, "pins": [
+        json!({"doc": {"new": true}, "pins": {"upsert": [
             {"row": "r1", "name": "IN", "functions": [{"label": "IN"}]},
             {"row": "r5", "name": "IO5", "functions": [{"label": "gpio5"}, {"label": "spi_sck"}],
              "default": "spi_sck"},
-            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}, {"label": "uart_tx"}]}]}),
+            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}, {"label": "uart_tx"}]}]}}),
     );
     assert_eq!(made["ok"], true, "{made}");
     let handle = made["result"]["handle"].clone();
@@ -1490,17 +1497,17 @@ fn pinout_rows_give_a_run_of_the_working_document_in_order() {
 fn a_row_printed_with_many_numbers_is_one_row_on_each() -> TestResult {
     let mut session = Session::fixture(Engine::default());
     let reply = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "new": true,
-        "variants": [{"name": "MODULE", "terminal_count": 99}],
-        "pins": [{"row": "r1", "name": "GND", "number": {"MODULE": "1, 2, 26, 47, 48, 72~90, 92~99"},
-            "class": "electrical", "functions": [{"label": "GND"}]}]}}));
+        "doc": {"new": true},
+        "header": {"variants": [{"name": "MODULE", "terminal_count": 99}]},
+        "pins": {"upsert": [{"row": "r1", "name": "GND", "number": {"MODULE": "1, 2, 26, 47, 48, 72~90, 92~99"},
+            "class": "electrical", "functions": [{"label": "GND"}]}]}}}));
     assert_eq!(reply["ok"], true, "{reply}");
     let summary = &reply["result"]["document"];
     assert_eq!(summary["pins"], 1, "{reply}");
     assert_eq!(summary["variants"]["MODULE"]["numbered"], 32, "{reply}");
     let bad = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "handle": reply["result"]["handle"].clone(),
-        "pins": [{"row": "r2", "name": "VDD", "number": {"MODULE": "3, 90~72"}}]}}));
+        "doc": {"handle": reply["result"]["handle"].clone()},
+        "pins": {"upsert": [{"row": "r2", "name": "VDD", "number": {"MODULE": "3, 90~72"}}]}}}));
     assert_eq!(bad["ok"], false, "{bad}");
     assert!(bad.to_string().contains("90~72"), "{bad}");
     Ok(())
@@ -1517,16 +1524,16 @@ fn a_row_replaced_under_another_name_is_named() -> TestResult {
         "class": "electrical", "functions": [{"label": name}]})
     };
     let first = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "new": true,
-        "variants": [{"name": "MODULE", "terminal_count": 99}],
-        "pins": [pin("IO26")]}}));
+        "doc": {"new": true},
+        "header": {"variants": [{"name": "MODULE", "terminal_count": 99}]},
+        "pins": {"upsert": [pin("IO26")]}}}));
     assert_eq!(first["ok"], true, "{first}");
     let handle = first["result"]["handle"].clone();
     let same = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "handle": handle.clone(), "pins": [pin("IO26")]}}));
+        "doc": {"handle": handle.clone()}, "pins": {"upsert": [pin("IO26")]}}}));
     assert!(same["result"]["renamed"].is_null(), "{same}");
     let other = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
-        "handle": handle, "pins": [pin("GND")]}}));
+        "doc": {"handle": handle}, "pins": {"upsert": [pin("GND")]}}}));
     assert_eq!(
         other["result"]["renamed"],
         json!(["r26: IO26, now GND"]),

@@ -26,14 +26,14 @@ fn load_esp32_session() -> Fallible<Session> {
 
 fn strip_all_copper(session: &mut Session) -> Fallible<UnrouteReply> {
     let rev = session.engine().revision();
-    let val = session.execute(Request::Unroute(UnrouteParams {
-        request: UnrouteRequest {
+    let val = session.execute(Request::Unroute(UnrouteParams::from_request(
+        UnrouteRequest {
             all: true,
             ..Default::default()
         },
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+        rev,
+        false,
+    )))?;
     Ok(serde_json::from_value(val)?)
 }
 
@@ -47,11 +47,11 @@ fn esp32_autoroute_from_scratch_clean_pass_and_deterministic() -> Fallible {
 
     // Dry-run autoroute computes full report without mutating the board.
     let rev = session.engine().revision();
-    let dry_val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: true,
-    }))?;
+    let dry_val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        true,
+    )))?;
     let dry_reply: AutorouteReply = serde_json::from_value(dry_val)?;
     assert!(dry_reply.dry_run);
     assert!(session.engine().project().tracks.is_empty());
@@ -59,11 +59,11 @@ fn esp32_autoroute_from_scratch_clean_pass_and_deterministic() -> Fallible {
 
     // Real whole-board autoroute with ZERO coordinates in one undo step.
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
     assert!(!reply.dry_run);
 
@@ -145,11 +145,11 @@ fn esp32_autoroute_from_scratch_clean_pass_and_deterministic() -> Fallible {
     let mut twin = load_esp32_session()?;
     let _ = strip_all_copper(&mut twin)?;
     let twin_rev = twin.engine().revision();
-    let _ = twin.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: twin_rev,
-        dry_run: false,
-    }))?;
+    let _ = twin.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        twin_rev,
+        false,
+    )))?;
     assert_eq!(
         serde_json::to_vec(&session.engine().project().tracks)?,
         serde_json::to_vec(&twin.engine().project().tracks)?,
@@ -185,12 +185,20 @@ fn autoroute_infeasible_walled_board_reports_cuts_and_keeps_copper_legal() -> Fa
         name: "divider".into(),
         layers: sparksmith_core::model::fill::KeepoutLayers::All,
         outline: sparksmith_core::library::Outline {
-            start: [11.5, 0.0],
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([11.5, 0.0])?,
             segments: vec![
-                sparksmith_core::library::Segment::Line { to: [12.5, 0.0] },
-                sparksmith_core::library::Segment::Line { to: [12.5, 40.0] },
-                sparksmith_core::library::Segment::Line { to: [11.5, 40.0] },
-                sparksmith_core::library::Segment::Line { to: [11.5, 0.0] },
+                sparksmith_core::library::Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([12.5, 0.0])?,
+                },
+                sparksmith_core::library::Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([12.5, 40.0])?,
+                },
+                sparksmith_core::library::Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([11.5, 40.0])?,
+                },
+                sparksmith_core::library::Segment::Line {
+                    to: sparksmith_core::units::PointNm::from_mm_f64_rounded([11.5, 0.0])?,
+                },
             ],
         },
         forbid: sparksmith_core::model::fill::KeepoutRules {
@@ -206,11 +214,11 @@ fn autoroute_infeasible_walled_board_reports_cuts_and_keeps_copper_legal() -> Fa
     let mut session = Session::new(engine);
 
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
     assert!(!reply.report.clean_pass);
     assert!(reply.report.open_connections > 0);
@@ -250,11 +258,11 @@ fn demo_4layer_autoroute_has_zero_hole_spacing_and_via_in_pad_defects() -> Falli
     let mut session = Session::new(Engine::demo()?);
     let _ = strip_all_copper(&mut session)?;
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
     for line in &reply.report.summary_lines {
         eprintln!("  demo summary: {line}");
@@ -337,11 +345,11 @@ fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
     let _ = strip_all_copper(&mut session)?;
 
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
     assert_eq!(reply.report.nets_routed, reply.report.nets_total);
     assert_eq!(
@@ -611,11 +619,11 @@ fn esp32_usb_diff_pair_fast_lane_corridor_routes_cleanly_with_zero_non_member_in
     let _ = strip_all_copper(&mut session)?;
 
     let rev = session.engine().revision();
-    let val = session.execute(Request::Autoroute(AutorouteParams {
-        brief: AutorouteBrief::default(),
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+    let val = session.execute(Request::Autoroute(AutorouteParams::from_brief(
+        AutorouteBrief::default(),
+        rev,
+        false,
+    )))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
 
     assert_eq!(
@@ -677,10 +685,10 @@ fn esp32_usb_diff_pair_fast_lane_corridor_routes_cleanly_with_zero_non_member_in
             t.layer == sparksmith_core::model::CopperLayer::Top
                 && t.net != dp.positive
                 && t.net != dp.negative
-                && seg_to_spine(t.start, t.end) <= corridor_width_mm * 0.5 - 0.1
+                && seg_to_spine(t.start_mm(), t.end_mm()) <= corridor_width_mm * 0.5 - 0.1
                 && !non_member_pads.iter().any(|&pp| {
-                    sparksmith_core::geometry::distance(t.start, pp) <= 1.5
-                        || sparksmith_core::geometry::distance(t.end, pp) <= 1.5
+                    sparksmith_core::geometry::distance(t.start_mm(), pp) <= 1.5
+                        || sparksmith_core::geometry::distance(t.end_mm(), pp) <= 1.5
                 })
         })
         .collect();

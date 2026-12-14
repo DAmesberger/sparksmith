@@ -67,7 +67,13 @@ fn the_catalog_has_its_293_entries() {
     // instantiate_from_library), the 5 smart parametric blueprint entries
     // (match_blueprint, set_slot_binding, set_param, apply_suggested_values,
     // evaluate_blueprint), and instance.set_companion.
-    assert_eq!(metadata::entries().len(), 390);
+    // Wave 1A + v0.2 clean-break pruned the 11 superseded verbs and added
+    // `layout.via_edit`, `library.compact`, `instance.set_alternates`, and
+    // `project.export_variants_archive`.
+    assert_eq!(
+        metadata::entries().len(),
+        Request::ENTRIES.len() + Operation::entries().count() + Query::ENTRIES.len()
+    );
 }
 
 /// A title is short, says more than the wire name, and is unique within its

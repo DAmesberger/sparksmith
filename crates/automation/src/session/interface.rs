@@ -152,7 +152,7 @@ impl Session {
         let Some(destination) = params.path.as_deref() else {
             return Ok(serde_json::to_value(preview)?);
         };
-        if (project.assembly_link.is_some() || params.assembly_path.is_some())
+        if (!project.assembly_links.is_empty() || params.assembly_path.is_some())
             && preview.dry_run.is_none()
         {
             return Ok(serde_json::to_value(preview)?);
@@ -203,7 +203,7 @@ impl Session {
         params: &PublishParams,
         baseline: &files::Baseline,
     ) -> Result<Option<Linked>> {
-        let linked_project = self.engine.project().assembly_link.is_some();
+        let linked_project = !self.engine.project().assembly_links.is_empty();
         let refuse = |message: &str| -> crate::Error {
             sparksmith_core::diagnostics::Error::Conflict(message.to_owned()).into()
         };
@@ -247,10 +247,10 @@ impl Session {
             ));
         }
         if let Some(path) = params.assembly_path.as_deref() {
-            let link = project.assembly_link.as_deref().ok_or_else(|| {
+            let link = self.resolve_assembly_link_by_path(path).map_err(|_| {
                 refuse("interface.token: the reviewed assembly is no longer linked")
             })?;
-            self.same_files(link, Some(path), &params.path)?;
+            self.same_files(&link, Some(path), &params.path)?;
             if baseline.sidecar.is_none() || project.interface.source_id.is_none() {
                 return Err(refuse(
                     "interface.token: preview the linked design against its published board",

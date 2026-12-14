@@ -56,15 +56,15 @@ fn esp32_route_connect_routes_signal_nets_and_usb_pair_with_zero_coordinates() -
     // Dry-run unroute leaves the board untouched.
     let tracks_initial = session.engine().project().tracks.len();
     let rev = session.engine().revision();
-    let dry_val = session.execute(Request::Unroute(UnrouteParams {
-        request: UnrouteRequest {
+    let dry_val = session.execute(Request::Unroute(UnrouteParams::from_request(
+        UnrouteRequest {
             nets: target_ids.clone(),
             pair: Some(usb_pair),
             ..Default::default()
         },
-        expected_revision: rev,
-        dry_run: true,
-    }))?;
+        rev,
+        true,
+    )))?;
     let dry_rep: UnrouteReply = serde_json::from_value(dry_val)?;
     assert!(dry_rep.dry_run);
     assert!(dry_rep.report.tracks_removed >= 5);
@@ -72,15 +72,15 @@ fn esp32_route_connect_routes_signal_nets_and_usb_pair_with_zero_coordinates() -
 
     // Real unroute removes the selected signal nets and USB pair in one undo step.
     let rev = session.engine().revision();
-    let unroute_val = session.execute(Request::Unroute(UnrouteParams {
-        request: UnrouteRequest {
+    let unroute_val = session.execute(Request::Unroute(UnrouteParams::from_request(
+        UnrouteRequest {
             nets: target_ids.clone(),
             pair: Some(usb_pair),
             ..Default::default()
         },
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+        rev,
+        false,
+    )))?;
     let unroute_rep: UnrouteReply = serde_json::from_value(unroute_val)?;
     assert!(!unroute_rep.dry_run);
     assert!(unroute_rep.report.tracks_removed >= 5);
@@ -88,26 +88,26 @@ fn esp32_route_connect_routes_signal_nets_and_usb_pair_with_zero_coordinates() -
     // Prepare an identical second session for determinism verification.
     let mut twin = load_esp32_session()?;
     let twin_rev = twin.engine().revision();
-    twin.execute(Request::Unroute(UnrouteParams {
-        request: UnrouteRequest {
+    twin.execute(Request::Unroute(UnrouteParams::from_request(
+        UnrouteRequest {
             nets: target_ids.clone(),
             pair: Some(usb_pair),
             ..Default::default()
         },
-        expected_revision: twin_rev,
-        dry_run: false,
-    }))?;
+        twin_rev,
+        false,
+    )))?;
 
     // Route the USB differential pair first with ZERO coordinates.
     let rev = session.engine().revision();
-    let pair_val = session.execute(Request::RouteConnect(RouteConnectParams {
-        request: RouteConnectRequest {
+    let pair_val = session.execute(Request::RouteConnect(RouteConnectParams::from_request(
+        RouteConnectRequest {
             pair: Some(usb_pair),
             ..Default::default()
         },
-        expected_revision: rev,
-        dry_run: false,
-    }))?;
+        rev,
+        false,
+    )))?;
     let pair_rep: RouteConnectReply = serde_json::from_value(pair_val)?;
     assert!(
         pair_rep.report.routed,
@@ -119,14 +119,14 @@ fn esp32_route_connect_routes_signal_nets_and_usb_pair_with_zero_coordinates() -
     // Route each signal net by goal with ZERO coordinates.
     for &nid in &target_ids {
         let rev = session.engine().revision();
-        let val = session.execute(Request::RouteConnect(RouteConnectParams {
-            request: RouteConnectRequest {
+        let val = session.execute(Request::RouteConnect(RouteConnectParams::from_request(
+            RouteConnectRequest {
                 net: Some(nid),
                 ..Default::default()
             },
-            expected_revision: rev,
-            dry_run: false,
-        }))?;
+            rev,
+            false,
+        )))?;
         let rep: RouteConnectReply = serde_json::from_value(val)?;
         assert!(
             rep.report.routed,
@@ -161,24 +161,24 @@ fn esp32_route_connect_routes_signal_nets_and_usb_pair_with_zero_coordinates() -
 
     // Determinism check: repeat exact same sequence on `twin` -> byte-identical copper!
     let twin_rev = twin.engine().revision();
-    twin.execute(Request::RouteConnect(RouteConnectParams {
-        request: RouteConnectRequest {
+    twin.execute(Request::RouteConnect(RouteConnectParams::from_request(
+        RouteConnectRequest {
             pair: Some(usb_pair),
             ..Default::default()
         },
-        expected_revision: twin_rev,
-        dry_run: false,
-    }))?;
+        twin_rev,
+        false,
+    )))?;
     for &nid in &target_ids {
         let twin_rev = twin.engine().revision();
-        twin.execute(Request::RouteConnect(RouteConnectParams {
-            request: RouteConnectRequest {
+        twin.execute(Request::RouteConnect(RouteConnectParams::from_request(
+            RouteConnectRequest {
                 net: Some(nid),
                 ..Default::default()
             },
-            expected_revision: twin_rev,
-            dry_run: false,
-        }))?;
+            twin_rev,
+            false,
+        )))?;
     }
     assert_eq!(
         session.engine().project().tracks,

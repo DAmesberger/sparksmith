@@ -111,7 +111,12 @@ fn positions(project: &Project) -> BTreeMap<String, Point> {
     project
         .placements
         .iter()
-        .filter_map(|p| Some((project.instance(p.instance)?.designator.clone(), p.position)))
+        .filter_map(|p| {
+            Some((
+                project.instance(p.instance)?.designator.clone(),
+                p.position_mm(),
+            ))
+        })
         .collect()
 }
 
@@ -121,8 +126,8 @@ fn near(a: Point, b: Point) -> bool {
 
 /// Whether the outline has a vertex at `at`.
 fn has_vertex(outline: &Outline, at: Point) -> bool {
-    std::iter::once(outline.start)
-        .chain(outline.segments.iter().map(Segment::to))
+    std::iter::once(outline.start.to_mm_f64())
+        .chain(outline.segments.iter().map(|s| s.to().to_mm_f64()))
         .any(|p| near(p, at))
 }
 
@@ -355,7 +360,11 @@ fn the_outline_is_fully_defined_by_its_parameters_and_every_part_is_held() -> Fa
         kinds,
         [CutoutKind::Slot { plated: false }, CutoutKind::Cutout]
     );
-    let holes: Vec<(Point, f64)> = board.holes.iter().map(|h| (h.at, h.drill)).collect();
+    let holes: Vec<(Point, f64)> = board
+        .holes
+        .iter()
+        .map(|h| (h.at.to_mm_f64(), h.drill_nm.to_mm_f64()))
+        .collect();
     assert_eq!(
         holes,
         [([3.5, 3.5], 2.7), ([36.5, 3.5], 2.7), ([3.5, 60.5], 2.7)]
@@ -442,7 +451,7 @@ fn changing_the_driving_parameters_moves_everything_that_follows_them() -> Falli
         (SolveStatus::Solved, 0)
     );
     assert!(sketch.fault.is_none() && sketch.idle.is_empty());
-    assert_eq!(project.board_size, [w, h]);
+    assert_eq!(project.board_size_mm(), [w, h]);
     let board = project.board().into_owned();
     assert_eq!(board.outer.segments.len(), 22);
     assert!(within(extent(&board.outer), [0.0, 0.0], [w, h], 1e-6));
@@ -457,7 +466,7 @@ fn changing_the_driving_parameters_moves_everything_that_follows_them() -> Falli
         assert!(has_vertex(&board.outer, at), "{at:?}");
     }
     // The holes keep their inset from the edges that moved.
-    let holes: Vec<Point> = board.holes.iter().map(|h| h.at).collect();
+    let holes: Vec<Point> = board.holes.iter().map(|h| h.at.to_mm_f64()).collect();
     assert!(
         near(holes[0], [3.5, 3.5])
             && near(holes[1], [w - 3.5, 3.5])
@@ -548,7 +557,7 @@ fn changing_the_driving_parameters_moves_everything_that_follows_them() -> Falli
         let reach = copper
             .regions
             .iter()
-            .flat_map(|r| r.outer.iter())
+            .flat_map(|r| r.outer.iter().map(|p| p.to_mm_f64()))
             .fold([0.0_f64, 0.0], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         assert!(
             reach[0] > w - 0.5 && reach[0] < w && reach[1] > h - 0.5 && reach[1] < h,
@@ -1031,7 +1040,9 @@ fn a_project_saved_with_an_invalid_outline_opens_and_is_never_exported() -> Fall
     stored.fault = Some(ShapeFault {
         kind: ShapeFaultKind::Invalid,
         message: "The board's curves cross or touch at (26.6, 61.85).".into(),
-        at: vec![[26.6, 61.85]],
+        at: vec![sparksmith_core::units::PointNm::from_mm_f64_rounded([
+            26.6, 61.85,
+        ])?],
     });
     let saved = dir.path().join("saved.sparksmith");
     save_at(Engine::from_file(file)?, &saved)?;
@@ -1039,7 +1050,7 @@ fn a_project_saved_with_an_invalid_outline_opens_and_is_never_exported() -> Fall
     let mut session = open_at(&saved)?;
     refill(&mut session)?;
     let project = session.engine().project();
-    assert_eq!(project.board_size, [40.0, 64.0]);
+    assert_eq!(project.board_size_mm(), [40.0, 64.0]);
     assert!(project.board_shape.invalid().is_some());
     let width = sketch(project)?
         .parameters

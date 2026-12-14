@@ -110,13 +110,18 @@ fn a_recorded_run_replays_to_the_same_saved_bytes() -> Fallible<()> {
     run.ok(
         QUERY,
         json!({"name": "assist.pinout_edit", "params": {
-            "format": pinout["format"], "device": pinout["device"],
-            "variants": pinout["variants"], "peripherals": pinout["peripherals"],
-            "pins": first}}),
+            "header": {
+                "format": pinout["format"], "device": pinout["device"],
+                "variants": pinout["variants"], "peripherals": pinout["peripherals"],
+            },
+            "pins": {"upsert": first}}}),
     )?;
     run.ok(
         QUERY,
-        json!({"name": "assist.pinout_edit", "params": {"pins": rest, "rules": pinout["rules"]}}),
+        json!({"name": "assist.pinout_edit", "params": {
+            "pins": {"upsert": rest},
+            "rules": {"upsert": pinout["rules"]},
+        }}),
     )?;
     run.ok(
         QUERY,
@@ -131,7 +136,7 @@ fn a_recorded_run_replays_to_the_same_saved_bytes() -> Fallible<()> {
     let sized = run.ok(
         APPLY,
         json!({"expected_revision": revision(&imported)?, "operations": [
-            {"op": "layout.set_board_size", "params": {"size": [30.0, 20.0]}}]}),
+            {"op": "board.set_rectangle", "params": {"size": [30.0, 20.0]}}]}),
     )?;
     run.ok(
         ACT,

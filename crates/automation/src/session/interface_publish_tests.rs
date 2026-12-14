@@ -129,8 +129,8 @@ pub(super) fn linked_file(session: &Session) -> Option<PathBuf> {
     let hint = session
         .engine()
         .project()
-        .assembly_link
-        .as_deref()?
+        .assembly_links
+        .first()?
         .assembly_hint
         .clone();
     let hint = Path::new(&hint);
@@ -174,7 +174,7 @@ pub(super) fn move_j1(session: &mut Session, dx: f64) -> TestResult {
             .project()
             .placement_of(j1)
             .ok_or("J1 placed")?
-            .position[0])
+            .position_mm()[0])
     };
     let held = |d: &&sparksmith_core::model::dimension::PartDimension| {
         d.refs.len() == 2
@@ -514,7 +514,7 @@ fn b3_unrelated_edits_change_nothing_in_the_linked_design() -> TestResult {
                 layer: CopperLayer::Bottom,
                 region: FillRegion::Board,
                 outline: sparksmith_core::library::Outline {
-                    start: [0.0, 0.0],
+                    start: sparksmith_core::units::PointNm::default(),
                     segments: vec![],
                 },
                 priority: 0,
@@ -925,7 +925,7 @@ fn equal_revision_tokens_bind_copper_and_board_lineage_even_with_equal_datums() 
             .tracks
             .first_mut()
             .ok_or("expected routed copper")?
-            .width = width;
+            .width_nm = sparksmith_core::units::Nm::from_mm_f64_rounded(width)?;
         Ok(Session::new(Engine::from_file(file)?))
     };
     let preview = |session: &mut Session| {

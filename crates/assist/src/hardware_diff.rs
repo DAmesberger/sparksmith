@@ -340,7 +340,7 @@ fn placement_positions_by_designator(project: &Project) -> BTreeMap<String, [f64
     let mut map = BTreeMap::new();
     for p in &project.placements {
         if let Some(&des) = des_by_id.get(&p.instance) {
-            map.insert(des.to_owned(), p.position);
+            map.insert(des.to_owned(), p.position_mm());
         }
     }
     map
@@ -479,10 +479,9 @@ fn net_focus_point(
 ) -> Option<[f64; 2]> {
     let net = project.nets.iter().find(|n| n.name == net_name)?;
     if let Some(track) = project.tracks.iter().find(|t| t.net == net.id) {
-        return Some([
-            0.5 * (track.start[0] + track.end[0]),
-            0.5 * (track.start[1] + track.end[1]),
-        ]);
+        let s = track.start_mm();
+        let e = track.end_mm();
+        return Some([0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1])]);
     }
     for ep in &net.terminals {
         if let Some(inst) = project.instance(ep.instance)
@@ -666,7 +665,7 @@ fn diff_placement(before: &Project, after: &Project) -> PlacementDiff {
         let mut map = BTreeMap::new();
         for p in &project.placements {
             if let Some(&des) = des_by_id.get(&p.instance) {
-                map.insert(des.to_owned(), (p.position, p.rotation_deg, p.layer));
+                map.insert(des.to_owned(), (p.position_mm(), p.rotation_deg(), p.layer));
             }
         }
         map
@@ -779,7 +778,7 @@ fn board_outline_polygon_mm(project: &Project) -> Vec<[f64; 2]> {
     if pts.len() >= 3 {
         pts
     } else {
-        let [w, h] = project.board_size;
+        let [w, h] = project.board_size_mm();
         vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
     }
 }
@@ -804,14 +803,14 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
     let mut before_track_counts: BTreeMap<TrackKey, usize> = BTreeMap::new();
     for t in &before.tracks {
         let net = b_nets.get(&t.net).map(String::as_str).unwrap_or("?");
-        let k = canonical_track_key(net, t.layer, t.start, t.end, t.width);
+        let k = canonical_track_key(net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
         *before_track_counts.entry(k).or_insert(0) += 1;
     }
 
     let mut after_track_counts: BTreeMap<TrackKey, usize> = BTreeMap::new();
     for t in &after.tracks {
         let net = a_nets.get(&t.net).map(String::as_str).unwrap_or("?");
-        let k = canonical_track_key(net, t.layer, t.start, t.end, t.width);
+        let k = canonical_track_key(net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
         *after_track_counts.entry(k).or_insert(0) += 1;
     }
 
@@ -819,7 +818,7 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
     let mut matched_before = before_track_counts.clone();
     for t in &after.tracks {
         let net = a_nets.get(&t.net).cloned().unwrap_or_else(|| "?".into());
-        let k = canonical_track_key(&net, t.layer, t.start, t.end, t.width);
+        let k = canonical_track_key(&net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
         let status = if let Some(cnt) = matched_before.get_mut(&k)
             && *cnt > 0
         {
@@ -832,16 +831,16 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
             status,
             net_name: net,
             layer: t.layer.name(),
-            start_mm: t.start,
-            end_mm: t.end,
-            width_mm: t.width,
+            start_mm: t.start_mm(),
+            end_mm: t.end_mm(),
+            width_mm: t.width_mm(),
         });
     }
 
     let mut matched_after = after_track_counts;
     for t in &before.tracks {
         let net = b_nets.get(&t.net).cloned().unwrap_or_else(|| "?".into());
-        let k = canonical_track_key(&net, t.layer, t.start, t.end, t.width);
+        let k = canonical_track_key(&net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
         if let Some(cnt) = matched_after.get_mut(&k)
             && *cnt > 0
         {
@@ -851,9 +850,9 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
                 status: DiffStatus::Removed,
                 net_name: net,
                 layer: t.layer.name(),
-                start_mm: t.start,
-                end_mm: t.end,
-                width_mm: t.width,
+                start_mm: t.start_mm(),
+                end_mm: t.end_mm(),
+                width_mm: t.width_mm(),
             });
         }
     }
@@ -869,14 +868,24 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
     for v in &before.vias {
         let net = b_nets.get(&v.net).map(String::as_str).unwrap_or("?");
         *before_via_counts
-            .entry(make_via_key(net, v.position, v.drill, v.diameter))
+            .entry(make_via_key(
+                net,
+                v.position_mm(),
+                v.drill_mm(),
+                v.diameter_mm(),
+            ))
             .or_insert(0) += 1;
     }
     let mut after_via_counts: BTreeMap<ViaKey, usize> = BTreeMap::new();
     for v in &after.vias {
         let net = a_nets.get(&v.net).map(String::as_str).unwrap_or("?");
         *after_via_counts
-            .entry(make_via_key(net, v.position, v.drill, v.diameter))
+            .entry(make_via_key(
+                net,
+                v.position_mm(),
+                v.drill_mm(),
+                v.diameter_mm(),
+            ))
             .or_insert(0) += 1;
     }
 
@@ -884,7 +893,7 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
     let mut matched_b_vias = before_via_counts;
     for v in &after.vias {
         let net = a_nets.get(&v.net).cloned().unwrap_or_else(|| "?".into());
-        let k = make_via_key(&net, v.position, v.drill, v.diameter);
+        let k = make_via_key(&net, v.position_mm(), v.drill_mm(), v.diameter_mm());
         let status = if let Some(cnt) = matched_b_vias.get_mut(&k)
             && *cnt > 0
         {
@@ -896,15 +905,15 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
         vias.push(ViaDiff {
             status,
             net_name: net,
-            pos_mm: v.position,
-            diameter_mm: v.diameter,
-            drill_mm: v.drill,
+            pos_mm: v.position_mm(),
+            diameter_mm: v.diameter_mm(),
+            drill_mm: v.drill_mm(),
         });
     }
     let mut matched_a_vias = after_via_counts;
     for v in &before.vias {
         let net = b_nets.get(&v.net).cloned().unwrap_or_else(|| "?".into());
-        let k = make_via_key(&net, v.position, v.drill, v.diameter);
+        let k = make_via_key(&net, v.position_mm(), v.drill_mm(), v.diameter_mm());
         if let Some(cnt) = matched_a_vias.get_mut(&k)
             && *cnt > 0
         {
@@ -913,9 +922,9 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
             vias.push(ViaDiff {
                 status: DiffStatus::Removed,
                 net_name: net,
-                pos_mm: v.position,
-                diameter_mm: v.diameter,
-                drill_mm: v.drill,
+                pos_mm: v.position_mm(),
+                diameter_mm: v.diameter_mm(),
+                drill_mm: v.drill_mm(),
             });
         }
     }
@@ -1004,12 +1013,8 @@ fn diff_copper(before: &Project, after: &Project) -> CopperDiff {
     let bounds_mm = if min_x.is_finite() && max_x.is_finite() {
         [min_x, min_y, max_x, max_y]
     } else {
-        [
-            0.0,
-            0.0,
-            after.board_size[0].max(10.0),
-            after.board_size[1].max(10.0),
-        ]
+        let size = after.board_size_mm();
+        [0.0, 0.0, size[0].max(10.0), size[1].max(10.0)]
     };
 
     CopperDiff {
@@ -1309,9 +1314,14 @@ mod tests {
         // 1. Move & rotate first placement by (+2.5 mm, -1.25 mm, +90 deg).
         let moved_des = {
             let p = after.placements.first_mut().ok_or("placement")?;
-            p.position[0] += 2.5;
-            p.position[1] -= 1.25;
-            p.rotation_deg = (p.rotation_deg + 90.0) % 360.0;
+            let pos = p.position_mm();
+            p.position =
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([pos[0] + 2.5, pos[1] - 1.25])
+                    .unwrap_or(p.position);
+            p.rotation_mdeg = sparksmith_core::units::Angle::from_degrees_f64_rounded(
+                (p.rotation_deg() + 90.0) % 360.0,
+            )
+            .unwrap_or(p.rotation_mdeg);
             let inst_id = p.instance;
             after
                 .instance(inst_id)
@@ -1329,21 +1339,30 @@ mod tests {
         after.tracks.push(Track {
             id: 99_001,
             net: net_id,
-            start: [10.0, 10.0],
-            end: [20.0, 10.0],
-            width: 0.25,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([10.0, 10.0])
+                .unwrap_or_default(),
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([20.0, 10.0])
+                .unwrap_or_default(),
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.25)
+                .unwrap_or(sparksmith_core::units::Nm::ZERO),
             layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
             locked: false,
         });
         after.vias.push(Via {
             id: 99_002,
             net: net_id,
-            position: [20.0, 10.0],
-            drill: 0.3,
-            diameter: 0.6,
+            position: sparksmith_core::units::PointNm::from_mm_f64_rounded([20.0, 10.0])
+                .unwrap_or_default(),
+            drill_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)
+                .unwrap_or(sparksmith_core::units::Nm::ZERO),
+            diameter_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.6)
+                .unwrap_or(sparksmith_core::units::Nm::ZERO),
             span: ViaSpan::Through,
-            tented: false,
+            tenting: sparksmith_core::model::ViaTenting::None,
             fill: ViaFill::None,
+            backdrill: None,
             locked: false,
         });
 

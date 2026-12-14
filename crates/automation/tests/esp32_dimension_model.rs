@@ -172,7 +172,12 @@ fn the_model_follows_j1_moved_by_its_dimension_or_the_board_width() -> Fallible 
         .instance_by_designator("J1")
         .ok_or("J1")?
         .id;
-    let y = |engine: &Engine| engine.project().placement_of(j1).map(|p| p.position[1]);
+    let y = |engine: &Engine| {
+        engine
+            .project()
+            .placement_of(j1)
+            .map(|p| p.position_mm()[1])
+    };
     let at = y(&engine).ok_or("J1 unplaced")?;
     for (k, (what, operation)) in edits(&engine)?.into_iter().enumerate() {
         let revision = engine.revision();

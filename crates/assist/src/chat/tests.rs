@@ -651,7 +651,7 @@ fn the_verbs_of_one_message_join_its_turn_and_undo_as_one_step() -> Fallible {
     let via = |x: f64, revision: u64| {
         json!({"expected_revision": revision, "operations": [{"op": "layout.add_via", "params":
             {"via": {"net": net, "position": [x, 1.0], "drill": 0.3, "diameter": 0.6,
-            "span": "through", "tented": true}}}]})
+            "span": "through", "tenting": "both"}}}]})
     };
     let start = session.engine().revision();
     let vias = session.engine().project().vias.len();

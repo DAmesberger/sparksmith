@@ -24,9 +24,11 @@ fn apply(s: &mut Session, editor: &str, command: &str, params: Value) -> Fallibl
 
 /// Whether point `q` lies in a filled island (even-odd over its rings).
 fn covered(copper: &sparksmith_core::model::fill::FilledCopper, q: [f64; 2]) -> bool {
-    let inside = |ring: &[[f64; 2]]| {
+    let inside = |ring: &[sparksmith_core::units::PointNm]| {
         let mut c = false;
         for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let a = a.to_mm_f64();
+            let b = b.to_mm_f64();
             if (a[1] > q[1]) != (b[1] > q[1])
                 && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0]
             {
@@ -95,17 +97,17 @@ fn the_module_keeps_copper_out_of_its_antenna_area_on_the_board() -> Fallible {
         &mut s,
         "Layout",
         "layout.place",
-        json!({"instance": instance, "position": [30.0, 15.0], "rotation_deg": 0.0, "layer": "Top"}),
+        json!({"instance": instance, "position": [30.0, 15.0], "rotation_deg": 0.0, "layer": "top"}),
     )?;
     // A pour over the whole board on the bottom layer.
-    let board = json!({"start": [0.0, 0.0], "segments": [
-        {"line": {"to": [60.0, 0.0]}}, {"line": {"to": [60.0, 40.0]}},
-        {"line": {"to": [0.0, 40.0]}}, {"line": {"to": [0.0, 0.0]}}]});
+    let board = json!({"start": [0, 0], "segments": [
+        {"line": {"to": [60_000_000, 0]}}, {"line": {"to": [60_000_000, 40_000_000]}},
+        {"line": {"to": [0, 40_000_000]}}, {"line": {"to": [0, 0]}}]});
     apply(
         &mut s,
         "Fill",
         "fill.add",
-        json!({"fill": {"name": "pour", "net": null, "layer": "Bottom", "outline": board}}),
+        json!({"fill": {"name": "pour", "net": null, "layer": "bottom", "outline": board}}),
     )?;
     apply(
         &mut s,
@@ -140,7 +142,7 @@ fn the_module_keeps_copper_out_of_its_antenna_area_on_the_board() -> Fallible {
         "Layout",
         "layout.add_via",
         json!({"via": {"net": net, "position": [30.0, 22.5], "drill": 0.3, "diameter": 0.6,
-            "span": "through", "tented": true}}),
+            "span": "through", "tenting": "both"}}),
     )?;
     let checks = sparksmith_core::layout::checks(s.engine().project(), &Default::default());
     let via = checks

@@ -66,20 +66,38 @@ pub fn translate(
     };
     Some(match name {
         "library_pinout_schema" => query("library.pinout_schema", json!({})),
-        "library_pinout_edit" => query(
-            "assist.pinout_edit",
-            some(&[
-                "clear",
-                "format",
-                "device",
-                "variants",
-                "peripherals",
-                "pins",
-                "remove_pins",
-                "rules",
-                "remove_rules",
-            ]),
-        ),
+        "library_pinout_edit" => {
+            let mut params = Map::new();
+            let doc = some(&["clear"]);
+            if doc.as_object().is_some_and(|m| !m.is_empty()) {
+                params.insert("doc".into(), doc);
+            }
+            let header = some(&["format", "device", "variants", "peripherals"]);
+            if header.as_object().is_some_and(|m| !m.is_empty()) {
+                params.insert("header".into(), header);
+            }
+            let mut pins = Map::new();
+            if let Some(v) = input.get("pins") {
+                pins.insert("upsert".into(), v.clone());
+            }
+            if let Some(v) = input.get("remove_pins") {
+                pins.insert("remove".into(), v.clone());
+            }
+            if !pins.is_empty() {
+                params.insert("pins".into(), Value::Object(pins));
+            }
+            let mut rules = Map::new();
+            if let Some(v) = input.get("rules") {
+                rules.insert("upsert".into(), v.clone());
+            }
+            if let Some(v) = input.get("remove_rules") {
+                rules.insert("remove".into(), v.clone());
+            }
+            if !rules.is_empty() {
+                params.insert("rules".into(), Value::Object(rules));
+            }
+            query("assist.pinout_edit", Value::Object(params))
+        }
         "library_pinout_preview" => query("assist.pinout_preview", some(&["target", "document"])),
         "library_pinout_apply" if input["document"].is_object() => {
             let accept = if input["accept"].is_object() {

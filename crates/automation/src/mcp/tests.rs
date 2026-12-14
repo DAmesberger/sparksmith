@@ -380,7 +380,7 @@ fn the_desk_runs_every_request_through_the_gate() -> Fallible<()> {
         assert_eq!(inspect["result"]["revision"], start);
 
         let edit = call(
-            "layout.set_board_size",
+            "board.set_rectangle",
             json!({"size": [40.0, 30.0]}),
             Some(start),
         );
@@ -391,7 +391,7 @@ fn the_desk_runs_every_request_through_the_gate() -> Fallible<()> {
 
         // The same edit again is stale: refused, nothing changes.
         let stale = call(
-            "layout.set_board_size",
+            "board.set_rectangle",
             json!({"size": [50.0, 30.0]}),
             Some(start),
         );

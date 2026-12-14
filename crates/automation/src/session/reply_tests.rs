@@ -16,7 +16,7 @@ fn add_via(session: &Session, position: [f64; 2]) -> Value {
     json!({"command": "project.apply", "params": {
         "expected_revision": revision,
         "operation": {"editor": "Layout", "operation": {"command": "layout.add_via", "params": {
-            "via": {"net": net, "position": position, "drill": 0.3, "diameter": 0.6, "span": "through", "tented": true}
+            "via": {"net": net, "position": position, "drill": 0.3, "diameter": 0.6, "span": "through", "tenting": "both"}
         }}},
     }})
 }
@@ -562,12 +562,16 @@ fn a_local_edit_reports_only_the_objects_it_wrote() -> TestResult {
     engine = sparksmith_core::Engine::from_file(file)?;
     let via = engine.project().vias.first().ok_or("a via")?.clone();
     let mut session = Session::fixture(engine);
+    let next_tenting = match via.tenting {
+        sparksmith_core::model::ViaTenting::None => "both",
+        _ => "none",
+    };
     let reply = ok(session.respond(
         Caller::Operator,
         json!({"command": "project.apply", "params": {
             "expected_revision": session.engine().revision(),
-            "operation": {"editor": "Layout", "operation": {"command": "layout.via_tent", "params": {
-                "id": via.id, "tented": !via.tented
+            "operation": {"editor": "Layout", "operation": {"command": "layout.via_edit", "params": {
+                "ids": [via.id], "tenting": next_tenting
             }}},
         }}),
     ))?;
@@ -671,7 +675,7 @@ fn trimmed_copper_reports_what_whole_documents_report() -> TestResult {
     let mut edits: Vec<Project> = Vec::new();
     // One track changed, one via removed, one track added.
     let mut p = before.clone();
-    p.tracks[1].width += 0.05;
+    p.tracks[1].width_nm = sparksmith_core::units::Nm::new(p.tracks[1].width_nm.get() + 50_000)?;
     p.vias.remove(0);
     let mut t = p.tracks[2].clone();
     t.id = p.next_id;
@@ -685,7 +689,7 @@ fn trimmed_copper_reports_what_whole_documents_report() -> TestResult {
     // The order and one track.
     let mut p = before.clone();
     p.tracks.swap(0, 1);
-    p.tracks[3].width += 0.05;
+    p.tracks[3].width_nm = sparksmith_core::units::Nm::new(p.tracks[3].width_nm.get() + 50_000)?;
     edits.push(p);
     for after in &edits {
         let reported = changes_between(&before, after)?;

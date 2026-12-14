@@ -81,12 +81,12 @@ fn j1_held_at_half_the_width_keeps_its_tracks_when_the_board_widens() -> Fallibl
         .find(|e| e.name.0 == "left")
         .map(|e| e.curve.clone())
         .ok_or("no left edge")?;
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size_mm()[0];
     let x = engine
         .project()
         .placement_of(j1)
         .ok_or("J1 unplaced")?
-        .position[0];
+        .position_mm()[0];
     let original = unconnected(engine.project());
     apply(
         &mut engine,
@@ -106,7 +106,7 @@ fn j1_held_at_half_the_width_keeps_its_tracks_when_the_board_widens() -> Fallibl
     )?;
     let held = unconnected(engine.project());
     let held_errors = errors(engine.project());
-    let held_x = engine.project().placement_of(j1).ok_or("J1")?.position[0];
+    let held_x = engine.project().placement_of(j1).ok_or("J1")?.position_mm()[0];
     println!(
         "board {width} mm, J1 x {x} -> held at {held_x}; unconnected {original:?} -> {held:?}"
     );
@@ -120,7 +120,7 @@ fn j1_held_at_half_the_width_keeps_its_tracks_when_the_board_widens() -> Fallibl
             target: RefillTarget::All,
         }),
     )?;
-    let moved_x = engine.project().placement_of(j1).ok_or("J1")?.position[0];
+    let moved_x = engine.project().placement_of(j1).ok_or("J1")?.position_mm()[0];
     assert!(
         (moved_x - held_x - 5.0).abs() < 1e-6,
         "{held_x} -> {moved_x}"

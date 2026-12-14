@@ -192,8 +192,10 @@ pub fn compute_scorecard(
         .tracks
         .iter()
         .map(|track| {
-            let dx = track.end[0] - track.start[0];
-            let dy = track.end[1] - track.start[1];
+            let s = track.start_mm();
+            let e = track.end_mm();
+            let dx = e[0] - s[0];
+            let dy = e[1] - s[1];
             dx.hypot(dy)
         })
         .sum();

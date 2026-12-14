@@ -102,8 +102,13 @@ fn a_stackup_is_listed_read_taken_and_undone() -> TestResult {
     assert_eq!(board[0]["picked"], true, "{rows}");
     assert_eq!(rows["result"]["result"]["picked"]["id"], "jlc04161h-7628");
     let mut thicker = serde_json::to_value(&session.engine().project().stackup)?;
-    thicker["dielectrics"][0]["thickness_mm"] = json!(0.22);
-    let edited = apply(&mut session, "Layout", "layout.set_stackup", thicker);
+    thicker["dielectrics"][0]["thickness_nm"] = json!(220_000);
+    let edited = apply(
+        &mut session,
+        "Layout",
+        "layout.edit_stackup",
+        json!({"stackup": thicker}),
+    );
     assert_eq!(edited["ok"], true, "{edited}");
     let rows = query(&mut session, json!({"board_mm": 1.6}));
     assert_eq!(rows["result"]["result"].get("picked"), None, "{rows}");

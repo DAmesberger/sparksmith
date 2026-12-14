@@ -202,12 +202,21 @@ fn path_properties(schema: &Value, out: &mut BTreeSet<String>) {
         Value::Object(object) => {
             if let Some(properties) = object.get("properties").and_then(Value::as_object) {
                 // A sheet path (`SheetPath`, the repeated-sheet occurrence)
-                // names no file.
+                // names no file, and `PanelBoardRef.project_path` is stored
+                // panel metadata rather than an immediate filesystem access.
                 let sheet_path = |v: &Value| v.to_string().contains("#/$defs/SheetPath");
+                let panel_meta = |k: &str, v: &Value| {
+                    k == "project_path"
+                        && v.get("description")
+                            .and_then(Value::as_str)
+                            .is_some_and(|d| d.contains("panel/assembly manifest"))
+                };
                 out.extend(
                     properties
                         .iter()
-                        .filter(|(k, v)| looks_like_a_path(k) && !sheet_path(v))
+                        .filter(|(k, v)| {
+                            looks_like_a_path(k) && !sheet_path(v) && !panel_meta(k, v)
+                        })
                         .map(|(k, _)| k.clone()),
                 );
             }
@@ -240,7 +249,7 @@ fn every_path_a_command_can_name_reaches_the_gate() -> Fallible {
         .map(|info| info.id)
         .collect();
     assert_eq!(named, typed);
-    assert_eq!(typed.len(), 23, "{typed:?}");
+    assert_eq!(typed.len(), 24, "{typed:?}");
     let at = "/samples/f";
     let policy = Grant::new(Mode::AllowAll, [PathBuf::from("/allowed")]);
     for (command, params, count) in [
