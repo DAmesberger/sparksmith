@@ -9,7 +9,7 @@
 //! stapled app, signed, notarized and stapled too. Without one, the programs
 //! and the app are signed ad hoc, as every arm64 program must be, and nothing
 //! is notarized.
-use super::signing::{Notary, Signing};
+use super::signing::{Notary, ProfileEntitlements, Signing};
 use super::{Package, VERSION, copy, output};
 use crate::Result;
 use sparksmith_core::product;
@@ -68,14 +68,27 @@ impl Package<'_> {
                 "The texts are in Sparksmith.app/Contents/Resources/licences.",
             )?,
         )?;
-        self.sign_app(&app)?;
+        let work_dir = dir.parent().ok_or("the package folder has no parent")?;
+        let entitlements = if let Some(profile_path) = &self.signing.provisioning_profile {
+            let profile_src = Path::new(profile_path);
+            let profile_bytes =
+                fs::read(profile_src).map_err(|e| format!("{}: {e}", profile_src.display()))?;
+            let parsed = super::signing::extract_profile_entitlements(&profile_bytes)?;
+            copy(profile_src, &contents.join("embedded.provisionprofile"))?;
+            let plist_path = work_dir.join("entitlements.plist");
+            fs::write(&plist_path, parsed.render_plist())?;
+            Some((plist_path, parsed))
+        } else {
+            None
+        };
+        self.sign_app(&app, entitlements.as_ref())?;
+        if let Some((plist_path, _)) = &entitlements {
+            let _ = fs::remove_file(plist_path);
+        }
         if let Some(notary) = &self.signing.notary {
             // The app's own ticket, so it opens offline once copied out of the
             // disk image or unpacked from the updater's zip.
-            let submitted = dir
-                .parent()
-                .ok_or("the package folder has no parent")?
-                .join("notarize.zip");
+            let submitted = work_dir.join("notarize.zip");
             zip_app(&app, &submitted)?;
             notarize(notary, &submitted, out)?;
             fs::remove_file(&submitted)?;
@@ -86,7 +99,7 @@ impl Package<'_> {
         let dmg = out.join(format!("{name}.dmg"));
         disk_image(dir, &dmg)?;
         if self.signing.developer_id() {
-            sign(&self.signing, &dmg, false)?;
+            sign(&self.signing, &dmg, false, None)?;
         }
         if let Some(notary) = &self.signing.notary {
             notarize(notary, &dmg, out)?;
@@ -96,38 +109,62 @@ impl Package<'_> {
     }
 
     /// Sign the programs inside the app, then the app; check the result.
-    fn sign_app(&self, app: &Path) -> Result<()> {
-        if self.signing.rcodesign_args(true).is_some() {
+    fn sign_app(
+        &self,
+        app: &Path,
+        entitlements: Option<&(PathBuf, ProfileEntitlements)>,
+    ) -> Result<()> {
+        let entitlements_path = entitlements
+            .map(|(path, _)| path.to_str().ok_or("entitlements path is not UTF-8"))
+            .transpose()?;
+        if self
+            .signing
+            .rcodesign_args(true, entitlements_path)
+            .is_some()
+        {
             // `rcodesign sign --for-notarization` signs the bundle and every
             // nested Mach-O binary in `Contents/MacOS/` recursively with the
             // hardened runtime, Apple's RFC 3161 timestamp, and the Apple CA
             // intermediate chain.
-            sign(&self.signing, app, true)?;
+            sign(&self.signing, app, true, entitlements_path)?;
         } else {
             let programs = app.join("Contents/MacOS");
             for (_, binary) in super::PROGRAMS {
-                sign(&self.signing, &programs.join(binary), true)?;
+                sign(
+                    &self.signing,
+                    &programs.join(binary),
+                    true,
+                    entitlements_path,
+                )?;
             }
-            sign(&self.signing, app, true)?;
+            sign(&self.signing, app, true, entitlements_path)?;
         }
         output(
             Command::new("codesign")
                 .args(["--verify", "--deep", "--strict", "--verbose=2"])
                 .arg(app),
         )?;
+        if let Some((_, expected)) = entitlements {
+            let xml = output(
+                Command::new("codesign")
+                    .args(["-d", "--entitlements", ":-"])
+                    .arg(app),
+            )?;
+            super::signing::verify_entitlements_output(&xml, expected)?;
+        }
         Ok(())
     }
 }
 
 /// Sign `path` as `signing` says (`runtime`: a program or the app).
-fn sign(signing: &Signing, path: &Path, runtime: bool) -> Result<()> {
-    if let Some((bin, args)) = signing.rcodesign_args(runtime) {
+fn sign(signing: &Signing, path: &Path, runtime: bool, entitlements: Option<&str>) -> Result<()> {
+    if let Some((bin, args)) = signing.rcodesign_args(runtime, entitlements) {
         output(Command::new(bin).args(args).arg(path))?;
         return Ok(());
     }
     output(
         Command::new("codesign")
-            .args(signing.codesign_args(runtime))
+            .args(signing.codesign_args(runtime, entitlements))
             .arg(path),
     )
     .map_err(|err| super::signing::diagnose_codesign_error(&err.to_string()))?;

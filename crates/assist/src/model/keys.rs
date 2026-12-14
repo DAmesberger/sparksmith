@@ -266,16 +266,41 @@ fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
         .map_err(|e| Error::Config(format!("the system keychain: {e}")))
 }
 
+fn keyring_get_raw(service: &str, account: &str) -> Result<Option<String>> {
+    entry(service, account).and_then(|e| match e.get_password() {
+        Ok(text) => Ok(Some(text)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(Error::Config(format!("the system keychain: {err}"))),
+    })
+}
+
+fn keyring_set_raw(service: &str, account: &str, text: &str) -> Result<()> {
+    entry(service, account)?
+        .set_password(text)
+        .map_err(|e| Error::Config(format!("the system keychain: {e}")))
+}
+
+fn keyring_delete_raw(service: &str, account: &str) -> Result<bool> {
+    match entry(service, account)?.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(Error::Config(format!("the system keychain: {e}"))),
+    }
+}
+
 impl Store for OsKeychain {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
-        let from_keyring = match entry(service, account).and_then(|e| match e.get_password() {
-            Ok(text) => Ok(Some(text)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(Error::Config(format!("the system keychain: {err}"))),
-        }) {
-            Ok(Some(text)) => return Ok(Some(text)),
-            other => other,
-        };
+        #[cfg(target_os = "macos")]
+        let from_keychain = super::macos_keychain::resolve_or_fallback(
+            super::macos_keychain::get(service, account),
+            Error::Config,
+            || keyring_get_raw(service, account),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let from_keychain = keyring_get_raw(service, account);
+        if let Ok(Some(text)) = from_keychain {
+            return Ok(Some(text));
+        }
         let normalized_account = account.trim().trim_end_matches('/');
         if service == crate::registry::account::SERVICE
             && (normalized_account == sparksmith_io::settings::DEFAULT_REGISTRY_URL
@@ -287,20 +312,36 @@ impl Store for OsKeychain {
                 return Ok(Some(trimmed.to_owned()));
             }
         }
-        from_keyring
+        from_keychain
     }
 
     fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
-        entry(service, account)?
-            .set_password(text)
-            .map_err(|e| Error::Config(format!("the system keychain: {e}")))
+        #[cfg(target_os = "macos")]
+        {
+            super::macos_keychain::resolve_or_fallback(
+                super::macos_keychain::set(service, account, text),
+                Error::Config,
+                || keyring_set_raw(service, account, text),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            keyring_set_raw(service, account, text)
+        }
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<bool> {
-        match entry(service, account)?.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(Error::Config(format!("the system keychain: {e}"))),
+        #[cfg(target_os = "macos")]
+        {
+            super::macos_keychain::resolve_or_fallback(
+                super::macos_keychain::delete(service, account),
+                Error::Config,
+                || keyring_delete_raw(service, account),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            keyring_delete_raw(service, account)
         }
     }
 }
@@ -684,6 +725,95 @@ mod tests {
         cached.set("svc", "acct", "tok-fresh")?;
         assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("tok-fresh"));
         assert_eq!(backing.gets.load(Ordering::SeqCst), 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn protected_keychain_routing_falls_back_only_on_missing_entitlement() -> Result<()> {
+        use crate::model::macos_keychain::{ProtectedOutcome, resolve_or_fallback};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RoutedStore {
+            entitled: AtomicBool,
+            protected: Memory,
+            legacy: Memory,
+            legacy_gets: AtomicUsize,
+        }
+
+        impl Store for RoutedStore {
+            fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+                let outcome = if self.entitled.load(Ordering::SeqCst) {
+                    ProtectedOutcome::Available(
+                        self.protected
+                            .get(service, account)
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    ProtectedOutcome::MissingEntitlement
+                };
+                resolve_or_fallback(outcome, Error::Config, || {
+                    self.legacy_gets.fetch_add(1, Ordering::SeqCst);
+                    self.legacy.get(service, account)
+                })
+            }
+
+            fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {
+                let outcome = if self.entitled.load(Ordering::SeqCst) {
+                    ProtectedOutcome::Available(
+                        self.protected
+                            .set(service, account, text)
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    ProtectedOutcome::MissingEntitlement
+                };
+                resolve_or_fallback(outcome, Error::Config, || {
+                    self.legacy.set(service, account, text)
+                })
+            }
+
+            fn delete(&self, service: &str, account: &str) -> Result<bool> {
+                let outcome = if self.entitled.load(Ordering::SeqCst) {
+                    ProtectedOutcome::Available(
+                        self.protected
+                            .delete(service, account)
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    ProtectedOutcome::MissingEntitlement
+                };
+                resolve_or_fallback(outcome, Error::Config, || {
+                    self.legacy.delete(service, account)
+                })
+            }
+        }
+
+        let backing = RoutedStore {
+            entitled: AtomicBool::new(true),
+            protected: Memory::default(),
+            legacy: Memory::default(),
+            legacy_gets: AtomicUsize::new(0),
+        };
+        backing.legacy.set("svc", "acct", "legacy-token")?;
+        let local_cache = KeychainCache::new();
+        let cached = CachedStore {
+            inner: &backing,
+            cache: &local_cache,
+        };
+
+        // Signed app with no Data Protection Keychain entry returns None without probing legacy.
+        assert!(cached.get("svc", "acct")?.is_none());
+        assert_eq!(backing.legacy_gets.load(Ordering::SeqCst), 0);
+
+        // Unsigned binary without entitlement falls back cleanly to legacy keyring.
+        local_cache.clear();
+        backing.entitled.store(false, Ordering::SeqCst);
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("legacy-token"));
+        assert_eq!(backing.legacy_gets.load(Ordering::SeqCst), 1);
+        // Subsequent read is served from cache without touching legacy again.
+        assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("legacy-token"));
+        assert_eq!(backing.legacy_gets.load(Ordering::SeqCst), 1);
 
         Ok(())
     }

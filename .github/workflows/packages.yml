@@ -58,6 +58,7 @@ jobs:
           MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
           MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
           MAC_KEYCHAIN_PASSWORD: ${{ secrets.MAC_KEYCHAIN_PASSWORD }}
+          MAC_PROVISIONING_PROFILE: ${{ secrets.MAC_PROVISIONING_PROFILE }}
           APPSTORE_API_KEY_P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
           APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
           APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
@@ -96,6 +97,13 @@ jobs:
           mkdir "$work"
           ditto -x -k packages/sparksmith-*.app.zip "$work"
           codesign --verify --deep --strict --verbose=2 "$work/Sparksmith.app"
+          if [ -n "${SPARKSMITH_MAC_PROVISIONING_PROFILE:-}" ]; then
+            entitlements=$(codesign -d --entitlements :- "$work/Sparksmith.app")
+            case "$entitlements" in
+              *keychain-access-groups*) ;;
+              *) echo "::error::Sparksmith.app is missing keychain-access-groups entitlement" >&2; exit 1 ;;
+            esac
+          fi
           if [ -n "$SPARKSMITH_EXPECT_NOTARIZED" ]; then
             xcrun stapler validate "$work/Sparksmith.app"
             spctl --assess --type execute --verbose=4 "$work/Sparksmith.app"

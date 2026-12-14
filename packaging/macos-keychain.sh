@@ -27,6 +27,10 @@ setup() {
     echo "::error::macOS Developer ID signing requires these repository secrets:$missing (docs/releasing.md)"
     exit 1
   fi
+  if [ "${SPARKSMITH_MAC_PROVISIONING_REQUIRED:-0}" = "1" ] && [ -z "${MAC_PROVISIONING_PROFILE:-}" ]; then
+    echo "::error::SPARKSMITH_MAC_PROVISIONING_REQUIRED=1 requires repository secret MAC_PROVISIONING_PROFILE (docs/releasing.md)"
+    exit 1
+  fi
 
   local secrets="${RUNNER_TEMP:-/tmp}/signing-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
   mkdir -p -m 700 "$secrets"
@@ -43,8 +47,20 @@ setup() {
     printf '%s' "$MAC_CERTIFICATE_P12" | base64 --decode > "$secrets/certificate.p12"
     printf '%s' "$MAC_CERTIFICATE_PASSWORD" > "$secrets/p12-password"
     printf '%s' "$APPSTORE_API_KEY_P8" > "$secrets/AuthKey.p8"
+    if [ -n "${MAC_PROVISIONING_PROFILE:-}" ]; then
+      printf '%s' "$MAC_PROVISIONING_PROFILE" | base64 --decode > "$secrets/embedded.provisionprofile"
+    fi
   )
   chmod 600 "$secrets/certificate.p12" "$secrets/p12-password" "$secrets/AuthKey.p8"
+  local profile_path=""
+  if [ -n "${MAC_PROVISIONING_PROFILE:-}" ]; then
+    if [ ! -s "$secrets/embedded.provisionprofile" ]; then
+      echo "::error::MAC_PROVISIONING_PROFILE decoded to an empty file"
+      exit 1
+    fi
+    chmod 600 "$secrets/embedded.provisionprofile"
+    profile_path="$secrets/embedded.provisionprofile"
+  fi
 
   local rcodesign_bin=""
   if command -v rcodesign >/dev/null 2>&1; then
@@ -102,6 +118,9 @@ setup() {
       echo "SPARKSMITH_MAC_P12=$secrets/certificate.p12"
       echo "SPARKSMITH_MAC_P12_PASSWORD_FILE=$secrets/p12-password"
       echo "SPARKSMITH_NOTARY_KEY=$secrets/AuthKey.p8"
+      if [ -n "$profile_path" ]; then
+        echo "SPARKSMITH_MAC_PROVISIONING_PROFILE=$profile_path"
+      fi
     } >> "$GITHUB_ENV"
   fi
 }
