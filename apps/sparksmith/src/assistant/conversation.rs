@@ -28,7 +28,7 @@ impl AssistantMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Guided => "Guided",
-            Self::FullAuto => "Full Auto",
+            Self::FullAuto => "Full auto",
         }
     }
 
@@ -113,6 +113,10 @@ pub struct CallRow {
     pub state: RowState,
     pub input: String,
     pub reply: String,
+    /// When the tool call began running (used to measure elapsed seconds).
+    pub started: Option<std::time::Instant>,
+    /// Measured duration once settled (`Done` / `Refused`), in seconds.
+    pub elapsed_secs: Option<f32>,
 }
 
 /// A question for the person: the gate's Ask.
@@ -764,6 +768,8 @@ impl Conversation {
                     state: RowState::Running,
                     input: String::new(),
                     reply: String::new(),
+                    started: Some(std::time::Instant::now()),
+                    elapsed_secs: None,
                 }));
                 self.items.len() - 1
             }
@@ -784,6 +790,7 @@ impl Conversation {
                 row.line = call_line(name, &input);
                 row.input = detail(&serde_json::to_string_pretty(&input).unwrap_or_default());
                 row.state = RowState::Running;
+                row.started.get_or_insert_with(std::time::Instant::now);
                 if let Some(phase) = inferred {
                     self.active_phase = Some(phase);
                 }
@@ -791,10 +798,16 @@ impl Conversation {
             CallState::Done { reply, .. } => {
                 row.reply = detail(&reply);
                 row.state = RowState::Done;
+                if row.elapsed_secs.is_none() {
+                    row.elapsed_secs = row.started.map(|s| s.elapsed().as_secs_f32());
+                }
             }
             CallState::Refused { reply } => {
                 row.reply = detail(&reply);
                 row.state = RowState::Refused;
+                if row.elapsed_secs.is_none() {
+                    row.elapsed_secs = row.started.map(|s| s.elapsed().as_secs_f32());
+                }
             }
             CallState::NotRun { why } => row.state = RowState::NotRun(why),
         }

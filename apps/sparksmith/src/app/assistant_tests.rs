@@ -138,13 +138,17 @@ fn the_column_opens_by_key_and_button_folds_docks_and_leaves_the_canvas_room() -
     );
     // The canvas keeps the rest: the application bar and ribbon still show.
     ax.find_prefix(Role::Button, "Command palette")?;
-    // Fold to the strip, and back.
+    // Fold to the strip via the `…` overflow menu, and back.
+    ax.button("Assistant menu")?;
+    ax.settle();
     ax.button("Fold the assistant")?;
     let unfold = ax.find(Role::Button, "Unfold the assistant")?;
     assert!(unfold.rect.left() > SMALL.x - crate::assistant::STRIP_WIDTH - 1.0);
     assert!(!ax.has(Role::Button, "Send"));
     ax.button("Unfold the assistant")?;
-    // Dock left.
+    // Dock left via the `…` overflow menu.
+    ax.button("Assistant menu")?;
+    ax.settle();
     ax.button("Dock the assistant left")?;
     ax.settle();
     let close = ax.find(Role::Button, "Close the assistant")?;
@@ -951,14 +955,10 @@ fn a_long_state_in_the_header_stops_short_of_its_buttons() -> Fallible {
     ax.app.assistant.conversation.state = State::Window;
     ax.settle();
     let state = ax.find_prefix(Role::Label, "Waiting for you")?;
-    let buttons = [
-        "Dock the assistant left",
-        "Fold the assistant",
-        "Close the assistant",
-    ]
-    .into_iter()
-    .map(|name| ax.find(Role::Button, name))
-    .collect::<Result<Vec<_>, _>>()?;
+    let buttons = ["New chat", "Assistant menu", "Close the assistant"]
+        .into_iter()
+        .map(|name| ax.find(Role::Button, name))
+        .collect::<Result<Vec<_>, _>>()?;
     let first = buttons
         .iter()
         .map(|b| b.rect.left())
@@ -1099,4 +1099,180 @@ fn the_dock_button_shows_the_side_it_docks_to() {
         assert!(!resolved.placeholder, "{shown} has no master");
         assert_eq!(resolved.master, icon);
     }
+}
+
+/// Wave 3 Track 2 UI refresh verification:
+/// - Clean Idle header (`Assistant · EU Hybrid`, `+` New chat, `…` menu, `×` Close;
+///   no duplicate `"Ready"`, no idle mission box, no misleading `"?"` report icon).
+/// - Quiet composer balance chip (`€100.00`) opening the `"AI Balance & Usage"` drawer.
+/// - Single 6-stage progress rail during a live `build-board` run with subtle active
+///   privacy mode badge preserved alongside consistent panel chrome.
+#[test]
+fn wave3_assistant_header_balance_six_stage_rail_and_privacy_badge() -> Fallible {
+    use sparksmith_assist::model::{AiPrivacyMode, Provider};
+    use sparksmith_assist::workflow::event::StepRow;
+
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.window = egui::vec2(1280.0, 800.0);
+    let mut profile = ModelProfile::openai_compatible("auto", 128_000);
+    profile.provider = Provider::SparksmithAccount;
+    ax.app.assistant.model = Some(ChatModel {
+        profile,
+        connect: Arc::new(|| Err("unused".into())),
+    });
+    ax.key_with(egui::Key::A, shift_command());
+    ax.settle();
+    ax.app.assistant.active_is_sparksmith = true;
+    ax.app.assistant.conversation.state = State::Idle;
+    ax.app.assistant.conversation.provider = Some(Provider::SparksmithAccount);
+    ax.app.assistant.conversation.ai_privacy_mode = AiPrivacyMode::EuHybrid;
+    ax.app.assistant.account_ai = Some(serde_json::from_value(json!({
+        "balance_neur": 100_000_000_000_i64,
+        "available_neur": 100_000_000_000_i64,
+        "month_neur": 1_250_000_000_i64,
+        "month_start": 1_765_000_000_u64,
+        "allowed": true,
+        "search": {
+            "few_results": 1,
+            "semantic": true,
+            "included_per_month": 500,
+            "included_remaining": 42
+        }
+    }))?);
+    ax.settle();
+
+    // 1. Idle state: zero duplicate "Ready", zero idle mission box, canonical privacy mode,
+    //    no "NL" jargon in the composer chip, and all 4 starter rows visible.
+    assert!(
+        !ax.texts.iter().any(|t| t == "Ready"),
+        "idle header must not draw duplicate 'Ready': {:?}",
+        ax.texts
+    );
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("42 NL")),
+        "composer chip must not show raw 'NL' jargon: {:?}",
+        ax.texts
+    );
+    assert!(ax.has(Role::Button, "AI privacy mode: EU Hybrid"));
+    assert!(ax.has(Role::Button, "New chat"));
+    assert!(ax.has(Role::Button, "Assistant menu"));
+    assert!(ax.has(Role::Button, "Close the assistant"));
+    assert!(!ax.has(Role::Button, "Report an issue with this AI session"));
+    for starter in [
+        "Build a complete PCB",
+        "Floorplan and autoroute this board",
+        "Create a part from a datasheet",
+        "Import a KiCad project",
+    ] {
+        assert!(ax.has(Role::Button, starter), "missing starter {starter}");
+    }
+
+    // Clicking the quiet balance chip opens the AI Balance & Usage drawer.
+    ax.button("€100.00")?;
+    ax.settle();
+    assert!(
+        ax.texts.iter().any(|t| t == "AI Balance & Usage"),
+        "balance drawer did not open: {:?}",
+        ax.texts
+    );
+    assert!(
+        ax.texts.iter().any(|t| t.contains("42 / 500")),
+        "included searches should stay inside AI Balance & Usage drawer: {:?}",
+        ax.texts
+    );
+    ax.button("Close")?;
+    ax.settle();
+
+    // 2. Running build-board workflow: 11 steps collapse into 6-stage rail,
+    //    and EU Sovereign badge stays clearly visible during the live run.
+    ax.app.assistant.conversation.ai_privacy_mode = AiPrivacyMode::EuSovereign;
+    ax.app.assistant.conversation.locked_sovereign = true;
+    ax.app.assistant.conversation.start_mission_workflow(
+        "build-board",
+        &[
+            StepRow {
+                id: "ask".into(),
+                title: "Board requirements".into(),
+            },
+            StepRow {
+                id: "inspect_project".into(),
+                title: "Inspect project".into(),
+            },
+            StepRow {
+                id: "requirements_and_parts".into(),
+                title: "Requirements & parts".into(),
+            },
+            StepRow {
+                id: "schematic_and_erc".into(),
+                title: "Schematic & ERC".into(),
+            },
+            StepRow {
+                id: "floorplan_anchor_lock".into(),
+                title: "Floorplan & anchor lock".into(),
+            },
+            StepRow {
+                id: "placement_picker".into(),
+                title: "3-option placement".into(),
+            },
+            StepRow {
+                id: "autoroute_repair".into(),
+                title: "Autoroute & repair".into(),
+            },
+            StepRow {
+                id: "route_report".into(),
+                title: "Route report".into(),
+            },
+            StepRow {
+                id: "issues".into(),
+                title: "Check issues".into(),
+            },
+            StepRow {
+                id: "visual_critique_fab".into(),
+                title: "Visual critique & fab".into(),
+            },
+            StepRow {
+                id: "summary".into(),
+                title: "Build board".into(),
+            },
+        ],
+    );
+    for done in [
+        "ask",
+        "inspect_project",
+        "requirements_and_parts",
+        "schematic_and_erc",
+    ] {
+        ax.app.assistant.conversation.set_mission_step_done(done);
+    }
+    ax.app
+        .assistant
+        .conversation
+        .set_mission_step_active("floorplan_anchor_lock");
+    ax.app.assistant.conversation.state = State::Running;
+    ax.settle();
+
+    assert!(
+        ax.texts.iter().any(|t| t == "Stage 3 of 6 · Floorplan"),
+        "expected 6-stage progress caption: {:?}",
+        ax.texts
+    );
+    assert!(
+        ax.has(Role::Button, "AI privacy mode: EU Sovereign"),
+        "privacy badge must stay visible during live runs: {}",
+        ax.dump()
+    );
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("EU Sovereign (Locked)")),
+        "must not print '(Locked)' text suffix: {:?}",
+        ax.texts
+    );
+    assert!(ax.has(Role::Button, "Assistant menu"));
+    assert!(ax.has(Role::Button, "Close the assistant"));
+
+    // Clicking New chat resets back to clean Idle state.
+    ax.button("New chat")?;
+    ax.settle();
+    assert!(ax.app.assistant.conversation.mission_checklist.is_empty());
+    assert!(ax.app.assistant.conversation.items.is_empty());
+    Ok(())
 }

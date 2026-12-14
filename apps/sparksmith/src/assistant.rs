@@ -19,6 +19,7 @@
 //! a chip, as does a path typed or pasted; the chat attaches it, and a
 //! workflow's files input is filled from it.
 mod conversation;
+pub mod labels;
 mod markdown;
 pub mod mentions;
 pub mod plugin_worker;
@@ -38,11 +39,14 @@ use sparksmith_assist::chat::ChatLibrary;
 use sparksmith_assist::model::{AiPrivacyMode, Message, Provider};
 use sparksmith_automation::Session;
 use sparksmith_core::Document;
-use sparksmith_ui::chat_cards;
+use sparksmith_ui::chat_cards::{self, CardVariant, ChipTone, StepState};
 use sparksmith_ui::mission_cards;
 use sparksmith_ui::subagent_cards;
 use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::ui_kit::{self, Button, type_face};
+use sparksmith_ui::ui_kit::{
+    self, Button, ModeTooltips, StageSegment, mode_segmented_control,
+    stage_progress_bar_with_states, starter_list_row, type_face,
+};
 use std::collections::HashSet;
 use worker::{ChatModel, Job, RunJob, ToolRequest};
 
@@ -105,6 +109,10 @@ pub enum Action {
     /// Go on after the person's limit the turn of summary `id` stopped at:
     /// one more turn within the same limits.
     Continue(u64),
+    /// Start a fresh conversation on the open project (stops any running turn).
+    NewChat,
+    /// Open Settings › AI focused on the canonical AI privacy mode preference.
+    OpenAiModeSettings,
     /// Open the unified in-app feedback modal pre-populated from an AI turn
     /// (`Some(turn_id)`) or from the Assistant header (`None`).
     ReportIssue {
@@ -132,8 +140,6 @@ pub enum Action {
     ProposalAlternative(sparksmith_core::Id),
     /// Open Floorplan view and frame the elements of a proposal.
     ProposalShow(sparksmith_core::Id),
-    /// Select AI privacy routing mode when connected to `ai.sparksmith.io`.
-    SelectPrivacyMode(AiPrivacyMode),
     /// Lock selected mechanical anchors (`layout.placement_lock` + `plan.edge_lock`) or skip.
     MissionAnchorLock {
         card_id: u64,
@@ -581,6 +587,36 @@ impl Assistant {
         };
     }
 
+    /// Start a fresh conversation on the open project, preserving panel chrome,
+    /// provider/balance state, privacy policy, and Guided/Full auto preference.
+    pub fn new_chat(&mut self) {
+        self.stop();
+        let old = std::mem::take(self);
+        let mut next = Self {
+            open: old.open,
+            folded: old.folded,
+            dock: old.dock,
+            model: old.model,
+            model_limits: old.model_limits,
+            library: old.library,
+            allowed_session: old.allowed_session,
+            permissions: old.permissions,
+            signed_in: old.signed_in,
+            active_provider_label: old.active_provider_label,
+            active_is_sparksmith: old.active_is_sparksmith,
+            account_ai: old.account_ai,
+            ..Self::default()
+        };
+        next.conversation.mode = old.conversation.mode;
+        next.conversation.provider = old.conversation.provider;
+        next.conversation.ai_privacy_mode = old.conversation.ai_privacy_mode;
+        next.conversation.locked_sovereign = old.conversation.locked_sovereign;
+        next.conversation.plan_locked_sovereign = old.conversation.plan_locked_sovereign;
+        next.conversation.allowed_ai_modes = old.conversation.allowed_ai_modes;
+        next.conversation.hub_project = old.conversation.hub_project;
+        *self = next;
+    }
+
     /// The folded column: the state dot and the button that unfolds it.
     pub fn strip(&mut self, ui: &mut Ui) -> Vec<Action> {
         let t = Tokens::get();
@@ -633,6 +669,10 @@ impl Assistant {
         });
         host.show_edge(ui, composer_panel, composer_frame, |ui| {
             kit::rule(ui);
+            if self.balance_popover_open {
+                self.render_balance_drawer(ui, &mut actions);
+                ui.add_space(t.space_4);
+            }
             self.render_checkpoint_banner(ui, &mut actions);
             self.slash_menu(ui, cards, &mut actions);
             self.mention_menu(ui);
@@ -783,76 +823,101 @@ impl Assistant {
 
     fn header(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = Tokens::get();
+        let busy = self.conversation.state.busy();
+        let has_active_workflow = !self.conversation.mission_checklist.is_empty()
+            && (self.run.is_some()
+                || busy
+                || self
+                    .conversation
+                    .mission_checklist
+                    .iter()
+                    .any(|s| s.state == MissionStepState::Active));
+        let show_privacy = self.active_is_sparksmith
+            || self.conversation.provider == Some(Provider::SparksmithAccount);
+
         ui.horizontal(|ui| {
             ui.set_min_height(t.control_height);
-            state_dot(ui, &self.conversation.state);
-            ui.label(
-                egui::RichText::new("Assistant")
-                    .font(type_face::semibold(t.font_heading))
-                    .color(t.text),
-            );
-            // The buttons first, from the right: the mode toggle takes the room
-            // left beside them without ever crowding or clipping.
+            ui.spacing_mut().item_spacing.x = t.space_6;
+
+            // Consistent panel chrome on the right in both Idle and Running states:
+            // `+` New chat, `…` overflow menu (Report an issue…, Dock left/right, Fold), `×` Close.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_2;
                 if icon_button(ui, "close", "Close the assistant").clicked() {
                     actions.push(Action::Close);
                 }
-                let fold = match self.dock {
-                    Dock::Right => "chevron_right",
-                    Dock::Left => "chevron",
-                };
-                if icon_button(ui, fold, "Fold the assistant").clicked() {
-                    actions.push(Action::Fold(true));
-                }
-                let (other, icon, tip) = dock_button(self.dock);
-                if icon_button(ui, icon, tip).clicked() {
-                    actions.push(Action::Dock(other));
-                }
-                if icon_button(ui, "help", "Report an issue with this AI session").clicked() {
-                    actions.push(Action::ReportIssue { turn_id: None });
-                }
-                // Compact Guided / Full Auto mode pill selector.
-                for mode in AssistantMode::ALL.into_iter().rev() {
-                    let active = self.conversation.mode == mode;
-                    let style = if active {
-                        Button::SmallSelected
-                    } else {
-                        Button::Small
-                    };
-                    let tip = match mode {
-                        AssistantMode::Guided => {
-                            "Guided (default): pause at engineering checkpoints to inspect, drag parts, or steer"
-                        }
-                        AssistantMode::FullAuto => {
-                            "Full Auto: flow end-to-end unless you click Pause or send a steering note"
-                        }
-                    };
-                    if ui_kit::button(ui, mode.label(), style)
-                        .on_hover_text(tip)
-                        .clicked()
-                        && !active
-                    {
-                        actions.push(Action::SetMode(mode));
-                    }
-                }
-            });
-        });
 
-        // Row 2: Live state + always-visible AI Provider & Balance chip.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = t.space_6;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.render_balance_chip(ui, actions);
+                let more_resp = overflow_menu_button(ui, "Assistant menu");
+                let (other_dock, _, dock_label) = dock_button(self.dock);
+                ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup)
+                    .menu(&more_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                    .show(|ui| {
+                        crate::kit::form(ui, |ui| {
+                            ui.set_min_width(184.0);
+                            if menu_row(ui, "New chat").clicked() {
+                                actions.push(Action::NewChat);
+                            }
+                            if menu_row(ui, dock_label).clicked() {
+                                actions.push(Action::Dock(other_dock));
+                            }
+                            if menu_row(ui, "Fold the assistant").clicked() {
+                                actions.push(Action::Fold(true));
+                            }
+                            kit::rule(ui);
+                            if menu_row(ui, "AI privacy & settings…").clicked() {
+                                actions.push(Action::OpenAiModeSettings);
+                            }
+                            if menu_row(ui, "Report an issue…").clicked() {
+                                actions.push(Action::ReportIssue { turn_id: None });
+                            }
+                        });
+                    });
+
+                if icon_button(ui, "plus", "New chat").clicked() {
+                    actions.push(Action::NewChat);
+                }
+
+                // Subtle active AI Privacy Mode badge during live runs so NDA / EU Sovereign
+                // users always have confirmation of the active tier.
+                if show_privacy && (busy || has_active_workflow) {
+                    self.render_privacy_mode_indicator(ui, true, actions);
+                }
+
+                // Left side fills remaining width without ever colliding with the chrome buttons.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    kit::note_line(ui, self.conversation.state.label());
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    state_dot(ui, &self.conversation.state);
+                    let heading = if has_active_workflow {
+                        workflow_header_title(self.conversation.active_workflow_id.as_deref())
+                    } else {
+                        "Assistant"
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(heading)
+                                .font(type_face::semibold(t.font_heading))
+                                .color(t.text),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                    if self.conversation.state == State::Window {
+                        kit::note_line(ui, self.conversation.state.label());
+                    } else if show_privacy && !busy && !has_active_workflow {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("·")
+                                    .size(t.font_small)
+                                    .color(t.form_dim),
+                            )
+                            .selectable(false),
+                        );
+                        self.render_privacy_mode_indicator(ui, false, actions);
+                    }
                 });
             });
         });
-
-        // Expandable Per-Category AI Usage Breakdown drawer.
-        if self.balance_popover_open {
-            self.render_balance_drawer(ui, actions);
-        }
 
         match &self.conversation.state {
             State::NotSetUp(why) => {
@@ -880,77 +945,219 @@ impl Assistant {
             }
             _ => {}
         }
-        self.render_mission_header(ui, actions);
+        self.render_mission_stage_rail(ui);
     }
 
-    fn render_balance_chip(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        if self.active_is_sparksmith {
-            let label = match &self.account_ai {
-                Some(ai) => {
-                    let eur = sparksmith_assist::model::account::format_eur(ai.available_neur);
-                    if let Some(rem) = ai.search.and_then(|s| s.included_remaining) {
-                        format!("Sparksmith AI · {eur} · {rem} NL")
-                    } else {
-                        format!("Sparksmith AI · {eur}")
+    /// Quiet privacy mode indicator in the header: links straight to `Settings › AI`
+    /// (single source of truth). Shows a subtle lock glyph + tooltip when locked to
+    /// `EU Sovereign` (never `"EU Sovereign (Locked)"`).
+    fn render_privacy_mode_indicator(
+        &self,
+        ui: &mut Ui,
+        as_badge: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let t = Tokens::get();
+        let locked = self.conversation.locked_sovereign || self.conversation.plan_locked_sovereign;
+        let label = if locked {
+            labels::privacy_mode_label(AiPrivacyMode::EuSovereign)
+        } else if let Some(wire) = self
+            .conversation
+            .relay_telemetry
+            .as_ref()
+            .and_then(|meta| meta.mode.as_deref())
+        {
+            labels::privacy_mode_label_from_wire(wire)
+        } else {
+            labels::privacy_mode_label(self.conversation.ai_privacy_mode)
+        };
+        let tooltip = if self.conversation.locked_sovereign {
+            format!("{label} (locked by Hub project policy) · Click to open Settings › AI")
+        } else if self.conversation.plan_locked_sovereign {
+            format!("{label} (plan policy) · Click to manage in Settings › AI")
+        } else {
+            format!("AI privacy mode: {label} · Click to change in Settings › AI")
+        };
+
+        let resp = if as_badge {
+            let tone = if locked || label == labels::privacy_mode_label(AiPrivacyMode::EuSovereign)
+            {
+                ChipTone::Success
+            } else {
+                ChipTone::Muted
+            };
+            let style = tone.style(&t);
+            let frame = egui::Frame::NONE
+                .fill(style.fill)
+                .stroke(egui::Stroke::new(1.0, style.border))
+                .corner_radius(t.radius_sm)
+                .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8));
+            let inner = ui_kit::Container::show_backing(ui, frame, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_4;
+                    if locked {
+                        let (icon_rect, _) = ui.allocate_exact_size(
+                            vec2(t.font_small, t.font_small),
+                            egui::Sense::hover(),
+                        );
+                        sparksmith_ui::icons::paint_on(
+                            ui.painter(),
+                            icon_rect,
+                            "shield",
+                            None,
+                            1.0,
+                        );
                     }
-                }
-                None if self.balance_loading => "Sparksmith AI · …".to_owned(),
-                None => "Sparksmith AI".to_owned(),
-            };
-            let style = if self.balance_popover_open {
-                Button::SmallSelected
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(label)
+                                .font(type_face::medium(t.font_small))
+                                .color(style.ink),
+                        )
+                        .selectable(false),
+                    );
+                });
+            });
+            ui.interact(
+                inner.response.rect,
+                ui.make_persistent_id("assistant-privacy-badge"),
+                egui::Sense::click(),
+            )
+        } else {
+            let font = egui::FontId::proportional(t.font_small);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), t.form_dim);
+            let lock_w = if locked {
+                t.font_small + t.space_4
             } else {
-                Button::Small
+                0.0
             };
-            if ui_kit::button(ui, &label, style)
-                .on_hover_text("View Sparksmith AI balance & per-category usage breakdown")
-                .clicked()
-            {
-                self.balance_popover_open = !self.balance_popover_open;
-                if self.balance_popover_open && self.account_ai.is_none() && !self.balance_loading {
-                    actions.push(Action::RefreshBalance);
-                }
+            let size = vec2(
+                lock_w + galley.size().x + t.space_4,
+                galley.size().y.max(t.font_small) + t.space_4,
+            );
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(rect, t.radius_sm, t.hover);
             }
+            let ink = if resp.hovered() {
+                t.form_ink
+            } else {
+                t.form_dim
+            };
+            let mut x = rect.left() + t.space_2;
+            if locked {
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(x + t.font_small * 0.5, rect.center().y),
+                    vec2(t.font_small, t.font_small),
+                );
+                sparksmith_ui::icons::paint_on(ui.painter(), icon_rect, "shield", None, 1.0);
+                x += t.font_small + t.space_4;
+            }
+            let text_galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+            ui.painter().galley(
+                egui::pos2(x, rect.center().y - text_galley.size().y / 2.0),
+                text_galley,
+                ink,
+            );
+            resp
+        };
+
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip);
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("AI privacy mode: {label}"),
+            )
+        });
+        if resp.clicked() {
+            actions.push(Action::OpenAiModeSettings);
+        }
+    }
+
+    /// Quiet clickable balance button in the composer footer (`"€17.00"` — no
+    /// `"Sparksmith AI · ... · 500 NL"` jargon; full breakdown opens in the
+    /// `"AI Balance & Usage"` drawer).
+    fn render_balance_footer_chip(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = Tokens::get();
+        let label_and_tip: Option<(String, &'static str)> = if self.active_is_sparksmith
+            || self.conversation.provider == Some(Provider::SparksmithAccount)
+        {
+            let text = match &self.account_ai {
+                Some(ai) => sparksmith_assist::model::account::format_eur(ai.available_neur),
+                None if self.balance_loading => "…".to_owned(),
+                None => "Balance".to_owned(),
+            };
+            Some((
+                text,
+                "Sparksmith AI balance & usage (click for breakdown and included searches)",
+            ))
         } else if let Some(provider_label) = &self.active_provider_label {
-            if self.signed_in {
-                let switch_label = match &self.account_ai {
-                    Some(ai) => format!(
-                        "Use Sparksmith AI ({})",
-                        sparksmith_assist::model::account::format_eur(ai.available_neur)
-                    ),
-                    None => "Use Sparksmith AI".to_owned(),
-                };
-                if ui_kit::button(ui, &switch_label, Button::Small)
-                    .on_hover_text("Switch active provider to your signed-in Sparksmith AI account")
-                    .clicked()
-                {
-                    actions.push(Action::SwitchToSparksmithAi);
-                }
-            }
-            let badge = format!("BYOK · {provider_label}");
-            let style = if self.balance_popover_open {
-                Button::SmallSelected
-            } else {
-                Button::Small
-            };
-            if ui_kit::button(ui, &badge, style)
-                .on_hover_text("Active AI provider (click for provider & usage details)")
-                .clicked()
-            {
-                self.balance_popover_open = !self.balance_popover_open;
-            }
+            Some((
+                provider_label.clone(),
+                "Active AI provider (click for provider & usage details)",
+            ))
         } else if self.signed_in
             && let Some(ai) = &self.account_ai
         {
-            let label = format!(
-                "Sparksmith AI · {}",
-                sparksmith_assist::model::account::format_eur(ai.available_neur)
+            Some((
+                sparksmith_assist::model::account::format_eur(ai.available_neur),
+                "View Sparksmith AI credit balance & usage",
+            ))
+        } else {
+            None
+        };
+
+        let Some((text, tip)) = label_and_tip else {
+            return;
+        };
+        let font = egui::FontId::proportional(t.font_small);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.clone(), font.clone(), t.form_dim);
+        let size = vec2(
+            galley.size().x + t.space_8,
+            t.control_height.min(galley.size().y + t.space_6),
+        );
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        if self.balance_popover_open {
+            ui.painter().rect(
+                rect,
+                t.radius_sm,
+                t.pref_well,
+                egui::Stroke::new(1.0, t.control_border),
+                egui::StrokeKind::Inside,
             );
-            if ui_kit::button(ui, &label, Button::Small)
-                .on_hover_text("View Sparksmith AI credit balance & usage")
-                .clicked()
-            {
-                self.balance_popover_open = !self.balance_popover_open;
+        } else if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+        }
+        let ink = if self.balance_popover_open || resp.hovered() {
+            t.form_ink
+        } else {
+            t.form_dim
+        };
+        let text_galley = ui.painter().layout_no_wrap(text.clone(), font, ink);
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - text_galley.size().x / 2.0,
+                rect.center().y - text_galley.size().y / 2.0,
+            ),
+            text_galley,
+            ink,
+        );
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            self.balance_popover_open = !self.balance_popover_open;
+            if self.balance_popover_open && self.account_ai.is_none() && !self.balance_loading {
+                actions.push(Action::RefreshBalance);
             }
         }
     }
@@ -1080,140 +1287,137 @@ impl Assistant {
         };
         let t = Tokens::get();
         let stage = checkpoint_stage_label(step);
-        chat_cards::card(ui, &format!("Checkpoint · {stage}"), "Guided", |ui| {
-            if !summary.is_empty() {
-                chat_cards::line(ui, summary);
-            }
-            chat_cards::note(
-                ui,
-                "Inspect or drag parts on canvas, send a steering note below, or continue.",
-            );
-            let buttons = [
-                chat_cards::FooterButton::new("Switch to Full Auto"),
-                chat_cards::FooterButton::primary("Continue →"),
-            ];
-            match chat_cards::footer(ui, &buttons) {
-                Some(0) => actions.push(Action::SetMode(AssistantMode::FullAuto)),
-                Some(1) => actions.push(Action::ContinueCheckpoint),
-                _ => {}
-            }
-        });
+        chat_cards::card_with_variant(
+            ui,
+            CardVariant::Decision,
+            &format!("Checkpoint · {stage}"),
+            "Guided",
+            |ui| {
+                if !summary.is_empty() {
+                    chat_cards::line(ui, summary);
+                }
+                chat_cards::note(
+                    ui,
+                    "Inspect or drag parts on canvas, send a steering note below, or continue.",
+                );
+                let buttons = [
+                    chat_cards::FooterButton::new("Switch to Full auto"),
+                    chat_cards::FooterButton::primary("Continue →"),
+                ];
+                match chat_cards::footer(ui, &buttons) {
+                    Some(0) => actions.push(Action::SetMode(AssistantMode::FullAuto)),
+                    Some(1) => actions.push(Action::ContinueCheckpoint),
+                    _ => {}
+                }
+            },
+        );
         ui.add_space(t.space_4);
     }
 
-    fn render_mission_header(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let connected_relay = self.conversation.provider == Some(Provider::SparksmithAccount);
-        let has_phase = self.conversation.active_phase.is_some();
-        let has_steps = !self.conversation.mission_checklist.is_empty();
-        let has_telemetry = connected_relay && self.conversation.relay_telemetry.is_some();
-        if !has_phase && !has_steps && !has_telemetry && !connected_relay {
+    /// Single 6-stage horizontal progress rail shown ONLY while a workflow run
+    /// is active (never rendered when idle — eliminates duplicate `"Ready"` and
+    /// competing progress indicators).
+    fn render_mission_stage_rail(&mut self, ui: &mut Ui) {
+        let has_workflow = !self.conversation.mission_checklist.is_empty()
+            && (self.run.is_some()
+                || self.conversation.state.busy()
+                || self
+                    .conversation
+                    .mission_checklist
+                    .iter()
+                    .any(|s| s.state == MissionStepState::Active));
+        if !has_workflow {
             return;
         }
-        let phase_label = self
-            .conversation
-            .active_phase
-            .map_or("Ready", |phase| phase.label());
-        let steps: Vec<mission_cards::MissionStepView<'_>> = self
-            .conversation
-            .mission_checklist
+        let t = Tokens::get();
+        let stages = map_mission_steps_to_stages(
+            self.conversation.active_workflow_id.as_deref(),
+            &self.conversation.mission_checklist,
+        );
+        if stages.is_empty() {
+            return;
+        }
+        ui.add_space(t.space_6);
+        let segments: Vec<StageSegment<'_>> = stages
             .iter()
-            .map(|step| mission_cards::MissionStepView {
-                id: &step.id,
-                title: &step.title,
-                status: match step.state {
-                    MissionStepState::Pending => mission_cards::MissionStepStatus::Pending,
-                    MissionStepState::Active => mission_cards::MissionStepStatus::Active,
-                    MissionStepState::Done => mission_cards::MissionStepStatus::Done,
-                    MissionStepState::Warning => mission_cards::MissionStepStatus::Warning,
-                },
+            .map(|stage| StageSegment {
+                label: stage.label.as_str(),
+                state: stage.state,
             })
             .collect();
-        let telemetry = if connected_relay {
-            self.conversation.relay_telemetry.as_ref().map(|meta| {
-                mission_cards::RelayTelemetryView {
-                    mode: meta.mode.as_deref(),
-                    phase: meta.phase.as_deref(),
-                }
-            })
-        } else {
-            None
-        };
-        let privacy_mode = match self.conversation.ai_privacy_mode {
-            AiPrivacyMode::EuSovereign => mission_cards::PrivacyModeOption::EuSovereign,
-            AiPrivacyMode::EuHybrid => mission_cards::PrivacyModeOption::EuHybrid,
-            AiPrivacyMode::Frontier => mission_cards::PrivacyModeOption::Frontier,
-        };
-        let view = mission_cards::MissionHeaderView {
-            phase_label,
-            steps: &steps,
-            telemetry,
-            connected_relay,
-            privacy_mode,
-            locked_sovereign: self.conversation.locked_sovereign,
-            plan_locked_sovereign: self.conversation.plan_locked_sovereign,
-            allowed_modes: &self.conversation.allowed_ai_modes,
-        };
-        ui.add_space(Tokens::get().space_4);
-        if let Some(mission_cards::MissionHeaderAction::SelectPrivacyMode(chosen)) =
-            mission_cards::mission_header_bar(ui, &view)
+        let _ = stage_progress_bar_with_states(ui, &segments);
+
+        // Show active / warning steps inside the current stage as crisp single rows.
+        let active_stage = stages
+            .iter()
+            .find(|s| s.state == StepState::Running || s.state == StepState::Check);
+        if let Some(stage) = active_stage
+            && !stage.steps.is_empty()
         {
-            let mode = match chosen {
-                mission_cards::PrivacyModeOption::EuSovereign => AiPrivacyMode::EuSovereign,
-                mission_cards::PrivacyModeOption::EuHybrid => AiPrivacyMode::EuHybrid,
-                mission_cards::PrivacyModeOption::Frontier => AiPrivacyMode::Frontier,
-            };
-            actions.push(Action::SelectPrivacyMode(mode));
+            ui.add_space(t.space_2);
+            for (title, state) in &stage.steps {
+                if matches!(state, StepState::Running | StepState::Check) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_6;
+                        let _ = chat_cards::render_step_mark_sized(ui, *state, t.font_small);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .size(t.font_small)
+                                    .color(t.form_ink),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    });
+                }
+            }
         }
-        if !self.conversation.mission_checklist.is_empty() {
-            let total = self.conversation.mission_checklist.len();
+
+        // Optional unified disclosure (`kit::disclosure_header`) to inspect all steps.
+        if self.conversation.mission_checklist.len() > 1 {
+            ui.add_space(t.space_2);
             let done = self
                 .conversation
                 .mission_checklist
                 .iter()
                 .filter(|s| s.state == MissionStepState::Done)
                 .count();
-            let toggle_label = if self.mission_stages_open {
-                format!("▾ Stages ({done}/{total})")
-            } else {
-                format!("▸ Stages ({done}/{total})")
-            };
-            ui.add_space(Tokens::get().space_4);
-            if ui_kit::button(ui, &toggle_label, Button::Small).clicked() {
-                self.mission_stages_open = !self.mission_stages_open;
-            }
+            let total = self.conversation.mission_checklist.len();
+            let toggle_title = format!("Steps ({done}/{total})");
+            let id = ui.make_persistent_id("assistant-mission-steps-disclosure");
+            let _ = ui_kit::disclosure_header(ui, id, &toggle_title, &mut self.mission_stages_open);
             if self.mission_stages_open {
-                ui.add_space(Tokens::get().space_4);
-                let indices: Vec<String> = (1..=total).map(|i| format!("{i:02}")).collect();
-                let badges: Vec<&'static str> = self
-                    .conversation
-                    .mission_checklist
-                    .iter()
-                    .map(|step| match step.state {
-                        MissionStepState::Done => "Done",
-                        MissionStepState::Active => "Running",
-                        MissionStepState::Warning => "Check",
-                        MissionStepState::Pending => "Pending",
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: t.space_12 as i8,
+                        right: 0,
+                        top: t.space_2 as i8,
+                        bottom: t.space_2 as i8,
                     })
-                    .collect();
-                let stage_cards: Vec<mission_cards::MissionStageCard<'_>> = self
-                    .conversation
-                    .mission_checklist
-                    .iter()
-                    .enumerate()
-                    .map(|(i, step)| mission_cards::MissionStageCard {
-                        index: &indices[i],
-                        title: &step.title,
-                        summary: "",
-                        badge: badges[i],
-                        status: match step.state {
-                            MissionStepState::Pending => mission_cards::MissionStepStatus::Pending,
-                            MissionStepState::Active => mission_cards::MissionStepStatus::Active,
-                            MissionStepState::Done => mission_cards::MissionStepStatus::Done,
-                            MissionStepState::Warning => mission_cards::MissionStepStatus::Warning,
-                        },
-                    })
-                    .collect();
-                mission_cards::mission_stage_stack(ui, &stage_cards);
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = t.space_2;
+                        for step in &self.conversation.mission_checklist {
+                            let state = mission_step_state(step.state);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = t.space_6;
+                                let _ = chat_cards::render_step_mark_sized(ui, state, t.font_small);
+                                let ink = match state {
+                                    StepState::Running | StepState::Check => t.form_ink,
+                                    _ => t.form_dim,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&step.title)
+                                            .size(t.font_small)
+                                            .color(ink),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            });
+                        }
+                    });
             }
         }
     }
@@ -1250,14 +1454,15 @@ impl Assistant {
         let mut index = 0usize;
         while index < items_len {
             ui.add_space(t.space_6);
-            // Group consecutive `Item::Call` rows into one sleek collapsible
-            // Activity Group pill so the transcript stays calm and scannable.
+            // Render 1–3 consecutive tool calls directly as calm human-readable rows
+            // (`✓ Placed J1, U1 · 0.4 s`); collapse 4+ consecutive calls into one
+            // Activity Group disclosure so long runs stay scannable.
             if matches!(self.conversation.items[index], Item::Call(_)) {
                 let start = index;
                 while index < items_len && matches!(self.conversation.items[index], Item::Call(_)) {
                     index += 1;
                 }
-                let group_open = self.expanded_groups.contains(&start);
+                let run_len = index - start;
                 let rows: Vec<&CallRow> = self.conversation.items[start..index]
                     .iter()
                     .filter_map(|item| match item {
@@ -1270,66 +1475,61 @@ impl Assistant {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(120));
                 }
-                ui.push_id(("assistant-call-group", start), |ui| {
-                    let level = if summary.running {
-                        Some(kit::severity::Level::Info)
-                    } else if summary.refused > 0 {
-                        Some(kit::severity::Level::Warning)
-                    } else {
-                        Some(kit::severity::Level::Ok)
-                    };
-                    if disclosure(ui, group_open, &summary.headline, &summary.status, level)
-                        .clicked()
-                    {
-                        toggled_group = Some(start);
-                    }
-                    if group_open {
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin {
-                                left: t.space_12 as i8,
-                                right: 0,
-                                top: t.space_2 as i8,
-                                bottom: t.space_2 as i8,
-                            })
-                            .show(ui, |ui| {
-                                for offset in start..index {
-                                    let row_open = self.expanded.contains(&offset);
-                                    if let Item::Call(row) = &self.conversation.items[offset] {
-                                        let (word, row_level) = match &row.state {
-                                            RowState::Writing => ("writing".to_owned(), None),
-                                            RowState::Running => ("running".to_owned(), None),
-                                            RowState::Done => {
-                                                ("done".to_owned(), Some(kit::severity::Level::Ok))
-                                            }
-                                            RowState::Refused => (
-                                                "refused".to_owned(),
-                                                Some(kit::severity::Level::Warning),
-                                            ),
-                                            RowState::NotRun(why) => (
-                                                format!("not run: {why}"),
-                                                Some(kit::severity::Level::ToDo),
-                                            ),
-                                        };
-                                        ui.push_id(("assistant-call-row", offset), |ui| {
-                                            if disclosure(ui, row_open, &row.line, &word, row_level)
-                                                .clicked()
-                                            {
-                                                toggled = Some(offset);
-                                            }
-                                            if row_open {
-                                                kit::note(ui, "Input");
-                                                detail(ui, &row.input);
-                                                if !row.reply.is_empty() {
-                                                    kit::note(ui, "Reply");
-                                                    detail(ui, &row.reply);
-                                                }
-                                            }
-                                        });
-                                    }
+                if run_len <= 3 {
+                    for offset in start..index {
+                        let row_open = self.expanded.contains(&offset);
+                        if let Item::Call(row) = &self.conversation.items[offset] {
+                            ui.push_id(("assistant-call-row", offset), |ui| {
+                                if render_call_row(ui, row, row_open) {
+                                    toggled = Some(offset);
                                 }
                             });
+                        }
                     }
-                });
+                } else {
+                    let group_open = self.expanded_groups.contains(&start);
+                    ui.push_id(("assistant-call-group", start), |ui| {
+                        let step_state = if summary.running {
+                            StepState::Running
+                        } else if summary.refused > 0 {
+                            StepState::Check
+                        } else {
+                            StepState::Done
+                        };
+                        if disclosure_step(
+                            ui,
+                            group_open,
+                            &summary.headline,
+                            &summary.status,
+                            Some(step_state),
+                        )
+                        .clicked()
+                        {
+                            toggled_group = Some(start);
+                        }
+                        if group_open {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: t.space_12 as i8,
+                                    right: 0,
+                                    top: t.space_2 as i8,
+                                    bottom: t.space_2 as i8,
+                                })
+                                .show(ui, |ui| {
+                                    for offset in start..index {
+                                        let row_open = self.expanded.contains(&offset);
+                                        if let Item::Call(row) = &self.conversation.items[offset] {
+                                            ui.push_id(("assistant-call-row", offset), |ui| {
+                                                if render_call_row(ui, row, row_open) {
+                                                    toggled = Some(offset);
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                }
                 continue;
             }
             let open = self.expanded.contains(&index);
@@ -2035,7 +2235,6 @@ impl Assistant {
 
     fn composer(&mut self, ui: &mut Ui, now: &Now, edit_rows: usize, actions: &mut Vec<Action>) {
         let t = Tokens::get();
-        kit::note(ui, &now.context);
         let id = Self::composer_id();
         // Enter sends (or Steers mid-run), Shift+Enter breaks the line.
         let focused = ui.memory(|m| m.has_focus(id));
@@ -2094,80 +2293,152 @@ impl Assistant {
         let line = ui.text_style_height(&egui::TextStyle::Body);
         let edit_height = line * edit_rows as f32 + t.space_8 * 2.0;
         let min_edit_height = line * COMPOSER_ROWS as f32 + t.space_8 * 2.0;
-        egui::ScrollArea::vertical()
-            .id_salt("assistant-composer-scroll")
-            .max_height(edit_height)
-            .min_scrolled_height(min_edit_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let edit = egui::TextEdit::multiline(&mut self.composer)
-                    .id(id)
-                    .hint_text(if answering {
-                        "Answer the card, or in your own words here"
-                    } else if busy && !stopping {
-                        "Steer mid-run… (Enter sends without stopping)"
-                    } else {
-                        "Ask about this design… @ adds a file"
-                    })
-                    .desired_rows(edit_rows)
-                    .desired_width(ui.available_width())
-                    .char_limit(MAX_MESSAGE_BYTES);
-                if ui.add(edit).changed() {
-                    self.chip_paths(ui.ctx(), false);
-                }
-            });
-        ui.add_space(t.space_2);
-        kit::actions(ui, |ui| {
-            if busy {
-                if stopping {
-                    let _ = ui_kit::button(ui, "Stopping…", Button::Enabled(false));
+        let box_frame = egui::Frame::NONE
+            .fill(t.input_fill())
+            .stroke(egui::Stroke::new(
+                1.0,
+                if focused {
+                    t.form_primary
                 } else {
-                    if ui_kit::button(ui, "Stop", Button::Enabled(true)).clicked() {
-                        actions.push(Action::Stop);
+                    t.control_border
+                },
+            ))
+            .corner_radius(t.radius_md)
+            .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_4 as i8));
+        ui_kit::Container::show_backing(ui, box_frame, |ui| {
+            ui.set_width((ui.available_width()).max(80.0));
+            egui::ScrollArea::vertical()
+                .id_salt("assistant-composer-scroll")
+                .max_height(edit_height)
+                .min_scrolled_height(min_edit_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.composer)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(if answering {
+                            "Answer the card, or in your own words here"
+                        } else if busy && !stopping {
+                            "Steer the run…"
+                        } else {
+                            "Ask about this board, or describe a change. @ adds a file"
+                        })
+                        .desired_rows(edit_rows)
+                        .desired_width(ui.available_width())
+                        .char_limit(MAX_MESSAGE_BYTES);
+                    if ui.add(edit).changed() {
+                        self.chip_paths(ui.ctx(), false);
                     }
-                    if can_pause_resume {
-                        if paused {
-                            if kit::primary(ui, "Resume", true).clicked() {
-                                actions.push(Action::Resume);
+                });
+            ui.add_space(t.space_4);
+            ui.horizontal(|ui| {
+                ui.set_min_height(t.control_height);
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_4;
+                    if busy {
+                        if stopping {
+                            let _ = ui_kit::button(ui, "Stopping…", Button::Enabled(false));
+                        } else {
+                            if answering {
+                                if kit::primary(ui, "Send", can_send).clicked() {
+                                    actions.push(Action::Send);
+                                }
+                            } else if can_pause_resume
+                                && kit::primary(ui, "Steer ↵", can_steer).clicked()
+                            {
+                                actions.push(Action::Steer);
                             }
-                        } else if ui_kit::button(ui, "Pause", Button::Normal).clicked() {
-                            actions.push(Action::Pause);
+                            if can_pause_resume {
+                                if paused {
+                                    if kit::primary(ui, "Resume", true).clicked() {
+                                        actions.push(Action::Resume);
+                                    }
+                                } else if ui_kit::button(ui, "Pause", Button::Small).clicked() {
+                                    actions.push(Action::Pause);
+                                }
+                            }
+                            if ui_kit::button(ui, "Stop", Button::Small).clicked() {
+                                actions.push(Action::Stop);
+                            }
                         }
-                    }
-                    if answering {
+                        // Quiet status + mode summary on the left during runs, with live usage in hover tooltip.
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if self.conversation.state == State::Running {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                            }
+                            let mode_word = self.conversation.mode.label();
+                            let state_word = match self.conversation.state {
+                                State::Waiting => "waiting for your review",
+                                State::Paused => "paused",
+                                State::Stopping => "stopping…",
+                                State::Window => "waiting for dialog",
+                                _ => "working…",
+                            };
+                            let status = format!("{mode_word} · {state_word}");
+                            let usage = &self.conversation.usage;
+                            let seconds = usage.seconds.max(self.conversation.elapsed_seconds());
+                            let usd = self.conversation.live_usd_estimate();
+                            let mut tip = usage_line(
+                                usage.requests,
+                                usage.tokens,
+                                seconds,
+                                usage.usage_estimated,
+                                usd,
+                            );
+                            if usd.is_some() {
+                                tip.push('\n');
+                                tip.push_str(sparksmith_assist::usage::BYO_USD_ESTIMATE_TOOLTIP);
+                            }
+                            let _ = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(status)
+                                            .size(t.font_small)
+                                            .color(t.form_dim),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                )
+                                .on_hover_text(tip);
+                        });
+                    } else {
                         if kit::primary(ui, "Send", can_send).clicked() {
                             actions.push(Action::Send);
                         }
-                    } else if can_pause_resume && kit::primary(ui, "Steer ↵", can_steer).clicked()
-                    {
-                        actions.push(Action::Steer);
+                        self.render_balance_footer_chip(ui, actions);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = t.space_6;
+                            let mut guided = self.conversation.mode.is_guided();
+                            let tooltips = ModeTooltips {
+                                guided: "Guided (default): pause at engineering checkpoints to inspect, drag parts, or steer",
+                                full_auto: "Full auto: flow end-to-end unless you click Pause or send a steering note",
+                            };
+                            if mode_segmented_control(ui, &mut guided, tooltips).changed() {
+                                let next = if guided {
+                                    AssistantMode::Guided
+                                } else {
+                                    AssistantMode::FullAuto
+                                };
+                                actions.push(Action::SetMode(next));
+                            }
+                            if ui.available_width() >= 48.0 {
+                                let _ = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&now.context)
+                                                .size(t.font_small)
+                                                .color(t.form_dim),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(&now.context);
+                            }
+                        });
                     }
-                }
-            } else if kit::primary(ui, "Send", can_send).clicked() {
-                actions.push(Action::Send);
-            }
-            if matches!(self.conversation.state, State::Running | State::Paused) {
-                let usage = &self.conversation.usage;
-                let seconds = usage.seconds.max(self.conversation.elapsed_seconds());
-                let usd = self.conversation.live_usd_estimate();
-                if self.conversation.state == State::Running {
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(1));
-                }
-                let response = kit::note(
-                    ui,
-                    &usage_line(
-                        usage.requests,
-                        usage.tokens,
-                        seconds,
-                        usage.usage_estimated,
-                        usd,
-                    ),
-                );
-                if usd.is_some() {
-                    response.on_hover_text(sparksmith_assist::usage::BYO_USD_ESTIMATE_TOOLTIP);
-                }
-            }
+                });
+            });
         });
     }
 }
@@ -2225,7 +2496,7 @@ pub fn summarize_call_group(rows: &[&CallRow]) -> CallGroupSummary {
     let headline = format!("{activity} · {count} {actions_word}");
     let status = if running {
         active_line
-            .map(short_tool_label)
+            .map(|line| short_tool_label(&labels::call_row_label(line, "", true).plain()))
             .unwrap_or_else(|| "working…".to_owned())
     } else if refused > 0 {
         format!("{refused} refused")
@@ -2494,13 +2765,309 @@ fn icon_button(ui: &mut Ui, icon: &str, label: &str) -> egui::Response {
     response.on_hover_text(label)
 }
 
-/// A one-line row that expands: its text, and a state at its end.
-pub(crate) fn disclosure(
+/// Overflow `…` icon button in the Assistant header.
+fn overflow_menu_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(t.control_height, t.control_height),
+        egui::Sense::click(),
+    );
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let ink = if response.hovered() || response.has_focus() {
+        t.form_ink
+    } else {
+        t.form_dim
+    };
+    let c = rect.center();
+    let r = 1.4_f32;
+    for dx in [-4.5_f32, 0.0, 4.5] {
+        ui.painter()
+            .circle_filled(egui::pos2(c.x + dx, c.y), r, ink);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+/// One full-width menu item inside the Assistant `…` overflow popup.
+fn menu_row(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let width = ui.available_width().max(140.0);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let text_galley = kit::text::one_line(
+        ui,
+        label,
+        egui::FontId::proportional(t.font_label),
+        t.form_ink,
+        (width - 2.0 * t.space_8).max(0.0),
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + t.space_8,
+            rect.center().y - text_galley.size().y / 2.0,
+        ),
+        text_galley,
+        t.form_ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn workflow_header_title(workflow_id: Option<&str>) -> &'static str {
+    match workflow_id {
+        Some("build-board") => "Build board",
+        Some("plan-and-route") => "Floorplan & autoroute",
+        Some("part-design") => "Part design",
+        Some("kicad-import") => "KiCad import",
+        _ => "Assistant",
+    }
+}
+
+fn mission_step_state(state: MissionStepState) -> StepState {
+    match state {
+        MissionStepState::Pending => StepState::Pending,
+        MissionStepState::Active => StepState::Running,
+        MissionStepState::Done => StepState::Done,
+        MissionStepState::Warning => StepState::Check,
+    }
+}
+
+struct MappedStage {
+    label: String,
+    state: StepState,
+    steps: Vec<(String, StepState)>,
+}
+
+/// Map workflow steps (including the 11-step `build-board` workflow) into a
+/// single canonical 6-stage rail (`Requirements`, `Schematic`, `Floorplan`,
+/// `Placement`, `Routing`, `Review & Fab`).
+fn map_mission_steps_to_stages(
+    workflow_id: Option<&str>,
+    steps: &[conversation::MissionStep],
+) -> Vec<MappedStage> {
+    const SIX_STAGES: [&str; 6] = [
+        "Requirements",
+        "Schematic",
+        "Floorplan",
+        "Placement",
+        "Routing",
+        "Review & Fab",
+    ];
+    let is_build_board = workflow_id == Some("build-board")
+        || steps.iter().any(|s| {
+            matches!(
+                s.id.as_str(),
+                "requirements_and_parts"
+                    | "schematic_and_erc"
+                    | "floorplan_anchor_lock"
+                    | "placement_picker"
+                    | "autoroute_repair"
+                    | "visual_critique_fab"
+            )
+        });
+    if !is_build_board {
+        return steps
+            .iter()
+            .map(|s| {
+                let st = mission_step_state(s.state);
+                MappedStage {
+                    label: s.title.clone(),
+                    state: st,
+                    steps: vec![(s.title.clone(), st)],
+                }
+            })
+            .collect();
+    }
+
+    let mut buckets: [Vec<(String, StepState)>; 6] = Default::default();
+    for step in steps {
+        let idx = match step.id.as_str() {
+            "ask" | "inspect_project" | "requirements_and_parts" | "01" => 0,
+            "schematic_and_erc" | "02" => 1,
+            "floorplan_anchor_lock" | "anchor_lock" | "03" => 2,
+            "placement_picker" | "04" => 3,
+            "autoroute_repair" | "route_report" | "issues" | "05" => 4,
+            "visual_critique_fab" | "summary" | "06" => 5,
+            _ => {
+                let lower = step.title.to_ascii_lowercase();
+                if lower.contains("schematic") || lower.contains("erc") {
+                    1
+                } else if lower.contains("floorplan") || lower.contains("anchor") {
+                    2
+                } else if lower.contains("place") {
+                    3
+                } else if lower.contains("route")
+                    || lower.contains("drc")
+                    || lower.contains("issue")
+                {
+                    4
+                } else if lower.contains("fab")
+                    || lower.contains("critique")
+                    || lower.contains("review")
+                {
+                    5
+                } else {
+                    0
+                }
+            }
+        };
+        buckets[idx].push((step.title.clone(), mission_step_state(step.state)));
+    }
+
+    SIX_STAGES
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| {
+            let group = std::mem::take(&mut buckets[i]);
+            let state = if group.iter().any(|(_, s)| *s == StepState::Check) {
+                StepState::Check
+            } else if group.iter().any(|(_, s)| *s == StepState::Running) {
+                StepState::Running
+            } else if !group.is_empty() && group.iter().all(|(_, s)| *s == StepState::Done) {
+                StepState::Done
+            } else if group.iter().any(|(_, s)| *s == StepState::Done) {
+                StepState::Running
+            } else {
+                StepState::Pending
+            };
+            MappedStage {
+                label: label.to_owned(),
+                state,
+                steps: group,
+            }
+        })
+        .collect()
+}
+
+/// Render a single human-readable tool call row (`✓ Placed J1, U1 · 0.4 s`)
+/// using [`chat_cards::render_step_mark`], with raw tool ID (`layout.place_part`)
+/// and raw JSON `Input` / `Reply` tucked cleanly inside a `Details` disclosure.
+/// Returns `true` when the row's expanded state was toggled.
+fn render_call_row(ui: &mut Ui, row: &CallRow, open: bool) -> bool {
+    let t = Tokens::get();
+    let running = matches!(row.state, RowState::Writing | RowState::Running);
+    let step_state = match &row.state {
+        RowState::Writing | RowState::Running => StepState::Running,
+        RowState::Done => StepState::Done,
+        RowState::Refused => StepState::Check,
+        RowState::NotRun(_) => StepState::Skipped,
+    };
+    let label = labels::call_row_label(&row.line, &row.input, running);
+    let right_text = match &row.state {
+        RowState::Writing => "writing…".to_owned(),
+        RowState::Running => "running".to_owned(),
+        RowState::Done => row
+            .elapsed_secs
+            .map(labels::format_duration)
+            .unwrap_or_else(|| "done".to_owned()),
+        RowState::Refused => "refused".to_owned(),
+        RowState::NotRun(why) => format!("not run: {why}"),
+    };
+
+    let width = ui.available_width().max(0.0);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
+    }
+    let mark_size = t.font_label;
+    let mark_center = egui::pos2(rect.left() + t.space_6 + mark_size * 0.5, rect.center().y);
+    chat_cards::paint_step_mark(ui.painter(), mark_center, mark_size, step_state);
+    let left = mark_center.x + mark_size * 0.5 + t.space_6;
+
+    let state_galley = kit::text::one_line(
+        ui,
+        &right_text,
+        egui::FontId::proportional(t.font_small),
+        t.form_dim,
+        (width * 0.35).max(0.0),
+    );
+    let state_left = rect.right() - t.space_4 - state_galley.size().x;
+    let text_room = (state_left - t.space_8 - left).max(0.0);
+
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label.verb,
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(t.font_label), t.form_ink),
+    );
+    if let Some(sub) = &label.detail
+        && !sub.is_empty()
+    {
+        job.append(
+            &format!("  {sub}"),
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(t.font_label), t.form_dim),
+        );
+    }
+    job.wrap.max_width = text_room;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        t.form_ink,
+    );
+    ui.painter().galley(
+        egui::pos2(state_left, rect.center().y - state_galley.size().y / 2.0),
+        state_galley,
+        t.form_dim,
+    );
+
+    let plain = label.plain();
+    let accessible = format!("{plain}: {right_text}");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, open, &accessible)
+    });
+    let clicked = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{plain} · Click for Details ({})", row.line))
+        .clicked();
+
+    if open {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: t.space_16 as i8,
+                right: 0,
+                top: t.space_2 as i8,
+                bottom: t.space_4 as i8,
+            })
+            .show(ui, |ui| {
+                let mut details_open = true;
+                let details_id = ui.make_persistent_id(("call-details", row.request, row.call));
+                let _ = ui_kit::disclosure_header(ui, details_id, "Details", &mut details_open);
+                if details_open {
+                    kit::note(ui, &format!("Command: {}", row.line));
+                    if !row.input.is_empty() {
+                        kit::note(ui, "Input");
+                        detail(ui, &row.input);
+                    }
+                    if !row.reply.is_empty() {
+                        kit::note(ui, "Reply");
+                        detail(ui, &row.reply);
+                    }
+                }
+            });
+    }
+    clicked
+}
+
+/// A one-line disclosure row backed by [`kit::disclosure`] and [`chat_cards::paint_step_mark`].
+pub(crate) fn disclosure_step(
     ui: &mut Ui,
     open: bool,
     text: &str,
     state: &str,
-    level: Option<kit::severity::Level>,
+    step_state: Option<StepState>,
 ) -> egui::Response {
     let t = Tokens::get();
     let width = ui.available_width().max(0.0);
@@ -2513,9 +3080,9 @@ pub(crate) fn disclosure(
     let icon = egui::pos2(rect.left() + t.space_8, rect.center().y);
     kit::disclosure(ui.painter(), icon, open, t.form_dim);
     let mut left = icon.x + t.space_8;
-    if let Some(level) = level {
+    if let Some(step) = step_state {
         let glyph = egui::pos2(left + t.space_6, rect.center().y);
-        kit::severity_glyph(ui.painter(), glyph, t.font_label, level);
+        chat_cards::paint_step_mark(ui.painter(), glyph, t.font_label, step);
         left = glyph.x + t.space_8;
     }
     let state_galley = kit::text::one_line(
@@ -2529,7 +3096,7 @@ pub(crate) fn disclosure(
     let galley = kit::text::one_line(
         ui,
         text,
-        egui::FontId::monospace(t.font_small),
+        egui::FontId::proportional(t.font_label),
         t.text,
         (state_left - t.space_8 - left).max(0.0),
     );
@@ -2548,11 +3115,30 @@ pub(crate) fn disclosure(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, open, &name)
     });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if cut {
         response.on_hover_text(text)
     } else {
         response
     }
+}
+
+/// A one-line row that expands: its text, and a state at its end.
+pub(crate) fn disclosure(
+    ui: &mut Ui,
+    open: bool,
+    text: &str,
+    state: &str,
+    level: Option<kit::severity::Level>,
+) -> egui::Response {
+    let step = level.map(|lvl| match lvl {
+        kit::severity::Level::Ok => StepState::Done,
+        kit::severity::Level::Info => StepState::Running,
+        kit::severity::Level::Warning => StepState::Check,
+        kit::severity::Level::Error => StepState::Failed,
+        kit::severity::Level::ToDo => StepState::Pending,
+    });
+    disclosure_step(ui, open, text, state, step)
 }
 
 /// An expanded row's text: monospace, small, selectable.
@@ -2580,26 +3166,23 @@ pub(crate) fn detail(ui: &mut Ui, text: &str) {
 /// The person's message: the context line, attachment chips and the text.
 fn you(ui: &mut Ui, text: &str, context: &str, attachments: &[String]) {
     let t = Tokens::get();
-    egui::Frame::NONE
-        .fill(t.panel_header)
-        .corner_radius(t.radius_lg)
-        .inner_margin(egui::Margin::same(t.space_8 as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    let _ = chat_cards::card_frame(ui, CardVariant::Decision, |ui| {
+        if !context.is_empty() {
             kit::note(ui, context);
-            if !attachments.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for name in attachments {
-                        chat_cards::file_chip(ui, name, false);
-                    }
-                });
-            }
-            ui.add(
-                egui::Label::new(egui::RichText::new(text).size(t.font_body).color(t.text))
-                    .wrap()
-                    .selectable(true),
-            );
-        });
+        }
+        if !attachments.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for name in attachments {
+                    chat_cards::file_chip(ui, name, false);
+                }
+            });
+        }
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).size(t.font_body).color(t.text))
+                .wrap()
+                .selectable(true),
+        );
+    });
 }
 
 /// A reply in bounded Markdown.
@@ -2788,7 +3371,7 @@ fn summary(ui: &mut Ui, card: &TurnSummary, now: &Now, last: bool, actions: &mut
     // many undo steps, with the other edit between them (review, Undo
     // turn): the card says so instead of offering to undo them as one.
     let split = card.steps > 1;
-    card_frame(ui, |ui| {
+    let _ = chat_cards::card_frame(ui, CardVariant::Plain, |ui| {
         ui.label(
             egui::RichText::new(summary_title(card))
                 .font(type_face::semibold(t.font_body))
@@ -2887,18 +3470,6 @@ fn summary(ui: &mut Ui, card: &TurnSummary, now: &Now, last: bool, actions: &mut
     });
 }
 
-fn card_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let t = Tokens::get();
-    egui::Frame::NONE
-        .stroke(egui::Stroke::new(1.0, t.border))
-        .corner_radius(t.radius_lg)
-        .inner_margin(egui::Margin::same(t.space_8 as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
-}
-
 /// The transcript after a frame: its offset, the offset of its end, the
 /// view and the content's item spacing.
 #[derive(Clone, Copy, Debug)]
@@ -2941,34 +3512,67 @@ fn scroll_target(
     (drawn_at + delta).clamp(0.0, end)
 }
 
-/// Guided second-one workflow starters shown in an empty Assistant transcript.
+/// Calm empty-state workflow starters rendered with [`starter_list_row`]
+/// (icon, bold title, muted 1-line why — clean hover frame in both Dark & Light themes).
 fn render_guided_starters(
     ui: &mut Ui,
     cards: &mut crate::workflow_cards::WorkflowCards,
     actions: &mut Vec<Action>,
 ) {
     let t = Tokens::get();
-    ui_kit::section_heading(ui, "Start a guided flow");
-    kit::note(
-        ui,
-        "Pick a guided workflow below — each stage tracks progress and every edit is one undo step.",
-    );
     ui.add_space(t.space_8);
-
-    // 1. Primary 6-stage PCB build workflow + 3 quick example briefs.
-    if kit::primary(ui, "Build a complete PCB", true)
-        .on_hover_text(
-            "6-stage guided flow: requirements & parts -> schematic & ERC -> floorplan & anchor lock -> 3-option placement -> SparkRoute autorouting -> visual critique & fab",
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new("What should we do with this board?")
+                .font(type_face::semibold(t.font_heading))
+                .color(t.text),
         )
-        .clicked()
-        && cards
-            .offer("build-board", serde_json::Map::new(), "")
-            .is_ok()
-    {
-        actions.push(Action::Offered("build-board".to_owned()));
+        .wrap()
+        .selectable(false),
+    );
+    ui.add_space(t.space_2);
+    kit::note(ui, "Every edit the assistant makes is one undo step.");
+    ui.add_space(t.space_10);
+
+    const STARTERS: &[(&str, &str, &str, &str)] = &[
+        (
+            "build-board",
+            "assistant",
+            "Build a complete PCB",
+            "Requirements → schematic → layout → fab, 6 stages",
+        ),
+        (
+            "plan-and-route",
+            "grid",
+            "Floorplan and autoroute this board",
+            "Needs parts placed from the schematic",
+        ),
+        (
+            "part-design",
+            "component",
+            "Create a part from a datasheet",
+            "Drop a PDF; symbol, footprint and 3D",
+        ),
+        (
+            "kicad-import",
+            "folder",
+            "Import a KiCad project",
+            "Schematic and board, kept as one undo step",
+        ),
+    ];
+
+    for (id, icon, title, subtitle) in STARTERS {
+        if starter_list_row(ui, icon, title, subtitle).clicked()
+            && cards.offer(id, serde_json::Map::new(), "").is_ok()
+        {
+            actions.push(Action::Offered((*id).to_owned()));
+        }
+        ui.add_space(t.space_2);
     }
+
+    ui.add_space(t.space_8);
+    kit::note(ui, "Or start from an example brief:");
     ui.add_space(t.space_4);
-    kit::note(ui, "Quick example briefs:");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
         const EXAMPLES: &[(&str, &str)] = &[
@@ -2986,7 +3590,7 @@ fn render_guided_starters(
             ),
         ];
         for (label, brief) in EXAMPLES {
-            if ui_kit::button(ui, *label, Button::Ghost)
+            if ui_kit::button(ui, *label, Button::Small)
                 .on_hover_text(*brief)
                 .clicked()
             {
@@ -3001,44 +3605,6 @@ fn render_guided_starters(
             }
         }
     });
-
-    ui.add_space(t.space_8);
-    kit::rule(ui);
-    ui.add_space(t.space_6);
-
-    const OTHER_FLOWS: &[(&str, &str, &str)] = &[
-        (
-            "plan-and-route",
-            "Floorplan & autoroute this board",
-            "Plan areas, corridors, and power rails on the open board, then place and autoroute cleanly.",
-        ),
-        (
-            "part-design",
-            "Create a part from a datasheet",
-            "Drop a PDF datasheet to generate a verified symbol, footprint, 3D package, and pin table.",
-        ),
-        (
-            "kicad-import",
-            "Import a KiCad project",
-            "Convert a KiCad project (.kicad_pro / schematic / PCB) into Sparksmith with diff review.",
-        ),
-    ];
-    for (id, label, tip) in OTHER_FLOWS {
-        if ui_kit::button(ui, *label, Button::Normal)
-            .on_hover_text(*tip)
-            .clicked()
-            && cards.offer(id, serde_json::Map::new(), "").is_ok()
-        {
-            actions.push(Action::Offered((*id).to_owned()));
-        }
-        ui.add_space(t.space_4);
-    }
-
-    ui.add_space(t.space_6);
-    kit::note(
-        ui,
-        "Or type any request below — ask about the open design or ask for a change.",
-    );
 }
 
 #[cfg(test)]
@@ -3218,6 +3784,8 @@ mod tests {
             state: RowState::Done,
             input: String::new(),
             reply: String::new(),
+            started: None,
+            elapsed_secs: Some(0.2),
         };
         let r2 = CallRow {
             request: 1,
@@ -3226,6 +3794,8 @@ mod tests {
             state: RowState::Running,
             input: String::new(),
             reply: String::new(),
+            started: None,
+            elapsed_secs: None,
         };
         let active = summarize_call_group(&[&r1, &r2]);
         assert!(active.running);
@@ -3288,5 +3858,74 @@ mod tests {
         assert_eq!(breakdown.categories[2].label, "NL Part Search");
         assert_eq!(breakdown.total_input_tokens, 160_000);
         assert_eq!(breakdown.cached_input_tokens, 120_000);
+    }
+
+    #[test]
+    fn build_board_eleven_steps_map_into_six_canonical_stages() {
+        let step_ids = [
+            ("ask", "Board requirements", MissionStepState::Done),
+            ("inspect_project", "Inspect project", MissionStepState::Done),
+            (
+                "requirements_and_parts",
+                "Requirements & parts",
+                MissionStepState::Done,
+            ),
+            (
+                "schematic_and_erc",
+                "Schematic & ERC",
+                MissionStepState::Done,
+            ),
+            (
+                "floorplan_anchor_lock",
+                "Floorplan & anchor lock",
+                MissionStepState::Active,
+            ),
+            (
+                "placement_picker",
+                "3-option placement",
+                MissionStepState::Pending,
+            ),
+            (
+                "autoroute_repair",
+                "Autoroute & repair",
+                MissionStepState::Pending,
+            ),
+            ("route_report", "Route report", MissionStepState::Pending),
+            ("issues", "Check issues", MissionStepState::Pending),
+            (
+                "visual_critique_fab",
+                "Visual critique & fab",
+                MissionStepState::Pending,
+            ),
+            ("summary", "Build board", MissionStepState::Pending),
+        ];
+        let steps: Vec<conversation::MissionStep> = step_ids
+            .into_iter()
+            .map(|(id, title, state)| conversation::MissionStep {
+                id: id.into(),
+                title: title.into(),
+                state,
+            })
+            .collect();
+        let mapped = map_mission_steps_to_stages(Some("build-board"), &steps);
+        assert_eq!(mapped.len(), 6);
+        let names: Vec<&str> = mapped.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Requirements",
+                "Schematic",
+                "Floorplan",
+                "Placement",
+                "Routing",
+                "Review & Fab",
+            ]
+        );
+        assert_eq!(mapped[0].state, StepState::Done);
+        assert_eq!(mapped[1].state, StepState::Done);
+        assert_eq!(mapped[2].state, StepState::Running);
+        assert_eq!(mapped[3].state, StepState::Pending);
+        assert_eq!(mapped[4].state, StepState::Pending);
+        assert_eq!(mapped[5].state, StepState::Pending);
     }
 }
