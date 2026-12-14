@@ -887,6 +887,16 @@ impl App {
             RunEnd::Stopped => State::Stopped,
             _ => State::Idle,
         };
+        let completed_ok = matches!(outcome.end, RunEnd::Done);
+        for step in &mut self.assistant.conversation.mission_checklist {
+            if step.state == crate::assistant::MissionStepState::Active {
+                step.state = if completed_ok {
+                    crate::assistant::MissionStepState::Done
+                } else {
+                    crate::assistant::MissionStepState::Pending
+                };
+            }
+        }
         let mut note = format!(
             "The workflow run \"{}\" ended: {}.",
             outcome.label,

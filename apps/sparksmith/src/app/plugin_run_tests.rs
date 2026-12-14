@@ -163,7 +163,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
             ax.dump()
         );
         assert!(ax.has(Role::DisclosureTriangle, "Model: pin-table: answered"));
-        assert!(ax.has(Role::DisclosureTriangle, "project.bom: done"));
+        assert!(ax.has(Role::DisclosureTriangle, "Read bill of materials: done"));
         assert!(ax.has(Role::Button, "Stop Step fixture"));
         assert!(ax.has(Role::Button, "Choose"));
         // A harness lists the model: no word of tuning.
@@ -214,7 +214,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         assert!(
             !ax.all_prefix(Role::DisclosureTriangle, &format!("{summary}: "))
                 .is_empty()
-                && !ax.has(Role::DisclosureTriangle, "project.rename: done"),
+                && !ax.has(Role::DisclosureTriangle, "Renamed project: done"),
             "{}",
             ax.dump()
         );
@@ -251,16 +251,25 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         ax.click(Role::DisclosureTriangle, &row)?;
         ax.settle();
         assert!(ax.has(Role::DisclosureTriangle, "Model: pin-table: answered"));
-        assert!(ax.has(Role::DisclosureTriangle, "project.rename: done"));
-        assert!(ax.has(Role::Label, "Answered: choose"), "{}", ax.dump());
+        assert!(ax.has(Role::DisclosureTriangle, "Renamed project: done"));
+        assert!(
+            ax.has(Role::Label, "Chosen: Gull-wing (SOIC, SOP)"),
+            "{}",
+            ax.dump()
+        );
+        assert!(
+            ax.has(Role::Label, "p. 1"),
+            "datasheet page citation must remain visible"
+        );
         assert!(!ax.has(Role::Button, "Choose"));
-        // A call opens to its input and its reply (a model request to what
-        // it was given and answered: `run_blocks`' tests).
+        // A call opens to its Details section with raw command ID, input and reply.
         // Below the transcript's view: scrolled to, as a person does.
-        ax.chat_click(Role::DisclosureTriangle, "project.rename: done")?;
+        ax.chat_click(Role::DisclosureTriangle, "Renamed project: done")?;
         ax.settle();
         assert!(
-            ax.has(Role::Label, "Input") && ax.has(Role::Label, "Reply"),
+            ax.has(Role::Label, "Command: project.rename")
+                && ax.has(Role::Label, "Input")
+                && ax.has(Role::Label, "Reply"),
             "{}",
             ax.dump()
         );
@@ -296,7 +305,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
             2
         );
         assert_eq!(
-            ax.all(Role::DisclosureTriangle, "project.rename: done")
+            ax.all(Role::DisclosureTriangle, "Renamed project: done")
                 .len(),
             1
         );
@@ -359,7 +368,7 @@ fn a_run_waits_for_the_window_s_question_and_goes_on_once_it_is_answered() -> Fa
     assert!(
         !ax.all(
             Role::DisclosureTriangle,
-            "project.rename: waiting for the window: A file operation or file question is open in the window"
+            "Renaming project: waiting for the window: A file operation or file question is open in the window"
         )
         .is_empty(),
         "{}",

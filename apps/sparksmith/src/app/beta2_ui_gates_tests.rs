@@ -315,15 +315,11 @@ fn gate_3b_1280x800_assistant_viewport_zero_clipped_buttons_or_badges() -> Falli
     assert_no_clipped_buttons_in_viewport(&ax, VIEWPORT_1280X800, "1280x800 Idle");
     assert_buttons_do_not_overlap(
         &ax,
-        &[
-            "Guided",
-            "Full Auto",
-            "Dock the assistant left",
-            "Fold the assistant",
-            "Close the assistant",
-        ],
+        &["New chat", "Assistant menu", "Close the assistant"],
         "1280x800 Idle header",
     )?;
+    assert!(ax.has(Role::RadioButton, "Guided"));
+    assert!(ax.has(Role::RadioButton, "Full auto"));
     let send = ax.find(Role::Button, "Send")?;
     assert!(
         send.rect.bottom() <= VIEWPORT_1280X800.y,
@@ -368,7 +364,7 @@ fn gate_3b_1280x800_assistant_viewport_zero_clipped_buttons_or_badges() -> Falli
     assert_no_clipped_buttons_in_viewport(&ax, VIEWPORT_1280X800, "1280x800 Guided Checkpoint");
     assert_buttons_do_not_overlap(
         &ax,
-        &["Switch to Full Auto", "Continue →"],
+        &["Switch to Full auto", "Continue →"],
         "1280x800 Guided Checkpoint footer",
     )?;
     assert_buttons_do_not_overlap(
@@ -544,9 +540,10 @@ fn gate_3c_guided_checkpoint_pauses_cleanly_and_full_auto_accepts_live_pause_ste
     assert_eq!(ax.app.assistant.conversation.state, State::Running);
     ax.app.assistant.run = None;
     ax.app.assistant.conversation.state = State::Idle;
+    ax.settle();
 
     // ---- Part 2: Full Auto live Pause, Steer (mid-run), and Stop (< 500 ms) ----
-    ax.button("Full Auto")?;
+    ax.click(Role::RadioButton, "Full auto")?;
     ax.settle();
     assert_eq!(ax.app.assistant.conversation.mode, AssistantMode::FullAuto);
 

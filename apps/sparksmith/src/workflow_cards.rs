@@ -1559,24 +1559,13 @@ impl WorkflowCards {
                     let shown_id = egui::Id::unique(("result-long", run.as_str()));
                     let more = |ui: &mut egui::Ui| {
                         for (title, text) in &long {
-                            let open = ui
-                                .ctx()
-                                .data(|d| d.get_temp::<bool>(shown_id.with(title)))
-                                .unwrap_or(false);
-                            let label = if open {
-                                format!("Hide {}", title.to_lowercase())
-                            } else {
-                                format!("Show {}", title.to_lowercase())
-                            };
-                            if sparksmith_ui::ui_kit::button(
-                                ui,
-                                label,
-                                sparksmith_ui::ui_kit::Button::Small,
-                            )
-                            .clicked()
+                            let id = shown_id.with(title);
+                            let mut open =
+                                ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                            if sparksmith_ui::ui_kit::disclosure_header(ui, id, title, &mut open)
+                                .changed()
                             {
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(shown_id.with(title), !open));
+                                ui.ctx().data_mut(|d| d.insert_temp(id, open));
                             }
                             if open {
                                 crate::assistant::markdown(ui, text);

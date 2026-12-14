@@ -276,8 +276,8 @@ impl AiPrivacyMode {
     pub fn display_label(self) -> &'static str {
         match self {
             Self::EuSovereign => "EU Sovereign",
-            Self::EuHybrid => "EU Hybrid Frontier",
-            Self::Frontier => "Max Frontier",
+            Self::EuHybrid => "EU Hybrid",
+            Self::Frontier => "Frontier",
         }
     }
 }
@@ -351,5 +351,32 @@ where
                 "invalid ai_mode '{word}' (expected eu-sovereign, eu-hybrid, frontier, inherit, or null)"
             ))
         }),
+    }
+}
+
+#[cfg(test)]
+mod privacy_label_tests {
+    use super::AiPrivacyMode;
+
+    #[test]
+    fn privacy_mode_display_labels_are_canonical_and_wire_strings_unchanged()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                AiPrivacyMode::EuSovereign,
+                "EU Sovereign",
+                "\"eu-sovereign\"",
+            ),
+            (AiPrivacyMode::EuHybrid, "EU Hybrid", "\"eu-hybrid\""),
+            (AiPrivacyMode::Frontier, "Frontier", "\"frontier\""),
+        ];
+        for (mode, expected_label, expected_json) in cases {
+            assert_eq!(mode.display_label(), expected_label);
+            let encoded = serde_json::to_string(&mode)?;
+            assert_eq!(encoded, expected_json);
+            let decoded: AiPrivacyMode = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, mode);
+        }
+        Ok(())
     }
 }

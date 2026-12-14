@@ -108,10 +108,7 @@ fn a_block_is_open_while_its_run_goes_and_folds_to_its_summary() {
     assert!(!done.open());
     assert_eq!(done.line(), "made · 16 pins");
     assert_eq!(done.summary(), Some("made · 16 pins"));
-    assert_eq!(
-        done.closed(&done.items[&2]).as_deref(),
-        Some("Answered: continue")
-    );
+    assert_eq!(done.closed(&done.items[&2]).as_deref(), Some("Continue"));
     // The answer is the item's: its cell shows the value given.
     assert_eq!(done.items[&2].state.answer.cells.len(), 1);
     // Opened by the person, it shows its steps again.
@@ -195,6 +192,10 @@ fn a_decision_is_the_options_item_and_answers_its_value() -> Fallible {
     assert_eq!(
         block.items[&4].state.answer.chosen.get("choice"),
         Some(&vec!["dfn".to_owned()])
+    );
+    assert_eq!(
+        block.closed(&block.items[&4]).as_deref(),
+        Some("Chosen: DFN-16")
     );
     Ok(())
 }

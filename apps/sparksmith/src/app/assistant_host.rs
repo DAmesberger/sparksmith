@@ -927,6 +927,19 @@ impl App {
                     self.history(false);
                 }
             }
+            Action::NewChat => {
+                self.abort_all_assistant_work();
+                self.workflow_cards.document_opened();
+                self.assistant.new_chat();
+                self.assistant.setup_checked = false;
+                ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+            }
+            Action::OpenAiModeSettings => {
+                self.settings_window.ai.focus_ai_mode();
+                if !self.settings_window.is_open() {
+                    self.settings_window.toggle();
+                }
+            }
             Action::ReportIssue { turn_id } => {
                 let entry_point = if turn_id.is_some() {
                     sparksmith_assist::hub_review::FeedbackEntryPoint::AiChatTurn
@@ -988,11 +1001,6 @@ impl App {
                     .show_pcb_mode(crate::pcb_editor::PcbMode::Floorplan);
                 self.pcb.set_preview_proposal(Some(proposal));
                 self.pcb.frame_proposal(self.engine.project(), proposal);
-            }
-            Action::SelectPrivacyMode(mode) => {
-                if !self.assistant.conversation.locked_sovereign {
-                    self.assistant.conversation.ai_privacy_mode = mode;
-                }
             }
             Action::MissionAnchorLock {
                 card_id,

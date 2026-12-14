@@ -17,14 +17,18 @@
 //!   back; an item the plugin places in the `window` opens there. It is
 //!   the same item with the same state, so it answers the same in either
 //!   place, and it is drawn in one place at a time.
-use crate::assistant::{detail, disclosure};
+use crate::assistant::{detail, disclosure, disclosure_step, labels};
 use serde_json::{Value, json};
 use sparksmith_assist::documents::PagePixels;
 use sparksmith_assist::engine::{CHILD_IDS, RECORD_FILE, RUN_FILE, StepRow, Waited};
 use sparksmith_core::Engine;
 use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Usage, Waits};
-use sparksmith_ui::chat_cards;
+use sparksmith_ui::chat_cards::{
+    self, CardKey, CardRowTone, CardVariant, ChipTone, FooterButton, StepState,
+};
 use sparksmith_ui::items::{self, ItemAnswer, ItemEvent, ItemLayout, ItemState, LedgerRow};
+use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::{self, type_face};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -306,6 +310,7 @@ impl RunBlock {
             }
             Event::Answer { id, action, values } => {
                 let values = serde_json::from_str(values).unwrap_or(Value::Null);
+                let mut note_answer = None;
                 if let Some(item) = self.items.get_mut(id) {
                     item.answered = Some(action.clone());
                     if !item.decision
@@ -319,11 +324,12 @@ impl RunBlock {
                         item.state.answer.chosen =
                             BTreeMap::from([("choice".to_owned(), vec![value.to_owned()])]);
                     }
+                    note_answer = human_answer_summary(item, action);
                 }
                 self.waiting.remove(id);
                 let title = self.item_title(*id);
-                self.steps
-                    .push(Step::Note(format!("{title}: answered with {action}")));
+                let summary = note_answer.unwrap_or_else(|| format_action_word(action));
+                self.steps.push(Step::Note(format!("{title}: {summary}")));
             }
             Event::Child {
                 id,
@@ -660,7 +666,10 @@ impl RunBlock {
     /// Why `item` takes no answer now, or `None` while it does.
     fn closed(&self, item: &Shown) -> Option<String> {
         if let Some(action) = &item.answered {
-            return Some(format!("Answered: {action}"));
+            if let Some(chosen) = human_answer_summary(item, action) {
+                return Some(format!("Chosen: {chosen}"));
+            }
+            return Some(format_action_word(action));
         }
         if item.closed {
             return Some("Closed by the plugin".into());
@@ -1457,36 +1466,48 @@ fn show_block(
                         reply,
                     } => {
                         let waiting;
-                        let (state, level) = match reply {
+                        let (state, step_state) = match reply {
                             // The call waits for the window: what it is busy with.
                             None if block.window.is_some() => {
                                 waiting = format!(
                                     "waiting for the window: {}",
                                     block.window.as_deref().unwrap_or_default()
                                 );
-                                (waiting.as_str(), Some(crate::kit::severity::Level::Warning))
+                                (waiting.as_str(), Some(StepState::Check))
                             }
-                            None => ("running", None),
-                            Some((_, true)) => ("done", Some(crate::kit::severity::Level::Ok)),
-                            Some((_, false)) => {
-                                ("refused", Some(crate::kit::severity::Level::Warning))
-                            }
+                            None => ("running", Some(StepState::Running)),
+                            Some((_, true)) => ("done", Some(StepState::Done)),
+                            Some((_, false)) => ("refused", Some(StepState::Check)),
                         };
+                        let human = labels::command_label(entry, reply.is_none());
                         let shown = block.opened.contains(&index);
-                        let clicked = disclosure(ui, shown, entry, state, level).clicked();
+                        let clicked =
+                            disclosure_step(ui, shown, &human, state, step_state).clicked();
                         if clicked {
                             toggle(&mut block.opened, index);
                         }
                         if block.opened.contains(&index) {
                             let drawn = ui
                                 .scope(|ui| {
-                                    if !params.is_empty() {
-                                        crate::kit::note(ui, "Input");
-                                        detail(ui, &cut(params));
-                                    }
-                                    if let Some((reply, _)) = reply {
-                                        crate::kit::note(ui, "Reply");
-                                        detail(ui, &cut(reply));
+                                    let mut details_open = true;
+                                    let details_id =
+                                        ui.make_persistent_id(("run-call-details", index));
+                                    let _ = ui_kit::disclosure_header(
+                                        ui,
+                                        details_id,
+                                        "Details",
+                                        &mut details_open,
+                                    );
+                                    if details_open {
+                                        crate::kit::note(ui, &format!("Command: {entry}"));
+                                        if !params.is_empty() {
+                                            crate::kit::note(ui, "Input");
+                                            detail(ui, &cut(params));
+                                        }
+                                        if let Some((reply, _)) = reply {
+                                            crate::kit::note(ui, "Reply");
+                                            detail(ui, &cut(reply));
+                                        }
                                     }
                                 })
                                 .response
@@ -1568,54 +1589,60 @@ fn draw_item(
         Waits::Once => items::Waits::Once,
         Waits::Open => items::Waits::Open,
     };
-    let shown = items::Item {
-        id: egui::Id::unique(("run-item", key, id)),
-        layout: &layout,
-        data: &item.data,
-        waits,
-        closed: closed.as_deref(),
-        large,
-        active,
-    };
-    let host = crate::items_host::AppItemsHost {
-        engine,
-        ledger: &ledger,
-        pages: Some(&block.pages),
-    };
     let is_publish =
         item.decision && item.decision_kind == crate::app::part_publish_modal::KIND_PUBLISH;
-    let event = items::show(ui, &shown, &host, &mut item.state);
-    if !large && closed.is_none() {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let response = sparksmith_ui::ui_kit::button(
-                    ui,
-                    "Larger",
-                    sparksmith_ui::ui_kit::Button::Small,
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        true,
-                        format!("Open {title} larger"),
-                    )
-                });
-                if response.clicked() {
-                    actions.push(Did::Larger(id));
-                }
-                if is_publish
-                    && sparksmith_ui::ui_kit::button(
-                        ui,
-                        "Review & Publish…",
-                        sparksmith_ui::ui_kit::Button::Small,
-                    )
-                    .clicked()
-                {
-                    actions.push(Did::Run(RunAction::ReviewPublish { key, id }));
-                }
-            });
-        });
-    }
+    let event = if item.decision {
+        draw_decision_card(
+            ui,
+            key,
+            id,
+            &title,
+            item,
+            closed.as_deref(),
+            large,
+            active,
+            is_publish,
+            actions,
+        )
+    } else {
+        let shown = items::Item {
+            id: egui::Id::unique(("run-item", key, id)),
+            layout: &layout,
+            data: &item.data,
+            waits,
+            closed: closed.as_deref(),
+            large,
+            active,
+        };
+        let host = crate::items_host::AppItemsHost {
+            engine,
+            ledger: &ledger,
+            pages: Some(&block.pages),
+        };
+        let inner = ui.scope(|ui| items::show(ui, &shown, &host, &mut item.state));
+        if !large && closed.is_none() {
+            let t = Tokens::get();
+            let card_rect = inner.response.rect;
+            let side = (t.control_height - 4.0).clamp(18.0, 22.0);
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    (card_rect.right() - t.space_8 - side).max(card_rect.left()),
+                    card_rect.top() + t.space_6,
+                ),
+                egui::vec2(side, side),
+            );
+            let resp = expand_icon_button_at(
+                ui,
+                egui::Id::unique(("run-item-expand", key, id)),
+                icon_rect,
+                &title,
+            );
+            if resp.clicked() {
+                actions.push(Did::Larger(id));
+            }
+        }
+        inner.inner
+    };
     let Some(event) = event else {
         return;
     };
@@ -1658,6 +1685,341 @@ fn draw_item(
         actions.push(Did::Back);
     }
     actions.push(Did::Run(RunAction::Waited { key, waited }));
+}
+
+/// Human-readable summary of the chosen option for an answered decision item,
+/// replacing raw `"Answered: choose"` with the chosen candidate's title or value.
+fn human_answer_summary(item: &Shown, action: &str) -> Option<String> {
+    if !item.decision {
+        return None;
+    }
+    let chosen_val = item
+        .state
+        .answer
+        .chosen
+        .get("choice")
+        .and_then(|c| c.first())
+        .map(String::as_str)?;
+    let chosen_title = item.data["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| sparksmith_items::shown(&c["value"]) == chosen_val)
+        .map(|c| sparksmith_items::shown(&c["title"]))
+        .filter(|t| !t.is_empty());
+    let text = chosen_title.unwrap_or_else(|| chosen_val.to_owned());
+    if text.is_empty() {
+        return Some(format_action_word(action));
+    }
+    Some(text)
+}
+
+fn format_action_word(action: &str) -> String {
+    match action.trim() {
+        "choose" => "Chosen".to_owned(),
+        "accept" => "Accepted".to_owned(),
+        "submit" => "Submitted".to_owned(),
+        "confirm" => "Confirmed".to_owned(),
+        "skip" => "Skipped".to_owned(),
+        "reopen" => "Reopened".to_owned(),
+        "" => "Answered".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Answered".to_owned(),
+            }
+        }
+    }
+}
+
+/// Compact expand icon button allocated inline in a card header (`"Open {title} larger"`).
+fn expand_icon_button(ui: &mut egui::Ui, id: egui::Id, title: &str) -> egui::Response {
+    let t = Tokens::get();
+    let side = (t.control_height - 4.0).clamp(18.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    expand_icon_button_at(ui, id, rect, title)
+}
+
+/// Compact expand icon button painted at `rect` inside an existing card header.
+fn expand_icon_button_at(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    title: &str,
+) -> egui::Response {
+    let t = Tokens::get();
+    let response = ui.interact(rect, id, egui::Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let opacity = if response.hovered() || response.has_focus() {
+        1.0
+    } else {
+        0.75
+    };
+    sparksmith_ui::icons::paint_on(ui.painter(), rect.shrink(3.0), "fit", None, opacity);
+    let accessible = format!("Open {title} larger");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Open larger")
+}
+
+/// Render a plugin decision card on [`chat_cards::card_frame`] with:
+/// - Compact expand icon in the card header (no `"Larger"` button underneath),
+/// - Clearly visible datasheet page citations (`p. 4` verified badge + quote),
+/// - Concise human publish summary with full revision breakdown tucked inside `Details`.
+#[allow(clippy::too_many_arguments)]
+fn draw_decision_card(
+    ui: &mut egui::Ui,
+    key: u64,
+    id: u32,
+    title: &str,
+    item: &mut Shown,
+    closed: Option<&str>,
+    large: bool,
+    active: bool,
+    is_publish: bool,
+    actions: &mut Vec<Did>,
+) -> Option<ItemEvent> {
+    let t = Tokens::get();
+    let live = closed.is_none() && item.waits != Waits::No;
+    let card_id = egui::Id::unique(("run-decision", key, id));
+    let held = ui.memory(|m| m.focused().is_some());
+    let mut event = None;
+
+    let _ = chat_cards::card_frame(ui, CardVariant::Decision, |ui| {
+        ui.push_id(card_id, |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_6;
+
+            // Header row: question title + compact expand icon button on the right.
+            ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                if !large && closed.is_none() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if expand_icon_button(ui, card_id.with("expand"), title).clicked() {
+                            actions.push(Did::Larger(id));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .font(type_face::semibold(t.font_button))
+                                        .color(t.form_ink),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(type_face::semibold(t.font_button))
+                                .color(t.form_ink),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+
+            if let Some(why) = closed {
+                chat_cards::note(ui, why);
+            }
+
+            let chosen = item
+                .state
+                .answer
+                .chosen
+                .get("choice")
+                .and_then(|c| c.first())
+                .cloned();
+            let mut picked = None;
+            let mut detail_lines: Vec<String> = Vec::new();
+
+            ui.add_enabled_ui(live, |ui| {
+                for (opt_idx, option) in item.data["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(sparksmith_items::MAX_ROWS)
+                    .enumerate()
+                {
+                    let value = sparksmith_items::shown(&option["value"]);
+                    let opt_title = sparksmith_items::shown(&option["title"]);
+                    let selected = chosen.as_deref() == Some(value.as_str());
+                    let row_tone = if selected {
+                        CardRowTone::Accent
+                    } else {
+                        CardRowTone::Neutral
+                    };
+                    let inner = chat_cards::card_row(ui, row_tone, |ui| {
+                        ui.spacing_mut().item_spacing.y = t.space_4;
+                        let resp = ui.add_enabled(
+                            live,
+                            egui::Button::selectable(
+                                selected,
+                                egui::RichText::new(&opt_title)
+                                    .font(type_face::semibold(t.font_label)),
+                            ),
+                        );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                live,
+                                selected,
+                                &opt_title,
+                            )
+                        });
+
+                        // Render evidence lines:
+                        // - Datasheet page citations (`page > 0`) ALWAYS stay clearly visible
+                        //   with a verified page badge (never hidden inside `Details`!).
+                        // - Verbose check / revision strings collapse cleanly into human summary +
+                        //   `Details` disclosure.
+                        for ev in option["evidence"].as_array().into_iter().flatten() {
+                            let page = ev["page"].as_u64().unwrap_or(0);
+                            let reference = ev["reference"].as_str().unwrap_or_default();
+                            let quote = ev["quote"].as_str().unwrap_or_default();
+                            let location = ev["location"].as_str().unwrap_or_default();
+
+                            if page > 0 {
+                                // Datasheet page citation: always visible with page badge!
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing =
+                                        egui::vec2(t.space_4, t.space_2);
+                                    let _ = chat_cards::chip(
+                                        ui,
+                                        &format!("p. {page}"),
+                                        ChipTone::Accent,
+                                    );
+                                    let mut provenance = String::new();
+                                    if !reference.is_empty() {
+                                        provenance.push_str(reference);
+                                    } else if !location.is_empty() {
+                                        provenance.push_str(location);
+                                    }
+                                    if !quote.is_empty() {
+                                        if !provenance.is_empty() {
+                                            provenance.push_str(" · ");
+                                        }
+                                        provenance.push_str(&format!("\u{201c}{quote}\u{201d}"));
+                                    }
+                                    if !provenance.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(provenance)
+                                                    .size(t.font_small)
+                                                    .color(t.form_dim),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            } else if let Some((concise, rev_details)) =
+                                labels::summarize_publish_note(quote)
+                            {
+                                // Concise publish summary on the card (skip if option title already
+                                // states it verbatim), full revision list in `Details`.
+                                if opt_title != concise {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&concise)
+                                                .size(t.font_small)
+                                                .color(t.form_dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                let entry = format!("Revisions ({reference}): {rev_details}");
+                                if !detail_lines.contains(&entry) {
+                                    detail_lines.push(entry);
+                                }
+                            } else if reference == "library.review_check" && quote == "accepted" {
+                                ui.horizontal_wrapped(|ui| {
+                                    let _ =
+                                        chat_cards::chip(ui, "Review accepted", ChipTone::Success);
+                                });
+                                let entry = format!("{reference}: {quote}");
+                                if !detail_lines.contains(&entry) {
+                                    detail_lines.push(entry);
+                                }
+                            } else {
+                                let cite = sparksmith_items::evidence_line(ev);
+                                let text = if quote.is_empty() {
+                                    cite
+                                } else if cite.is_empty() {
+                                    format!("\u{201c}{quote}\u{201d}")
+                                } else {
+                                    format!("{cite}: \u{201c}{quote}\u{201d}")
+                                };
+                                if !text.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(text)
+                                                .size(t.font_small)
+                                                .color(t.form_dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        }
+                        let _ = opt_idx;
+                        resp
+                    });
+                    if inner.inner.clicked() && !selected {
+                        picked = Some(value);
+                    }
+                }
+            });
+
+            if let Some(value) = picked {
+                item.state
+                    .answer
+                    .chosen
+                    .insert("choice".to_owned(), vec![value]);
+            }
+
+            if !detail_lines.is_empty() {
+                let details_id = card_id.with("details");
+                let mut open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(details_id))
+                    .unwrap_or(false);
+                if ui_kit::disclosure_header(ui, details_id, "Details", &mut open).changed() {
+                    ui.ctx().data_mut(|d| d.insert_temp(details_id, open));
+                }
+                if open {
+                    detail(ui, &detail_lines.join("\n"));
+                }
+            }
+
+            if live {
+                let mut buttons = Vec::new();
+                if is_publish {
+                    buttons.push(FooterButton::new("Review & Publish…"));
+                }
+                let choose_idx = buttons.len();
+                buttons.push(FooterButton::primary("Choose"));
+                let clicked = chat_cards::footer(ui, &buttons);
+                let entered =
+                    !held && matches!(chat_cards::card_key(ui, active), Some(CardKey::Accept));
+                if is_publish && clicked == Some(0) {
+                    actions.push(Did::Run(RunAction::ReviewPublish { key, id }));
+                } else if clicked == Some(choose_idx) || entered {
+                    event = Some(ItemEvent::Answer {
+                        action: "choose".to_owned(),
+                        values: item.state.answer.clone(),
+                    });
+                }
+            }
+        });
+    });
+
+    event
 }
 
 /// `row` with the id of each request and of its event moved by `offset`:

@@ -630,6 +630,12 @@ fn publish_decision(state: &State) -> Decision {
         // What publishing makes, whole: each lineage with its revision.
         quote: state.note.clone(),
     };
+    let count = publish_set(state).len();
+    let noun = if count == 1 {
+        "new component revision"
+    } else {
+        "new component revisions"
+    };
     Decision {
         id: "part/publish".into(),
         kind: KIND_PUBLISH.into(),
@@ -640,7 +646,7 @@ fn publish_decision(state: &State) -> Decision {
         candidates: vec![
             Candidate {
                 value: PUBLISH.into(),
-                title: crate::pins::cut(format!("Publish, the review accepted; {}", state.note)),
+                title: format!("Ready to publish {count} {noun}"),
                 evidence: vec![
                     preview.clone(),
                     Evidence {
@@ -654,7 +660,7 @@ fn publish_decision(state: &State) -> Decision {
             },
             Candidate {
                 value: KEEP.into(),
-                title: "Keep it as drafts, unpublished".into(),
+                title: "Keep as drafts, unpublished".into(),
                 evidence: vec![preview],
             },
         ],

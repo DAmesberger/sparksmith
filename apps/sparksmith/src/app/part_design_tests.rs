@@ -436,10 +436,7 @@ fn the_pins_items_table_is_in_view_when_the_item_starts_to_wait() -> Fallible {
     let mut ax = pins_waiting()?;
     let in_view = |ax: &Ax| -> Fallible {
         let header = ax.find_prefix(Role::Label, "Assistant")?.rect.bottom();
-        let composer = ax
-            .find(Role::Label, "Component · nothing selected")?
-            .rect
-            .top();
+        let composer = ax.find_prefix(Role::Label, "Guided ·")?.rect.top();
         let column = ax.find(Role::ColumnHeader, "Direction")?.rect;
         let row = ax.find_prefix(Role::Row, "Pin: 6, Name: FB")?.rect;
         if column.top() > header && row.bottom() < composer {
@@ -869,7 +866,7 @@ fn frames_keep_coming_while_the_part_is_made() -> Fallible {
     }
     assert!(ax.app.preparing.is_some(), "the call is out");
     assert!(
-        ax.has(Role::DisclosureTriangle, "library.generate_part: running"),
+        ax.has(Role::DisclosureTriangle, "Generating part: running"),
         "{}",
         ax.dump()
     );

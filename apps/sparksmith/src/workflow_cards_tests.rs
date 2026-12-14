@@ -711,7 +711,7 @@ fn impact_and_result_cards_answer_the_run() -> Fallible {
         chat.settle();
         assert!(chat.has("component, symbol"), "{:?}", chat.names());
         assert!(chat.has("Review of TLV75733PDBVR"), "{:?}", chat.names());
-        chat.click(Role::Button, "Show review")?;
+        chat.click(Role::DisclosureTriangle, "Review")?;
         assert!(
             chat.names()
                 .iter()
