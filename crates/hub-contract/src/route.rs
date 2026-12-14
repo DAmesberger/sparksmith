@@ -418,6 +418,11 @@ pub enum Route {
     /// `GET /v1/fab-providers.json`:
     /// [`crate::fab_order::FabProvidersManifest`] (`Auth::Public`, `max-age=300`, 1.13).
     FabProvidersManifest,
+
+    // Featured public example boards (1.14).
+    /// `GET /v1/examples`:
+    /// [`crate::examples::FeaturedExamplesReply`] (`Auth::Public`, `max-age=300`, 1.14).
+    FeaturedExamples,
 }
 
 /// Constant alias for [`Route::CreateFeedbackIssue`] (`POST /v1/feedback/issues`, 1.11).
@@ -537,7 +542,8 @@ impl Route {
             | Self::BoardE2eeBlob(..)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..)
-            | Self::FabProvidersManifest => Method::Get,
+            | Self::FabProvidersManifest
+            | Self::FeaturedExamples => Method::Get,
         }
     }
 
@@ -677,6 +683,7 @@ impl Route {
             }
             Self::CreateFeedbackIssue => "/v1/feedback/issues".into(),
             Self::FabProvidersManifest => FAB_PROVIDERS_MANIFEST_PATH.into(),
+            Self::FeaturedExamples => crate::examples::FEATURED_EXAMPLES_PATH.into(),
         }
     }
 
@@ -773,7 +780,8 @@ impl Route {
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Notice
-            | Self::FabProvidersManifest => Auth::Public,
+            | Self::FabProvidersManifest
+            | Self::FeaturedExamples => Auth::Public,
             Self::Account
             | Self::Revoke
             | Self::AccountAi
@@ -903,6 +911,7 @@ impl Route {
             Self::Manifest(_) => MAX_MANIFEST_BYTES,
             Self::CreateFeedbackIssue => MAX_FEEDBACK_REPLY_BYTES,
             Self::FabProvidersManifest => MAX_FAB_PROVIDERS_BYTES,
+            Self::FeaturedExamples => MAX_LIST_BYTES,
             Self::DeviceCode
             | Self::DeviceToken
             | Self::Account
@@ -993,7 +1002,7 @@ impl Route {
             | Self::Manifest(_)
             | Self::EntryIssues(..) => Caching::Revalidate,
             Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
-            Self::FabProvidersManifest => Caching::ShortPublic,
+            Self::FabProvidersManifest | Self::FeaturedExamples => Caching::ShortPublic,
             Self::Bundle(_)
             | Self::BoardRevision(..)
             | Self::BoardFile(..)
@@ -1077,6 +1086,7 @@ impl Route {
             "reports/data" => Self::DataReport,
             "feedback/issues" => Self::CreateFeedbackIssue,
             "fab-providers.json" => Self::FabProvidersManifest,
+            "examples" => Self::FeaturedExamples,
             "account/export" => Self::Export,
             other => item(method, other, query)?.ok_or(Refused::NotFound)?,
         };

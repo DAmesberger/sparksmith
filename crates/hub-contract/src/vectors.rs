@@ -88,6 +88,8 @@ pub const E2EE_REVISION_ENVELOPES: &[u8] =
     include_bytes!("../vectors/e2ee-revision-envelopes.json");
 pub const E2EE_PROJECT_INIT: &[u8] = include_bytes!("../vectors/e2ee-project-init.json");
 pub const COLLAB_WS_FRAMES: &[u8] = include_bytes!("../vectors/collab-ws-frames.json");
+/// Public featured example projects (`GET /v1/examples`, 1.14).
+pub const FEATURED_EXAMPLES: &[u8] = include_bytes!("../vectors/featured-examples.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

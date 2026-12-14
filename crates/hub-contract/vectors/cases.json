@@ -376,6 +376,10 @@
       "/v1/fab-providers.json"
     ],
     [
+      "GET",
+      "/v1/examples"
+    ],
+    [
       "POST",
       "/v1/reports"
     ],
@@ -564,6 +568,10 @@
     [
       "POST",
       "/v1/fab-providers.json"
+    ],
+    [
+      "POST",
+      "/v1/examples"
     ],
     [
       "POST",
