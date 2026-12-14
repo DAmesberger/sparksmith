@@ -154,6 +154,11 @@ impl Updater {
         *settings != before
     }
 
+    /// Whether this running installation can replace itself in place.
+    pub fn updates_in_place(&mut self) -> bool {
+        self.shape().updates_in_place()
+    }
+
     /// Whether the Update window is open.
     pub fn is_open(&self) -> bool {
         self.open
@@ -440,13 +445,18 @@ impl Updater {
                         kit::refusal_wrapped(ui, error);
                         ui.add_space(t.space_8);
                         kit::actions(ui, |ui| {
+                            let download_style = if in_place {
+                                Button::Enabled(true)
+                            } else {
+                                Button::Primary
+                            };
                             if in_place
                                 && self.release.is_some()
                                 && ui_kit::button(ui, "Try again", Button::Primary).clicked()
                             {
                                 pressed = Some("update");
                             }
-                            if ui_kit::button(ui, "Download", Button::Enabled(true)).clicked() {
+                            if ui_kit::button(ui, "Download", download_style).clicked() {
                                 pressed = Some("download");
                             }
                         });
@@ -494,12 +504,17 @@ impl Updater {
                         render_changelog_card(ui, release);
                         ui.add_space(t.space_10);
                         kit::actions(ui, |ui| {
+                            let download_style = if in_place {
+                                Button::Enabled(true)
+                            } else {
+                                Button::Primary
+                            };
                             if in_place
                                 && ui_kit::button(ui, "Update now", Button::Primary).clicked()
                             {
                                 pressed = Some("update");
                             }
-                            if ui_kit::button(ui, "Download", Button::Enabled(true)).clicked() {
+                            if ui_kit::button(ui, "Download", download_style).clicked() {
                                 pressed = Some("download");
                             }
                             if ui_kit::button(ui, "Skip this version", Button::Enabled(true))

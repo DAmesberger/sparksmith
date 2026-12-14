@@ -342,7 +342,7 @@ impl PcbEditor {
             && plan.edits.add.is_empty()
             && plan.edits.remove.is_empty();
         if empty {
-            if let Some(why) = &plan.blocked {
+            if let Some(why) = plan.blocked.as_deref().filter(|w| !w.is_empty()) {
                 crate::kit::toast::post(
                     ctx,
                     crate::kit::severity::Level::Warning,
@@ -433,6 +433,19 @@ impl PcbEditor {
         }
     }
 
+    /// Concise refusal reason while an active corner drag is blocked or cannot
+    /// reach the pointer (DRC / partner / obstacle / locked track).
+    pub(super) fn corner_drag_blocked_reason(&self) -> Option<&str> {
+        let (_, _, plan) = self.corner_drag.as_ref()?.planned.as_ref()?;
+        if plan.reached {
+            return None;
+        }
+        plan.note
+            .as_deref()
+            .or(plan.blocked.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Paint the planned corner drag preview copper and active vertex handle.
     pub(super) fn paint_corner_drag(
         &self,
@@ -448,6 +461,7 @@ impl PcbEditor {
             return;
         };
         let own = drag.corner.net;
+        let note = self.corner_drag_blocked_reason().or(plan.note.as_deref());
         self.paint_plan(
             painter,
             view,
@@ -461,7 +475,7 @@ impl PcbEditor {
                 end: plan.end,
                 pointer,
                 target_ring: false,
-                note: plan.note.as_deref(),
+                note,
             },
         );
         let t = Tokens::get();

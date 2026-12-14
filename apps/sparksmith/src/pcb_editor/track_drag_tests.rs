@@ -506,3 +506,74 @@ fn a_via_on_a_trace_corner_never_loses_drag_to_corner_drag() -> TestResult {
     assert!(editor.via_drag.is_some(), "via drag wins");
     Ok(())
 }
+
+/// P2-13: A corner drag that is blocked/refused reports a live blocked reason
+/// during the drag and posts a warning toast on release.
+#[test]
+fn a_corner_drag_that_cannot_move_says_why() -> TestResult {
+    let (mut engine, _, _) = setup()?;
+    // Lock a nearby obstacle track on net 4 right beside corner [25.0, 25.0]
+    // so dragging onto it cannot move at all and must report why.
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net: 4,
+                start: [20.0, 25.5],
+                end: [36.0, 25.5],
+                width: 0.3,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+    let blocker = engine
+        .project()
+        .tracks
+        .last()
+        .map(|t| t.id)
+        .ok_or("added obstacle track")?;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::SetTrackLock {
+            id: blocker,
+            locked: true,
+        }),
+    )?;
+    let mut canvas = Canvas::new();
+    let mut editor = PcbEditor::default();
+    canvas.frame(&mut editor, &engine, vec![], egui::Modifiers::NONE);
+    let _ = crate::kit::toast::take_posted(canvas.ctx());
+
+    // Grip corner [25.0, 25.0] and drag directly onto the locked obstacle.
+    press_at_and_move(
+        &mut canvas,
+        &mut editor,
+        &engine,
+        [25.0, 25.0],
+        &[[25.0, 25.5]],
+        egui::Modifiers::NONE,
+    );
+    assert!(editor.corner_drag.is_some(), "corner drag should be active");
+    let reason = editor
+        .corner_drag_blocked_reason()
+        .map(str::to_owned)
+        .ok_or("blocked corner drag must expose a live refusal reason")?;
+    assert!(
+        !reason.is_empty(),
+        "blocked corner drag reason must be non-empty"
+    );
+
+    // Releasing sends no operation and posts the warning toast explaining why.
+    let release_ev = button(&editor, &engine, [25.0, 25.5], false);
+    let op = send(&mut canvas, &mut editor, &engine, release_ev);
+    assert!(op.is_none(), "blocked corner drag must not commit: {op:?}");
+    let posted = crate::kit::toast::take_posted(canvas.ctx());
+    let texts: Vec<&str> = posted.iter().map(|p| p.text.as_str()).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Can't drag the corner:") && t.contains(&reason)),
+        "expected warning toast naming why corner drag failed, got {texts:?}"
+    );
+    Ok(())
+}

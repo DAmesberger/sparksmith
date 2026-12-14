@@ -526,7 +526,7 @@ pub fn ribbon(
     host.edge("workspace-ribbon", Edge::Top)
         .exact_size(RIBBON_HEIGHT + gap * 2.0)
         .show_separator_line(false)
-        .frame(host.edge_frame(egui::Color32::TRANSPARENT))
+        .frame(egui::Frame::NONE.fill(t.viewport_bottom))
         .show(ui, |ui| {
             crate::app::help_sheet::region(ui, ui.max_rect(), "panel/ribbon", 1);
             let available = ui.max_rect().shrink(gap);
@@ -1230,5 +1230,60 @@ impl Header {
             title: title.into(),
             kind,
         }
+    }
+}
+
+#[cfg(test)]
+mod ribbon_theme_tests {
+    use super::*;
+
+    /// P2-1: In Light mode, the top ribbon host panel fills its outer margin
+    /// with `t.viewport_bottom` (never transparent/black).
+    #[test]
+    fn light_ribbon_host_paints_viewport_bottom_not_transparent() {
+        let prev_dark = sparksmith_ui::theme::is_dark();
+        sparksmith_ui::theme::set_dark(false);
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        sparksmith_ui::theme::apply(&ctx);
+        let expected = Tokens::get().viewport_bottom;
+        let ribbon = Ribbon {
+            tabs: vec![Tab {
+                id: "layout",
+                label: "Layout",
+                active: true,
+            }],
+            groups: vec![Group {
+                label: "Edit",
+                tools: vec![Tool::new("select", "select", "Select")],
+            }],
+            notice: None,
+        };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let out = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = super::ribbon(ui, Workspace::Pcb, &ribbon, &IssuesToggle::default());
+            },
+        );
+        sparksmith_ui::theme::set_dark(prev_dark);
+
+        fn has_wide_fill(shape: &egui::epaint::Shape, fill: egui::Color32, min_w: f32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => r.fill == fill && r.rect.width() >= min_w,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_wide_fill(s, fill, min_w)),
+                _ => false,
+            }
+        }
+        assert!(
+            out.shapes
+                .iter()
+                .any(|c| has_wide_fill(&c.shape, expected, 1200.0)),
+            "expected workspace-ribbon panel to fill with Light viewport_bottom ({expected:?})"
+        );
     }
 }

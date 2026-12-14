@@ -1175,9 +1175,15 @@ impl Viewport {
         }
     }
 
-    /// Studio sweep behind the model matching the active [`StudioBackdrop`].
-    fn background(ui: &egui::Ui, rect: egui::Rect, backdrop: StudioBackdrop, realistic: bool) {
-        let (top, bottom) = if realistic {
+    /// Vertical backdrop gradient `(top, bottom)` for the active [`StudioBackdrop`].
+    /// `DarkCad` stays dark charcoal even when the UI theme is Light so it
+    /// remains visually distinct from `StudioLight`.
+    pub(crate) fn backdrop_gradient(
+        backdrop: StudioBackdrop,
+        realistic: bool,
+        dark_theme: bool,
+    ) -> (egui::Color32, egui::Color32) {
+        if realistic {
             match backdrop {
                 StudioBackdrop::StudioLight => (
                     egui::Color32::from_rgb(0xeb, 0xed, 0xf0),
@@ -1187,21 +1193,12 @@ impl Viewport {
                     egui::Color32::from_rgb(0x25, 0x28, 0x30),
                     egui::Color32::from_rgb(0x13, 0x15, 0x1a),
                 ),
-                StudioBackdrop::DarkCad => {
-                    if theme::is_dark() {
-                        (
-                            egui::Color32::from_rgb(0x2c, 0x2f, 0x34),
-                            egui::Color32::from_rgb(0x17, 0x19, 0x1c),
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(0xe9, 0xeb, 0xee),
-                            egui::Color32::from_rgb(0xc8, 0xcc, 0xd1),
-                        )
-                    }
-                }
+                StudioBackdrop::DarkCad => (
+                    egui::Color32::from_rgb(0x2c, 0x2f, 0x34),
+                    egui::Color32::from_rgb(0x17, 0x19, 0x1c),
+                ),
             }
-        } else if theme::is_dark() {
+        } else if dark_theme {
             (
                 egui::Color32::from_rgb(0x2c, 0x2f, 0x34),
                 egui::Color32::from_rgb(0x17, 0x19, 0x1c),
@@ -1211,7 +1208,12 @@ impl Viewport {
                 egui::Color32::from_rgb(0xe9, 0xeb, 0xee),
                 egui::Color32::from_rgb(0xc8, 0xcc, 0xd1),
             )
-        };
+        }
+    }
+
+    /// Studio sweep behind the model matching the active [`StudioBackdrop`].
+    fn background(ui: &egui::Ui, rect: egui::Rect, backdrop: StudioBackdrop, realistic: bool) {
+        let (top, bottom) = Self::backdrop_gradient(backdrop, realistic, theme::is_dark());
         let mut mesh = egui::Mesh::default();
         for (pos, color) in [
             (rect.left_top(), top),
@@ -2969,5 +2971,19 @@ mod top_view_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// P2-5: "Dark CAD" backdrop renders dark charcoal even when the UI theme is Light.
+    #[test]
+    fn dark_cad_backdrop_stays_dark_in_light_theme() {
+        let dark_in_light = Viewport::backdrop_gradient(StudioBackdrop::DarkCad, true, false);
+        let dark_in_dark = Viewport::backdrop_gradient(StudioBackdrop::DarkCad, true, true);
+        let studio_light = Viewport::backdrop_gradient(StudioBackdrop::StudioLight, true, false);
+        assert_eq!(dark_in_light, dark_in_dark);
+        assert_ne!(dark_in_light, studio_light);
+        assert!(
+            dark_in_light.0.r() < 80 && dark_in_light.1.r() < 50,
+            "Dark CAD must stay dark in Light UI theme: {dark_in_light:?}"
+        );
     }
 }

@@ -354,7 +354,7 @@ impl HelpSheet {
                     };
                     heading(ui, &entry.title);
                     if let Some(introduction) = entry.introduction() {
-                        ui.label(introduction);
+                        render_inline_text(ui, introduction);
                     }
                     if id.as_str() == "panel/keyboard-shortcuts" {
                         shortcuts(ui, index, registry, active, &self.page.query);
@@ -536,6 +536,83 @@ fn topic_link(ui: &mut Ui, index: &Index, id: &HelpId, target: &mut Option<HelpI
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineSpan<'a> {
+    Plain(&'a str),
+    Code(&'a str),
+}
+
+/// Split inline `` `code` `` spans out of Help prose without leaving literal
+/// backticks or stray leading spaces. Unmatched lone backticks are preserved
+/// verbatim.
+fn parse_inline_code(text: &str) -> Vec<InlineSpan<'_>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut plain_start = 0usize;
+    while let Some(rel_open) = rest[plain_start..].find('`') {
+        let open = plain_start + rel_open;
+        let after_open = open + 1;
+        if let Some(rel_close) = rest[after_open..].find('`') {
+            if rel_close == 0 {
+                // Empty ``: keep literal and continue scanning past both.
+                plain_start = after_open + 1;
+                continue;
+            }
+            if open > 0 {
+                out.push(InlineSpan::Plain(&rest[..open]));
+            }
+            let code = &rest[after_open..after_open + rel_close];
+            out.push(InlineSpan::Code(code));
+            rest = &rest[after_open + rel_close + 1..];
+            plain_start = 0;
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        out.push(InlineSpan::Plain(rest));
+    }
+    out
+}
+
+/// Render Help text with paired `` `code` `` spans styled cleanly in monospace
+/// (no literal backticks).
+fn render_inline_text(ui: &mut Ui, text: &str) {
+    if !text.contains('`') {
+        ui.label(text);
+        return;
+    }
+    let spans = parse_inline_code(text);
+    if spans.iter().all(|s| matches!(s, InlineSpan::Plain(_))) {
+        ui.label(text);
+        return;
+    }
+    let t = sparksmith_ui::theme::Tokens::get();
+    let body_font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(t.font_body));
+    let mono_font = egui::FontId::monospace((body_font.size * 0.92).max(10.0));
+    let ink = ui.visuals().text_color();
+    let code_bg = t.input_fill();
+    let mut job = egui::text::LayoutJob::default();
+    for span in spans {
+        match span {
+            InlineSpan::Plain(s) => {
+                job.append(s, 0.0, egui::TextFormat::simple(body_font.clone(), ink));
+            }
+            InlineSpan::Code(code) => {
+                let mut format = egui::TextFormat::simple(mono_font.clone(), ink);
+                format.background = code_bg;
+                job.append(code, 0.0, format);
+            }
+        }
+    }
+    ui.label(job);
+}
+
 fn inlines(
     ui: &mut Ui,
     parts: &[Inline],
@@ -547,9 +624,7 @@ fn inlines(
         ui.spacing_mut().item_spacing.x = 0.0;
         for part in parts {
             match part {
-                Inline::Text(s) => {
-                    ui.label(s);
-                }
+                Inline::Text(s) => render_inline_text(ui, s),
                 Inline::Reference(id) => topic_link(ui, index, id, target),
                 Inline::Key(id) => {
                     let key = registry.get(id.name()).and_then(|c| registry.shortcut(c));
@@ -682,12 +757,12 @@ fn topic(
                 );
             }
             heading(ui, "Cause");
-            ui.label(cause);
+            render_inline_text(ui, cause);
             if let Some(text) = explanation {
-                ui.label(text);
+                render_inline_text(ui, text);
             }
             heading(ui, "Fix");
-            ui.label(fix);
+            render_inline_text(ui, fix);
             if let Some(profile) = &engine.project().rules.profile
                 && let Some(key) = rule_key
                     .as_deref()
@@ -793,7 +868,7 @@ fn topic(
             definition, avoid, ..
         } => {
             if definition != &entry.summary {
-                ui.label(definition);
+                render_inline_text(ui, definition);
             }
             if !avoid.is_empty() {
                 kit::value_row(ui, "Words to avoid", &avoid.join(", "));
@@ -1005,6 +1080,7 @@ impl App {
                     .and_then(|(target, _)| {
                         super::key_reveal::command_of(&self.registry, self.workspace, *target)
                     })
+                    .filter(|c| c.id != "app.help")
             })
             .map(|c| format!("command/{}", c.id));
         let id = clicked
@@ -1049,5 +1125,73 @@ impl App {
         self.settings_window.close();
         self.messages_open = false;
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod inline_code_tests {
+    use super::*;
+
+    #[test]
+    fn parse_inline_code_strips_paired_backticks_and_preserves_unpaired() {
+        assert_eq!(
+            parse_inline_code("attach power ports (`GND`, `3V3`) or `schematic.connect_net_label`"),
+            vec![
+                InlineSpan::Plain("attach power ports ("),
+                InlineSpan::Code("GND"),
+                InlineSpan::Plain(", "),
+                InlineSpan::Code("3V3"),
+                InlineSpan::Plain(") or "),
+                InlineSpan::Code("schematic.connect_net_label"),
+            ]
+        );
+        assert_eq!(
+            parse_inline_code("a stray `backtick stays literal"),
+            vec![InlineSpan::Plain("a stray `backtick stays literal")]
+        );
+        assert_eq!(
+            parse_inline_code("empty `` stays literal and `ok` parses"),
+            vec![
+                InlineSpan::Plain("empty `` stays literal and "),
+                InlineSpan::Code("ok"),
+                InlineSpan::Plain(" parses"),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_inline_text_renders_clean_monospace_without_literal_backticks() {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            render_inline_text(ui, "Use `GND` and `3V3` nets.");
+        });
+        let mut texts = Vec::new();
+        let mut has_mono = false;
+        fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>, has_mono: &mut bool) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    texts.push(t.galley.text().to_owned());
+                    for section in &t.galley.job.sections {
+                        if section.format.font_id.family == egui::FontFamily::Monospace {
+                            *has_mono = true;
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, texts, has_mono);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, &mut texts, &mut has_mono);
+        }
+        let joined = texts.join("");
+        assert_eq!(joined, "Use GND and 3V3 nets.");
+        assert!(!joined.contains('`'), "literal backticks must not render");
+        assert!(has_mono, "inline code spans must render in monospace");
     }
 }

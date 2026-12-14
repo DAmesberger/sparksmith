@@ -191,16 +191,26 @@ pub fn target(cam: &Camera, rect: Rect, p: Pos2) -> Option<Target> {
         .map(|f| Target::View(f.direction))
 }
 
+/// Crisp face label ink for `face_fill` at `depth`: preserves contrast in Light
+/// mode instead of double-fading `cube_text` toward `viewport_top` and alpha.
+fn face_label_color(base_text: Color32, face_fill: Color32, depth: f64, active: bool) -> Color32 {
+    let idle_soften = if active { 0.0 } else { 0.14 };
+    let depth_soften = ((1.0 - depth.clamp(0.3, 1.0)) * 0.18) as f32;
+    base_text.lerp_to_gamma(face_fill, (idle_soften + depth_soften).clamp(0.0, 0.32))
+}
+
 /// Paint the cube for `cam` in the view at `rect`; `hover` is the pointer
 /// when it may highlight a target, `active` brightens the idle cube.
 pub fn paint(painter: &egui::Painter, cam: &Camera, rect: Rect, hover: Option<Pos2>, active: bool) {
-    let t = Tokens::get().navigation_cube(active);
+    let base_tokens = Tokens::get();
+    let t = base_tokens.navigation_cube(active);
     let (cube, home) = layout(rect);
     let faces = facets(cam, cube.center(), HALF);
     let hovered = hover.and_then(|p| hit(&faces, p));
     let hovered_direction = hovered.and_then(|i| faces.get(i)).map(|f| f.direction);
     let mut mesh = egui::epaint::Mesh::default();
     let mut edges: Vec<(Pos2, Pos2, bool)> = Vec::new();
+    let mut face_fills: Vec<Color32> = Vec::with_capacity(faces.len());
     for face in &faces {
         let highlighted = hovered_direction == Some(face.direction);
         let shade = (0.72 + 0.28 * face.depth.min(1.0)) as f32;
@@ -214,6 +224,7 @@ pub fn paint(painter: &egui::Painter, cam: &Camera, rect: Rect, hover: Option<Po
                 (f32::from(base.b()) * shade) as u8,
             )
         };
+        face_fills.push(fill);
         let Ok(first) = u32::try_from(mesh.vertices.len()) else {
             return;
         };
@@ -240,10 +251,11 @@ pub fn paint(painter: &egui::Painter, cam: &Camera, rect: Rect, hover: Option<Po
         let colour = if highlighted { t.accent } else { t.cube_border };
         painter.line_segment([a, b], Stroke::new(1.0, colour));
     }
-    for face in faces.iter().filter(|f| f.depth > 0.3) {
-        if let Some(label) = face.label {
-            let mut text = t.cube_text;
-            text = text.gamma_multiply((face.depth as f32).clamp(0.4, 1.0));
+    for (face, &fill) in faces.iter().zip(face_fills.iter()) {
+        if face.depth > 0.3
+            && let Some(label) = face.label
+        {
+            let text = face_label_color(base_tokens.cube_text, fill, face.depth, active);
             painter.text(
                 face.centre,
                 Align2::CENTER_CENTER,
@@ -386,6 +398,25 @@ mod tests {
         assert_eq!(
             tooltip(Target::View(Vec3::new(1.0, -1.0, 1.0))),
             "Top Front Right view. Drag the cube to orbit."
+        );
+    }
+
+    /// P2-6: Idle ViewCube labels in Light mode stay crisp (>= 4.5:1 WCAG contrast).
+    #[test]
+    fn light_mode_idle_viewcube_labels_maintain_contrast() {
+        let light = Tokens::light();
+        let idle = light.navigation_cube(false);
+        let shade = (0.72 + 0.28 * 0.57_f64) as f32;
+        let face_fill = Color32::from_rgb(
+            (f32::from(idle.cube_face.r()) * shade) as u8,
+            (f32::from(idle.cube_face.g()) * shade) as u8,
+            (f32::from(idle.cube_face.b()) * shade) as u8,
+        );
+        let label_ink = face_label_color(light.cube_text, face_fill, 0.57, false);
+        let ratio = sparksmith_ui::theme::contrast(label_ink, face_fill);
+        assert!(
+            ratio >= 4.5,
+            "idle Light ViewCube label contrast too low ({ratio:.2}:1): ink={label_ink:?}, face={face_fill:?}"
         );
     }
 }

@@ -923,21 +923,25 @@ impl Assistant {
             State::NotSetUp(why) => {
                 // Direct paths: Sparksmith account sign-in or BYO API key.
                 kit::note(ui, why);
-                kit::actions(ui, |ui| {
-                    if kit::primary(ui, "Sign in with Sparksmith", true)
-                        .on_hover_text(
-                            "Sign in to your Sparksmith account for AI credits and Hub part libraries",
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::SignInSparksmith);
-                    }
-                    if ui_kit::button(ui, CONNECT, Button::Normal)
-                        .on_hover_text("Choose a model and paste your own API key in Settings › AI")
-                        .clicked()
-                    {
-                        actions.push(Action::ConnectModel);
-                    }
+                kit::form(ui, |ui| {
+                    kit::actions(ui, |ui| {
+                        if kit::primary(ui, "Sign in with Sparksmith", true)
+                            .on_hover_text(
+                                "Sign in to your Sparksmith account for AI credits and Hub part libraries",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::SignInSparksmith);
+                        }
+                        if ui_kit::button(ui, CONNECT, Button::Normal)
+                            .on_hover_text(
+                                "Choose a model and paste your own API key in Settings › AI",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::ConnectModel);
+                        }
+                    });
                 });
             }
             State::Error(why) => {
@@ -3573,37 +3577,39 @@ fn render_guided_starters(
     ui.add_space(t.space_8);
     kit::note(ui, "Or start from an example brief:");
     ui.add_space(t.space_4);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
-        const EXAMPLES: &[(&str, &str)] = &[
-            (
-                "ESP32-S3 USB-C sensor",
-                "4-layer 50x35mm ESP32-S3 USB-C environmental sensor board with 3.3V LDO, I2C temperature/humidity sensor, Qwiic connector, and 4x M3 mounting holes.",
-            ),
-            (
-                "STM32 24V motor driver",
-                "4-layer 65x50mm STM32G4 24V brushed/BLDC motor controller with 24V-to-5V buck, 3.3V LDO, CAN transceiver, screw terminals, and status LEDs.",
-            ),
-            (
-                "RP2040 CAN logger",
-                "2-layer 55x30mm RP2040 USB-C CAN-bus data logger with isolated CAN transceiver, microSD slot, 3.3V regulator, and ESD protection.",
-            ),
-        ];
-        for (label, brief) in EXAMPLES {
-            if ui_kit::button(ui, *label, Button::Small)
-                .on_hover_text(*brief)
-                .clicked()
-            {
-                let mut inputs = serde_json::Map::new();
-                inputs.insert(
-                    "brief".to_owned(),
-                    serde_json::Value::String((*brief).to_owned()),
-                );
-                if cards.offer("build-board", inputs, "").is_ok() {
-                    actions.push(Action::Offered("build-board".to_owned()));
+    kit::form(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+            const EXAMPLES: &[(&str, &str)] = &[
+                (
+                    "ESP32-S3 USB-C sensor",
+                    "4-layer 50x35mm ESP32-S3 USB-C environmental sensor board with 3.3V LDO, I2C temperature/humidity sensor, Qwiic connector, and 4x M3 mounting holes.",
+                ),
+                (
+                    "STM32 24V motor driver",
+                    "4-layer 65x50mm STM32G4 24V brushed/BLDC motor controller with 24V-to-5V buck, 3.3V LDO, CAN transceiver, screw terminals, and status LEDs.",
+                ),
+                (
+                    "RP2040 CAN logger",
+                    "2-layer 55x30mm RP2040 USB-C CAN-bus data logger with isolated CAN transceiver, microSD slot, 3.3V regulator, and ESD protection.",
+                ),
+            ];
+            for (label, brief) in EXAMPLES {
+                if ui_kit::button(ui, *label, Button::Small)
+                    .on_hover_text(*brief)
+                    .clicked()
+                {
+                    let mut inputs = serde_json::Map::new();
+                    inputs.insert(
+                        "brief".to_owned(),
+                        serde_json::Value::String((*brief).to_owned()),
+                    );
+                    if cards.offer("build-board", inputs, "").is_ok() {
+                        actions.push(Action::Offered("build-board".to_owned()));
+                    }
                 }
             }
-        }
+        });
     });
 }
 
