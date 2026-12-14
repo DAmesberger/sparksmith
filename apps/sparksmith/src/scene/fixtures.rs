@@ -67,7 +67,7 @@ pub(crate) fn wroom_board() -> Fallible<Engine> {
         &mut engine,
         json!({"editor": "Layout", "operation": {"command": "layout.place", "params": {
             "instance": placed["instance"], "position": [size[0] / 2.0, size[1] / 2.0],
-            "rotation_deg": 0.0, "layer": "Top"}}}),
+            "rotation_deg": 0.0, "layer": "top"}}}),
     )?;
     Ok(engine)
 }
