@@ -376,6 +376,10 @@
       "/v1/fab-providers.json"
     ],
     [
+      "GET",
+      "/v1/projects?limit=20&offset=0&sort=featured&featured=true"
+    ],
+    [
       "POST",
       "/v1/reports"
     ],
@@ -564,6 +568,10 @@
     [
       "POST",
       "/v1/fab-providers.json"
+    ],
+    [
+      "GET",
+      "/v1/projects?featured=maybe"
     ],
     [
       "POST",

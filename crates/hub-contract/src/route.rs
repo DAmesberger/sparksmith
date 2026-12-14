@@ -692,12 +692,23 @@ impl Route {
                 query.limit,
                 query.offset
             ),
-            Self::PublicProjects(q) => format!(
-                "/v1/projects?limit={}&offset={}&sort={}",
-                q.page.limit,
-                q.page.offset,
-                q.sort.as_str()
-            ),
+            Self::PublicProjects(q) => {
+                if q.featured {
+                    format!(
+                        "/v1/projects?limit={}&offset={}&sort={}&featured=true",
+                        q.page.limit,
+                        q.page.offset,
+                        q.sort.as_str()
+                    )
+                } else {
+                    format!(
+                        "/v1/projects?limit={}&offset={}&sort={}",
+                        q.page.limit,
+                        q.page.offset,
+                        q.sort.as_str()
+                    )
+                }
+            }
             Self::MyParts(p)
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
@@ -1459,17 +1470,34 @@ fn project_reviews_query(query: &str) -> std::result::Result<ProjectReviewsQuery
     Ok(out)
 }
 
-/// Public showcase query: pagination (`limit`, `offset`) and optional `sort`.
+/// Public showcase query: pagination (`limit`, `offset`), optional `sort`,
+/// and optional `featured` boolean filter (1.14).
 fn public_projects_query(query: &str) -> std::result::Result<PublicProjectsQuery, Refused> {
     let page = page(query)?;
     let mut sort = ProjectSort::default();
+    let mut featured = false;
     for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
-        if name == "sort" {
-            sort = ProjectSort::parse(value)
-                .ok_or_else(|| Refused::Invalid("sort must be updated or remixes".into()))?;
+        match name {
+            "sort" => {
+                sort = ProjectSort::parse(value).ok_or_else(|| {
+                    Refused::Invalid("sort must be updated, remixes, or featured".into())
+                })?;
+            }
+            "featured" => {
+                featured = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(Refused::Invalid("featured must be true or false".into())),
+                };
+            }
+            _ => {}
         }
     }
-    Ok(PublicProjectsQuery { page, sort })
+    Ok(PublicProjectsQuery {
+        page,
+        sort,
+        featured,
+    })
 }
 
 fn search_query(query: &str) -> std::result::Result<SearchQuery, Refused> {
