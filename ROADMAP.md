@@ -114,3 +114,13 @@ Features and research tracks scoped for `v0.1.0-beta.3` after `v0.1.0-beta.2` sh
   - Trained Graph-Diffusion `L5` component placement model (handling IC/decoupling/crystal/connector proximity and thermal separation natively alongside `companion_of`).
   - Contract v3 distilled (`base-32`, ~4 s/board) learned routing prior trained with `SignalClass` and return-path supervision, coupled deeper into detailed routing and promoted to default-ON once clean A/B beats classical on both per-class return-path and blind visual metrics.
 - [ ] **Parts library scale-out (10,000+ priority parts):** Scale the verified datasheet-to-part factory (prioritizing non-jellybean ICs, modules, sensors, connectors, and power devices not covered by the 26 parametric generators) with mandatory photorealistic 3D bodies and datasheet reference layout blueprints (with Rhai parametric value checks) published to `hub.sparksmith.io`.
+
+## v0.2.0-beta.1 shipped & post-beta.1 backlog
+
+`v0.2.0-beta.1` locked the clean-break v0.2 `.sparksmith` file format (integer nanometre/millidegree geometry, dynamic multi-board `boards/<slug>/` container, forward-compatibility preservation), shipped 1-click PCB Fab Ordering (AISLER, PCBWay, OSH Park), deep SolidCraft `v0.64.0` integration (two-way followed-face backpropagation, native `.sc` export with `ConfigTable` variants & `CableRoute` harnesses, Studio PBR `.glb` assembly export), holistic Hub Projects with atomic E2EE & key-epoch safety, live co-editing, anonymous featured examples on Home, and the external-agent neurosymbolic workflow step-driver (CLI + MCP).
+
+Tracked post-`v0.2.0-beta.1` backlog items:
+
+- [ ] **Multi-Board Project Workspace & Live Interactive 3D Assembly Viewport (`v0.2.0-beta.2`):** Full multi-board project workspace and live in-app interactive 3D assembly viewport with zero file-format break (reuses the locked v0.2 multi-board container and `AssemblySpec` Layout B).
+- [ ] **Conditional Tri-State / Enable-Gated Pin Drive Modeling (`Drive` in `editor-core/src/functions.rs`):** Model conditional enable-gated drive states (e.g., `OE#` gating `QA–QH` push-pull vs high-Z while `QH'` stays independent) for deeper ERC and part authoring.
+- [ ] **Typed `Part.specs` / Component Field Selections in `part-design` Workflow:** Add an explicit decision step in the `part-design` workflow that populates component field selections and typed `Part.specs` for Hub parametric filter fields during datasheet-to-part authoring.

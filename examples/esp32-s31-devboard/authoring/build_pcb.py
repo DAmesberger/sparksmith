@@ -19,7 +19,7 @@ FIDUCIALS = [(34.0, 6.0), (6.0, 32.0), (34.0, 45.0)]
 # The front face of the USB4105 part file's Shell body (parts/usb4105.solidcraft):
 # its persistent Solidcraft name (the start face of the extruded shell
 # profile), and a point on it below the opening.
-USB_FRONT = ("Shell", "F2:start", [0.0, -3.675, 0.2])
+USB_FRONT = ("Shell", "F2:start", [0, -3_675_000, 200_000])
 
 
 def place_fiducials(s):
@@ -33,7 +33,7 @@ def place_fiducials(s):
             "representation": kinds["symbol"],
             "physical": {"binding": kinds["binding"], "footprint": kinds["footprint"]}}, "fiducial")
         s.op("layout.place", {"instance": r["result"]["outcome"]["instance"], "position": [x, y],
-                              "rotation_deg": 0.0, "layer": "Top"}, f"fiducial at ({x}, {y})")
+                              "rotation_deg": 0.0, "layer": "top"}, f"fiducial at ({x}, {y})")
 
 
 def oid(r):
@@ -51,11 +51,11 @@ def nets_by_name(s):
 
 def build(s, L, S):
     out = {}
-    foil = lambda plane: {"thickness_um": 35.0, "plane": plane}
-    pre = {"kind": "prepreg", "thickness_mm": 0.2, "glass": "style2116"}
-    s.op("layout.set_stackup", {"copper": [foil(False), foil(True), foil(True), foil(False)],
-                                "dielectrics": [pre, {"kind": "core", "thickness_mm": 1.2, "glass": "style7628"}, pre],
-                                "mask_top": True, "mask_bottom": True, "silkscreen_top": True, "silkscreen_bottom": True},
+    foil = lambda plane: {"thickness_nm": 35_000, "plane": plane}
+    pre = {"kind": "prepreg", "thickness_nm": 200_000, "glass": "style2116"}
+    s.op("layout.edit_stackup", {"stackup": {"copper": [foil(False), foil(True), foil(True), foil(False)],
+                                             "dielectrics": [pre, {"kind": "core", "thickness_nm": 1_200_000, "glass": "style7628"}, pre],
+                                             "mask_top": True, "mask_bottom": True, "silkscreen_top": True, "silkscreen_bottom": True}},
          "4-layer stackup: signal / GND / power / signal")
     # JLCPCB's own 1.6 mm impedance stackup (7628 prepregs), which its
     # impedance calculator states, for the USB pair's 90 ohms.
@@ -66,7 +66,9 @@ def build(s, L, S):
     # reported, so read them back from the stored sketch.
     s.op("board.edit", {"edits": [{"op": "sketch", "edit": {"add_point": {"at": list(h)}}} for h in HOLES]}, "hole centres")
     p = s.raw("project.inspect")["result"]["project"]
-    sk = json.loads(p["board_shape"]["sketch"]["sketch"])
+    sk = p["board_shape"]["sketch"]["sketch"]
+    if isinstance(sk, str):
+        sk = json.loads(sk)
     pts = [pt["id"] for pt in sk["points"] if tuple(pt["pos"]) in HOLES]
     s.op("board.edit", {"edits": [{"op": "set_parameter", "param": {"name": "corner_r", "expr": "1.5 mm", "unit": "mm", "comment": "Board corner radius"}},
                                   {"op": "fillet", "corners": [], "radius": {"param": "corner_r"}}]
@@ -91,8 +93,8 @@ def build(s, L, S):
     # (above JLCPCB's 0.2 mm) and legend to the edge 0.2 mm.
     for a in ("track", "fill", "pad", "via"):
         s.op("rules.set_override", {"key": {"rule": "clearance", "a": a, "b": "board_edge"},
-                                    "value": {"kind": "length", "value": 0.3}}, f"{a} to edge 0.3 mm")
-    s.op("rules.set_override", {"key": {"rule": "silk_edge_clearance"}, "value": {"kind": "length", "value": 0.2}},
+                                    "value": {"kind": "length", "value": 300_000}}, f"{a} to edge 0.3 mm")
+    s.op("rules.set_override", {"key": {"rule": "silk_edge_clearance"}, "value": {"kind": "length", "value": 200_000}},
          "legend to edge 0.2 mm")
 
     s.op("layout.sync", None, "update PCB from schematic")
@@ -103,7 +105,7 @@ def build(s, L, S):
     place = dict(PLACE, J1=(PLACE["J1"][0], usbc["envelope_nm"][1] / 2e6, PLACE["J1"][2]))
     for des, (x, y, r) in place.items():
         inst = S["instances"][des]["id"]
-        s.op("layout.move", {"instance": inst, "position": [x, y], "rotation_deg": float(r), "layer": "Top"}, f"place {des}")
+        s.op("layout.move_parts", {"moves": [{"instance": inst, "position": [x, y], "rotation_deg": float(r), "layer": "top"}]}, f"place {des}")
     # J1 is held by its 3D model: the shell's front face flush with the
     # bottom edge, and its origin on the board's centre line, so it follows
     # a change of the board's width.
@@ -132,16 +134,16 @@ def build(s, L, S):
     nets, p = nets_by_name(s)
     out["nets"] = nets
     # Net classes.
-    r = s.op("net_class.add", {"class": {"name": "Power", "track_width": 0.5, "track_width_min": 0.3,
-                                         "via_drill": 0.4, "via_diameter": 0.8}}, "Power class")
+    r = s.op("net_class.add", {"class": {"name": "Power", "track_width_nm": 500_000, "track_width_min_nm": 300_000,
+                                         "via_drill_nm": 400_000, "via_diameter_nm": 800_000}}, "Power class")
     power = oid(r)
     s.op("net_class.assign", {"class": power, "nets": [nets["GND"], nets["+3V3"], nets["VBUS"]]}, "assign Power")
     # The pair's gap is the class's, 0.127 mm (5 mil): JLCPCB's smallest
     # spacing would make the pair narrower than its 90 ohms needs.
-    r = s.op("net_class.add", {"class": {"name": "USB", "track_width_min": 0.12, "via_drill": 0.3, "via_diameter": 0.6,
-                                         "diff_pair_gap": 0.127,
+    r = s.op("net_class.add", {"class": {"name": "USB", "track_width_min_nm": 120_000, "via_drill_nm": 300_000, "via_diameter_nm": 600_000,
+                                         "diff_pair_gap_nm": 127_000,
                                          "signal": {"diff_impedance": 90.0, "impedance_tolerance": 10.0,
-                                                    "pair_max_skew": 0.15, "pair_max_uncoupled": 12.0}}}, "USB class")
+                                                    "pair_max_skew_nm": 150_000, "pair_max_uncoupled_nm": 12_000_000}}}, "USB class")
     usb = oid(r)
     s.op("net_class.assign", {"class": usb, "nets": [nets["USB_DP"], nets["USB_DN"]]}, "assign USB")
     sugg = s.query("diff_pair.suggest", {})

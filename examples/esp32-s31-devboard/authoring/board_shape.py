@@ -70,8 +70,8 @@ PARAMETERS = [
 # and the antenna end of the module's own board (the module example's part
 # file): each by body, persistent Solidcraft face name and a point on it in
 # the model frame.
-USB_FRONT = ("Shell", "F2:start", [0.0, -3.675, 0.2])
-ANTENNA_END = ("board", "F1:+y", [0.0, 15.0, 0.5])
+USB_FRONT = ("Shell", "F2:start", [0, -3_675_000, 200_000])
+ANTENNA_END = ("board", "F1:+y", [0, 15_000_000, 500_000])
 
 # Parts held at their offset from the part they serve.
 BESIDE = {
@@ -276,7 +276,9 @@ def state(s):
     project = s.project()
     ids = {i["designator"]: i["id"] for i in project["instances"]}
     by_id = {i: d for d, i in ids.items()}
-    at = {by_id[p["instance"]]: p["position"] for p in project["placements"]}
+    at = {by_id[p["instance"]]: ([p["position"]["x_nm"] / 1e6, p["position"]["y_nm"] / 1e6]
+                                 if isinstance(p["position"], dict) else p["position"])
+          for p in project["placements"]}
     edges = {e["name"]: {"board": {"curve": e["curve"]}} for e in project["board_shape"]["sketch"]["edges"]}
     return ids, at, edges
 

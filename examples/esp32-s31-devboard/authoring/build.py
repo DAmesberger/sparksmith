@@ -46,6 +46,7 @@ try:
         # (0.2 mm) and no value for pads, so the profile says it does not
         # state this; it is accepted, with why, at its measured value.
         pre = s.query("fabrication.preflight", {})
+        pre = pre.get("result", pre)
         pre = pre.get("preflight", pre)
         j1 = state["sch"]["instances"]["J1"]["id"]
         keys = [i["key"] for i in pre["items"]
