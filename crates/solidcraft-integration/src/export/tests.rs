@@ -46,7 +46,7 @@ fn an_export_that_does_not_fit_is_refused_unless_written_anyway() -> Result<()> 
         .iter_mut()
         .find(|t| t.layer == sparksmith_core::CopperLayer::Top)
         .ok_or_else(|| Error::Verification("the showcase has no track".into()))?;
-    track.width += 0.1;
+    track.width_nm = crate::test_units::nm(track.width_nm.to_mm_f64() + 0.1);
     let id = track.id;
     let plan = plan::of(&planned)?;
     let dir = tempfile::tempdir()?;

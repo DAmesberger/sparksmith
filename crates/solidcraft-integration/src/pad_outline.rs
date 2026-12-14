@@ -30,22 +30,41 @@ impl Contour {
     /// The image under a rigid map of the plane (`mirror` when it reverses
     /// orientation, which reverses each arc's turn).
     pub fn mapped(&self, map: impl Fn(Point) -> Point, mirror: bool) -> Self {
+        let to_nm =
+            |p: Point| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default();
         match self {
             Self::Circle { center, radius } => Self::Circle {
                 center: map(*center),
                 radius: *radius,
             },
             Self::Outline(outline) => Self::Outline(Outline {
-                start: map(outline.start),
+                start: to_nm(map(outline.start.to_mm_f64())),
                 segments: outline
                     .segments
                     .iter()
                     .map(|s| match *s {
-                        Segment::Line { to } => Segment::Line { to: map(to) },
-                        Segment::Arc { to, bulge } => Segment::Arc {
-                            to: map(to),
-                            bulge: if mirror { -bulge } else { bulge },
+                        Segment::Line { to } => Segment::Line {
+                            to: to_nm(map(to.to_mm_f64())),
                         },
+                        Segment::Arc(arc) => {
+                            let direction = if mirror {
+                                match arc.direction {
+                                    sparksmith_core::units::ArcDirection::CounterClockwise => {
+                                        sparksmith_core::units::ArcDirection::Clockwise
+                                    }
+                                    sparksmith_core::units::ArcDirection::Clockwise => {
+                                        sparksmith_core::units::ArcDirection::CounterClockwise
+                                    }
+                                }
+                            } else {
+                                arc.direction
+                            };
+                            Segment::Arc(sparksmith_core::units::ArcNm {
+                                end: to_nm(map(arc.end.to_mm_f64())),
+                                centre: to_nm(map(arc.centre.to_mm_f64())),
+                                direction,
+                            })
+                        }
                     })
                     .collect(),
             }),
@@ -77,11 +96,13 @@ impl Contour {
                 }
             }
             Self::Outline(outline) => {
-                let mut from = outline.start;
+                let mut from_nm = outline.start;
                 for segment in &outline.segments {
+                    let from = from_nm.to_mm_f64();
                     out.push(from);
-                    if let Segment::Arc { to, bulge } = *segment
-                        && let Some(arc) = Arc::of(from, to, bulge)
+                    if let Segment::Arc(arc_nm) = *segment
+                        && let Some(arc) =
+                            Arc::of(from, arc_nm.end.to_mm_f64(), arc_nm.to_bulge(from_nm))
                     {
                         let n = chords(arc.radius, arc.sweep.abs(), tolerance);
                         for k in 1..n {
@@ -93,7 +114,7 @@ impl Contour {
                             ]);
                         }
                     }
-                    from = segment.to();
+                    from_nm = segment.to();
                     if out.len() > MAX_FLAT_POINTS {
                         return Err(Error::Invalid(format!(
                             "a pad outline needs more than {MAX_FLAT_POINTS} display points"
@@ -123,19 +144,22 @@ impl Contour {
             Self::Outline(outline) => {
                 let mut twice = 0.0;
                 let mut arcs = 0.0;
-                let mut from = outline.start;
+                let mut from_nm = outline.start;
                 for segment in &outline.segments {
-                    let to = segment.to();
+                    let from = from_nm.to_mm_f64();
+                    let to_nm = segment.to();
+                    let to = to_nm.to_mm_f64();
                     twice += from[0] * to[1] - to[0] * from[1];
-                    if let Segment::Arc { bulge, .. } = *segment
-                        && let Some(arc) = Arc::of(from, to, bulge)
+                    if let Segment::Arc(arc_nm) = *segment
+                        && let Some(arc) = Arc::of(from, to, arc_nm.to_bulge(from_nm))
                     {
                         arcs += arc.radius * arc.radius / 2.0 * (arc.sweep - arc.sweep.sin());
                     }
-                    from = to;
+                    from_nm = to_nm;
                 }
                 // An outline that does not end where it starts closes.
-                let start = outline.start;
+                let from = from_nm.to_mm_f64();
+                let start = outline.start.to_mm_f64();
                 twice += from[0] * start[1] - start[0] * from[1];
                 (twice / 2.0 + arcs).abs()
             }
@@ -261,14 +285,7 @@ pub fn shape_contour(shape: &PadShape, grow: f64) -> Option<Contour> {
             let grown = shape
                 .grown(grow, FLATTEN_TOLERANCE_MM)?
                 .flatten(FLATTEN_TOLERANCE_MM);
-            let (first, rest) = grown.split_first()?;
-            let mut segments: Vec<Segment> =
-                rest.iter().map(|p| Segment::Line { to: *p }).collect();
-            segments.push(Segment::Line { to: *first });
-            Some(Contour::Outline(Outline {
-                start: *first,
-                segments,
-            }))
+            Outline::from_polygon_mm(&grown).ok().map(Contour::Outline)
         }
     }
 }
@@ -298,53 +315,58 @@ fn rounded(size: Point, grow: f64, radii: [f64; 4]) -> Option<Contour> {
             radius: cap,
         });
     }
+    let to_nm = |p: Point| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).ok();
     let (hw, hh) = (w / 2.0, h / 2.0);
-    // A quarter turn: bulge tan(90° / 4).
-    let quarter = (std::f64::consts::PI / 8.0).tan();
     let [br, tr, tl, bl] = r;
     let corners = [
-        // (corner radius, line end before the arc, arc end)
-        (br, [hw - br, -hh], [hw, -hh + br]),
-        (tr, [hw, hh - tr], [hw - tr, hh]),
-        (tl, [-hw + tl, hh], [-hw, hh - tl]),
-        (bl, [-hw, -hh + bl], [-hw + bl, -hh]),
+        // (corner radius, line end before the arc, arc end, arc center)
+        (br, [hw - br, -hh], [hw, -hh + br], [hw - br, -hh + br]),
+        (tr, [hw, hh - tr], [hw - tr, hh], [hw - tr, hh - tr]),
+        (tl, [-hw + tl, hh], [-hw, hh - tl], [-hw + tl, hh - tl]),
+        (bl, [-hw, -hh + bl], [-hw + bl, -hh], [-hw + bl, -hh + bl]),
     ];
     let start = [-hw + bl, -hh];
     let mut segments = Vec::with_capacity(8);
     let mut at = start;
-    for (radius, line_end, arc_end) in corners {
+    for (radius, line_end, arc_end, arc_center) in corners {
         if distance(at, line_end) > EPS {
-            segments.push(Segment::Line { to: line_end });
+            segments.push(Segment::Line {
+                to: to_nm(line_end)?,
+            });
         }
         at = line_end;
         if radius > EPS {
-            segments.push(Segment::Arc {
-                to: arc_end,
-                bulge: quarter,
-            });
+            segments.push(Segment::Arc(sparksmith_core::units::ArcNm {
+                end: to_nm(arc_end)?,
+                centre: to_nm(arc_center)?,
+                direction: sparksmith_core::units::ArcDirection::CounterClockwise,
+            }));
             at = arc_end;
         }
     }
     if distance(at, start) > EPS {
-        segments.push(Segment::Line { to: start });
+        segments.push(Segment::Line { to: to_nm(start)? });
     }
     // Merge consecutive quarter arcs of one circle (a stadium's ends) into
     // half arcs, so a sketch draws one arc per end.
     let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
     for segment in segments {
-        if let (Some(Segment::Arc { bulge: b0, .. }), Segment::Arc { to, bulge }) =
-            (merged.last().copied(), segment)
-            && (b0 - quarter).abs() < EPS
-            && (bulge - quarter).abs() < EPS
+        if let (Some(Segment::Arc(a0)), Segment::Arc(a1)) = (merged.last().copied(), segment)
+            && a0.centre == a1.centre
+            && a0.direction == a1.direction
         {
             merged.pop();
-            merged.push(Segment::Arc { to, bulge: 1.0 });
+            merged.push(Segment::Arc(sparksmith_core::units::ArcNm {
+                end: a1.end,
+                centre: a0.centre,
+                direction: a0.direction,
+            }));
             continue;
         }
         merged.push(segment);
     }
     Some(Contour::Outline(Outline {
-        start,
+        start: to_nm(start)?,
         segments: merged,
     }))
 }
@@ -550,13 +572,14 @@ mod tests {
             (
                 PadShape::Custom {
                     outline: Outline {
-                        start: [0.0, 0.0],
+                        start: pt([0.0, 0.0]),
                         segments: vec![
-                            Segment::Line { to: [2.0, 0.0] },
-                            Segment::Arc {
-                                to: [0.0, 0.0],
-                                bulge: 1.0,
-                            },
+                            Segment::Line { to: pt([2.0, 0.0]) },
+                            Segment::Arc(sparksmith_core::units::ArcNm {
+                                end: pt([0.0, 0.0]),
+                                centre: pt([1.0, 0.0]),
+                                direction: sparksmith_core::units::ArcDirection::CounterClockwise,
+                            }),
                         ],
                     },
                 },
@@ -581,15 +604,16 @@ mod tests {
         ) else {
             return Err(Error::Verification("oblong is an outline".into()));
         };
-        let arcs: Vec<f64> = o
-            .segments
-            .iter()
-            .filter_map(|s| match s {
-                Segment::Arc { bulge, .. } => Some(*bulge),
-                Segment::Line { .. } => None,
-            })
-            .collect();
-        assert_eq!(arcs, vec![1.0, 1.0]);
+        let mut from = o.start;
+        let mut arcs = Vec::new();
+        for s in &o.segments {
+            if let Segment::Arc(arc) = *s {
+                arcs.push(arc.to_bulge(from));
+            }
+            from = s.to();
+        }
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs.iter().all(|b| (*b - 1.0).abs() < 1e-6), "{arcs:?}");
         assert_eq!(o.segments.len(), 4);
         assert!(matches!(
             shape_contour(&PadShape::Oblong { size: pt([1.0, 1.0]) }, 0.0),
@@ -635,12 +659,12 @@ mod tests {
         );
         let square = PadShape::Custom {
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [0.0, 2.0] },
-                    Segment::Line { to: [2.0, 2.0] },
-                    Segment::Line { to: [2.0, 0.0] },
-                    Segment::Line { to: [0.0, 0.0] },
+                    Segment::Line { to: pt([0.0, 2.0]) },
+                    Segment::Line { to: pt([2.0, 2.0]) },
+                    Segment::Line { to: pt([2.0, 0.0]) },
+                    Segment::Line { to: pt([0.0, 0.0]) },
                 ],
             },
         };
@@ -710,8 +734,15 @@ mod tests {
             .ok_or_else(|| Error::Verification("none".into()))?;
         close(arc.radius, 2f64.sqrt(), 1e-9);
         let c = Contour::Outline(Outline {
-            start: from,
-            segments: vec![Segment::Arc { to, bulge: 1.0 }, Segment::Line { to: from }],
+            start: pt(from),
+            segments: vec![
+                Segment::Arc(sparksmith_core::units::ArcNm {
+                    end: pt(to),
+                    centre: pt([0.0, 0.0]),
+                    direction: sparksmith_core::units::ArcDirection::CounterClockwise,
+                }),
+                Segment::Line { to: pt(from) },
+            ],
         });
         let m = c.mapped(|p| [p[0], -p[1]], true);
         close(flat_area(&m), -flat_area(&c), 1e-9);

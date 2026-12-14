@@ -190,7 +190,7 @@ impl Stack {
             dielectrics,
             top: stackup.laminate_mm(),
             copper: [foil(CopperLayer::Top), foil(CopperLayer::Bottom)],
-            mask: stackup.mask_um / 1000.0,
+            mask: stackup.mask_nm.to_mm_f64(),
             mask_laminate: stackup.mask_laminate_nm.to_mm_f64(),
             finish: finish_um(&looks, finish) / 1000.0,
             looks,
@@ -467,10 +467,10 @@ mod tests {
     fn the_stack_follows_the_stackup_in_physical_order() -> std::result::Result<(), String> {
         let _context = crate::looks::test_context().map(|c| c.enter());
         let mut stackup = Stackup::preset(6).map_err(|e| e.to_string())?;
-        stackup.copper[0].thickness_um = 70.0;
-        stackup.copper[2].thickness_um = 18.0;
-        stackup.dielectrics[1].thickness_mm = 0.3;
-        stackup.mask_um = 25.0;
+        stackup.copper[0].thickness_nm = crate::test_units::nm(0.070);
+        stackup.copper[2].thickness_nm = crate::test_units::nm(0.018);
+        stackup.dielectrics[1].thickness_nm = crate::test_units::nm(0.3);
+        stackup.mask_nm = crate::test_units::nm(0.025);
         stackup.mask_laminate_nm = sparksmith_core::units::Nm::try_new(30_000).ok_or("nm")?;
         let stack = Stack::of(&stackup, PadFinish::Enig).map_err(|e| e.to_string())?;
         let order: Vec<Slot> = stack.slots().iter().map(|(s, _)| *s).collect();
@@ -516,7 +516,7 @@ mod tests {
         // The default stackup's mask over copper is the stackup's own.
         near(
             Stack::standard().map_err(|e| e.to_string())?.mask_mm(),
-            Stackup::default().mask_um / 1000.0,
+            Stackup::default().mask_nm.to_mm_f64(),
         );
         assert!(finish[1] > top + 0.070 && silk[1] > top + 0.030);
         near(

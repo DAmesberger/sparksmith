@@ -576,7 +576,7 @@ pub fn board_decals_reporting(
         if bodies.is_empty() {
             continue;
         }
-        let (c, s) = cos_sin(placement.rotation_deg);
+        let (c, s) = cos_sin(placement.rotation_deg());
         let marked = Marked {
             frame: bodies.iter().find_map(|g| g.place),
             bodies,

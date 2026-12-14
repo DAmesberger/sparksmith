@@ -17,13 +17,17 @@ use sparksmith_core::functions::TerminalFunctions;
 use sparksmith_core::ids::{Endpoint, TerminalId};
 use sparksmith_core::library::{ComponentDefinition, Terminal, TerminalClass};
 use sparksmith_core::model::{ComponentInstance, Layer, Net, Placement, Project};
-use sparksmith_core::units::{Angle, Nm};
+use sparksmith_core::units::{Angle, Nm, PointNm};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Fallible<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn nm(mm: f64) -> Fallible<Nm> {
     Ok(Nm::from_mm_f64_rounded(mm)?)
+}
+
+fn pt(mm: [f64; 2]) -> Fallible<PointNm> {
+    Ok(PointNm::from_mm_f64_rounded(mm)?)
 }
 
 fn deg(d: f64) -> Fallible<Angle> {
@@ -47,15 +51,15 @@ fn make_board_with_connector(
 ) -> Fallible<Project> {
     let engine = Engine::demo()?;
     let mut proj = engine.project().clone();
-    proj.board_size = [w_mm, h_mm];
+    proj.board_size = pt([w_mm, h_mm])?;
 
     // Keep demo parts neatly inside the board bounds.
     for (idx, p) in proj.placements.iter_mut().enumerate() {
-        p.position = [w_mm * 0.25 + (idx as f64) * 8.0, h_mm * 0.5];
+        p.position = pt([w_mm * 0.25 + (idx as f64) * 8.0, h_mm * 0.5])?;
     }
     for t in &mut proj.tracks {
-        t.start = [w_mm * 0.25, h_mm * 0.5];
-        t.end = [w_mm * 0.25 + 8.0, h_mm * 0.5];
+        t.start = pt([w_mm * 0.25, h_mm * 0.5])?;
+        t.end = pt([w_mm * 0.25 + 8.0, h_mm * 0.5])?;
     }
     proj.vias.clear();
     proj.fills.clear();
@@ -112,8 +116,8 @@ fn make_board_with_connector(
 
     proj.placements.push(Placement {
         instance: conn_id,
-        position: conn_pos,
-        rotation_deg: conn_rot_deg,
+        position: pt(conn_pos)?,
+        rotation_mdeg: deg(conn_rot_deg)?,
         layer: conn_layer,
         locked: false,
         fill_override: Default::default(),

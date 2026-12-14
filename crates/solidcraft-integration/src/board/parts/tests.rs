@@ -76,7 +76,7 @@ fn pose(engine: &Engine, part: Id) -> Fallible<(Point, f64, Layer)> {
         .placements
         .iter()
         .find(|p| p.instance == part)
-        .map(|p| (p.position, p.rotation_deg, p.layer))
+        .map(|p| (p.position.to_mm_f64(), p.rotation_deg(), p.layer))
         .ok_or_else(|| "placement".into())
 }
 
@@ -84,11 +84,14 @@ fn move_to(engine: &mut Engine, part: Id, to: Point) -> Fallible<sparksmith_core
     let (_, rotation_deg, layer) = pose(engine, part)?;
     Ok(apply(
         engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: part,
-            position: to,
-            rotation_deg,
-            layer,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: part,
+                position: to,
+                rotation_deg,
+                layer,
+            }],
+            copper: None,
         }),
     ))
 }
@@ -106,7 +109,7 @@ fn a_rectangle_board_without_a_profile_takes_part_dimensions() -> Fallible<()> {
     assert!(engine.project().rules.require().is_err());
     let (part, _) = parts(&engine)?;
     let (start, _, _) = pose(&engine, part)?;
-    let [width, _] = engine.project().board_size;
+    let [width, _] = engine.project().board_size.to_mm_f64();
     let right = board_sketch(engine.project(), &EV)?
         .edges
         .iter()
@@ -709,11 +712,14 @@ fn a_part_is_held_to_an_arc_edge() -> Fallible<()> {
     // Inside the rim first, so the distance measures inward.
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: part,
-            position: [30.0, 30.0],
-            rotation_deg: 150.0,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: part,
+                position: [30.0, 30.0],
+                rotation_deg: 150.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let rim = edge(&engine, "rim")?;
@@ -745,19 +751,20 @@ fn a_part_is_held_to_an_arc_edge() -> Fallible<()> {
 }
 
 fn square(at: Point, side: f64) -> Outline {
+    let pt = crate::test_units::pt;
     Outline {
-        start: at,
+        start: pt(at),
         segments: vec![
             Segment::Line {
-                to: [at[0] + side, at[1]],
+                to: pt([at[0] + side, at[1]]),
             },
             Segment::Line {
-                to: [at[0] + side, at[1] + side],
+                to: pt([at[0] + side, at[1] + side]),
             },
             Segment::Line {
-                to: [at[0], at[1] + side],
+                to: pt([at[0], at[1] + side]),
             },
-            Segment::Line { to: at },
+            Segment::Line { to: pt(at) },
         ],
     }
 }
@@ -939,13 +946,15 @@ fn parts_solve_timing() -> Fallible<()> {
                         FeatureRef::Origin {
                             target: ConstraintTarget::Placement(i),
                         },
-                        FeatureGeometry::Point { at: [0.0, 0.0] },
+                        FeatureGeometry::Point {
+                            at: crate::test_units::pt([0.0, 0.0]),
+                        },
                     ),
                     (
                         side,
                         FeatureGeometry::Line {
-                            a: [1.0, -0.5],
-                            b: [1.0, 0.5],
+                            a: crate::test_units::pt([1.0, -0.5]),
+                            b: crate::test_units::pt([1.0, 0.5]),
                         },
                     ),
                 ],
@@ -1169,7 +1178,7 @@ fn a_curve_over_a_filleted_edge_keeps_the_board_parameters_driving_it() -> Falli
         assert!(!is_construction(&engine, &top[0])?);
         assert!(faults(&engine).is_empty(), "{:?}", faults(&engine));
         assert!(param_idle(&engine).is_empty(), "{:?}", param_idle(&engine));
-        assert!(engine.project().board_size[1] >= 28.0 - 1e-6);
+        assert!(engine.project().board_size.to_mm_f64()[1] >= 28.0 - 1e-6);
 
         edit(&mut engine, vec![set("height", "34 mm")])?;
         assert!(faults(&engine).is_empty(), "{:?}", faults(&engine));
@@ -1183,7 +1192,7 @@ fn a_curve_over_a_filleted_edge_keeps_the_board_parameters_driving_it() -> Falli
                 "{end:?} not on {poly:?}"
             );
         }
-        assert!(engine.project().board_size[1] >= 34.0 - 1e-6);
+        assert!(engine.project().board_size.to_mm_f64()[1] >= 34.0 - 1e-6);
 
         edit(
             &mut engine,

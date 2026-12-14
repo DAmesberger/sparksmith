@@ -100,7 +100,7 @@ fn deleting_an_outline_line_opens_the_loop_and_keeps_the_last_shape() -> Fallibl
             },
         }],
     )?;
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [60.0, 40.0]);
     assert_eq!(engine.project().board().into_owned(), before);
     let open = codes(&engine, SHAPE_OPEN);
     assert_eq!(open.len(), 1, "{open:#?}");
@@ -164,7 +164,7 @@ fn the_outline_is_the_closed_region_not_a_curve_list() -> Fallible<()> {
             },
         ],
     )?;
-    assert_eq!(engine.project().board_size, [50.0, 45.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [50.0, 45.0]);
     let board = engine.project().board().into_owned();
     assert_eq!(board.outer.segments.len(), 5);
     assert!(board.contains([25.0, 40.0], 0.001));
@@ -193,7 +193,7 @@ fn a_self_crossing_outline_is_invalid_and_keeps_the_last_shape() -> Fallible<()>
         ],
     )?;
     assert_eq!(engine.project().board().into_owned(), before);
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size.to_mm_f64(), [60.0, 40.0]);
     assert_eq!(codes(&engine, SHAPE_INVALID).len(), 1);
     Ok(())
 }
@@ -341,7 +341,7 @@ fn an_ellipse_cutout_is_fitted_within_the_outline_fit_rule() -> Fallible<()> {
             "command": "rules.set_override",
             "params": {
                 "key": {"rule": "board_outline_fit"},
-                "value": {"kind": "length", "value": 0.001}
+                "value": {"kind": "length", "value": 1000}
             }
         }
     }))?;
@@ -456,7 +456,7 @@ fn fitted_arcs_follow_the_analytic_ellipse_within_the_fit() -> Fallible<()> {
             "command": "rules.set_override",
             "params": {
                 "key": {"rule": "board_outline_fit"},
-                "value": {"kind": "length", "value": 0.001}
+                "value": {"kind": "length", "value": 1000}
             }
         }
     }))?;
@@ -520,7 +520,7 @@ fn a_curve_replacing_an_edge_follows_the_corners_it_was_drawn_on() -> Fallible<(
         let board = engine.project().board().into_owned();
         let poly = flatten(&board.outer, 1e-3);
         assert!(distance_to(&poly, [60.0, 50.0]) < 1e-6, "{poly:?}");
-        assert!(engine.project().board_size[1] >= 50.0 - 1e-6);
+        assert!(engine.project().board_size.to_mm_f64()[1] >= 50.0 - 1e-6);
     }
     Ok(())
 }

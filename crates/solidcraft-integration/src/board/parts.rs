@@ -37,7 +37,7 @@ use sparksmith_core::layout::dimensions::{
 use sparksmith_core::library::footprint_source::{
     DimKind, DimValue, GeomConstraint, SketchRef, SolveStatus,
 };
-use sparksmith_core::model::board::{ConstraintTarget, arc_geometry};
+use sparksmith_core::model::board::ConstraintTarget;
 use sparksmith_core::model::dimension::{
     BoardRef, FeatureRef, PartAxis, PartDimension, PartRelation,
 };
@@ -213,28 +213,33 @@ fn feature(
         _ => {}
     }
     Ok(match *geometry {
-        FeatureGeometry::Point { at } => Ref::P(bind(sk, frame, at)?),
+        FeatureGeometry::Point { at } => Ref::P(bind(sk, frame, at.to_mm_f64())?),
         FeatureGeometry::Line { a, b } => {
-            let (a, b) = (bind(sk, frame, a)?, bind(sk, frame, b)?);
+            let (a, b) = (
+                bind(sk, frame, a.to_mm_f64())?,
+                bind(sk, frame, b.to_mm_f64())?,
+            );
             Ref::C(add_line(sk, a, b)?)
         }
-        FeatureGeometry::Arc { a, b, bulge } => {
-            let arc = arc_geometry(a, b, bulge)
-                .ok_or_else(|| err("a dimensioned feature is a degenerate arc"))?;
+        FeatureGeometry::Arc { start: a_nm, arc } => {
+            let a = a_nm.to_mm_f64();
+            let b = arc.end.to_mm_f64();
+            let center = arc.centre.to_mm_f64();
+            let is_ccw = matches!(
+                arc.direction,
+                sparksmith_core::units::ArcDirection::CounterClockwise
+            );
+            let sign = if is_ccw { 1.0 } else { -1.0 };
             // Solidcraft's arcs run counter-clockwise; a mirrored part turns
             // its arcs over.
-            let (start, end) = if bulge * frame.sign() > 0.0 {
+            let (start, end) = if sign * frame.sign() > 0.0 {
                 (a, b)
             } else {
                 (b, a)
             };
-            let c = bind(sk, frame, arc.center)?;
+            let c = bind(sk, frame, center)?;
             let (s, e) = (bind(sk, frame, start)?, bind(sk, frame, end)?);
-            let (cp, sp, ep) = (
-                frame.world(arc.center),
-                frame.world(start),
-                frame.world(end),
-            );
+            let (cp, sp, ep) = (frame.world(center), frame.world(start), frame.world(end));
             let l = sk
                 .add_arc(cp, sp, ep, [Some(c), Some(s), Some(e)], None)
                 .map_err(sketch_err)?;
@@ -243,10 +248,12 @@ fn feature(
             }
             Ref::C(l)
         }
-        FeatureGeometry::Circle { center, radius } => {
-            let c = bind(sk, frame, center)?;
+        FeatureGeometry::Circle { center, radius_nm } => {
+            let center_mm = center.to_mm_f64();
+            let radius = radius_nm.to_mm_f64();
+            let c = bind(sk, frame, center_mm)?;
             let l = sk
-                .add_circle(frame.world(center), radius, Some(c), None)
+                .add_circle(frame.world(center_mm), radius, Some(c), None)
                 .map_err(sketch_err)?;
             if let Some(curve) = sk.curves.get_mut(l) {
                 curve.construction = true;
@@ -411,8 +418,10 @@ fn relation(sk: &Sketch, kind: PartRelation, refs: &[Ref]) -> Outcome<Constraint
             ) => edit::geom_constraint(sk, g, &[Ref::P(*p), Ref::C(*c)]),
             _ => edit::geom_constraint(sk, g, refs),
         },
-        PartRelation::PointAlong { at } => match refs {
+        PartRelation::PointAlong { at_ppm } => match refs {
             [Ref::P(p), Ref::C(c)] | [Ref::C(c), Ref::P(p)] => {
+                let at = f64::from(at_ppm)
+                    / f64::from(sparksmith_core::model::dimension::POINT_ALONG_PPM_SCALE);
                 let k = ConstraintKind::PointAlong { p: *p, c: *c, at };
                 sk.validate(&k).map_err(sketch_err)?;
                 Ok(k)
@@ -469,7 +478,7 @@ fn resolve(sk: &Sketch, frames: &[Frame], r: &BoardRef) -> Outcome<Option<Ref>> 
         BoardRef::Board(SketchRef::Constraint(_)) => {
             Err(err("a dimension names board points and curves"))
         }
-        BoardRef::FollowedFace(_) => Err(err("followed faces are not yet supported")),
+        BoardRef::FollowedFace { .. } => Err(err("followed faces are not yet supported")),
         BoardRef::Part(f) => frames
             .iter()
             .find(|frame| frame.target == f.target())

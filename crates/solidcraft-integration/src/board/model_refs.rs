@@ -63,6 +63,26 @@ fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
+fn nm3_arr(p: [f64; 3]) -> Option<[sparksmith_core::units::Nm; 3]> {
+    Some([
+        sparksmith_core::units::Nm::from_mm_f64_rounded(p[0]).ok()?,
+        sparksmith_core::units::Nm::from_mm_f64_rounded(p[1]).ok()?,
+        sparksmith_core::units::Nm::from_mm_f64_rounded(p[2]).ok()?,
+    ])
+}
+
+fn nm3(v: Vec3) -> Option<[sparksmith_core::units::Nm; 3]> {
+    nm3_arr(arr(v))
+}
+
+fn from_nm3(p: [sparksmith_core::units::Nm; 3]) -> [f64; 3] {
+    p.map(sparksmith_core::units::Nm::to_mm_f64)
+}
+
+fn pt2(p: [f64; 2]) -> Option<sparksmith_core::units::PointNm> {
+    sparksmith_core::units::PointNm::from_mm_f64_rounded(p).ok()
+}
+
 fn vec(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
@@ -161,10 +181,13 @@ pub fn pick(request: &PickRequest<'_>) -> Result<ModelPicked> {
         if let Some(edge) = nearest_edge(b, &face, at, request.reach) {
             return Ok(edge);
         }
+        let pick = nm3(at).ok_or_else(|| {
+            Error::Invalid("layout.dimension_reference: pick point is out of range".into())
+        })?;
         return Ok(ModelPicked::Face(ModelFaceRef {
             body: BodyName(b.name.clone()),
             face: FaceName(face),
-            pick: arr(at),
+            pick,
         }));
     }
     Err(none())
@@ -244,11 +267,14 @@ pub fn faces(request: &FacesRequest<'_>) -> Result<Vec<BodyFace>> {
                 continue;
             };
             let pick = arr(spot.point);
+            let Some(pick_nm) = nm3_arr(pick) else {
+                continue;
+            };
             out.push(BodyFace {
                 face: ModelFaceRef {
                     body: BodyName(b.name.clone()),
                     face: FaceName(name.clone()),
-                    pick,
+                    pick: pick_nm,
                 },
                 at: frame.apply(pick),
                 trace,
@@ -299,7 +325,7 @@ fn nearest_edge(b: &ModelBody, face: &str, at: Vec3, reach: f64) -> Option<Model
     Some(ModelPicked::Edge(ModelEdgeRef {
         body: BodyName(b.name.clone()),
         edge: ModelEdgeName(name.clone()),
-        pick: arr(on),
+        pick: nm3(on)?,
     }))
 }
 
@@ -459,8 +485,9 @@ pub(crate) fn trace_linked_face(
         picked_here: true,
         history: true,
     };
+    let face_pick_mm = from_nm3(face.pick);
     let found =
-        naming::locate_face_on_body(state, Some(&face.body.0), &face.face.0, vec(face.pick));
+        naming::locate_face_on_body(state, Some(&face.body.0), &face.face.0, vec(face_pick_mm));
     let moved = found.as_ref().and_then(|hit| {
         let b = state.bodies.get(hit.body)?;
         if hit.verified && !hit.on_point {
@@ -471,13 +498,16 @@ pub(crate) fn trace_linked_face(
     });
     match moved {
         Some(pick) => {
+            let pick_nm = nm3_arr(pick).ok_or_else(|| {
+                Error::Invalid("layout.dimension_reference: face point is out of range".into())
+            })?;
             let again = ModelFaceRef {
-                pick,
+                pick: pick_nm,
                 ..face.clone()
             };
             Ok((trace_face(state, &again, words, frame, trust)?, pick))
         }
-        None => Ok((trace_face(state, face, words, frame, trust)?, face.pick)),
+        None => Ok((trace_face(state, face, words, frame, trust)?, face_pick_mm)),
     }
 }
 
@@ -489,7 +519,8 @@ fn trace_face(
     trust: Trust,
 ) -> Result<Traced> {
     let named = body(state, &face.body.0)?;
-    let pick = vec(face.pick);
+    let face_pick_mm = from_nm3(face.pick);
+    let pick = vec(face_pick_mm);
     let hit = naming::locate_face_on_body(state, Some(&face.body.0), &face.face.0, pick)
         .ok_or_else(|| {
             Error::NotFound(format!(
@@ -539,11 +570,11 @@ fn trace_face(
         }
         _ => return Err(sloped()),
     };
-    let repick = face_repick(b, hit.face, face.pick);
+    let repick = face_repick(b, hit.face, face_pick_mm);
     let (status, note) = status(
         (hit.verified && trust.history, trust.picked_here),
         hit.on_point,
-        face.pick,
+        face_pick_mm,
         repick,
     );
     Ok(Traced {
@@ -561,7 +592,9 @@ fn axis_point(frame: &Transform3, origin: [f64; 3], axis: [f64; 3]) -> Option<Fe
         return None;
     }
     let o = frame.apply(origin);
-    Some(FeatureGeometry::Point { at: [o[0], o[1]] })
+    Some(FeatureGeometry::Point {
+        at: pt2([o[0], o[1]])?,
+    })
 }
 
 /// A planar face square to the board as its line in the board plane: the
@@ -583,9 +616,12 @@ fn plane_line(
         span = Some(span.map_or((s, s), |(lo, hi)| (lo.min(s), hi.max(s))));
     }
     let (lo, hi) = span?;
-    (hi - lo > FLAT_MM).then(|| FeatureGeometry::Line {
-        a: [on[0] + t[0] * lo, on[1] + t[1] * lo],
-        b: [on[0] + t[0] * hi, on[1] + t[1] * hi],
+    if hi - lo <= FLAT_MM {
+        return None;
+    }
+    Some(FeatureGeometry::Line {
+        a: pt2([on[0] + t[0] * lo, on[1] + t[1] * lo])?,
+        b: pt2([on[0] + t[0] * hi, on[1] + t[1] * hi])?,
     })
 }
 
@@ -598,7 +634,8 @@ fn trace_edge(
     trust: Trust,
 ) -> Result<Traced> {
     let b = body(state, &edge.body.0)?;
-    let hit = naming::locate_edge(b, &edge.edge.0, vec(edge.pick)).map_err(|why| {
+    let edge_pick_mm = from_nm3(edge.pick);
+    let hit = naming::locate_edge(b, &edge.edge.0, vec(edge_pick_mm)).map_err(|why| {
         Error::NotFound(format!(
             "layout.dimension_reference: {words} is no longer on the 3D model; pick it again. \
              Body ‘{}’ has no edge ‘{}’: {why}",
@@ -621,10 +658,14 @@ fn trace_edge(
     let flat = points.iter().all(|p| (p[2] - first[2]).abs() <= FLAT_MM);
     let geometry = match end {
         Some(End::Start) => FeatureGeometry::Point {
-            at: [first[0], first[1]],
+            at: pt2([first[0], first[1]]).ok_or_else(|| {
+                Error::Invalid("layout.dimension_reference: edge start is out of range".into())
+            })?,
         },
         Some(End::End) => FeatureGeometry::Point {
-            at: [last[0], last[1]],
+            at: pt2([last[0], last[1]]).ok_or_else(|| {
+                Error::Invalid("layout.dimension_reference: edge end is out of range".into())
+            })?,
         },
         None if !flat => {
             return Err(Error::Unsupported(format!(
@@ -640,11 +681,11 @@ fn trace_edge(
         })?,
     };
     let polyline = mesh.edges.get(hit.edge).map_or(&[][..], Vec::as_slice);
-    let repick = edge_repick(arr(hit.point), polyline, edge.pick);
+    let repick = edge_repick(arr(hit.point), polyline, edge_pick_mm);
     let (status, note) = status(
         (hit.verified && trust.history, trust.picked_here),
         hit.on_point,
-        edge.pick,
+        edge_pick_mm,
         repick,
     );
     Ok(Traced {
@@ -665,19 +706,26 @@ fn edge_trace(
         let center = frame.apply(arr(c.center));
         if (c.angle - TAU).abs() <= 1e-9 {
             return Some(FeatureGeometry::Circle {
-                center: [center[0], center[1]],
-                radius: c.radius,
+                center: pt2([center[0], center[1]])?,
+                radius_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(c.radius).ok()?,
             });
         }
         let (s, e) = (frame.apply(arr(c.start)), frame.apply(arr(c.end)));
         // Counter-clockwise about its axis; seen from above when the axis
         // points up.
         let up = frame.apply_vector(arr(c.axis.vec()))[2];
-        let bulge = (c.angle / 4.0).tan() * up.signum();
+        let direction = if up >= 0.0 {
+            sparksmith_core::units::ArcDirection::CounterClockwise
+        } else {
+            sparksmith_core::units::ArcDirection::Clockwise
+        };
         return Some(FeatureGeometry::Arc {
-            a: [s[0], s[1]],
-            b: [e[0], e[1]],
-            bulge,
+            start: pt2([s[0], s[1]])?,
+            arc: sparksmith_core::units::ArcNm {
+                end: pt2([e[0], e[1]])?,
+                centre: pt2([center[0], center[1]])?,
+                direction,
+            },
         });
     }
     let (a, z) = (*points.first()?, *points.last()?);
@@ -690,9 +738,12 @@ fn edge_trace(
         let off = ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]) / len;
         off.abs() <= FLAT_MM.max(len * 1e-9)
     });
-    straight.then_some(FeatureGeometry::Line {
-        a: [a[0], a[1]],
-        b: [z[0], z[1]],
+    if !straight {
+        return None;
+    }
+    Some(FeatureGeometry::Line {
+        a: pt2([a[0], a[1]])?,
+        b: pt2([z[0], z[1]])?,
     })
 }
 

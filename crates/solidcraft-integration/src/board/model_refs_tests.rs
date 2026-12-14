@@ -69,7 +69,7 @@ fn face_ref(body: &str, name: &str, pick: [f64; 3]) -> FeatureRef {
         face: ModelFaceRef {
             body: BodyName(body.into()),
             face: FaceName(name.into()),
-            pick,
+            pick: crate::test_units::nm3(pick),
         },
     }
 }
@@ -125,7 +125,10 @@ fn a_face_square_to_the_board_traces_its_line() -> Fallible {
     let FeatureGeometry::Line { a, b } = traced.geometry else {
         panic!("{:?}", traced.geometry)
     };
-    assert!(close(a, [2.0, -1.0]) && close(b, [2.0, 1.0]), "{a:?} {b:?}");
+    assert!(
+        close(a.to_mm_f64(), [2.0, -1.0]) && close(b.to_mm_f64(), [2.0, 1.0]),
+        "{a:?} {b:?}"
+    );
     let turned = run(
         &bytes,
         &face_ref(&body, &name, pick),
@@ -134,7 +137,10 @@ fn a_face_square_to_the_board_traces_its_line() -> Fallible {
     let FeatureGeometry::Line { a, b } = turned.geometry else {
         panic!("{:?}", turned.geometry)
     };
-    assert!(close(a, [1.0, 2.0]) && close(b, [-1.0, 2.0]), "{a:?} {b:?}");
+    assert!(
+        close(a.to_mm_f64(), [1.0, 2.0]) && close(b.to_mm_f64(), [-1.0, 2.0]),
+        "{a:?} {b:?}"
+    );
     Ok(())
 }
 
@@ -149,7 +155,7 @@ fn a_vertical_hole_traces_its_centre() -> Fallible {
     let FeatureGeometry::Point { at } = traced.geometry else {
         panic!("{:?}", traced.geometry)
     };
-    assert!(close(at, [0.5, 0.0]), "{at:?}");
+    assert!(close(at.to_mm_f64(), [0.5, 0.0]), "{at:?}");
     Ok(())
 }
 
@@ -228,7 +234,7 @@ fn an_edge_parallel_to_the_board_traces_its_line_and_ends() -> Fallible {
     let edge = ModelEdgeRef {
         body: BodyName(body.clone()),
         edge: ModelEdgeName(names[i].clone()),
-        pick,
+        pick: crate::test_units::nm3(pick),
     };
     let traced = run(
         &bytes,
@@ -242,7 +248,7 @@ fn an_edge_parallel_to_the_board_traces_its_line_and_ends() -> Fallible {
     let FeatureGeometry::Line { a, b } = traced.geometry else {
         panic!("{:?}", traced.geometry)
     };
-    let ends = [a, b];
+    let ends = [a.to_mm_f64(), b.to_mm_f64()];
     assert!(
         ends.iter().any(|p| close(*p, [2.0, -1.0])) && ends.iter().any(|p| close(*p, [2.0, 1.0])),
         "{ends:?}"
@@ -282,7 +288,7 @@ fn an_upright_or_missing_edge_is_refused_in_words() -> Fallible {
         edge: ModelEdgeRef {
             body: BodyName(body.clone()),
             edge: ModelEdgeName(name.into()),
-            pick: arr(mesh.edges[i][0]),
+            pick: crate::test_units::nm3(arr(mesh.edges[i][0])),
         },
     };
     let refused = run(&bytes, &upright(&names[i]), Transform3::IDENTITY);
@@ -327,7 +333,7 @@ fn a_pick_names_the_face_or_the_edge_under_it() -> Fallible {
         ModelPicked::Face(ModelFaceRef {
             body: BodyName(body.clone()),
             face: FaceName(name.clone()),
-            pick: [2.0, 0.0, 0.5],
+            pick: crate::test_units::nm3([2.0, 0.0, 0.5]),
         })
     );
     let ModelPicked::Face(f) = face else {
@@ -335,7 +341,7 @@ fn a_pick_names_the_face_or_the_edge_under_it() -> Fallible {
     };
     let traced = run(
         &bytes,
-        &face_ref(&body, &f.face.0, f.pick),
+        &face_ref(&body, &f.face.0, f.pick.map(|n| n.to_mm_f64())),
         Transform3::IDENTITY,
     )?;
     assert_eq!(traced.status, ReferenceStatus::Resolved);
@@ -344,8 +350,9 @@ fn a_pick_names_the_face_or_the_edge_under_it() -> Fallible {
     else {
         return Err("an edge".into());
     };
-    assert!((edge.pick[2] - 1.0).abs() < 1e-9, "{edge:?}");
-    assert!((edge.pick[0] - 2.0).abs() < 1e-9 && (edge.pick[1] - 0.2).abs() < 1e-9);
+    let ep = edge.pick.map(|n| n.to_mm_f64());
+    assert!((ep[2] - 1.0).abs() < 1e-9, "{edge:?}");
+    assert!((ep[0] - 2.0).abs() < 1e-9 && (ep[1] - 0.2).abs() < 1e-9);
     let traced = run(
         &bytes,
         &FeatureRef::Edge {
@@ -356,7 +363,7 @@ fn a_pick_names_the_face_or_the_edge_under_it() -> Fallible {
     )?;
     assert!(
         matches!(traced.geometry, FeatureGeometry::Line { a, b }
-        if (a[0] - 2.0).abs() < 1e-9 && (b[0] - 2.0).abs() < 1e-9),
+        if (a.to_mm_f64()[0] - 2.0).abs() < 1e-9 && (b.to_mm_f64()[0] - 2.0).abs() < 1e-9),
         "{traced:?}"
     );
     // The model turned a quarter turn about z by its placement: the part
@@ -365,7 +372,7 @@ fn a_pick_names_the_face_or_the_edge_under_it() -> Fallible {
     let again = picked(&bytes, [0.0, 2.0, 0.5], 0.1, turned)?;
     assert!(
         matches!(&again, ModelPicked::Face(f) if f.face.0 == name
-        && (f.pick[0] - 2.0).abs() < 1e-9 && f.pick[1].abs() < 1e-9),
+        && (f.pick[0].to_mm_f64() - 2.0).abs() < 1e-9 && f.pick[1].to_mm_f64().abs() < 1e-9),
         "{again:?}"
     );
     assert!(matches!(
@@ -404,7 +411,11 @@ fn faces_lists_every_traceable_face_as_a_pick_and_a_trace_give_it() -> Fallible 
         for f in &listed {
             assert_eq!(f.face.body.0, body);
             assert!(f.z[0].abs() < 1e-9 && (f.z[1] - 1.0).abs() < 1e-9, "{f:?}");
-            let traced = run(&bytes, &face_ref(&body, &f.face.face.0, f.face.pick), frame)?;
+            let traced = run(
+                &bytes,
+                &face_ref(&body, &f.face.face.0, f.face.pick.map(|n| n.to_mm_f64())),
+                frame,
+            )?;
             assert_eq!(traced.status, ReferenceStatus::Resolved, "{}", traced.note);
             assert_eq!(traced.geometry, f.trace);
             let named = picked(&bytes, f.at, 0.0, frame)?;

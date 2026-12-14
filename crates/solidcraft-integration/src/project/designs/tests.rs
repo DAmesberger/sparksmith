@@ -32,10 +32,10 @@ fn turned(project: &Project, turn: f64) -> Result<Project> {
     for placement in &mut project.placements {
         if placement.instance == r1 {
             placement.layer = Layer::Top;
-            placement.rotation_deg = turn;
+            placement.rotation_mdeg = crate::test_units::deg(turn);
         } else if placement.instance == r2 {
             placement.layer = Layer::Bottom;
-            placement.rotation_deg = -turn;
+            placement.rotation_mdeg = crate::test_units::deg(-turn);
         }
     }
     Ok(project)
@@ -236,12 +236,13 @@ fn an_edit_evaluates_no_part_design_again() -> Result<()> {
         .collect();
     for placement in &mut project.placements {
         if placement.instance == r1 {
-            placement.position[0] += 1.5;
-            placement.rotation_deg += 90.0;
+            let [x, y] = placement.position.to_mm_f64();
+            placement.position = crate::test_units::pt([x + 1.5, y]);
+            placement.rotation_mdeg = crate::test_units::deg(placement.rotation_deg() + 90.0);
         }
     }
     if let Some(track) = project.tracks.first_mut() {
-        track.width += 0.05;
+        track.width_nm = crate::test_units::nm(track.width_nm.to_mm_f64() + 0.05);
     }
     let started = std::time::Instant::now();
     let (moved, how) = update(live, &project, &library, None)?;

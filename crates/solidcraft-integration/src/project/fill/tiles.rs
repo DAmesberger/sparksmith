@@ -94,7 +94,11 @@ pub(in crate::project) fn tiles(regions: &[FilledRegion], cell: f64, tolerance: 
             if ring.len() < 3 {
                 continue;
             }
-            let Some(ring) = ring.iter().map(|p| to_grid(*p)).collect::<Option<Ring>>() else {
+            let Some(ring) = ring
+                .iter()
+                .map(|p| to_grid(p.to_mm_f64()))
+                .collect::<Option<Ring>>()
+            else {
                 return Vec::new();
             };
             loops.push(ring);
@@ -115,16 +119,23 @@ pub(in crate::project) fn tiles(regions: &[FilledRegion], cell: f64, tolerance: 
         for row in low.y.div_euclid(side)..=high.y.div_euclid(side) {
             let (y0, y1) = (row * side, (row + 1) * side);
             let border = |p: &IntPoint<i64>| p.x == x0 || p.x == x1 || p.y == y0 || p.y == y1;
+            let to_nm_ring = |pts: Vec<Point>| -> Option<Vec<sparksmith_core::units::PointNm>> {
+                pts.into_iter()
+                    .map(|p| sparksmith_core::units::PointNm::from_mm_f64_rounded(p).ok())
+                    .collect()
+            };
             let mut pieces: Vec<FilledRegion> = clip(&strip, rectangle(x0, y0, x1, y1))
                 .into_iter()
                 .filter_map(|shape| {
                     let mut rings = shape.into_iter();
-                    let outer = simplified(&rings.next()?, &border, tolerance);
-                    let holes = rings.map(|h| simplified(&h, &border, tolerance)).collect();
+                    let outer = to_nm_ring(simplified(&rings.next()?, &border, tolerance))?;
+                    let holes = rings
+                        .map(|h| to_nm_ring(simplified(&h, &border, tolerance)))
+                        .collect::<Option<Vec<_>>>()?;
                     (outer.len() >= 3).then_some(FilledRegion { outer, holes })
                 })
                 .collect();
-            pieces.sort_by(|a, b| lowest(&a.outer).total_cmp_key(&lowest(&b.outer)));
+            pieces.sort_by(|a, b| lowest_nm(&a.outer).total_cmp_key(&lowest_nm(&b.outer)));
             for (piece, region) in pieces.into_iter().enumerate() {
                 out.push(Tile {
                     column,
@@ -154,10 +165,10 @@ fn bounds<'a>(
 }
 
 /// A loop's lowest point (least y, then least x).
-fn lowest(points: &[Point]) -> Point {
+fn lowest_nm(points: &[sparksmith_core::units::PointNm]) -> Point {
     points
         .iter()
-        .copied()
+        .map(|p| p.to_mm_f64())
         .min_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])))
         .unwrap_or([0.0, 0.0])
 }
@@ -219,15 +230,26 @@ fn simplified(ring: &Ring, border: &impl Fn(&IntPoint<i64>) -> bool, tolerance: 
 mod tests {
     use super::*;
 
-    fn square(x0: f64, y0: f64, s: f64) -> Vec<Point> {
-        vec![[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s]]
+    use sparksmith_core::units::PointNm;
+
+    fn pt(p: [f64; 2]) -> PointNm {
+        PointNm::from_mm_f64_rounded(p).unwrap_or_default()
     }
 
-    fn area(ring: &[Point]) -> f64 {
+    fn square(x0: f64, y0: f64, s: f64) -> Vec<PointNm> {
+        vec![
+            pt([x0, y0]),
+            pt([x0 + s, y0]),
+            pt([x0 + s, y0 + s]),
+            pt([x0, y0 + s]),
+        ]
+    }
+
+    fn area(ring: &[PointNm]) -> f64 {
         let n = ring.len();
         (0..n)
             .map(|i| {
-                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                let (a, b) = (ring[i].to_mm_f64(), ring[(i + 1) % n].to_mm_f64());
                 a[0] * b[1] - b[0] * a[1]
             })
             .sum::<f64>()
@@ -252,6 +274,7 @@ mod tests {
         for t in &tiles {
             let (x0, y0) = (t.column as f64 * 4.0, t.row as f64 * 4.0);
             for p in t.region.outer.iter().chain(t.region.holes.iter().flatten()) {
+                let p = p.to_mm_f64();
                 assert!(p[0] >= x0 - 1e-9 && p[0] <= x0 + 4.0 + 1e-9, "{p:?}");
                 assert!(p[1] >= y0 - 1e-9 && p[1] <= y0 + 4.0 + 1e-9, "{p:?}");
             }
@@ -265,7 +288,7 @@ mod tests {
     #[test]
     fn a_local_change_changes_only_its_cells_tiles() {
         // A fine circle-like outline, as a pour's clearance is flattened.
-        let ring = |notch: bool| -> Vec<Point> {
+        let ring = |notch: bool| -> Vec<PointNm> {
             let mut out = Vec::new();
             for k in 0..400 {
                 let a = std::f64::consts::TAU * k as f64 / 400.0;
@@ -274,7 +297,7 @@ mod tests {
                 } else {
                     10.0
                 };
-                out.push([12.0 + r * a.cos(), 12.0 + r * a.sin()]);
+                out.push(pt([12.0 + r * a.cos(), 12.0 + r * a.sin()]));
             }
             out
         };

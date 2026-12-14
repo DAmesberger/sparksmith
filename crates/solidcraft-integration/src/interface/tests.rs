@@ -99,13 +99,17 @@ fn move_by(engine: &mut Engine, instance: Id, by: [f64; 2]) -> Fallible {
         .ok_or("placement")?
         .clone();
     let revision = engine.revision();
+    let [px, py] = p.position.to_mm_f64();
     engine.apply(
         revision,
-        Op::Layout(LayoutCommand::Move {
-            instance,
-            position: [p.position[0] + by[0], p.position[1] + by[1]],
-            rotation_deg: p.rotation_deg,
-            layer: p.layer,
+        Op::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance,
+                position: [px + by[0], py + by[1]],
+                rotation_deg: p.rotation_deg(),
+                layer: p.layer,
+            }],
+            copper: None,
         }),
     )?;
     Ok(())
@@ -467,11 +471,14 @@ fn the_published_bottom_side_height_lies_under_the_board() -> Fallible {
     let revision = engine.revision();
     engine.apply(
         revision,
-        Op::Layout(LayoutCommand::Move {
-            instance: part,
-            position: p.position,
-            rotation_deg: p.rotation_deg,
-            layer: sparksmith_core::Layer::Bottom,
+        Op::Layout(LayoutCommand::MoveParts {
+            moves: vec![sparksmith_core::layout::arrange::PartMove {
+                instance: part,
+                position: p.position.to_mm_f64(),
+                rotation_deg: p.rotation_deg(),
+                layer: sparksmith_core::Layer::Bottom,
+            }],
+            copper: None,
         }),
     )?;
     let published = publish(&mut engine, Tier::Interface, &path)?;
@@ -484,7 +491,7 @@ fn the_published_bottom_side_height_lies_under_the_board() -> Fallible {
         return Err("a volume".into());
     };
     assert!(*height > 0.0, "a part on the bottom");
-    let [width, depth] = engine.project().board_size;
+    let [width, depth] = engine.project().board_size.to_mm_f64();
     let mut linked_design = LinkedDesign::new("Assembly")?;
     let bodies = linked_design.link(path.to_str().ok_or("path")?, "Board")?;
     assert!(bodies.iter().any(|b| b == "side.bottom"), "{bodies:?}");

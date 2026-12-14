@@ -669,10 +669,15 @@ impl LinkedDesign {
             .native
             .world_state()
             .map_err(|e| sparksmith_core::diagnostics::Error::Invalid(e.to_string()))?;
+        let pick_nm = [
+            sparksmith_core::units::Nm::from_mm_f64_rounded(pick[0])?,
+            sparksmith_core::units::Nm::from_mm_f64_rounded(pick[1])?,
+            sparksmith_core::units::Nm::from_mm_f64_rounded(pick[2])?,
+        ];
         let reference = ModelFaceRef {
             body: BodyName(body.to_owned()),
             face: FaceName(face.to_owned()),
-            pick,
+            pick: pick_nm,
         };
         let words = format!("the linked design's face ‘{face}’ of ‘{body}’");
         crate::board::model_refs::trace_linked_face(&state, &reference, &words, &link.to_board)
@@ -1764,8 +1769,13 @@ mod tests {
             None
         );
 
-        // Attach the sampled clearance envelope to the project's assembly link.
-        project.assembly_link = Some(Box::new(AssemblyLink {
+        // Attach the sampled clearance envelope to the project's assembly links.
+        let link_id = project
+            .allocate_assembly_link()
+            .map_err(|e| Error::Verification(e.to_string()))?;
+        project.assembly_links.push(AssemblyLink {
+            id: link_id,
+            label: "Shroud".into(),
             assembly_hint: "shroud.solidcraft".into(),
             design_hint: "board.solidcraft".into(),
             component: "Board".into(),
@@ -1780,7 +1790,7 @@ mod tests {
             agreed: Vec::new(),
             clearance: Some(envelope_v1.clone()),
             next_ref: 1,
-        }));
+        });
 
         // Tall part under the low ceiling -> eval_height emits Short violation.
         let rough_under = RoughPosition {

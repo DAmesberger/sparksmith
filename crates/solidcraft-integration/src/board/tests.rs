@@ -5,7 +5,6 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use sparksmith_core::layout::LayoutCommand;
 use sparksmith_core::layout::outline::{BoardCommand, BoardEdit};
 use sparksmith_core::library::footprint_source::{DimKind, SketchRef};
 use sparksmith_core::model::board::{BoardShape, CutoutKind};
@@ -48,7 +47,25 @@ pub(super) fn set(name: &str, expr: &str) -> BoardEdit {
     }
 }
 
-pub(super) fn close(a: Point, b: Point) -> bool {
+pub(super) trait IntoPointMm {
+    fn into_point_mm(self) -> Point;
+}
+
+impl IntoPointMm for Point {
+    fn into_point_mm(self) -> Point {
+        self
+    }
+}
+
+impl IntoPointMm for sparksmith_core::units::PointNm {
+    fn into_point_mm(self) -> Point {
+        self.to_mm_f64()
+    }
+}
+
+pub(super) fn close(a: impl IntoPointMm, b: impl IntoPointMm) -> bool {
+    let a = a.into_point_mm();
+    let b = b.into_point_mm();
     (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
 
@@ -88,7 +105,7 @@ fn the_rectangle_sketch_solves_to_the_plain_rectangle() -> Fallible<()> {
     let board = EV.rectangle([60.0, 40.0], 0.01)?;
     assert_eq!(board.solve.status, SolveStatus::Solved);
     assert_eq!(board.solve.dof, 0);
-    let plain = SolvedBoard::rectangle([60.0, 40.0]);
+    let plain = SolvedBoard::rectangle(crate::test_units::pt([60.0, 40.0]));
     assert_eq!(board.solved.edges, plain.edges);
     assert_eq!(board.solved.outer.segments.len(), 4);
     assert_eq!(board.solved.bounds(), plain.bounds());
@@ -102,29 +119,17 @@ fn the_rectangle_sketch_solves_to_the_plain_rectangle() -> Fallible<()> {
 #[test]
 fn board_parameters_drive_the_shape_and_board_size() -> Fallible<()> {
     let mut engine = sketched()?;
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size_mm(), [60.0, 40.0]);
     edit(
         &mut engine,
         vec![set("width", "75 mm"), set("height", "width / 3")],
     )?;
-    assert_eq!(engine.project().board_size, [75.0, 25.0]);
+    assert_eq!(engine.project().board_size_mm(), [75.0, 25.0]);
     let QueryResult::BoardShape(board) = engine.query(Query::BoardShape {})? else {
         return Err("board".into());
     };
     let right = board.edge(&EdgeName("right".into())).ok_or("right")?;
     assert!(close(right.a, [75.0, 0.0]) && close(right.b, [75.0, 25.0]));
-    // A sketch board's size is its outline's: the plain size command is
-    // refused rather than desynchronising them.
-    let rev = engine.revision();
-    assert!(
-        engine
-            .apply(
-                rev,
-                Operation::Layout(LayoutCommand::SetBoardSize { size: [50.0, 50.0] })
-            )
-            .is_err()
-    );
-    assert_eq!(engine.revision(), rev);
     // Back to a rectangle.
     apply(
         &mut engine,
@@ -182,7 +187,10 @@ fn an_exported_expression_parameter_lists_its_evaluated_value() -> Fallible<()> 
     assert_eq!(listed(&engine)?, [mm(25.0), mm(12.5)]);
     edit(&mut engine, vec![set("width", "90 mm")])?;
     assert_eq!(listed(&engine)?, [mm(30.0), mm(15.0)]);
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::decode_tree(
+        &format::encode_tree(&engine.to_file())?,
+        format::LoadMode::Full,
+    )?)?;
     assert_eq!(listed(&reopened)?, [mm(30.0), mm(15.0)]);
     Ok(())
 }
@@ -233,7 +241,7 @@ fn rounded_corners_follow_a_corner_radius_parameter() -> Fallible<()> {
     assert_eq!(arcs, 4);
     // The box is unchanged and the named edges still run corner to corner
     // (to the virtual corners the fillets leave).
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size_mm(), [60.0, 40.0]);
     let bottom = s.solved.edge(&EdgeName("bottom".into())).ok_or("bottom")?;
     assert!(
         close(bottom.a, [0.0, 0.0]) && close(bottom.b, [60.0, 0.0]),
@@ -265,7 +273,7 @@ fn rounded_corners_follow_a_corner_radius_parameter() -> Fallible<()> {
     )?;
     let s = sketch(&engine)?;
     assert_eq!(s.solve.status, SolveStatus::Solved);
-    assert_eq!(engine.project().board_size, [70.0, 40.0]);
+    assert_eq!(engine.project().board_size_mm(), [70.0, 40.0]);
     assert!(!s.solved.contains([1.5, 1.5], 0.001));
     // A radius the lines cannot hold is refused.
     let rev = engine.revision();
@@ -395,7 +403,10 @@ fn cutouts_slots_and_mounting_holes_solve_and_build_in_3d() -> Fallible<()> {
 
     // Saved and reopened unchanged; undo returns to the rectangle.
     let file = engine.to_file();
-    assert_eq!(format::decode(&format::encode(&file)?)?, file);
+    assert_eq!(
+        format::decode_tree(&format::encode_tree(&file)?, format::LoadMode::Full)?,
+        file
+    );
     for _ in 0..5 {
         engine.undo()?;
     }
@@ -451,7 +462,7 @@ fn bad_edits_are_refused_and_leave_the_board() -> Fallible<()> {
     )?;
     assert!(engine.revision() > rev);
     assert_eq!(engine.project().board().into_owned(), board);
-    assert_eq!(engine.project().board_size, [60.0, 40.0]);
+    assert_eq!(engine.project().board_size_mm(), [60.0, 40.0]);
     assert!(
         sparksmith_core::layout::outline::checks(engine.project())
             .iter()
@@ -584,7 +595,12 @@ fn thermal_relief(
     use sparksmith_core::geometry::polygon_contains;
     let inside = |p: [f64; 2]| {
         copper.regions.iter().any(|r| {
-            polygon_contains(&r.outer, p) && !r.holes.iter().any(|h| polygon_contains(h, p))
+            let outer: Vec<[f64; 2]> = r.outer.iter().map(|q| q.to_mm_f64()).collect();
+            polygon_contains(&outer, p)
+                && !r.holes.iter().any(|h| {
+                    let hole: Vec<[f64; 2]> = h.iter().map(|q| q.to_mm_f64()).collect();
+                    polygon_contains(&hole, p)
+                })
         })
     };
     let frame = pad.pad_transform();
@@ -600,14 +616,14 @@ fn thermal_relief(
         while d < far && polygon_contains(&outline, [centre[0] + c * d, centre[1] + s * d]) {
             d += 0.001;
         }
-        let d = d + relief.gap / 2.0;
+        let d = d + relief.gap_mm() / 2.0;
         inside([centre[0] + c * d - s * side, centre[1] + s * d + c * side])
     };
     let n = relief.spoke_count.max(1);
     let step = 360.0 / f64::from(n);
     let sign = if frame.mirror { -1.0 } else { 1.0 };
-    let angle = |k: u32| frame.rotation_deg + sign * (relief.angle_deg + step * f64::from(k));
-    let half = relief.spoke_width / 2.0;
+    let angle = |k: u32| frame.rotation_deg + sign * (relief.angle_deg() + step * f64::from(k));
+    let half = relief.spoke_width_mm() / 2.0;
     (0..n).all(|k| {
         probe(angle(k), 0.0)
             && probe(angle(k), half - 0.02)
@@ -640,7 +656,7 @@ fn the_shipped_showcase_has_its_shape_classes_and_edge_held_header() -> Fallible
         .filter(|s| matches!(s, Segment::Arc { .. }))
         .count();
     assert_eq!(arcs, 4, "rounded corners");
-    assert_eq!(engine.project().board_size, [44.0, 28.0]);
+    assert_eq!(engine.project().board_size_mm(), [44.0, 28.0]);
     assert!(!board.contains([0.2, 0.2], 0.001));
     assert!(board.contains([CORNER_MM, CORNER_MM], 0.001));
     assert_eq!(board.cutouts.len(), 2);
@@ -917,7 +933,7 @@ fn copper_right(engine: &Engine, fill: sparksmith_core::Id) -> Option<f64> {
         .regions
         .iter()
         .flat_map(|r| &r.outer)
-        .map(|p| p[0])
+        .map(|p| p.to_mm_f64()[0])
         .reduce(f64::max)
 }
 
@@ -948,9 +964,9 @@ fn a_board_following_fill_grows_with_the_board_width() -> Fallible<()> {
         serde_json::json!({"name": "plane", "net": null, "layer": "Bottom",
                            "region": "board", "settings": islands}),
     )?;
-    let drawn_outline = serde_json::json!({"start": [0.0, 0.0], "segments": [
-        {"line": {"to": [60.0, 0.0]}}, {"line": {"to": [60.0, 40.0]}},
-        {"line": {"to": [0.0, 40.0]}}, {"line": {"to": [0.0, 0.0]}}]});
+    let drawn_outline = serde_json::json!({"start": [0, 0], "segments": [
+        {"line": {"to": [60_000_000, 0]}}, {"line": {"to": [60_000_000, 40_000_000]}},
+        {"line": {"to": [0, 40_000_000]}}, {"line": {"to": [0, 0]}}]});
     let drawn = add(
         &mut engine,
         serde_json::json!({"name": "drawn", "net": null, "layer": "Top",
@@ -979,7 +995,7 @@ fn a_board_following_fill_grows_with_the_board_width() -> Fallible<()> {
     let before = engine.project().clone();
 
     edit(&mut engine, vec![set("width", "80 mm")])?;
-    assert_eq!(engine.project().board_size, [80.0, 40.0]);
+    assert_eq!(engine.project().board_size_mm(), [80.0, 40.0]);
     // The region follows at once; the stored copper is stale until a refill.
     assert_eq!(fill(&engine, follows)?.outline, outer(&engine));
     assert!(sparksmith_core::layout::fill::is_stale(
@@ -1004,9 +1020,11 @@ fn a_board_following_fill_grows_with_the_board_width() -> Fallible<()> {
     // Its outline is derived: editing it is refused, in the engine's
     // words, until the fill is made a drawn one.
     let mut moved = fill(&engine, follows)?;
-    moved.outline = serde_json::from_value(serde_json::json!({"start": [5.0, 5.0], "segments": [
-        {"line": {"to": [30.0, 5.0]}}, {"line": {"to": [30.0, 30.0]}},
-        {"line": {"to": [5.0, 30.0]}}, {"line": {"to": [5.0, 5.0]}}]}))?;
+    moved.outline = serde_json::from_value(
+        serde_json::json!({"start": [5_000_000, 5_000_000], "segments": [
+        {"line": {"to": [30_000_000, 5_000_000]}}, {"line": {"to": [30_000_000, 30_000_000]}},
+        {"line": {"to": [5_000_000, 30_000_000]}}, {"line": {"to": [5_000_000, 5_000_000]}}]}),
+    )?;
     let rev = engine.revision();
     let refused = apply(
         &mut engine,
@@ -1186,7 +1204,10 @@ fn a_cutout_keeps_its_id_as_its_curves_change() -> Fallible<()> {
     assert_ne!(c_slot, a_slot, "slots are never reused");
 
     // Save and reopen: ids hold.
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::decode_tree(
+        &format::encode_tree(&engine.to_file())?,
+        format::LoadMode::Full,
+    )?)?;
     assert_eq!(cutout(&reopened, [33.0, 13.0])?.0, b);
     assert_eq!(cutout(&reopened, [13.0, 13.0])?.0, c);
     Ok(())

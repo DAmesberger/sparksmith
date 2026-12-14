@@ -44,13 +44,16 @@ pub const SLAB: &str = "board";
 /// a linked design can leave them out of mass, interference and its bill of
 /// materials.
 pub const REFERENCE_COMPONENT: &str = "Board interface (reference geometry)";
-/// The design metadata key holding the sidecar: its format and chunk
-/// count; the chunks follow under `<key>.0`, `<key>.1`, …, each as
-/// `{"text": …}` (Solidcraft keeps a tool's values as objects).
+/// Official SolidCraft plugin identifier for Sparksmith data files inside `.sc`.
+pub const PLUGIN_ID: &str = "sparksmith";
+/// Plugin metadata slot written at `plugins/sparksmith/meta.json` inside `.sc`.
+pub const PLUGIN_META_KEY: &str = "sparksmith/meta.json";
+/// Unchunked board interface sidecar written at `plugins/sparksmith/interface.json`
+/// inside `.sc` (replaces the legacy 30 KiB chunked metadata keys).
+pub const PLUGIN_INTERFACE_KEY: &str = "sparksmith/interface.json";
+/// Legacy design metadata key read as a fallback when opening older `.solidcraft`
+/// files written before `plugins/sparksmith/interface.json` existed.
 pub const METADATA_KEY: &str = "org.sparksmith.electronics.interface";
-/// Bytes of sidecar text per metadata value, well under Solidcraft's
-/// 64 KiB limit on one value (escaping a quote doubles it).
-const CHUNK_BYTES: usize = 30_000;
 /// Length and default diameter of an axis's cylinder, mm.
 const AXIS_LENGTH_MM: f64 = 1.0;
 const AXIS_DIAMETER_MM: f64 = 0.2;
@@ -269,8 +272,8 @@ fn slab(native: &mut Native, project: &Project, datum: &SidecarDatum) -> Result<
         );
         holes.insert(hole.id.0, id.clone());
         named.push(NamedLoop::Circle {
-            center: hole.at,
-            radius: hole.drill / 2.0,
+            center: hole.at.to_mm_f64(),
+            radius: hole.drill_nm.to_mm_f64() / 2.0,
             id,
         });
     }
@@ -466,37 +469,34 @@ fn slab_faces(datum: &SidecarDatum, slab: &Slab) -> BTreeMap<String, String> {
     faces
 }
 
-/// The sidecar's text in metadata values: the header, then the chunks.
-fn metadata(text: &str) -> Vec<(String, serde_json::Value)> {
-    let mut chunks = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(CHUNK_BYTES);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (chunk, tail) = rest.split_at(end);
-        chunks.push(chunk);
-        rest = tail;
-    }
-    let mut values = vec![(
-        METADATA_KEY.to_owned(),
-        serde_json::json!({
-            "format": sparksmith_core::interface::FORMAT,
-            "chunks": chunks.len(),
-        }),
-    )];
-    for (k, chunk) in chunks.into_iter().enumerate() {
-        values.push((
-            format!("{METADATA_KEY}.{k}"),
-            serde_json::json!({ "text": chunk }),
-        ));
-    }
-    values
+/// Write the sidecar into SolidCraft's official `plugins/sparksmith/` slot
+/// (`meta.json` + unchunked `interface.json`).
+pub fn write_plugin_interface(native: &mut Native, sidecar_text: &str) -> Result<()> {
+    let meta = serde_json::json!({
+        "plugin": PLUGIN_ID,
+        "name": "Sparksmith",
+        "plugin_version": env!("CARGO_PKG_VERSION"),
+        "format": sparksmith_core::interface::FORMAT,
+    });
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).map_err(|e| Error::Verification(e.to_string()))?;
+    native.set_plugin_file(PLUGIN_META_KEY, meta_bytes)?;
+    native.set_plugin_file(PLUGIN_INTERFACE_KEY, sidecar_text.as_bytes().to_vec())?;
+    Ok(())
 }
 
-/// The sidecar a design's metadata holds, if it holds one.
+/// The sidecar a design holds, reading `plugins/sparksmith/interface.json`
+/// first and falling back to legacy chunked `org.sparksmith.electronics.interface`
+/// metadata for older `.solidcraft` files.
 pub fn read_metadata(native: &Native) -> Result<Option<Sidecar>> {
+    if let Some(bytes) = native.plugin_file(PLUGIN_INTERFACE_KEY) {
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            Error::Verification(format!("plugins/{PLUGIN_INTERFACE_KEY} is not UTF-8: {e}"))
+        })?;
+        return Sidecar::read(text)
+            .map(Some)
+            .map_err(|e| Error::Verification(e.to_string()));
+    }
     let metadata = &native.session().doc.metadata.0;
     let Some(header) = metadata.get(METADATA_KEY) else {
         return Ok(None);
@@ -620,9 +620,7 @@ pub fn build_watched(
     let text = sidecar
         .text()
         .map_err(|e| Error::Verification(e.to_string()))?;
-    for (key, value) in metadata(&text) {
-        native.set_metadata(&key, value)?;
-    }
+    write_plugin_interface(&mut native, &text)?;
     let design = if board {
         Design::Board(Box::new(native))
     } else {

@@ -105,7 +105,7 @@ impl Outline {
             holes: board
                 .holes
                 .iter()
-                .map(|h| circle(h.at, h.drill / 2.0))
+                .map(|h| circle(h.at.to_mm_f64(), h.drill_nm.to_mm_f64() / 2.0))
                 .collect(),
         })
     }
@@ -136,9 +136,10 @@ pub struct Board {
 impl Board {
     /// The board of `project`, from its outline, stackup and fabrication.
     pub fn of(project: &Project) -> Result<Self> {
+        let [width, depth] = project.board_size.to_mm_f64();
         Ok(Self {
-            width: project.board_size[0],
-            depth: project.board_size[1],
+            width,
+            depth,
             shape: Outline::of(project).map(std::sync::Arc::new),
             stack: Stack::of(&project.stackup, project.fabrication.pad_finish)?,
             fabrication: project.fabrication,
@@ -229,7 +230,7 @@ pub struct ViaMark {
     pub at: Point,
     pub drill: f64,
     pub diameter: f64,
-    pub tented: bool,
+    pub tenting: sparksmith_core::ViaTenting,
     /// Its hole is filled and plated over.
     pub capped: bool,
     /// The mask opening's diameter where the via is open
@@ -246,7 +247,17 @@ impl ViaMark {
 
     /// Whether the mask covers the via on `side` of `board`.
     pub fn covered(&self, board: &Board, side: Layer) -> bool {
-        self.tented && board.mask(side)
+        self.tenting.covers(side) && board.mask(side)
+    }
+
+    /// Stable hash byte for `self.tenting`.
+    pub(crate) fn tenting_tag(&self) -> u8 {
+        match self.tenting {
+            sparksmith_core::ViaTenting::None => 0,
+            sparksmith_core::ViaTenting::Top => 1,
+            sparksmith_core::ViaTenting::Bottom => 2,
+            sparksmith_core::ViaTenting::Both => 3,
+        }
     }
 
     /// The lands of the sides the mask leaves open: a finished ring in a
@@ -626,7 +637,7 @@ pub fn board_with(
                 h.write_nm(via.diameter);
                 h.write_nm(via.drill);
                 h.write_bool(via.capped);
-                h.write_bool(via.tented);
+                h.write_u8(via.tenting_tag());
                 h.write_u8(match land.layer {
                     Layer::Top => 0,
                     Layer::Bottom => 1,
@@ -708,7 +719,7 @@ pub fn board_with(
         h.write_u64(board_spec_hash);
         h.write_nm(via.drill);
         h.write_nm(via.diameter);
-        h.write_bool(via.tented);
+        h.write_u8(via.tenting_tag());
         h.write_bool(via.capped);
         h.write_nm(via.mask_opening);
         let key = h.finish();

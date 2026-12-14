@@ -47,8 +47,9 @@ pub fn weave_strength(kind: DielectricKind, glass: GlassStyle) -> f64 {
         GlassStyle::Unspecified => 0.0,
     };
     match kind {
-        DielectricKind::Core => style,
+        DielectricKind::Core | DielectricKind::Stiffener => style,
         DielectricKind::Prepreg => 0.75 * style,
+        DielectricKind::FlexCore | DielectricKind::Coverlay | DielectricKind::Adhesive => 0.0,
     }
 }
 
@@ -424,7 +425,7 @@ mod tests {
         }
         let low = spans.first().map_or(0.0, |s| s.0);
         let high = spans.last().map_or(0.0, |s| s.1);
-        let cap = 0.035 + stackup.mask_um / 1000.0;
+        let cap = 0.035 + stackup.mask_nm.to_mm_f64();
         assert!((low + cap).abs() < 1e-9);
         assert!((high - (stackup.laminate_mm() + cap)).abs() < 1e-9);
         // Each band hugs the routed edge, just proud of it.

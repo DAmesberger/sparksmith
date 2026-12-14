@@ -423,8 +423,8 @@ fn bridges(project: &Project) -> Result<Vec<PlanBody>> {
                 .placement_of(b.instance)
                 .ok_or_else(|| Error::Verification("Missing tie placement.".into()))?;
             let frame = Frame {
-                origin: place.position,
-                angle_deg: place.rotation_deg,
+                origin: place.position.to_mm_f64(),
+                angle_deg: place.rotation_deg(),
                 flipped: b.layer == CopperLayer::Bottom,
             };
             let to_local = sparksmith_core::geometry::Transform2 {
@@ -476,11 +476,12 @@ fn washers(project: &Project) -> Result<Vec<WasherPlan>> {
         .board()
         .holes
         .iter()
-        .filter(|h| h.plated && h.drill > 0.0)
+        .filter(|h| h.plated && h.drill_nm.to_mm_f64() > 0.0)
         .map(|h| {
-            let (hole, center) = (h.id, h.at);
-            let bore = h.drill / 2.0;
-            let drilled = pad_outline::plated_drill_radius(h.drill, wall_mm);
+            let (hole, center) = (h.id, h.at.to_mm_f64());
+            let drill = h.drill_nm.to_mm_f64();
+            let bore = drill / 2.0;
+            let drilled = pad_outline::plated_drill_radius(drill, wall_mm);
             let circle = |radius| Contour::Circle { center, radius };
             let mut bodies = vec![PlanBody::new(
                 format!("washer_{}_barrel", hole.0),
@@ -560,7 +561,7 @@ fn fill_key(fill: &Fill, z: (f64, f64)) -> u64 {
         for points in std::iter::once(&region.outer).chain(&region.holes) {
             h.write_usize(points.len());
             for p in points {
-                h.write_point_exact(*p);
+                h.write_point_exact(p.to_mm_f64());
             }
         }
     }
@@ -635,7 +636,7 @@ fn fill_plan(fill: &Fill, z: (f64, f64)) -> Result<Option<FillPlan>> {
     {
         let contours: Vec<Contour> = fill::loops(&region)
             .into_iter()
-            .filter_map(polygon)
+            .filter_map(|ring| polygon(&ring))
             .collect();
         if contours.is_empty() {
             continue;
@@ -691,7 +692,7 @@ fn pad_plan(project: &Project, pad: &PlacedPad<'_>) -> Result<PadPlan> {
     let far: CopperLayer = other(pad.placed.layer).into();
     let frame = Frame {
         origin: pad.origin,
-        angle_deg: pad.placement.rotation_deg,
+        angle_deg: pad.placement.rotation_deg(),
         flipped: pad.placed.layer == Layer::Bottom,
     };
     let pp = format!("pad_{}_{}", instance, local.id);
@@ -752,12 +753,18 @@ fn tracks(project: &Project) -> Result<Vec<TrackPlan>> {
         .tracks
         .iter()
         .map(|track| {
-            let d = [track.end[0] - track.start[0], track.end[1] - track.start[1]];
+            let start = track.start.to_mm_f64();
+            let end = track.end.to_mm_f64();
+            let d = [end[0] - start[0], end[1] - start[1]];
             let length = d[0].hypot(d[1]);
-            let contour = polygon(&track_outline([0.0, 0.0], [length, 0.0], track.width))
-                .ok_or_else(|| Error::Invalid(format!("track {} has no length", track.id)))?;
+            let contour = polygon(&track_outline(
+                [0.0, 0.0],
+                [length, 0.0],
+                track.width_nm.to_mm_f64(),
+            ))
+            .ok_or_else(|| Error::Invalid(format!("track {} has no length", track.id)))?;
             let frame = Frame {
-                origin: track.start,
+                origin: start,
                 angle_deg: d[1].atan2(d[0]).to_degrees(),
                 flipped: track.layer == CopperLayer::Bottom,
             };
@@ -796,11 +803,12 @@ fn vias(project: &Project) -> Result<Vec<ViaPlan>> {
         .map(|via| {
             let name = super::via_name(via);
             let capped = !via.fill.is_none();
-            let drill = pad_outline::plated_drill_radius(via.drill, wall_mm);
-            let bore = via.drill / 2.0;
-            let ring = via.diameter / 2.0;
+            let via_drill = via.drill_nm.to_mm_f64();
+            let drill = pad_outline::plated_drill_radius(via_drill, wall_mm);
+            let bore = via_drill / 2.0;
+            let ring = via.diameter_nm.to_mm_f64() / 2.0;
             let frame = Frame {
-                origin: via.position,
+                origin: via.position.to_mm_f64(),
                 ..Frame::BOARD
             };
             let body = |name, part, layer, z, loops| {
@@ -898,23 +906,19 @@ fn laminate(
         .flat_map(|pad| pad.drills().into_iter().map(|d| pad.board(&d)))
         .collect();
     let via_drills = project.vias.iter().map(|via| Contour::Circle {
-        center: via.position,
-        radius: pad_outline::plated_drill_radius(via.drill, wall_mm),
+        center: via.position.to_mm_f64(),
+        radius: pad_outline::plated_drill_radius(via.drill_nm.to_mm_f64(), wall_mm),
     });
     let shaped = crate::board::laminate(project).map_err(|e| Error::Invalid(e.to_string()))?;
     let through: Vec<Contour> = shaped
         .as_ref()
         .map(|l| l.through.clone())
         .unwrap_or_default();
+    let [bw, bd] = project.board_size.to_mm_f64();
     let outline = match shaped {
         Some(shaped) => shaped.outline,
-        None => polygon(&[
-            [0.0, 0.0],
-            [project.board_size[0], 0.0],
-            [project.board_size[0], project.board_size[1]],
-            [0.0, project.board_size[1]],
-        ])
-        .ok_or_else(|| Error::Verification("the board rectangle has no corners".into()))?,
+        None => polygon(&[[0.0, 0.0], [bw, 0.0], [bw, bd], [0.0, bd]])
+            .ok_or_else(|| Error::Verification("the board rectangle has no corners".into()))?,
     };
     let mut dielectric = pad_drills.clone();
     dielectric.extend(via_drills);
@@ -1932,9 +1936,25 @@ mod key_tests {
 
     #[test]
     fn fill_key_distinguishes_hole_boundaries_across_regions() {
-        let loop_a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let loop_b = vec![[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]];
-        let loop_c = vec![[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]];
+        let pt = crate::test_units::pt;
+        let loop_a = vec![
+            pt([0.0, 0.0]),
+            pt([10.0, 0.0]),
+            pt([10.0, 10.0]),
+            pt([0.0, 10.0]),
+        ];
+        let loop_b = vec![
+            pt([2.0, 2.0]),
+            pt([4.0, 2.0]),
+            pt([4.0, 4.0]),
+            pt([2.0, 4.0]),
+        ];
+        let loop_c = vec![
+            pt([20.0, 0.0]),
+            pt([30.0, 0.0]),
+            pt([30.0, 10.0]),
+            pt([20.0, 10.0]),
+        ];
         let mut first = Fill {
             id: 1,
             name: "GND".into(),
@@ -1942,7 +1962,7 @@ mod key_tests {
             layer: CopperLayer::Top,
             region: FillRegion::Drawn,
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: Vec::new(),
             },
             priority: 0,

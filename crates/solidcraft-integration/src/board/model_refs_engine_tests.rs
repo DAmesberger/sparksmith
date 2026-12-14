@@ -82,7 +82,12 @@ fn spec(bytes: &[u8]) -> PartSpec {
 }
 
 fn x_of(engine: &Engine, part: Id) -> f64 {
-    engine.project().placement_of(part).unwrap().position[0]
+    engine
+        .project()
+        .placement_of(part)
+        .unwrap()
+        .position
+        .to_mm_f64()[0]
 }
 
 /// The board sketch's right edge.
@@ -134,7 +139,7 @@ fn placed() -> Fallible<(Engine, Id, Vec<u8>, BoardRef)> {
         face: ModelFaceRef {
             body: BodyName(body),
             face: FaceName(names[i].clone()),
-            pick: arr(spots[i].ok_or("spot")?.point),
+            pick: crate::test_units::nm3(arr(spots[i].ok_or("spot")?.point)),
         },
     });
     Ok((engine, instance, bytes, face))
@@ -174,12 +179,12 @@ fn layout_lists_the_trace_after_4096_other_faces() -> Fallible<()> {
                         face: ModelFaceRef {
                             body: BodyName("Part".into()),
                             face: FaceName(format!("Face {i}")),
-                            pick: [x, 0.0, 0.0],
+                            pick: crate::test_units::nm3([x, 0.0, 0.0]),
                         },
                         outer: true,
                         trace: FeatureGeometry::Line {
-                            a: [x, 0.0],
-                            b: [x, 1.0],
+                            a: crate::test_units::pt([x, 0.0]),
+                            b: crate::test_units::pt([x, 1.0]),
                         },
                     }
                 })
@@ -197,8 +202,8 @@ fn layout_lists_the_trace_after_4096_other_faces() -> Fallible<()> {
     assert_eq!(
         last.trace,
         FeatureGeometry::Line {
-            a: [4.096, 0.0],
-            b: [4.096, 1.0]
+            a: crate::test_units::pt([4.096, 0.0]),
+            b: crate::test_units::pt([4.096, 1.0]),
         }
     );
     Ok(())
@@ -220,7 +225,7 @@ fn flush(face: BoardRef, edge: BoardRef) -> PartDimensionSpec {
 #[test]
 fn a_part_held_by_its_face_follows_the_board_width() -> Fallible<()> {
     let (mut engine, part, _, face) = placed()?;
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size.to_mm_f64()[0];
     let before = engine.to_file();
     let edge = right(&engine)?;
     apply(
@@ -288,7 +293,7 @@ fn a_dimension_to_a_sloped_face_is_refused() -> Fallible<()> {
         face: ModelFaceRef {
             body: BodyName(b.name.clone()),
             face: FaceName(names[i].clone()),
-            pick: arr(spots[i].ok_or("spot")?.point),
+            pick: crate::test_units::nm3(arr(spots[i].ok_or("spot")?.point)),
         },
     });
     let before = engine.to_file();

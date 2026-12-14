@@ -20,17 +20,18 @@ fn showcase() -> Result<Project> {
 }
 
 /// A counter-clockwise rectangle.
-fn rect(lo: Point, hi: Point) -> Vec<Point> {
-    vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+fn rect(lo: Point, hi: Point) -> Vec<sparksmith_core::units::PointNm> {
+    let pt = crate::test_units::pt;
+    vec![pt(lo), pt([hi[0], lo[1]]), pt(hi), pt([lo[0], hi[1]])]
 }
 
 /// A clockwise circle of `n` points.
-fn hole(center: Point, radius: f64, n: usize) -> Vec<Point> {
+fn hole(center: Point, radius: f64, n: usize) -> Vec<sparksmith_core::units::PointNm> {
     (0..n)
         .rev()
         .map(|k| {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
-            [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+            crate::test_units::pt([center[0] + radius * a.cos(), center[1] + radius * a.sin()])
         })
         .collect()
 }
@@ -82,11 +83,14 @@ fn extent(bodies: &[&Geometry]) -> ([f64; 3], [f64; 3], f64) {
 }
 
 /// The unsigned area of a loop (shoelace).
-fn area(points: &[Point]) -> f64 {
+fn area(points: &[sparksmith_core::units::PointNm]) -> f64 {
     points
         .iter()
         .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+        .map(|(a, b)| {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            a[0] * b[1] - b[0] * a[1]
+        })
         .sum::<f64>()
         .abs()
         / 2.0
@@ -105,10 +109,13 @@ fn model_area(regions: &[FilledRegion]) -> f64 {
 /// chord tolerance along every boundary: simplifying moves no boundary
 /// point farther than that.
 fn within_chord(regions: &[FilledRegion]) {
-    let length = |ring: &[Point]| -> f64 {
+    let length = |ring: &[sparksmith_core::units::PointNm]| -> f64 {
         ring.iter()
             .zip(ring.iter().cycle().skip(1))
-            .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]))
+            .map(|(a, b)| {
+                let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+                (b[0] - a[0]).hypot(b[1] - a[1])
+            })
             .sum()
     };
     let exact: f64 = regions
@@ -181,7 +188,7 @@ fn fill_copper_is_one_saved_body_per_fill_on_its_layer() -> Result<()> {
         stackup
             .index(layer)
             .and_then(|i| stackup.copper.get(i))
-            .map(|c| c.thickness_um / 1000.0)
+            .map(|c| c.thickness_um() / 1000.0)
             .ok_or_else(|| Error::Verification("foil".into()))
     };
     let t_bottom = thickness(CopperLayer::Bottom)?;
@@ -275,16 +282,16 @@ fn an_inner_fill_lies_in_its_own_foil_level() -> Result<()> {
     };
     let layers = plain.stackup.layers();
     assert!(
-        plain
-            .tracks
-            .iter()
-            .filter(|t| t.layer == layer)
-            .all(|t| clear(t.start, t.end, t.width / 2.0))
-            && plain
-                .vias
-                .iter()
-                .filter(|v| v.on(layer, &layers))
-                .all(|v| clear(v.position, v.position, v.diameter / 2.0)),
+        plain.tracks.iter().filter(|t| t.layer == layer).all(|t| {
+            clear(
+                t.start.to_mm_f64(),
+                t.end.to_mm_f64(),
+                t.width_nm.to_mm_f64() / 2.0,
+            )
+        }) && plain.vias.iter().filter(|v| v.on(layer, &layers)).all(|v| {
+            let pos = v.position.to_mm_f64();
+            clear(pos, pos, v.diameter_nm.to_mm_f64() / 2.0)
+        }),
         "the plane's area holds no showcase copper of its layer"
     );
     let net = pour(&mut plain, layer)?
@@ -303,12 +310,13 @@ fn an_inner_fill_lies_in_its_own_foil_level() -> Result<()> {
         plain.vias.push(sparksmith_core::Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: crate::test_units::pt(position),
+            drill_nm: crate::test_units::nm(0.3),
+            diameter_nm: crate::test_units::nm(0.6),
             span: sparksmith_core::ViaSpan::Through,
-            tented: true,
+            tenting: sparksmith_core::ViaTenting::Both,
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
     }
@@ -323,7 +331,7 @@ fn an_inner_fill_lies_in_its_own_foil_level() -> Result<()> {
         .stackup
         .index(layer)
         .and_then(|i| project.stackup.copper.get(i))
-        .map(|c| c.thickness_um / 1000.0)
+        .map(|c| c.thickness_um() / 1000.0)
         .ok_or_else(|| Error::Verification("foil".into()))?;
     let region = [FilledRegion {
         outer: rect(lo, hi),
@@ -355,7 +363,7 @@ fn a_pour_with_many_clearances_is_built_in_tiles() -> Result<()> {
     build(&plain)?;
     let base = start.elapsed();
     let mut project = plain.clone();
-    let holes: Vec<Vec<Point>> = (0..20)
+    let holes: Vec<Vec<sparksmith_core::units::PointNm>> = (0..20)
         .flat_map(|i| (0..10).map(move |j| (i, j)))
         .map(|(i, j)| {
             hole(
@@ -451,7 +459,10 @@ fn model_loops_drop_points_within_the_chord_tolerance() {
     // A circle of radius 0.5 at 5 µm chords keeps far fewer points, each
     // on the circle, and every dropped point lies within the tolerance
     // of the simplified polygon's chords.
-    let circle = hole([0.0, 0.0], 0.5, 400);
+    let circle: Vec<[f64; 2]> = hole([0.0, 0.0], 0.5, 400)
+        .into_iter()
+        .map(|p| p.to_mm_f64())
+        .collect();
     let simple = simplify_loop(&circle, MODEL_CHORD_MM);
     assert!(simple.len() < 40 && simple.len() >= 8, "{}", simple.len());
     let max_sagitta = simple

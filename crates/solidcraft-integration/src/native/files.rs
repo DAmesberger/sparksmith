@@ -44,7 +44,7 @@ pub(crate) fn test_file(path: &str) -> NewFile<'_> {
         let target = Path::new(target);
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let temporary = tempfile::Builder::new()
-            .suffix(".solidcraft")
+            .suffix(".sc")
             .tempfile_in(parent)?
             .into_temp_path();
         std::fs::remove_file(&temporary)?;

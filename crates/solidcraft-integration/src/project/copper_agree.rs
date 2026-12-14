@@ -148,7 +148,7 @@ fn core_copper(
         if ring.len() >= 3 {
             // The plan's caps are chords, eight to a half circle: each
             // cap's sagitta along its arc.
-            let r = track.width / 2.0;
+            let r = track.width_nm.to_mm_f64() / 2.0;
             let sagitta = r * (1.0 - (std::f64::consts::PI / 16.0).cos());
             allowed += std::f64::consts::TAU * r * (sagitta + PAD_ARC_TOLERANCE_MM);
             core.objects.push(vec![oriented(ring, true)]);
@@ -156,8 +156,8 @@ fn core_copper(
     }
     for via in project.vias.iter().filter(|v| v.on(layer, layers)) {
         let ring = sparksmith_core::geometry::Shape::Circle {
-            center: via.position,
-            radius: via.diameter / 2.0,
+            center: via.position.to_mm_f64(),
+            radius: via.diameter_nm.to_mm_f64() / 2.0,
         }
         .flatten(PAD_ARC_TOLERANCE_MM);
         if ring.len() >= 3 {
@@ -170,11 +170,13 @@ fn core_copper(
             if region.outer.len() < 3 {
                 continue;
             }
-            let mut shape = vec![oriented(region.outer.clone(), true)];
-            fill_allowed += perimeter(&region.outer) * MODEL_CHORD_MM;
+            let outer_mm: Vec<Point> = region.outer.iter().map(|p| p.to_mm_f64()).collect();
+            let mut shape = vec![oriented(outer_mm.clone(), true)];
+            fill_allowed += perimeter(&outer_mm) * MODEL_CHORD_MM;
             for hole in region.holes.iter().filter(|h| h.len() >= 3) {
-                fill_allowed += perimeter(hole) * MODEL_CHORD_MM;
-                shape.push(oriented(hole.clone(), false));
+                let hole_mm: Vec<Point> = hole.iter().map(|p| p.to_mm_f64()).collect();
+                fill_allowed += perimeter(&hole_mm) * MODEL_CHORD_MM;
+                shape.push(oriented(hole_mm, false));
             }
             core.fills.push(shape);
         }

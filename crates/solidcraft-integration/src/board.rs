@@ -165,9 +165,11 @@ impl BoardShapeEvaluator for SketchBoardEvaluator {
                 .collect(),
             next_feature: 1,
             solve: SolveSummary::default(),
-            solved: SolvedBoard::rectangle(size),
+            solved: SolvedBoard::rectangle(sparksmith_core::units::PointNm::from_mm_f64_rounded(
+                size,
+            )?),
             current: true,
-            outline_fit,
+            outline_fit_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(outline_fit)?,
             fault: None,
             idle: Vec::new(),
         };
@@ -284,7 +286,11 @@ fn fixed_geometry_of(
     let Ok(points) = owned_points(&sk, owned) else {
         return Ok(None);
     };
-    let at = |i: usize| sk.points.get(i).map(|p| [p.pos.x, p.pos.y]);
+    let at = |i: usize| {
+        sk.points.get(i).and_then(|p| {
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([p.pos.x, p.pos.y]).ok()
+        })
+    };
     let mut holders = vec![owned.clone()];
     if matches!(owned, SketchRef::Curve(_)) {
         holders.extend(
@@ -305,7 +311,8 @@ fn fixed_geometry_of(
 }
 
 /// A point of the sketch at `at`, board mm.
-fn fixed_point(at: Point) -> Outcome<Vec2> {
+fn fixed_point(at: sparksmith_core::units::PointNm) -> Outcome<Vec2> {
+    let at = at.to_mm_f64();
     if !at.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD_MM) {
         return Err(problem(EDIT, "fixed geometry leaves the coordinate range"));
     }
@@ -623,7 +630,9 @@ fn fault(kind: ShapeFaultKind, message: String, at: &[Vec2]) -> ShapeFault {
         at: at
             .iter()
             .take(FAULT_POINTS)
-            .map(|p| [p.x + 0.0, p.y + 0.0])
+            .filter_map(|p| {
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([p.x + 0.0, p.y + 0.0]).ok()
+            })
             .collect(),
     }
 }
@@ -784,12 +793,16 @@ fn oriented(pieces: Vec<Piece>, ccw: bool) -> Vec<Piece> {
     }
 }
 
-fn qv(v: Vec2) -> Outcome<Point> {
-    Ok([q(v.x)?, q(v.y)?])
+fn qv(v: Vec2) -> Outcome<sparksmith_core::units::PointNm> {
+    let x = q(v.x)?;
+    let y = q(v.y)?;
+    sparksmith_core::units::PointNm::from_mm_f64_rounded([x, y])
+        .map_err(|e| problem(RANGE, e.to_string()))
 }
 
-fn qbulge(b: f64) -> f64 {
-    (b * 1e9).round() / 1e9 + 0.0
+fn qnm(v: f64) -> Outcome<sparksmith_core::units::Nm> {
+    let v = q(v)?;
+    sparksmith_core::units::Nm::from_mm_f64_rounded(v).map_err(|e| problem(RANGE, e.to_string()))
 }
 
 fn outline_of(pieces: &[Piece]) -> Outcome<Outline> {
@@ -798,6 +811,7 @@ fn outline_of(pieces: &[Piece]) -> Outcome<Outline> {
         .ok_or_else(|| problem(OUTLINE, "an empty loop"))?;
     let start = qv(first.a)?;
     let mut segments = Vec::with_capacity(pieces.len());
+    let mut from = start;
     for (k, p) in pieces.iter().enumerate() {
         // The last span ends exactly where the loop started.
         let to = if k + 1 == pieces.len() {
@@ -808,11 +822,15 @@ fn outline_of(pieces: &[Piece]) -> Outcome<Outline> {
         segments.push(if p.bulge == 0.0 {
             Segment::Line { to }
         } else {
-            Segment::Arc {
-                to,
-                bulge: qbulge(p.bulge),
-            }
+            let arc = sparksmith_core::units::ArcNm::from_bulge_mm(
+                from.to_mm_f64(),
+                to.to_mm_f64(),
+                p.bulge,
+            )
+            .map_err(|e| problem(OUTLINE, e.to_string()))?;
+            Segment::Arc(arc)
         });
+        from = to;
     }
     if segments.len() > sparksmith_core::library::MAX_OUTLINE_SEGMENTS {
         return Err(problem(OUTLINE, "a loop has too many curves"));
@@ -877,10 +895,11 @@ fn run(board: &BoardSketch, stored: &Sketch) -> Outcome<BoardEvaluation> {
     };
     let values = params::evaluate(&board.parameters, &[]).map_err(|p| unread(p.message))?;
     let evaluated = solved_values(board, &values).map_err(unread)?;
-    if !OUTLINE_FIT_RANGE_MM.contains(&board.outline_fit) {
+    let outline_fit_mm = board.outline_fit_nm.to_mm_f64();
+    if !OUTLINE_FIT_RANGE_MM.contains(&outline_fit_mm) {
         return Err(problem(
             RANGE,
-            format!("an outline fit of {} mm is out of range", board.outline_fit),
+            format!("an outline fit of {outline_fit_mm} mm is out of range"),
         ));
     }
     let (sk, dof) = solve(stored, &values)?;
@@ -1041,7 +1060,7 @@ fn shape(
     evaluated: Vec<ParameterValue>,
     region: &Region,
 ) -> Outcome<std::result::Result<SolvedBoard, ShapeFault>> {
-    let fit = board.outline_fit;
+    let fit = board.outline_fit_nm.to_mm_f64();
     let outer = oriented(loop_of(sk, &region.outer, "the board outline", fit)?, true);
     let outer_outline = outline_of(&outer)?;
     // Edge orientation: material on the left. The outer loop runs
@@ -1145,9 +1164,9 @@ fn shape(
         holes.push(SolvedMountingHole {
             id: h.id,
             at: qv(at)?,
-            drill: q(drill)?,
+            drill_nm: qnm(drill)?,
             plated: h.plated,
-            pad_diameter: pad.map(q).transpose()?,
+            pad_diameter_nm: pad.map(qnm).transpose()?,
         });
     }
     let held = held_on(sk);
@@ -1177,11 +1196,25 @@ fn shape(
         } else {
             (piece.a, piece.b)
         };
+        let a_nm = qv(a)?;
+        let b_nm = qv(b)?;
+        let arc = if piece.bulge == 0.0 {
+            None
+        } else {
+            Some(
+                sparksmith_core::units::ArcNm::from_bulge_mm(
+                    a_nm.to_mm_f64(),
+                    b_nm.to_mm_f64(),
+                    piece.bulge,
+                )
+                .map_err(|e| problem(EDGE, e.to_string()))?,
+            )
+        };
         edges.push(SolvedEdge {
             name: e.name.clone(),
-            a: qv(a)?,
-            b: qv(b)?,
-            bulge: qbulge(piece.bulge),
+            a: a_nm,
+            b: b_nm,
+            arc,
         });
     }
     Ok(Ok(SolvedBoard {
@@ -1682,13 +1715,16 @@ pub fn laminate(project: &sparksmith_core::Project) -> Result<Option<Laminate>> 
         .collect();
     // A plated hole is drilled its plating wider than it is finished: the
     // barrel fills the difference ([`crate::project::plan`]).
-    through.extend(board.holes.iter().map(|h| Contour::Circle {
-        center: h.at,
-        radius: if h.plated {
-            crate::pad_outline::plated_drill_radius(h.drill, wall_mm)
-        } else {
-            h.drill / 2.0
-        },
+    through.extend(board.holes.iter().map(|h| {
+        let drill = h.drill_nm.to_mm_f64();
+        Contour::Circle {
+            center: h.at.to_mm_f64(),
+            radius: if h.plated {
+                crate::pad_outline::plated_drill_radius(drill, wall_mm)
+            } else {
+                drill / 2.0
+            },
+        }
     }));
     Ok(Some(Laminate {
         outline: Contour::Outline(board.outer.clone()),

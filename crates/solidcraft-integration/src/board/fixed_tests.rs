@@ -18,15 +18,18 @@ use sparksmith_core::layout::outline::BoardEdit;
 use sparksmith_core::library::footprint_source::{
     DimKind, DimValue, SketchConstraintId, SketchCurveId, SketchEdit, SketchPointId, SketchRef,
 };
-use sparksmith_core::model::assembly_link::{Consumer, UseKind};
+use sparksmith_core::model::assembly_link::{AssemblyLinkId, Consumer, UseKind};
 use sparksmith_core::model::dimension::{
     BodyName, FaceName, FeatureGeometry, FollowedFaceId, ReferenceStatus,
 };
 use sparksmith_core::model::interface::DatumRole;
 use sparksmith_core::{Engine, Operation};
 
+const LINK: AssemblyLinkId = AssemblyLinkId(1);
+
 fn read(references: Vec<ReferenceRead>) -> AssemblyRead {
     AssemblyRead {
+        label: String::new(),
         assembly_hint: "assembly.solidcraft".into(),
         design_hint: "board.solidcraft".into(),
         component: "Board".into(),
@@ -43,8 +46,8 @@ fn read(references: Vec<ReferenceRead>) -> AssemblyRead {
 
 fn line(y: f64, width: f64) -> FeatureGeometry {
     FeatureGeometry::Line {
-        a: [-5.0, y],
-        b: [width + 5.0, y],
+        a: crate::test_units::pt([-5.0, y]),
+        b: crate::test_units::pt([width + 5.0, y]),
     }
 }
 
@@ -56,7 +59,7 @@ fn top(engine: &Engine) -> Fallible<f64> {
         .iter()
         .find(|e| e.name.0 == "top")
         .ok_or("top")?;
-    Ok(e.a[1])
+    Ok(e.a.to_mm_f64()[1])
 }
 
 /// The sketch's ids that `pick` chooses from its canonical JSON.
@@ -80,7 +83,7 @@ fn find(
 #[test]
 fn a_board_edge_follows_the_fixed_line_a_reference_owns() -> Fallible<()> {
     let mut engine = sketched()?;
-    let [width, height] = engine.project().board_size;
+    let [width, height] = engine.project().board_size.to_mm_f64();
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordLink {
@@ -90,6 +93,7 @@ fn a_board_edge_follows_the_fixed_line_a_reference_owns() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordReference {
+            link: LINK,
             reference: NewReference {
                 body: BodyName("Far wall".into()),
                 face: FaceName("F1:side:e1".into()),
@@ -102,8 +106,7 @@ fn a_board_edge_follows_the_fixed_line_a_reference_owns() -> Fallible<()> {
     )?;
     let owned = engine
         .project()
-        .assembly_link
-        .as_ref()
+        .assembly_link(LINK)
         .and_then(|l| l.references.first())
         .map(|r| r.sketch.clone())
         .ok_or("the reference owns geometry")?;
@@ -165,33 +168,36 @@ fn a_board_edge_follows_the_fixed_line_a_reference_owns() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: read(vec![moved]),
             resolve: Vec::new(),
         }),
     )?;
     assert!((top(&engine)? - (height + 2.0)).abs() <= 1e-9);
-    assert!((engine.project().board_size[1] - (height + 2.0)).abs() <= 1e-9);
+    assert!((engine.project().board_size.to_mm_f64()[1] - (height + 2.0)).abs() <= 1e-9);
 
     // A trace that changed shape is lost and keeps its last place.
     let changed = ReferenceRead {
         id: FollowedFaceId(1),
         status: ReferenceStatus::Resolved,
         pick: None,
-        geometry: Some(FeatureGeometry::Point { at: [0.0, 0.0] }),
+        geometry: Some(FeatureGeometry::Point {
+            at: crate::test_units::pt([0.0, 0.0]),
+        }),
         note: String::new(),
         built_on: Vec::new(),
     };
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: read(vec![changed]),
             resolve: Vec::new(),
         }),
     )?;
     let reference = engine
         .project()
-        .assembly_link
-        .as_ref()
+        .assembly_link(LINK)
         .and_then(|l| l.references.first().cloned())
         .ok_or("kept")?;
     assert_eq!(reference.status, ReferenceStatus::Lost);
@@ -203,6 +209,7 @@ fn a_board_edge_follows_the_fixed_line_a_reference_owns() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RemoveReference {
+            link: LINK,
             id: FollowedFaceId(1),
         }),
     )?;
@@ -229,7 +236,7 @@ fn followed(built_on: Vec<Consumer>) -> Fallible<(Engine, SketchCurveId)> {
 
 /// [`followed`] on `engine`, a sketched board.
 fn followed_on(mut engine: Engine, built_on: Vec<Consumer>) -> Fallible<(Engine, SketchCurveId)> {
-    let [width, height] = engine.project().board_size;
+    let [width, height] = engine.project().board_size.to_mm_f64();
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordLink {
@@ -239,6 +246,7 @@ fn followed_on(mut engine: Engine, built_on: Vec<Consumer>) -> Fallible<(Engine,
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordReference {
+            link: LINK,
             reference: NewReference {
                 body: BodyName("Far wall".into()),
                 face: FaceName("F1:side:e1".into()),
@@ -251,8 +259,7 @@ fn followed_on(mut engine: Engine, built_on: Vec<Consumer>) -> Fallible<(Engine,
     )?;
     let owned = engine
         .project()
-        .assembly_link
-        .as_ref()
+        .assembly_link(LINK)
         .and_then(|l| l.references.first())
         .map(|r| r.sketch.clone())
         .ok_or("the reference owns geometry")?;
@@ -400,7 +407,7 @@ fn b5_a_loop_between_board_and_linked_design_blocks_fabrication() -> Fallible<()
     let outline = uses(&engine, DatumRole::BoardOutline, "Far wall")?;
     let top_face = uses(&engine, DatumRole::BoardTop, "Lid")?;
     let (mut engine, _) = followed(vec![outline.clone(), top_face])?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     let [cycle] = link.cycles.as_slice() else {
         return Err(format!("one loop: {:?}", link.cycles).into());
     };
@@ -454,13 +461,14 @@ fn b5_a_loop_between_board_and_linked_design_blocks_fabrication() -> Fallible<()
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RemoveReference {
+            link: LINK,
             id: FollowedFaceId(1),
         }),
     )?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     assert!(link.cycles.is_empty());
     engine.undo()?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     assert_eq!(link.cycles.len(), 1);
     Ok(())
 }
@@ -483,7 +491,7 @@ fn an_extent_only_loop_is_a_warning() -> Fallible<()> {
     let mut outline = uses(&engine, DatumRole::BoardOutline, "Far wall")?;
     outline.via = UseKind::Extent;
     let (engine, _) = followed_on(engine, vec![outline.clone()])?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     let [cycle] = link.cycles.as_slice() else {
         return Err(format!("one loop: {:?}", link.cycles).into());
     };
@@ -541,7 +549,7 @@ fn an_extent_only_loop_is_a_warning() -> Fallible<()> {
     let engine = sketched()?;
     let position = uses(&engine, DatumRole::BoardOutline, "Far wall")?;
     let (engine, _) = followed_on(engine, vec![position])?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     assert!(link.cycles.iter().all(|c| c.via != UseKind::Extent));
     assert_eq!(
         assembly_link::status(engine.project(), FileCheck::NotChecked).state,
@@ -602,7 +610,7 @@ fn publish(engine: &mut Engine, written: ContentHash) -> Fallible<()> {
 fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     use assembly_link::{ConflictItem, Resolution, Side};
     let mut engine = sketched()?;
-    let [width, height] = engine.project().board_size;
+    let [width, height] = engine.project().board_size.to_mm_f64();
     let cut = created_curves_of(edit(
         &mut engine,
         vec![BoardEdit::Sketch {
@@ -616,7 +624,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     publish(&mut engine, file(1))?;
     let cutout = uses(&engine, DatumRole::BoardCutout, "Far wall")?;
     let (mut engine, _) = followed_on(engine, vec![cutout.clone()])?;
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     assert!(
         link.cycles.is_empty(),
         "the cutout does not follow the wall"
@@ -649,8 +657,8 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     }]);
     both.file_sha256 = ContentHash([2; 32]);
     both.board_sha256 = Some(file(1));
-    assert!(assembly_link::both_changed(engine.project(), &both));
-    let conflicts = assembly_link::conflicts(engine.project(), &both);
+    assert!(assembly_link::both_changed(engine.project(), LINK, &both));
+    let conflicts = assembly_link::conflicts(engine.project(), LINK, &both);
     let [conflict] = conflicts.as_slice() else {
         return Err(format!("one conflict: {conflicts:?}").into());
     };
@@ -667,7 +675,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
 
     // The preview: both sides' changes, the conflict, and what the update
     // does with the linked design winning.
-    let preview = engine.assembly_preview(both.clone(), super::tests::hosted());
+    let preview = engine.assembly_preview(LINK, both.clone(), super::tests::hosted());
     assert_eq!(preview.refused, None);
     assert_eq!(preview.conflicts, conflicts);
     assert_eq!(
@@ -688,6 +696,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     let refused = apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: both.clone(),
             resolve: Vec::new(),
         }),
@@ -703,6 +712,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     let stray = apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: both.clone(),
             resolve: vec![
                 Resolution {
@@ -724,6 +734,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     apply(
         &mut theirs,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: both.clone(),
             resolve: vec![Resolution {
                 item: ConflictItem::Reference(FollowedFaceId(1)),
@@ -738,6 +749,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: both.clone(),
             resolve: vec![Resolution {
                 item: ConflictItem::Reference(FollowedFaceId(1)),
@@ -746,7 +758,7 @@ fn when_both_changed_the_user_chooses_which_side_wins() -> Fallible<()> {
         }),
     )?;
     assert!((top(&engine)? - height).abs() <= 1e-9);
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     assert_eq!(
         link.references.first().map(|r| r.geometry),
         Some(line(height + 1.0, width))
@@ -766,7 +778,7 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
     use sparksmith_core::model::assembly_link::AssemblyBinding;
     use sparksmith_core::units::Nm;
     let mut engine = sketched()?;
-    let width = engine.project().board_size[0];
+    let width = engine.project().board_size.to_mm_f64()[0];
     publish(&mut engine, file(1))?;
     let mut linked = read(Vec::new());
     linked.board_sha256 = Some(file(1));
@@ -778,6 +790,7 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordBinding {
+            link: LINK,
             binding: AssemblyBinding {
                 board_param: param.clone(),
                 assembly_param: "inner".into(),
@@ -794,7 +807,7 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
         board_param: param.clone(),
         value_mm: Some(70.0),
     }];
-    let conflicts = assembly_link::conflicts(engine.project(), &both);
+    let conflicts = assembly_link::conflicts(engine.project(), LINK, &both);
     let [conflict] = conflicts.as_slice() else {
         return Err(format!("one conflict: {conflicts:?}").into());
     };
@@ -810,6 +823,7 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
     );
     let choose = |wins| {
         Operation::Assembly(AssemblyCommand::RecordUpdate {
+            link: LINK,
             read: both.clone(),
             resolve: vec![Resolution {
                 item: ConflictItem::Binding(param.clone()),
@@ -819,9 +833,9 @@ fn a_binding_both_sides_changed_is_chosen_too() -> Fallible<()> {
     };
     let mut theirs = engine.fork();
     apply(&mut theirs, choose(Side::LinkedDesign))?;
-    assert!((theirs.project().board_size[0] - 70.0).abs() <= 1e-9);
+    assert!((theirs.project().board_size.to_mm_f64()[0] - 70.0).abs() <= 1e-9);
     apply(&mut engine, choose(Side::Board))?;
-    assert!((engine.project().board_size[0] - 52.0).abs() <= 1e-9);
+    assert!((engine.project().board_size.to_mm_f64()[0] - 52.0).abs() <= 1e-9);
     Ok(())
 }
 
@@ -840,7 +854,7 @@ fn holds(json: &serde_json::Value, value: f64) -> bool {
 /// The datums the linked design's loops run through, and how many the
 /// board's checks report.
 fn loops(engine: &Engine) -> Fallible<Vec<sparksmith_core::model::interface::DatumId>> {
-    let link = engine.project().assembly_link.as_deref().ok_or("linked")?;
+    let link = engine.project().assembly_link(LINK).ok_or("linked")?;
     let mut datums: Vec<_> = link.cycles.iter().map(|c| c.datum).collect();
     datums.sort();
     let reported = assembly_link::checks(engine.project())
@@ -886,9 +900,9 @@ fn loops_are_kept_while_the_outline_is_invalid() -> Fallible<()> {
         BoardRef, FeatureRef, PartDimensionSpec, PartRelation,
     };
     let mut engine = sketched()?;
-    let height = engine.project().board_size[1];
+    let height = engine.project().board_size.to_mm_f64()[1];
     let placement = engine.project().placements.first().ok_or("a part")?;
-    let (part, y) = (placement.instance, placement.position[1]);
+    let (part, y) = (placement.instance, placement.position.to_mm_f64()[1]);
     let edge = sketch(&engine)?
         .edges
         .iter()
@@ -993,6 +1007,7 @@ fn removing_a_followed_face_keeps_what_was_drawn_after_it() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RemoveReference {
+            link: LINK,
             id: FollowedFaceId(1),
         }),
     )?;
@@ -1005,7 +1020,7 @@ fn removing_a_followed_face_keeps_what_was_drawn_after_it() -> Fallible<()> {
 #[test]
 fn a_followed_face_is_removed_while_the_outline_is_invalid() -> Fallible<()> {
     let engine = sketched()?;
-    let [width, height] = engine.project().board_size;
+    let [width, height] = engine.project().board_size.to_mm_f64();
     let outline = uses(&engine, DatumRole::BoardOutline, "Far wall")?;
     let datum = outline.datum;
     let (mut engine, _) = followed(vec![outline.clone()])?;
@@ -1013,14 +1028,15 @@ fn a_followed_face_is_removed_while_the_outline_is_invalid() -> Fallible<()> {
     apply(
         &mut engine,
         Operation::Assembly(AssemblyCommand::RecordReference {
+            link: LINK,
             reference: NewReference {
                 body: BodyName("Side wall".into()),
                 face: FaceName("F1:side:e2".into()),
                 pick: [width + 1.0, 0.0, 0.0],
                 name: "Side wall · face".into(),
                 geometry: FeatureGeometry::Line {
-                    a: [width + 1.0, -5.0],
-                    b: [width + 1.0, height + 5.0],
+                    a: crate::test_units::pt([width + 1.0, -5.0]),
+                    b: crate::test_units::pt([width + 1.0, height + 5.0]),
                 },
                 built_on: vec![outline],
             },
@@ -1028,8 +1044,7 @@ fn a_followed_face_is_removed_while_the_outline_is_invalid() -> Fallible<()> {
     )?;
     let side = engine
         .project()
-        .assembly_link
-        .as_deref()
+        .assembly_link(LINK)
         .and_then(|l| l.references.last())
         .ok_or("the second reference")?
         .clone();
@@ -1065,7 +1080,10 @@ fn a_followed_face_is_removed_while_the_outline_is_invalid() -> Fallible<()> {
     assert_eq!(loops(&engine)?, [datum, datum]);
     apply(
         &mut engine,
-        Operation::Assembly(AssemblyCommand::RemoveReference { id: side.id }),
+        Operation::Assembly(AssemblyCommand::RemoveReference {
+            link: LINK,
+            id: side.id,
+        }),
     )?;
     assert!(engine.project().board_shape.invalid().is_some());
     assert_eq!(loops(&engine)?, [datum]);
