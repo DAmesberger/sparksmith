@@ -11,15 +11,17 @@
 //! document (`super::model`); one that does not resolve is `NotFound` too.
 use super::FeatureGeometry;
 use crate::diagnostics::{Error, Result};
-use crate::geometry::{Bounds, Point, Transform2};
+use crate::geometry::{Bounds, Point, Transform2, Transform3};
 use crate::ids::Id;
 use crate::instances;
+use crate::library::datum::{PackageDatum, PackageDatumGeometry};
 use crate::library::graphics::{DrawingLayer, Item};
 use crate::library::marking::SurfaceGeometry;
 use crate::library::{Datum, FootprintDefinition, PAD_ARC_TOLERANCE_MM, PackageDefinition};
 use crate::model::Project;
 use crate::model::board::ConstraintTarget;
 use crate::model::dimension::{BoxSide, FeatureRef, PadPoint, PartAxis};
+use crate::units::Nm;
 
 /// Length of the frame axes a feature reports, mm.
 pub const AXIS_MM: f64 = 10.0;
@@ -102,6 +104,21 @@ pub fn geometry(project: &Project, feature: &FeatureRef) -> Result<FeatureGeomet
             let anchor = crate::library::marking::surface::package_anchor(package, &name.0)
                 .ok_or_else(|| lost(format!("the part has no anchor ‘{}’", name.0)))?;
             anchor_geometry(&anchor.geometry)
+        }
+        FeatureRef::Datum { placement, name } => {
+            let Some(name) = name.as_ref().filter(|n| n.0 != "frame") else {
+                return Ok(FeatureGeometry::Point { at: [0.0, 0.0] });
+            };
+            let (_, package) = physical(project, *placement)?;
+            let datum = package
+                .datums
+                .iter()
+                .find(|d| d.name == *name)
+                .ok_or_else(|| lost(format!("the part has no datum ‘{}’", name.0)))?;
+            Ok(package_datum_geometry(
+                datum,
+                &package.placement.transform(),
+            ))
         }
         FeatureRef::Face { .. } | FeatureRef::Edge { .. } | FeatureRef::Vertex { .. } => {
             super::model::geometry(project, feature)
@@ -226,6 +243,62 @@ fn anchor_geometry(geometry: &SurfaceGeometry) -> Result<FeatureGeometry> {
                 center: [x, y],
                 radius: c.radius(),
             })
+        }
+    }
+}
+
+/// A package datum's 2D trace in the part frame, transformed from the model
+/// frame by `to_part`: a vertical mating plane / opening profile is its line
+/// in the board plane (so distances measure from its centre square to a
+/// parallel or perpendicular face), and a horizontal plane, frame, or axis
+/// is its point in the board plane.
+fn package_datum_geometry(datum: &PackageDatum, to_part: &Transform3) -> FeatureGeometry {
+    let line_across = |ox: f64, oy: f64, nx: f64, ny: f64, width: f64| -> FeatureGeometry {
+        let flat = nx.hypot(ny);
+        if flat <= SQUARE || width <= SQUARE {
+            return FeatureGeometry::Point { at: [ox, oy] };
+        }
+        let half = width / 2.0;
+        let h = [-ny / flat * half, nx / flat * half];
+        FeatureGeometry::Line {
+            a: [ox - h[0], oy - h[1]],
+            b: [ox + h[0], oy + h[1]],
+        }
+    };
+    match &datum.geometry {
+        PackageDatumGeometry::Frame { frame } => {
+            let [x, y, _] = to_part.apply(frame.origin());
+            FeatureGeometry::Point { at: [x, y] }
+        }
+        PackageDatumGeometry::Plane { origin_nm, normal } => {
+            let [ox, oy, _] = to_part.apply(origin_nm.map(Nm::to_mm_f64));
+            let [nx, ny, nz] = to_part.apply_vector(*normal);
+            if nz.abs() <= SQUARE {
+                line_across(ox, oy, nx, ny, AXIS_MM)
+            } else {
+                FeatureGeometry::Point { at: [ox, oy] }
+            }
+        }
+        PackageDatumGeometry::Axis { point_nm, .. } => {
+            let [x, y, _] = to_part.apply(point_nm.map(Nm::to_mm_f64));
+            FeatureGeometry::Point { at: [x, y] }
+        }
+        PackageDatumGeometry::Profile { frame, profile }
+        | PackageDatumGeometry::Volume { frame, profile, .. } => {
+            let [ox, oy, _] = to_part.apply(frame.origin());
+            let [nx, ny, nz] = to_part.apply_vector(frame.z());
+            if nz.abs() <= SQUARE {
+                let u = to_part.apply_vector(frame.x);
+                let (size, _) = profile.rect_mm();
+                let width = if u[2].abs() <= SQUARE {
+                    size[0]
+                } else {
+                    size[1]
+                };
+                line_across(ox, oy, nx, ny, width)
+            } else {
+                FeatureGeometry::Point { at: [ox, oy] }
+            }
         }
     }
 }

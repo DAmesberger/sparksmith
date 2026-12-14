@@ -1472,7 +1472,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.13");
+        assert_eq!(workflow.version, "1.14");
         assert_eq!(
             workflow.check(),
             Ok(()),
@@ -1486,37 +1486,37 @@ mod build_board_tests {
         for expected_need in [
             Need {
                 module: "project".into(),
-                major: 16,
+                major: 17,
                 minor: 0,
             },
             Need {
                 module: "schematic".into(),
-                major: 6,
+                major: 7,
                 minor: 0,
             },
             Need {
                 module: "rules".into(),
-                major: 7,
-                minor: 0,
-            },
-            Need {
-                module: "plan".into(),
-                major: 5,
-                minor: 0,
-            },
-            Need {
-                module: "layout".into(),
                 major: 8,
                 minor: 0,
             },
             Need {
-                module: "checks".into(),
+                module: "plan".into(),
                 major: 6,
                 minor: 0,
             },
             Need {
-                module: "fab".into(),
+                module: "layout".into(),
+                major: 9,
+                minor: 0,
+            },
+            Need {
+                module: "checks".into(),
                 major: 7,
+                minor: 0,
+            },
+            Need {
+                module: "fab".into(),
+                major: 8,
                 minor: 0,
             },
             Need {

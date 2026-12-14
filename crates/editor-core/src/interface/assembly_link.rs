@@ -602,6 +602,15 @@ pub fn apply(
                     owned: &gone.sketch,
                 }],
             )?;
+            // Drop any part dimensions directly referencing this followed face
+            // (or the fixed sketch geometry it owned); parts keep their solved
+            // poses cleanly without leaving lost references behind.
+            project.part_dimensions.retain(|d| {
+                !d.refs.iter().any(|r| {
+                    *r == crate::model::dimension::BoardRef::FollowedFace(id)
+                        || *r == crate::model::dimension::BoardRef::Board(gone.sketch.clone())
+                })
+            });
             Ok(())
         }
         AssemblyCommand::RecordBinding { binding } => {
@@ -647,10 +656,24 @@ pub fn apply(
             Ok(())
         }
         AssemblyCommand::Unlink => {
-            if project.assembly_link.take().is_none() {
+            let Some(link) = project.assembly_link.take() else {
                 return Err(Error::Conflict(
                     "assembly.unlinked: no linked design is linked".into(),
                 ));
+            };
+            // Freeze direct part-to-followed-face dimensions onto the plain
+            // fixed board-sketch geometry each followed face owned, so parts
+            // keep their solved poses and constraints stay valid after unlink.
+            if !link.references.is_empty() && !project.part_dimensions.is_empty() {
+                for dim in project.part_dimensions.iter_mut() {
+                    for r in &mut dim.refs {
+                        if let crate::model::dimension::BoardRef::FollowedFace(id) = r
+                            && let Some(face) = link.references.iter().find(|f| f.id == *id)
+                        {
+                            *r = crate::model::dimension::BoardRef::Board(face.sketch.clone());
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -1197,6 +1220,29 @@ fn capitalised(text: &str) -> String {
     }
 }
 
+/// The object(s) a cycle finding locates: the part instance when the loop runs
+/// through one of its datums (e.g. `J1 opening`), or the board otherwise.
+fn cycle_objects(project: &Project, link: &AssemblyLink, cycle: &AssemblyCycle) -> Vec<ObjectRef> {
+    if let Ok(table) = super::list::table(project)
+        && let Some(datum) = table.datum(cycle.datum)
+        && let crate::model::interface::DatumOwner::Instance { id } = datum.key.owner
+        && project.instance(id).is_some()
+    {
+        return vec![ObjectRef::Instance { id }];
+    }
+    if let Some(token) = link
+        .references
+        .iter()
+        .find(|r| r.id == cycle.reference)
+        .and_then(|r| r.built_on.iter().find(|c| c.datum == cycle.datum))
+        .map(|c| c.token.as_str())
+    {
+        let (_, objects, _) = owner_words(project, token);
+        return objects;
+    }
+    vec![ObjectRef::Board]
+}
+
 /// The assembly link's findings: lost and inexact followed faces, and
 /// linked design features whose datum no longer resolves on the board
 /// (warnings; a lost reference blocks publishing to the linked design), and
@@ -1293,10 +1339,11 @@ fn two_way(project: &Project, link: &AssemblyLink) -> Vec<Finding> {
     }
     for cycle in &link.cycles {
         let words = cycle_words(project, link, cycle);
+        let objects = cycle_objects(project, link, cycle);
         out.push(if cycle.via == UseKind::Extent {
-            findings::assembly_extent_cycle(&words, vec![ObjectRef::Board])
+            findings::assembly_extent_cycle(&words, objects)
         } else {
-            findings::assembly_cycle(&words, vec![ObjectRef::Board])
+            findings::assembly_cycle(&words, objects)
         });
     }
     out
@@ -1959,6 +2006,11 @@ fn followers(
     .is_err()
     {
         return Ok(None);
+    }
+    if let Some(link) = probe.assembly_link.as_deref_mut()
+        && let Some(r) = link.references.iter_mut().find(|r| r.id == reference.id)
+    {
+        r.geometry = geometry;
     }
     if crate::layout::dimensions::follow(project, &mut probe, Some(evaluator)).is_err() {
         return Ok(None);
